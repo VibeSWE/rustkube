@@ -309,6 +309,12 @@ async fn handle_request(
                 "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-plain\",\"namespace\":\"default\",\"uid\":\"uid-plain\",\"resourceVersion\":\"7\",\"creationTimestamp\":\"2024-01-01T00:00:00Z\",\"labels\":{\"app\":\"plain\"}},\"spec\":{\"nodeName\":\"node-a\",\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"},{\"name\":\"sidecar\",\"image\":\"busybox:1.35\"}]},\"status\":{\"phase\":\"Running\"}}",
             );
         }
+        if pod == "copy-target" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-target\",\"namespace\":\"default\",\"uid\":\"uid-target\"},\"spec\":{\"containers\":[{\"name\":\"target\",\"image\":\"nginx\",\"args\":[\"old-arg\"],\"volumeMounts\":[{\"name\":\"data\",\"mountPath\":\"/data\"}]}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
         if pod == "copy-rich" {
             return json_response(
                 200,
@@ -2318,6 +2324,142 @@ async fn debug_copy_to_set_image_without_image() {
         })
         .collect();
     assert_eq!(images, vec![Some("alpine:3.19"), Some("busybox:1.36")]);
+}
+
+#[tokio::test]
+async fn debug_copy_to_container_matching_existing_updates_in_place() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: "pod/copy-target".to_owned(),
+        copy_to: Some("target-copy".to_owned()),
+        container: Some("target".to_owned()),
+        image: Some("busybox".to_owned()),
+        command: vec!["sleep".to_owned(), "1m".to_owned()],
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug copy-to in-place container");
+    let doc = last_created_pod(&server);
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    let containers = doc
+        .get_field(spec, "containers")
+        .and_then(|id| doc.array(id))
+        .expect("containers");
+    assert_eq!(
+        containers.len(),
+        1,
+        "matching --container must be updated in place without a duplicate"
+    );
+    let container = containers[0];
+    assert_eq!(
+        doc.get_field(container, "name")
+            .and_then(|id| doc.as_str(id)),
+        Some("target")
+    );
+    assert_eq!(
+        doc.get_field(container, "image")
+            .and_then(|id| doc.as_str(id)),
+        Some("busybox")
+    );
+    let command = doc
+        .get_field(container, "command")
+        .and_then(|id| doc.array(id))
+        .expect("command");
+    let command: Vec<&str> = command.iter().filter_map(|id| doc.as_str(*id)).collect();
+    assert_eq!(command, vec!["sleep", "1m"]);
+    assert!(
+        doc.get_field(container, "args").is_none(),
+        "stale args must be removed when command is overridden"
+    );
+    assert!(
+        doc.get_field(container, "volumeMounts").is_some(),
+        "existing container fields must be preserved"
+    );
+}
+
+#[tokio::test]
+async fn debug_filename_copy_uses_manifest_without_getting_source_pod() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let path = temp_path("debug-pod.yaml");
+    fs::write(
+        &path,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: file-pod\n  namespace: default\n  uid: uid-file\n  resourceVersion: \"99\"\n  creationTimestamp: \"2024-01-01T00:00:00Z\"\n  managedFields: []\nspec:\n  containers:\n  - name: target\n    image: nginx\nstatus:\n  phase: Running\n",
+    )
+    .expect("write debug pod manifest");
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: String::new(),
+        filename: Some(path.clone()),
+        copy_to: Some("target-copy".to_owned()),
+        container: Some("target".to_owned()),
+        image: Some("busybox".to_owned()),
+        command: vec!["sleep".to_owned(), "1m".to_owned()],
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug from filename");
+    let state = server.state();
+    assert!(
+        !state
+            .requests
+            .iter()
+            .any(|(method, target)| method == "GET" && target.contains("/pods/")),
+        "debug -f must not GET the source pod"
+    );
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|(method, target)| method == "POST"
+                && target == "/api/v1/namespaces/default/pods"),
+        "debug -f must POST the copied pod"
+    );
+    drop(state);
+    let doc = last_created_pod(&server);
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert_eq!(
+        doc.get_field(metadata, "name")
+            .and_then(|id| doc.as_str(id)),
+        Some("target-copy")
+    );
+    for transient in [
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+        "managedFields",
+        "selfLink",
+        "generation",
+        "ownerReferences",
+    ] {
+        assert!(
+            doc.get_field(metadata, transient).is_none(),
+            "transient metadata {transient} must be stripped"
+        );
+    }
+    assert!(doc.get_field(doc.root(), "status").is_none());
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    let containers = doc
+        .get_field(spec, "containers")
+        .and_then(|id| doc.array(id))
+        .expect("containers");
+    assert_eq!(containers.len(), 1);
+    let container = containers[0];
+    assert_eq!(
+        doc.get_field(container, "name")
+            .and_then(|id| doc.as_str(id)),
+        Some("target")
+    );
+    assert_eq!(
+        doc.get_field(container, "image")
+            .and_then(|id| doc.as_str(id)),
+        Some("busybox")
+    );
+    drop(fs::remove_file(&path));
 }
 
 #[tokio::test]

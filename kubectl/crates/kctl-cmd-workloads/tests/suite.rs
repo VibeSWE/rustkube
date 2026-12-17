@@ -1056,6 +1056,7 @@ async fn explain_deployment_spec_template() {
             api_version: None,
             recursive: false,
             max_depth: None,
+            output: None,
         },
         &mut out,
     )
@@ -1080,6 +1081,7 @@ async fn explain_respects_max_depth() {
             api_version: None,
             recursive: true,
             max_depth: Some(1),
+            output: None,
         },
         &mut out,
     )
@@ -1099,6 +1101,7 @@ async fn explain_respects_max_depth() {
             api_version: None,
             recursive: true,
             max_depth: Some(2),
+            output: None,
         },
         &mut out,
     )
@@ -1117,6 +1120,7 @@ async fn explain_respects_max_depth() {
             api_version: None,
             recursive: true,
             max_depth: Some(0),
+            output: None,
         },
         &mut out,
     )
@@ -1178,6 +1182,7 @@ async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
             api_version: None,
             recursive: false,
             max_depth: None,
+            output: None,
         },
         &mut out,
     )
@@ -1214,6 +1219,7 @@ async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
             api_version: None,
             recursive: false,
             max_depth: None,
+            output: None,
         },
         &mut out,
     )
@@ -1737,6 +1743,7 @@ async fn set_image_env_resources_expose_and_run() {
             protocol: None,
             service_type: Some("NodePort".to_owned()),
             service_name: Some("gen-svc".to_owned()),
+            save_config: false,
         },
         &mut out,
     )
@@ -1776,6 +1783,7 @@ async fn set_image_env_resources_expose_and_run() {
             dry_run: kctl_cmd_core::DryRunMode::None,
             namespace: None,
             command_args: vec!["echo".to_owned(), "hi".to_owned()],
+            save_config: false,
         },
         &mut out,
     )
@@ -2379,6 +2387,7 @@ async fn edit_subresource_status_hits_status_path() {
             namespace: None,
             editor: Some(vec![script.to_string_lossy().into_owned()]),
             subresource: Some("status".to_owned()),
+            save_config: false,
         },
         &mut out,
     )
@@ -3019,6 +3028,7 @@ async fn explain_handles_live_allof_fields_and_batch_cronjob() {
             api_version: None,
             recursive: false,
             max_depth: None,
+            output: None,
         },
         &mut out,
     )
@@ -3041,6 +3051,7 @@ async fn explain_handles_live_allof_fields_and_batch_cronjob() {
             api_version: None,
             recursive: false,
             max_depth: None,
+            output: None,
         },
         &mut out,
     )
@@ -3060,6 +3071,7 @@ async fn explain_handles_live_allof_fields_and_batch_cronjob() {
             api_version: None,
             recursive: false,
             max_depth: None,
+            output: None,
         },
         &mut out,
     )
@@ -3083,4 +3095,498 @@ async fn explain_handles_live_allof_fields_and_batch_cronjob() {
                 && request.uri == "/openapi/v3/apis/batch/v1"),
         "expected batch OpenAPI v3 fetch, got {requests:?}"
     );
+}
+
+#[tokio::test]
+async fn explain_accepts_plaintext_formats_and_rejects_unknown() {
+    let (_server, _mock, ctx) = harness().await;
+    let mut plaintext = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment".to_owned(),
+            api_version: None,
+            recursive: true,
+            max_depth: Some(1),
+            output: Some("plaintext".to_owned()),
+        },
+        &mut plaintext,
+    )
+    .await
+    .expect("plaintext explain");
+    let plaintext_text = String::from_utf8(plaintext).expect("utf8");
+    assert!(
+        plaintext_text.contains("KIND:     Deployment"),
+        "{plaintext_text}"
+    );
+    assert!(
+        plaintext_text.contains("spec\t<Object>"),
+        "{plaintext_text}"
+    );
+
+    let mut openapiv2 = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment".to_owned(),
+            api_version: None,
+            recursive: true,
+            max_depth: Some(1),
+            output: Some("plaintext-openapiv2".to_owned()),
+        },
+        &mut openapiv2,
+    )
+    .await
+    .expect("plaintext-openapiv2 explain");
+    let openapiv2_text = String::from_utf8(openapiv2).expect("utf8");
+    assert_eq!(plaintext_text, openapiv2_text);
+
+    let mut out = Vec::new();
+    let error = run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment".to_owned(),
+            api_version: None,
+            recursive: false,
+            max_depth: None,
+            output: Some("yaml".to_owned()),
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("unknown output format");
+    let message = error.to_string();
+    assert!(message.contains("output format"), "{message}");
+    assert!(out.is_empty(), "rejected format must not write output");
+}
+
+fn seed_rollout_daemonset(mock: &MockServer) {
+    mock.seed(
+        "apps",
+        "daemonsets",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"DaemonSet",
+          "metadata":{"name":"bind","namespace":"default","uid":"bind-uid"},
+          "spec":{"selector":{"matchLabels":{"app":"bind"}},"template":{"metadata":{"labels":{"app":"bind"}},"spec":{"containers":[{"name":"agent","image":"agent:2"}]}}}
+        }"#,
+    );
+    mock.seed(
+        "apps",
+        "controllerrevisions",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"ControllerRevision",
+          "metadata":{"name":"bind-1","namespace":"default","annotations":{"kubernetes.io/change-cause":"initial"},"ownerReferences":[{"kind":"DaemonSet","name":"bind","uid":"bind-uid"}]},
+          "revision":1,
+          "data":{"spec":{"template":{"metadata":{"labels":{"app":"bind"}},"spec":{"containers":[{"name":"agent","image":"agent:1"}]}}}}
+        }"#,
+    );
+    mock.seed(
+        "apps",
+        "controllerrevisions",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"ControllerRevision",
+          "metadata":{"name":"bind-2","namespace":"default","annotations":{"kubernetes.io/change-cause":"upgrade"},"ownerReferences":[{"kind":"DaemonSet","name":"bind","uid":"bind-uid"}]},
+          "revision":2,
+          "data":{"spec":{"template":{"metadata":{"labels":{"app":"bind"}},"spec":{"containers":[{"name":"agent","image":"agent:2"}]}}}}
+        }"#,
+    );
+}
+
+#[tokio::test]
+async fn rollout_history_and_undo_list_all_objects_and_support_dry_run() {
+    let (server, mock, ctx) = harness().await;
+    seed_rollout_daemonset(&mock);
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::History,
+            resource: "daemonset".to_owned(),
+            name: String::new(),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout history all daemonsets");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("daemonset.apps/bind"), "{text}");
+    assert!(text.contains("REVISION"), "{text}");
+    assert!(text.contains("CHANGE-CAUSE"), "{text}");
+    assert!(text.contains("initial"), "{text}");
+    assert!(text.contains("upgrade"), "{text}");
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::History,
+            resource: "daemonset".to_owned(),
+            name: String::new(),
+            revision: Some(1),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout history revision all daemonsets");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("daemonset.apps/bind with revision #1"),
+        "{text}"
+    );
+    assert!(text.contains("Pod Template:"), "{text}");
+    assert!(text.contains("agent:1"), "{text}");
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            resource: "daemonset".to_owned(),
+            name: String::new(),
+            to_revision: Some(1),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout undo client dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("rolled back (dry run)"), "{text}");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "client dry run must not PATCH"
+    );
+    let ds = mock.stored_doc("apps", "daemonsets", Some("default"), "bind");
+    let containers = jnode(&ds, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = ds.array(containers).unwrap()[0];
+    assert_eq!(jstr_pod(&ds, first, "image"), Some("agent:2"));
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            resource: "daemonset".to_owned(),
+            name: String::new(),
+            to_revision: Some(1),
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout undo server dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("rolled back (server dry run)"), "{text}");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .any(|request| request.method == Method::PATCH && request.uri.contains("dryRun=All")),
+        "server dry run must PATCH with dryRun=All"
+    );
+    let ds = mock.stored_doc("apps", "daemonsets", Some("default"), "bind");
+    let containers = jnode(&ds, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = ds.array(containers).unwrap()[0];
+    assert_eq!(jstr_pod(&ds, first, "image"), Some("agent:2"));
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            resource: "daemonset".to_owned(),
+            name: String::new(),
+            to_revision: Some(1),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout undo");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("rolled back"), "{text}");
+    let ds = mock.stored_doc("apps", "daemonsets", Some("default"), "bind");
+    let containers = jnode(&ds, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = ds.array(containers).unwrap()[0];
+    assert_eq!(jstr_pod(&ds, first, "image"), Some("agent:1"));
+}
+
+#[tokio::test]
+async fn edit_run_and_expose_save_config_stamp_last_applied_annotation() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "configmaps",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"edit-save","namespace":"default"},"data":{"key":"old"},"status":{"phase":"Running"}}"#,
+    );
+    let script = temp_path("editor-save-config.sh");
+    let script_text = "#!/bin/sh\nprintf 'apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: edit-save\\n  namespace: default\\ndata:\\n  key: new\\nstatus:\\n  phase: Running\\n' > \"$1\"\n";
+    fs::write(&script, script_text).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+    }
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "configmap".to_owned(),
+            name: "edit-save".to_owned(),
+            namespace: None,
+            editor: Some(vec![script.to_string_lossy().into_owned()]),
+            save_config: true,
+            ..EditArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit save-config");
+    let cm = mock.stored_doc("", "configmaps", Some("default"), "edit-save");
+    let annotation = jstr(
+        &cm,
+        &[
+            "metadata",
+            "annotations",
+            "kubectl.kubernetes.io/last-applied-configuration",
+        ],
+    )
+    .expect("edit last-applied annotation")
+    .to_owned();
+    let parsed =
+        parse_json(annotation.as_bytes(), ParseLimits::default()).expect("parse annotation");
+    assert_eq!(jstr(&parsed, &["data", "key"]), Some("new"));
+    assert!(jnode(&parsed, &["status"]).is_none(), "{annotation}");
+    assert!(
+        jstr(
+            &parsed,
+            &[
+                "metadata",
+                "annotations",
+                "kubectl.kubernetes.io/last-applied-configuration"
+            ]
+        )
+        .is_none(),
+        "{annotation}"
+    );
+    if let Err(_error) = fs::remove_file(&script) {}
+
+    let mut out = Vec::new();
+    run_run(
+        &ctx,
+        &RunArgs {
+            name: "save-pod".to_owned(),
+            image: "busybox:1.36".to_owned(),
+            save_config: true,
+            ..RunArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("run save-config");
+    let pod = mock.stored_doc("", "pods", Some("default"), "save-pod");
+    let annotation = jstr(
+        &pod,
+        &[
+            "metadata",
+            "annotations",
+            "kubectl.kubernetes.io/last-applied-configuration",
+        ],
+    )
+    .expect("run last-applied annotation")
+    .to_owned();
+    let parsed =
+        parse_json(annotation.as_bytes(), ParseLimits::default()).expect("parse annotation");
+    assert_eq!(jstr(&parsed, &["kind"]), Some("Pod"));
+    assert_eq!(jstr(&parsed, &["metadata", "name"]), Some("save-pod"));
+    assert!(
+        jstr(
+            &parsed,
+            &[
+                "metadata",
+                "annotations",
+                "kubectl.kubernetes.io/last-applied-configuration"
+            ]
+        )
+        .is_none(),
+        "{annotation}"
+    );
+
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"save-dep","namespace":"default"},"spec":{"selector":{"matchLabels":{"app":"save"}},"template":{"metadata":{"labels":{"app":"save"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}}}}"#,
+    );
+    let mut out = Vec::new();
+    run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "deployment".to_owned(),
+            name: "save-dep".to_owned(),
+            port: 80,
+            service_name: Some("save-svc".to_owned()),
+            save_config: true,
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("expose save-config");
+    let svc = mock.stored_doc("", "services", Some("default"), "save-svc");
+    let annotation = jstr(
+        &svc,
+        &[
+            "metadata",
+            "annotations",
+            "kubectl.kubernetes.io/last-applied-configuration",
+        ],
+    )
+    .expect("expose last-applied annotation")
+    .to_owned();
+    let parsed =
+        parse_json(annotation.as_bytes(), ParseLimits::default()).expect("parse annotation");
+    assert_eq!(jstr(&parsed, &["kind"]), Some("Service"));
+    assert_eq!(jstr(&parsed, &["metadata", "name"]), Some("save-svc"));
+    assert!(
+        jstr(
+            &parsed,
+            &[
+                "metadata",
+                "annotations",
+                "kubectl.kubernetes.io/last-applied-configuration"
+            ]
+        )
+        .is_none(),
+        "{annotation}"
+    );
+}
+
+#[tokio::test]
+async fn set_subject_dry_run_client_and_server() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"rb","namespace":"default"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"alice"}]}"#,
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Subject {
+                subjects: vec!["user=bob".to_owned()],
+            }),
+            resource: "rolebinding".to_owned(),
+            name: "rb".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set subject client dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("subject updated (dry run)"), "{text}");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "client dry run must not PATCH"
+    );
+    let rb = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        "rb",
+    );
+    let subjects = jnode(&rb, &["subjects"]).unwrap();
+    assert_eq!(
+        jstr_pod(&rb, rb.array(subjects).unwrap()[0], "name"),
+        Some("alice")
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Subject {
+                subjects: vec!["user=bob".to_owned()],
+            }),
+            resource: "rolebinding".to_owned(),
+            name: "rb".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set subject server dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("subject updated (server dry run)"), "{text}");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .any(|request| request.method == Method::PATCH && request.uri.contains("dryRun=All")),
+        "server dry run must PATCH with dryRun=All"
+    );
+    let rb = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        "rb",
+    );
+    let subjects = jnode(&rb, &["subjects"]).unwrap();
+    assert_eq!(
+        jstr_pod(&rb, rb.array(subjects).unwrap()[0], "name"),
+        Some("alice")
+    );
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Subject {
+                subjects: vec!["user=bob".to_owned()],
+            }),
+            resource: "rolebinding".to_owned(),
+            name: "rb".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set subject");
+    let rb = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        "rb",
+    );
+    let subjects = jnode(&rb, &["subjects"]).unwrap();
+    let items = rb.array(subjects).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(jstr_pod(&rb, items[0], "name"), Some("bob"));
 }

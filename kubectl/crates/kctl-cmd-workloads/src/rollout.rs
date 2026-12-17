@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use kctl_client::{ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
+use kctl_cmd_core::manifest::DryRunMode;
 use kctl_dyndoc::DynDoc;
 use kctl_wire::MIME_JSON;
 
@@ -54,9 +55,14 @@ pub struct RolloutArgs {
     pub to_revision: Option<i64>,
     /// Optional revision whose pod template details are shown by `rollout history`.
     pub revision: Option<u64>,
+    /// Dry-run execution mode.
+    pub dry_run: DryRunMode,
 }
 
 /// Executes a `rollout` subcommand.
+///
+/// When `name` is omitted, the action runs against every object of `resource` in the
+/// target namespace (or cluster scope).
 ///
 /// # Errors
 /// Returns a command error for argument, API, decode, timeout, or output failures.
@@ -66,7 +72,7 @@ pub async fn run_rollout(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    if args.resource.is_empty() || args.name.is_empty() {
+    if args.resource.trim().is_empty() {
         return Err(usage_error(
             "rollout requires a resource type and object name",
         ));
@@ -74,6 +80,45 @@ pub async fn run_rollout(
     let resource = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
     let gvr = resource.gvr();
+    let names: Vec<String> = if args.name.trim().is_empty() {
+        let options = ListOptions {
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        let docs = client
+            .list_all_pages(&gvr, namespace.as_deref(), &options)
+            .await?;
+        let mut names: Vec<String> = docs
+            .iter()
+            .filter_map(|doc| path_str(doc, &["metadata", "name"]).map(str::to_owned))
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    } else {
+        vec![args.name.clone()]
+    };
+    for name in names {
+        let target = RolloutArgs {
+            name,
+            ..args.clone()
+        };
+        run_rollout_one(ctx, client, &resource, namespace.as_deref(), &target, out).await?;
+    }
+    Ok(())
+}
+
+async fn run_rollout_one(
+    ctx: &CommandContext,
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    args: &RolloutArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let gvr = resource.gvr();
+    let name = args.name.as_str();
     match args.action {
         RolloutAction::Restart => {
             let patch = j_doc(&J::obj(vec![(
@@ -92,19 +137,26 @@ pub async fn run_rollout(
                     )]),
                 )]),
             )]))?;
-            patch_object(
-                client,
-                &gvr,
-                namespace.as_deref(),
-                &args.name,
-                &patch,
-                PatchType::Merge,
-                None,
-            )
-            .await?;
+            if args.dry_run != DryRunMode::Client {
+                patch_object(
+                    client,
+                    &gvr,
+                    namespace,
+                    name,
+                    &patch,
+                    PatchType::Merge,
+                    args.dry_run.api_value(),
+                )
+                .await?;
+            }
             write_line(
                 out,
-                &format!("{}/{} restarted", singular(&resource), args.name),
+                &format!(
+                    "{}/{} restarted{}",
+                    singular(resource),
+                    name,
+                    args.dry_run.status_suffix()
+                ),
             )
         }
         RolloutAction::Pause | RolloutAction::Resume => {
@@ -113,56 +165,57 @@ pub async fn run_rollout(
                 "spec",
                 J::obj(vec![("paused", J::b(paused))]),
             )]))?;
-            patch_object(
-                client,
-                &gvr,
-                namespace.as_deref(),
-                &args.name,
-                &patch,
-                PatchType::Merge,
-                None,
-            )
-            .await?;
+            if args.dry_run != DryRunMode::Client {
+                patch_object(
+                    client,
+                    &gvr,
+                    namespace,
+                    name,
+                    &patch,
+                    PatchType::Merge,
+                    args.dry_run.api_value(),
+                )
+                .await?;
+            }
             let verb = if paused { "paused" } else { "resumed" };
             write_line(
                 out,
-                &format!("{}/{} {verb}", singular(&resource), args.name),
+                &format!(
+                    "{}/{} {verb}{}",
+                    singular(resource),
+                    name,
+                    args.dry_run.status_suffix()
+                ),
             )
         }
         RolloutAction::Status => {
             let timeout = args.timeout.unwrap_or_else(|| Duration::from_secs(60));
-            wait_for_rollout(
-                client,
-                &resource,
-                namespace.as_deref(),
-                &args.name,
-                timeout,
-                out,
-            )
-            .await
+            wait_for_rollout(client, resource, namespace, name, timeout, out).await
         }
         RolloutAction::History => {
             if let Some(revision) = args.revision {
                 return print_revision_detail(
-                    ctx,
-                    client,
-                    &resource,
-                    namespace.as_deref(),
-                    &args.name,
-                    revision,
-                    out,
+                    ctx, client, resource, namespace, name, revision, out,
                 )
                 .await;
             }
-            let rows =
-                history_rows(ctx, client, &resource, namespace.as_deref(), &args.name).await?;
+            let rows = history_rows(ctx, client, resource, namespace, name).await?;
+            write_line(
+                out,
+                &format!("{}/{}", qualified_resource_name(resource), name),
+            )?;
             write_table(out, &["REVISION", "CHANGE-CAUSE"], &rows, 0)
         }
         RolloutAction::Undo => {
-            undo_rollout(ctx, client, &resource, namespace.as_deref(), args).await?;
+            undo_rollout(ctx, client, resource, namespace, args).await?;
             write_line(
                 out,
-                &format!("{}/{} rolled back", singular(&resource), args.name),
+                &format!(
+                    "{}/{} rolled back{}",
+                    singular(resource),
+                    name,
+                    args.dry_run.status_suffix()
+                ),
             )
         }
     }
@@ -530,7 +583,10 @@ async fn undo_rollout(
     namespace: Option<&str>,
     args: &RolloutArgs,
 ) -> Result<(), CmdError> {
-    if resource.kind != "Deployment" && resource.kind != "StatefulSet" {
+    if resource.kind != "Deployment"
+        && resource.kind != "StatefulSet"
+        && resource.kind != "DaemonSet"
+    {
         return Err(usage_error(format!(
             "rollout undo is not supported for resource kind {}",
             resource.kind
@@ -565,6 +621,9 @@ async fn undo_rollout(
         "spec",
         J::obj(vec![("template", template)]),
     )]))?;
+    if args.dry_run == DryRunMode::Client {
+        return Ok(());
+    }
     patch_object(
         client,
         &resource.gvr(),
@@ -572,7 +631,7 @@ async fn undo_rollout(
         &args.name,
         &patch,
         PatchType::Merge,
-        None,
+        args.dry_run.api_value(),
     )
     .await
 }

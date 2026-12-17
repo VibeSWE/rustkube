@@ -73,6 +73,8 @@ impl DebugProfile {
 pub struct DebugArgs {
     /// Target pod (`pod/<name>` or bare pod) or node (`node/<name>`).
     pub target: String,
+    /// Path to a local JSON/YAML pod manifest (`-f`).
+    pub filename: Option<PathBuf>,
     /// Explicit namespace override.
     pub namespace: Option<String>,
     /// Debug container image (`--image`).
@@ -125,6 +127,7 @@ impl Default for DebugArgs {
     fn default() -> Self {
         Self {
             target: String::new(),
+            filename: None,
             namespace: None,
             image: None,
             target_container: None,
@@ -168,10 +171,6 @@ pub async fn run_debug(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    let target = args.target.trim();
-    if target.is_empty() {
-        return Err(cmd_error("debug target must not be empty"));
-    }
     let profile = match args.profile.as_deref() {
         Some(raw) => DebugProfile::parse(raw)?,
         None => DebugProfile::default(),
@@ -196,6 +195,62 @@ pub async fn run_debug(
         if !args.set_image.is_empty() {
             return Err(cmd_error("--set-image may only be used with --copy-to."));
         }
+    }
+    if let Some(path) = args.filename.as_deref() {
+        if !copy_to_requested {
+            return Err(cmd_error("debug with -f/--filename requires --copy-to."));
+        }
+        let docs = kctl_cmd_core::manifest::collect_source_docs(Some(path), false, None, None)?;
+        let source = docs.into_iter().next().ok_or_else(|| {
+            cmd_error(format!(
+                "debug manifest {} did not contain a pod document",
+                path.display()
+            ))
+        })?;
+        let meta = source.get_field(source.root(), "metadata");
+        let source_name = meta
+            .and_then(|id| source.get_field(id, "name"))
+            .and_then(|id| source.as_str(id))
+            .map_or("", str::trim);
+        let copy_to = args
+            .copy_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+        let source_name = if source_name.is_empty() {
+            copy_to
+        } else {
+            source_name
+        };
+        let namespace = if let Some(ns) = args.namespace.as_deref() {
+            ctx.effective_namespace(Some(ns))
+        } else {
+            let manifest_ns = meta
+                .and_then(|id| source.get_field(id, "namespace"))
+                .and_then(|id| source.as_str(id))
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match manifest_ns {
+                Some(ns) => ns.to_owned(),
+                None => ctx.effective_namespace(None),
+            }
+        };
+        return debug_pod_copy_from_source(
+            client,
+            args,
+            &namespace,
+            source_name,
+            &source,
+            copy_to,
+            &spec,
+            out,
+        )
+        .await;
+    }
+    let target = args.target.trim();
+    if target.is_empty() {
+        return Err(cmd_error("debug target must not be empty"));
     }
     if let Some(node) = target.strip_prefix("node/") {
         let node = node.trim();
@@ -311,37 +366,69 @@ async fn debug_pod_copy(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let source = get_json(client, &Gvr::core("pods"), namespace, pod).await?;
+    debug_pod_copy_from_source(client, args, namespace, pod, &source, copy_to, spec, out).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn debug_pod_copy_from_source(
+    client: &kctl_client::KubeClient,
+    args: &DebugArgs,
+    namespace: &str,
+    pod: &str,
+    source: &DynDoc,
+    copy_to: &str,
+    spec: &DebugProfileSpec<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
     let set_images = parse_set_images(&args.set_image)?;
     let requested_image = args
         .image
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let container_name = debug_container_name(args);
+    let image = debug_image(args);
+    let built_container = build_container_doc(args, container_name, image, false, true, spec)?;
+    let explicit_container = args
+        .container
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some();
+    let container_patch = if explicit_container {
+        let mut remove: Vec<&str> = Vec::new();
+        let mut nulls: Vec<&str> = Vec::new();
+        if requested_image.is_none() {
+            remove.push("image");
+        }
+        if !args.command.is_empty() {
+            nulls.push("args");
+        }
+        if remove.is_empty() && nulls.is_empty() {
+            Some(copy_node_doc(&built_container, built_container.root()))
+        } else {
+            Some(patch_with_field_changes(&built_container, &remove, &nulls)?)
+        }
+    } else {
+        None
+    };
     let debug_container = if requested_image.is_none() && !set_images.is_empty() {
         None
     } else {
-        let container_name = debug_container_name(args);
-        let image = debug_image(args);
-        Some(build_container_doc(
-            args,
-            container_name,
-            image,
-            false,
-            true,
-            spec,
-        )?)
+        Some(built_container)
     };
-    warn_if_non_root_pod(&source, spec.profile, debug_container.as_ref());
+    warn_if_non_root_pod(source, spec.profile, debug_container.as_ref());
     let request = CopyPodRequest {
         copy_to,
         debug_container: debug_container.as_ref(),
+        container_patch: container_patch.as_ref(),
         same_node: args.same_node,
         share_processes: args.share_processes,
         set_images: &set_images,
         profile: spec.profile,
         args,
     };
-    let copied = build_copied_pod(&source, &request)?;
+    let copied = build_copied_pod(source, &request)?;
     let body = kctl_cmd_core::manifest::doc_to_json_bytes(&copied)?;
     let options = CreateOptions {
         content_type: Some(MIME_JSON.to_owned()),
@@ -352,7 +439,7 @@ async fn debug_pod_copy(
         .create(&Gvr::core("pods"), Some(namespace), &body, &options)
         .await?;
     let _status = response.status;
-    if args.replace {
+    if args.replace && !pod.is_empty() {
         let delete_options = DeleteOptions {
             grace_period_seconds: Some(0),
             ..DeleteOptions::default()
@@ -721,6 +808,7 @@ fn build_node_debug_pod_doc(
 struct CopyPodRequest<'a> {
     copy_to: &'a str,
     debug_container: Option<&'a DynDoc>,
+    container_patch: Option<&'a DynDoc>,
     same_node: bool,
     share_processes: bool,
     set_images: &'a [(String, String)],
@@ -867,22 +955,50 @@ fn build_copy_spec(
                 "containers" => {
                     saw_containers = true;
                     let mut items: Vec<NodeId> = Vec::new();
+                    let mut replaced_in_place = false;
+                    let requested_existing = request
+                        .args
+                        .container
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
                     if let Some(existing) = source.array(entry.val) {
                         for &item in existing {
-                            let image_override = container_name(source, item)
-                                .and_then(|name| image_override_for(name, request.set_images));
-                            let copied = copy_container_for_copy(
-                                builder,
-                                source,
-                                item,
-                                image_override,
-                                request,
-                            )?;
-                            items.push(copied);
+                            let name = container_name(source, item);
+                            let image_override =
+                                name.and_then(|name| image_override_for(name, request.set_images));
+                            let matches_existing = !replaced_in_place
+                                && requested_existing.is_some()
+                                && requested_existing == name
+                                && request.container_patch.is_some();
+                            if matches_existing {
+                                let copied =
+                                    copied_container_doc(source, item, image_override, request)?;
+                                let patched = if let Some(patch) = request.container_patch {
+                                    merge_docs(&copied, patch)?
+                                } else {
+                                    copied
+                                };
+                                items.push(builder.copy_subtree(&patched, patched.root()));
+                                replaced_in_place = true;
+                            } else {
+                                let copied = copy_container_for_copy(
+                                    builder,
+                                    source,
+                                    item,
+                                    image_override,
+                                    request,
+                                )?;
+                                items.push(copied);
+                            }
                         }
                     }
-                    if let Some(debug_container) = request.debug_container {
-                        items.push(builder.copy_subtree(debug_container, debug_container.root()));
+                    if !replaced_in_place {
+                        if let Some(debug_container) = request.debug_container {
+                            items.push(
+                                builder.copy_subtree(debug_container, debug_container.root()),
+                            );
+                        }
                     }
                     let containers = builder.push_array(&items);
                     entries.push((key, containers));
@@ -973,6 +1089,50 @@ fn copy_container_for_copy(
         }
     }
     builder.push_object(&out_entries).map_err(CmdError::from)
+}
+
+fn copied_container_doc(
+    source: &DynDoc,
+    container_id: NodeId,
+    image_override: Option<&str>,
+    request: &CopyPodRequest<'_>,
+) -> Result<DynDoc, CmdError> {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let copied =
+            copy_container_for_copy(&mut builder, source, container_id, image_override, request)?;
+        builder.set_root(copied);
+    }
+    Ok(out)
+}
+
+fn patch_with_field_changes(
+    doc: &DynDoc,
+    remove: &[&str],
+    nulls: &[&str],
+) -> Result<DynDoc, CmdError> {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let mut entries: Vec<(&str, NodeId)> = Vec::new();
+        if let Some(obj) = doc.object(doc.root()) {
+            for entry in obj {
+                let key = doc.entry_key(entry);
+                if remove.contains(&key) || nulls.contains(&key) {
+                    continue;
+                }
+                entries.push((key, builder.copy_subtree(doc, entry.val)));
+            }
+        }
+        for &field in nulls {
+            let null_id = builder.push_null();
+            entries.push((field, null_id));
+        }
+        let root = builder.push_object(&entries)?;
+        builder.set_root(root);
+    }
+    Ok(out)
 }
 
 fn copy_node_doc(src: &DynDoc, id: NodeId) -> DynDoc {

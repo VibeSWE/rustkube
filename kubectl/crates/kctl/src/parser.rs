@@ -1087,7 +1087,8 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
             continue;
         }
         if arg == "--" {
@@ -1196,7 +1197,8 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
             continue;
         }
         if arg.starts_with('-') {
@@ -1252,7 +1254,8 @@ fn parse_patch(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--validate") {
@@ -1491,13 +1494,28 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.record = take_bool(&mut idx, inline, "--record")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--raw") {
+            let value = take_value(rest, &mut idx, inline, "--raw")?;
+            args.raw = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--non-resource-url") {
+            let value = take_value(rest, &mut idx, inline, "--non-resource-url")?;
+            args.non_resource_urls.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--aggregation-rule") {
+            let value = take_value(rest, &mut idx, inline, "--aggregation-rule")?;
+            args.aggregation_rule.push(value.to_owned());
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `create`")));
         }
         positionals.push(arg);
         idx += 1;
     }
-    if args.filename.is_none() {
+    if args.filename.is_none() && args.raw.is_none() {
         if let Some(&generator_raw) = positionals.first() {
             let lowered = generator_raw.to_ascii_lowercase();
             if !crate::plugin::is_builtin_subcommand("create", &lowered) {
@@ -1599,7 +1617,8 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--validate") {
@@ -1609,6 +1628,11 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
         }
         if let Some(inline) = match_long(arg, "--record") {
             args.record = take_bool(&mut idx, inline, "--record")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--raw") {
+            let value = take_value(rest, &mut idx, inline, "--raw")?;
+            args.raw = Some(value.to_owned());
             continue;
         }
         return Err(err_cold(
@@ -1755,7 +1779,8 @@ fn parse_meta(
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
             continue;
         }
         if arg.starts_with('-') {
@@ -2330,6 +2355,11 @@ fn parse_explain(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             };
             continue;
         }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `explain`")));
         }
@@ -2401,15 +2431,26 @@ fn parse_rollout(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             args.revision = Some(parse_u64_flag(value, "--revision")?);
             continue;
         }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `rollout`")));
         }
         positionals.push(arg);
         idx += 1;
     }
-    let (resource, name) = parse_type_name(&positionals, "rollout")?;
-    args.resource = resource;
-    args.name = name;
+    if positionals.len() == 1 && !positionals.first().is_some_and(|p| p.contains('/')) {
+        if let Some(&resource) = positionals.first() {
+            resource.clone_into(&mut args.resource);
+            args.name.clear();
+        }
+    } else {
+        let (resource, name) = parse_type_name(&positionals, "rollout")?;
+        args.resource = resource;
+        args.name = name;
+    }
     Ok(InvocationKind::Rollout {
         flags: globals,
         args,
@@ -2600,6 +2641,25 @@ fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             }
             continue;
         }
+        if let Some(inline) = match_long(arg, "--user") {
+            let value = take_value(rest, &mut idx, inline, "--user")?;
+            subjects.push(format!("user={value}"));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--group") {
+            let value = take_value(rest, &mut idx, inline, "--group")?;
+            subjects.push(format!("group={value}"));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--serviceaccount") {
+            let value = take_value(rest, &mut idx, inline, "--serviceaccount")?;
+            subjects.push(format!("serviceaccount={value}"));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(
                 2,
@@ -2704,6 +2764,10 @@ fn parse_expose(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.service_type = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--save-config") {
+            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `expose`")));
         }
@@ -2770,6 +2834,10 @@ fn parse_run(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         }
         if let Some(inline) = match_long(arg, "--dry-run") {
             args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--save-config") {
+            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
             continue;
         }
         if arg.starts_with('-') {
@@ -3331,6 +3399,10 @@ fn parse_edit(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
             args.editor = Some(vec![value.to_owned()]);
             continue;
         }
+        if let Some(inline) = match_long(arg, "--save-config") {
+            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `edit`")));
         }
@@ -3881,6 +3953,12 @@ fn parse_debug(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
             args.replace = take_bool(&mut idx, inline, "--replace")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
         if try_parse_debug_keep_flag(arg, &mut idx, &mut args)? {
             continue;
         }
@@ -3890,12 +3968,13 @@ fn parse_debug(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         positionals.push(arg);
         idx += 1;
     }
-    let Some(&target) = positionals.first() else {
+    if let Some(&target) = positionals.first() {
+        target.clone_into(&mut args.target);
+        for &extra in positionals.iter().skip(1) {
+            command_args.push(extra.to_owned());
+        }
+    } else if args.filename.is_none() {
         return Err(err_cold(2, "debug requires a pod or node target"));
-    };
-    target.clone_into(&mut args.target);
-    for &extra in positionals.iter().skip(1) {
-        command_args.push(extra.to_owned());
     }
     args.command = command_args;
     Ok(InvocationKind::Debug {

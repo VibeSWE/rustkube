@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use kctl_client::{DeleteOptions, GetOptions, KubeClient, ListOptions};
 use kctl_discovery::ApiResource;
+use kctl_dyndoc::DynDoc;
+use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
@@ -13,6 +15,7 @@ use crate::manifest::{
     qualified_singular_name, require_doc_name, resolve_doc_resource_async, singular_name,
     write_status_line,
 };
+use crate::output::{OutputFormat, render_doc_output};
 
 /// Arguments for the `delete` command.
 #[derive(Clone, Debug)]
@@ -54,6 +57,8 @@ pub struct DeleteArgs {
     pub timeout: Option<String>,
     /// When `true` (upstream default), wait for deleted objects to be gone before returning.
     pub wait: bool,
+    /// Output format override (`-o`/`--output`).
+    pub output: Option<String>,
 }
 
 impl Default for DeleteArgs {
@@ -77,6 +82,7 @@ impl Default for DeleteArgs {
             all_namespaces: false,
             timeout: None,
             wait: true,
+            output: None,
         }
     }
 }
@@ -124,10 +130,15 @@ pub async fn run_delete(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
+    };
     let mut delete_options = DeleteOptions {
         dry_run: args.dry_run.api_value().map(str::to_owned),
         grace_period_seconds: args.grace_period.or_else(|| args.force.then_some(0)),
         propagation_policy: parse_cascade(args.cascade.as_deref())?,
+        accept: output_format.is_some().then(|| MIME_JSON.to_owned()),
         ..DeleteOptions::default()
     };
     if let Some(raw_timeout) = args.timeout.as_deref() {
@@ -162,6 +173,7 @@ pub async fn run_delete(
                 namespace.as_deref(),
                 &name,
                 &delete_options,
+                output_format.as_ref(),
                 args,
                 out,
             )
@@ -198,6 +210,7 @@ pub async fn run_delete(
                         any_names,
                         args,
                         &delete_options,
+                        output_format.as_ref(),
                         out,
                     )
                     .await?;
@@ -217,6 +230,7 @@ pub async fn run_delete(
                             any_names,
                             args,
                             &delete_options,
+                            output_format.as_ref(),
                             out,
                         )
                         .await?;
@@ -237,6 +251,7 @@ async fn delete_resource(
     any_names: bool,
     args: &DeleteArgs,
     delete_options: &DeleteOptions,
+    output_format: Option<&OutputFormat>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let namespace = if resource.is_namespaced() {
@@ -256,6 +271,7 @@ async fn delete_resource(
             namespace.as_deref(),
             &name,
             delete_options,
+            output_format,
             args,
             out,
         )
@@ -270,6 +286,7 @@ async fn delete_resource(
                 namespace.as_deref(),
                 name,
                 delete_options,
+                output_format,
                 args,
                 out,
             )
@@ -301,6 +318,7 @@ async fn delete_resource(
             namespace.as_deref(),
             name,
             delete_options,
+            output_format,
             args,
             out,
         )
@@ -317,6 +335,7 @@ async fn delete_one(
     namespace: Option<&str>,
     name: &str,
     delete_options: &DeleteOptions,
+    output_format: Option<&OutputFormat>,
     args: &DeleteArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
@@ -326,12 +345,17 @@ async fn delete_one(
         );
     }
     let suffix = args.dry_run.status_suffix();
+    let mut rendered_doc: Option<DynDoc> = None;
     if args.dry_run != DryRunMode::Client {
         match client
             .delete(&resource.gvr(), namespace, name, delete_options)
             .await
         {
-            Ok(_response) => {}
+            Ok(response) => {
+                if output_format.is_some() && !response.body().is_empty() {
+                    rendered_doc = Some(response.json_doc()?);
+                }
+            }
             Err(error)
                 if args.ignore_not_found
                     && error.kind() == kctl_client::ClientErrorKind::NotFound =>
@@ -357,6 +381,37 @@ async fn delete_one(
             };
             wait_until_deleted(client, resource, namespace, name, max_wait).await?;
         }
+    } else if output_format.is_some() {
+        let get_options = GetOptions {
+            accept: Some(MIME_JSON.to_owned()),
+            ..GetOptions::default()
+        };
+        match client
+            .get(&resource.gvr(), namespace, name, &get_options)
+            .await
+        {
+            Ok(response) => {
+                rendered_doc = Some(response.json_doc()?);
+            }
+            Err(error)
+                if args.ignore_not_found
+                    && error.kind() == kctl_client::ClientErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(CmdError::from(error)),
+        }
+    }
+    if let Some(format) = output_format {
+        if let Some(doc) = rendered_doc {
+            render_doc_output(
+                &doc,
+                &qualified_singular_name(resource),
+                format.clone(),
+                out,
+            )?;
+        }
+        return Ok(());
     }
     let line = format!(
         "{} \"{name}\" deleted{suffix}",

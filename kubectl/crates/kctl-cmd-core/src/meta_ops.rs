@@ -3,13 +3,16 @@
 use kctl_client::{GetOptions, KubeClient, PatchOptions, PatchType};
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, NodeId};
+use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, doc_annotation, doc_labels, doc_to_json_bytes, singular_name, write_status_line,
+    DryRunMode, doc_annotation, doc_labels, doc_to_json_bytes, qualified_singular_name,
+    singular_name, write_status_line,
 };
+use crate::output::{OutputFormat, render_doc_output};
 
 /// Arguments shared by `label` and `annotate`.
 #[derive(Clone, Debug, Default)]
@@ -26,6 +29,8 @@ pub struct MetaArgs {
     pub namespace: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Output format override (`-o`/`--output`).
+    pub output: Option<String>,
 }
 
 /// Alias for [`MetaArgs`] used by `label`.
@@ -102,6 +107,10 @@ async fn run_meta_op(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
+    };
     if args.resource.is_empty() || args.names.is_empty() {
         return Err(err_cold(
             CmdErrorKind::Usage,
@@ -117,6 +126,7 @@ async fn run_meta_op(
     } else {
         None
     };
+    let resource_name = qualified_singular_name(&resource);
     for name in &args.names {
         if !args.overwrite {
             check_conflicts(
@@ -129,6 +139,7 @@ async fn run_meta_op(
             )
             .await?;
         }
+        let mut rendered_doc: Option<DynDoc> = None;
         if args.dry_run != DryRunMode::Client {
             let options = PatchOptions {
                 patch_type: PatchType::Merge,
@@ -136,9 +147,28 @@ async fn run_meta_op(
                 accept: Some(MIME_JSON.to_owned()),
                 ..PatchOptions::default()
             };
-            let _response = client
+            let response = client
                 .patch(&resource.gvr(), namespace.as_deref(), name, &body, &options)
                 .await?;
+            if output_format.is_some() {
+                rendered_doc = Some(response.json_doc()?);
+            }
+        } else if output_format.is_some() {
+            let options = GetOptions {
+                accept: Some(MIME_JSON.to_owned()),
+                ..GetOptions::default()
+            };
+            let response = client
+                .get(&resource.gvr(), namespace.as_deref(), name, &options)
+                .await?;
+            let live = response.json_doc()?;
+            rendered_doc = Some(apply_merge_patch(&live, &patch_doc)?);
+        }
+        if let Some(format) = output_format.clone() {
+            if let Some(doc) = rendered_doc {
+                render_doc_output(&doc, &resource_name, format, out)?;
+            }
+            continue;
         }
         let line = format!(
             "{}/{name} {verb}{}",

@@ -10,6 +10,7 @@
     clippy::items_after_statements,
     clippy::needless_pass_by_value,
     clippy::uninlined_format_args,
+    clippy::large_futures,
     clippy::large_stack_arrays
 )]
 
@@ -2176,7 +2177,7 @@ async fn patch_label_annotate_create_replace_delete_and_wait() {
     .await
     .expect("wait delete");
     assert!(env.server.stored_json("pods", "pod-a").is_none());
-    assert_eq!(text_of(&delete_wait_out), "pod/pod-a deleted\n");
+    assert_eq!(text_of(&delete_wait_out), "pod/pod-a condition met\n");
 
     // create generators: namespace, configmap, secret
     let mut ns_out = Vec::new();
@@ -3086,6 +3087,8 @@ async fn create_imperative_generators_and_dry_run_modes() {
                 verbs: vec!["get".to_owned()],
                 resources: vec!["nodes".to_owned()],
                 resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+                aggregation_rule: Vec::new(),
             }),
             ..CreateArgs::default()
         },
@@ -4458,7 +4461,7 @@ async fn wait_prints_status_lines_create_delete_and_filtered_jsonpath() {
     )
     .await
     .expect("wait delete");
-    assert_eq!(text_of(&delete_out), "pod/web deleted\n");
+    assert_eq!(text_of(&delete_out), "pod/web condition met\n");
     assert!(env.server.stored_json("pods", "web").is_none());
 }
 
@@ -5386,6 +5389,305 @@ async fn delete_cluster_scoped_resource_prints_qualified_name() {
             .stored_json("clusterroles", "pod-admin")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn create_and_replace_raw_forward_body_and_verbatim_response() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("raw");
+    let create_file = tmp.path().join("configmap.yaml");
+    fs::write(
+        &create_file,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: tester-update-cm\ndata:\n  key1: config1\n",
+    )
+    .expect("write create raw input");
+    env.server.clear_log();
+    let mut create_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            raw: Some("/api/v1/namespaces/default/configmaps".to_owned()),
+            filename: Some(create_file),
+            ..CreateArgs::default()
+        },
+        &mut create_out,
+    )
+    .await
+    .expect("create --raw");
+    let created =
+        parse_json(&create_out, ParseLimits::default()).expect("parse raw create response");
+    assert_eq!(str_at(&created, &["kind"]).as_deref(), Some("ConfigMap"));
+    assert_eq!(
+        str_at(&created, &["metadata", "name"]).as_deref(),
+        Some("tester-update-cm")
+    );
+    assert!(
+        env.server
+            .stored_json("configmaps", "tester-update-cm")
+            .is_some()
+    );
+    assert!(env.server.request_log().iter().any(|(method, target)| {
+        method == "POST" && target == "/api/v1/namespaces/default/configmaps"
+    }));
+
+    let replace_file = tmp.path().join("configmap-update.json");
+    fs::write(
+        &replace_file,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"tester-update-cm","namespace":"default"},"data":{"key1":"config2"}}"#,
+    )
+    .expect("write replace raw input");
+    env.server.clear_log();
+    let mut replace_out = Vec::new();
+    run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            raw: Some("/api/v1/namespaces/default/configmaps/tester-update-cm".to_owned()),
+            filename: Some(replace_file),
+            ..ReplaceArgs::default()
+        },
+        &mut replace_out,
+    )
+    .await
+    .expect("replace --raw");
+    let replaced =
+        parse_json(&replace_out, ParseLimits::default()).expect("parse raw replace response");
+    assert_eq!(
+        str_at(&replaced, &["data", "key1"]).as_deref(),
+        Some("config2")
+    );
+    let stored = stored_doc(&env.server, "configmaps", "tester-update-cm");
+    assert_eq!(
+        str_at(&stored, &["data", "key1"]).as_deref(),
+        Some("config2")
+    );
+    assert!(env.server.request_log().iter().any(|(method, target)| {
+        method == "PUT" && target == "/api/v1/namespaces/default/configmaps/tester-update-cm"
+    }));
+
+    let bad_path = run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            raw: Some("api/v1/namespaces/default/configmaps/tester-update-cm".to_owned()),
+            filename: None,
+            ..ReplaceArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("raw path without leading slash");
+    assert_eq!(bad_path.kind(), CmdErrorKind::Usage);
+    let missing_file = run_create(
+        &env.ctx,
+        &CreateArgs {
+            raw: Some("/api/v1/namespaces/default/configmaps".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("raw without filename");
+    assert_eq!(missing_file.kind(), CmdErrorKind::Usage);
+}
+
+#[tokio::test]
+async fn create_clusterrole_supports_non_resource_urls_and_aggregation_rule() {
+    let env = setup_env().await;
+    let mut url_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("clusterrole".to_owned()),
+            name: Some("url-reader".to_owned()),
+            verbs: vec!["get".to_owned()],
+            non_resource_urls: vec!["/logs/*".to_owned(), "/healthz/*".to_owned()],
+            ..CreateArgs::default()
+        },
+        &mut url_out,
+    )
+    .await
+    .expect("create clusterrole --non-resource-url");
+    let url_role = stored_doc(&env.server, "clusterroles", "url-reader");
+    let rules = array_at(&url_role, &["rules"]);
+    assert_eq!(rules.len(), 1);
+    let rule = rules[0];
+    assert_eq!(
+        render_node(&url_role, node_at(&url_role, rule, &["verbs"])),
+        r#"["get"]"#
+    );
+    assert_eq!(
+        render_node(&url_role, node_at(&url_role, rule, &["nonResourceURLs"])),
+        r#"["/logs/*","/healthz/*"]"#
+    );
+
+    let mut aggregation_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("clusterrole".to_owned()),
+            name: Some("aggregation-reader".to_owned()),
+            aggregation_rule: vec!["foo1=foo2,foo3=foo4".to_owned()],
+            ..CreateArgs::default()
+        },
+        &mut aggregation_out,
+    )
+    .await
+    .expect("create clusterrole --aggregation-rule");
+    let aggregation_role = stored_doc(&env.server, "clusterroles", "aggregation-reader");
+    let selectors = array_at(
+        &aggregation_role,
+        &["aggregationRule", "clusterRoleSelectors"],
+    );
+    assert_eq!(selectors.len(), 1);
+    let labels = node_at(&aggregation_role, selectors[0], &["matchLabels"]);
+    assert_eq!(
+        aggregation_role
+            .get_field(labels, "foo1")
+            .and_then(|id| aggregation_role.as_str(id)),
+        Some("foo2")
+    );
+    assert_eq!(
+        aggregation_role
+            .get_field(labels, "foo3")
+            .and_then(|id| aggregation_role.as_str(id)),
+        Some("foo4")
+    );
+}
+
+#[tokio::test]
+async fn get_empty_list_prints_no_header_and_supports_json() {
+    let env = setup_env().await;
+    env.server.enable_foo_discovery();
+    let mut table_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["foos".to_owned()],
+            ..GetArgs::default()
+        },
+        &mut table_out,
+    )
+    .await
+    .expect("get empty foos list");
+    assert!(
+        table_out.is_empty(),
+        "empty table list must not print headers: {:?}",
+        text_of(&table_out)
+    );
+
+    let mut json_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["foos".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Json,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut json_out,
+    )
+    .await
+    .expect("get empty foos json");
+    let json_doc = parse_json(&json_out, ParseLimits::default()).expect("parse empty json list");
+    assert_eq!(str_at(&json_doc, &["kind"]).as_deref(), Some("List"));
+    assert_eq!(array_at(&json_doc, &["items"]).len(), 0);
+}
+
+#[tokio::test]
+async fn patch_replace_and_apply_render_json_output() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cfg-patch-output",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cfg-patch-output","namespace":"default"},"data":{"A":"old"}}"#,
+    );
+    let mut patch_out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "configmap".to_owned(),
+            name: "cfg-patch-output".to_owned(),
+            patch_type: PatchKind::Merge,
+            patch: Some(r#"{"data":{"A":"patched"}}"#.to_owned()),
+            output: Some("json".to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut patch_out,
+    )
+    .await
+    .expect("patch -o json");
+    let patched = parse_json(&patch_out, ParseLimits::default()).expect("parse patch json output");
+    assert_eq!(str_at(&patched, &["kind"]).as_deref(), Some("ConfigMap"));
+    assert_eq!(str_at(&patched, &["data", "A"]).as_deref(), Some("patched"));
+    assert!(!text_of(&patch_out).contains("cfg-patch-output patched"));
+
+    let tmp = TempDir::new("output-json");
+    let replace_manifest = tmp.path().join("replace.yaml");
+    fs::write(
+        &replace_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-replace-output\ndata:\n  A: replaced\n",
+    )
+    .expect("write replace manifest");
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cfg-replace-output",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cfg-replace-output","namespace":"default"},"data":{"A":"old"}}"#,
+    );
+    let mut replace_out = Vec::new();
+    run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            filename: Some(replace_manifest),
+            output: Some("json".to_owned()),
+            ..ReplaceArgs::default()
+        },
+        &mut replace_out,
+    )
+    .await
+    .expect("replace -o json");
+    let replaced =
+        parse_json(&replace_out, ParseLimits::default()).expect("parse replace json output");
+    assert_eq!(
+        str_at(&replaced, &["metadata", "name"]).as_deref(),
+        Some("cfg-replace-output")
+    );
+    assert_eq!(
+        str_at(&replaced, &["data", "A"]).as_deref(),
+        Some("replaced")
+    );
+
+    let apply_manifest = tmp.path().join("apply.yaml");
+    fs::write(
+        &apply_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-apply-output\ndata:\n  A: applied\n",
+    )
+    .expect("write apply manifest");
+    let mut apply_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(apply_manifest),
+            output: Some("json".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut apply_out,
+    )
+    .await
+    .expect("apply -o json");
+    let applied = parse_json(&apply_out, ParseLimits::default()).expect("parse apply json output");
+    assert_eq!(
+        str_at(&applied, &["metadata", "name"]).as_deref(),
+        Some("cfg-apply-output")
+    );
+    assert_eq!(str_at(&applied, &["data", "A"]).as_deref(), Some("applied"));
+    assert!(!text_of(&apply_out).contains("cfg-apply-output created"));
 }
 
 #[tokio::test]

@@ -118,6 +118,21 @@ fn resolve_names(inline: Option<String>, explicit: &[String]) -> Vec<String> {
     }
 }
 
+fn table_result_is_empty(docs: &[DynDoc], table: Option<&Table>) -> bool {
+    if !docs.is_empty() {
+        return false;
+    }
+    table.is_none_or(|table| table.rows.is_empty())
+}
+
+#[allow(clippy::print_stderr)]
+fn emit_no_resources_found(namespace: Option<&str>) {
+    match namespace {
+        Some(namespace) => eprintln!("No resources found in {namespace} namespace."),
+        None => eprintln!("No resources found"),
+    }
+}
+
 enum OutputSink<'a, W: std::io::Write> {
     Direct(&'a mut W),
     Buffered(Vec<u8>),
@@ -222,15 +237,19 @@ pub async fn run_get(
                 )
                 .await?;
                 if !rendered {
-                    render_output_list(
-                        &docs,
-                        table.as_ref(),
-                        &name_resource,
-                        args.all_namespaces,
-                        true,
-                        &request_output,
-                        &mut sink,
-                    )?;
+                    if table_result_is_empty(&docs, table.as_ref()) {
+                        emit_no_resources_found(namespace.as_deref());
+                    } else {
+                        render_output_list(
+                            &docs,
+                            table.as_ref(),
+                            &name_resource,
+                            args.all_namespaces,
+                            true,
+                            &request_output,
+                            &mut sink,
+                        )?;
+                    }
                 }
             } else if let OutputFormat::JsonPath(expr) = &request_output.format {
                 if request_output.sort_by.is_none() {
@@ -285,15 +304,19 @@ pub async fn run_get(
                     &mut docs,
                 )
                 .await?;
-                render_output_list(
-                    &docs,
-                    table.as_ref(),
-                    &name_resource,
-                    args.all_namespaces,
-                    true,
-                    &request_output,
-                    &mut sink,
-                )?;
+                if table_result_is_empty(&docs, table.as_ref()) {
+                    emit_no_resources_found(namespace.as_deref());
+                } else {
+                    render_output_list(
+                        &docs,
+                        table.as_ref(),
+                        &name_resource,
+                        args.all_namespaces,
+                        true,
+                        &request_output,
+                        &mut sink,
+                    )?;
+                }
             } else {
                 let opts = ListOptions {
                     label_selector: args.selector.clone(),
@@ -548,6 +571,14 @@ async fn try_render_table_fast(
     let next = list_continue_token(&doc);
     if kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
         if next.is_none() {
+            let rows_empty = doc
+                .get_field(doc.root(), "rows")
+                .and_then(|id| doc.array(id))
+                .is_none_or(<[_]>::is_empty);
+            if rows_empty {
+                emit_no_resources_found(namespace);
+                return Ok(true);
+            }
             let table_opts = TableFormatOptions {
                 wide: matches!(output.format, OutputFormat::Wide),
                 no_headers: output.no_headers,

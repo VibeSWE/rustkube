@@ -272,7 +272,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -338,7 +338,7 @@ suite = "discovery"
 
 [[tests]]
 id = "upstream-cmd/discovery/run_explain_crd_with_additional_properties_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "discovery"
 

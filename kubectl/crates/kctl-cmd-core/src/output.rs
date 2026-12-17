@@ -153,6 +153,30 @@ pub fn render_output(
     render_output_list(docs, table, resource, all_namespaces, as_list, options, out)
 }
 
+/// Renders a single document with an explicit format using default output options.
+///
+/// # Errors
+/// Returns a command error for unsupported formats, query/template failures, or I/O failures.
+pub(crate) fn render_doc_output(
+    doc: &DynDoc,
+    resource: &str,
+    format: OutputFormat,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let options = OutputOptions {
+        format,
+        ..OutputOptions::default()
+    };
+    render_output(
+        std::slice::from_ref(doc),
+        None,
+        resource,
+        false,
+        &options,
+        out,
+    )
+}
+
 /// Renders documents with an explicit collection-list flag.
 ///
 /// # Errors

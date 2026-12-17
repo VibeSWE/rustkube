@@ -514,6 +514,41 @@ pub(crate) fn doc_json_bytes(doc: &DynDoc) -> Result<Vec<u8>, CmdError> {
     Ok(buffer.as_slice().to_vec())
 }
 
+/// Returns a copy of `doc` with the `kubectl.kubernetes.io/last-applied-configuration`
+/// annotation stamped from its canonical JSON representation.
+pub(crate) fn stamp_last_applied(doc: &DynDoc, strip_status: bool) -> Result<DynDoc, CmdError> {
+    let J::Object(mut pairs) = node_j(doc, doc.root()) else {
+        return Err(usage_error(
+            "cannot save configuration for a non-object document",
+        ));
+    };
+    if strip_status {
+        pairs.retain(|(key, _)| key.as_str() != "status");
+    }
+    for (key, value) in &mut pairs {
+        if key.as_str() != "metadata" {
+            continue;
+        }
+        let J::Object(meta_pairs) = value else {
+            continue;
+        };
+        for (meta_key, meta_value) in meta_pairs.iter_mut() {
+            if meta_key.as_str() != "annotations" {
+                continue;
+            }
+            let J::Object(annotation_pairs) = meta_value else {
+                continue;
+            };
+            annotation_pairs.retain(|(annotation_key, _)| {
+                annotation_key.as_str() != kctl_patch::LAST_APPLIED_ANNOTATION
+            });
+        }
+    }
+    let cleaned = j_doc(&J::Object(pairs))?;
+    let last_applied = kctl_cmd_core::manifest::doc_to_json_string(&cleaned)?;
+    kctl_cmd_core::manifest::set_annotation(doc, kctl_patch::LAST_APPLIED_ANNOTATION, &last_applied)
+}
+
 /// Returns the singular name of a doc's `kind` field.
 pub(crate) fn doc_kind(doc: &DynDoc) -> Option<&str> {
     path_str(doc, &["kind"])

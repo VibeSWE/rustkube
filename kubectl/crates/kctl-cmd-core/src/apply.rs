@@ -19,12 +19,13 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_annotation, doc_api_version,
-    doc_kind, doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string, empty_object_doc,
-    is_crd_resource, is_empty_object, namespace_for, normalize_field_validation, require_doc_name,
-    resolve_doc_resource_async, set_annotation, set_metadata_string, singular_name,
-    split_api_version, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, copy_doc, doc_annotation,
+    doc_api_version, doc_kind, doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string,
+    empty_object_doc, is_crd_resource, is_empty_object, namespace_for, normalize_field_validation,
+    qualified_singular_name, require_doc_name, resolve_doc_resource_async, set_annotation,
+    set_metadata_string, singular_name, split_api_version, write_status_line,
 };
+use crate::output::{OutputFormat, render_doc_output};
 
 const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
     ("", "v1", "ConfigMap"),
@@ -83,6 +84,8 @@ pub struct ApplyArgs {
     pub record: bool,
     /// Explicit change cause recorded by `--record` (`--record-command`).
     pub record_command: Option<String>,
+    /// Output format override (`-o`/`--output`).
+    pub output: Option<String>,
 }
 
 struct Prepared {
@@ -181,6 +184,10 @@ pub async fn run_apply(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
+    };
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let selector = args
         .selector
@@ -209,7 +216,15 @@ pub async fn run_apply(
     }
     prepared.sort_by_key(|item| batch_wave_for_gvr(&item.resource.gvr()));
     if args.server_side {
-        run_server_side_apply(client, &prepared, args, field_validation.as_deref(), out).await?;
+        run_server_side_apply(
+            client,
+            &prepared,
+            args,
+            field_validation.as_deref(),
+            output_format.as_ref(),
+            out,
+        )
+        .await?;
     } else {
         run_client_side_apply(
             ctx,
@@ -217,6 +232,7 @@ pub async fn run_apply(
             &prepared,
             args,
             field_validation.as_deref(),
+            output_format.as_ref(),
             out,
         )
         .await?;
@@ -237,9 +253,11 @@ async fn run_server_side_apply(
     prepared: &[Prepared],
     args: &ApplyArgs,
     field_validation: Option<&str>,
+    output_format: Option<&OutputFormat>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let suffix = args.dry_run.status_suffix();
+    let mut response_docs: Vec<DynDoc> = Vec::new();
     if args.dry_run != DryRunMode::Client {
         let mut objects = Vec::with_capacity(prepared.len());
         for item in prepared {
@@ -268,7 +286,27 @@ async fn run_server_side_apply(
             patch,
             concurrency: DEFAULT_BATCH_CONCURRENCY,
         };
-        let _responses = client.apply_batch(&objects, &batch_options).await?;
+        let responses = client.apply_batch(&objects, &batch_options).await?;
+        if output_format.is_some() {
+            for response in &responses {
+                response_docs.push(response.json_doc()?);
+            }
+        }
+    } else if output_format.is_some() {
+        for item in prepared {
+            response_docs.push(copy_doc(&item.desired)?);
+        }
+    }
+    if let Some(format) = output_format {
+        for (item, doc) in prepared.iter().zip(response_docs.iter()) {
+            render_doc_output(
+                doc,
+                &qualified_singular_name(&item.resource),
+                format.clone(),
+                out,
+            )?;
+        }
+        return Ok(());
     }
     for item in prepared {
         let line = format!(
@@ -288,6 +326,7 @@ async fn run_client_side_apply(
     prepared: &[Prepared],
     args: &ApplyArgs,
     field_validation: Option<&str>,
+    output_format: Option<&OutputFormat>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let suffix = args.dry_run.status_suffix();
@@ -311,6 +350,7 @@ async fn run_client_side_apply(
             Err(error) => return Err(CmdError::from(error)),
         };
         if live.is_none() {
+            let mut rendered_doc: Option<DynDoc> = None;
             if args.dry_run != DryRunMode::Client {
                 let create_doc =
                     set_annotation(&item.desired, LAST_APPLIED_ANNOTATION, &desired_json)?;
@@ -322,9 +362,25 @@ async fn run_client_side_apply(
                     accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
                 };
-                let _response = client
+                let response = client
                     .create(&gvr, item.namespace.as_deref(), &body, &opts)
                     .await?;
+                if output_format.is_some() {
+                    rendered_doc = Some(response.json_doc()?);
+                }
+            } else if output_format.is_some() {
+                rendered_doc = Some(copy_doc(&item.desired)?);
+            }
+            if let Some(format) = output_format {
+                if let Some(doc) = rendered_doc {
+                    render_doc_output(
+                        &doc,
+                        &qualified_singular_name(&item.resource),
+                        format.clone(),
+                        out,
+                    )?;
+                }
+                continue;
             }
             let line = format!(
                 "{}/{} created{suffix}",
@@ -353,7 +409,11 @@ async fn run_client_side_apply(
         if previous_json != Some(desired_json.as_str()) {
             delta = set_annotation(&delta, LAST_APPLIED_ANNOTATION, &desired_json)?;
         }
+        let mut rendered_doc: Option<DynDoc> = None;
         let action = if is_empty_object(&delta) {
+            if output_format.is_some() {
+                rendered_doc = Some(copy_doc(&live_doc)?);
+            }
             "unchanged"
         } else {
             if args.dry_run != DryRunMode::Client {
@@ -366,12 +426,28 @@ async fn run_client_side_apply(
                     accept: Some(MIME_JSON.to_owned()),
                     ..PatchOptions::default()
                 };
-                let _response = client
+                let response = client
                     .patch(&gvr, item.namespace.as_deref(), &item.name, &body, &opts)
                     .await?;
+                if output_format.is_some() {
+                    rendered_doc = Some(response.json_doc()?);
+                }
+            } else if output_format.is_some() {
+                rendered_doc = Some(copy_doc(&item.desired)?);
             }
             "configured"
         };
+        if let Some(format) = output_format {
+            if let Some(doc) = rendered_doc {
+                render_doc_output(
+                    &doc,
+                    &qualified_singular_name(&item.resource),
+                    format.clone(),
+                    out,
+                )?;
+            }
+            continue;
+        }
         let line = format!(
             "{}/{} {action}{suffix}",
             singular_name(&item.resource),

@@ -2,14 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use kctl_client::{CreateOptions, DeleteOptions, GetOptions, KubeClient, UpdateOptions};
 use kctl_discovery::ApiResource;
-use kctl_dyndoc::{DynDoc, NodeId};
+use kctl_dyndoc::{DynDoc, NodeId, ParseLimits, parse_json};
 use kctl_kubeconfig::encode_base64;
 use kctl_patch::LAST_APPLIED_ANNOTATION;
 use kctl_wire::MIME_JSON;
+use kctl_yaml::{YamlLimits, parse_yaml};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
@@ -114,6 +116,10 @@ pub enum CreateSubcommand {
         resources: Vec<String>,
         /// Optional `resourceNames` restriction.
         resource_names: Vec<String>,
+        /// Non-resource URL patterns (`--non-resource-url`).
+        non_resource_urls: Vec<String>,
+        /// Aggregation rule label pairs (`--aggregation-rule`).
+        aggregation_rule: Vec<String>,
     },
     /// Create a namespaced RBAC `RoleBinding`.
     RoleBinding {
@@ -204,6 +210,10 @@ pub struct CreateArgs {
     pub verbs: Vec<String>,
     /// RBAC resources.
     pub resources: Vec<String>,
+    /// RBAC non-resource URL patterns (`--non-resource-url`).
+    pub non_resource_urls: Vec<String>,
+    /// RBAC aggregation rule label selectors (`--aggregation-rule`, `key=value`).
+    pub aggregation_rule: Vec<String>,
     /// RBAC resource names.
     pub resource_names: Vec<String>,
     /// RBAC referenced Role name.
@@ -232,6 +242,8 @@ pub struct CreateArgs {
     pub record: bool,
     /// Explicit change cause recorded by `--record` (`--record-command`).
     pub record_command: Option<String>,
+    /// Raw API path and query string (`--raw`); bypasses manifest rendering.
+    pub raw: Option<String>,
 }
 
 /// Arguments for the `replace` command.
@@ -259,6 +271,10 @@ pub struct ReplaceArgs {
     pub record: bool,
     /// Explicit change cause recorded by `--record` (`--record-command`).
     pub record_command: Option<String>,
+    /// Output format override (`-o`/`--output`).
+    pub output: Option<String>,
+    /// Raw API path and query string (`--raw`); bypasses manifest rendering.
+    pub raw: Option<String>,
 }
 
 fn parse_literal(raw: &str) -> Result<(String, String), CmdError> {
@@ -1578,7 +1594,34 @@ fn split_resource_group(spec: &str) -> (String, String) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn parse_aggregation_rule_pairs(values: &[String]) -> Result<Vec<(String, String)>, CmdError> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for item in flatten_csv(values) {
+        let Some((key, value)) = item.split_once('=') else {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("aggregation rule `{item}` must be in key=value form"),
+            ));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("aggregation rule `{item}` has an empty key"),
+            ));
+        }
+        if let Some((_, existing)) = pairs.iter_mut().find(|(name, _)| name == key) {
+            existing.clear();
+            existing.push_str(value);
+        } else {
+            pairs.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    Ok(pairs)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn build_role_doc(
     kind: &str,
     name: &str,
@@ -1586,21 +1629,37 @@ fn build_role_doc(
     verbs: &[String],
     resources: &[String],
     resource_names: &[String],
+    non_resource_urls: &[String],
+    aggregation_rule: &[String],
 ) -> Result<DynDoc, CmdError> {
     let name = require_nonempty(name, "role")?;
+    let is_cluster = kind == "ClusterRole";
     let verbs = flatten_csv(verbs);
-    if verbs.is_empty() {
-        return Err(err_cold(
-            CmdErrorKind::Usage,
-            "role requires at least one --verb",
-        ));
-    }
     let resources = flatten_csv(resources);
-    if resources.is_empty() {
-        return Err(err_cold(
-            CmdErrorKind::Usage,
-            "role requires at least one --resource",
-        ));
+    let non_resource_urls = if is_cluster {
+        flatten_csv(non_resource_urls)
+    } else {
+        Vec::new()
+    };
+    let aggregation_pairs = if is_cluster {
+        parse_aggregation_rule_pairs(aggregation_rule)?
+    } else {
+        Vec::new()
+    };
+    let has_aggregation = !aggregation_pairs.is_empty();
+    if !has_aggregation {
+        if verbs.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "role requires at least one --verb",
+            ));
+        }
+        if resources.is_empty() && non_resource_urls.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "role requires at least one --resource",
+            ));
+        }
     }
     let resource_names = flatten_csv(resource_names);
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
@@ -1614,7 +1673,7 @@ fn build_role_doc(
             grouped.push((group, vec![resource]));
         }
     }
-    let mut rule_values = Vec::with_capacity(grouped.len());
+    let mut rule_values = Vec::with_capacity(grouped.len().saturating_add(1));
     for (group, group_resources) in grouped {
         let mut pairs: Vec<(String, Value)> = vec![
             (
@@ -1637,13 +1696,30 @@ fn build_role_doc(
         pairs.push(("verbs".to_owned(), string_array(&verbs)));
         rule_values.push(Value::obj_s(pairs));
     }
-    let root = Value::obj(vec![
+    if !non_resource_urls.is_empty() {
+        rule_values.push(Value::obj(vec![
+            ("nonResourceURLs", string_array(&non_resource_urls)),
+            ("verbs", string_array(&verbs)),
+        ]));
+    }
+    let mut root_pairs: Vec<(&str, Value)> = vec![
         ("apiVersion", Value::s("rbac.authorization.k8s.io/v1")),
         ("kind", Value::s(kind)),
         ("metadata", metadata_value(&name, namespace, None)),
-        ("rules", Value::arr(rule_values)),
-    ]);
-    Ok(root.to_doc()?)
+    ];
+    if has_aggregation {
+        let match_labels = Value::obj_s(
+            aggregation_pairs
+                .into_iter()
+                .map(|(key, value)| (key, Value::s(value)))
+                .collect(),
+        );
+        let selector = Value::obj(vec![("matchLabels", match_labels)]);
+        let aggregation = Value::obj(vec![("clusterRoleSelectors", Value::arr(vec![selector]))]);
+        root_pairs.push(("aggregationRule", aggregation));
+    }
+    root_pairs.push(("rules", Value::arr(rule_values)));
+    Ok(Value::obj(root_pairs).to_doc()?)
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1945,30 +2021,19 @@ async fn run_subcommand(
             verbs,
             resources,
             resource_names,
-        }
-        | CreateSubcommand::ClusterRole {
-            name,
-            verbs,
-            resources,
-            resource_names,
         } => {
-            let cluster = matches!(subcommand, CreateSubcommand::ClusterRole { .. });
-            let namespace = if cluster {
-                None
-            } else {
-                namespaced_doc_namespace.clone()
-            };
-            let kind = if cluster { "ClusterRole" } else { "Role" };
+            let namespace = namespaced_doc_namespace.clone();
             let doc = build_role_doc(
-                kind,
+                "Role",
                 name,
                 namespace.as_deref(),
                 verbs,
                 resources,
                 resource_names,
+                &[],
+                &[],
             )?;
-            let token = if cluster { "clusterrole" } else { "role" };
-            let resource = ctx.resolve_resource(token).await?;
+            let resource = ctx.resolve_resource("role").await?;
             create_doc(
                 ctx,
                 client,
@@ -1980,6 +2045,27 @@ async fn run_subcommand(
                 out,
             )
             .await
+        }
+        CreateSubcommand::ClusterRole {
+            name,
+            verbs,
+            resources,
+            resource_names,
+            non_resource_urls,
+            aggregation_rule,
+        } => {
+            let doc = build_role_doc(
+                "ClusterRole",
+                name,
+                None,
+                verbs,
+                resources,
+                resource_names,
+                non_resource_urls,
+                aggregation_rule,
+            )?;
+            let resource = ctx.resolve_resource("clusterrole").await?;
+            create_doc(ctx, client, &resource, None, name.trim(), &doc, args, out).await
         }
         CreateSubcommand::RoleBinding {
             name,
@@ -2142,6 +2228,8 @@ fn build_subcommand_from_args(
             verbs: args.verbs.clone(),
             resources: args.resources.clone(),
             resource_names: args.resource_names.clone(),
+            non_resource_urls: args.non_resource_urls.clone(),
+            aggregation_rule: args.aggregation_rule.clone(),
         },
         "rolebinding" | "rolebindings" => CreateSubcommand::RoleBinding {
             name: name.to_owned(),
@@ -2164,6 +2252,96 @@ fn build_subcommand_from_args(
     Ok(Some(subcommand))
 }
 
+fn validate_raw_path(path: &str) -> Result<(), CmdError> {
+    if path.starts_with('/') {
+        Ok(())
+    } else {
+        Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("--raw path must start with `/`: `{path}`"),
+        ))
+    }
+}
+
+fn read_raw_input(
+    filename: Option<&Path>,
+    extra: &[PathBuf],
+    command: &str,
+) -> Result<Vec<u8>, CmdError> {
+    let Some(path) = filename.or_else(|| extra.first().map(PathBuf::as_path)) else {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("{command} --raw requires -f/--filename"),
+        ));
+    };
+    if path.as_os_str() == "-" {
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes).map_err(|error| {
+            err_cold(CmdErrorKind::Io, format!("failed to read stdin: {error}"))
+        })?;
+        return Ok(bytes);
+    }
+    fs::read(path).map_err(|error| {
+        let kind = if error.kind() == std::io::ErrorKind::NotFound {
+            CmdErrorKind::NotFound
+        } else {
+            CmdErrorKind::Io
+        };
+        err_cold(kind, format!("failed to read {}: {error}", path.display()))
+    })
+}
+
+fn raw_request_body(bytes: Vec<u8>) -> Result<Vec<u8>, CmdError> {
+    if parse_json(&bytes, ParseLimits::default()).is_ok() {
+        return Ok(bytes);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Decode,
+            format!("raw input is not valid JSON or UTF-8 YAML: {error}"),
+        )
+    })?;
+    let doc = parse_yaml(text, YamlLimits::default())
+        .map_err(|error| err_cold(CmdErrorKind::Decode, format!("invalid raw input: {error}")))?;
+    crate::manifest::doc_to_json_bytes(&doc)
+}
+
+async fn run_raw_create(
+    client: &KubeClient,
+    path: &str,
+    args: &CreateArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    validate_raw_path(path)?;
+    let bytes = read_raw_input(args.filename.as_deref(), &args.extra_filenames, "create")?;
+    let body = raw_request_body(bytes)?;
+    let response = client.post_raw(path, body).await?;
+    if !response.body().is_empty() {
+        out.write_all(response.body()).map_err(|error| {
+            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
+async fn run_raw_replace(
+    client: &KubeClient,
+    path: &str,
+    args: &ReplaceArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    validate_raw_path(path)?;
+    let bytes = read_raw_input(args.filename.as_deref(), &args.extra_filenames, "replace")?;
+    let body = raw_request_body(bytes)?;
+    let response = client.put_raw(path, body).await?;
+    if !response.body().is_empty() {
+        out.write_all(response.body()).map_err(|error| {
+            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
 /// Executes `create` from manifests or a built-in generator.
 ///
 /// # Errors
@@ -2175,6 +2353,9 @@ pub async fn run_create(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    if let Some(raw) = args.raw.as_deref() {
+        return Box::pin(run_raw_create(client, raw, args, out)).await;
+    }
     if let Some(subcommand) = &args.subcommand {
         return run_subcommand(ctx, client, subcommand, args, out).await;
     }
@@ -2375,6 +2556,13 @@ pub async fn run_replace(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    if let Some(raw) = args.raw.as_deref() {
+        return run_raw_replace(client, raw, args, out).await;
+    }
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
+    };
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let docs = collect_all_source_docs(
         args.filename.as_deref(),
@@ -2407,6 +2595,7 @@ pub async fn run_replace(
                 args.record_command.as_deref().unwrap_or("kubectl"),
             )?;
         }
+        let mut rendered_doc: Option<DynDoc> = None;
         if args.force {
             if args.dry_run != DryRunMode::Client {
                 let delete_options = DeleteOptions {
@@ -2434,7 +2623,7 @@ pub async fn run_replace(
                     accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
                 };
-                let _response = client
+                let response = client
                     .create(
                         &resource.gvr(),
                         namespace.as_deref(),
@@ -2442,6 +2631,11 @@ pub async fn run_replace(
                         &create_options,
                     )
                     .await?;
+                if output_format.is_some() {
+                    rendered_doc = Some(response.json_doc()?);
+                }
+            } else if output_format.is_some() {
+                rendered_doc = Some(copy_doc(&desired));
             }
         } else if args.dry_run != DryRunMode::Client {
             let get_options = GetOptions {
@@ -2457,7 +2651,7 @@ pub async fn run_replace(
                 Some(version) if crate::manifest::doc_resource_version(&desired).is_none() => {
                     set_metadata_string(&desired, "resourceVersion", version)?
                 }
-                _ => desired,
+                _ => copy_doc(&desired),
             };
             let body = body_with_optional_save_config(&desired, args.save_config)?;
             let update_options = UpdateOptions {
@@ -2467,7 +2661,7 @@ pub async fn run_replace(
                 accept: Some(MIME_JSON.to_owned()),
                 ..UpdateOptions::default()
             };
-            let _response = client
+            let response = client
                 .update(
                     &resource.gvr(),
                     namespace.as_deref(),
@@ -2476,12 +2670,36 @@ pub async fn run_replace(
                     &update_options,
                 )
                 .await?;
+            if output_format.is_some() {
+                rendered_doc = Some(response.json_doc()?);
+            }
+        } else if output_format.is_some() {
+            rendered_doc = Some(copy_doc(&desired));
         }
         if args.dry_run != DryRunMode::Client && is_crd_resource(&resource) {
             ctx.invalidate_discovery_cache();
         }
-        let line = format!("{}/{name} replaced{suffix}", singular_name(&resource));
-        write_status_line(out, &line)?;
+        if let Some(format) = output_format.clone() {
+            let rendered = match rendered_doc {
+                Some(doc) => doc,
+                None => copy_doc(&desired),
+            };
+            let options = OutputOptions {
+                format,
+                ..OutputOptions::default()
+            };
+            render_output(
+                &[rendered],
+                None,
+                &qualified_singular_name(&resource),
+                false,
+                &options,
+                out,
+            )?;
+        } else {
+            let line = format!("{}/{name} replaced{suffix}", singular_name(&resource));
+            write_status_line(out, &line)?;
+        }
     }
     Ok(())
 }

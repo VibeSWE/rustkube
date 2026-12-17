@@ -13,7 +13,8 @@ use kctl_dyndoc::{DynDoc, NodeId};
 
 use crate::util::{
     J, doc_yaml, get_json_with_subresource, j_doc, node_j, object_namespace, parse_yaml_doc,
-    patch_object_with_subresource, singular, usage_error, write_line, write_text,
+    patch_object_with_subresource, singular, stamp_last_applied, usage_error, write_line,
+    write_text,
 };
 
 /// Arguments for `edit`.
@@ -29,6 +30,8 @@ pub struct EditArgs {
     pub editor: Option<Vec<String>>,
     /// Optional subresource segment (`status`, `scale`, ...).
     pub subresource: Option<String>,
+    /// Stamp `kubectl.kubernetes.io/last-applied-configuration` on the edited object.
+    pub save_config: bool,
 }
 
 struct TempFile {
@@ -168,7 +171,10 @@ pub async fn run_edit(
     invoke_editor(&editor, &temp.path)?;
     let edited_text = fs::read_to_string(&temp.path)
         .map_err(|error| usage_error(format!("failed to read temporary file: {error}")))?;
-    let edited_doc = parse_yaml_doc(&edited_text)?;
+    let mut edited_doc = parse_yaml_doc(&edited_text)?;
+    if args.save_config {
+        edited_doc = stamp_last_applied(&edited_doc, true)?;
+    }
     let edited_yaml = doc_yaml(&edited_doc)?;
     if edited_yaml == original_yaml {
         return write_line(out, "Edit cancelled, no changes made.");

@@ -1470,6 +1470,69 @@ async fn bounded_batch_apply_preserves_wave_ordering_and_delete_batch_works() {
 }
 
 #[tokio::test]
+async fn raw_post_and_put_send_json_body_and_return_verbatim_bytes() {
+    let server = TestServer::start(|req| {
+        let method = req.method.as_str();
+        let uri = req.uri.as_str();
+        if method == "POST" && uri == "/api/v1/namespaces/demo/configmaps" {
+            return MockResponse::json(
+                201,
+                "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"raw-cm\"}}",
+            );
+        }
+        if method == "PUT" && uri == "/api/v1/namespaces/demo/configmaps/raw-cm" {
+            return MockResponse::json(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"raw-cm\"},\"data\":{\"k\":\"v\"}}",
+            );
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let client = test_client(&server.base_url);
+    let body = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"raw-cm"}}"#.to_vec();
+
+    let created = client
+        .post_raw("/api/v1/namespaces/demo/configmaps", body.clone())
+        .await
+        .expect("post_raw");
+    assert_eq!(created.status_code(), 201);
+    assert!(String::from_utf8_lossy(created.body()).contains("\"raw-cm\""));
+    let post_request = server
+        .requests_matching("POST", "/api/v1/namespaces/demo/configmaps")
+        .into_iter()
+        .next()
+        .expect("post request");
+    assert_eq!(
+        post_request.header("content-type"),
+        Some("application/json")
+    );
+    assert_eq!(post_request.header("accept"), Some("*/*"));
+    assert_eq!(post_request.body.as_ref(), body.as_slice());
+
+    let updated = client
+        .put_raw("/api/v1/namespaces/demo/configmaps/raw-cm", body.clone())
+        .await
+        .expect("put_raw");
+    assert_eq!(updated.status_code(), 200);
+    assert!(String::from_utf8_lossy(updated.body()).contains("\"k\":\"v\""));
+    let put_request = server
+        .requests_matching("PUT", "/api/v1/namespaces/demo/configmaps/raw-cm")
+        .into_iter()
+        .next()
+        .expect("put request");
+    assert_eq!(put_request.header("content-type"), Some("application/json"));
+    assert_eq!(put_request.header("accept"), Some("*/*"));
+    assert_eq!(put_request.body.as_ref(), body.as_slice());
+
+    let invalid = client
+        .post_raw("api/v1/namespaces/demo/configmaps", body)
+        .await
+        .expect_err("invalid raw path");
+    assert_eq!(invalid.kind(), ClientErrorKind::InvalidUrl);
+}
+
+#[tokio::test]
 async fn invalid_configuration_errors_do_not_leak_secrets() {
     let config = test_config("ftp://invalid.example");
     let err =

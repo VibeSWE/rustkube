@@ -11,9 +11,10 @@ use kctl_yaml::{YamlLimits, parse_yaml};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, doc_to_json_bytes, normalize_field_validation,
-    set_annotation, singular_name, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, copy_doc, doc_to_json_bytes, normalize_field_validation,
+    qualified_singular_name, set_annotation, write_status_line,
 };
+use crate::output::{OutputFormat, render_doc_output};
 
 /// Patch serialization dialect requested by `--type`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -78,6 +79,8 @@ pub struct PatchArgs {
     pub record: bool,
     /// Explicit change cause recorded by `--record` (`--record-command`).
     pub record_command: Option<String>,
+    /// Output format override (`-o`/`--output`).
+    pub output: Option<String>,
 }
 
 fn load_patch_body(args: &PatchArgs) -> Result<(DynDoc, Vec<u8>), CmdError> {
@@ -129,6 +132,10 @@ pub async fn run_patch(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
+    };
     if args.resource.is_empty() || args.name.is_empty() {
         return Err(err_cold(
             CmdErrorKind::Usage,
@@ -143,6 +150,7 @@ pub async fn run_patch(
     };
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let (doc, original_body) = load_patch_body(args)?;
+    let mut annotated_doc: Option<DynDoc> = None;
     let body =
         if args.record && args.patch_type != PatchKind::Json && doc.object(doc.root()).is_some() {
             let annotated = set_annotation(
@@ -150,7 +158,9 @@ pub async fn run_patch(
                 CHANGE_CAUSE_ANNOTATION,
                 args.record_command.as_deref().unwrap_or("kubectl"),
             )?;
-            doc_to_json_bytes(&annotated)?
+            let encoded = doc_to_json_bytes(&annotated)?;
+            annotated_doc = Some(annotated);
+            encoded
         } else {
             original_body
         };
@@ -162,18 +172,31 @@ pub async fn run_patch(
         accept: Some(MIME_JSON.to_owned()),
         ..PatchOptions::default()
     };
-    let _response = client
-        .patch(
-            &resource.gvr(),
-            namespace.as_deref(),
-            &args.name,
-            &body,
-            &options,
-        )
-        .await?;
+    let resource_name = qualified_singular_name(&resource);
+    if args.dry_run != DryRunMode::Client {
+        let response = client
+            .patch(
+                &resource.gvr(),
+                namespace.as_deref(),
+                &args.name,
+                &body,
+                &options,
+            )
+            .await?;
+        if let Some(format) = output_format {
+            let rendered = response.json_doc()?;
+            return render_doc_output(&rendered, &resource_name, format, out);
+        }
+    } else if let Some(format) = output_format {
+        let rendered = match annotated_doc {
+            Some(doc) => doc,
+            None => copy_doc(&doc)?,
+        };
+        return render_doc_output(&rendered, &resource_name, format, out);
+    }
     let line = format!(
         "{}/{} patched{}",
-        singular_name(&resource),
+        resource_name,
         args.name,
         args.dry_run.status_suffix()
     );

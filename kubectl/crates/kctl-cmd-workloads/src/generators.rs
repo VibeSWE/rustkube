@@ -8,7 +8,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, field_str, get_json, j_doc, node_j, object_namespace,
-    patch_object, path_node, singular, usage_error, write_line,
+    patch_object, path_node, singular, stamp_last_applied, usage_error, write_line,
 };
 
 /// Action performed by `set`.
@@ -61,6 +61,8 @@ pub struct SetArgs {
     pub namespace: Option<String>,
     /// Optional container name filter for env/resources actions.
     pub containers: Vec<String>,
+    /// Dry-run execution mode.
+    pub dry_run: DryRunMode,
 }
 
 /// Arguments for `expose`.
@@ -84,6 +86,8 @@ pub struct ExposeArgs {
     pub service_type: Option<String>,
     /// Optional generated Service name (`--name`).
     pub service_name: Option<String>,
+    /// Stamp `kubectl.kubernetes.io/last-applied-configuration` on the created Service.
+    pub save_config: bool,
 }
 
 /// Arguments for `run`.
@@ -107,6 +111,8 @@ pub struct RunArgs {
     pub namespace: Option<String>,
     /// Command arguments forwarded after `--`.
     pub command_args: Vec<String>,
+    /// Stamp `kubectl.kubernetes.io/last-applied-configuration` on the created Pod.
+    pub save_config: bool,
 }
 
 fn pod_spec_path(kind: &str) -> Option<Vec<&'static str>> {
@@ -492,19 +498,26 @@ pub async fn run_set(
             j_doc(&J::obj(vec![("subjects", J::arr(parsed))]))?
         }
     };
-    patch_object(
-        client,
-        &gvr,
-        namespace.as_deref(),
-        &args.name,
-        &patch,
-        patch_type,
-        None,
-    )
-    .await?;
+    if args.dry_run != DryRunMode::Client {
+        patch_object(
+            client,
+            &gvr,
+            namespace.as_deref(),
+            &args.name,
+            &patch,
+            patch_type,
+            args.dry_run.api_value(),
+        )
+        .await?;
+    }
     write_line(
         out,
-        &format!("{}/{} {verb}", singular(&resource), args.name),
+        &format!(
+            "{}/{} {verb}{}",
+            singular(&resource),
+            args.name,
+            args.dry_run.status_suffix()
+        ),
     )
 }
 
@@ -607,7 +620,13 @@ pub async fn run_expose(
             ]),
         ),
     ]);
-    let body = doc_json_bytes(&j_doc(&service)?)?;
+    let service_doc = j_doc(&service)?;
+    let service_doc = if args.save_config {
+        stamp_last_applied(&service_doc, false)?
+    } else {
+        service_doc
+    };
+    let body = doc_json_bytes(&service_doc)?;
     let service_resource = ctx.resolve_resource("service").await?;
     client
         .create(
@@ -739,7 +758,13 @@ pub async fn run_run(
             ]),
         ),
     ]);
-    let body = doc_json_bytes(&j_doc(&pod)?)?;
+    let pod_doc = j_doc(&pod)?;
+    let pod_doc = if args.save_config {
+        stamp_last_applied(&pod_doc, false)?
+    } else {
+        pod_doc
+    };
+    let body = doc_json_bytes(&pod_doc)?;
     let pods = ctx.resolve_resource("pod").await?;
     if args.dry_run != DryRunMode::Client {
         let options = CreateOptions {

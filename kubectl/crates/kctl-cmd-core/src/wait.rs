@@ -360,6 +360,7 @@ pub async fn run_wait(
         .poll_interval
         .filter(|duration| !duration.is_zero())
         .unwrap_or_else(|| Duration::from_millis(100));
+    let timeout = args.timeout.unwrap_or_else(|| Duration::from_secs(30));
     let start = tokio::time::Instant::now();
     loop {
         let mut all_ready = true;
@@ -374,35 +375,30 @@ pub async fn run_wait(
             for target in &targets {
                 let resource = qualified_singular_name(&target.resource);
                 let status = match &condition {
-                    WaitCondition::Condition { .. } | WaitCondition::JsonPath { .. } => {
-                        "condition met"
-                    }
-                    WaitCondition::Delete => "deleted",
+                    WaitCondition::Condition { .. }
+                    | WaitCondition::JsonPath { .. }
+                    | WaitCondition::Delete => "condition met",
                     WaitCondition::Create => "created",
                 };
                 write_status_line(out, &format!("{resource}/{} {status}", target.name))?;
             }
             return Ok(());
         }
-        if let Some(timeout) = args.timeout {
-            let elapsed = start.elapsed();
-            if elapsed >= timeout {
-                let first = targets.first();
-                let detail = match first {
-                    Some(target) => format!(
-                        "timed out waiting for the condition on {}/{}",
-                        singular_name(&target.resource),
-                        target.name
-                    ),
-                    None => "timed out waiting for the condition".to_owned(),
-                };
-                return Err(err_cold(CmdErrorKind::Timeout, detail));
-            }
-            let remaining = timeout.saturating_sub(elapsed);
-            tokio::time::sleep(interval.min(remaining)).await;
-        } else {
-            tokio::time::sleep(interval).await;
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            let first = targets.first();
+            let detail = match first {
+                Some(target) => format!(
+                    "timed out waiting for the condition on {}/{}",
+                    singular_name(&target.resource),
+                    target.name
+                ),
+                None => "timed out waiting for the condition".to_owned(),
+            };
+            return Err(err_cold(CmdErrorKind::Timeout, detail));
         }
+        let remaining = timeout.saturating_sub(elapsed);
+        tokio::time::sleep(interval.min(remaining)).await;
     }
 }
 

@@ -513,6 +513,60 @@ impl KubeClient {
         self.raw_get(path_and_query, "*/*", None).await
     }
 
+    /// Performs a raw authenticated `POST` request for an arbitrary API path and query string.
+    ///
+    /// Sends `Content-Type: application/json` and `Accept: */*` so the response body can be
+    /// consumed verbatim by `create --raw`.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] for invalid paths, transport failures, or non-2xx responses.
+    pub async fn post_raw(
+        &self,
+        path_and_query: &str,
+        body: Vec<u8>,
+    ) -> Result<RawResponse, ClientError> {
+        self.raw_write(Method::POST, path_and_query, body).await
+    }
+
+    /// Performs a raw authenticated `PUT` request for an arbitrary API path and query string.
+    ///
+    /// Sends `Content-Type: application/json` and `Accept: */*` so the response body can be
+    /// consumed verbatim by `replace --raw`.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] for invalid paths, transport failures, or non-2xx responses.
+    pub async fn put_raw(
+        &self,
+        path_and_query: &str,
+        body: Vec<u8>,
+    ) -> Result<RawResponse, ClientError> {
+        self.raw_write(Method::PUT, path_and_query, body).await
+    }
+
+    async fn raw_write(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        body: Vec<u8>,
+    ) -> Result<RawResponse, ClientError> {
+        if !path_and_query.starts_with('/') {
+            return Err(ClientError::invalid_url(
+                "raw request path must start with `/`",
+            ));
+        }
+        let spec = RequestSpec {
+            method,
+            path_and_query: path_and_query.to_owned(),
+            body: Some(Bytes::from(body)),
+            content_type: Some(MIME_JSON.to_owned()),
+            accept: Some("*/*".to_owned()),
+            if_none_match: None,
+            allow_gzip: true,
+            allow_406_fallback: false,
+        };
+        self.send_spec(&spec).await
+    }
+
     /// Fetches a single object.
     ///
     /// # Errors

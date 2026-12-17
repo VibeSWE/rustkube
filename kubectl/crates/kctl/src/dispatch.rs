@@ -165,7 +165,7 @@ fn run_create<W: Write>(
     let runtime = build_runtime()?;
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_core::run_create(&ctx, args, out).await?;
+        Box::pin(kctl_cmd_core::run_create(&ctx, args, out)).await?;
         Ok(())
     })
 }

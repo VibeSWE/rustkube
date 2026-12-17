@@ -159,12 +159,15 @@ def select_tests(
 
 
 def extract_failure_excerpt(output: str, max_lines: int = 40, max_chars: int = 1500) -> str:
-    """Return the first max_chars of the last max_lines of combined output."""
+    """Return the last max_chars of the last max_lines of combined output."""
     if not output:
         return ""
     lines = output.splitlines()
     tail = lines[-max_lines:] if max_lines > 0 else lines
-    return "\n".join(tail).strip()[:max_chars]
+    text = "\n".join(tail).strip()
+    if max_chars > 0 and len(text) > max_chars:
+        return text[-max_chars:]
+    return text
 
 
 # ---------------------------------------------------------------------------

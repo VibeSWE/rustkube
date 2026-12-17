@@ -22,6 +22,8 @@ pub struct ExplainArgs {
     pub recursive: bool,
     /// Optional maximum field depth when recursing; `None` or `Some(0)` is unlimited.
     pub max_depth: Option<usize>,
+    /// Output format (`plaintext` or `plaintext-openapiv2`).
+    pub output: Option<String>,
 }
 
 /// Executes `explain` and writes upstream-style schema documentation to `out`.
@@ -38,6 +40,16 @@ pub async fn run_explain_async(
     args: &ExplainArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    if let Some(raw) = args.output.as_deref() {
+        match raw.trim() {
+            "plaintext" | "plaintext-openapiv2" => {}
+            other => {
+                return Err(usage_error(format!(
+                    "unsupported output format `{other}` for explain; expected plaintext or plaintext-openapiv2"
+                )));
+            }
+        }
+    }
     let (resource_token, fields) = parse_explain_args(&args.resource)?;
     let resource = ctx.resolve_resource(resource_token).await?;
     let gvk = gvk_for(&resource, args.api_version.as_deref());
