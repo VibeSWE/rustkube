@@ -460,6 +460,16 @@ impl ErasedVec {
     ) -> ApiResult<()> {
         (self.ops.vec_for_each)(&*self.inner, f)
     }
+
+    /// Visits items starting at `start` in O(1), stopping early when `f`
+    /// returns `Ok(false)`.
+    pub(crate) fn for_each_item_from(
+        &self,
+        start: usize,
+        f: &mut dyn FnMut(usize, &dyn DynApiObj) -> ApiResult<bool>,
+    ) -> ApiResult<()> {
+        (self.ops.vec_for_each_from)(&*self.inner, start, f)
+    }
 }
 
 /// Static metadata and function-pointer table for one [`ApiKind`].
@@ -533,6 +543,11 @@ pub(crate) struct KindOps {
         fn(Box<dyn Any + Send + Sync>, ListMeta, WireFormat, MetaVersion) -> ApiResult<Vec<u8>>,
     pub vec_for_each:
         fn(&dyn Any, &mut dyn FnMut(usize, &dyn DynApiObj) -> ApiResult<()>) -> ApiResult<()>,
+    pub vec_for_each_from: fn(
+        &dyn Any,
+        usize,
+        &mut dyn FnMut(usize, &dyn DynApiObj) -> ApiResult<bool>,
+    ) -> ApiResult<()>,
 }
 
 impl KindOps {
@@ -723,6 +738,20 @@ pub(crate) const fn kind_ops_of<K: ApiKind>() -> &'static KindOps {
                 };
                 for (i, item) in items.iter().enumerate() {
                     f(i, item)?;
+                }
+                Ok(())
+            },
+            vec_for_each_from: |any, start, f| {
+                let Some(items) = any.downcast_ref::<Vec<K>>() else {
+                    return Ok(());
+                };
+                let Some(slice) = items.get(start..) else {
+                    return Ok(());
+                };
+                for (offset, item) in slice.iter().enumerate() {
+                    if !f(start + offset, item)? {
+                        break;
+                    }
                 }
                 Ok(())
             },
