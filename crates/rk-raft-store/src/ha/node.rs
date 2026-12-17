@@ -1514,6 +1514,14 @@ impl RaftNode {
         })
     }
 
+    /// Cuts a job carrying a queued snapshot reset marker (and any unwritten entries
+    /// above it), only when a reset marker is actually pending. Used by the graceful
+    /// shutdown flush after a fenced reset snapshot; never cuts unrelated entries.
+    pub(crate) fn take_reset_job(&mut self) -> Option<PersistJob> {
+        self.reset_pending?;
+        self.cut_job()
+    }
+
     /// The longest prefix of `unwritten` within [`NodeConfig::max_persist_bytes`]
     /// (always at least one entry).
     fn take_job_entries(&mut self) -> Vec<HaEntry> {

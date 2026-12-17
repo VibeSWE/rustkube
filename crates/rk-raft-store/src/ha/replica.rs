@@ -2274,12 +2274,47 @@ impl Replica {
 
     /// Flushes a final `HardState::commit` hint job on graceful shutdown if `commit`
     /// moved past the last written hard state (steady-state operation piggybacks
-    /// `commit` on entry/hard-state jobs to avoid idle fsync amplification).
+    /// `commit` on entry/hard-state jobs to avoid idle fsync amplification). Applies
+    /// committed state and clears any transient snapshot retry backoff for the flush.
     pub(crate) fn flush_commit_hint(&mut self) -> Option<PersistJob> {
         if self.poisoned {
             return None;
         }
+        self.apply_committed();
+        if self.poisoned {
+            return None;
+        }
+        self.snap_retry_wait = 0;
         self.node.flush_commit_hint()
+    }
+
+    /// Takes any WAL floor queued since the last poll.
+    pub(crate) fn take_wal_floor(&mut self) -> Option<u64> {
+        self.floor_out.take()
+    }
+
+    /// `true` while the WAL writer is blocked on a full ring.
+    pub(crate) fn is_ring_full(&self) -> bool {
+        self.ring_full
+    }
+
+    /// One shutdown-time ring-freeing step on `RingFull`: returns `(floor, reset_jobs,
+    /// snapshot, in_progress)`.
+    pub(crate) fn shutdown_ring_step(
+        &mut self,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> (Option<u64>, Vec<PersistJob>, Option<SnapshotTask>, bool) {
+        if !self.poisoned {
+            self.apply_committed();
+        }
+        if self.poisoned {
+            return (None, Vec::new(), None, false);
+        }
+        let snapshot = self.maybe_snapshot(ckpts);
+        let floor = self.floor_out.take();
+        let jobs = self.node.take_reset_job().into_iter().collect();
+        let in_progress = self.snap_in_flight || self.install_in_flight.is_some();
+        (floor, jobs, snapshot, in_progress)
     }
 
     /// Enables or disables off-loop snapshot wire loading and follower install
