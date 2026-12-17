@@ -691,20 +691,22 @@ fn discover_unittest_classes(test_file: &Path, split_mutations: bool) -> (Vec<St
     let mut has_test_mutations = false;
     if let Ok(src) = fs::read_to_string(test_file) {
         for line in src.lines() {
-            if let Some(rest) = line.strip_prefix("class ")
-                && let Some((name, bases_rest)) = rest.split_once('(')
+            let Some(rest) = line.strip_prefix("class ") else {
+                continue;
+            };
+            let Some((name, bases_rest)) = rest.split_once('(') else {
+                continue;
+            };
+            let name = name.trim();
+            let bases = bases_rest.split(')').next().unwrap_or("");
+            if name != "TmpCase"
+                && !name.starts_with('_')
+                && (bases.contains("TestCase") || bases.contains("TmpCase"))
             {
-                let name = name.trim();
-                let bases = bases_rest.split(')').next().unwrap_or("");
-                if name != "TmpCase"
-                    && !name.starts_with('_')
-                    && (bases.contains("TestCase") || bases.contains("TmpCase"))
-                {
-                    if split_mutations && name == "TestMutations" {
-                        has_test_mutations = true;
-                    } else {
-                        classes.push(name.to_owned());
-                    }
+                if split_mutations && name == "TestMutations" {
+                    has_test_mutations = true;
+                } else {
+                    classes.push(name.to_owned());
                 }
             }
         }
