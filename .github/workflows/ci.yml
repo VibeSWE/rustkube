@@ -89,7 +89,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Install Forge
-        if: matrix.part == 'test'
+        if: matrix.part != 'harness'
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p')
           FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
@@ -138,7 +138,7 @@ jobs:
         run: python3 -IB scripts/ci-cargo-inputs.py "$RUNNER_TEMP/tier1-inputs"
 
       - name: Restore the Forge store
-        if: matrix.part == 'test'
+        if: matrix.part != 'harness'
         id: forge-store
         uses: actions/cache/restore@v4
         with:
@@ -156,7 +156,7 @@ jobs:
       # controls: PRs are READ-ONLY (only main writes), the local store is
       # trimmed before saving, and the bucket should carry a lifecycle expiry.
       - name: Configure the remote Forge store
-        if: matrix.part == 'test' && vars.FORGE_S3_BUCKET != ''
+        if: matrix.part != 'harness' && vars.FORGE_S3_BUCKET != ''
         env:
           BUCKET: ${{ vars.FORGE_S3_BUCKET }}
           ENDPOINT: ${{ vars.FORGE_S3_ENDPOINT }}

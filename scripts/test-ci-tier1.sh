@@ -35,6 +35,9 @@ case "$*" in
   'test --doc --locked '*) exit "${DOC_RC:-0}" ;;
   'build --locked --workspace '*--bins) exit "${BUILD_RC:-0}" ;;
   'test --fast --locked --workspace '*) exit "${RUN_RC:-0}" ;;
+  'run --locked --package xtask -- ci-fast '*) exit 0 ;;
+  'run --locked --package xtask -- harness-check '*) exit 0 ;;
+  'clippy --locked --workspace '*) exit 0 ;;
   *) exit 99 ;;
 esac
 FORGE
@@ -90,6 +93,12 @@ grep -q -- 'forge test --fast --locked --workspace .*--exclude rustkube-server-s
 grep -q 'workspace binaries (.*--bins) passed' "$tmp/summary"
 grep -q 'workspace tests (forge test --fast) passed' "$tmp/summary"
 grep -q 'workspace doctests (.*crates) passed' "$tmp/summary"
+
+# lint part uses Forge by default for xtask ci-fast, clippy, and parallel harness-check.
+check_shard 0 CI_TIER1_PART=lint
+grep -q -- 'forge run --locked --package xtask -- ci-fast --ledger conformance/ledger.toml' "$tmp/calls"
+grep -q -- 'forge clippy --locked --workspace ' "$tmp/calls"
+grep -q -- 'forge run --locked --package xtask -- harness-check --part lint' "$tmp/calls"
 
 # A new checkout makes every input look newer than the cache. Restore only
 # identical files, including fixtures with spaces, and leave symlinks alone.
