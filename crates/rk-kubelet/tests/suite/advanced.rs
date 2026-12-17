@@ -528,6 +528,142 @@ async fn resize_that_does_not_fit_is_deferred_until_the_node_has_room() {
     h.kubelet.shutdown().await;
 }
 
+/// Extended E2E `sig-node` deferred-resize retry scenario
+/// (`pod_resize.go` `pod-resize-retry-deferred-test-2`): the central queue
+/// admits high-priority pod2 ahead of Guaranteed pod3, then Guaranteed pod3
+/// ahead of older Burstable pod4, wakes the accepted pod worker immediately
+/// (without waiting for its resync timer), and clears entries on revert.
+#[tokio::test(start_paused = true)]
+async fn deferred_resize_retry_queue_orders_priority_qos_and_wakes_workers() {
+    let mut cfg = config();
+    cfg.resources.cpu_millis = 2000;
+    cfg.resources.pods = 16;
+    let h = Harness::start_with(cfg).await;
+    h.create_pod(&pod("pod1", vec![sized("c1", "1200m", "100Mi")]));
+    let mut p2 = pod("pod2", vec![sized("c1", "100m", "100Mi")]);
+    p2.spec.priority = Some(1000);
+    h.create_pod(&p2);
+    let mut p3 = pod("pod3", vec![sized("c1", "100m", "100Mi")]);
+    p3.spec.priority = Some(0);
+    h.create_pod(&p3);
+    let mut p4c = sized("c1", "100m", "100Mi");
+    p4c.resources
+        .limits
+        .get_or_insert_with(BTreeMap::new)
+        .insert("memory".to_owned(), q("200Mi"));
+    let mut p4 = pod("pod4", vec![p4c]);
+    p4.spec.priority = Some(0);
+    h.create_pod(&p4);
+    let mut p5c = sized("c1", "200m", "100Mi");
+    p5c.resources.limits = list("300m", "150Mi");
+    let mut p5 = pod("pod5", vec![p5c]);
+    p5.spec.priority = Some(-1);
+    h.create_pod(&p5);
+    for name in ["pod1", "pod2", "pod3", "pod4", "pod5"] {
+        ready(&h, name).await;
+    }
+    assert_eq!(h.pod("pod3").unwrap().status.qos_class, "Guaranteed");
+    assert_eq!(h.pod("pod4").unwrap().status.qos_class, "Burstable");
+
+    let cpu_resize = |name: &str, cpu: &str| {
+        update_spec(&h, name, |spec| {
+            for c in spec.containers.iter_mut().flatten() {
+                c.resources
+                    .requests
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert("cpu".to_owned(), q(cpu));
+                c.resources
+                    .limits
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert("cpu".to_owned(), q(cpu));
+            }
+        });
+    };
+    // Defer pod4 (oldest), pod3 (Guaranteed), pod2 (priority 1000) and pod5
+    // (lowest priority) while pod1 occupies 1200m.
+    cpu_resize("pod4", "750m");
+    wait_until("pod4 pending", Duration::from_secs(30), || {
+        cond(&h.pod("pod4").unwrap(), "PodResizePending").is_some_and(|c| c.reason == "Deferred")
+    })
+    .await;
+    cpu_resize("pod3", "750m");
+    wait_until("pod3 pending", Duration::from_secs(30), || {
+        cond(&h.pod("pod3").unwrap(), "PodResizePending").is_some_and(|c| c.reason == "Deferred")
+    })
+    .await;
+    cpu_resize("pod2", "1000m");
+    wait_until("pod2 pending", Duration::from_secs(30), || {
+        cond(&h.pod("pod2").unwrap(), "PodResizePending").is_some_and(|c| c.reason == "Deferred")
+    })
+    .await;
+    cpu_resize("pod5", "900m");
+    wait_until("pod5 pending", Duration::from_secs(30), || {
+        cond(&h.pod("pod5").unwrap(), "PodResizePending").is_some_and(|c| c.reason == "Deferred")
+    })
+    .await;
+    wait_until(
+        "four deferred resizes queued",
+        Duration::from_secs(30),
+        || h.kubelet.allocation().pending_resize_count() == 4,
+    )
+    .await;
+
+    // Deleting pod1 frees capacity: high-priority pod2 must win ahead of
+    // Guaranteed pod3 and older Burstable pod4, and its worker must wake and
+    // actuate well before the pod resync timer would fire.
+    h.api
+        .delete::<v1::Pod>(NS, "pod1", Some(0))
+        .expect("delete");
+    wait_until("pod2 resized and woken", Duration::from_secs(5), || {
+        h.pod("pod2").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("1".into(), "100Mi".into()))
+                && cond(&p, "PodResizePending").is_none()
+        })
+    })
+    .await;
+    let p2 = h.pod("pod2").unwrap();
+    assert_eq!(allocated_cpu(&p2, "c1").as_deref(), Some("1"));
+    assert_eq!(
+        allocated_cpu(&h.pod("pod3").unwrap(), "c1").as_deref(),
+        Some("100m")
+    );
+    assert!(cond(&h.pod("pod3").unwrap(), "PodResizePending").is_some());
+    assert!(cond(&h.pod("pod4").unwrap(), "PodResizePending").is_some());
+    assert!(cond(&h.pod("pod5").unwrap(), "PodResizePending").is_some());
+    assert_eq!(h.kubelet.allocation().pending_resize_count(), 3);
+    assert!(h.has_event("ResizeDeferred", "Pod resize Deferred: {"));
+    assert!(h.has_event("ResizeCompleted", "Pod resize completed: {"));
+
+    // Deleting pod5 frees 200m: Guaranteed pod3 must be admitted ahead of
+    // older Burstable pod4; pod4 stays Deferred.
+    h.api
+        .delete::<v1::Pod>(NS, "pod5", Some(0))
+        .expect("delete");
+    wait_until("pod3 resized and woken", Duration::from_secs(5), || {
+        h.pod("pod3").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("750m".into(), "100Mi".into()))
+                && cond(&p, "PodResizePending").is_none()
+        })
+    })
+    .await;
+    assert_eq!(
+        allocated_cpu(&h.pod("pod4").unwrap(), "c1").as_deref(),
+        Some("100m")
+    );
+    assert!(cond(&h.pod("pod4").unwrap(), "PodResizePending").is_some());
+    assert_eq!(h.kubelet.allocation().pending_resize_count(), 1);
+
+    // Reverting pod4's spec to its allocated CPU removes the pending entry
+    // and clears PodResizePending.
+    cpu_resize("pod4", "100m");
+    wait_until("pod4 reverted", Duration::from_secs(30), || {
+        let p = h.pod("pod4").unwrap();
+        cond(&p, "PodResizePending").is_none() && h.kubelet.allocation().pending_resize_count() == 0
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
 /// A runtime that cannot update cgroups in place: no `resources` in the
 /// container status (the API server then rejects `pods/resize`), and a
 /// resize that still arrives is `Infeasible` (upstream

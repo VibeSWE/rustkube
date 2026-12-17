@@ -367,6 +367,33 @@ where
     true
 }
 
+/// Slow safety net for deferred in-place resizes: resource release, shrink
+/// acceptance and termination already trigger an immediate retry.
+fn install_resize_waker<E: KubeletEnv>(shared: &Arc<Shared<E>>) {
+    let weak = Arc::downgrade(shared);
+    shared.alloc.set_resize_waker(Arc::new(move |uid: &str| {
+        if let Some(sh) = weak.upgrade() {
+            if let Some(w) = sh.registry.waker(uid) {
+                w.notify_one();
+            }
+        }
+    }));
+}
+
+async fn pending_resize_retry_loop<E: KubeletEnv>(sh: Arc<Shared<E>>) {
+    let mut stop = sh.shutdown.clone();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(crate::allocation_retry::PENDING_RESIZE_RETRY_INTERVAL) => {}
+            _ = stop.changed() => return,
+        }
+        if *stop.borrow() {
+            return;
+        }
+        let _ = sh.alloc.retry_pending_resizes();
+    }
+}
+
 /// Node-pressure eviction housekeeping (upstream `eviction.Manager.Start`):
 /// every monitoring interval evaluates thresholds over a fresh stats sample,
 /// runs node-level reclamation (dead containers + unused images) and
@@ -479,6 +506,15 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
     let uid = pod.metadata.uid.clone();
     if uid.is_empty() {
         return;
+    }
+    let terminating = removed
+        || pod.metadata.deletion_timestamp.is_some()
+        || crate::status::is_terminal_phase(&pod.status.phase);
+    if terminating {
+        let _ = sh.alloc.cancel_pending_resize(&uid);
+        if sh.alloc.pending_resize_count() > 0 {
+            let _ = sh.alloc.retry_pending_resizes();
+        }
     }
     if !removed {
         // F-330 r4 (R3-1, R3-4): every API observation is checked against
@@ -622,6 +658,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             config,
             ctx,
         });
+        install_resize_waker(&shared);
         Ok(Self {
             shared,
             shutdown_tx,
@@ -927,6 +964,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         ));
 
         self.spawn(eviction_loop(Arc::clone(sh), Arc::clone(&self.health)));
+        self.spawn(pending_resize_retry_loop(Arc::clone(sh)));
 
         if let Some(events) = sh.deps.runtime.take_events() {
             sh.pleg_active.store(true, Ordering::Release);

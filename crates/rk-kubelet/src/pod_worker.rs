@@ -5214,6 +5214,42 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Refreshes the accepted allocation snapshot from the allocation manager.
+    /// `true` when it changed (for example a central deferred-resize retry
+    /// admitted the resize between worker syncs).
+    fn refresh_allocation(&mut self) -> bool {
+        let Some(new_alloc) = self.sh.alloc.allocated(&self.uid) else {
+            return false;
+        };
+        let new_pod = self.sh.alloc.pod_level_alloc(&self.uid);
+        let alloc_changed = match &self.st.alloc {
+            Some(old) => !crate::allocation::same_alloc(old, &new_alloc),
+            None => true,
+        };
+        let pod_changed =
+            !crate::allocation::same_opt_alloc(self.st.pod_alloc.as_ref(), new_pod.as_ref());
+        if !alloc_changed && !pod_changed {
+            return false;
+        }
+        self.st.alloc = Some(new_alloc);
+        self.st.pod_alloc = new_pod;
+        // Accepted resource allocations changed without necessarily changing
+        // metadata.generation; invalidate volume refresh stamp so downward API
+        // `resourceFieldRef` files re-materialise.
+        self.st.volume_refresh_stamp = None;
+        self.reproject();
+        true
+    }
+
+    async fn mark_resize_accepted(&mut self) {
+        self.st.resize_pending = None;
+        self.st.resize_in_progress =
+            Some(self.resize_condition("PodResizeInProgress", None, "", ""));
+        let msg = resize_message("Pod resize started", &self.pod, "");
+        self.record("", EventType::Normal, "ResizeStarted", &msg)
+            .await;
+    }
+
     /// Step 1 of [`Self::sync_resize`]: asks the allocation manager whether
     /// the desired (API) resources may replace the allocation and records
     /// the outcome (`PodResizePending` / `PodResizeInProgress`, events).
@@ -5223,26 +5259,28 @@ impl<E: KubeletEnv> Worker<E> {
     async fn allocate_resize(&mut self, supported: bool) -> bool {
         match self.sh.alloc.resize(&self.api_pod, supported) {
             ResizeDecision::Unchanged => {
-                self.st.resize_pending = None;
-                false
+                if self.refresh_allocation() {
+                    self.mark_resize_accepted().await;
+                    true
+                } else {
+                    self.st.resize_pending = None;
+                    false
+                }
             }
             ResizeDecision::Accepted => {
-                self.st.resize_pending = None;
-                self.st.alloc = self.sh.alloc.allocated(&self.uid);
-                self.st.pod_alloc = self.sh.alloc.pod_level_alloc(&self.uid);
-                // Accepted resource allocations changed without necessarily
-                // changing metadata.generation; invalidate volume refresh stamp
-                // so downward API `resourceFieldRef` files re-materialise.
-                self.st.volume_refresh_stamp = None;
-                self.reproject();
-                self.st.resize_in_progress =
-                    Some(self.resize_condition("PodResizeInProgress", None, "", ""));
-                let msg = resize_message("Pod resize started", &self.pod, "");
-                self.record("", EventType::Normal, "ResizeStarted", &msg)
-                    .await;
+                let _ = self.refresh_allocation();
+                self.mark_resize_accepted().await;
                 true
             }
             ResizeDecision::Pending { reason, message } => {
+                let accepted_elsewhere = self.refresh_allocation();
+                if accepted_elsewhere {
+                    self.st.resize_in_progress =
+                        Some(self.resize_condition("PodResizeInProgress", None, "", ""));
+                    let msg = resize_message("Pod resize started", &self.pod, "");
+                    self.record("", EventType::Normal, "ResizeStarted", &msg)
+                        .await;
+                }
                 let prev = self.st.resize_pending.take();
                 let cond =
                     self.resize_condition("PodResizePending", prev.as_ref(), reason, &message);
@@ -5260,7 +5298,7 @@ impl<E: KubeletEnv> Worker<E> {
                         resize_message(&format!("Pod resize {reason}"), &self.api_pod, &message);
                     self.record("", EventType::Warning, ev, &msg).await;
                 }
-                false
+                accepted_elsewhere
             }
             ResizeDecision::Error(e) => {
                 // Checkpoint write failed: allocation was rolled back and NOT
