@@ -30,12 +30,10 @@ pub(crate) fn normalize_field_validation(raw: Option<&str>) -> Result<Option<Str
         "false" | "ignore" => "Ignore",
         "warn" => "Warn",
         "true" | "strict" => "Strict",
-        other => {
+        _ => {
             return Err(err_cold(
                 CmdErrorKind::Usage,
-                format!(
-                    "invalid field validation `{other}`; expected true, false, strict, warn, or ignore"
-                ),
+                format!("invalid - validate option \"{}\"", value.trim()),
             ));
         }
     };

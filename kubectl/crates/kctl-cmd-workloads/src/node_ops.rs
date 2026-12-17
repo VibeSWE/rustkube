@@ -64,6 +64,8 @@ pub struct DrainArgs {
     pub dry_run: DryRunMode,
     /// Delete pods directly instead of submitting `policy/v1` Eviction objects.
     pub disable_eviction: bool,
+    /// Label selector restricting which pods are drained (`--pod-selector`).
+    pub pod_selector: Option<String>,
 }
 
 async fn patch_unschedulable(
@@ -379,6 +381,7 @@ pub async fn run_drain(
     let pods_resource = ctx.resolve_resource("pods").await?;
     let options = ListOptions {
         field_selector: Some(format!("spec.nodeName={}", args.node)),
+        label_selector: args.pod_selector.clone(),
         accept: Some(MIME_JSON.to_owned()),
         ..ListOptions::default()
     };

@@ -206,7 +206,7 @@ suite = "create"
 
 [[tests]]
 id = "upstream-cmd/create/run_kubectl_create_validate_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "create"
 
@@ -452,13 +452,13 @@ suite = "kubeconfig"
 
 [[tests]]
 id = "upstream-cmd/kubeconfig/run_kubectl_config_set_cluster_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "kubeconfig"
 
 [[tests]]
 id = "upstream-cmd/kubeconfig/run_kubectl_config_set_credentials_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "kubeconfig"
 
@@ -500,7 +500,7 @@ suite = "rbac"
 
 [[tests]]
 id = "upstream-cmd/rbac/run_role_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "rbac"
 
@@ -536,7 +536,7 @@ suite = "scale"
 
 [[tests]]
 id = "upstream-cmd/storage/run_persistent_volume_claims_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "storage"
 

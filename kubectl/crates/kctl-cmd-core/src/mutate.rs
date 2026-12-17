@@ -829,7 +829,8 @@ async fn create_doc(
         None => None,
     };
     let suffix = args.dry_run.status_suffix();
-    let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
+    let field_validation =
+        normalize_field_validation(args.field_validation.as_deref().or(Some("Strict")))?;
     let mut created_doc: Option<DynDoc> = None;
     let mut server_name: Option<String> = None;
     if args.dry_run != DryRunMode::Client {
@@ -1606,14 +1607,62 @@ fn build_ingress_doc(
     Ok(root.to_doc()?)
 }
 
-fn split_resource_group(spec: &str) -> (String, String) {
-    let parts: Vec<&str> = spec.split('.').collect();
-    match parts.as_slice() {
+fn split_rbac_resource_spec(spec: &str) -> (String, String, Option<String>) {
+    let (resource_group, subresource) = match spec.split_once('/') {
+        Some((resource, subresource)) => (resource, Some(subresource.to_owned())),
+        None => (spec, None),
+    };
+    let parts: Vec<&str> = resource_group.split('.').collect();
+    let (group, resource) = match parts.as_slice() {
         [resource] => (String::new(), (*resource).to_owned()),
         [resource, group] => ((*group).to_owned(), (*resource).to_owned()),
         [resource, _version, rest @ ..] => (rest.join("."), (*resource).to_owned()),
-        [] => (String::new(), spec.to_owned()),
+        [] => (String::new(), resource_group.to_owned()),
+    };
+    (group, resource, subresource)
+}
+
+fn split_resource_group(spec: &str) -> (String, String) {
+    let (group, resource, subresource) = split_rbac_resource_spec(spec);
+    let resource = match subresource.filter(|value| !value.is_empty()) {
+        Some(subresource) => format!("{resource}/{subresource}"),
+        None => resource,
+    };
+    (group, resource)
+}
+
+async fn validate_role_resources(
+    ctx: &CommandContext,
+    resources: &[String],
+) -> Result<(), CmdError> {
+    if ctx.mapper().list_resources().is_empty() {
+        return Ok(());
     }
+    for raw in flatten_csv(resources) {
+        let (group, resource, _subresource) = split_rbac_resource_spec(&raw);
+        if resource == "*" {
+            continue;
+        }
+        if group.is_empty() {
+            if ctx.mapper().resolve(&resource).is_err() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    format!("the server doesn't have a resource type \"{resource}\""),
+                ));
+            }
+        } else {
+            let token = format!("{resource}.{group}");
+            if ctx.mapper().resolve(&token).is_err() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    format!(
+                        "the server doesn't have a resource type \"{resource}\" in group \"{group}\""
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_aggregation_rule_pairs(values: &[String]) -> Result<Vec<(String, String)>, CmdError> {
@@ -2045,6 +2094,7 @@ async fn run_subcommand(
             resource_names,
         } => {
             let namespace = namespaced_doc_namespace.clone();
+            validate_role_resources(ctx, resources).await?;
             let doc = build_role_doc(
                 "Role",
                 name,
@@ -2076,6 +2126,7 @@ async fn run_subcommand(
             non_resource_urls,
             aggregation_rule,
         } => {
+            validate_role_resources(ctx, resources).await?;
             let doc = build_role_doc(
                 "ClusterRole",
                 name,

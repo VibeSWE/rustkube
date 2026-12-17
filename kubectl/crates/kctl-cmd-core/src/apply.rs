@@ -58,7 +58,7 @@ pub enum ApplySubcommand {
 }
 
 /// Arguments for the `apply` command.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ApplyArgs {
     /// Optional `apply` subcommand (`set-last-applied` or `view-last-applied`).
     pub subcommand: Option<ApplySubcommand>,
@@ -102,6 +102,37 @@ pub struct ApplyArgs {
     pub record_command: Option<String>,
     /// Output format override (`-o`/`--output`).
     pub output: Option<String>,
+    /// Automatically resolve field conflicts using modified values (`--overwrite`).
+    pub overwrite: bool,
+}
+
+impl Default for ApplyArgs {
+    fn default() -> Self {
+        Self {
+            subcommand: None,
+            create_annotation: false,
+            subresource: None,
+            filename: None,
+            extra_filenames: Vec::new(),
+            filename_recursive: false,
+            kustomize: None,
+            load_restrictor: None,
+            namespace: None,
+            server_side: false,
+            force_conflicts: false,
+            field_manager: None,
+            prune: false,
+            selector: None,
+            prune_allowlist: Vec::new(),
+            all: false,
+            dry_run: DryRunMode::None,
+            field_validation: None,
+            record: false,
+            record_command: None,
+            output: None,
+            overwrite: true,
+        }
+    }
 }
 
 struct Prepared {

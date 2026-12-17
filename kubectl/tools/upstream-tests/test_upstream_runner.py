@@ -7,6 +7,7 @@ Run:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import shutil
@@ -19,6 +20,7 @@ import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -126,6 +128,101 @@ class PortTest(unittest.TestCase):
             self.assertLessEqual(port, 65535)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", ports[-1]))
+
+
+class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
+    def test_controller_manager_omits_root_ca_file(self) -> None:
+        source = inspect.getsource(runner.UpstreamCluster.start)
+        self.assertNotIn("--root-ca-file", source)
+        self.assertIn("--cluster-signing-cert-file", source)
+        self.assertIn("--cluster-signing-key-file", source)
+        self.assertIn("--kubeconfig=", source)
+
+    def test_reset_default_namespace_on_pass_only_resets_context(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            k8s_bin_dir = tmp / "k8s-bin"
+            k8s_bin_dir.mkdir()
+            cluster = runner.UpstreamCluster(tmp / "work", k8s_bin_dir)
+            kubeconfig = tmp / "suite.kubeconfig"
+            kctl = tmp / "kctl"
+            completed = subprocess.CompletedProcess(["kubectl"], 0)
+            with mock.patch.object(
+                runner.subprocess, "run", return_value=completed
+            ) as run:
+                cluster.reset_default_namespace(
+                    kubeconfig, failed=False, kctl_path=str(kctl), timeout=3.0
+                )
+            self.assertEqual(run.call_count, 1)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[0], str(kctl))
+            self.assertEqual(
+                cmd[1:], ["config", "set-context", "--current", "--namespace=default"]
+            )
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs["env"]["KUBECONFIG"], str(kubeconfig))
+            self.assertEqual(kwargs["timeout"], 3.0)
+            self.assertFalse(kwargs["check"])
+
+    def test_reset_default_namespace_on_failure_deletes_leftovers(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            k8s_bin_dir = tmp / "k8s-bin"
+            k8s_bin_dir.mkdir()
+            go_kubectl = k8s_bin_dir / "kubectl"
+            write_executable(go_kubectl, "#!/usr/bin/env bash\nexit 0\n")
+            cluster = runner.UpstreamCluster(tmp / "work", k8s_bin_dir)
+            kubeconfig = tmp / "suite.kubeconfig"
+            kctl = tmp / "kctl"
+            completed = subprocess.CompletedProcess(["kubectl"], 0)
+            with mock.patch.object(
+                runner.subprocess, "run", return_value=completed
+            ) as run:
+                cluster.reset_default_namespace(
+                    kubeconfig, failed=True, kctl_path=str(kctl)
+                )
+            self.assertEqual(run.call_count, 3)
+            commands = [call.args[0] for call in run.call_args_list]
+            # Prefer the upstream Go kubectl when present in --k8s-bin-dir.
+            self.assertTrue(all(cmd[0] == str(go_kubectl) for cmd in commands))
+            self.assertEqual(
+                commands[0][1:],
+                ["config", "set-context", "--current", "--namespace=default"],
+            )
+            self.assertEqual(commands[1][1:3], ["delete", (
+                "deployments,replicasets,statefulsets,daemonsets,pods,"
+                "replicationcontrollers,jobs,cronjobs,configmaps,secrets,"
+                "persistentvolumeclaims"
+            )])
+            self.assertIn("--namespace=default", commands[1])
+            self.assertIn("--all", commands[1])
+            self.assertIn("--ignore-not-found=true", commands[1])
+            self.assertIn("--wait=false", commands[1])
+            self.assertEqual(commands[2][1:4], [
+                "delete", "services", "--namespace=default"
+            ])
+            self.assertIn("metadata.name!=kubernetes", commands[2])
+            self.assertIn("--ignore-not-found=true", commands[2])
+            self.assertIn("--wait=false", commands[2])
+            for call in run.call_args_list:
+                kwargs = call.kwargs
+                self.assertEqual(kwargs["env"]["KUBECONFIG"], str(kubeconfig))
+                self.assertLessEqual(kwargs["timeout"], 10.0)
+
+    def test_reset_default_namespace_swallows_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            k8s_bin_dir = tmp / "k8s-bin"
+            k8s_bin_dir.mkdir()
+            cluster = runner.UpstreamCluster(tmp / "work", k8s_bin_dir)
+            with mock.patch.object(
+                runner.subprocess, "run", side_effect=OSError("kubectl missing")
+            ):
+                cluster.reset_default_namespace(
+                    tmp / "suite.kubeconfig",
+                    failed=True,
+                    kctl_path=str(tmp / "kctl"),
+                )
 
 
 class ReportAndExcerptTest(unittest.TestCase):

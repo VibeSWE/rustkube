@@ -45,9 +45,13 @@ impl Default for DescribeArgs {
 
 #[derive(Default)]
 struct Extras {
+    show_events: bool,
     events: Vec<DynDoc>,
     endpoints: Option<DynDoc>,
     pods: Vec<DynDoc>,
+    replicasets: Vec<DynDoc>,
+    resource_quotas: Vec<DynDoc>,
+    limit_ranges: Vec<DynDoc>,
 }
 
 /// Executes `describe` for one or more objects.
@@ -139,9 +143,9 @@ pub async fn run_describe(
                     Vec::new()
                 };
                 let mut extras = Extras {
+                    show_events: args.show_events,
                     events,
-                    endpoints: None,
-                    pods: Vec::new(),
+                    ..Extras::default()
                 };
                 if kind == "Service" {
                     extras.endpoints =
@@ -178,6 +182,46 @@ pub async fn run_describe(
                         limit,
                     )
                     .await;
+                    if kind == "Deployment" {
+                        let options = ListOptions {
+                            limit,
+                            accept: Some(MIME_JSON.to_owned()),
+                            ..ListOptions::default()
+                        };
+                        extras.replicasets = client
+                            .list_all_pages(
+                                &Gvr::new("apps", "v1", "replicasets"),
+                                namespace.as_deref(),
+                                &options,
+                            )
+                            .await
+                            .unwrap_or_default();
+                    }
+                } else if kind == "PersistentVolumeClaim" {
+                    let options = ListOptions {
+                        limit,
+                        accept: Some(MIME_JSON.to_owned()),
+                        ..ListOptions::default()
+                    };
+                    extras.pods = client
+                        .list_all_pages(&Gvr::core("pods"), namespace.as_deref(), &options)
+                        .await
+                        .unwrap_or_default();
+                } else if kind == "Namespace" {
+                    let options = ListOptions {
+                        limit,
+                        accept: Some(MIME_JSON.to_owned()),
+                        ..ListOptions::default()
+                    };
+                    let ns = Some(name.as_str());
+                    extras.resource_quotas = client
+                        .list_all_pages(&Gvr::core("resourcequotas"), ns, &options)
+                        .await
+                        .unwrap_or_default();
+                    extras.limit_ranges = client
+                        .list_all_pages(&Gvr::core("limitranges"), ns, &options)
+                        .await
+                        .unwrap_or_default();
                 }
                 print_description(&doc, &extras, out)?;
             }
@@ -473,16 +517,30 @@ fn print_environment(
         return dline(out, indent, "Environment", "<none>");
     }
     section(out, indent, "Environment:")?;
-    for item in items {
-        let key = field_str(doc, item, "name").unwrap_or("");
-        let value = if let Some(value) = field_str(doc, item, "value") {
-            value.to_owned()
-        } else if let Some(source) = field(doc, item, "valueFrom") {
-            compact_value(doc, source)
-        } else {
-            "<not set>".to_owned()
-        };
-        dline(out, indent + 2, key, &value)?;
+    let rows: Vec<(String, String)> = items
+        .into_iter()
+        .map(|item| {
+            let key = field_str(doc, item, "name").unwrap_or("").to_owned();
+            let value = if let Some(value) = field_str(doc, item, "value") {
+                value.to_owned()
+            } else if let Some(source) = field(doc, item, "valueFrom") {
+                compact_value(doc, source)
+            } else {
+                "<not set>".to_owned()
+            };
+            (key, value)
+        })
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(key, _)| key.len().saturating_add(1))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2);
+    for (key, value) in rows {
+        let padding = width.saturating_sub(key.len().saturating_add(1));
+        let line = format!("{}{key}:{}{value}", spaces(indent + 2), spaces(padding));
+        write_line(out, &line)?;
     }
     Ok(())
 }
@@ -585,11 +643,11 @@ fn print_volumes(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let Some(volumes) = field(doc, pod_spec, "volumes") else {
-        return Ok(());
+        return dline(out, indent, "Volumes", "<none>");
     };
     let items = array_nodes(doc, volumes);
     if items.is_empty() {
-        return Ok(());
+        return dline(out, indent, "Volumes", "<none>");
     }
     let mut rows = Vec::new();
     for volume in items {
@@ -660,6 +718,12 @@ pub(crate) fn print_pod_template(
 }
 
 fn event_section(extras: &Extras, out: &mut impl std::io::Write) -> Result<(), CmdError> {
+    if !extras.show_events {
+        return Ok(());
+    }
+    if extras.events.is_empty() {
+        return write_line(out, "Events:  <none>");
+    }
     print_events_section(out, &extras.events)
 }
 
@@ -671,9 +735,13 @@ fn print_description(
     let kind = doc_kind(doc).unwrap_or("");
     match kind {
         "Pod" => print_pod(doc, extras, out),
-        "Deployment" | "ReplicaSet" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob" => {
-            print_workload(doc, kind, extras, out)
-        }
+        "Deployment"
+        | "ReplicaSet"
+        | "ReplicationController"
+        | "StatefulSet"
+        | "DaemonSet"
+        | "Job"
+        | "CronJob" => print_workload(doc, kind, extras, out),
         "Service" => print_service(doc, extras, out),
         "Endpoints" => print_endpoints(doc, out),
         "EndpointSlice" => print_endpoint_slice(doc, out),
@@ -683,7 +751,7 @@ fn print_description(
         "ConfigMap" => print_configmap(doc, out),
         "Secret" => print_secret(doc, out),
         "ServiceAccount" => print_service_account(doc, out),
-        "Namespace" => print_namespace(doc, out),
+        "Namespace" => print_namespace(doc, extras, out),
         "PersistentVolume" => print_persistent_volume(doc, extras, out),
         "PersistentVolumeClaim" => print_pvc(doc, extras, out),
         "StorageClass" => print_storage_class(doc, out),
@@ -791,11 +859,25 @@ fn print_workload(
     print_name(doc, out)?;
     print_namespace_if_present(doc, out)?;
     print_labels_annotations(doc, 0, out)?;
+    let owners = owner_reference_strings(doc);
+    if !owners.is_empty() {
+        dline(out, 0, "Controlled By", &owners.join(", "))?;
+    }
     let selector = path_node(doc, &["spec", "selector"])
         .map_or_else(|| "<none>".to_owned(), |node| selector_string(doc, node));
     let spec = path_node(doc, &["spec"]);
     let status = path_node(doc, &["status"]);
-    if kind == "Deployment" || kind == "ReplicaSet" || kind == "StatefulSet" {
+    if kind == "ReplicaSet" || kind == "ReplicationController" {
+        let desired = spec
+            .and_then(|node| field_i64(doc, node, "replicas"))
+            .unwrap_or(1);
+        let current = status
+            .and_then(|node| field_i64(doc, node, "replicas"))
+            .unwrap_or(0);
+        let summary = format!("{current} current / {desired} desired");
+        dline(out, 0, "Replicas", &summary)?;
+        dline(out, 0, "Pods Status", &pods_status_summary(&extras.pods))?;
+    } else if kind == "Deployment" || kind == "StatefulSet" {
         let desired = spec
             .and_then(|node| field_i64(doc, node, "replicas"))
             .unwrap_or(1);
@@ -938,6 +1020,9 @@ fn print_workload(
         }
     }
     dline(out, 0, "Selector", &selector)?;
+    if kind == "Deployment" {
+        print_deployment_replicasets(&extras.replicasets, out)?;
+    }
     let template = if kind == "CronJob" {
         path_node(doc, &["spec", "jobTemplate", "spec", "template"])
     } else {
@@ -951,6 +1036,61 @@ fn print_workload(
         print_conditions(doc, conditions, 0, out)?;
     }
     event_section(extras, out)
+}
+
+fn owner_reference_strings(doc: &DynDoc) -> Vec<String> {
+    let Some(owners) = path_node(doc, &["metadata", "ownerReferences"]) else {
+        return Vec::new();
+    };
+    array_nodes(doc, owners)
+        .into_iter()
+        .map(|owner| {
+            format!(
+                "{}/{}",
+                field_str(doc, owner, "kind").unwrap_or(""),
+                field_str(doc, owner, "name").unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+fn pods_status_summary(pods: &[DynDoc]) -> String {
+    let mut running = 0usize;
+    let mut waiting = 0usize;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for pod in pods {
+        match path_str(pod, &["status", "phase"]).unwrap_or("") {
+            "Running" => running += 1,
+            "Succeeded" => succeeded += 1,
+            "Failed" => failed += 1,
+            _ => waiting += 1,
+        }
+    }
+    format!("{running} Running / {waiting} Waiting / {succeeded} Succeeded / {failed} Failed")
+}
+
+fn print_deployment_replicasets(
+    replicasets: &[DynDoc],
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if replicasets.is_empty() {
+        return Ok(());
+    }
+    let mut rows = Vec::with_capacity(replicasets.len());
+    for rs in replicasets {
+        let name = doc_name(rs).unwrap_or("").to_owned();
+        let desired = path_node(rs, &["spec", "replicas"])
+            .and_then(|node| rs.as_i64(node))
+            .unwrap_or(1);
+        let current = path_node(rs, &["status", "replicas"])
+            .and_then(|node| rs.as_i64(node))
+            .unwrap_or(0);
+        rows.push(vec![name, desired.to_string(), current.to_string()]);
+    }
+    rows.sort();
+    section(out, 0, "ReplicaSets:")?;
+    write_table(out, &["Name", "Desired", "Current"], &rows, 2)
 }
 
 fn endpoints_summary(doc: &DynDoc) -> String {
@@ -1340,6 +1480,12 @@ fn print_node(
         },
     )?;
     print_labels_annotations(doc, 0, out)?;
+    dline(
+        out,
+        0,
+        "CreationTimestamp",
+        path_str(doc, &["metadata", "creationTimestamp"]).unwrap_or("<none>"),
+    )?;
     if let Some(taints) = path_node(doc, &["spec", "taints"]) {
         let items = array_nodes(doc, taints);
         if items.is_empty() {
@@ -1404,22 +1550,30 @@ fn print_node(
                 &rows,
                 2,
             )?;
+        } else {
+            dline(out, 0, "Conditions", "<none>")?;
         }
+    } else {
+        dline(out, 0, "Conditions", "<none>")?;
     }
-    if let Some(addresses) = path_node(doc, &["status", "addresses"]) {
-        let rows: Vec<Vec<String>> = array_nodes(doc, addresses)
-            .into_iter()
-            .map(|address| {
-                vec![
-                    field_str(doc, address, "type").unwrap_or("").to_owned(),
-                    field_str(doc, address, "address").unwrap_or("").to_owned(),
-                ]
-            })
-            .collect();
-        if !rows.is_empty() {
-            section(out, 0, "Addresses:")?;
-            write_table(out, &["Type", "Address"], &rows, 2)?;
-        }
+    let addresses = path_node(doc, &["status", "addresses"])
+        .map(|node| {
+            array_nodes(doc, node)
+                .into_iter()
+                .map(|address| {
+                    vec![
+                        field_str(doc, address, "type").unwrap_or("").to_owned(),
+                        field_str(doc, address, "address").unwrap_or("").to_owned(),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if addresses.is_empty() {
+        dline(out, 0, "Addresses", "<none>")?;
+    } else {
+        section(out, 0, "Addresses:")?;
+        write_table(out, &["Type", "Address"], &addresses, 2)?;
     }
     print_named_map(
         doc,
@@ -1624,7 +1778,11 @@ fn print_service_account(doc: &DynDoc, out: &mut impl std::io::Write) -> Result<
     Ok(())
 }
 
-fn print_namespace(doc: &DynDoc, out: &mut impl std::io::Write) -> Result<(), CmdError> {
+fn print_namespace(
+    doc: &DynDoc,
+    extras: &Extras,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
     print_name(doc, out)?;
     print_labels_annotations(doc, 0, out)?;
     dline(
@@ -1635,6 +1793,34 @@ fn print_namespace(doc: &DynDoc, out: &mut impl std::io::Write) -> Result<(), Cm
     )?;
     if let Some(conditions) = path_node(doc, &["status", "conditions"]) {
         print_conditions(doc, Some(conditions), 0, out)?;
+    }
+    if extras.resource_quotas.is_empty() {
+        write_line(out, "No resource quota.")?;
+    } else {
+        section(out, 0, "Resource Quotas:")?;
+        for quota in &extras.resource_quotas {
+            let name = doc_name(quota).unwrap_or("");
+            let hard = path_node(quota, &["spec", "hard"]).map_or_else(
+                || "<none>".to_owned(),
+                |node| map_compact(quota, Some(node)),
+            );
+            dline(out, 2, "Name", name)?;
+            dline(out, 2, "Hard", &hard)?;
+        }
+    }
+    if extras.limit_ranges.is_empty() {
+        write_line(out, "No LimitRange resource.")?;
+    } else {
+        section(out, 0, "LimitRange:")?;
+        for limit_range in &extras.limit_ranges {
+            let name = doc_name(limit_range).unwrap_or("");
+            let limits = path_node(limit_range, &["spec", "limits"]).map_or_else(
+                || "<none>".to_owned(),
+                |node| compact_value(limit_range, node),
+            );
+            dline(out, 2, "Name", name)?;
+            dline(out, 2, "Limits", &limits)?;
+        }
     }
     Ok(())
 }
@@ -1755,9 +1941,36 @@ fn print_pvc(doc: &DynDoc, extras: &Extras, out: &mut impl std::io::Write) -> Re
         "VolumeMode",
         path_str(doc, &["spec", "volumeMode"]).unwrap_or("Filesystem"),
     )?;
+    let claim = doc_name(doc).unwrap_or("");
+    let mounted: Vec<String> = extras
+        .pods
+        .iter()
+        .filter(|pod| pod_mounts_claim(pod, claim))
+        .filter_map(|pod| doc_name(pod).map(str::to_owned))
+        .collect();
+    let mounted_by = if mounted.is_empty() {
+        "<none>".to_owned()
+    } else {
+        mounted.join(", ")
+    };
+    dline(out, 0, "Mounted By", &mounted_by)?;
     let conditions = path_node(doc, &["status", "conditions"]);
     print_conditions(doc, conditions, 0, out)?;
     event_section(extras, out)
+}
+
+fn pod_mounts_claim(pod: &DynDoc, claim: &str) -> bool {
+    if claim.is_empty() {
+        return false;
+    }
+    let Some(volumes) = path_node(pod, &["spec", "volumes"]) else {
+        return false;
+    };
+    array_nodes(pod, volumes).into_iter().any(|volume| {
+        field(pod, volume, "persistentVolumeClaim")
+            .and_then(|node| field_str(pod, node, "claimName"))
+            == Some(claim)
+    })
 }
 
 fn print_storage_class(doc: &DynDoc, out: &mut impl std::io::Write) -> Result<(), CmdError> {

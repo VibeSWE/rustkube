@@ -1312,14 +1312,26 @@ impl KubeClient {
     }
 }
 
+fn format_response_log(
+    method: &Method,
+    url: &str,
+    status: StatusCode,
+    elapsed: Duration,
+) -> String {
+    let status_text = match status.canonical_reason() {
+        Some(reason) => format!("{} {reason}", status.as_u16()),
+        None => status.as_u16().to_string(),
+    };
+    format!(
+        "I0000 00:00:00.000000       1 round_trippers.go:553] \"Response\" verb=\"{method}\" url=\"{url}\" status=\"{status_text}\" milliseconds={}",
+        elapsed.as_millis()
+    )
+}
+
 #[allow(clippy::print_stderr)]
 fn log_request(verbosity: u8, method: &Method, url: &str, status: StatusCode, elapsed: Duration) {
     if verbosity >= 6 {
-        eprintln!(
-            "I0000 00:00:00.000000       1 round_trippers.go:553] {method} {url} {} in {} milliseconds",
-            status.as_u16(),
-            elapsed.as_millis()
-        );
+        eprintln!("{}", format_response_log(method, url, status, elapsed));
     }
 }
 
@@ -1578,4 +1590,38 @@ fn decode_list_page(response: &RawResponse) -> Result<(Vec<DynDoc>, Option<Strin
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
     Ok((items, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Method, StatusCode, format_response_log};
+
+    #[test]
+    fn response_log_uses_structured_klog_format_and_preserves_query() {
+        let log = format_response_log(
+            &Method::GET,
+            "http://127.0.0.1:6443/api/v1/namespaces/default/pods?limit=500",
+            StatusCode::OK,
+            Duration::from_millis(12),
+        );
+        assert_eq!(
+            log,
+            "I0000 00:00:00.000000       1 round_trippers.go:553] \"Response\" verb=\"GET\" url=\"http://127.0.0.1:6443/api/v1/namespaces/default/pods?limit=500\" status=\"200 OK\" milliseconds=12"
+        );
+    }
+
+    #[test]
+    fn response_log_omits_reason_phrase_for_unknown_status() {
+        let status = StatusCode::from_u16(599).expect("valid status code");
+        let log = format_response_log(
+            &Method::POST,
+            "http://127.0.0.1:6443/api/v1/namespaces",
+            status,
+            Duration::from_millis(7),
+        );
+        assert_eq!(
+            log,
+            "I0000 00:00:00.000000       1 round_trippers.go:553] \"Response\" verb=\"POST\" url=\"http://127.0.0.1:6443/api/v1/namespaces\" status=\"599\" milliseconds=7"
+        );
+    }
 }

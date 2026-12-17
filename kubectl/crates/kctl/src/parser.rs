@@ -336,6 +336,7 @@ fn take_bool(idx: &mut usize, inline: Option<&str>, flag: &str) -> Result<bool, 
 fn apply_template_flag(output: &mut Option<String>, value: &str) {
     let prefix = match output.as_deref().map(str::trim) {
         Some("jsonpath") => "jsonpath",
+        Some("jsonpath-as-json") => "jsonpath-as-json",
         _ => "go-template",
     };
     *output = Some(format!("{prefix}={value}"));
@@ -458,7 +459,8 @@ fn parse_request_timeout(raw: &str) -> Result<Option<u64>, KctlError> {
     if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("0s") {
         return Ok(None);
     }
-    let duration = parse_duration(trimmed).map_err(KctlError::from)?;
+    let duration = parse_duration(trimmed)
+        .map_err(|_error| err_cold(2, format!("Invalid timeout value: {raw}")))?;
     let millis = duration.as_millis();
     if millis == 0 {
         Ok(None)
@@ -921,6 +923,8 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         all_namespaces: globals.all_namespaces,
         ..GetArgs::default()
     };
+    let mut raw_output: Option<String> = None;
+    let mut template: Option<String> = None;
     let mut positionals: Vec<&str> = Vec::new();
     let mut idx = 0usize;
     while let Some(&arg) = rest.get(idx) {
@@ -930,7 +934,12 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
             let value = take_value(rest, &mut idx, inline, "--output")?;
-            args.output.format = parse_output_format(value)?;
+            raw_output = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--template") {
+            let value = take_value(rest, &mut idx, inline, "--template")?;
+            template = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--watch").or_else(|| match_short_bool(arg, "-w")) {
@@ -1024,6 +1033,12 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         }
         positionals.push(arg);
         idx += 1;
+    }
+    if let Some(tmpl) = template {
+        apply_template_flag(&mut raw_output, &tmpl);
+    }
+    if let Some(raw) = raw_output.as_deref() {
+        args.output.format = parse_output_format(raw)?;
     }
     let (resources, names) = split_positionals(&positionals);
     args.resources = resources;
@@ -1154,6 +1169,10 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         }
         if let Some(inline) = match_long(arg, "--create-annotation") {
             args.create_annotation = take_bool(&mut idx, inline, "--create-annotation")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--overwrite") {
+            args.overwrite = take_bool(&mut idx, inline, "--overwrite")?;
             continue;
         }
         return Err(err_cold(2, format!("unknown argument `{arg}` for `apply`")));
@@ -1933,6 +1952,7 @@ fn parse_config(
     let mut current = false;
     let mut output: Option<String> = None;
     let mut set_raw_bytes = false;
+    let mut embed_certs = false;
     let mut cluster: Option<String> = None;
     let mut user: Option<String> = None;
     let mut certificate_authority: Option<String> = None;
@@ -1956,6 +1976,10 @@ fn parse_config(
         }
         if let Some(inline) = match_long(arg, "--set-raw-bytes") {
             set_raw_bytes = take_bool(&mut idx, inline, "--set-raw-bytes")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--embed-certs") {
+            embed_certs = take_bool(&mut idx, inline, "--embed-certs")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
@@ -2174,6 +2198,7 @@ fn parse_config(
         action,
         output,
         set_raw_bytes,
+        embed_certs,
     }))
 }
 
@@ -3512,6 +3537,11 @@ fn parse_drain(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         }
         if let Some(inline) = match_long(arg, "--disable-eviction") {
             args.disable_eviction = take_bool(&mut idx, inline, "--disable-eviction")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--pod-selector") {
+            let value = take_value(rest, &mut idx, inline, "--pod-selector")?;
+            args.pod_selector = Some(value.to_owned());
             continue;
         }
         if arg.starts_with('-') {

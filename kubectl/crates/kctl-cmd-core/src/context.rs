@@ -62,6 +62,8 @@ pub struct CommandContext {
     server_url: Option<String>,
     default_namespace: String,
     schema: SchemaRegistry,
+    request_timeout_secs: Option<u64>,
+    verbosity: u8,
 }
 
 impl CommandContext {
@@ -83,6 +85,8 @@ impl CommandContext {
             server_url,
             default_namespace: default_ns.into(),
             schema: SchemaRegistry::builtin(),
+            request_timeout_secs: None,
+            verbosity: 0,
         }
     }
 
@@ -130,6 +134,8 @@ impl CommandContext {
             server_url: Some(server_url),
             default_namespace,
             schema: SchemaRegistry::builtin(),
+            request_timeout_secs: flags.request_timeout_secs,
+            verbosity: flags.verbosity,
         })
     }
 
@@ -145,6 +151,8 @@ impl CommandContext {
             server_url: None,
             default_namespace: default_ns.into(),
             schema: SchemaRegistry::builtin(),
+            request_timeout_secs: None,
+            verbosity: 0,
         }
     }
 
@@ -281,6 +289,25 @@ impl CommandContext {
     #[must_use]
     pub fn schema(&self) -> &SchemaRegistry {
         &self.schema
+    }
+
+    /// Returns the configured request timeout in seconds, if any.
+    #[must_use]
+    pub fn request_timeout_secs(&self) -> Option<u64> {
+        self.request_timeout_secs
+    }
+
+    /// Returns the configured request logging verbosity (`-v`/`--v`).
+    #[must_use]
+    pub fn verbosity(&self) -> u8 {
+        self.verbosity
+    }
+
+    /// Overrides the request timeout in seconds used by watch streams.
+    #[must_use]
+    pub fn with_request_timeout_secs(mut self, seconds: Option<u64>) -> Self {
+        self.request_timeout_secs = seconds;
+        self
     }
 
     /// Resolves the effective namespace from an optional explicit override.

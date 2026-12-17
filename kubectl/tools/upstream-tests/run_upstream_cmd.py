@@ -642,7 +642,9 @@ class UpstreamCluster:
             f"--client-ca-file={certs['ca_crt']}",
             f"--cluster-signing-cert-file={certs['ca_crt']}",
             f"--cluster-signing-key-file={certs['ca_key']}",
-            f"--root-ca-file={certs['ca_crt']}",
+            # Upstream hack/make-rules/test-cmd.sh omits the root CA file flag
+            # so root-ca-cert-publisher does not auto-create kube-root-ca.crt
+            # in every namespace (tests expect 0 ConfigMaps in fresh namespaces).
             f"--service-account-private-key-file={certs['sa_key']}",
         ]
         ctrlmgr_proc = self._spawn(
@@ -697,6 +699,78 @@ class UpstreamCluster:
                 f"failed to bootstrap synthetic node via {kubectl_path}: "
                 f"{(proc.stderr or proc.stdout).strip()}"
             )
+
+    def _cleanup_kubectl(self, kctl_path: str | None = None) -> str | None:
+        if self.k8s_bin_dir is not None:
+            go_kubectl = self.k8s_bin_dir / "kubectl"
+            if go_kubectl.is_file():
+                return str(go_kubectl)
+        if kctl_path:
+            return kctl_path
+        linked = self.workdir / "bin" / "kubectl"
+        return str(linked) if linked.exists() else None
+
+    def reset_default_namespace(
+        self,
+        kubeconfig: Path | None = None,
+        *,
+        failed: bool = False,
+        kctl_path: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        """Best-effort reset of the suite kubeconfig's namespace to default.
+
+        On failed/timed-out suites, also delete namespaced leftovers in
+        ``default`` so subsequent suites that omit create_and_use_new_namespace
+        are not poisoned. All errors are swallowed.
+        """
+        kubectl = self._cleanup_kubectl(kctl_path)
+        if not kubectl:
+            return
+        target_kubeconfig = self.kubeconfig if kubeconfig is None else kubeconfig
+        env = dict(os.environ)
+        env["KUBECONFIG"] = str(target_kubeconfig)
+
+        def _run(args: list[str]) -> None:
+            try:
+                subprocess.run(
+                    [kubectl, *args],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+        _run(["config", "set-context", "--current", "--namespace=default"])
+        if not failed:
+            return
+        _run(
+            [
+                "delete",
+                "deployments,replicasets,statefulsets,daemonsets,pods,"
+                "replicationcontrollers,jobs,cronjobs,configmaps,secrets,"
+                "persistentvolumeclaims",
+                "--namespace=default",
+                "--all",
+                "--ignore-not-found=true",
+                "--wait=false",
+            ]
+        )
+        _run(
+            [
+                "delete",
+                "services",
+                "--namespace=default",
+                "--field-selector",
+                "metadata.name!=kubernetes",
+                "--ignore-not-found=true",
+                "--wait=false",
+            ]
+        )
 
     def _spawn(
         self, name: str, cmd: list[str], log_path: Path
@@ -983,6 +1057,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 }
             )
             result = run_suite_process(env, timeout_secs, workdir)
+            suite_failed = result.status in ("fail", "timeout")
             entry_report: dict[str, Any] = {
                 "id": entry["id"],
                 "status": result.status,
@@ -1013,6 +1088,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 try:
                     _link_kubectl(bin_dir, compare_go)
                     go_result = run_suite_process(go_env, timeout_secs, workdir)
+                    suite_failed = suite_failed or go_result.status in (
+                        "fail",
+                        "timeout",
+                    )
                     entry_report["go_kubectl_status"] = (
                         "pass"
                         if go_result.status in ("pass", "skipped")
@@ -1025,6 +1104,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     )
                 finally:
                     _link_kubectl(bin_dir, kctl_abs)
+            if not args.skip_cluster:
+                cluster.reset_default_namespace(
+                    suite_kubeconfig,
+                    failed=suite_failed,
+                    kctl_path=kctl_abs,
+                )
             results.append(entry_report)
     finally:
         cluster.stop()

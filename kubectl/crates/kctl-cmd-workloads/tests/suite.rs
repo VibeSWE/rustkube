@@ -4606,3 +4606,360 @@ async fn describe_without_names_lists_with_chunk_size_limit() {
         "{requests:?}"
     );
 }
+
+#[tokio::test]
+async fn describe_pvc_lists_mounted_by_and_empty_events() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "persistentvolumeclaims",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"data-pvc","namespace":"default","uid":"pvc-uid"},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"standard"},"status":{"phase":"Bound","capacity":{"storage":"1Gi"}}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web-0","namespace":"default"},"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-pvc"}}],"containers":[{"name":"web","image":"nginx"}]},"status":{"phase":"Running"}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"other-0","namespace":"default"},"spec":{"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"other-pvc"}}],"containers":[{"name":"web","image":"nginx"}]},"status":{"phase":"Running"}}"#,
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["persistentvolumeclaim/data-pvc".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe pvc");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in ["Name:", "Mounted By:", "web-0", "Events:  <none>"] {
+        assert!(
+            text.contains(needle),
+            "pvc describe missing `{needle}` in:\n{text}"
+        );
+    }
+    assert!(!text.contains("other-0"), "{text}");
+    let requests: Vec<String> = server.requests()[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .collect();
+    assert!(
+        requests
+            .iter()
+            .any(|uri| uri.contains("/pods") && uri.contains("limit=500")),
+        "{requests:?}"
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["persistentvolumeclaim/data-pvc".to_owned()],
+            chunk_size: Some(0),
+            show_events: false,
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe pvc without events");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(!text.contains("Events:"), "{text}");
+    let after = server.requests();
+    let pvc_requests: Vec<String> = after[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .collect();
+    assert!(
+        pvc_requests.iter().all(|uri| !uri.contains("/events")),
+        "show_events=false must not fetch events: {pvc_requests:?}"
+    );
+    assert!(
+        pvc_requests
+            .iter()
+            .filter(|uri| uri.contains("/pods"))
+            .all(|uri| !uri.contains("limit=")),
+        "chunk_size=0 must omit limit: {pvc_requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn describe_namespace_lists_resource_quotas_and_limit_ranges() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "namespaces",
+        None,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"team","labels":{"env":"team"}},"status":{"phase":"Active"}}"#,
+    );
+    let mut out = Vec::new();
+    let before = server.requests().len();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["namespace/team".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe namespace");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("No resource quota."), "{text}");
+    assert!(text.contains("No LimitRange resource."), "{text}");
+    let requests: Vec<String> = server.requests()[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .collect();
+    for path in [
+        "/namespaces/team/resourcequotas",
+        "/namespaces/team/limitranges",
+    ] {
+        assert!(
+            requests
+                .iter()
+                .any(|uri| uri.contains(path) && uri.contains("limit=500")),
+            "missing limit=500 on {path}: {requests:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn describe_replicaset_and_replicationcontroller_sections() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "replicasets",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"ReplicaSet",
+          "metadata":{"name":"frontend-rs","namespace":"default","labels":{"app":"frontend"},"ownerReferences":[{"kind":"Deployment","name":"frontend","uid":"dep-1"}]},
+          "spec":{
+            "replicas":2,
+            "selector":{"matchLabels":{"app":"frontend"}},
+            "template":{
+              "metadata":{"labels":{"app":"frontend"}},
+              "spec":{
+                "containers":[{"name":"web","image":"nginx:1.25","env":[{"name":"GET_HOSTS_FROM","value":"dns"}]}],
+                "volumes":[{"name":"data","configMap":{"name":"cfg"}}]
+              }
+            }
+          },
+          "status":{"replicas":2,"readyReplicas":2,"availableReplicas":2}
+        }"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"frontend-rs-1","namespace":"default","labels":{"app":"frontend"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]},"status":{"phase":"Running"}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"frontend-rs-2","namespace":"default","labels":{"app":"frontend"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]},"status":{"phase":"Pending"}}"#,
+    );
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["replicaset/frontend-rs".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe replicaset");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Name:",
+        "frontend-rs",
+        "Labels:",
+        "Selector:",
+        "Controlled By:",
+        "Deployment/frontend",
+        "Replicas:",
+        "2 current / 2 desired",
+        "Pods Status:",
+        "1 Running / 1 Waiting",
+        "Pod Template:",
+        "Image:",
+        "nginx:1.25",
+        "Environment:",
+        "GET_HOSTS_FROM:  dns",
+        "Volumes:",
+        "data",
+    ] {
+        assert!(
+            text.contains(needle),
+            "replicaset describe missing `{needle}` in:\n{text}"
+        );
+    }
+
+    mock.seed(
+        "",
+        "replicationcontrollers",
+        Some("default"),
+        r#"{
+          "apiVersion":"v1","kind":"ReplicationController",
+          "metadata":{"name":"rc","namespace":"default","labels":{"app":"rc"},"ownerReferences":[{"kind":"Deployment","name":"frontend","uid":"dep-1"}]},
+          "spec":{
+            "replicas":1,
+            "selector":{"app":"rc"},
+            "template":{
+              "metadata":{"labels":{"app":"rc"}},
+              "spec":{"containers":[{"name":"web","image":"nginx:1.24","env":[{"name":"GET_HOSTS_FROM","value":"dns"}]}]}
+            }
+          },
+          "status":{"replicas":1,"readyReplicas":1}
+        }"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"rc-pod","namespace":"default","labels":{"app":"rc"}},"spec":{"containers":[{"name":"web","image":"nginx:1.24"}]},"status":{"phase":"Running"}}"#,
+    );
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["replicationcontroller/rc".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe replicationcontroller");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Name:",
+        "Labels:",
+        "Selector:",
+        "Controlled By:",
+        "Deployment/frontend",
+        "Replicas:",
+        "1 current / 1 desired",
+        "Pods Status:",
+        "1 Running / 0 Waiting",
+        "Pod Template:",
+        "Image:",
+        "nginx:1.24",
+        "Environment:",
+        "GET_HOSTS_FROM:  dns",
+        "Volumes:",
+        "<none>",
+    ] {
+        assert!(
+            text.contains(needle),
+            "replicationcontroller describe missing `{needle}` in:\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn describe_node_prints_creation_timestamp() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-ts","uid":"node-ts-uid","creationTimestamp":"2026-12-17T08:00:00Z"},"spec":{"unschedulable":false},"status":{"capacity":{"cpu":"4"}}}"#,
+    );
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["node/node-ts".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe node");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Name:",
+        "node-ts",
+        "Labels:",
+        "CreationTimestamp:",
+        "2026-12-17T08:00:00Z",
+        "Conditions:",
+        "Addresses:",
+        "Capacity:",
+        "Non-terminated Pods:",
+    ] {
+        assert!(
+            text.contains(needle),
+            "node describe missing `{needle}` in:\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn drain_pod_selector_filters_listed_pods() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-sel","uid":"n-sel"},"spec":{"unschedulable":false}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-web","namespace":"default","labels":{"app":"web"},"ownerReferences":[{"kind":"ReplicaSet","name":"web-rs","uid":"web-rs-uid"}]},"spec":{"nodeName":"node-sel","containers":[{"name":"web","image":"nginx"}]},"status":{"phase":"Running"}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-other","namespace":"default","labels":{"app":"other"},"ownerReferences":[{"kind":"ReplicaSet","name":"other-rs","uid":"other-rs-uid"}]},"spec":{"nodeName":"node-sel","containers":[{"name":"other","image":"busybox"}]},"status":{"phase":"Running"}}"#,
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_drain(
+        &ctx,
+        &DrainArgs {
+            node: "node-sel".to_owned(),
+            pod_selector: Some("app=web".to_owned()),
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("drain with pod selector");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("pod/web evicted") || text.contains("pod/pod-web evicted"),
+        "{text}"
+    );
+    let requests: Vec<String> = server.requests()[before..]
+        .iter()
+        .filter(|request| request.method == Method::GET)
+        .map(|request| request.uri.clone())
+        .collect();
+    assert!(
+        requests.iter().any(|uri| {
+            uri.contains("/pods")
+                && uri.contains("labelSelector=app%3Dweb")
+                && uri.contains("fieldSelector=spec.nodeName%3Dnode-sel")
+        }),
+        "{requests:?}"
+    );
+    assert!(!mock.contains("", "pods", Some("default"), "pod-web"));
+    assert!(mock.contains("", "pods", Some("default"), "pod-other"));
+}

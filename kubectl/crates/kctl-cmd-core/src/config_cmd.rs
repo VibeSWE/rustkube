@@ -1,13 +1,14 @@
 //! `kctl config` subcommands built on `kctl-kubeconfig`.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use kctl_dyndoc::ScratchBuf;
 use kctl_kubeconfig::{
-    ClusterConfig, ContextConfig, KubeConfig, SecretString, UserConfig, delete_cluster,
-    delete_context, delete_user, encode_base64, load_with_explicit, serialize_kubeconfig_yaml,
-    set_cluster, set_context, set_credentials, use_context,
+    ClusterConfig, ContextConfig, KubeConfig, SecretBytes, SecretString, UserConfig,
+    delete_cluster, delete_context, delete_user, encode_base64, load_with_explicit,
+    serialize_kubeconfig_yaml, set_cluster, set_context, set_credentials, use_context,
 };
 use kctl_yaml::{YamlLimits, encode_yaml, parse_yaml};
 
@@ -127,6 +128,8 @@ pub struct ConfigArgs {
     pub output: Option<String>,
     /// Base64-encode values set via `config set` (`--set-raw-bytes`).
     pub set_raw_bytes: bool,
+    /// Embed certificate file contents as base64 data (`--embed-certs`).
+    pub embed_certs: bool,
 }
 
 fn target_kubeconfig_path(explicit: Option<&Path>) -> Result<PathBuf, CmdError> {
@@ -147,6 +150,23 @@ fn target_kubeconfig_path(explicit: Option<&Path>) -> Result<PathBuf, CmdError> 
         CmdErrorKind::Kubeconfig,
         "HOME environment variable is not set",
     ))
+}
+
+fn read_cert_bytes(path: &str) -> Result<Vec<u8>, CmdError> {
+    let mut file = fs::File::open(path).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to read certificate file `{path}`: {error}"),
+        )
+    })?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to read certificate file `{path}`: {error}"),
+        )
+    })?;
+    Ok(buf)
 }
 
 fn write_kubeconfig(path: &Path, config: &KubeConfig) -> Result<(), CmdError> {
@@ -437,11 +457,16 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
                 cluster.server.clone_from(server);
             }
             if let Some(path) = certificate_authority {
-                cluster.certificate_authority = if path.is_empty() {
-                    None
+                if path.is_empty() {
+                    cluster.certificate_authority = None;
+                } else if args.embed_certs {
+                    let bytes = read_cert_bytes(path)?;
+                    cluster.certificate_authority_data = Some(SecretBytes::new(bytes));
+                    cluster.certificate_authority = None;
                 } else {
-                    Some(path.clone())
-                };
+                    cluster.certificate_authority = Some(path.clone());
+                    cluster.certificate_authority_data = None;
+                }
             }
             if let Some(flag) = insecure_skip_tls_verify {
                 cluster.insecure_skip_tls_verify = Some(*flag);
@@ -486,18 +511,28 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
                 };
             }
             if let Some(path) = client_certificate {
-                user.client_certificate = if path.is_empty() {
-                    None
+                if path.is_empty() {
+                    user.client_certificate = None;
+                } else if args.embed_certs {
+                    let bytes = read_cert_bytes(path)?;
+                    user.client_certificate_data = Some(SecretBytes::new(bytes));
+                    user.client_certificate = None;
                 } else {
-                    Some(path.clone())
-                };
+                    user.client_certificate = Some(path.clone());
+                    user.client_certificate_data = None;
+                }
             }
             if let Some(path) = client_key {
-                user.client_key = if path.is_empty() {
-                    None
+                if path.is_empty() {
+                    user.client_key = None;
+                } else if args.embed_certs {
+                    let bytes = read_cert_bytes(path)?;
+                    user.client_key_data = Some(SecretBytes::new(bytes));
+                    user.client_key = None;
                 } else {
-                    Some(path.clone())
-                };
+                    user.client_key = Some(path.clone());
+                    user.client_key_data = None;
+                }
             }
             set_credentials(&mut mutable, name, user);
             let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;

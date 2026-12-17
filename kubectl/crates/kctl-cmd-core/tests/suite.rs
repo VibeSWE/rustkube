@@ -2604,6 +2604,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut contexts_out,
     )
@@ -2622,6 +2623,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut current_out,
     )
@@ -2637,6 +2639,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -2656,6 +2659,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -2672,6 +2676,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -2690,6 +2695,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -2723,6 +2729,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut view_out,
     )
@@ -2744,6 +2751,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut raw_view,
     )
@@ -3425,6 +3433,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3444,6 +3453,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3467,6 +3477,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3484,6 +3495,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3507,6 +3519,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3523,6 +3536,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3545,6 +3559,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3560,6 +3575,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3583,6 +3599,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3596,6 +3613,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3609,6 +3627,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -3626,6 +3645,7 @@ users:
 
             output: None,
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -6241,6 +6261,7 @@ users:
             },
             output: None,
             set_raw_bytes: true,
+            embed_certs: false,
         },
         &mut Vec::new(),
     )
@@ -6260,6 +6281,7 @@ users:
                     .to_owned(),
             ),
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut view_out,
     )
@@ -6276,6 +6298,7 @@ users:
             },
             output: Some("json".to_owned()),
             set_raw_bytes: false,
+            embed_certs: false,
         },
         &mut json_view,
     )
@@ -6630,4 +6653,333 @@ async fn get_ignore_not_found_suppresses_empty_list_message_and_plain_error() {
         error.to_string(),
         "invalid image name \"InvalidImageName\": invalid reference format"
     );
+}
+
+#[tokio::test]
+async fn config_embed_certs_stores_base64_data_and_clears_file_paths() {
+    let tmp = TempDir::new("config-embed-certs");
+    let kubeconfig = tmp.path().join("config");
+    fs::write(
+        &kubeconfig,
+        "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n",
+    )
+    .unwrap();
+    let ca_path = tmp.path().join("ca.crt");
+    let cert_path = tmp.path().join("client.crt");
+    let key_path = tmp.path().join("client.key");
+    let ca_bytes = b"-----BEGIN CERTIFICATE-----\nCA-BYTES\n-----END CERTIFICATE-----\n".to_vec();
+    let cert_bytes =
+        b"-----BEGIN CERTIFICATE-----\nCLIENT-CERT\n-----END CERTIFICATE-----\n".to_vec();
+    let key_bytes =
+        b"-----BEGIN PRIVATE KEY-----\nCLIENT-KEY\n-----END PRIVATE KEY-----\n".to_vec();
+    fs::write(&ca_path, &ca_bytes).unwrap();
+    fs::write(&cert_path, &cert_bytes).unwrap();
+    fs::write(&key_path, &key_bytes).unwrap();
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCluster {
+                name: "embed-cluster".to_owned(),
+                server: Some("https://embed.invalid".to_owned()),
+                certificate_authority: Some(ca_path.display().to_string()),
+                insecure_skip_tls_verify: None,
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: true,
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-cluster --embed-certs");
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCredentials {
+                name: "embed-user".to_owned(),
+                token: None,
+                username: None,
+                password: None,
+                client_certificate: Some(cert_path.display().to_string()),
+                client_key: Some(key_path.display().to_string()),
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: true,
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-credentials --embed-certs");
+
+    let loaded = load_from_paths([&kubeconfig]).expect("reload embedded certs");
+    let cluster = loaded.clusters.get("embed-cluster").expect("embed-cluster");
+    assert!(cluster.certificate_authority.is_none());
+    assert_eq!(
+        cluster
+            .certificate_authority_data
+            .as_ref()
+            .map(kctl_kubeconfig::SecretBytes::expose_secret),
+        Some(ca_bytes.as_slice())
+    );
+    let user = loaded.users.get("embed-user").expect("embed-user");
+    assert!(user.client_certificate.is_none());
+    assert!(user.client_key.is_none());
+    assert_eq!(
+        user.client_certificate_data
+            .as_ref()
+            .map(kctl_kubeconfig::SecretBytes::expose_secret),
+        Some(cert_bytes.as_slice())
+    );
+    assert_eq!(
+        user.client_key_data
+            .as_ref()
+            .map(kctl_kubeconfig::SecretBytes::expose_secret),
+        Some(key_bytes.as_slice())
+    );
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCluster {
+                name: "embed-cluster".to_owned(),
+                server: None,
+                certificate_authority: Some("/tmp/explicit/ca.crt".to_owned()),
+                insecure_skip_tls_verify: None,
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-cluster path clears embedded data");
+    let loaded = load_from_paths([&kubeconfig]).expect("reload path cluster");
+    let cluster = loaded.clusters.get("embed-cluster").expect("embed-cluster");
+    assert_eq!(
+        cluster.certificate_authority.as_deref(),
+        Some("/tmp/explicit/ca.crt")
+    );
+    assert!(cluster.certificate_authority_data.is_none());
+}
+
+#[tokio::test]
+async fn create_defaults_strict_field_validation_and_reports_upstream_invalid_option() {
+    let env = setup_env().await;
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("strict-default".to_owned()),
+            literals: vec!["A=one".to_owned()],
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create defaults to strict field validation");
+    assert_eq!(text_of(&out), "configmap/strict-default created\n");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST" && target.contains("fieldValidation=Strict")
+        }),
+        "create must default fieldValidation=Strict: {log:?}"
+    );
+
+    let error = run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("bad-validate-option".to_owned()),
+            field_validation: Some("foo".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("invalid --validate option");
+    assert_eq!(error.kind(), CmdErrorKind::Usage);
+    assert_eq!(error.detail(), "invalid - validate option \"foo\"");
+}
+
+#[tokio::test]
+async fn create_role_validates_resource_tokens_and_preserves_group_subresource_specs() {
+    let env = setup_env().await;
+    let ctx = CommandContext::from_client_and_mapper(
+        Some(env.ctx.client().expect("mock client").clone()),
+        kctl_discovery::RestMapper::builtin_offline(),
+        "default",
+    );
+    for (resource, expected) in [
+        (
+            "invalid-resource",
+            "the server doesn't have a resource type \"invalid-resource\"",
+        ),
+        (
+            "deployments.invalid-group",
+            "the server doesn't have a resource type \"deployments\" in group \"invalid-group\"",
+        ),
+        (
+            "rs.invalid-group/scale",
+            "the server doesn't have a resource type \"rs\" in group \"invalid-group\"",
+        ),
+    ] {
+        let error = run_create(
+            &ctx,
+            &CreateArgs {
+                subcommand: Some(CreateSubcommand::Role {
+                    name: "bad-role".to_owned(),
+                    verbs: vec!["get".to_owned()],
+                    resources: vec![resource.to_owned()],
+                    resource_names: Vec::new(),
+                }),
+                ..CreateArgs::default()
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("invalid role resource");
+        assert_eq!(error.kind(), CmdErrorKind::Usage);
+        assert_eq!(error.detail(), expected);
+    }
+
+    let mut out = Vec::new();
+    run_create(
+        &ctx,
+        &CreateArgs {
+            subcommand: Some(CreateSubcommand::Role {
+                name: "valid-role".to_owned(),
+                verbs: vec!["get".to_owned()],
+                resources: vec![
+                    "pods/status".to_owned(),
+                    "replicasets.apps/scale".to_owned(),
+                ],
+                resource_names: Vec::new(),
+            }),
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("valid role resources");
+    assert_eq!(
+        text_of(&out),
+        "role.rbac.authorization.k8s.io/valid-role created\n"
+    );
+    let role = stored_doc(&env.server, "roles", "valid-role");
+    let rules = array_at(&role, &["rules"]);
+    assert_eq!(rules.len(), 2);
+    let core_rule = rules
+        .iter()
+        .copied()
+        .find(|&rule| render_node(&role, node_at(&role, rule, &["apiGroups"])) == r#"[""]"#)
+        .expect("core rule");
+    assert_eq!(
+        render_node(&role, node_at(&role, core_rule, &["resources"])),
+        r#"["pods/status"]"#
+    );
+    let apps_rule = rules
+        .iter()
+        .copied()
+        .find(|&rule| render_node(&role, node_at(&role, rule, &["apiGroups"])) == r#"["apps"]"#)
+        .expect("apps rule");
+    assert_eq!(
+        render_node(&role, node_at(&role, apps_rule, &["resources"])),
+        r#"["replicasets/scale"]"#
+    );
+}
+
+#[tokio::test]
+async fn get_watch_request_timeout_exits_cleanly_when_stream_stays_open() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind watch server");
+    let addr = listener.local_addr().expect("watch server addr");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let Ok(count) = socket.read(&mut buf) else {
+                return;
+            };
+            let request = String::from_utf8_lossy(buf.get(..count).unwrap_or(&[])).into_owned();
+            if request.contains("watch=true") {
+                if socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                if socket.flush().is_err() {
+                    return;
+                }
+                for _ in 0..100 {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                return;
+            }
+            let body = r#"{"apiVersion":"v1","kind":"List","metadata":{"resourceVersion":"1"},"items":[]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            if socket.write_all(response.as_bytes()).is_err() {
+                return;
+            }
+            if socket.flush().is_err() {
+                return;
+            }
+        }
+    });
+    let client = kctl_client::KubeClient::from_config(
+        kctl_client::ResolvedClientConfig {
+            server: format!("http://{addr}"),
+            namespace: "default".to_owned(),
+            ..Default::default()
+        },
+        kctl_client::ClientOptions::default(),
+    )
+    .expect("watch client");
+    let ctx = CommandContext::from_client_and_mapper(
+        Some(client),
+        kctl_discovery::RestMapper::builtin_offline(),
+        "default",
+    )
+    .with_request_timeout_secs(Some(1));
+    let mut out = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        run_get(
+            &ctx,
+            &GetArgs {
+                resources: vec!["pods".to_owned()],
+                watch: true,
+                output: OutputOptions {
+                    format: OutputFormat::Name,
+                    ..OutputOptions::default()
+                },
+                ..GetArgs::default()
+            },
+            &mut out,
+        ),
+    )
+    .await
+    .expect("get --watch must exit after request timeout");
+    assert!(
+        result.is_ok(),
+        "watch timeout must exit cleanly: {result:?}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("watch server thread");
 }

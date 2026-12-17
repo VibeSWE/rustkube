@@ -687,6 +687,7 @@ pub async fn run_get(
                 namespace.as_deref(),
                 args,
                 &request_output,
+                ctx.request_timeout_secs(),
                 &mut sink,
             )
             .await?;
@@ -1044,7 +1045,7 @@ fn kctl_dyndoc_root_str<'a>(doc: &'a DynDoc, key: &str) -> Option<&'a str> {
     doc.get_field(root, key).and_then(|id| doc.as_str(id))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::print_stderr)]
 async fn watch_resource(
     client: &KubeClient,
     resource: &ApiResource,
@@ -1052,6 +1053,7 @@ async fn watch_resource(
     namespace: Option<&str>,
     args: &GetArgs,
     output: &OutputOptions,
+    request_timeout_secs: Option<u64>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let name_resource = qualified_singular_name(resource);
@@ -1062,7 +1064,25 @@ async fn watch_resource(
         ..WatchOptions::default()
     };
     let mut stream = client.watch(gvr, namespace, &opts).await?;
-    while let Some(event) = stream.next_event().await? {
+    let deadline = request_timeout_secs
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(seconds));
+    loop {
+        let next = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, stream.next_event()).await {
+                Ok(result) => result?,
+                Err(_elapsed) => {
+                    eprintln!(
+                        "I0000 00:00:00.000000       1 watch.go:1] context deadline exceeded"
+                    );
+                    return Ok(());
+                }
+            },
+            None => stream.next_event().await?,
+        };
+        let Some(event) = next else {
+            break;
+        };
         if event.event_type == WatchEventType::Bookmark {
             continue;
         }
