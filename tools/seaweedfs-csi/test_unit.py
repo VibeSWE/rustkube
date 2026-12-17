@@ -5662,17 +5662,29 @@ def load_mutant(source: str, tag: str) -> Any:
     return module
 
 
+def _selected_mutations() -> list[tuple[str, str, str, Callable[[Any], None]]]:
+    raw = os.environ.get("RK_MUTATION_SHARD", "").strip()
+    if not raw:
+        return MUTATIONS
+    idx_s, total_s = raw.split("/", 1)
+    idx, total = int(idx_s), int(total_s)
+    if total < 1 or not (0 <= idx < total):
+        raise ValueError(f"invalid RK_MUTATION_SHARD={raw!r}")
+    return [m for i, m in enumerate(MUTATIONS) if i % total == idx]
+
+
 class TestMutations(unittest.TestCase):
     def test_kill_checks_pass_on_unmodified_harness(self) -> None:
-        for name, _old, _new, kill in MUTATIONS:
+        for name, _old, _new, kill in _selected_mutations():
             with self.subTest(mutation=name):
                 kill(mod)
 
     def test_every_mutant_is_killed(self) -> None:
         source = HARNESS.read_text(encoding="utf-8")
+        selected = _selected_mutations()
         killed: list[str] = []
         survived: list[str] = []
-        for name, old, new, kill in MUTATIONS:
+        for name, old, new, kill in selected:
             with self.subTest(mutation=name):
                 self.assertEqual(source.count(old), 1, f"mutation {name}: snippet must occur exactly once")
                 mutant = load_mutant(source.replace(old, new, 1), name)
@@ -5684,9 +5696,9 @@ class TestMutations(unittest.TestCase):
                     survived.append(name)
                 finally:
                     sys.modules.pop(f"_swfs_mutant_{name}", None)
-        sys.stderr.write(f"\nmutation summary: {len(killed)}/{len(MUTATIONS)} killed; survived={survived}\n")
+        sys.stderr.write(f"\nmutation summary: {len(killed)}/{len(selected)} killed; survived={survived}\n")
         self.assertEqual(survived, [])
-        self.assertEqual(len(killed), len(MUTATIONS))
+        self.assertEqual(len(killed), len(selected))
 
 
 if __name__ == "__main__":

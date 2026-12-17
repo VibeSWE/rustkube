@@ -10,13 +10,13 @@ usage() {
 Usage: scripts/verify-crate.sh <pkg1> [<pkg2> ...] [--msrv]
 
 Runs fast scoped inner-loop checks for one or more workspace packages (paying
-rustfmt and xtask ci-fast only once):
-  1. cargo fmt -p <pkg1> [-p <pkg2> ...] -- --check (full `--all` stays in ci-tier1.sh)
-  2. ./dev xtask ci-fast
-  3. ./dev clippy --locked -p <pkg1> [-p <pkg2> ...] --no-deps --all-targets -- -D warnings
-  4. ./dev nextest run --locked -p <pkg1> ... + ./dev test --doc --locked -p <pkg1> ...
-     (falls back to `./dev test --fast` on Forge or `./dev test` on Cargo if nextest is unavailable)
-  5. [--msrv] rustup run 1.87.0 cargo check --locked -p <pkg1> ... --all-targets
+rustfmt and xtask ci-fast concurrently, then Forge clippy + parallel tests):
+  1. [parallel] cargo fmt -p <pkg...> -- --check  AND  ./dev xtask ci-fast
+  2. ./dev clippy --locked -p <pkg1> [-p <pkg2> ...] --no-deps --all-targets -- -D warnings
+  3. ./dev test --fast --locked -p <pkg1> ... + ./dev test --doc --locked -p <pkg1> ...
+     (Forge native parallel runner by default; set VERIFY_CRATE_USE_NEXTEST=1 or
+     RUSTKUBE_DEV_TOOL=cargo to use cargo-nextest / cargo test instead)
+  4. [--msrv] rustup run 1.87.0 cargo check --locked -p <pkg1> ... --all-targets
 
 ./dev uses Forge and stops if it cannot run. On a fresh host or VM, run
 `./dev setup` once (`./dev setup --msrv` for --msrv). Set RUSTKUBE_DEV_TOOL=cargo
@@ -144,18 +144,42 @@ run_step() {
 }
 
 echo "==> [verify-crate:${pkg_label}] test builder dev_tool=$test_tool"
-run_step "rustfmt check (${pkg_flags[*]})" ./dev fmt "${pkg_flags[@]}" -- --check
 
 ci_fast_args=(xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "xtask ci-fast" ./dev "${ci_fast_args[@]}"
+
+# Phase 1: run rustfmt check and xtask ci-fast concurrently when mktemp/cat/rm are
+# available on PATH (zero shared mutable state), replaying logs in deterministic order.
+if command -v mktemp >/dev/null 2>&1 && command -v cat >/dev/null 2>&1 && command -v rm >/dev/null 2>&1; then
+    verify_tmp=$(mktemp -d)
+    trap 'rm -rf "$verify_tmp"' EXIT
+    run_step "rustfmt check (${pkg_flags[*]})" ./dev fmt "${pkg_flags[@]}" -- --check > "$verify_tmp/fmt.log" 2>&1 &
+    fmt_pid=$!
+    run_step "xtask ci-fast" ./dev "${ci_fast_args[@]}" > "$verify_tmp/ci-fast.log" 2>&1 &
+    ci_fast_pid=$!
+
+    fmt_rc=0
+    ci_fast_rc=0
+    wait "$fmt_pid" || fmt_rc=$?
+    wait "$ci_fast_pid" || ci_fast_rc=$?
+    cat "$verify_tmp/fmt.log"
+    cat "$verify_tmp/ci-fast.log"
+    if (( fmt_rc != 0 )); then exit "$fmt_rc"; fi
+    if (( ci_fast_rc != 0 )); then exit "$ci_fast_rc"; fi
+else
+    run_step "rustfmt check (${pkg_flags[*]})" ./dev fmt "${pkg_flags[@]}" -- --check
+    run_step "xtask ci-fast" ./dev "${ci_fast_args[@]}"
+fi
 
 run_step "clippy (${pkg_flags[*]} --no-deps --all-targets -D warnings)" \
     ./dev clippy --locked "${pkg_flags[@]}" --no-deps --all-targets -- -D warnings
 
-if command -v cargo-nextest >/dev/null 2>&1 || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" ]] \
+if [[ "$test_tool" == "forge" && "${VERIFY_CRATE_USE_NEXTEST:-0}" != "1" ]]; then
+    run_step "forge test --fast (${pkg_flags[*]})" ./dev test --fast --locked "${pkg_flags[@]}"
+    run_step "doctests (${pkg_flags[*]})" ./dev test --doc --locked "${pkg_flags[@]}"
+elif command -v cargo-nextest >/dev/null 2>&1 || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" ]] \
     || RUSTUP_AUTO_INSTALL=0 cargo nextest --version >/dev/null 2>&1; then
     run_step "nextest (${pkg_flags[*]})" ./dev nextest run --locked "${pkg_flags[@]}"
     run_step "doctests (${pkg_flags[*]})" ./dev test --doc --locked "${pkg_flags[@]}"
