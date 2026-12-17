@@ -60,7 +60,7 @@ fn usec_to_seconds(usec: u64) -> f64 {
 /// `Vec<u8>`.
 const SMALL_FILE_STACK_BUF: usize = 4096;
 
-fn read_small_text_with<T>(
+pub(crate) fn read_small_text_with<T>(
     path: &Path,
     parse: impl FnOnce(&str) -> io::Result<T>,
 ) -> io::Result<T> {

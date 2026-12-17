@@ -38,6 +38,7 @@ use crate::backend::{
     BoxFuture, ContainerRef, PodRef, PreparedExec, ProcessIo, StreamRequest, StreamingBackend,
 };
 use crate::body::{self, ResBody};
+use crate::cadvisor::{self, CadvisorStatsSource};
 use crate::compress;
 use crate::error::BackendError;
 use crate::exec;
@@ -362,6 +363,7 @@ struct SharedState {
     backend: Arc<dyn StreamingBackend>,
     dialer: Arc<dyn NetnsDialer>,
     stats: Arc<dyn ResourceStatsSource>,
+    cadvisor: Option<Arc<dyn CadvisorStatsSource>>,
     summary: Option<Arc<dyn SummarySource>>,
     configz: Option<Bytes>,
     summary_permits: Arc<Semaphore>,
@@ -382,6 +384,7 @@ pub struct KubeletServer {
     backend: Arc<dyn StreamingBackend>,
     dialer: Option<Arc<dyn NetnsDialer>>,
     stats: Arc<dyn ResourceStatsSource>,
+    cadvisor: Option<Arc<dyn CadvisorStatsSource>>,
     summary: Option<Arc<dyn SummarySource>>,
     configz: Option<Bytes>,
     limits: ServerLimits,
@@ -419,6 +422,7 @@ impl KubeletServer {
             backend,
             dialer: None,
             stats: Arc::new(StaticStatsSource::default()),
+            cadvisor: None,
             summary: None,
             configz: None,
             limits: ServerLimits::default(),
@@ -439,6 +443,15 @@ impl KubeletServer {
     #[must_use]
     pub fn with_stats(mut self, stats: Arc<dyn ResourceStatsSource>) -> Self {
         self.stats = stats;
+        self
+    }
+
+    /// Supply the dedicated [`CadvisorStatsSource`] backing `/metrics/cadvisor`.
+    /// Without one, `/metrics/cadvisor` falls back to encoding the
+    /// [`ResourceStatsSource`] snapshot.
+    #[must_use]
+    pub fn with_cadvisor(mut self, cadvisor: Arc<dyn CadvisorStatsSource>) -> Self {
+        self.cadvisor = Some(cadvisor);
         self
     }
 
@@ -524,6 +537,7 @@ impl KubeletServer {
             backend: self.backend,
             dialer,
             stats: self.stats,
+            cadvisor: self.cadvisor,
             summary: self.summary,
             configz: self.configz,
             summary_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_SUMMARY)),
@@ -901,12 +915,18 @@ async fn handle_metrics_endpoint(
         return body::not_acceptable();
     }
     let stats = Arc::clone(&state.stats);
+    let cadvisor = state.cadvisor.clone();
     let encoded = tokio::task::spawn_blocking(move || {
         let mut out = String::new();
         match endpoint {
             MetricsEndpoint::Cadvisor => {
-                let snap = stats.snapshot();
-                stats::encode_cadvisor(&snap, &mut out);
+                if let Some(src) = cadvisor {
+                    let snap = src.cadvisor_snapshot();
+                    cadvisor::encode(&snap, &mut out);
+                } else {
+                    let snap = stats.snapshot();
+                    stats::encode_cadvisor(&snap, &mut out);
+                }
             }
             MetricsEndpoint::Probes => {
                 stats::encode_probe_metrics(&mut out);

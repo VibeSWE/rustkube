@@ -995,7 +995,14 @@ where
                 return Err(e);
             }
         };
-        Some((streaming, healthz))
+        let read_only = match crate::kubelet_readonly::reserve(config.read_only_port).await {
+            Ok(l) => l,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
+        Some((streaming, healthz, read_only))
     };
 
     // 6. Run idempotent cluster bootstrap over the INTERNAL bootstrap Loopback
@@ -1153,11 +1160,12 @@ where
         }
     };
     let kubelet_setup = match kubelet_listeners {
-        Some((listener, healthz_listener)) => match KubeletEndpointSetup::new(
+        Some((listener, healthz_listener, read_only_listener)) => match KubeletEndpointSetup::new(
             &config,
             &pki,
             listener,
             healthz_listener,
+            read_only_listener,
             Arc::clone(&authn),
             Arc::clone(&metrics_authz),
         ) {
@@ -2125,6 +2133,15 @@ where
         self.kubelet_endpoint
             .as_ref()
             .and_then(KubeletEndpoint::healthz_addr)
+    }
+
+    /// Where the node's loopback-only (`127.0.0.1`) restricted kubelet HTTP
+    /// read-only listener listens (`--read-only-port`); `None` when disabled.
+    #[must_use]
+    pub fn kubelet_read_only_addr(&self) -> Option<SocketAddr> {
+        self.kubelet_endpoint
+            .as_ref()
+            .and_then(KubeletEndpoint::read_only_addr)
     }
 
     /// Bound HTTPS metrics listener address, if enabled.
@@ -5764,6 +5781,7 @@ where
     // open never starts over recorded publications it could not unpublish.
     crate::csi::check_failed_local_csi(config, local_csi)?;
     let mut kcfg = build_kubelet_config(config, endpoint.port(), endpoint.healthz_port());
+    kcfg.read_only_port = endpoint.read_only_port();
     kcfg.pod_cidr = pod_cidr.map(str::to_owned);
     let endpoint = endpoint.with_configz(crate::kubelet_configz::render(
         &kcfg,

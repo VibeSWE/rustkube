@@ -46,6 +46,7 @@
 pub mod auth;
 pub mod backend;
 mod body;
+pub mod cadvisor;
 mod compress;
 mod error;
 pub mod exec;

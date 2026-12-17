@@ -26,6 +26,9 @@ pub const DEFAULT_METRICS_BIND_ADDR: SocketAddr =
 /// Default `--healthz-port` on a real node (upstream kubelet `healthzPort`,
 /// loopback `127.0.0.1` only).
 pub const DEFAULT_HEALTHZ_PORT: u16 = rk_kubelet::config::defaults::HEALTHZ_PORT;
+/// Default `--read-only-port` on a real node (upstream kubelet `readOnlyPort`,
+/// loopback `127.0.0.1` only).
+pub const DEFAULT_READ_ONLY_PORT: u16 = rk_kubelet::config::defaults::READ_ONLY_PORT;
 /// Default `--service-cidr` (upstream `--service-cluster-ip-range`).
 pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
 /// Default `--service-node-port-range`.
@@ -573,6 +576,13 @@ pub struct ServerConfig {
     /// [`DEFAULT_HEALTHZ_PORT`] (`10248`) for upstream's fixed port). Serves
     /// ONLY `GET` and `HEAD /healthz` (`200 ok`).
     pub healthz_port: u16,
+    /// Loopback-only (`127.0.0.1`) restricted HTTP read-only port for the
+    /// kubelet (`--read-only-port`; `0` disables so co-located and parallel
+    /// test servers never collide on `:10255`; pass [`DEFAULT_READ_ONLY_PORT`]
+    /// (`10255`) for upstream's fixed port). Serves ONLY `GET`/`HEAD`
+    /// `/metrics/cadvisor`, `/metrics/resource`, `/healthz`, and
+    /// `/stats/summary`; all other paths return `404`.
+    pub read_only_port: u16,
     /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` non-kubelet
     /// node-port backends reached through `nodes/proxy` may chain to, in
     /// addition to the cluster CA (always trusted). Those certificates are
@@ -1138,6 +1148,7 @@ impl ServerConfig {
             anonymous_auth: true,
             kubelet_port: 0,
             healthz_port: 0,
+            read_only_port: 0,
             proxy_backend_ca: None,
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,
@@ -1186,6 +1197,7 @@ impl ServerConfig {
         };
         c.startup_timeout = Duration::from_secs(5);
         c.healthz_port = 0;
+        c.read_only_port = 0;
         c.audit_ring = true;
         c.k3s_storage_root = c.data_dir.join("absent-k3s-storage");
         c

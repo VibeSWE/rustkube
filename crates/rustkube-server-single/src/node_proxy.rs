@@ -77,6 +77,7 @@ use rk_kubelet_streaming::auth::{
     is_unauthenticated_identity,
 };
 use rk_kubelet_streaming::backend::BoxFuture;
+use rk_kubelet_streaming::cadvisor::CadvisorStatsSource;
 use rk_kubelet_streaming::server::TlsMaterial;
 use rk_kubelet_streaming::stats::ResourceStatsSource;
 use rk_kubelet_streaming::summary::SummarySource;
@@ -85,9 +86,11 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
 
 use crate::authz::USER_APISERVER_KUBELET_CLIENT;
+use crate::cadvisor_collect::KubeletCadvisorStats;
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_kubelet, err_server};
 use crate::kubelet_healthz::{self, KubeletHealthzHandle};
+use crate::kubelet_readonly::{self, KubeletReadOnlyHandle, ReadOnlySources};
 use crate::node_metrics::{
     CGROUP_V2_ROOT, KubeletResourceStats, KubeletSummaryStats, SummaryLayout, UsageMode, usage_mode,
 };
@@ -200,6 +203,8 @@ pub(crate) struct KubeletEndpointSetup {
     listener: Option<TcpListener>,
     /// Optional loopback-only (`127.0.0.1`) `/healthz` listener (`--healthz-port`).
     healthz_listener: Option<TcpListener>,
+    /// Optional loopback-only (`127.0.0.1`) restricted read-only listener (`--read-only-port`).
+    read_only_listener: Option<TcpListener>,
     /// Serving certificate + client CA.
     tls: TlsMaterial,
     /// The server's live authenticator chain (mTLS X.509 + bound SA JWT tokens).
@@ -217,6 +222,7 @@ impl core::fmt::Debug for KubeletEndpointSetup {
         f.debug_struct("KubeletEndpointSetup")
             .field("listener", &self.listener)
             .field("healthz_listener", &self.healthz_listener)
+            .field("read_only_listener", &self.read_only_listener)
             .finish_non_exhaustive()
     }
 }
@@ -231,6 +237,7 @@ impl KubeletEndpointSetup {
         pki: &ClusterPki,
         listener: Option<TcpListener>,
         healthz_listener: Option<TcpListener>,
+        read_only_listener: Option<TcpListener>,
         authn: Arc<dyn Authenticator>,
         authz: Arc<dyn Authorizer>,
     ) -> Result<Self, ServerError> {
@@ -238,6 +245,7 @@ impl KubeletEndpointSetup {
         Ok(Self {
             listener,
             healthz_listener,
+            read_only_listener,
             tls: TlsMaterial {
                 cert_chain: vec![CertificateDer::from(serving.cert_der.clone())],
                 key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(serving.key_pkcs8_der.to_vec())),
@@ -267,6 +275,11 @@ impl KubeletEndpointSetup {
         kubelet_healthz::reserved_port(self.healthz_listener.as_ref())
     }
 
+    /// The bound loopback read-only port (`0` when disabled), published in `/configz`.
+    pub(crate) fn read_only_port(&self) -> u16 {
+        kubelet_readonly::reserved_port(self.read_only_listener.as_ref())
+    }
+
     /// Starts serving on the reserved socket, reaching containers through
     /// `runtime`, resolving pod/container log status via `pods`, and reading
     /// CRI logs under `log_root`. `/metrics/resource` (what a stock
@@ -289,27 +302,45 @@ impl KubeletEndpointSetup {
             .healthz_listener
             .map(kubelet_healthz::serve_on)
             .transpose()?;
+        let usage = usage_mode(config);
+        let (stats, cadvisor, summary) = build_node_metric_sources(
+            &config.node_name,
+            &config.data_dir,
+            &usage,
+            &pods,
+            &log_root,
+        );
+        let read_only = self
+            .read_only_listener
+            .map(|l| {
+                kubelet_readonly::serve_on(
+                    l,
+                    ReadOnlySources {
+                        node_name: config.node_name.clone(),
+                        cadvisor: Arc::clone(&cadvisor),
+                        stats: Arc::clone(&stats),
+                        summary: Some(Arc::clone(&summary)),
+                    },
+                )
+            })
+            .transpose()?;
         let Some(listener) = self.listener else {
             return Ok(KubeletEndpoint {
                 streaming: None,
                 healthz,
+                read_only,
             });
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
-        let server = node_kubelet_server(
-            NodeKubeletSources {
-                node_name: &config.node_name,
-                data_dir: &config.data_dir,
-                usage: usage_mode(config),
-                runtime,
-                pods,
-                log_root,
-            },
-            self.tls,
-            authn,
-            authz,
-        )?;
+        let backend: Arc<dyn StreamingBackend> =
+            Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
+        let server = KubeletServer::new(&config.node_name, self.tls, authn, authz, backend)
+            .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
+            .with_stats(stats)
+            .with_cadvisor(cadvisor)
+            .with_summary(summary)
+            .with_websockets_enabled(false);
         let server = match self.configz {
             Some(document) => server.with_configz(document),
             None => server,
@@ -320,6 +351,7 @@ impl KubeletEndpointSetup {
         Ok(KubeletEndpoint {
             streaming: Some(handle),
             healthz,
+            read_only,
         })
     }
 }
@@ -354,16 +386,65 @@ impl core::fmt::Debug for NodeKubeletSources<'_> {
     }
 }
 
+/// Builds the shared `/metrics/resource`, `/metrics/cadvisor`, and
+/// `/stats/summary` sources for a node.
+fn build_node_metric_sources(
+    node_name: &str,
+    data_dir: &std::path::Path,
+    usage: &UsageMode,
+    pods: &KubeletPodLookup,
+    log_root: &std::path::Path,
+) -> (
+    Arc<dyn ResourceStatsSource>,
+    Arc<dyn CadvisorStatsSource>,
+    Arc<dyn SummarySource>,
+) {
+    let stats: Arc<dyn ResourceStatsSource> = {
+        let pods = pods.clone();
+        Arc::new(KubeletResourceStats::new(
+            node_name.to_owned(),
+            PathBuf::from(CGROUP_V2_ROOT),
+            usage.clone(),
+            Arc::new(move || pods.pods()),
+        ))
+    };
+    let cadvisor: Arc<dyn CadvisorStatsSource> = {
+        let pods = pods.clone();
+        Arc::new(KubeletCadvisorStats::new(
+            node_name.to_owned(),
+            PathBuf::from(CGROUP_V2_ROOT),
+            usage.clone(),
+            Arc::new(move || pods.pods()),
+            Some(log_root.to_path_buf()),
+        ))
+    };
+    let summary: Arc<dyn SummarySource> = {
+        let pods = pods.clone();
+        Arc::new(KubeletSummaryStats::new(
+            node_name.to_owned(),
+            usage.clone(),
+            Arc::new(move || pods.pods()),
+            data_dir,
+            SummaryLayout {
+                cgroup_root: PathBuf::from(CGROUP_V2_ROOT),
+                log_root: log_root.to_path_buf(),
+                pods_dir: data_dir.join("kubelet").join("pods"),
+            },
+        ))
+    };
+    (stats, cadvisor, summary)
+}
+
 /// The kubelet endpoint of a node, built identically for the embedded node of
 /// `rustkube-server-single` and a joined `rustkube agent`: the runtime
 /// streaming seam ([`NodeStreamingBackend`]), `/metrics/resource`
-/// ([`KubeletResourceStats`]) and `/stats/summary` ([`KubeletSummaryStats`])
-/// of `sources`, behind `tls` (serving pair + client CA), `authn` and `authz`
-/// (never anonymous: see [`rk_kubelet_streaming::server`]). WebSocket
-/// upgrades are off: the Node does not declare `ExtendWebSocketsToKubelet`,
-/// so the API server speaks SPDY/3.1 to it and terminates WebSocket clients
-/// itself, exactly like upstream's default. The caller serves it
-/// ([`KubeletServer::serve_on`]).
+/// ([`KubeletResourceStats`]), `/metrics/cadvisor` ([`KubeletCadvisorStats`]),
+/// and `/stats/summary` ([`KubeletSummaryStats`]) of `sources`, behind `tls`
+/// (serving pair + client CA), `authn` and `authz` (never anonymous: see
+/// [`rk_kubelet_streaming::server`]). WebSocket upgrades are off: the Node
+/// does not declare `ExtendWebSocketsToKubelet`, so the API server speaks
+/// SPDY/3.1 to it and terminates WebSocket clients itself, exactly like
+/// upstream's default. The caller serves it ([`KubeletServer::serve_on`]).
 ///
 /// # Errors
 /// Invalid TLS material.
@@ -381,44 +462,26 @@ pub fn node_kubelet_server(
         pods,
         log_root,
     } = sources;
-    let stats: Arc<dyn ResourceStatsSource> = {
-        let pods = pods.clone();
-        Arc::new(KubeletResourceStats::new(
-            node_name.to_owned(),
-            PathBuf::from(CGROUP_V2_ROOT),
-            usage.clone(),
-            Arc::new(move || pods.pods()),
-        ))
-    };
-    let summary: Arc<dyn SummarySource> = {
-        let pods = pods.clone();
-        Arc::new(KubeletSummaryStats::new(
-            node_name.to_owned(),
-            usage,
-            Arc::new(move || pods.pods()),
-            data_dir,
-            SummaryLayout {
-                cgroup_root: PathBuf::from(CGROUP_V2_ROOT),
-                log_root: log_root.clone(),
-                pods_dir: data_dir.join("kubelet").join("pods"),
-            },
-        ))
-    };
+    let (stats, cadvisor, summary) =
+        build_node_metric_sources(node_name, data_dir, &usage, &pods, &log_root);
     let backend: Arc<dyn StreamingBackend> =
         Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
     Ok(KubeletServer::new(node_name, tls, authn, authz, backend)
         .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
         .with_stats(stats)
+        .with_cadvisor(cadvisor)
         .with_summary(summary)
         .with_websockets_enabled(false))
 }
 
 /// The running kubelet endpoint (or none, see [`reserve`]), plus the optional
-/// loopback-only `/healthz` HTTP listener (`--healthz-port`).
+/// loopback-only `/healthz` (`--healthz-port`) and restricted read-only
+/// (`--read-only-port`) HTTP listeners.
 #[derive(Debug)]
 pub(crate) struct KubeletEndpoint {
     streaming: Option<rk_kubelet_streaming::ServerHandle>,
     healthz: Option<KubeletHealthzHandle>,
+    read_only: Option<KubeletReadOnlyHandle>,
 }
 
 impl KubeletEndpoint {
@@ -434,10 +497,20 @@ impl KubeletEndpoint {
         self.healthz.as_ref().map(KubeletHealthzHandle::local_addr)
     }
 
+    /// Where the loopback HTTP read-only listener listens (`None` when disabled).
+    pub(crate) fn read_only_addr(&self) -> Option<SocketAddr> {
+        self.read_only
+            .as_ref()
+            .map(KubeletReadOnlyHandle::local_addr)
+    }
+
     /// Stops accepting and ends every stream (a log follow ends with EOF,
     /// upgraded sessions are closed) and shuts down the loopback `/healthz`
-    /// listener if enabled.
+    /// and read-only listeners if enabled.
     pub(crate) async fn shutdown(mut self) {
+        if let Some(read_only) = self.read_only.take() {
+            read_only.shutdown().await;
+        }
         if let Some(healthz) = self.healthz.take() {
             healthz.shutdown().await;
         }
@@ -450,6 +523,7 @@ impl KubeletEndpoint {
 impl Drop for KubeletEndpoint {
     /// A handle dropped on an error path still stops its listeners.
     fn drop(&mut self) {
+        drop(self.read_only.take());
         drop(self.healthz.take());
         if let (Some(handle), Ok(rt)) =
             (self.streaming.take(), tokio::runtime::Handle::try_current())
