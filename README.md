@@ -5,6 +5,8 @@
 
 RustKube is a Kubernetes-compatible control plane and node runtime written in Rust. It targets the Kubernetes 1.37 API.
 
+[Documentation](https://vibeswe.github.io/rustkube/docs/) · [CI dashboard](https://vibeswe.github.io/rustkube/) · [Cargo vs Forge benchmarks](https://vibeswe.github.io/rustkube/bench/)
+
 The Linux amd64 GNU package in [v0.0.1-rc.1](https://github.com/VibeSWE/rustkube/releases/tag/v0.0.1-rc.1) passed **462 of 462 Kubernetes v1.37.3 conformance tests twice** on separate two-node clusters. [Download the proof](https://github.com/VibeSWE/rustkube/releases/download/v0.0.1-rc.1/rustkube-v0.0.1-rc.1-conformance.zip) or [verify both reports](#prove-conformance-on-one-release). This is a prerelease. CNCF certification is a separate process.
 
 ## Design Goals
@@ -24,7 +26,7 @@ cargo build --locked --release -p rustkube --bin rustkube
 
 To try the API as a regular user, run `./target/release/rustkube server --fake-runtime`. Run the printed `next:` command in a second shell, then `kubectl get --raw=/readyz`. Expect `ok`. This mode simulates pods and keeps state under `~/.local/share/rustkube`.
 
-For a real node, use a dedicated Linux machine with cgroup v2. Install the binary on a fresh host before starting the service. For an existing installation, follow the [upgrade and rollback guide](dashboard/docs/operations.md).
+For a real node, use a dedicated Linux machine with cgroup v2. Install the binary on a fresh host before starting the service. For an existing installation, follow the [upgrade and rollback guide](https://vibeswe.github.io/rustkube/docs/operations/#upgrade-a-single-node).
 
 ```sh
 sudo install -m 0755 target/release/rustkube /usr/local/bin/rustkube
@@ -39,10 +41,10 @@ sudo rustkube server
 
 Once the node is Ready, follow the printed `next:` line from a shell that can read the generated admin kubeconfig. Run `kubectl get nodes` and `kubectl get pods -A`.
 
-- [Requirements and network ports](dashboard/docs/requirements.md)
-- [First workload and API checks](dashboard/docs/quickstart.md)
-- [Health checks, troubleshooting and upgrades](dashboard/docs/operations.md)
-- [Snapshot, restore and HA recovery](dashboard/docs/recovery.md)
+- [Requirements and network ports](https://vibeswe.github.io/rustkube/docs/requirements/)
+- [First workload and API checks](https://vibeswe.github.io/rustkube/docs/quickstart/)
+- [Health checks, troubleshooting and upgrades](https://vibeswe.github.io/rustkube/docs/operations/)
+- [Snapshot, restore and HA recovery](https://vibeswe.github.io/rustkube/docs/recovery/)
 
 ## Prove conformance on one release
 
@@ -138,6 +140,21 @@ Forge supports glibc Linux on [x86-64-v2](https://github.com/0xtlt/forge/blob/v0
 The first Forge command downloads a pinned archive and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and either `sha256sum` or `shasum`. Worktrees share the installation, compiled store, and bounded solid-zstd incremental session packs under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`, with zero-config relative debug paths for LLDB, GDB and macOS `dsymutil`. To use an existing v0.2.2 installation, specify `RUSTKUBE_FORGE_HOME` or `FORGE_HOME`. Use `./dev store status` (or `gc` / `config`), `./dev doctor` and `./dev du` to inspect the pinned Forge setup, and `FORGE_VERBOSE=1 ./dev` to see cache hits. Cargo can download dependencies. Use `--offline` with a populated cache.
 
 If Forge cannot run, the command stops. For a Cargo/LLVM control, prefix the command with `RUSTKUBE_DEV_TOOL=cargo`. Bare Cargo, formatting, explicit `+toolchain`, `--release` or `--profile` arguments, MSRV, CI, release candidates, conformance and size gates keep their existing tools and profiles.
+
+### Documentation and GitHub Pages
+
+Edit the guides in [dashboard/docs](dashboard/docs/) and the sidebar in [astro.config.mjs](dashboard/astro.config.mjs). With Node.js 24 and Bun installed, run these commands from the repository root.
+
+```sh
+cd dashboard
+bun install --frozen-lockfile
+bun run check
+bun run build
+bun test
+bun run preview
+```
+
+Open `/rustkube/docs/` on the preview server to try full-text search. Use `bun run dev` while editing. The [Pages workflow](.github/workflows/dashboard.yml) collects workflow results and benchmark files into `dashboard/public/` before building and publishes only `dashboard/dist/`.
 
 ### Local and VM benchmarks
 

@@ -1,0 +1,43 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import { publicDir } from 'astro:config/server'
+import { existsSync } from 'node:fs'
+import '../styles/dashboard.css'
+
+const hasSnapshot = existsSync(new URL('data.json', publicDir))
+---
+
+<StarlightPage frontmatter={{
+  title: 'CI dashboard',
+  description: 'Recent RustKube CI, conformance, end-to-end, high availability and benchmark runs.',
+  template: 'splash',
+  pagefind: false,
+}}>
+  <div class="dashboard not-content">
+    <div class="dashboard-tools">
+      <p id="subtitle" role="status">
+        {hasSnapshot ? 'Loading the latest runs…' : 'This preview does not include a workflow snapshot.'}
+      </p>
+      {hasSnapshot && <button id="refresh" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.5M20 4v4.5h-4.5" />
+        </svg>
+        Refresh
+      </button>}
+    </div>
+    <section id="error" class="panel error" role="alert" hidden></section>
+    <section id="conformance" class="panel conformance" hidden></section>
+    <section id="workflows" aria-label="Workflows"></section>
+    <p class="meta">
+      {hasSnapshot && 'Each square links to a run, newest first.'}
+      <a href="bench/">Cargo vs Forge report</a>
+      <a href="https://github.com/VibeSWE/rustkube/actions">All GitHub Actions runs</a>
+    </p>
+    {hasSnapshot && <noscript>Enable JavaScript to see workflow results here.</noscript>}
+  </div>
+</StarlightPage>
+
+<script>
+  import '../dashboard.js'
+</script>

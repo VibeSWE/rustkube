@@ -1,0 +1,190 @@
+@import '../../../console/src/styles/tokens.css';
+
+/* Use the console's semantic colors for both of Starlight's themes. */
+:root {
+  --sl-font: var(--font-sans);
+  --sl-font-mono: var(--font-mono);
+  --sl-color-white: var(--text-primary);
+  --sl-color-gray-1: var(--text-primary);
+  --sl-color-gray-2: var(--text-secondary);
+  --sl-color-gray-3: var(--text-muted);
+  --sl-color-gray-4: var(--border-strong);
+  --sl-color-gray-5: var(--border-subtle);
+  --sl-color-gray-6: var(--bg-subtle);
+  --sl-color-gray-7: var(--bg-canvas);
+  --sl-color-black: var(--bg-surface);
+  --sl-color-text-accent: var(--accent-text);
+  --sl-color-accent-low: var(--accent-soft);
+  --sl-color-accent: var(--accent-solid);
+  --sl-color-accent-high: var(--accent-text);
+  --sl-color-text-invert: var(--text-inverse);
+  --sl-color-bg-accent: var(--accent-solid);
+  --sl-color-bg-nav: var(--bg-surface);
+  --sl-color-bg-sidebar: var(--bg-canvas);
+  --sl-color-bg-inline-code: var(--bg-code);
+  --sl-color-hairline: var(--border-subtle);
+  --sl-color-hairline-light: var(--border-subtle);
+  --sl-color-hairline-shade: var(--border-subtle);
+  --sl-color-backdrop-overlay: var(--bg-backdrop);
+  --sl-shadow-md: var(--shadow-md);
+  --sl-text-h1: clamp(1.8rem, 3vw, 2.25rem);
+  --sl-text-h2: clamp(1.35rem, 2.4vw, 1.625rem);
+  --sl-text-h3: 1.2rem;
+  --sl-text-h4: 1.0625rem;
+  --sl-line-height: 1.65;
+  --sl-nav-height: 3.5rem;
+  --sl-nav-pad-x: 1.25rem;
+  --sl-nav-pad-y: 0;
+  --sl-sidebar-width: 16.5rem;
+  --sl-sidebar-pad-x: 0.75rem;
+  --sl-content-width: 48rem;
+  --sl-content-pad-x: clamp(1rem, 3.5vw, 3.25rem);
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Match the console's compact sidebar and leave room for the article. */
+.sidebar-content .large {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.sidebar-content .top-level > li + li {
+  margin-top: var(--sp-5);
+}
+.sidebar-content ul ul li {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.sidebar-content ul a {
+  margin-block: 2px;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-md);
+  font-weight: 500;
+}
+.sidebar-content ul a:hover {
+  background: var(--bg-hover);
+}
+.sidebar-content ul a[aria-current] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.right-sidebar {
+  border-inline-start: 0;
+}
+.content-panel:first-child {
+  padding-bottom: 0;
+}
+.content-panel + .content-panel {
+  border-top: 0;
+  padding-top: 1rem;
+}
+main :is(h1, h2, h3) {
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+main h1 {
+  font-weight: 700;
+}
+.sl-markdown-content :is(p, li, code) {
+  overflow-wrap: anywhere;
+}
+.sl-markdown-content a {
+  text-underline-offset: 0.16em;
+}
+.sl-markdown-content code:not(pre code) {
+  border-radius: var(--radius-sm);
+}
+.sl-markdown-content table {
+  font-size: var(--text-base);
+  line-height: 1.55;
+}
+.sl-markdown-content :is(th, td) {
+  vertical-align: top;
+  padding-block: 0.75rem;
+}
+.sl-markdown-content th {
+  color: var(--text-primary);
+}
+.sl-markdown-content td code {
+  overflow-wrap: normal;
+}
+.pagination-links a {
+  box-shadow: none;
+  border-radius: var(--radius-md);
+}
+.pagination-links .link-title {
+  font-size: 1rem;
+  font-weight: 600;
+}
+.pagination-links a:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-canvas);
+}
+
+/* A choice of runtime on the overview, with a copyable example for each. */
+starlight-tabs {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  overflow: clip;
+}
+starlight-tabs .tablist-wrapper {
+  background: var(--bg-canvas);
+}
+starlight-tabs [role='tab'] {
+  padding: 0.875rem 1.25rem;
+  font-size: var(--text-base);
+  white-space: nowrap;
+}
+starlight-tabs [aria-selected='true'] {
+  color: var(--accent-text);
+}
+starlight-tabs [role='tabpanel'] {
+  padding: 0 1.25rem 1.25rem;
+}
+
+@media (max-width: 49.999rem) {
+  :root {
+    --sl-nav-height: 5.5rem;
+    --sl-nav-pad-x: 1rem;
+    --sl-nav-gap: 0.75rem;
+  }
+  .sl-menu-button {
+    top: 0.5rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    box-shadow: none;
+    color: var(--text-primary);
+    background: var(--bg-surface);
+  }
+  main h1 {
+    margin-top: 0;
+  }
+  .sl-markdown-content :is(th, td) {
+    padding-inline: 0.4rem;
+  }
+  .sl-markdown-content td code {
+    padding-inline: 0.125rem;
+  }
+  starlight-tabs [role='tab'] {
+    padding-inline: 0.75rem;
+    font-size: var(--text-sm);
+  }
+  starlight-tabs [role='tabpanel'] {
+    padding-inline: 1rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-content .caret {
+    transition: none;
+  }
+}

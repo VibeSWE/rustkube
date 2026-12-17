@@ -80,7 +80,7 @@ class FetchBenchReportTests(unittest.TestCase):
             self.assertEqual(meta["run_id"], 101)
             self.assertEqual(meta["run_number"], 3)
             self.assertEqual(downloaded_urls, ["https://api.github.com/good"])
-            self.assertEqual((out_dir / "index.html").read_bytes(), b"<!doctype html><html><body>bench ok</body></html>")
+            self.assertFalse((out_dir / "index.html").exists(), "Astro owns the benchmark page")
             self.assertEqual((out_dir / "cargo-vs-forge-report.html").read_bytes(), b"<!doctype html><html><body>bench ok</body></html>")
             self.assertTrue((out_dir / "benchmark-results.json").is_file())
             self.assertTrue((out_dir / "step-summary.md").is_file())
@@ -89,23 +89,25 @@ class FetchBenchReportTests(unittest.TestCase):
             saved_meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
             self.assertTrue(saved_meta["published"])
 
-    def test_placeholder_on_no_artifacts_or_api_error(self) -> None:
+    def test_fallback_metadata_on_no_artifacts_or_api_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = pathlib.Path(tmp) / "bench"
             meta = fetch_bench.publish_latest_bench_report(
                 "o/r", out_dir, None, fetch=lambda url, token: {"workflow_runs": []}
             )
             self.assertFalse(meta["published"])
-            html = (out_dir / "index.html").read_text(encoding="utf-8")
-            self.assertIn("Report not yet published", html)
+            self.assertIn("No non-expired", meta["reason"])
+            self.assertEqual(json.loads((out_dir / "meta.json").read_text()), meta)
+            self.assertFalse((out_dir / "index.html").exists())
 
             def boom(url: str, token: str | None) -> dict:
                 raise OSError("network <boom>")
 
             meta2 = fetch_bench.publish_latest_bench_report("o/r", out_dir, None, fetch=boom)
             self.assertFalse(meta2["published"])
-            html2 = (out_dir / "index.html").read_text(encoding="utf-8")
-            self.assertIn("network &lt;boom&gt;", html2)
+            self.assertIn("network <boom>", meta2["reason"])
+            self.assertEqual(json.loads((out_dir / "meta.json").read_text()), meta2)
+            self.assertFalse((out_dir / "index.html").exists())
 
     def test_cross_host_redirect_strips_authorization_header(self) -> None:
         handler = fetch_bench._StripAuthOnCrossHostRedirect()

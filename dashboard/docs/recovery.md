@@ -1,4 +1,7 @@
-# Backup and recovery
+---
+title: Backup and recovery
+description: Rehearse a restore, verify snapshots and recover a single node or a high-availability cluster.
+---
 
 A portable RKSNAP archive contains the API store and revision metadata. Back up persistent volume contents, configuration, PKI, service-account signing keys and encryption key material separately. Protect the archive as sensitive cluster data and keep a verified copy off the node.
 

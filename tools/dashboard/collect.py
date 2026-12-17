@@ -5,7 +5,7 @@ The dashboard is a static page: `.github/workflows/dashboard.yml` runs this
 collector with an authenticated token (5000 requests/hour) right before
 deploying to GitHub Pages, so browsers never call the GitHub API themselves.
 
-    collect.py --repo OWNER/NAME --out dashboard/data.json [--token TOKEN]
+    collect.py --repo OWNER/NAME --out dashboard/public/data.json [--token TOKEN]
 
 Token: `--token`, or GITHUB_TOKEN / GH_TOKEN in the environment. Without one
 the API calls are unauthenticated (60 requests/hour) and may be rate limited;
@@ -99,7 +99,7 @@ def collect(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=REPO_DEFAULT)
-    parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("dashboard/data.json"))
+    parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("dashboard/public/data.json"))
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     parser.add_argument("--per-workflow", type=int, default=RUNS_PER_WORKFLOW)
     args = parser.parse_args(argv)
