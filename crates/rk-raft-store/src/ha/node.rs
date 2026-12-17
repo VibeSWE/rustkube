@@ -524,7 +524,9 @@ pub struct RaftNode {
     hs_written: HardState,
     issued_seq: u64,
     done_seq: u64,
-    deferred: Vec<(u64, Message)>,
+    /// Nondecreasing WAL sequence, with any uncut replies at the back. A slow WAL
+    /// can accumulate thousands of replies across many ReadIndex rounds.
+    deferred: VecDeque<(u64, Message)>,
     msgs: Vec<Message>,
     events: Vec<NodeEvent>,
     /// First job sequence that may advance [`Self::persisted`]: jobs cut before a
@@ -679,7 +681,7 @@ impl RaftNode {
             hs_written: hard_state,
             issued_seq: 0,
             done_seq: 0,
-            deferred: Vec::new(),
+            deferred: VecDeque::new(),
             msgs: Vec::new(),
             events: Vec::new(),
             election_elapsed: 0,
@@ -1419,12 +1421,13 @@ impl RaftNode {
         while let Some(job) = self.cut_job() {
             jobs.push(job);
         }
-        // Replies that waited for "everything so far" wait for the last job just cut.
-        let last = self.issued_seq;
-        for (need, _) in &mut self.deferred {
-            if *need == AFTER_CUT {
-                *need = last;
+        // Bind only the new suffix to the last job of the split. Already bound
+        // replies must cost nothing on subsequent polls while the WAL is busy.
+        for (need, _) in self.deferred.iter_mut().rev() {
+            if *need != AFTER_CUT {
+                break;
             }
+            *need = self.issued_seq;
         }
         self.release_deferred();
         (core::mem::take(&mut self.msgs), jobs)
@@ -1543,40 +1546,36 @@ impl RaftNode {
     }
 
     /// Sequence a reply must wait for to only leave once the current state is durable
-    /// ([`AFTER_CUT`]: the last job of the next [`Self::take_ready`]).
+    /// ([`AFTER_CUT`]: the last job of the next [`Self::take_ready`]). Once a reply
+    /// awaits the cut, keep all subsequent replies behind the same barrier.
     fn durable_seq(&self) -> u64 {
-        if !self.unwritten.is_empty() || self.reset_pending.is_some() || self.hs_changed() {
+        if !self.unwritten.is_empty()
+            || self.reset_pending.is_some()
+            || self.hs_changed()
+            || self
+                .deferred
+                .back()
+                .is_some_and(|&(need, _)| need == AFTER_CUT)
+        {
             AFTER_CUT
         } else {
             self.issued_seq
         }
     }
 
-    /// Moves every deferred reply whose job completed to the outbox (a reply whose term
-    /// went stale is dropped) in place without allocating a temporary `Vec`.
+    /// Pop only the durable prefix. Removing replies one by one from the front of
+    /// a flat vector made a partial WAL completion quadratic in the backlog.
     fn release_deferred(&mut self) {
-        if self.deferred.is_empty() {
-            return;
-        }
-        let done = self.done_seq;
-        let term = self.term;
-        if self.deferred.iter().all(|&(need, _)| need <= done) {
-            for (_, m) in self.deferred.drain(..) {
-                if m.term == term || matches!(m.body, MsgBody::VoteResp { pre: true, .. }) {
-                    self.msgs.push(m);
-                }
-            }
-            return;
-        }
-        let mut i = 0usize;
-        while i < self.deferred.len() {
-            if self.deferred.get(i).is_some_and(|&(need, _)| need <= done) {
-                let (_, m) = self.deferred.remove(i);
-                if m.term == term || matches!(m.body, MsgBody::VoteResp { pre: true, .. }) {
-                    self.msgs.push(m);
-                }
-            } else {
-                i += 1;
+        while self
+            .deferred
+            .front()
+            .is_some_and(|&(need, _)| need <= self.done_seq)
+        {
+            let Some((_, m)) = self.deferred.pop_front() else {
+                break;
+            };
+            if m.term == self.term || matches!(m.body, MsgBody::VoteResp { pre: true, .. }) {
+                self.msgs.push(m);
             }
         }
     }
@@ -1585,9 +1584,20 @@ impl RaftNode {
         let need = self.durable_seq();
         if need <= self.done_seq {
             self.msgs.push(m);
-        } else {
-            self.deferred.push((need, m));
+            return;
         }
+        // ReadIndex heartbeats can trigger repeated probes of the same unflushed
+        // entry. One identical cumulative ack covers them all. Only coalesce while
+        // queued on the same WAL job, so a retry after delivery gets a fresh ack.
+        if matches!(m.body, MsgBody::AppendResp { reject: false, .. })
+            && self
+                .deferred
+                .back()
+                .is_some_and(|(seq, last)| *seq == need && *last == m)
+        {
+            return;
+        }
+        self.deferred.push_back((need, m));
     }
 
     /// The writer finished job `seq`, whose last written entry was `last` (call only once
@@ -3283,6 +3293,9 @@ impl RaftNode {
         self.state_ticks = 0;
     }
 }
+
+#[cfg(test)]
+mod deferred_tests;
 
 #[cfg(test)]
 mod lease_and_read_tests {
