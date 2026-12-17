@@ -2595,6 +2595,31 @@ fn handle_tcp_upstream(
     }
 }
 
+/// Updates `stream`'s read timeout only when the effective slice changed
+/// (avoids a `setsockopt` syscall on every partial read while `remaining >= SHUTDOWN_POLL_SLICE`).
+fn sync_read_timeout(stream: &TcpStream, cur: &mut Option<Duration>, next: Duration) -> bool {
+    if *cur == Some(next) {
+        return true;
+    }
+    if stream.set_read_timeout(Some(next)).is_err() {
+        return false;
+    }
+    *cur = Some(next);
+    true
+}
+
+/// Updates `stream`'s write timeout only when the effective slice changed.
+fn sync_write_timeout(stream: &TcpStream, cur: &mut Option<Duration>, next: Duration) -> bool {
+    if *cur == Some(next) {
+        return true;
+    }
+    if stream.set_write_timeout(Some(next)).is_err() {
+        return false;
+    }
+    *cur = Some(next);
+    true
+}
+
 /// Reads exactly `dst.len()` bytes before an absolute `deadline`, polling in
 /// short timeout slices so server `shutdown` interrupts idle/slow peers promptly.
 fn read_exact_deadline(
@@ -2603,6 +2628,7 @@ fn read_exact_deadline(
     deadline: Instant,
     shutdown: &AtomicBool,
 ) -> bool {
+    let mut applied_timeout = None;
     while !dst.is_empty() {
         if shutdown.load(Ordering::Acquire) {
             return false;
@@ -2614,7 +2640,7 @@ fn read_exact_deadline(
             return false;
         }
         let slice_timeout = remaining.min(SHUTDOWN_POLL_SLICE);
-        if stream.set_read_timeout(Some(slice_timeout)).is_err() {
+        if !sync_read_timeout(stream, &mut applied_timeout, slice_timeout) {
             return false;
         }
         match stream.read(dst) {
@@ -2652,6 +2678,7 @@ fn write_framed_deadline(
     let len_hdr = len_u16.to_be_bytes();
     let total = 2 + payload.len();
     let mut written: usize = 0;
+    let mut applied_timeout = None;
 
     while written < total {
         if shutdown.load(Ordering::Acquire) {
@@ -2664,7 +2691,7 @@ fn write_framed_deadline(
             return false;
         }
         let slice_timeout = remaining.min(SHUTDOWN_POLL_SLICE);
-        if stream.set_write_timeout(Some(slice_timeout)).is_err() {
+        if !sync_write_timeout(stream, &mut applied_timeout, slice_timeout) {
             return false;
         }
 

@@ -1551,3 +1551,80 @@ fn timeout_query_validation_is_zero_alloc() {
         assert_eq!(req.query.limit, 50);
     });
 }
+
+#[test]
+fn public_decoders_are_alloc_gated() {
+    use rk_api_meta::{Status, TypeMeta};
+    use rk_wire::DecodeOptions;
+    use rk_wire::codec::decode;
+    use rk_wire::media::WireFormat;
+    use rk_wire::protobuf::{
+        decode_protobuf, decode_protobuf_metadata, decode_protobuf_metadata_tag,
+    };
+    use rk_wire::url::{decode_path, decode_path_allow_dots};
+
+    // 1. URL path decoders (`decode_path`, `decode_path_allow_dots`): 0 steady-state allocs.
+    let mut path_buf = Vec::with_capacity(128);
+    assert_steady_state_zero_allocs("decode_path + decode_path_allow_dots", || {
+        let plain = decode_path("/api/v1/namespaces/default/pods", &mut path_buf).unwrap();
+        assert_eq!(plain, "/api/v1/namespaces/default/pods");
+        let esc = decode_path("/api/v1/pods/my%2Dpod", &mut path_buf).unwrap();
+        assert_eq!(esc, "/api/v1/pods/my-pod");
+        let dots =
+            decode_path_allow_dots("/api/v1/namespaces/default/../pods", &mut path_buf).unwrap();
+        assert_eq!(dots, "/api/v1/namespaces/default/../pods");
+    });
+
+    // 2. Scalar-only protobuf & generic `decode` (empty/scalar `Status` and `Pod` with empty metadata):
+    // 0 steady-state allocs on scalar decode + metadata-only skip decode.
+    let opts = DecodeOptions::default();
+    let mut pb_status = Vec::new();
+    let status = Status {
+        type_meta: TypeMeta::new("v1", "Status"),
+        code: 200,
+        ..Status::default()
+    };
+    encode_protobuf(&status, &mut pb_status).unwrap();
+    let mut warnings = Vec::with_capacity(8);
+
+    // Warm up schema caches once before measuring steady-state allocations.
+    let _warm_pb: Status = decode_protobuf(&pb_status, &opts).unwrap();
+    let _warm_gen: Status = decode(&pb_status, WireFormat::Protobuf, &opts, &mut warnings).unwrap();
+
+    let mut pb_pod = Vec::new();
+    let empty_pod = Pod {
+        type_meta: TypeMeta::new("v1", "Pod"),
+        ..Pod::default()
+    };
+    encode_protobuf(&empty_pod, &mut pb_pod).unwrap();
+    let _warm_meta_tag = decode_protobuf_metadata_tag(&pb_pod, 1, &opts).unwrap();
+    let _warm_meta = decode_protobuf_metadata::<Pod>(&pb_pod, &opts).unwrap();
+
+    assert_steady_state_zero_allocs("decode_protobuf_metadata_tag(empty ObjectMeta)", || {
+        let m = decode_protobuf_metadata_tag(&pb_pod, 1, &opts).unwrap();
+        assert!(m.name.is_empty());
+    });
+
+    assert_steady_state_zero_allocs("decode_protobuf_metadata(empty ObjectMeta)", || {
+        let m = decode_protobuf_metadata::<Pod>(&pb_pod, &opts).unwrap();
+        assert!(m.name.is_empty());
+    });
+
+    // `Status` stamps `type_meta.api_version` + `type_meta.kind` (2 short Strings).
+    let (s1, calls1, _) = measure_allocs(|| decode_protobuf::<Status>(&pb_status, &opts).unwrap());
+    assert_eq!(s1.code, 200);
+    assert!(
+        calls1 <= 2,
+        "decode_protobuf(Status) allocated {calls1} times"
+    );
+
+    warnings.clear();
+    let (s2, calls2, _) = measure_allocs(|| {
+        decode::<Status>(&pb_status, WireFormat::Protobuf, &opts, &mut warnings).unwrap()
+    });
+    assert_eq!(s2.code, 200);
+    assert!(
+        calls2 <= 2,
+        "decode(Protobuf, Status) allocated {calls2} times"
+    );
+}

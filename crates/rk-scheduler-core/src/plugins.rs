@@ -601,7 +601,6 @@ pub(crate) fn filter_node_code<E: NodeExtension>(
 
 /// `NodePorts` (nominees) + `NodeResourcesFit` + `PodTopologySpread` +
 /// `InterPodAffinity` for one pass.
-#[inline]
 fn filter_rest<E: NodeExtension>(
     cy: &Cycle<'_>,
     pre: &PreFilterState,
@@ -1119,7 +1118,6 @@ fn ports_conflict(used: &[(HostPort, u32)], ip: Sym, protocol: Sym, port: i32) -
 
 /// `NodeResourcesFit` Filter (`fitsRequest`) with optional nominees added to
 /// the node's requested resources and pod count; may record several reasons.
-#[inline]
 fn filter_fit<E: NodeExtension>(
     cy: &Cycle<'_>,
     slot: &NodeSlot,
@@ -1199,7 +1197,6 @@ fn filter_fit<E: NodeExtension>(
 /// `PodTopologySpread` Filter. With nominees (pass 1) the node's domain
 /// count grows by the matching nominees and the critical-path minimum is
 /// updated like upstream `preFilterState.updateWithPod` / `criticalPaths.update`.
-#[inline]
 fn filter_spread(
     cy: &Cycle<'_>,
     pre: &PreFilterState,
@@ -1251,7 +1248,6 @@ fn filter_spread(
 /// required anti-affinity and the incoming pod's anti-affinity against them
 /// are added like upstream `AddPod` (affinity counts only ever grow, so they
 /// cannot turn pass 1 into a rejection that pass 2 would not also produce).
-#[inline]
 fn filter_interpod(
     cy: &Cycle<'_>,
     pre: &PreFilterState,
@@ -1427,24 +1423,31 @@ impl PreScoreState {
         // lack a topology key (their domain is the `""` value).
         let require_all = !pod.spread_system_defaulted;
         let mut ignored = 0usize;
+        let Self {
+            spread_ignored,
+            soft,
+            soft_host_counts,
+            soft_domains,
+            ..
+        } = self;
         for &n in feasible {
             let info = cy.snap.nodes.get(n as usize).and_then(|s| s.info.as_ref());
             let keep = info.is_some_and(|i| !require_all || has_all_keys(i, soft_cs()));
-            self.spread_ignored.push(!keep);
+            spread_ignored.push(!keep);
             let Some(info) = info.filter(|_| keep) else {
                 ignored += 1;
                 continue;
             };
-            for s in &self.soft {
+            for s in soft.iter() {
                 let Some(c) = pod.spread.get(s.idx as usize) else {
                     continue;
                 };
                 if c.topology_key == Sym::LABEL_HOSTNAME {
-                    self.soft_host_counts.push(((s.idx, n), 0));
+                    soft_host_counts.push(((s.idx, n), 0));
                     continue;
                 }
                 let v = info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
-                self.soft_domains.push(((s.idx, v), 0));
+                soft_domains.push(((s.idx, v), 0));
             }
         }
         coalesce(&mut self.soft_domains);
@@ -1574,7 +1577,13 @@ impl PreScoreState {
         require_all: bool,
     ) {
         let pod = cy.pod;
-        for (s_pos, s) in self.soft.iter().enumerate() {
+        let Self {
+            soft,
+            soft_host_counts,
+            soft_domains,
+            ..
+        } = self;
+        for (s_pos, s) in soft.iter().enumerate() {
             let Some(c) = pod.spread.get(s.idx as usize) else {
                 continue;
             };
@@ -1582,12 +1591,9 @@ impl PreScoreState {
                 if !has_host || c.selector.is_empty() {
                     continue;
                 }
-                if let Ok(i) = self
-                    .soft_host_counts
-                    .binary_search_by_key(&(s.idx, node_idx), |e| e.0)
-                {
+                if let Ok(i) = soft_host_counts.binary_search_by_key(&(s.idx, node_idx), |e| e.0) {
                     if c.selector.matches(&p.labels, cy.interner) {
-                        if let Some(e) = self.soft_host_counts.get_mut(i) {
+                        if let Some(e) = soft_host_counts.get_mut(i) {
                             e.1 = e.1.saturating_add(1);
                         }
                     }
@@ -1606,8 +1612,7 @@ impl PreScoreState {
                     continue;
                 }
                 let v = node_info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
-                if self
-                    .soft_domains
+                if soft_domains
                     .binary_search_by_key(&(s.idx, v), |e| e.0)
                     .is_err()
                     || !cy.included(c, node_info)
@@ -1619,8 +1624,8 @@ impl PreScoreState {
                 continue;
             }
             let v = node_info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
-            if let Ok(i) = self.soft_domains.binary_search_by_key(&(s.idx, v), |e| e.0) {
-                if let Some(e) = self.soft_domains.get_mut(i) {
+            if let Ok(i) = soft_domains.binary_search_by_key(&(s.idx, v), |e| e.0) {
+                if let Some(e) = soft_domains.get_mut(i) {
                     e.1 = e.1.saturating_add(1);
                 }
             }
@@ -1704,7 +1709,6 @@ impl PreScoreState {
     /// Raw `[TaintToleration, NodeAffinity, NodeResourcesFit,
     /// PodTopologySpread, InterPodAffinity, NodeResourcesBalancedAllocation]`
     /// scores for one feasible node.
-    #[inline]
     pub(crate) fn raw_scores(
         &self,
         cy: &Cycle<'_>,

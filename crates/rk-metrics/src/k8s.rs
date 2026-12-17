@@ -1380,7 +1380,6 @@ impl ApiserverMetrics {
     /// Observes one request with latency tracking. Call independently of
     /// `record_request` so an uninstrumented request never becomes SLI data.
     /// `excluded` is the measured APF queue wait plus admission webhook time.
-    #[inline]
     pub fn observe_request_sli(
         &self,
         labels: ApiRequestLabels<'_>,
