@@ -7,17 +7,22 @@
 //!   fake `rustkube-rt` (a `SOCK_SEQPACKET` socket in a temp directory; no
 //!   containers, cgroups, namespaces or mounts are touched).
 //!
-//! The counter is process-global (the adapter runs its calls on a
-//! `spawn_blocking` thread), so every test here is serialized by [`serial`].
+//! The counter tracks only opted-in threads (the test thread plus Tokio's
+//! single `spawn_blocking` worker via `on_thread_start`), so libtest's
+//! harness thread and the in-process fake `rustkube-rt` server thread never
+//! pollute measurements. Tests are still serialized by [`serial`] because the
+//! armed counter is shared across the test thread and Tokio's blocking worker.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 
 use rk_kubelet::runtime::PodRuntime as _;
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig, SYSCTLS_PENDING_MARKER, map_event};
@@ -29,13 +34,17 @@ use rustkube_rt::ids::{ContainerId, PodUid};
 
 struct CountingAlloc;
 
+thread_local! {
+    static TRACKED: Cell<bool> = const { Cell::new(false) };
+}
+
 static ARMED: AtomicBool = AtomicBool::new(false);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn record_alloc(size: usize) {
-    if ARMED.load(Ordering::Relaxed) {
+    if ARMED.load(Ordering::Relaxed) && TRACKED.try_with(Cell::get).unwrap_or(false) {
         CALLS.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(size, Ordering::Relaxed);
     }
@@ -78,16 +87,34 @@ fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn arm() {
-    CALLS.store(0, Ordering::SeqCst);
-    BYTES.store(0, Ordering::SeqCst);
-    ARMED.store(true, Ordering::SeqCst);
+/// RAII measurement guard: enables tracking on the current thread and arms the
+/// shared counter, always disarming on drop (even on unwind).
+struct ArmGuard {
+    prev_tracked: bool,
 }
 
-/// Stops counting: `(calls, bytes)` since [`arm`].
-fn disarm() -> (usize, usize) {
-    ARMED.store(false, Ordering::SeqCst);
-    (CALLS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst))
+impl ArmGuard {
+    fn start() -> Self {
+        let prev_tracked = TRACKED.with(|t| t.replace(true));
+        CALLS.store(0, Ordering::SeqCst);
+        BYTES.store(0, Ordering::SeqCst);
+        ARMED.store(true, Ordering::SeqCst);
+        Self { prev_tracked }
+    }
+
+    fn finish(self) -> (usize, usize) {
+        ARMED.store(false, Ordering::SeqCst);
+        let out = (CALLS.load(Ordering::SeqCst), BYTES.load(Ordering::SeqCst));
+        drop(self);
+        out
+    }
+}
+
+impl Drop for ArmGuard {
+    fn drop(&mut self) {
+        ARMED.store(false, Ordering::SeqCst);
+        TRACKED.with(|t| t.set(self.prev_tracked));
+    }
 }
 
 /// FNV-1a 64 over `bytes` (golden transcripts).
@@ -235,13 +262,13 @@ fn probe_map_event_allocs() {
         })
         .collect();
     let mut mapped = 0usize;
-    arm();
+    let guard = ArmGuard::start();
     for ev in &events {
         if map_event(ev, &mut owners).is_some() {
             mapped += 1;
         }
     }
-    let (n, bytes) = disarm();
+    let (n, bytes) = guard.finish();
     assert_eq!(mapped, 64);
     const MAP_EVENT_ALLOCS_BUDGET: usize = 128;
     assert!(
@@ -319,10 +346,44 @@ fn sandbox_fixture() -> Vec<SandboxStatus> {
     ]
 }
 
+/// Handle to the in-process fake `rustkube-rt` server thread; wakes and joins
+/// the thread cleanly on drop so tests never leak background threads.
+struct FakeRt {
+    sock: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for FakeRt {
+    fn drop(&mut self) {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+        self.stop.store(true, Ordering::Release);
+        if let Ok(wake) = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        ) {
+            if let Ok(addr) = SocketAddrUnix::new(&self.sock) {
+                rustix::net::connect(&wake, &addr).ok();
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            drop(h.join());
+        }
+    }
+}
+
 /// Minimal `rustkube-rt` bound at `sock`: answers `Version`,
 /// `ListContainers` and `ListSandboxesV2` (one chunk each) from frames built
-/// once, so its own steady-state allocations stay constant.
-fn spawn_fake_rt(sock: &Path, containers: Vec<ContainerStatus>, sandboxes: Vec<SandboxStatus>) {
+/// once. Runs on an untracked thread so server-side allocations never pollute
+/// adapter measurements.
+fn spawn_fake_rt(
+    sock: &Path,
+    containers: Vec<ContainerStatus>,
+    sandboxes: Vec<SandboxStatus>,
+) -> FakeRt {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
     let listener = rustix::net::socket_with(
@@ -334,66 +395,82 @@ fn spawn_fake_rt(sock: &Path, containers: Vec<ContainerStatus>, sandboxes: Vec<S
     .expect("socket");
     rustix::net::bind(&listener, &SocketAddrUnix::new(sock).expect("addr")).expect("bind");
     rustix::net::listen(&listener, 8).expect("listen");
-    std::thread::spawn(move || {
-        let mut version = Frame::Response {
-            req_id: 0,
-            resp: Response::Version {
-                api: API_VERSION,
-                anchor_proto: 1,
-                generation: 1,
-                pid: 1,
-                exit_info: String::new(),
-                resource_update: false,
-            },
-        };
-        let mut list_containers = Frame::Response {
-            req_id: 0,
-            resp: Response::Containers {
-                list: containers,
-                more: false,
-            },
-        };
-        let mut list_sandboxes = Frame::Response {
-            req_id: 0,
-            resp: Response::SandboxesV2 {
-                list: sandboxes,
-                more: false,
-            },
-        };
-        let (mut buf, mut out) = (Vec::new(), Vec::with_capacity(1 << 16));
-        while let Ok(conn) = rustix::net::accept(&listener) {
-            while let Ok(Some((n, _fds))) = rustkube_rt::transport::recv_frame(&conn, &mut buf) {
-                let Ok(Frame::Request { req_id, req }) =
-                    rustkube_rt::api::decode_frame(buf.get(..n).unwrap_or_default())
-                else {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
+        .name("fake-rt-alloc".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let mut version = Frame::Response {
+                req_id: 0,
+                resp: Response::Version {
+                    api: API_VERSION,
+                    anchor_proto: 1,
+                    generation: 1,
+                    pid: 1,
+                    exit_info: String::new(),
+                    resource_update: false,
+                },
+            };
+            let mut list_containers = Frame::Response {
+                req_id: 0,
+                resp: Response::Containers {
+                    list: containers,
+                    more: false,
+                },
+            };
+            let mut list_sandboxes = Frame::Response {
+                req_id: 0,
+                resp: Response::SandboxesV2 {
+                    list: sandboxes,
+                    more: false,
+                },
+            };
+            let (mut buf, mut out) = (Vec::new(), Vec::with_capacity(1 << 16));
+            while let Ok(conn) = rustix::net::accept(&listener) {
+                if stop_bg.load(Ordering::Acquire) {
                     break;
-                };
-                let frame = match req {
-                    Request::Version => &mut version,
-                    Request::ListContainers(_) => &mut list_containers,
-                    Request::ListSandboxesV2 => &mut list_sandboxes,
-                    _ => break,
-                };
-                if let Frame::Response { req_id: id, .. } = &mut *frame {
-                    *id = req_id;
                 }
-                assert!(rustkube_rt::api::encode_frame(&mut out, frame));
-                if rustkube_rt::transport::send_frame(&conn, &out, &[]).is_err() {
-                    break;
+                while let Ok(Some((n, _fds))) = rustkube_rt::transport::recv_frame(&conn, &mut buf)
+                {
+                    let Ok(Frame::Request { req_id, req }) =
+                        rustkube_rt::api::decode_frame(buf.get(..n).unwrap_or_default())
+                    else {
+                        break;
+                    };
+                    let frame = match req {
+                        Request::Version => &mut version,
+                        Request::ListContainers(_) => &mut list_containers,
+                        Request::ListSandboxesV2 => &mut list_sandboxes,
+                        _ => break,
+                    };
+                    if let Frame::Response { req_id: id, .. } = &mut *frame {
+                        *id = req_id;
+                    }
+                    assert!(rustkube_rt::api::encode_frame(&mut out, frame));
+                    if rustkube_rt::transport::send_frame(&conn, &out, &[]).is_err() {
+                        break;
+                    }
                 }
             }
-        }
-    });
+        })
+        .expect("spawn fake-rt");
+    FakeRt {
+        sock: sock.to_path_buf(),
+        stop,
+        handle: Some(handle),
+    }
 }
 
-/// Temp dir + fake runtime + adapter (state markers for the sandbox fixture).
-fn relist_setup(tag: &str) -> (PathBuf, RtPodRuntime) {
+/// Adapter + fake runtime + temp dir (ordered so `rt` drops and closes its
+/// socket before `FakeRt` wakes and joins the server thread, even on unwind).
+fn relist_setup(tag: &str) -> (RtPodRuntime, FakeRt, PathBuf) {
     let dir =
         std::env::temp_dir().join(format!("rk-kubelet-rt-alloc-{tag}-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).expect("mkdir");
     let sock = dir.join("rt.sock");
-    spawn_fake_rt(&sock, container_fixture(), sandbox_fixture());
+    let server = spawn_fake_rt(&sock, container_fixture(), sandbox_fixture());
     let state = dir.join("state");
     let meta = |pod: &str| state.join("sandboxes").join(pod);
     for pod in ["pod-a", "pod-b", "pod-c"] {
@@ -408,12 +485,16 @@ fn relist_setup(tag: &str) -> (PathBuf, RtPodRuntime) {
         state_dir: state,
         ..RtRuntimeConfig::default()
     });
-    (dir, rt)
+    (rt, server, dir)
 }
 
 fn current_thread() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        // Pin to one blocking worker so warm-up always reuses the same OS thread
+        // and never spawns a second blocking worker mid-measurement.
+        .max_blocking_threads(1)
+        .on_thread_start(|| TRACKED.with(|t| t.set(true)))
         .build()
         .expect("runtime")
 }
@@ -427,7 +508,7 @@ fn current_thread() -> tokio::runtime::Runtime {
 fn golden_relist_fnv() {
     const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
     let _serial = serial();
-    let (dir, rt) = relist_setup("golden");
+    let (rt, server, dir) = relist_setup("golden");
     let transcript = current_thread().block_on(Box::pin(async {
         let mut out = String::new();
         for round in 0..2 {
@@ -439,21 +520,32 @@ fn golden_relist_fnv() {
         out
     }));
     drop(rt);
+    drop(server);
     std::fs::remove_dir_all(&dir).ok();
     let got = fnv1a64(transcript.as_bytes());
     assert_eq!(got, GOLDEN, "relist golden {got:#018x}\n{transcript}");
 }
 
 /// Probe: heap allocations (adapter + client decode + `spawn_blocking`,
-/// fake server constant) of one steady-state `list_sandboxes` plus one
-/// `list_containers` over the fixtures.
+/// excluding libtest and the fake server thread) of one steady-state
+/// `list_sandboxes` plus one `list_containers` over the fixtures.
 #[test]
 fn probe_relist_allocs() {
     let _serial = serial();
-    let (dir, rt) = relist_setup("probe");
+    let (rt, server, dir) = relist_setup("probe");
     let runtime = current_thread();
-    // Warm-up: connect, negotiate, probe capabilities, start the blocking
-    // thread and size every reused buffer.
+    // Sanity-check that CountingAlloc observes tracked-thread allocations and
+    // ignores untracked threads (libtest harness, fake server).
+    let probe_guard = ArmGuard::start();
+    let probe_v = std::hint::black_box(vec![1u8; 64]);
+    let (probe_calls, _) = probe_guard.finish();
+    drop(probe_v);
+    assert!(
+        probe_calls >= 1,
+        "CountingAlloc must observe tracked-thread allocations (saw {probe_calls})"
+    );
+    // Warm-up: connect, negotiate, probe capabilities, start the single
+    // blocking worker and size every reused buffer.
     let warm = runtime.block_on(Box::pin(async {
         let s = Box::pin(rt.list_sandboxes()).await.map(|v| v.len());
         let c = Box::pin(rt.list_containers(None)).await.map(|v| v.len());
@@ -468,10 +560,11 @@ fn probe_relist_allocs() {
         let c = containers.await.map(|v| v.len());
         (s, c)
     });
-    arm();
+    let guard = ArmGuard::start();
     let (s, c) = runtime.block_on(relist);
-    let (n, bytes) = disarm();
+    let (n, bytes) = guard.finish();
     drop(rt);
+    drop(server);
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!((s.ok(), c.ok()), (Some(4), Some(5)));
     const RELIST_ALLOCS_BUDGET: usize = 77;
