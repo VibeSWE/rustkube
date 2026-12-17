@@ -5864,38 +5864,62 @@ impl R4Host {
         mounts: Vec<VolumeMount>,
     ) -> Pin<Box<impl Future<Output = ()> + 'a>> {
         Box::pin(async move {
-            let mut p = Box::pin(b.remote.get_typed::<PodObj>(
-                &admin(),
-                NamespaceScope::namespaced(NS),
-                pod_name,
-                &GetOptions::default(),
-            ))
-            .await
-            .expect("get pod");
-            p.0.spec
-                .ephemeral_containers
-                .push(rk_api_core::EphemeralContainer {
-                    ephemeral_container_common: rk_api_core::EphemeralContainerCommon {
-                        name: "debug".to_owned(),
-                        image: "registry.local/debug:1".to_owned(),
-                        image_pull_policy: "IfNotPresent".to_owned(),
-                        termination_message_path: "/dev/termination-log".to_owned(),
-                        termination_message_policy: "File".to_owned(),
-                        volume_mounts: mounts,
-                        ..rk_api_core::EphemeralContainerCommon::default()
-                    },
-                    target_container_name: String::new(),
-                });
+            let debug = rk_api_core::EphemeralContainer {
+                ephemeral_container_common: rk_api_core::EphemeralContainerCommon {
+                    name: "debug".to_owned(),
+                    image: "registry.local/debug:1".to_owned(),
+                    image_pull_policy: "IfNotPresent".to_owned(),
+                    termination_message_path: "/dev/termination-log".to_owned(),
+                    termination_message_policy: "File".to_owned(),
+                    volume_mounts: mounts,
+                    ..rk_api_core::EphemeralContainerCommon::default()
+                },
+                target_container_name: String::new(),
+            };
             let target = ObjectRef::new(PodObj::gvr(), NamespaceScope::namespaced(NS), pod_name);
-            Box::pin(b.remote.update_subresource_typed(
-                &admin(),
-                &target,
-                &Subresource::EphemeralContainers,
-                &p,
-                &UpdateOptions::default(),
-            ))
-            .await
-            .expect("append ephemeral container");
+            // The projected token can appear before the kubelet finishes its
+            // status write. Retry only a real version change on the same Pod.
+            const STEPS: usize = 5;
+            let mut rejected = None;
+            for attempt in 1..=STEPS {
+                let mut p = Box::pin(b.remote.get_typed::<PodObj>(
+                    &admin(),
+                    NamespaceScope::namespaced(NS),
+                    pod_name,
+                    &GetOptions::default(),
+                ))
+                .await
+                .expect("get pod");
+                if let Some((uid, rv)) = rejected {
+                    assert_eq!(
+                        p.0.metadata.uid, uid,
+                        "{pod_name}: pod replaced during retry"
+                    );
+                    assert_ne!(
+                        p.0.metadata.resource_version, rv,
+                        "{pod_name}: 409 Conflict with unchanged resourceVersion"
+                    );
+                }
+                p.0.spec.ephemeral_containers.push(debug.clone());
+                match Box::pin(b.remote.update_subresource_typed(
+                    &admin(),
+                    &target,
+                    &Subresource::EphemeralContainers,
+                    &p,
+                    &UpdateOptions::default(),
+                ))
+                .await
+                {
+                    Ok(_) => return,
+                    Err(e) if e.is_conflict() && attempt < STEPS => {
+                        rejected = Some((p.0.metadata.uid, p.0.metadata.resource_version));
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!(
+                        "append ephemeral container to {pod_name} (attempt {attempt}): {e:?}"
+                    ),
+                }
+            }
         })
     }
 
