@@ -765,11 +765,11 @@ fn resolve_context_inner(
     };
 
     let mut exec_credential = None;
-    if let Some(exec) = &user.exec
-        && let Some(auth_ref) = auth
-    {
-        let credential = auth_ref.credential(exec, Some(&cluster))?;
-        exec_credential = Some(credential);
+    if let Some(exec) = &user.exec {
+        if let Some(auth_ref) = auth {
+            let credential = auth_ref.credential(exec, Some(&cluster))?;
+            exec_credential = Some(credential);
+        }
     }
 
     let mut final_cert_data = client_certificate_data;

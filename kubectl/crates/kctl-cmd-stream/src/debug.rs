@@ -179,6 +179,7 @@ async fn debug_node(
     let manifest = build_node_debug_pod(args, &namespace, &pod_name, node, container_name, image);
     let options = CreateOptions {
         content_type: Some(MIME_JSON.to_owned()),
+        accept: Some(MIME_JSON.to_owned()),
         ..CreateOptions::default()
     };
     let response = client

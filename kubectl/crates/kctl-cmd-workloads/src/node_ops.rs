@@ -407,6 +407,7 @@ pub async fn run_drain(
             let delete_options = DeleteOptions {
                 dry_run: args.dry_run.api_value().map(str::to_owned),
                 grace_period_seconds: args.grace_period,
+                accept: Some(MIME_JSON.to_owned()),
                 ..DeleteOptions::default()
             };
             client
@@ -482,6 +483,7 @@ async fn evict_pod(
     let gvr = Gvr::new("", "v1", format!("pods/{name}/eviction"));
     let options = CreateOptions {
         dry_run: dry_run.api_value().map(str::to_owned),
+        accept: Some(MIME_JSON.to_owned()),
         ..CreateOptions::default()
     };
     for attempt in 0..=5u8 {

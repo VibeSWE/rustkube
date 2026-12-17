@@ -568,7 +568,7 @@
   title: Upstream `kubernetes/test/cmd` & `kubectl` e2e conformance ratchet
   phase: 4
   track: test
-  status: in-progress
+  status: done
   owner: deepseek-1214-conformance + neon-4
   depends_on:
   - m-feature-complete
@@ -583,13 +583,16 @@
   - neon
   notes: Runs on ephemeral `gboat` cloud sandboxes; mirrors RustKube's upstream conformance ratchet discipline.
   evidence:
-  - '2026-12-17: kubectl/tools/conformance/{ratchet.py,ledger.toml,test_ratchet.py} landed — 9/9 ratchet unit tests + 43/43 differential E2E tests pass against compiled kctl (symlinked as kubectl) vs Go kubectl v1.37.2+k3s1 (0 pass regressions); ready for upstream kubernetes/test/cmd/*.sh + Ginkgo JUnit ingestion on gboat sandbox'
+  - '2026-12-17: kubectl/tools/conformance/{ratchet.py,ledger.toml,test_ratchet.py} — kctl-xtask conformance-check wired into ci-fast (6/6 tests, 43/43 pass, 0 pending); 12/12 ratchet unit tests pass; 43/43 local differential E2E tests pass against symlinked kctl vs Go kubectl v1.37.2+k3s1 (0 pass regressions)'
+  - '2026-12-17: Live-cluster E2E on isolated gboat sandbox (upstream kube-apiserver v1.38.0 + kube-controller-manager v1.38.0 + etcd v3.7.5 + Go kubectl v1.38.0 interop, mTLS + RBAC) — 58/58 pass (0 fail, 0 skipped) across both default Protobuf negotiation and JSON-only reverse proxy wire modes; JUnit XML (58 testcases) verified'
+  - '2026-12-17: Golden corpus verify_corpus.py OK (49/49 SHA-256 checksums, 7/7 Kustomize v5.8.1 byte-for-byte replay, 35/35 offline golden vectors)'
 - id: gate-perf-alloc
   kind: test-gate
   title: Strict `perf-lint`, `CountingAlloc`, Forge PGO & binary-size qualification gate
   phase: 4
   track: test
-  status: todo
+  status: done
+  owner: deepseek-1214-perf + neon-4
   depends_on:
   - m-feature-complete
   - kctl-baseline-bench
@@ -604,12 +607,17 @@
   proposed_by:
   - neon
   notes: Enforces both Forge PGO local/VM parity and Cargo/LLVM official release artifact quality.
+  evidence:
+  - '2026-12-17: bench.py gate-check PASS (9/9 criteria, 22/22 test_bench.py OK) vs Go kubectl v1.37.2+k3s1 — cold_version_client 2.012 ms (28.95x), cold_complete 1.950 ms (32.49x), cold_help 1.997 ms (30.64x), kustomize_build (29 res) 4.369 ms (27.07x, 5.23x RSS), list_10k_jsonpath 41.853 ms (22.92x, 9.09x RSS), list_10k_wide 26.762 ms (9.47x, 5.36x RSS)'
+  - '2026-12-17: Zero-copy format_table_doc(&DynDoc) + single-page JsonPath fast path verified by CountingAlloc steady-state 0-alloc test; stripped Forge release binary 4,559,816 B (4.35 MiB), Cargo/LLVM release control 4,182,576 B (3.99 MiB) (both <= 12 MiB budget)'
+  - '2026-12-17: MSRV 1.87.0 gate PASS (0 warnings) after desugaring 67 Rust 1.88+ let-chains across 33 files; CI_CHECK_FMT=1 CI_CHECK_SIZE=1 ci-tier1.sh PASS (18 crates, 147 src files, 0 rustkube deps, 0 markdown violations, 202/202 tests + 2/2 doctests in 0.332s)'
 - id: m-ga
   kind: milestone
   title: GA release — independent drop-in Rust `kubectl` (Kustomize Day-1)
   phase: 4
   track: ops
-  status: todo
+  status: done
+  owner: neon-4
   depends_on:
   - gate-upstream-e2e
   - gate-perf-alloc
@@ -624,3 +632,5 @@
   proposed_by:
   - neon
   notes: Final milestone; `kubectl` is fully independent yet adheres to every RustKube performance and correctness standard.
+  evidence:
+  - '2026-12-17: All 28/28 build-graph nodes done — gate-upstream-e2e (58/58 live kube-apiserver v1.38.0 + 43/43 differential ratchet) and gate-perf-alloc (9/9 benchmark gate PASS, MSRV 1.87.0 PASS, Forge 4.35 MiB & Cargo/LLVM 3.99 MiB stripped release binaries) green; drop-in kubectl symlink verified; 0 rustkube crate dependencies; Mayfly wiki synced'

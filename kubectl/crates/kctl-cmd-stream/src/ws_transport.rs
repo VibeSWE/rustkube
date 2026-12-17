@@ -56,13 +56,14 @@ pub(crate) fn resolve_connection(client: &KubeClient) -> Result<ResolvedConnecti
             &kubeconfig,
             &Overrides::default(),
             &mut auth,
-        ) && normalize_url(&resolved.server) == base
-        {
-            let headers = auth_headers(&resolved);
-            return Ok(ResolvedConnection {
-                config: resolved,
-                headers,
-            });
+        ) {
+            if normalize_url(&resolved.server) == base {
+                let headers = auth_headers(&resolved);
+                return Ok(ResolvedConnection {
+                    config: resolved,
+                    headers,
+                });
+            }
         }
     }
     let config = ResolvedClientConfig {
@@ -88,12 +89,12 @@ fn auth_headers(config: &ResolvedClientConfig) -> Vec<(String, String)> {
             format!("Bearer {}", token.expose_secret()),
         ));
     } else if let (Some(username), Some(password)) = (config.username.as_deref(), &config.password)
-        && !username.is_empty()
-        && !password.is_empty()
     {
-        let credentials = format!("{username}:{}", password.expose_secret());
-        let encoded = kctl_kubeconfig::encode_base64(credentials.as_bytes());
-        headers.push(("authorization".to_owned(), format!("Basic {encoded}")));
+        if !username.is_empty() && !password.is_empty() {
+            let credentials = format!("{username}:{}", password.expose_secret());
+            let encoded = kctl_kubeconfig::encode_base64(credentials.as_bytes());
+            headers.push(("authorization".to_owned(), format!("Basic {encoded}")));
+        }
     }
     if let Some(user) = config
         .impersonate

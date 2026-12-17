@@ -9,16 +9,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use kctl_xtask::{default_workspace_root, run_dep_lint, run_doc_lint, run_perf_lint};
+use kctl_xtask::{
+    default_workspace_root, run_conformance_check, run_dep_lint, run_doc_lint, run_perf_lint,
+};
 
 const USAGE: &str = "\
 Usage: ./dev xtask <command> [--root <dir>]
 
 Commands:
-  doc-lint    Verify zero stray Markdown files exist inside kubectl/
-  dep-lint    Verify 4-tier DAG, hot opt-level=3 purity, and zero rustkube dependencies
-  perf-lint   Verify zero production unsafe, BCE comments, test binary budgets & hot guards
-  ci-fast     Run doc-lint, dep-lint, and perf-lint in one process with per-step timings
+  doc-lint           Verify zero stray Markdown files exist inside kubectl/
+  dep-lint           Verify 4-tier DAG, hot opt-level=3 purity, and zero rustkube dependencies
+  perf-lint          Verify zero production unsafe, BCE comments, test binary budgets & hot guards
+  conformance-check  Validate tools/conformance/ledger.toml schema, statuses, and unique test IDs
+  ci-fast            Run doc-lint, dep-lint, perf-lint, and conformance-check with timings
 ";
 
 fn main() -> ExitCode {
@@ -57,9 +60,17 @@ fn main() -> ExitCode {
         "perf-lint" => run_one("perf-lint", || {
             run_perf_lint(&root).map(|n| format!("{n} source file(s) clean"))
         }),
+        "conformance-check" => run_one("conformance-check", || {
+            run_conformance_check(&root).map(|s| {
+                format!(
+                    "{} test(s) valid ({} pass, {} pending)",
+                    s.total, s.pass, s.pending
+                )
+            })
+        }),
         "ci-fast" => {
             let start = Instant::now();
-            let steps: [(&str, Result<String, Vec<String>>); 3] = [
+            let steps: [(&str, Result<String, Vec<String>>); 4] = [
                 (
                     "doc-lint",
                     run_doc_lint(&root).map(|()| "0 markdown violations".to_owned()),
@@ -71,6 +82,15 @@ fn main() -> ExitCode {
                 (
                     "perf-lint",
                     run_perf_lint(&root).map(|n| format!("{n} source file(s) clean")),
+                ),
+                (
+                    "conformance-check",
+                    run_conformance_check(&root).map(|s| {
+                        format!(
+                            "{} test(s) valid ({} pass, {} pending)",
+                            s.total, s.pass, s.pending
+                        )
+                    }),
                 ),
             ];
             let mut failed = false;

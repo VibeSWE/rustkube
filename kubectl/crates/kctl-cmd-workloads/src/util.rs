@@ -364,10 +364,10 @@ pub(crate) fn write_table(
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
             let width = cell.chars().count();
-            if let Some(slot) = widths.get_mut(index)
-                && width > *slot
-            {
-                *slot = width;
+            if let Some(slot) = widths.get_mut(index) {
+                if width > *slot {
+                    *slot = width;
+                }
             }
         }
     }
@@ -433,6 +433,7 @@ pub(crate) async fn patch_object(
     let options = PatchOptions {
         patch_type,
         dry_run: dry_run.map(str::to_owned),
+        accept: Some(MIME_JSON.to_owned()),
         ..PatchOptions::default()
     };
     client.patch(gvr, namespace, name, &body, &options).await?;

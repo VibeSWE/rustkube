@@ -214,11 +214,11 @@ fn build_exec_info(
         let mut builder = doc.builder();
         let mut spec_entries: Vec<(&'static str, NodeId)> = Vec::new();
         spec_entries.push(("interactive", builder.push_bool(false)));
-        if exec.provide_cluster_info == Some(true)
-            && let Some(cluster) = cluster
-        {
-            let cluster_id = build_cluster_info(&mut builder, cluster)?;
-            spec_entries.push(("cluster", cluster_id));
+        if exec.provide_cluster_info == Some(true) {
+            if let Some(cluster) = cluster {
+                let cluster_id = build_cluster_info(&mut builder, cluster)?;
+                spec_entries.push(("cluster", cluster_id));
+            }
         }
         let spec = builder.push_object(&spec_entries).map_err(map_doc_error)?;
         let api_version_id = builder.push_str(api_version);

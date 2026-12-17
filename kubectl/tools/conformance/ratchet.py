@@ -12,6 +12,11 @@ Subcommands:
   ingest-junit --junit PATH --ledger PATH [--promote]
       Parses upstream Ginkgo/kubernetes JUnit XML and applies the same monotonic
       pass-only ratchet to the conformance ledger.
+  live-e2e --kctl PATH --kubeconfig PATH [--namespace-prefix kctl-e2e]
+           [--go-kubectl PATH] [--junit-out JUNIT.xml] [--report OUT.json]
+      Runs a black-box live-cluster E2E suite in isolated temporary namespaces
+      over both default protobuf negotiation and JSON, optionally cross-checks
+      live state with upstream Go kubectl, and writes JUnit XML + JSON reports.
 
 Ledger schema v1:
   schema_version = 1
@@ -33,9 +38,12 @@ import argparse
 import base64
 import copy
 import datetime as _datetime
+import http.client
 import json
 import os
+import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -808,6 +816,7 @@ class MockState:
         self.store: dict[tuple[str, str, str, str | None, str], dict[str, Any]] = {}
         self.resource_version = 1
         self.requests: list[tuple[str, str]] = []
+        self.request_headers: list[tuple[str, str, str]] = []
 
     def _next_rv(self) -> str:
         self.resource_version += 1
@@ -981,6 +990,10 @@ class MockServer:
         else:
             with self.state.lock:
                 self.state.requests.append((method, path))
+        with self.state.lock:
+            self.state.request_headers.append(
+                (method, path, lower_headers.get("accept", ""))
+            )
         normalized_path = path.rstrip("/") or "/"
         if method in ("GET", "HEAD"):
             discovery = self._discovery(normalized_path)
@@ -2229,6 +2242,996 @@ def parse_junit_xml(path: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Live-cluster E2E suite, JSON wire proxy, and JUnit output
+# ---------------------------------------------------------------------------
+
+
+class LiveTestSkipped(Exception):
+    """Raised when a live-E2E test is intentionally skipped."""
+
+
+LIVE_WIRE_MODES = ("protobuf", "json")
+LIVE_APPLIED_CM = "app-config-772thmfk8t"
+LIVE_APPLIED_SECRET = "app-secret-mtbbb5ct57"
+LIVE_APPLIED_DEPLOY = "app"
+LIVE_GOLDEN_OVERLAY = "kustomize/03-generators-hash/input/overlays/prod"
+LIVE_RESOURCES = (
+    ("configmap", LIVE_APPLIED_CM),
+    ("secret", LIVE_APPLIED_SECRET),
+    ("deployment", LIVE_APPLIED_DEPLOY),
+)
+
+
+def _dns_label(*parts: str, max_len: int = 63) -> str:
+    raw = "-".join(parts).lower()
+    cleaned = "".join(
+        ch if (ch.isascii() and (ch.isalnum() or ch == "-")) else "-"
+        for ch in raw
+    )
+    while "--" in cleaned:
+        cleaned = cleaned.replace("--", "-")
+    cleaned = cleaned.strip("-")
+    return cleaned[:max_len].rstrip("-") or "kctl-e2e"
+
+
+def _yaml_scalar_field(text: str, key: str) -> str | None:
+    match = re.search(rf"(?m)^\s*{re.escape(key)}:\s*(.*?)\s*$", text)
+    if not match:
+        return None
+    value = match.group(1).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        value = value[1:-1]
+    return value or None
+
+
+def _resolve_kubeconfig_upstream(
+    kctl: Path, kubeconfig: Path, env: dict[str, str], material_dir: Path
+) -> dict[str, Any]:
+    """Resolve active server/TLS/auth material from kubeconfig for the JSON wire proxy."""
+    view = run_cmd(
+        [str(kctl), "--kubeconfig", str(kubeconfig), "config", "view", "--minify", "--raw"],
+        env=env,
+    )
+    if view.ok() and view.out.strip():
+        text = view.out
+    else:
+        try:
+            text = kubeconfig.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ConformanceError(f"cannot read kubeconfig {kubeconfig}: {exc}") from exc
+    server = _yaml_scalar_field(text, "server")
+    if not server:
+        raise ConformanceError(f"kubeconfig {kubeconfig} has no active cluster server")
+    parsed = urllib.parse.urlsplit(server)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ConformanceError(f"unsupported cluster server URL: {server!r}")
+    material_dir.mkdir(parents=True, exist_ok=True)
+
+    def materialize(prefix: str) -> str | None:
+        data = _yaml_scalar_field(text, f"{prefix}-data")
+        if data:
+            target = material_dir / f"{prefix}.pem"
+            try:
+                target.write_bytes(base64.b64decode(data))
+            except (ValueError, OSError) as exc:
+                raise ConformanceError(f"invalid {prefix}-data in kubeconfig: {exc}") from exc
+            return str(target)
+        path = _yaml_scalar_field(text, prefix)
+        if path:
+            candidate = Path(path)
+            if not candidate.is_absolute():
+                candidate = kubeconfig.parent / candidate
+            return str(candidate)
+        return None
+
+    insecure = (_yaml_scalar_field(text, "insecure-skip-tls-verify") or "").lower() == "true"
+    return {
+        "scheme": parsed.scheme,
+        "host": parsed.hostname,
+        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+        "insecure": insecure,
+        "ca_file": materialize("certificate-authority"),
+        "client_cert": materialize("client-certificate"),
+        "client_key": materialize("client-key"),
+    }
+
+
+class JsonForceProxy:
+    """Local HTTP reverse proxy that strips protobuf from Accept so kctl uses JSON."""
+
+    def __init__(self, upstream: dict[str, Any]) -> None:
+        self.upstream = upstream
+        self.httpd: ThreadingHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+        self.port: int | None = None
+        self.rewritten = 0
+        self.lock = threading.Lock()
+
+    @property
+    def base_url(self) -> str:
+        if self.port is None:
+            raise ConformanceError("JSON wire proxy has not been started")
+        return f"http://127.0.0.1:{self.port}"
+
+    def _rewrite_accept(self, value: str) -> str:
+        kept: list[str] = []
+        for part in value.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if "kubernetes.protobuf" in token.lower():
+                with self.lock:
+                    self.rewritten += 1
+                continue
+            kept.append(token)
+        return ",".join(kept) if kept else "application/json"
+
+    def _forward(
+        self, method: str, path: str, headers: Any, body: bytes
+    ) -> tuple[int, list[tuple[str, str]], bytes]:
+        up = self.upstream
+        if up["scheme"] == "https":
+            if up["insecure"]:
+                context = ssl._create_unverified_context()
+            else:
+                context = ssl.create_default_context(cafile=up.get("ca_file"))
+            if up.get("client_cert") and up.get("client_key"):
+                context.load_cert_chain(up["client_cert"], up["client_key"])
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                up["host"], up["port"], timeout=60, context=context
+            )
+        else:
+            conn = http.client.HTTPConnection(up["host"], up["port"], timeout=60)
+        forwarded: dict[str, str] = {}
+        for name, value in headers.items():
+            lower = name.lower()
+            if lower in {
+                "host", "content-length", "connection", "proxy-connection",
+                "transfer-encoding", "te", "trailer", "upgrade",
+            }:
+                continue
+            if lower == "accept":
+                forwarded["Accept"] = self._rewrite_accept(value)
+                continue
+            forwarded[name] = value
+        if "Accept" not in forwarded:
+            forwarded["Accept"] = "application/json"
+        body_arg = body if (body or method in ("POST", "PUT", "PATCH")) else None
+        try:
+            conn.request(method, path, body=body_arg, headers=forwarded)
+            response = conn.getresponse()
+            payload = response.read()
+            return response.status, response.getheaders(), payload
+        finally:
+            conn.close()
+
+    def start(self) -> None:
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+                return
+
+            def _read_body(self) -> bytes:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    chunks: list[bytes] = []
+                    while True:
+                        line = self.rfile.readline().strip()
+                        if not line:
+                            break
+                        size_text = line.split(b";", 1)[0].strip()
+                        try:
+                            size = int(size_text, 16)
+                        except ValueError:
+                            break
+                        if size == 0:
+                            self.rfile.readline()
+                            break
+                        chunks.append(self.rfile.read(size))
+                        self.rfile.read(2)
+                    return b"".join(chunks)
+                length_header = self.headers.get("Content-Length")
+                try:
+                    length = int(length_header) if length_header else 0
+                except ValueError:
+                    length = 0
+                return self.rfile.read(length) if length > 0 else b""
+
+            def _dispatch(self, method: str) -> None:
+                body = self._read_body()
+                try:
+                    status, headers, payload = app._forward(
+                        method, self.path, self.headers, body
+                    )
+                except Exception as exc:  # noqa: BLE001 - proxy must answer fail-closed
+                    status = 502
+                    headers = [("Content-Type", "application/json")]
+                    payload = json.dumps(
+                        _status_body(502, "BadGateway", f"json wire proxy error: {exc}")
+                    ).encode("utf-8")
+                self.send_response(status)
+                for name, value in headers:
+                    if name.lower() in {
+                        "transfer-encoding", "content-length", "connection",
+                        "keep-alive", "proxy-connection", "te", "trailer", "upgrade",
+                    }:
+                        continue
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if method != "HEAD":
+                    try:
+                        self.wfile.write(payload)
+                    except BrokenPipeError:
+                        pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._dispatch("GET")
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                self._dispatch("HEAD")
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._dispatch("POST")
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._dispatch("PUT")
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                self._dispatch("PATCH")
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                self._dispatch("DELETE")
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = int(self.httpd.server_address[1])
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, name="kctl-json-wire-proxy", daemon=True
+        )
+        self.thread.start()
+
+    def stop(self) -> None:
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+        if self.thread is not None:
+            self.thread.join(timeout=5)
+            self.thread = None
+
+
+class LiveE2EContext:
+    def __init__(
+        self,
+        kctl: Path,
+        kubeconfig: Path,
+        golden_root: Path,
+        tmpdir: Path,
+        wire_mode: str,
+        namespace: str,
+        proxy: JsonForceProxy | None = None,
+        go_kubectl: Path | None = None,
+    ) -> None:
+        self.kctl = Path(kctl).resolve()
+        self.kubeconfig = Path(kubeconfig).resolve()
+        self.golden_root = golden_root
+        self.tmpdir = tmpdir
+        self.wire_mode = wire_mode
+        self.namespace = namespace
+        self.proxy = proxy
+        self.go_kubectl = go_kubectl
+        self.cache_dir = tmpdir / f"cache-{wire_mode}"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.symlink_dir = tmpdir / f"bin-{wire_mode}"
+        self.symlink_dir.mkdir(parents=True, exist_ok=True)
+        self.kubectl_symlink = self.symlink_dir / "kubectl"
+        try:
+            if self.kubectl_symlink.exists() or self.kubectl_symlink.is_symlink():
+                self.kubectl_symlink.unlink()
+            self.kubectl_symlink.symlink_to(self.kctl)
+        except OSError as exc:
+            raise ConformanceError(f"cannot create kubectl symlink: {exc}") from exc
+        self.base_env = os.environ.copy()
+        self.base_env["NO_COLOR"] = "1"
+
+    def kctl_cmd(self, args: list[str], *, timeout: float = 60.0) -> CmdResult:
+        argv = [
+            str(self.kubectl_symlink),
+            "--kubeconfig", str(self.kubeconfig),
+            "--cache-dir", str(self.cache_dir),
+        ]
+        if self.proxy is not None:
+            argv.extend(["--server", self.proxy.base_url])
+        argv.extend(args)
+        return run_cmd(argv, env=self.base_env, timeout=timeout)
+
+    def go_cmd(self, args: list[str], *, timeout: float = 60.0) -> CmdResult:
+        if self.go_kubectl is None:
+            raise LiveTestSkipped("upstream Go kubectl not configured")
+        return run_cmd(
+            [str(self.go_kubectl), "--kubeconfig", str(self.kubeconfig), *args],
+            env=self.base_env,
+            timeout=timeout,
+        )
+
+    @property
+    def probe_namespace(self) -> str:
+        return _dns_label(self.namespace, "probe")
+
+    def overlay_path(self) -> Path:
+        return self.golden_root / LIVE_GOLDEN_OVERLAY
+
+
+def _live_json_names(text: str) -> list[str]:
+    doc = json.loads(text)
+    if isinstance(doc, dict) and isinstance(doc.get("items"), list):
+        items = doc["items"]
+    elif isinstance(doc, dict):
+        items = [doc]
+    else:
+        raise TestFailure(f"JSON output is not a Kubernetes object/List: {text[:300]!r}")
+    names: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            name = (item.get("metadata") or {}).get("name")
+            if name:
+                names.append(str(name))
+    return sorted(names)
+
+
+def _live_version(ctx: LiveE2EContext) -> None:
+    res = expect_ok(ctx.kctl_cmd(["version"]), "live kctl version")
+    _require("Client Version:" in res.out, f"version output missing Client Version: {res.out!r}")
+    server_line = _server_version_line(res.out)
+    _require(
+        server_line is not None and server_line.split(":", 1)[1].strip() != "",
+        f"version output missing Server Version: {res.out!r}",
+    )
+
+
+def _live_api_versions(ctx: LiveE2EContext) -> None:
+    res = expect_ok(ctx.kctl_cmd(["api-versions"]), "live kctl api-versions")
+    versions = {line.strip() for line in res.out.splitlines() if line.strip()}
+    _require("v1" in versions and "apps/v1" in versions,
+             f"api-versions missing core/apps groups: {sorted(versions)[:20]}")
+
+
+def _live_api_resources(ctx: LiveE2EContext) -> None:
+    res = expect_ok(ctx.kctl_cmd(["api-resources"]), "live kctl api-resources")
+    for token in ("NAME", "APIVERSION", "KIND", "configmaps", "secrets", "deployments"):
+        _require(token in res.out, f"api-resources missing {token!r}: {res.out[:400]!r}")
+    names = expect_ok(
+        ctx.kctl_cmd(["api-resources", "-o", "name"]), "live kctl api-resources -o name"
+    )
+    listed = {line.strip() for line in names.out.splitlines() if line.strip()}
+    for expected in ("configmaps", "secrets", "namespaces", "deployments.apps"):
+        _require(expected in listed, f"api-resources -o name missing {expected!r}: {sorted(listed)[:30]}")
+
+
+def _live_create_namespace(ctx: LiveE2EContext) -> None:
+    probe = ctx.probe_namespace
+    res = expect_ok(ctx.kctl_cmd(["create", "namespace", probe]), "live create namespace")
+    _require("created" in res.out and probe in res.out,
+             f"create namespace output mismatch: {res.out!r}")
+    got = expect_ok(
+        ctx.kctl_cmd(["get", "namespace", probe, "-o", "name"]), "live get created namespace"
+    )
+    _require(probe in got.out, f"created namespace not readable: {got.out!r}")
+
+
+def _live_apply_kustomize_03(ctx: LiveE2EContext) -> None:
+    overlay = ctx.overlay_path()
+    res = expect_ok(
+        ctx.kctl_cmd(["apply", "-k", str(overlay), "-n", ctx.namespace]),
+        "live kctl apply -k golden 03",
+    )
+    for expected in (
+        f"configmap/{LIVE_APPLIED_CM} created",
+        f"secret/{LIVE_APPLIED_SECRET} created",
+        f"deployment/{LIVE_APPLIED_DEPLOY} created",
+    ):
+        _require(expected in res.out, f"apply -k output missing {expected!r}: {res.out!r}")
+    cm_key = expect_ok(
+        ctx.kctl_cmd([
+            "get", "configmap", LIVE_APPLIED_CM, "-n", ctx.namespace,
+            "-o", "jsonpath={.data.SHARED_KEY}",
+        ]),
+        "live get applied configmap",
+    )
+    _require(cm_key.out.strip() == "from-overlay-literal",
+             f"applied ConfigMap SHARED_KEY mismatch: {cm_key.out!r}")
+    secret_type = expect_ok(
+        ctx.kctl_cmd([
+            "get", "secret", LIVE_APPLIED_SECRET, "-n", ctx.namespace,
+            "-o", "jsonpath={.type}",
+        ]),
+        "live get applied secret",
+    )
+    _require(secret_type.out.strip() == "Opaque",
+             f"applied Secret type mismatch: {secret_type.out!r}")
+    deploy = expect_ok(
+        ctx.kctl_cmd(["get", "deployment", LIVE_APPLIED_DEPLOY, "-n", ctx.namespace, "-o", "json"]),
+        "live get applied deployment",
+    )
+    for ref in (LIVE_APPLIED_CM, LIVE_APPLIED_SECRET, "nginx:1.27.0"):
+        _require(ref in deploy.out, f"applied Deployment missing {ref!r}: {deploy.out[:400]!r}")
+
+
+def _live_get_table(ctx: LiveE2EContext) -> None:
+    for resource, name in LIVE_RESOURCES:
+        res = expect_ok(
+            ctx.kctl_cmd(["get", resource, "-n", ctx.namespace, "-o", "table"]),
+            f"live get {resource} -o table",
+        )
+        _require("NAME" in res.out and name in res.out,
+                 f"get {resource} -o table missing name/header: {res.out!r}")
+
+
+def _live_get_wide(ctx: LiveE2EContext) -> None:
+    for resource, name in LIVE_RESOURCES:
+        res = expect_ok(
+            ctx.kctl_cmd(["get", resource, "-n", ctx.namespace, "-o", "wide"]),
+            f"live get {resource} -o wide",
+        )
+        _require("NAME" in res.out and name in res.out,
+                 f"get {resource} -o wide missing name/header: {res.out!r}")
+
+
+def _live_get_json(ctx: LiveE2EContext) -> None:
+    for resource, name in LIVE_RESOURCES:
+        res = expect_ok(
+            ctx.kctl_cmd(["get", resource, "-n", ctx.namespace, "-o", "json"]),
+            f"live get {resource} -o json",
+        )
+        _require(_live_json_names(res.out) == [name],
+                 f"get {resource} -o json names mismatch: {res.out[:400]!r}")
+
+
+def _live_get_yaml(ctx: LiveE2EContext) -> None:
+    for resource, name in LIVE_RESOURCES:
+        res = expect_ok(
+            ctx.kctl_cmd(["get", resource, "-n", ctx.namespace, "-o", "yaml"]),
+            f"live get {resource} -o yaml",
+        )
+        _require("kind:" in res.out and name in res.out,
+                 f"get {resource} -o yaml missing kind/name: {res.out[:400]!r}")
+
+
+def _live_get_name(ctx: LiveE2EContext) -> None:
+    for resource, name in LIVE_RESOURCES:
+        res = expect_ok(
+            ctx.kctl_cmd(["get", resource, "-n", ctx.namespace, "-o", "name"]),
+            f"live get {resource} -o name",
+        )
+        names = {line.strip().split("/", 1)[-1] for line in res.out.splitlines() if line.strip()}
+        _require(name in names, f"get {resource} -o name missing {name!r}: {res.out!r}")
+
+
+def _live_get_jsonpath(ctx: LiveE2EContext) -> None:
+    for resource, name in LIVE_RESOURCES:
+        res = expect_ok(
+            ctx.kctl_cmd([
+                "get", resource, "-n", ctx.namespace,
+                "-o", "jsonpath={.items[*].metadata.name}",
+            ]),
+            f"live get {resource} jsonpath",
+        )
+        _require(name in res.out.split(), f"get {resource} jsonpath missing {name!r}: {res.out!r}")
+
+
+def _live_get_custom_columns(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment", "-n", ctx.namespace,
+            "-o", "custom-columns=NAME:.metadata.name,REPLICAS:.spec.replicas",
+        ]),
+        "live get deployment custom-columns",
+    )
+    _require("NAME" in res.out and "REPLICAS" in res.out,
+             f"custom-columns missing headers: {res.out!r}")
+    _require(LIVE_APPLIED_DEPLOY in res.out and "1" in res.out.split(),
+             f"custom-columns missing deployment values: {res.out!r}")
+
+
+def _live_get_go_template(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment", "-n", ctx.namespace,
+            "-o", "go-template={{range .items}}{{.metadata.name}}:{{.spec.replicas}} {{end}}",
+        ]),
+        "live get deployment go-template",
+    )
+    _require(f"{LIVE_APPLIED_DEPLOY}:1" in res.out,
+             f"go-template output mismatch: {res.out!r}")
+
+
+def _live_get_sort_by(ctx: LiveE2EContext) -> None:
+    extras = ("live-sort-b", "live-sort-a")
+    try:
+        for name in extras:
+            expect_ok(
+                ctx.kctl_cmd([
+                    "create", "configmap", name, "-n", ctx.namespace,
+                    "--from-literal=sort=1",
+                ]),
+                f"live create sorting configmap {name}",
+            )
+        res = expect_ok(
+            ctx.kctl_cmd([
+                "get", "configmap", "-n", ctx.namespace,
+                "-o", "jsonpath={.items[*].metadata.name}",
+                "--sort-by=.metadata.name",
+            ]),
+            "live get configmaps --sort-by",
+        )
+        names = res.out.split()
+        _require(names == sorted(names), f"--sort-by output not sorted: {names}")
+        _require(all(name in names for name in extras),
+                 f"--sort-by output missing probe configmaps: {names}")
+    finally:
+        for name in extras:
+            ctx.kctl_cmd([
+                "delete", "configmap", name, "-n", ctx.namespace, "--ignore-not-found",
+            ])
+
+
+def _live_diff_clean(ctx: LiveE2EContext) -> None:
+    res = ctx.kctl_cmd(["diff", "-k", str(ctx.overlay_path()), "-n", ctx.namespace])
+    _require(res.returncode == 0, f"diff -k clean exited {res.returncode}: {res.describe()}")
+    _require(res.stdout == b"", f"diff -k clean emitted diff output: {res.out[:500]!r}")
+
+
+def _live_diff_modified(ctx: LiveE2EContext) -> None:
+    source = ctx.overlay_path().parent.parent
+    copy_root = ctx.tmpdir / f"diff-modified-{ctx.wire_mode}"
+    if copy_root.exists():
+        shutil.rmtree(copy_root)
+    shutil.copytree(source, copy_root)
+    deployment_path = copy_root / "base" / "deployment.yaml"
+    original = deployment_path.read_text(encoding="utf-8")
+    _require("replicas: 1" in original, "golden 03 deployment fixture missing replicas: 1")
+    deployment_path.write_text(
+        original.replace("replicas: 1", "replicas: 3", 1), encoding="utf-8"
+    )
+    overlay = copy_root / "overlays" / "prod"
+    res = ctx.kctl_cmd(["diff", "-k", str(overlay), "-n", ctx.namespace])
+    _require(res.returncode == 1,
+             f"diff -k modified must exit 1, got {res.returncode}: {res.describe()}")
+    _require("--- live" in res.out and "+++ merged" in res.out and "@@" in res.out,
+             f"diff -k modified missing unified headers: {res.out[:600]!r}")
+    _require(any(line.startswith("-") and "replicas: 1" in line for line in res.out.splitlines()),
+             f"diff -k modified missing replicas: 1 hunk: {res.out[:600]!r}")
+    _require(any(line.startswith("+") and "replicas: 3" in line for line in res.out.splitlines()),
+             f"diff -k modified missing replicas: 3 hunk: {res.out[:600]!r}")
+
+
+def _live_describe_deploy(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd(["describe", "deployment/app", "-n", ctx.namespace]),
+        "live describe deployment/app",
+    )
+    for token in ("Name:", LIVE_APPLIED_DEPLOY, "Replicas", "nginx:1.27.0"):
+        _require(token in res.out, f"describe deployment missing {token!r}: {res.out[:800]!r}")
+
+
+def _live_explain(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd(["explain", "deployment.spec.replicas"]),
+        "live explain deployment.spec.replicas",
+    )
+    _require(bool(res.out.strip()) and "replicas" in res.out.lower(),
+             f"explain output missing replicas schema: {res.out[:400]!r}")
+
+
+def _live_scale_deploy(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd(["scale", "deployment/app", "--replicas=2", "-n", ctx.namespace]),
+        "live scale deployment/app",
+    )
+    _require("scaled" in res.out, f"scale output mismatch: {res.out!r}")
+    replicas = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment/app", "-n", ctx.namespace, "-o", "jsonpath={.spec.replicas}",
+        ]),
+        "live get scaled replicas",
+    )
+    _require(replicas.out.strip() == "2", f"scaled replicas mismatch: {replicas.out!r}")
+
+
+def _live_patch_deploy(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd([
+            "patch", "deployment", LIVE_APPLIED_DEPLOY, "--type", "merge",
+            "-p", '{"metadata":{"labels":{"patched":"true"}}}',
+            "-n", ctx.namespace,
+        ]),
+        "live patch deployment",
+    )
+    _require("patched" in res.out, f"patch output mismatch: {res.out!r}")
+    value = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment", LIVE_APPLIED_DEPLOY, "-n", ctx.namespace,
+            "-o", "jsonpath={.metadata.labels.patched}",
+        ]),
+        "live get patched label",
+    )
+    _require(value.out.strip() == "true", f"patch did not persist label: {value.out!r}")
+
+
+def _live_label_deploy(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd([
+            "label", "deployment", LIVE_APPLIED_DEPLOY, "tier=web", "-n", ctx.namespace,
+        ]),
+        "live label deployment",
+    )
+    _require("labeled" in res.out, f"label output mismatch: {res.out!r}")
+    value = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment", LIVE_APPLIED_DEPLOY, "-n", ctx.namespace,
+            "-o", "jsonpath={.metadata.labels.tier}",
+        ]),
+        "live get label tier",
+    )
+    _require(value.out.strip() == "web", f"label did not persist tier=web: {value.out!r}")
+
+
+def _live_annotate_deploy(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd([
+            "annotate", "deployment", LIVE_APPLIED_DEPLOY, "owner=platform",
+            "-n", ctx.namespace,
+        ]),
+        "live annotate deployment",
+    )
+    _require("annotated" in res.out, f"annotate output mismatch: {res.out!r}")
+    value = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment", LIVE_APPLIED_DEPLOY, "-n", ctx.namespace,
+            "-o", "jsonpath={.metadata.annotations.owner}",
+        ]),
+        "live get annotation owner",
+    )
+    _require(value.out.strip() == "platform",
+             f"annotate did not persist owner=platform: {value.out!r}")
+
+
+def _live_rollout_pause(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd(["rollout", "pause", "deployment/app", "-n", ctx.namespace]),
+        "live rollout pause",
+    )
+    _require("paused" in res.out, f"rollout pause output mismatch: {res.out!r}")
+    paused = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment/app", "-n", ctx.namespace, "-o", "jsonpath={.spec.paused}",
+        ]),
+        "live get paused",
+    )
+    _require(paused.out.strip() == "true", f"rollout pause did not set paused=true: {paused.out!r}")
+
+
+def _live_rollout_resume(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd(["rollout", "resume", "deployment/app", "-n", ctx.namespace]),
+        "live rollout resume",
+    )
+    _require("resumed" in res.out, f"rollout resume output mismatch: {res.out!r}")
+    paused = expect_ok(
+        ctx.kctl_cmd([
+            "get", "deployment/app", "-n", ctx.namespace, "-o", "jsonpath={.spec.paused}",
+        ]),
+        "live get resumed",
+    )
+    # Upstream kube-apiserver omits spec.paused (omitempty) when false.
+    _require(paused.out.strip() in ("", "false"),
+             f"rollout resume did not clear paused: {paused.out!r}")
+
+
+def _live_rollout_restart(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd(["rollout", "restart", "deployment/app", "-n", ctx.namespace]),
+        "live rollout restart",
+    )
+    _require("restarted" in res.out, f"rollout restart output mismatch: {res.out!r}")
+    doc = expect_ok(
+        ctx.kctl_cmd(["get", "deployment/app", "-n", ctx.namespace, "-o", "json"]),
+        "live get restarted deployment",
+    )
+    parsed = json.loads(doc.out)
+    annotations = (
+        (((parsed.get("spec") or {}).get("template") or {}).get("metadata") or {})
+        .get("annotations") or {}
+    )
+    key = "kubectl.kubernetes.io/restartedAt"
+    _require(isinstance(annotations, dict) and bool(annotations.get(key)),
+             f"rollout restart did not set {key}: {annotations!r}")
+
+
+def _live_auth_can_i(ctx: LiveE2EContext) -> None:
+    res = expect_ok(
+        ctx.kctl_cmd(["auth", "can-i", "list", "pods", "-n", ctx.namespace]),
+        "live auth can-i list pods",
+    )
+    _require(res.out.strip().lower() in {"yes", "no"},
+             f"auth can-i output mismatch: {res.out!r}")
+
+
+def _live_interop_go_kubectl(ctx: LiveE2EContext) -> None:
+    if ctx.go_kubectl is None:
+        raise LiveTestSkipped("no --go-kubectl provided")
+    if not (ctx.go_kubectl.is_file() and os.access(ctx.go_kubectl, os.X_OK)):
+        raise LiveTestSkipped(f"upstream Go kubectl not executable at {ctx.go_kubectl}")
+    checks = [
+        ("configmap", LIVE_APPLIED_CM, ".data.SHARED_KEY", "from-overlay-literal"),
+        ("secret", LIVE_APPLIED_SECRET, ".type", "Opaque"),
+        ("deployment", LIVE_APPLIED_DEPLOY, ".spec.replicas", "2"),
+        ("deployment", LIVE_APPLIED_DEPLOY, ".metadata.labels.patched", "true"),
+        ("deployment", LIVE_APPLIED_DEPLOY, ".metadata.labels.tier", "web"),
+        ("deployment", LIVE_APPLIED_DEPLOY, ".metadata.annotations.owner", "platform"),
+        ("deployment", LIVE_APPLIED_DEPLOY,
+         ".spec.template.spec.containers[0].image", "nginx:1.27.0"),
+    ]
+    for resource, name, expr, expected in checks:
+        go = expect_ok(
+            ctx.go_cmd([
+                "get", resource, name, "-n", ctx.namespace,
+                "-o", f"jsonpath={{{expr}}}",
+            ]),
+            f"go kubectl get {resource}/{name} {expr}",
+        )
+        _require(go.out.strip() == expected,
+                 f"go kubectl observed {resource}/{name} {expr}={go.out.strip()!r}, "
+                 f"expected {expected!r} (kctl applied state mismatch)")
+
+        kctl = expect_ok(
+            ctx.kctl_cmd([
+                "get", resource, name, "-n", ctx.namespace,
+                "-o", f"jsonpath={{{expr}}}",
+            ]),
+            f"kctl get {resource}/{name} {expr}",
+        )
+        _require(kctl.out.strip() == go.out.strip(),
+                 f"kctl/go state mismatch for {resource}/{name} {expr}: "
+                 f"kctl={kctl.out.strip()!r} go={go.out.strip()!r}")
+
+
+def _live_delete_ignore_not_found(ctx: LiveE2EContext) -> None:
+    for resource, name in (("configmap", LIVE_APPLIED_CM), ("secret", LIVE_APPLIED_SECRET)):
+        deleted = expect_ok(
+            ctx.kctl_cmd(["delete", resource, name, "-n", ctx.namespace]),
+            f"live delete {resource}/{name}",
+        )
+        _require("deleted" in deleted.out and name in deleted.out,
+                 f"delete output mismatch: {deleted.out!r}")
+        gone = ctx.kctl_cmd(["get", resource, name, "-n", ctx.namespace])
+        _require(gone.returncode != 0,
+                 f"deleted {resource}/{name} still readable: {gone.out!r}")
+        ignored = ctx.kctl_cmd([
+            "delete", resource, name, "-n", ctx.namespace, "--ignore-not-found",
+        ])
+        _require(ignored.returncode == 0,
+                 f"delete --ignore-not-found failed: {ignored.describe()}")
+        missing = ctx.kctl_cmd(["delete", resource, name, "-n", ctx.namespace])
+        _require(missing.returncode != 0,
+                 f"delete of missing {resource}/{name} must fail without --ignore-not-found")
+
+
+def _live_delete_namespace(ctx: LiveE2EContext) -> None:
+    _delete_namespace_and_wait(ctx, ctx.probe_namespace, timeout=60.0, required_output=True)
+
+
+def _delete_namespace_and_wait(
+    ctx: LiveE2EContext,
+    namespace: str,
+    *,
+    timeout: float,
+    required_output: bool,
+) -> None:
+    deleted = ctx.kctl_cmd(
+        ["delete", "namespace", namespace, "--ignore-not-found"], timeout=30.0
+    )
+    if required_output:
+        expect_ok(deleted, f"delete namespace {namespace}")
+        _require("deleted" in deleted.out and namespace in deleted.out,
+                 f"delete namespace output mismatch: {deleted.out!r}")
+    deadline = time.monotonic() + timeout
+    while True:
+        check = ctx.kctl_cmd(
+            ["get", "namespace", namespace, "-o", "name"], timeout=30.0
+        )
+        if check.returncode != 0:
+            return
+        if time.monotonic() >= deadline:
+            raise TestFailure(
+                f"namespace {namespace} still present after delete: {check.out!r}"
+            )
+        time.sleep(0.25)
+
+
+def live_e2e_catalog() -> list[tuple[str, Callable[[LiveE2EContext], None]]]:
+    return [
+        ("version", _live_version),
+        ("api-versions", _live_api_versions),
+        ("api-resources", _live_api_resources),
+        ("create-namespace", _live_create_namespace),
+        ("apply-kustomize-03", _live_apply_kustomize_03),
+        ("get-table", _live_get_table),
+        ("get-wide", _live_get_wide),
+        ("get-json", _live_get_json),
+        ("get-yaml", _live_get_yaml),
+        ("get-name", _live_get_name),
+        ("get-jsonpath", _live_get_jsonpath),
+        ("get-custom-columns", _live_get_custom_columns),
+        ("get-go-template", _live_get_go_template),
+        ("get-sort-by", _live_get_sort_by),
+        ("diff-clean", _live_diff_clean),
+        ("diff-modified", _live_diff_modified),
+        ("describe-deploy", _live_describe_deploy),
+        ("explain-deployment", _live_explain),
+        ("scale-deploy", _live_scale_deploy),
+        ("patch-deploy", _live_patch_deploy),
+        ("label-deploy", _live_label_deploy),
+        ("annotate-deploy", _live_annotate_deploy),
+        ("rollout-pause", _live_rollout_pause),
+        ("rollout-resume", _live_rollout_resume),
+        ("rollout-restart", _live_rollout_restart),
+        ("auth-can-i", _live_auth_can_i),
+        ("interop-go-kubectl", _live_interop_go_kubectl),
+        ("delete-ignore-not-found", _live_delete_ignore_not_found),
+        ("delete-namespace", _live_delete_namespace),
+    ]
+
+
+def run_live_e2e(
+    kctl: Path,
+    kubeconfig: Path,
+    *,
+    namespace_prefix: str = "kctl-e2e",
+    go_kubectl: Path | None = None,
+    golden_root: Path = GOLDEN_ROOT,
+) -> dict[str, Any]:
+    kctl = Path(kctl)
+    kubeconfig = Path(kubeconfig)
+    if not kctl.is_file():
+        raise ConformanceError(f"kctl binary not found: {kctl}")
+    if not kubeconfig.is_file():
+        raise ConformanceError(f"kubeconfig not found: {kubeconfig}")
+    if go_kubectl is not None:
+        go_kubectl = Path(go_kubectl)
+        if not (go_kubectl.is_file() and os.access(go_kubectl, os.X_OK)):
+            raise ConformanceError(f"go kubectl not executable: {go_kubectl}")
+    if not golden_root.is_dir():
+        raise ConformanceError(f"golden corpus directory not found: {golden_root}")
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="kctl-live-e2e-"))
+    proxies: list[JsonForceProxy] = []
+    cleanup_targets: list[tuple[LiveE2EContext, str]] = []
+    tests: list[dict[str, Any]] = []
+    try:
+        upstream: dict[str, Any] | None = None
+        base_prefix = _dns_label(namespace_prefix)[:40].rstrip("-") or "kctl-e2e"
+        for wire in LIVE_WIRE_MODES:
+            token = os.urandom(4).hex()
+            tag = "pb" if wire == "protobuf" else "js"
+            namespace = _dns_label(f"{base_prefix}-{token}-{tag}")
+            proxy: JsonForceProxy | None = None
+            if wire == "json":
+                if upstream is None:
+                    env = os.environ.copy()
+                    env["NO_COLOR"] = "1"
+                    upstream = _resolve_kubeconfig_upstream(
+                        kctl, kubeconfig, env, tmpdir / "proxy-material"
+                    )
+                proxy = JsonForceProxy(upstream)
+                proxy.start()
+                proxies.append(proxy)
+            ctx = LiveE2EContext(
+                kctl, kubeconfig, golden_root, tmpdir, wire, namespace,
+                proxy=proxy, go_kubectl=go_kubectl,
+            )
+            cleanup_targets.append((ctx, namespace))
+            created = ctx.kctl_cmd(["create", "namespace", namespace], timeout=60.0)
+            if created.returncode != 0:
+                raise ConformanceError(
+                    f"failed to create isolated namespace {namespace}: {created.describe()}"
+                )
+            for name, test_fn in live_e2e_catalog():
+                started = time.monotonic()
+                status = "pass"
+                message = ""
+                try:
+                    test_fn(ctx)
+                except LiveTestSkipped as exc:
+                    status = "skipped"
+                    message = str(exc)
+                except TestFailure as exc:
+                    status = "fail"
+                    message = _cap(str(exc))
+                except Exception as exc:  # noqa: BLE001 - harness boundary
+                    status = "fail"
+                    message = _cap(f"unexpected test error: {type(exc).__name__}: {exc}")
+                duration_ms = round((time.monotonic() - started) * 1000.0, 3)
+                tests.append({
+                    "id": f"live-e2e/{wire}/{name}",
+                    "status": status,
+                    "track": "live-e2e",
+                    "wire": wire,
+                    "namespace": namespace,
+                    "duration_ms": duration_ms,
+                    "message": message,
+                })
+    finally:
+        for ctx, namespace in reversed(cleanup_targets):
+            try:
+                _delete_namespace_and_wait(
+                    ctx, namespace, timeout=90.0, required_output=False
+                )
+            except Exception as exc:  # noqa: BLE001 - cleanup best effort but reported
+                print(
+                    f"live-e2e warning: failed to delete namespace {namespace}: {exc}",
+                    file=sys.stderr,
+                )
+        for proxy in reversed(proxies):
+            proxy.stop()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    tests.sort(key=lambda entry: entry["id"])
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "suite": "kctl-live-e2e",
+        "kctl": str(kctl),
+        "kubeconfig": str(kubeconfig),
+        "namespace_prefix": namespace_prefix,
+        "go_kubectl": str(go_kubectl) if go_kubectl is not None else None,
+        "wire_modes": list(LIVE_WIRE_MODES),
+        "summary": summarize_report(tests),
+        "tests": tests,
+    }
+
+
+def write_junit_xml(
+    report: dict[str, Any], path: Path, suite_name: str = "kctl-live-e2e"
+) -> None:
+    tests = report.get("tests") or []
+    failures = sum(1 for entry in tests if entry.get("status") == "fail")
+    skipped = sum(1 for entry in tests if entry.get("status") == "skipped")
+    total_time = sum(float(entry.get("duration_ms", 0.0)) for entry in tests) / 1000.0
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite", {
+        "name": suite_name,
+        "tests": str(len(tests)),
+        "failures": str(failures),
+        "errors": "0",
+        "skipped": str(skipped),
+        "time": f"{total_time:.3f}",
+    })
+    for entry in tests:
+        status = entry.get("status", "pending")
+        status_attr = "failed" if status == "fail" else ("skipped" if status == "skipped" else "passed")
+        case = ET.SubElement(suite, "testcase", {
+            "classname": suite_name,
+            "name": str(entry["id"]),
+            "time": f"{float(entry.get('duration_ms', 0.0)) / 1000.0:.3f}",
+            "status": status_attr,
+        })
+        if status == "fail":
+            message = str(entry.get("message") or "failed")
+            first_line = message.splitlines()[0][:300] if message.splitlines() else message[:300]
+            failure = ET.SubElement(case, "failure", {"message": first_line})
+            failure.text = message
+        elif status == "skipped":
+            ET.SubElement(case, "skipped", {"message": str(entry.get("message") or "skipped")})
+    ET.indent(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+# ---------------------------------------------------------------------------
 # CLI commands
 # ---------------------------------------------------------------------------
 
@@ -2303,6 +3306,30 @@ def cmd_ingest_junit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_live_e2e(args: argparse.Namespace) -> int:
+    report = run_live_e2e(
+        Path(args.kctl),
+        Path(args.kubeconfig),
+        namespace_prefix=args.namespace_prefix,
+        go_kubectl=Path(args.go_kubectl) if args.go_kubectl else None,
+    )
+    if args.junit_out:
+        write_junit_xml(report, Path(args.junit_out))
+    write_report_if_requested(report, args.report)
+    summary = report["summary"]
+    print(
+        f"live-e2e: {summary['pass']} pass / {summary['fail']} fail / "
+        f"{summary['skipped']} skipped / {summary['total']} total"
+    )
+    failing = [entry for entry in report["tests"] if entry["status"] == "fail"]
+    if failing:
+        print(f"live-e2e: FAILURES ({len(failing)}):", file=sys.stderr)
+        for entry in failing:
+            print(f"  FAIL {entry['id']}: {entry['message']}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ratchet.py",
@@ -2338,6 +3365,25 @@ def build_parser() -> argparse.ArgumentParser:
     junit_parser.add_argument("--report", default=None,
                               help="optional path to write JSON report for check")
     junit_parser.set_defaults(func=cmd_ingest_junit)
+
+    live_parser = subparsers.add_parser(
+        "live-e2e",
+        help="run black-box live-cluster E2E suite (protobuf + JSON) with JUnit output",
+    )
+    live_parser.add_argument("--kctl", default=str(DEFAULT_KCTL),
+                             help="path to compiled kctl binary")
+    live_parser.add_argument("--kubeconfig", required=True,
+                             help="kubeconfig path for the target live cluster")
+    live_parser.add_argument("--namespace-prefix", default="kctl-e2e",
+                             help="prefix for fresh isolated temporary namespaces")
+    live_parser.add_argument("--go-kubectl", default=None,
+                             help="optional upstream Go kubectl for live interop cross-checks "
+                                  "(e.g. /usr/local/bin/kubectl)")
+    live_parser.add_argument("--junit-out", default=None,
+                             help="optional path to write JUnit XML results")
+    live_parser.add_argument("--report", default=None,
+                             help="optional path to write JSON conformance report")
+    live_parser.set_defaults(func=cmd_live_e2e)
 
     return parser
 

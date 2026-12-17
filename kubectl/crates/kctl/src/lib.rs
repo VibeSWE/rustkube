@@ -330,17 +330,16 @@ pub fn parse_args_with_bin<'a>(
         }
         "kustomize" if !parser::contains_global_flag(rest) => parse_kustomize_args(rest),
         _ => {
-            if !first.starts_with('-')
-                && !parser::is_builtin_command(first)
-                && let Some((program, remaining)) = plugin::find_command(args)
-            {
-                let owned_args: Vec<String> =
-                    remaining.iter().map(|token| (*token).to_owned()).collect();
-                let kind = parser::InvocationKind::Plugin {
-                    program,
-                    args: owned_args,
-                };
-                return Ok(Command::Invoke(Invocation::new(kind)));
+            if !first.starts_with('-') && !parser::is_builtin_command(first) {
+                if let Some((program, remaining)) = plugin::find_command(args) {
+                    let owned_args: Vec<String> =
+                        remaining.iter().map(|token| (*token).to_owned()).collect();
+                    let kind = parser::InvocationKind::Plugin {
+                        program,
+                        args: owned_args,
+                    };
+                    return Ok(Command::Invoke(Invocation::new(kind)));
+                }
             }
             parser::parse_full(bin, args)
         }

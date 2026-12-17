@@ -222,12 +222,12 @@ impl HttpsConnector {
             }
             None => None,
         };
-        if let Some(endpoint) = &proxy
-            && endpoint.scheme == ProxyScheme::Socks5
-        {
-            return Err(ClientError::invalid_config(
-                "SOCKS5 proxy scheme is not supported by the HTTP CONNECT connector",
-            ));
+        if let Some(endpoint) = &proxy {
+            if endpoint.scheme == ProxyScheme::Socks5 {
+                return Err(ClientError::invalid_config(
+                    "SOCKS5 proxy scheme is not supported by the HTTP CONNECT connector",
+                ));
+            }
         }
 
         let target_tls = if server_scheme == "https" {
@@ -451,10 +451,10 @@ fn secret_bytes_or_file(
     path: Option<&str>,
     what: &str,
 ) -> Result<Option<Vec<u8>>, ClientError> {
-    if let Some(data) = data
-        && !data.is_empty()
-    {
-        return Ok(Some(data.expose_secret().to_vec()));
+    if let Some(data) = data {
+        if !data.is_empty() {
+            return Ok(Some(data.expose_secret().to_vec()));
+        }
     }
     let Some(path) = path.filter(|value| !value.is_empty()) else {
         return Ok(None);

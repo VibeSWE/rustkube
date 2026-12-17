@@ -116,10 +116,10 @@ fn parse_authority(
 }
 
 fn strip_brackets(host: &str) -> &str {
-    if let Some(inner) = host.strip_prefix('[')
-        && let Some(rest) = inner.strip_suffix(']')
-    {
-        return rest;
+    if let Some(inner) = host.strip_prefix('[') {
+        if let Some(rest) = inner.strip_suffix(']') {
+            return rest;
+        }
     }
     host
 }
@@ -344,27 +344,28 @@ fn cidr_matches(pattern: &str, host: &str, target_ip: Option<IpAddr>) -> bool {
 }
 
 fn split_no_proxy_entry(entry: &str) -> (String, Option<u16>) {
-    if let Some(rest) = entry.strip_prefix('[')
-        && let Some((host, after)) = rest.split_once(']')
-    {
-        if after.is_empty() {
-            return (host.to_owned(), None);
+    if let Some(rest) = entry.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            if after.is_empty() {
+                return (host.to_owned(), None);
+            }
+            if let Some(port_text) = after.strip_prefix(':') {
+                if let Some(port) = parse_port_text(port_text) {
+                    return (host.to_owned(), Some(port));
+                }
+            }
+            return (entry.to_owned(), None);
         }
-        if let Some(port_text) = after.strip_prefix(':')
-            && let Some(port) = parse_port_text(port_text)
-        {
-            return (host.to_owned(), Some(port));
-        }
-        return (entry.to_owned(), None);
     }
     if entry.contains('/') {
         return (entry.to_owned(), None);
     }
-    if let Some((host, port_text)) = entry.rsplit_once(':')
-        && !host.contains(':')
-        && let Some(port) = parse_port_text(port_text)
-    {
-        return (host.to_owned(), Some(port));
+    if let Some((host, port_text)) = entry.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Some(port) = parse_port_text(port_text) {
+                return (host.to_owned(), Some(port));
+            }
+        }
     }
     (entry.to_owned(), None)
 }
@@ -402,10 +403,10 @@ pub fn no_proxy_matches(host: &str, port: Option<u16>, no_proxy: &str) -> bool {
         }
         let entry_lower = entry.to_ascii_lowercase();
         let (pattern_host, pattern_port) = split_no_proxy_entry(&entry_lower);
-        if let Some(required_port) = pattern_port
-            && port != Some(required_port)
-        {
-            continue;
+        if let Some(required_port) = pattern_port {
+            if port != Some(required_port) {
+                continue;
+            }
         }
         if pattern_host.contains('/') {
             if cidr_matches(&pattern_host, &host_lower, target_ip) {
@@ -478,10 +479,10 @@ where
     if is_local_host(&target.host) {
         return Ok(None);
     }
-    if let Some(no_proxy) = get_env_any(&env, &["NO_PROXY", "no_proxy"])
-        && no_proxy_matches(&target.host, Some(target.port), &no_proxy)
-    {
-        return Ok(None);
+    if let Some(no_proxy) = get_env_any(&env, &["NO_PROXY", "no_proxy"]) {
+        if no_proxy_matches(&target.host, Some(target.port), &no_proxy) {
+            return Ok(None);
+        }
     }
     let proxy_value = if target.https {
         get_env_any(&env, &["HTTPS_PROXY", "https_proxy"])

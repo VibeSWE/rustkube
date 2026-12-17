@@ -39,4 +39,6 @@ mod table;
 pub use duration::format_duration_human;
 pub use error::{TableError, TableErrorKind};
 pub use quantity::{Quantity, format_quantity, parse_quantity};
-pub use table::{TableFormatOptions, TableScratch, format_name_list, format_table};
+pub use table::{
+    TableFormatOptions, TableScratch, format_name_list, format_table, format_table_doc,
+};

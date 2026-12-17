@@ -2,13 +2,15 @@
 
 use kctl_client::{GetOptions, Gvr, KubeClient, ListOptions, WatchEventType, WatchOptions};
 use kctl_discovery::ApiResource;
-use kctl_dyndoc::DynDoc;
+use kctl_dyndoc::{DynDoc, ScratchBuf};
+use kctl_query::{JsonPath, QueryScratch};
+use kctl_table::{TableFormatOptions, TableScratch, format_table_doc};
 use kctl_wire::{MIME_JSON, Table};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{doc_name, singular_name, split_list_items, write_status_line};
-use crate::output::{OutputOptions, render_output_list};
+use crate::output::{OutputFormat, OutputOptions, render_output_list};
 
 /// Arguments for the `get` command.
 #[derive(Clone, Debug, Default)]
@@ -126,7 +128,73 @@ pub async fn run_get(
         let mut docs: Vec<DynDoc> = Vec::new();
         let mut table: Option<Table> = None;
         if request.names.is_empty() {
-            if output.is_table() {
+            if output.is_table() && output.sort_by.is_none() {
+                let rendered = try_render_table_fast(
+                    client,
+                    &gvr,
+                    namespace.as_deref(),
+                    args,
+                    &output,
+                    &mut table,
+                    &mut docs,
+                    out,
+                )
+                .await?;
+                if !rendered {
+                    render_output_list(
+                        &docs,
+                        table.as_ref(),
+                        &resource.resource,
+                        args.all_namespaces,
+                        true,
+                        &output,
+                        out,
+                    )?;
+                }
+            } else if let OutputFormat::JsonPath(expr) = &output.format {
+                if output.sort_by.is_none() {
+                    let rendered = try_render_jsonpath_fast(
+                        client,
+                        &gvr,
+                        namespace.as_deref(),
+                        args,
+                        expr,
+                        &mut docs,
+                        out,
+                    )
+                    .await?;
+                    if !rendered {
+                        render_output_list(
+                            &docs,
+                            table.as_ref(),
+                            &resource.resource,
+                            args.all_namespaces,
+                            true,
+                            &output,
+                            out,
+                        )?;
+                    }
+                } else {
+                    let opts = ListOptions {
+                        label_selector: args.selector.clone(),
+                        field_selector: args.field_selector.clone(),
+                        chunk_size: args.chunk_size,
+                        ..ListOptions::default()
+                    };
+                    docs = client
+                        .list_all_pages(&gvr, namespace.as_deref(), &opts)
+                        .await?;
+                    render_output_list(
+                        &docs,
+                        table.as_ref(),
+                        &resource.resource,
+                        args.all_namespaces,
+                        true,
+                        &output,
+                        out,
+                    )?;
+                }
+            } else if output.is_table() {
                 fetch_table_list(
                     client,
                     &gvr,
@@ -136,6 +204,15 @@ pub async fn run_get(
                     &mut docs,
                 )
                 .await?;
+                render_output_list(
+                    &docs,
+                    table.as_ref(),
+                    &resource.resource,
+                    args.all_namespaces,
+                    true,
+                    &output,
+                    out,
+                )?;
             } else {
                 let opts = ListOptions {
                     label_selector: args.selector.clone(),
@@ -146,16 +223,16 @@ pub async fn run_get(
                 docs = client
                     .list_all_pages(&gvr, namespace.as_deref(), &opts)
                     .await?;
+                render_output_list(
+                    &docs,
+                    table.as_ref(),
+                    &resource.resource,
+                    args.all_namespaces,
+                    true,
+                    &output,
+                    out,
+                )?;
             }
-            render_output_list(
-                &docs,
-                table.as_ref(),
-                &resource.resource,
-                args.all_namespaces,
-                true,
-                &output,
-                out,
-            )?;
         } else {
             for name in &request.names {
                 let opts = GetOptions {
@@ -205,6 +282,114 @@ pub async fn run_get(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_render_table_fast(
+    client: &KubeClient,
+    gvr: &Gvr,
+    namespace: Option<&str>,
+    args: &GetArgs,
+    output: &OutputOptions,
+    table: &mut Option<Table>,
+    docs: &mut Vec<DynDoc>,
+    out: &mut impl std::io::Write,
+) -> Result<bool, CmdError> {
+    let first_opts = ListOptions {
+        label_selector: args.selector.clone(),
+        field_selector: args.field_selector.clone(),
+        chunk_size: args.chunk_size,
+        as_table: true,
+        ..ListOptions::default()
+    };
+    let response = client.list(gvr, namespace, &first_opts).await?;
+    let doc = response.json_doc()?;
+    let next = list_continue_token(&doc);
+    if kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
+        if next.is_none() {
+            let table_opts = TableFormatOptions {
+                wide: matches!(output.format, OutputFormat::Wide),
+                no_headers: output.no_headers,
+                show_labels: output.show_labels,
+                show_kind: output.show_kind,
+                all_namespaces: args.all_namespaces,
+                kind_prefix: None,
+            };
+            let mut scratch = TableScratch::new();
+            let mut buffer = ScratchBuf::new();
+            format_table_doc(&doc, table_opts, &mut scratch, &mut buffer)?;
+            out.write_all(buffer.as_slice()).map_err(|error| {
+                err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+            })?;
+            return Ok(true);
+        }
+        *table = Some(Table::from_doc(&doc)?);
+        fetch_table_pages_from(client, gvr, namespace, args, next, table, docs).await?;
+        return Ok(false);
+    }
+    docs.extend(split_list_items(&doc)?);
+    if next.is_some() {
+        fetch_table_pages_from(client, gvr, namespace, args, next, table, docs).await?;
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_render_jsonpath_fast(
+    client: &KubeClient,
+    gvr: &Gvr,
+    namespace: Option<&str>,
+    args: &GetArgs,
+    expr: &str,
+    docs: &mut Vec<DynDoc>,
+    out: &mut impl std::io::Write,
+) -> Result<bool, CmdError> {
+    let first_opts = ListOptions {
+        label_selector: args.selector.clone(),
+        field_selector: args.field_selector.clone(),
+        chunk_size: args.chunk_size,
+        accept: Some(MIME_JSON.to_owned()),
+        ..ListOptions::default()
+    };
+    let response = client.list(gvr, namespace, &first_opts).await?;
+    let doc = response.json_doc()?;
+    let next = list_continue_token(&doc);
+    if next.is_none() {
+        let compiled = JsonPath::compile(expr)?;
+        let mut scratch = QueryScratch::new();
+        let mut buffer = ScratchBuf::new();
+        compiled.eval(&doc, &mut scratch, &mut buffer)?;
+        out.write_all(buffer.as_slice()).map_err(|error| {
+            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+        })?;
+        return Ok(true);
+    }
+    docs.extend(split_list_items(&doc)?);
+    let mut continue_token = next;
+    for _page in 1..10_000usize {
+        let Some(token) = continue_token.take() else {
+            return Ok(false);
+        };
+        let opts = ListOptions {
+            label_selector: args.selector.clone(),
+            field_selector: args.field_selector.clone(),
+            chunk_size: args.chunk_size,
+            continue_token: Some(token),
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        let page = client.list(gvr, namespace, &opts).await?;
+        let page_doc = page.json_doc()?;
+        docs.extend(split_list_items(&page_doc)?);
+        continue_token = list_continue_token(&page_doc);
+        if continue_token.is_none() {
+            return Ok(false);
+        }
+    }
+    Err(err_cold(
+        CmdErrorKind::Decode,
+        "list pagination exceeded maximum page count",
+    ))
+}
+
 async fn fetch_table_list(
     client: &KubeClient,
     gvr: &Gvr,
@@ -213,7 +398,19 @@ async fn fetch_table_list(
     table: &mut Option<Table>,
     docs: &mut Vec<DynDoc>,
 ) -> Result<(), CmdError> {
-    let mut continue_token: Option<String> = None;
+    fetch_table_pages_from(client, gvr, namespace, args, None, table, docs).await
+}
+
+async fn fetch_table_pages_from(
+    client: &KubeClient,
+    gvr: &Gvr,
+    namespace: Option<&str>,
+    args: &GetArgs,
+    initial_continue: Option<String>,
+    table: &mut Option<Table>,
+    docs: &mut Vec<DynDoc>,
+) -> Result<(), CmdError> {
+    let mut continue_token = initial_continue;
     for _page in 0..10_000usize {
         let opts = ListOptions {
             label_selector: args.selector.clone(),

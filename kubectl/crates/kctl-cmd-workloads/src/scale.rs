@@ -4,6 +4,7 @@ use kctl_client::{CreateOptions, Gvr, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::resolve_resource_token;
+use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, doc_json_bytes, get_json, j_doc, object_namespace, patch_object, singular, usage_error,
@@ -127,10 +128,10 @@ pub async fn run_autoscale(
             "autoscale requires min >= 0, max >= 1, and min <= max",
         ));
     }
-    if let Some(percent) = args.cpu_percent
-        && percent <= 0
-    {
-        return Err(usage_error("cpu-percent must be a positive integer"));
+    if let Some(percent) = args.cpu_percent {
+        if percent <= 0 {
+            return Err(usage_error("cpu-percent must be a positive integer"));
+        }
     }
     let target = resolve_resource_token(ctx, &args.resource)?;
     let namespace = object_namespace(ctx, &target, args.namespace.as_deref());
@@ -190,7 +191,15 @@ pub async fn run_autoscale(
         .unwrap_or(&args.name);
     let gvr = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
     client
-        .create(&gvr, namespace.as_deref(), &body, &CreateOptions::default())
+        .create(
+            &gvr,
+            namespace.as_deref(),
+            &body,
+            &CreateOptions {
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            },
+        )
         .await?;
     let resource = ctx
         .mapper()

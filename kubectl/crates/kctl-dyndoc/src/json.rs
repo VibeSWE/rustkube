@@ -754,14 +754,14 @@ impl Parser<'_> {
                 pos += 1;
             }
         }
-        if let Some(next) = bytes.get(pos).copied()
-            && !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}')
-        {
-            return Err(err_cold(
-                ErrorKind::InvalidNumber,
-                pos,
-                format!("unexpected byte 0x{next:02x} after number"),
-            ));
+        if let Some(next) = bytes.get(pos).copied() {
+            if !matches!(next, b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}') {
+                return Err(err_cold(
+                    ErrorKind::InvalidNumber,
+                    pos,
+                    format!("unexpected byte 0x{next:02x} after number"),
+                ));
+            }
         }
         let Some(slice) = self.input.get(start..pos) else {
             return Err(err_cold(

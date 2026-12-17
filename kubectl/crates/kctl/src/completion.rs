@@ -1103,9 +1103,11 @@ fn write_candidate(
     no_desc: bool,
 ) -> Result<(), KctlError> {
     write_bytes(out, value.as_bytes())?;
-    if !no_desc && let Some(desc) = description {
-        write_bytes(out, b"\t")?;
-        write_bytes(out, desc.as_bytes())?;
+    if !no_desc {
+        if let Some(desc) = description {
+            write_bytes(out, b"\t")?;
+            write_bytes(out, desc.as_bytes())?;
+        }
     }
     write_bytes(out, b"\n")
 }

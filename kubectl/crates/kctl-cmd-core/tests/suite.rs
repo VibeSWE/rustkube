@@ -162,6 +162,7 @@ struct MockState {
     next_rv: u64,
     requests: Vec<(String, String)>,
     watch_events: BTreeMap<ObjKey, Vec<String>>,
+    server_defaults: Option<String>,
 }
 
 #[derive(Clone)]
@@ -177,8 +178,13 @@ impl MockServer {
                 next_rv: 1,
                 requests: Vec::new(),
                 watch_events: BTreeMap::new(),
+                server_defaults: None,
             })),
         }
+    }
+
+    fn set_server_defaults(&self, defaults: &str) {
+        self.inner.lock().unwrap().server_defaults = Some(defaults.to_owned());
     }
 
     async fn start() -> (Self, String) {
@@ -332,6 +338,22 @@ fn json_quote(value: &str) -> String {
     out
 }
 
+fn apply_server_defaults(defaults: Option<&str>, json: &str) -> String {
+    let Some(defaults) = defaults else {
+        return json.to_owned();
+    };
+    let Ok(doc) = parse_json(json.as_bytes(), ParseLimits::default()) else {
+        return json.to_owned();
+    };
+    let Ok(defaults_doc) = parse_json(defaults.as_bytes(), ParseLimits::default()) else {
+        return json.to_owned();
+    };
+    apply_merge_patch(&doc, &defaults_doc)
+        .ok()
+        .and_then(|merged| doc_to_json_string(&merged).ok())
+        .unwrap_or_else(|| json.to_owned())
+}
+
 fn json_response(status: u16, body: String) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -370,14 +392,14 @@ fn percent_decode(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) =
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) =
                 (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            out.push((high << 4) | low);
-            index += 3;
-            continue;
+            {
+                out.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
         }
         out.push(bytes[index]);
         index += 1;
@@ -675,10 +697,10 @@ fn apply_mock_patch(
 
 fn normalized_stored_doc(doc: DynDoc, namespace: Option<&str>, rv: Option<&str>) -> DynDoc {
     let mut out = doc;
-    if let Some(ns) = namespace
-        && doc_namespace(&out).is_none()
-    {
-        out = set_metadata_string(&out, "namespace", ns).expect("set namespace");
+    if let Some(ns) = namespace {
+        if doc_namespace(&out).is_none() {
+            out = set_metadata_string(&out, "namespace", ns).expect("set namespace");
+        }
     }
     if let Some(rv) = rv {
         out = set_metadata_string(&out, "resourceVersion", rv).expect("set rv");
@@ -816,13 +838,15 @@ fn handle_resource(
                         &format!("{} \"{}\" not found", route.resource, name),
                     );
                 };
+                let live_json =
+                    apply_server_defaults(state.server_defaults.as_deref(), &stored.json);
                 if accept.to_ascii_lowercase().contains("table") {
                     return json_response(
                         200,
-                        build_table_json(&route.resource, std::slice::from_ref(&stored.json)),
+                        build_table_json(&route.resource, std::slice::from_ref(&live_json)),
                     );
                 }
-                return json_response(200, stored.json);
+                return json_response(200, live_json);
             }
             if query_get(query, "watch") == Some("true") {
                 return watch_collection_response(
@@ -959,7 +983,8 @@ fn handle_resource(
             state.next_rv += 1;
             let rv = state.next_rv.to_string();
             let normalized = normalized_stored_doc(merged, namespace, Some(&rv));
-            let json = doc_to_json_string(&normalized).expect("encode object");
+            let encoded = doc_to_json_string(&normalized).expect("encode object");
+            let json = apply_server_defaults(state.server_defaults.as_deref(), &encoded);
             if !dry_run {
                 state.store.insert(
                     key,
@@ -1576,6 +1601,81 @@ async fn diff_clean_after_apply_and_exit_one_after_local_change() {
         diff_text
             .lines()
             .any(|line| line.starts_with('+') && line.contains("replicas: 3")),
+        "{diff_text}"
+    );
+}
+
+#[tokio::test]
+async fn diff_uses_server_side_dry_run_with_server_defaults() {
+    let env = setup_env().await;
+    let live = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"demo","namespace":"default"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"demo"}},"template":{"metadata":{"labels":{"app":"demo"}},"spec":{"containers":[{"name":"web","image":"nginx:1.27"}]}}}}"#;
+    env.server
+        .seed_object("apps", "v1", "deployments", Some("default"), "demo", live);
+    env.server.set_server_defaults(
+        r#"{"spec":{"progressDeadlineSeconds":600,"revisionHistoryLimit":10,"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":"25%","maxUnavailable":"25%"}}}}"#,
+    );
+    let tmp = TempDir::new("diff-defaults");
+    let manifest = tmp.path().join("deployment.yaml");
+    let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: demo\n  template:\n    metadata:\n      labels:\n        app: demo\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.27\n";
+    fs::write(&manifest, yaml).expect("write manifest");
+
+    let mut clean_out = Vec::new();
+    run_diff(
+        &env.ctx,
+        &DiffArgs {
+            filename: Some(manifest.clone()),
+            ..DiffArgs::default()
+        },
+        &mut clean_out,
+    )
+    .await
+    .expect("clean diff with server defaults");
+    assert!(
+        clean_out.is_empty(),
+        "expected no diff with server defaults, got:\n{}",
+        text_of(&clean_out)
+    );
+    let log = env.server.request_log();
+    assert!(
+        log.iter()
+            .any(|(method, target)| method == "GET" && target.contains("/deployments/demo")),
+        "missing GET request: {log:?}"
+    );
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.contains("/deployments/demo?")
+                && target.contains("dryRun=All")
+        }),
+        "missing SSA dry-run PATCH request: {log:?}"
+    );
+
+    fs::write(&manifest, yaml.replace("replicas: 1", "replicas: 2"))
+        .expect("write changed manifest");
+    let mut changed_out = Vec::new();
+    let error = run_diff(
+        &env.ctx,
+        &DiffArgs {
+            filename: Some(manifest),
+            ..DiffArgs::default()
+        },
+        &mut changed_out,
+    )
+    .await
+    .expect_err("diff should report server-side difference");
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(error.kind(), CmdErrorKind::DiffFound);
+    let diff_text = text_of(&changed_out);
+    assert!(
+        diff_text
+            .lines()
+            .any(|line| line.starts_with('-') && line.contains("replicas: 1")),
+        "{diff_text}"
+    );
+    assert!(
+        diff_text
+            .lines()
+            .any(|line| line.starts_with('+') && line.contains("replicas: 2")),
         "{diff_text}"
     );
 }

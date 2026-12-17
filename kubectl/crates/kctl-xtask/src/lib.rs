@@ -9,6 +9,7 @@
 //! * `perf-lint`: zero `unsafe` in production `src/`, justified BCE comments on
 //!   `#[allow(clippy::indexing_slicing)]`, `<= 2` integration test binaries per
 //!   crate, and `CountingAlloc` + `size_of` guards on hot crates.
+//! * `conformance-check`: pure-stdlib validation of `tools/conformance/ledger.toml`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -34,6 +35,25 @@ pub const HOT_FORBIDDEN_DEPS: &[&str] = &[
 
 /// Maximum top-level integration-test binaries (`tests/*.rs`) per crate.
 pub const MAX_INTEGRATION_TEST_BINARIES: usize = 2;
+
+/// Summary of a validated `tools/conformance/ledger.toml` ledger.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ConformanceSummary {
+    /// Total number of `[[tests]]` entries.
+    pub total: usize,
+    /// Number of tests with `status = "pass"`.
+    pub pass: usize,
+    /// Number of tests with `status = "pending"`.
+    pub pending: usize,
+}
+
+#[derive(Default)]
+struct LedgerTestEntry {
+    id: Option<String>,
+    status: Option<String>,
+    track: Option<String>,
+    suite: Option<String>,
+}
 
 /// Architectural tier in the independent `kubectl/` 4-tier DAG.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -187,12 +207,12 @@ pub fn run_dep_lint(root: &Path) -> Result<usize, Vec<String>> {
             if !member_names.contains(dep) {
                 continue;
             }
-            if let Some(dst_tier) = tier_for_crate(dep)
-                && dst_tier > src_tier
-            {
-                violations.push(format!(
-                    "dep-lint: tier DAG violation `{name}` ({src_tier:?}) -> `{dep}` ({dst_tier:?})"
-                ));
+            if let Some(dst_tier) = tier_for_crate(dep) {
+                if dst_tier > src_tier {
+                    violations.push(format!(
+                        "dep-lint: tier DAG violation `{name}` ({src_tier:?}) -> `{dep}` ({dst_tier:?})"
+                    ));
+                }
             }
         }
     }
@@ -373,10 +393,10 @@ fn parse_opt_level_3_packages(toml: &str) -> BTreeSet<String> {
                 .map(|s| s.trim_matches('"').to_owned());
             continue;
         }
-        if let Some(pkg) = current_pkg.as_deref()
-            && line.replace(' ', "") == "opt-level=3"
-        {
-            out.insert(pkg.to_owned());
+        if let Some(pkg) = current_pkg.as_deref() {
+            if line.replace(' ', "") == "opt-level=3" {
+                out.insert(pkg.to_owned());
+            }
         }
     }
     out
@@ -390,13 +410,15 @@ fn parse_package_name(toml: &str) -> Option<String> {
             in_pkg = line == "[package]";
             continue;
         }
-        if in_pkg && let Some(rest) = line.strip_prefix("name") {
-            let rest = rest.trim();
-            if let Some(val) = rest.strip_prefix('=') {
-                let mut found = Vec::new();
-                extract_quoted_strings(val, &mut found);
-                if let Some(name) = found.into_iter().next() {
-                    return Some(name);
+        if in_pkg {
+            if let Some(rest) = line.strip_prefix("name") {
+                let rest = rest.trim();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let mut found = Vec::new();
+                    extract_quoted_strings(val, &mut found);
+                    if let Some(name) = found.into_iter().next() {
+                        return Some(name);
+                    }
                 }
             }
         }
@@ -482,6 +504,237 @@ fn extract_quoted_strings(s: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Validates `tools/conformance/ledger.toml` under the `kubectl/` workspace.
+///
+/// # Errors
+/// Returns all schema, status, duplicate-ID, or I/O violations discovered.
+pub fn run_conformance_check(root: &Path) -> Result<ConformanceSummary, Vec<String>> {
+    let path = root.join("tools/conformance/ledger.toml");
+    let text = fs::read_to_string(&path).map_err(|e| {
+        vec![format!(
+            "conformance-check: cannot read {}: {e}",
+            path.display()
+        )]
+    })?;
+    parse_conformance_ledger(&text).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format!("conformance-check: {e}"))
+            .collect()
+    })
+}
+
+#[derive(Default)]
+struct LedgerHeader {
+    schema_version: Option<i64>,
+    kubernetes_version: Option<String>,
+    kustomize_version: Option<String>,
+}
+
+fn parse_conformance_ledger(text: &str) -> Result<ConformanceSummary, Vec<String>> {
+    let mut errors = Vec::new();
+    let mut header = LedgerHeader::default();
+    let mut tests: Vec<LedgerTestEntry> = Vec::new();
+    let mut current: Option<LedgerTestEntry> = None;
+
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[tests]]" {
+            if let Some(entry) = current.take() {
+                tests.push(entry);
+            }
+            current = Some(LedgerTestEntry::default());
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            errors.push(format!("line {line_no}: unsupported table header `{line}`"));
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            errors.push(format!("line {line_no}: expected `key = value`"));
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() {
+            errors.push(format!("line {line_no}: missing key before `=`"));
+        } else if let Some(entry) = current.as_mut() {
+            parse_ledger_test_field(entry, key, value, line_no, &mut errors);
+        } else {
+            parse_ledger_header_field(&mut header, key, value, line_no, &mut errors);
+        }
+    }
+    if let Some(entry) = current.take() {
+        tests.push(entry);
+    }
+    validate_conformance_ledger(&header, &tests, &mut errors)
+}
+
+fn parse_ledger_header_field(
+    header: &mut LedgerHeader,
+    key: &str,
+    value: &str,
+    line_no: usize,
+    errors: &mut Vec<String>,
+) {
+    match key {
+        "schema_version" => match value.parse::<i64>() {
+            Ok(version) => header.schema_version = Some(version),
+            Err(_) => errors.push(format!(
+                "line {line_no}: schema_version must be an integer, got `{value}`"
+            )),
+        },
+        "kubernetes_version" | "kustomize_version" => match parse_toml_string(value) {
+            Ok(parsed) if key == "kubernetes_version" => {
+                header.kubernetes_version = Some(parsed);
+            }
+            Ok(parsed) => header.kustomize_version = Some(parsed),
+            Err(_) => errors.push(format!(
+                "line {line_no}: {key} must be a quoted string, got `{value}`"
+            )),
+        },
+        _ => {}
+    }
+}
+
+fn parse_ledger_test_field(
+    entry: &mut LedgerTestEntry,
+    key: &str,
+    value: &str,
+    line_no: usize,
+    errors: &mut Vec<String>,
+) {
+    let slot = match key {
+        "id" => &mut entry.id,
+        "status" => &mut entry.status,
+        "track" => &mut entry.track,
+        "suite" => &mut entry.suite,
+        _ => return,
+    };
+    match parse_toml_string(value) {
+        Ok(parsed) => *slot = Some(parsed),
+        Err(_) => errors.push(format!(
+            "line {line_no}: `{key}` must be a quoted string, got `{value}`"
+        )),
+    }
+}
+
+fn validate_conformance_ledger(
+    header: &LedgerHeader,
+    tests: &[LedgerTestEntry],
+    errors: &mut Vec<String>,
+) -> Result<ConformanceSummary, Vec<String>> {
+    if header.schema_version != Some(1) {
+        errors.push(format!(
+            "schema_version must be 1, got {}",
+            header
+                .schema_version
+                .map_or_else(|| "<missing>".to_owned(), |v| v.to_string())
+        ));
+    }
+    for (name, value) in [
+        ("kubernetes_version", &header.kubernetes_version),
+        ("kustomize_version", &header.kustomize_version),
+    ] {
+        if value.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            errors.push(format!("{name} must be a non-empty string"));
+        }
+    }
+    if tests.is_empty() {
+        errors.push("ledger must declare at least one [[tests]] entry".to_owned());
+    }
+
+    let mut seen = BTreeSet::new();
+    let (mut pass, mut pending) = (0usize, 0usize);
+    for (index, entry) in tests.iter().enumerate() {
+        validate_test_entry(entry, index, &mut seen, errors, &mut pass, &mut pending);
+    }
+    if errors.is_empty() {
+        Ok(ConformanceSummary {
+            total: tests.len(),
+            pass,
+            pending,
+        })
+    } else {
+        Err(errors.clone())
+    }
+}
+
+fn validate_test_entry(
+    entry: &LedgerTestEntry,
+    index: usize,
+    seen: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+    pass: &mut usize,
+    pending: &mut usize,
+) {
+    let label = entry
+        .id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map_or_else(|| format!("tests[{index}]"), |id| format!("`{id}`"));
+    match entry.id.as_deref() {
+        Some(id) if !id.trim().is_empty() => {
+            if !seen.insert(id.to_owned()) {
+                errors.push(format!("duplicate test id `{id}`"));
+            }
+        }
+        _ => errors.push(format!("{label} is missing a non-empty string id")),
+    }
+    if entry
+        .track
+        .as_deref()
+        .is_some_and(|track| track.trim().is_empty())
+    {
+        errors.push(format!("{label} has an empty track"));
+    }
+    if entry
+        .suite
+        .as_deref()
+        .is_some_and(|suite| suite.trim().is_empty())
+    {
+        errors.push(format!("{label} has an empty suite"));
+    }
+    match entry.status.as_deref() {
+        Some("pass") => *pass += 1,
+        Some("pending") => *pending += 1,
+        Some(other) => errors.push(format!(
+            "{label} has invalid status `{other}`; expected `pass` or `pending`"
+        )),
+        None => errors.push(format!("{label} is missing a status")),
+    }
+}
+
+fn parse_toml_string(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => return Err(format!("unsupported escape `\\{other}`")),
+                    None => return Err("unterminated escape".to_owned()),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok(out)
+    } else if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        Ok(inner.to_owned())
+    } else {
+        Err(format!("expected a quoted string, got `{raw}`"))
+    }
+}
+
 /// Resolves the `kubectl/` workspace root from an optional CLI `--root` override.
 #[must_use]
 pub fn default_workspace_root() -> PathBuf {
@@ -521,5 +774,110 @@ opt-level = 3
         assert!(run_doc_lint(&root).is_ok());
         assert!(run_dep_lint(&root).is_ok());
         assert!(run_perf_lint(&root).is_ok());
+    }
+
+    #[test]
+    fn conformance_check_accepts_shipped_ledger() {
+        let root = default_workspace_root();
+        let summary =
+            run_conformance_check(&root).expect("shipped conformance ledger must validate");
+        assert!(summary.total >= 43);
+        assert_eq!(summary.total, summary.pass + summary.pending);
+        assert_eq!(summary.pass, 43);
+    }
+
+    #[test]
+    fn conformance_check_parses_valid_counts() {
+        let text = r#"
+# sample ledger
+schema_version = 1
+kubernetes_version = "v1.37.2"
+kustomize_version = "v5.8.1"
+
+[[tests]]
+id = "suite/a"
+status = "pass"
+track = "e2e"
+suite = "suite"
+
+[[tests]]
+id = 'suite/b'
+status = "pending"
+track = "e2e"
+"#;
+        let summary = parse_conformance_ledger(text).expect("valid ledger");
+        assert_eq!(
+            summary,
+            ConformanceSummary {
+                total: 2,
+                pass: 1,
+                pending: 1
+            }
+        );
+    }
+
+    #[test]
+    fn conformance_check_rejects_duplicates_and_bad_entries() {
+        let duplicate = r#"
+schema_version = 1
+kubernetes_version = "v1.37.2"
+kustomize_version = "v5.8.1"
+[[tests]]
+id = "suite/a"
+status = "pass"
+[[tests]]
+id = "suite/a"
+status = "pending"
+"#;
+        let errs = parse_conformance_ledger(duplicate).expect_err("duplicate id must fail");
+        assert!(errs.iter().any(|e| e.contains("duplicate test id")));
+
+        let unknown_status = r#"
+schema_version = 1
+kubernetes_version = "v1.37.2"
+kustomize_version = "v5.8.1"
+[[tests]]
+id = "suite/a"
+status = "fail"
+"#;
+        let errs = parse_conformance_ledger(unknown_status).expect_err("bad status must fail");
+        assert!(errs.iter().any(|e| e.contains("invalid status")));
+
+        let bad_schema = r#"
+schema_version = 2
+kubernetes_version = "v1.37.2"
+kustomize_version = "v5.8.1"
+[[tests]]
+id = "suite/a"
+status = "pass"
+"#;
+        let errs = parse_conformance_ledger(bad_schema).expect_err("bad schema must fail");
+        assert!(errs.iter().any(|e| e.contains("schema_version must be 1")));
+
+        let empty = r#"
+schema_version = 1
+kubernetes_version = "v1.37.2"
+kustomize_version = "v5.8.1"
+"#;
+        let errs = parse_conformance_ledger(empty).expect_err("empty ledger must fail");
+        assert!(errs.iter().any(|e| e.contains("at least one")));
+
+        let missing_pins = r#"
+schema_version = 1
+[[tests]]
+id = "suite/a"
+status = "pass"
+"#;
+        let errs = parse_conformance_ledger(missing_pins).expect_err("missing pins must fail");
+        assert!(errs.iter().any(|e| e.contains("kubernetes_version")));
+        assert!(errs.iter().any(|e| e.contains("kustomize_version")));
+    }
+
+    #[test]
+    fn conformance_check_missing_file_errors() {
+        let missing = Path::new("/nonexistent-kctl-xtask-root");
+        let errs = run_conformance_check(missing).expect_err("missing ledger must fail");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("cannot read"));
     }
 }

@@ -187,6 +187,7 @@ async fn create_doc(
         let body = crate::manifest::doc_to_json_bytes(doc)?;
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
+            accept: Some(MIME_JSON.to_owned()),
             ..CreateOptions::default()
         };
         let _response = client
@@ -221,10 +222,10 @@ pub async fn run_create(
                 doc_namespace(&doc),
             );
             let mut desired = doc;
-            if let Some(ns) = namespace.as_deref()
-                && doc_namespace(&desired) != Some(ns)
-            {
-                desired = set_metadata_string(&desired, "namespace", ns)?;
+            if let Some(ns) = namespace.as_deref() {
+                if doc_namespace(&desired) != Some(ns) {
+                    desired = set_metadata_string(&desired, "namespace", ns)?;
+                }
             }
             create_doc(
                 client,
@@ -372,15 +373,16 @@ pub async fn run_replace(
             doc_namespace(&doc),
         );
         let mut desired = doc;
-        if let Some(ns) = namespace.as_deref()
-            && doc_namespace(&desired) != Some(ns)
-        {
-            desired = set_metadata_string(&desired, "namespace", ns)?;
+        if let Some(ns) = namespace.as_deref() {
+            if doc_namespace(&desired) != Some(ns) {
+                desired = set_metadata_string(&desired, "namespace", ns)?;
+            }
         }
         if args.force {
             if args.dry_run != DryRunMode::Client {
                 let delete_options = DeleteOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
+                    accept: Some(MIME_JSON.to_owned()),
                     ..DeleteOptions::default()
                 };
                 match client
@@ -399,6 +401,7 @@ pub async fn run_replace(
                 let body = crate::manifest::doc_to_json_bytes(&desired)?;
                 let create_options = CreateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
+                    accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
                 };
                 let _response = client
@@ -428,6 +431,7 @@ pub async fn run_replace(
             let body = crate::manifest::doc_to_json_bytes(&desired)?;
             let update_options = UpdateOptions {
                 dry_run: args.dry_run.api_value().map(str::to_owned),
+                accept: Some(MIME_JSON.to_owned()),
                 ..UpdateOptions::default()
             };
             let _response = client

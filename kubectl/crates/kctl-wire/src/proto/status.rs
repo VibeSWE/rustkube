@@ -44,10 +44,10 @@ impl Status {
         let reason = owned_field_str(doc, id, "reason");
         let code = optional_i32(doc, id, "code")?.unwrap_or(0);
         let mut retry_after_seconds = optional_i32(doc, id, "retryAfterSeconds")?;
-        if retry_after_seconds.is_none()
-            && let Some(details) = doc.get_field(id, "details")
-        {
-            retry_after_seconds = optional_i32(doc, details, "retryAfterSeconds")?;
+        if retry_after_seconds.is_none() {
+            if let Some(details) = doc.get_field(id, "details") {
+                retry_after_seconds = optional_i32(doc, details, "retryAfterSeconds")?;
+            }
         }
         Ok(Self {
             status,

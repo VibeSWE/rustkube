@@ -446,21 +446,21 @@ fn handle_get(mock: &MockServer, route: &Route, params: &BTreeMap<String, String
         if key.group != route.group || key.resource != route.resource {
             continue;
         }
-        if let Some(ns) = route.namespace.as_deref()
-            && key.namespace.as_deref() != Some(ns)
-        {
-            continue;
+        if let Some(ns) = route.namespace.as_deref() {
+            if key.namespace.as_deref() != Some(ns) {
+                continue;
+            }
         }
         let doc = parse_json(doc_text.as_bytes(), ParseLimits::default()).expect("stored json");
-        if let Some(field_selector) = params.get("fieldSelector")
-            && !selector_matches(&doc, field_selector)
-        {
-            continue;
+        if let Some(field_selector) = params.get("fieldSelector") {
+            if !selector_matches(&doc, field_selector) {
+                continue;
+            }
         }
-        if let Some(label_selector) = params.get("labelSelector")
-            && !label_matches(&doc, label_selector)
-        {
-            continue;
+        if let Some(label_selector) = params.get("labelSelector") {
+            if !label_matches(&doc, label_selector) {
+                continue;
+            }
         }
         items.push(doc_text.clone());
     }
@@ -1381,6 +1381,7 @@ async fn set_image_env_resources_expose_and_run() {
             image: "busybox:1.36".to_owned(),
             port: Some(8080),
             env: vec!["GREETING=hi".to_owned()],
+            labels: vec!["app=demo".to_owned()],
             restart: Some("Never".to_owned()),
             dry_run: kctl_cmd_core::DryRunMode::None,
             namespace: None,
@@ -1393,6 +1394,7 @@ async fn set_image_env_resources_expose_and_run() {
     assert!(String::from_utf8(out).unwrap().contains("pod/demo created"));
     let pod = mock.stored_doc("", "pods", Some("default"), "demo");
     assert_eq!(jstr(&pod, &["spec", "restartPolicy"]), Some("Never"));
+    assert_eq!(jstr(&pod, &["metadata", "labels", "app"]), Some("demo"));
     let containers = jnode(&pod, &["spec", "containers"]).unwrap();
     let container = pod.array(containers).unwrap()[0];
     assert_eq!(jstr_pod(&pod, container, "image"), Some("busybox:1.36"));

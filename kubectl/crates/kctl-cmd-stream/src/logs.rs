@@ -135,9 +135,10 @@ fn collect_container_names(doc: &DynDoc, names: &mut Vec<String>) {
             if let Some(name) = doc
                 .get_field(item, "name")
                 .and_then(|value| doc.as_str(value))
-                && !names.iter().any(|existing| existing == name)
             {
-                names.push(name.to_owned());
+                if !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_owned());
+                }
             }
         }
     }

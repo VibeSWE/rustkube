@@ -208,22 +208,22 @@ fn rollout_state(doc: &DynDoc, kind: &str) -> (bool, String) {
             format!("waiting for observedGeneration {observed} to reach {generation}"),
         );
     }
-    if let Some(status_node) = status
-        && let Some(conditions) = field(doc, status_node, "conditions")
-    {
-        if let Some(conditions_array) = doc.array(conditions) {
-            for &condition in conditions_array {
-                let condition_type = field_str(doc, condition, "type").unwrap_or("");
-                let condition_status = field_str(doc, condition, "status").unwrap_or("");
-                let reason = field_str(doc, condition, "reason").unwrap_or("");
-                if condition_type == "Progressing"
-                    && condition_status == "False"
-                    && reason == "ProgressDeadlineExceeded"
-                {
-                    return (
-                        false,
-                        format!("deployment exceeded its progress deadline ({reason})"),
-                    );
+    if let Some(status_node) = status {
+        if let Some(conditions) = field(doc, status_node, "conditions") {
+            if let Some(conditions_array) = doc.array(conditions) {
+                for &condition in conditions_array {
+                    let condition_type = field_str(doc, condition, "type").unwrap_or("");
+                    let condition_status = field_str(doc, condition, "status").unwrap_or("");
+                    let reason = field_str(doc, condition, "reason").unwrap_or("");
+                    if condition_type == "Progressing"
+                        && condition_status == "False"
+                        && reason == "ProgressDeadlineExceeded"
+                    {
+                        return (
+                            false,
+                            format!("deployment exceeded its progress deadline ({reason})"),
+                        );
+                    }
                 }
             }
         }

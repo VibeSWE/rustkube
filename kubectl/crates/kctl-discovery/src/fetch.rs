@@ -209,9 +209,10 @@ fn parse_subresources(doc: &DynDoc, node: NodeId) -> Vec<String> {
         }
         if let Some(name) =
             field_str(doc, item, "subresource").or_else(|| field_str(doc, item, "name"))
-            && !name.is_empty()
         {
-            values.push(name.to_owned());
+            if !name.is_empty() {
+                values.push(name.to_owned());
+            }
         }
     }
     values
@@ -420,25 +421,24 @@ async fn fetch_legacy_groups(
 
 fn legacy_group_versions(doc: &DynDoc, group_item: NodeId, group: &str) -> Vec<(String, bool)> {
     let mut versions: Vec<String> = Vec::new();
-    if let Some(versions_id) = doc.get_field(group_item, "versions")
-        && let Some(items) = doc.array(versions_id)
-    {
-        for &item in items {
-            if let Some(version) = legacy_version_of(doc, item, group)
-                && !version.is_empty()
-                && !versions.contains(&version)
-            {
-                versions.push(version);
+    if let Some(versions_id) = doc.get_field(group_item, "versions") {
+        if let Some(items) = doc.array(versions_id) {
+            for &item in items {
+                if let Some(version) = legacy_version_of(doc, item, group) {
+                    if !version.is_empty() && !versions.contains(&version) {
+                        versions.push(version);
+                    }
+                }
             }
         }
     }
     let preferred = doc
         .get_field(group_item, "preferredVersion")
         .and_then(|item| legacy_version_of(doc, item, group));
-    if let Some(preferred) = preferred.as_deref()
-        && !versions.iter().any(|version| version == preferred)
-    {
-        versions.push(preferred.to_owned());
+    if let Some(preferred) = preferred.as_deref() {
+        if !versions.iter().any(|version| version == preferred) {
+            versions.push(preferred.to_owned());
+        }
     }
     versions
         .into_iter()
@@ -518,9 +518,10 @@ fn parse_legacy_resource_list(
         if let Some(resource) = parsed
             .iter_mut()
             .find(|resource| resource.resource == parent)
-            && !resource.subresources.contains(&subresource)
         {
-            resource.subresources.push(subresource);
+            if !resource.subresources.contains(&subresource) {
+                resource.subresources.push(subresource);
+            }
         }
     }
     Ok(parsed)

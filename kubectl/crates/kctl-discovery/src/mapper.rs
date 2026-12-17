@@ -279,15 +279,15 @@ fn token_matches(resource: &ApiResource, token: &ParsedToken<'_>, kind: MatchKin
     if !name_matches {
         return false;
     }
-    if let Some(version) = token.version
-        && resource.version != version
-    {
-        return false;
+    if let Some(version) = token.version {
+        if resource.version != version {
+            return false;
+        }
     }
-    if let Some(group) = token.group.as_deref()
-        && resource.group != group
-    {
-        return false;
+    if let Some(group) = token.group.as_deref() {
+        if resource.group != group {
+            return false;
+        }
     }
     true
 }

@@ -2,11 +2,42 @@
 
 use std::fmt::Write as _;
 
-use kctl_dyndoc::{DynDoc, ScratchBuf};
+use kctl_dyndoc::{DynDoc, DynNode, NodeId, ScratchBuf, encode_node_json};
 use kctl_wire::{Table, TableCell, TableRow};
 
 use crate::error::TableError;
 use crate::fmt_util::{ScratchWriter, push_i64};
+
+#[inline]
+fn display_width(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
+#[inline]
+fn push_spaces(out: &mut ScratchBuf, count: usize) {
+    if count > 0 {
+        let vec = out.as_mut_vec();
+        let new_len = vec.len().saturating_add(count);
+        vec.resize(new_len, b' ');
+    }
+}
+
+#[inline]
+fn finish_line(out: &mut ScratchBuf, line_start: usize) {
+    let vec = out.as_mut_vec();
+    while vec.len() > line_start {
+        if vec.last() == Some(&b' ') {
+            vec.pop();
+        } else {
+            break;
+        }
+    }
+    vec.push(b'\n');
+}
 
 /// Minimum spaces between adjacent columns, matching upstream `tabwriter` padding.
 const COLUMN_PADDING: usize = 3;
@@ -243,38 +274,26 @@ fn emit_line(
         order,
         buf,
     } = scratch;
-    let mut last_nonempty: Option<usize> = None;
+    let line_start = out.len();
+    let col_count = plan.len();
     for (column, entry) in plan.iter().copied().enumerate() {
         if let Some(row_value) = row {
             render_cell(entry, context.target, row_value, context.opts, buf, order);
         } else {
             render_header(entry, context.table, buf);
         }
-        if !buf.as_str().is_empty() {
-            last_nonempty = Some(column);
+        let text = buf.as_str();
+        out.push_str(text);
+        if column + 1 < col_count {
+            let width = widths.get(column).copied().unwrap_or(0);
+            let cell_width = display_width(text);
+            let padding = width
+                .saturating_sub(cell_width)
+                .saturating_add(COLUMN_PADDING);
+            push_spaces(out, padding);
         }
     }
-    if let Some(last) = last_nonempty {
-        for (column, entry) in plan.iter().copied().enumerate().take(last + 1) {
-            if let Some(row_value) = row {
-                render_cell(entry, context.target, row_value, context.opts, buf, order);
-            } else {
-                render_header(entry, context.table, buf);
-            }
-            out.push_str(buf.as_str());
-            if column < last {
-                let width = widths.get(column).copied().unwrap_or(0);
-                let cell_width = buf.as_str().chars().count();
-                let padding = width
-                    .saturating_sub(cell_width)
-                    .saturating_add(COLUMN_PADDING);
-                for _ in 0..padding {
-                    out.push_byte(b' ');
-                }
-            }
-        }
-    }
-    out.push_byte(b'\n');
+    finish_line(out, line_start);
 }
 
 /// Formats a Kubernetes `Table` in upstream-`kubectl` style, appending to `out`.
@@ -301,7 +320,7 @@ pub fn format_table(
     if !opts.no_headers {
         for (slot, entry) in scratch.widths.iter_mut().zip(scratch.plan.iter().copied()) {
             render_header(entry, table, &mut scratch.buf);
-            *slot = scratch.buf.as_str().chars().count();
+            *slot = display_width(scratch.buf.as_str());
         }
     }
     for row in &table.rows {
@@ -314,12 +333,25 @@ pub fn format_table(
                 &mut scratch.buf,
                 &mut scratch.order,
             );
-            let width = scratch.buf.as_str().chars().count();
+            let width = display_width(scratch.buf.as_str());
             if width > *slot {
                 *slot = width;
             }
         }
     }
+    let line_width = scratch
+        .widths
+        .iter()
+        .copied()
+        .sum::<usize>()
+        .saturating_add(scratch.widths.len().saturating_mul(COLUMN_PADDING))
+        .saturating_add(1);
+    let total_lines = table
+        .rows
+        .len()
+        .saturating_add(usize::from(!opts.no_headers));
+    out.as_mut_vec()
+        .reserve(total_lines.saturating_mul(line_width));
     let context = LineContext {
         table,
         opts,
@@ -330,6 +362,359 @@ pub fn format_table(
     }
     for row in &table.rows {
         emit_line(&context, Some(row), scratch, out);
+    }
+    Ok(())
+}
+
+fn build_plan_doc(
+    doc: &DynDoc,
+    columns: &[NodeId],
+    opts: TableFormatOptions<'_>,
+    plan: &mut Vec<ColumnPlan>,
+) {
+    plan.clear();
+    if opts.all_namespaces {
+        plan.push(ColumnPlan::Namespace);
+    }
+    for (index, &col_id) in columns.iter().enumerate() {
+        let priority = doc
+            .get_field(col_id, "priority")
+            .and_then(|id| doc.as_i64(id))
+            .unwrap_or(0);
+        let visible = if opts.wide {
+            priority >= 0
+        } else {
+            priority == 0
+        };
+        if visible {
+            plan.push(ColumnPlan::Table(index));
+        }
+    }
+    if opts.show_labels {
+        plan.push(ColumnPlan::Labels);
+    }
+}
+
+fn kind_target_doc(doc: &DynDoc, plan: &[ColumnPlan], columns: &[NodeId]) -> Option<usize> {
+    let mut fallback = None;
+    for entry in plan {
+        let ColumnPlan::Table(index) = *entry else {
+            continue;
+        };
+        if fallback.is_none() {
+            fallback = Some(index);
+        }
+        let Some(&col_id) = columns.get(index) else {
+            continue;
+        };
+        let format_is_name = doc
+            .get_field(col_id, "format")
+            .and_then(|id| doc.as_str(id))
+            .is_some_and(|s| s.eq_ignore_ascii_case("name"));
+        let name_is_name = doc
+            .get_field(col_id, "name")
+            .and_then(|id| doc.as_str(id))
+            .is_some_and(|s| s.eq_ignore_ascii_case("name"));
+        if format_is_name || name_is_name {
+            return Some(index);
+        }
+    }
+    fallback
+}
+
+fn render_header_doc(doc: &DynDoc, entry: ColumnPlan, columns: &[NodeId], buf: &mut ScratchBuf) {
+    buf.reset();
+    match entry {
+        ColumnPlan::Namespace => buf.push_str("NAMESPACE"),
+        ColumnPlan::Labels => buf.push_str("LABELS"),
+        ColumnPlan::Table(index) => {
+            if let Some(&col_id) = columns.get(index) {
+                if let Some(name) = doc.get_field(col_id, "name").and_then(|id| doc.as_str(id)) {
+                    for byte in name.bytes() {
+                        buf.push_byte(byte.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_kind_prefix_doc(
+    doc: &DynDoc,
+    object_id: Option<NodeId>,
+    opts: TableFormatOptions<'_>,
+    buf: &mut ScratchBuf,
+) {
+    if let Some(prefix) = opts.kind_prefix {
+        if !prefix.is_empty() {
+            buf.push_str(prefix);
+            buf.push_byte(b'/');
+        }
+        return;
+    }
+    if let Some(obj) = object_id {
+        if let Some(kind) = doc.get_field(obj, "kind").and_then(|id| doc.as_str(id)) {
+            if !kind.is_empty() {
+                for byte in kind.bytes() {
+                    buf.push_byte(byte.to_ascii_lowercase());
+                }
+                buf.push_byte(b'/');
+            }
+        }
+    }
+}
+
+fn render_doc_cell_node(doc: &DynDoc, cell_id: NodeId, buf: &mut ScratchBuf) {
+    match doc.node(cell_id).copied() {
+        Some(DynNode::Null) | None => {}
+        Some(DynNode::Bool(value)) => buf.push_str(if value { "true" } else { "false" }),
+        Some(DynNode::Int(value)) => push_i64(value, buf),
+        Some(DynNode::Float(value)) => {
+            let result = write!(ScratchWriter(buf), "{value}");
+            if result.is_err() {
+                buf.push_str("NaN");
+            }
+        }
+        Some(DynNode::Str(_)) => {
+            if let Some(s) = doc.as_str(cell_id) {
+                buf.push_str(s);
+            }
+        }
+        Some(DynNode::Array { .. } | DynNode::Object { .. }) => {
+            if encode_node_json(doc, cell_id, buf).is_err() {
+                buf.push_str("<error>");
+            }
+        }
+    }
+}
+
+fn render_doc_labels(doc: &DynDoc, object_id: Option<NodeId>, buf: &mut ScratchBuf) {
+    let Some(obj) = object_id else {
+        buf.push_str("<none>");
+        return;
+    };
+    let Some(meta) = doc.get_field(obj, "metadata") else {
+        buf.push_str("<none>");
+        return;
+    };
+    let Some(labels_id) = doc.get_field(meta, "labels") else {
+        buf.push_str("<none>");
+        return;
+    };
+    let Some(entries) = doc.object(labels_id) else {
+        buf.push_str("<none>");
+        return;
+    };
+    if entries.is_empty() {
+        buf.push_str("<none>");
+        return;
+    }
+    // DynDoc object entries are already stored in sorted key order.
+    let mut first = true;
+    for entry in entries {
+        let key = doc.entry_key(entry);
+        let value = doc.as_str(entry.val).unwrap_or("");
+        if !first {
+            buf.push_byte(b',');
+        }
+        first = false;
+        buf.push_str(key);
+        buf.push_byte(b'=');
+        buf.push_str(value);
+    }
+}
+
+fn render_doc_cell(
+    doc: &DynDoc,
+    entry: ColumnPlan,
+    target: Option<usize>,
+    cells: &[NodeId],
+    object_id: Option<NodeId>,
+    opts: TableFormatOptions<'_>,
+    buf: &mut ScratchBuf,
+) {
+    buf.reset();
+    match entry {
+        ColumnPlan::Namespace => {
+            if let Some(obj) = object_id {
+                if let Some(ns) = doc
+                    .get_field(obj, "metadata")
+                    .and_then(|meta| doc.get_field(meta, "namespace"))
+                    .and_then(|id| doc.as_str(id))
+                {
+                    buf.push_str(ns);
+                }
+            }
+        }
+        ColumnPlan::Labels => render_doc_labels(doc, object_id, buf),
+        ColumnPlan::Table(index) => {
+            if opts.show_kind && target == Some(index) {
+                write_kind_prefix_doc(doc, object_id, opts, buf);
+            }
+            if let Some(&cell_id) = cells.get(index) {
+                render_doc_cell_node(doc, cell_id, buf);
+            }
+        }
+    }
+}
+
+/// Formats a `meta.k8s.io/v1` `Table` [`DynDoc`] directly without materializing owned rows.
+///
+/// This zero-copy fast path matches [`format_table`] byte-for-byte while avoiding per-cell
+/// `String` allocations and per-row object serialization.
+///
+/// # Errors
+/// Reserved for future table validation failures; current formatting never fails.
+#[allow(clippy::too_many_lines)]
+pub fn format_table_doc(
+    doc: &DynDoc,
+    opts: TableFormatOptions<'_>,
+    scratch: &mut TableScratch,
+    out: &mut ScratchBuf,
+) -> Result<(), TableError> {
+    scratch.reset();
+    let root = doc.root();
+    let columns = doc
+        .get_field(root, "columnDefinitions")
+        .and_then(|id| doc.array(id))
+        .unwrap_or(&[]);
+    let rows = doc
+        .get_field(root, "rows")
+        .and_then(|id| doc.array(id))
+        .unwrap_or(&[]);
+
+    build_plan_doc(doc, columns, opts, &mut scratch.plan);
+    if scratch.plan.is_empty() {
+        return Ok(());
+    }
+    scratch.widths.resize(scratch.plan.len(), 0);
+    let target = kind_target_doc(doc, &scratch.plan, columns);
+    let need_object = opts.all_namespaces || opts.show_labels || opts.show_kind;
+
+    if !opts.no_headers {
+        for (slot, entry) in scratch.widths.iter_mut().zip(scratch.plan.iter().copied()) {
+            render_header_doc(doc, entry, columns, &mut scratch.buf);
+            *slot = display_width(scratch.buf.as_str());
+        }
+    }
+
+    // Pass 1: measure column widths directly from DynDoc slices.
+    for &row_id in rows {
+        let cells = doc
+            .get_field(row_id, "cells")
+            .and_then(|id| doc.array(id))
+            .unwrap_or(&[]);
+        let object_id = if need_object {
+            doc.get_field(row_id, "object")
+                .filter(|&id| !doc.is_null(id))
+        } else {
+            None
+        };
+        for (slot, entry) in scratch.widths.iter_mut().zip(scratch.plan.iter().copied()) {
+            let width = match entry {
+                ColumnPlan::Table(index) if !(opts.show_kind && target == Some(index)) => {
+                    match cells.get(index).copied() {
+                        Some(cell_id) => match doc.as_str(cell_id) {
+                            Some(s) => display_width(s),
+                            None => {
+                                scratch.buf.reset();
+                                render_doc_cell_node(doc, cell_id, &mut scratch.buf);
+                                display_width(scratch.buf.as_str())
+                            }
+                        },
+                        None => 0,
+                    }
+                }
+                _ => {
+                    render_doc_cell(doc, entry, target, cells, object_id, opts, &mut scratch.buf);
+                    display_width(scratch.buf.as_str())
+                }
+            };
+            if width > *slot {
+                *slot = width;
+            }
+        }
+    }
+
+    let col_count = scratch.plan.len();
+    let line_width = scratch
+        .widths
+        .iter()
+        .copied()
+        .sum::<usize>()
+        .saturating_add(col_count.saturating_mul(COLUMN_PADDING))
+        .saturating_add(1);
+    let total_lines = rows.len().saturating_add(usize::from(!opts.no_headers));
+    out.as_mut_vec()
+        .reserve(total_lines.saturating_mul(line_width));
+
+    // Pass 2: emit header + rows directly into `out`.
+    if !opts.no_headers {
+        let line_start = out.len();
+        for (column, entry) in scratch.plan.iter().copied().enumerate() {
+            render_header_doc(doc, entry, columns, &mut scratch.buf);
+            let text = scratch.buf.as_str();
+            out.push_str(text);
+            if column + 1 < col_count {
+                let width = scratch.widths.get(column).copied().unwrap_or(0);
+                let cell_width = display_width(text);
+                let padding = width
+                    .saturating_sub(cell_width)
+                    .saturating_add(COLUMN_PADDING);
+                push_spaces(out, padding);
+            }
+        }
+        finish_line(out, line_start);
+    }
+
+    for &row_id in rows {
+        let cells = doc
+            .get_field(row_id, "cells")
+            .and_then(|id| doc.array(id))
+            .unwrap_or(&[]);
+        let object_id = if need_object {
+            doc.get_field(row_id, "object")
+                .filter(|&id| !doc.is_null(id))
+        } else {
+            None
+        };
+        let line_start = out.len();
+        for (column, entry) in scratch.plan.iter().copied().enumerate() {
+            let cell_width = match entry {
+                ColumnPlan::Table(index) if !(opts.show_kind && target == Some(index)) => {
+                    match cells.get(index).copied() {
+                        Some(cell_id) => match doc.as_str(cell_id) {
+                            Some(s) => {
+                                out.push_str(s);
+                                display_width(s)
+                            }
+                            None => {
+                                scratch.buf.reset();
+                                render_doc_cell_node(doc, cell_id, &mut scratch.buf);
+                                let text = scratch.buf.as_str();
+                                out.push_str(text);
+                                display_width(text)
+                            }
+                        },
+                        None => 0,
+                    }
+                }
+                _ => {
+                    render_doc_cell(doc, entry, target, cells, object_id, opts, &mut scratch.buf);
+                    let text = scratch.buf.as_str();
+                    out.push_str(text);
+                    display_width(text)
+                }
+            };
+            if column + 1 < col_count {
+                let width = scratch.widths.get(column).copied().unwrap_or(0);
+                let padding = width
+                    .saturating_sub(cell_width)
+                    .saturating_add(COLUMN_PADDING);
+                push_spaces(out, padding);
+            }
+        }
+        finish_line(out, line_start);
     }
     Ok(())
 }

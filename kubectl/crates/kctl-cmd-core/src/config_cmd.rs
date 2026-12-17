@@ -147,10 +147,10 @@ fn column_widths(headers: &[&str], rows: &[Vec<String>]) -> Vec<usize> {
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
             let width = cell.chars().count();
-            if let Some(slot) = widths.get_mut(index)
-                && width > *slot
-            {
-                *slot = width;
+            if let Some(slot) = widths.get_mut(index) {
+                if width > *slot {
+                    *slot = width;
+                }
             }
         }
     }
@@ -347,20 +347,20 @@ fn minimize_config(config: &KubeConfig) -> KubeConfig {
         preferences: config.preferences.clone(),
         ..KubeConfig::default()
     };
-    if let Some(context_name) = config.current_context.as_deref()
-        && let Some(context) = config.contexts.get(context_name)
-    {
-        if let Some(cluster) = config.clusters.get(&context.cluster) {
+    if let Some(context_name) = config.current_context.as_deref() {
+        if let Some(context) = config.contexts.get(context_name) {
+            if let Some(cluster) = config.clusters.get(&context.cluster) {
+                minimized
+                    .clusters
+                    .insert(context.cluster.clone(), cluster.clone());
+            }
+            if let Some(user) = config.users.get(&context.user) {
+                minimized.users.insert(context.user.clone(), user.clone());
+            }
             minimized
-                .clusters
-                .insert(context.cluster.clone(), cluster.clone());
+                .contexts
+                .insert(context_name.to_owned(), context.clone());
         }
-        if let Some(user) = config.users.get(&context.user) {
-            minimized.users.insert(context.user.clone(), user.clone());
-        }
-        minimized
-            .contexts
-            .insert(context_name.to_owned(), context.clone());
     }
     minimized
 }

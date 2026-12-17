@@ -51,11 +51,11 @@ fn parse_updates(updates: &[String]) -> Result<Vec<(String, Option<String>)>, Cm
             parsed.push((key.to_owned(), Some(value.to_owned())));
             continue;
         }
-        if let Some(key) = item.strip_suffix('-')
-            && !key.is_empty()
-        {
-            parsed.push((key.to_owned(), None));
-            continue;
+        if let Some(key) = item.strip_suffix('-') {
+            if !key.is_empty() {
+                parsed.push((key.to_owned(), None));
+                continue;
+            }
         }
         return Err(err_cold(
             CmdErrorKind::Usage,
@@ -134,6 +134,7 @@ async fn run_meta_op(
             let options = PatchOptions {
                 patch_type: PatchType::Merge,
                 dry_run: args.dry_run.api_value().map(str::to_owned),
+                accept: Some(MIME_JSON.to_owned()),
                 ..PatchOptions::default()
             };
             let _response = client
@@ -175,13 +176,13 @@ async fn check_conflicts(
         } else {
             doc_annotation(&live, key)
         };
-        if let Some(current) = existing
-            && current != new_value
-        {
-            return Err(err_cold(
-                CmdErrorKind::Conflict,
-                format!("'{key}' already has a value ({current}), and --overwrite is false"),
-            ));
+        if let Some(current) = existing {
+            if current != new_value {
+                return Err(err_cold(
+                    CmdErrorKind::Conflict,
+                    format!("'{key}' already has a value ({current}), and --overwrite is false"),
+                ));
+            }
         }
     }
     Ok(())

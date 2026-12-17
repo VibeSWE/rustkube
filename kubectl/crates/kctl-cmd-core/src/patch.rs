@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use kctl_client::{PatchOptions, PatchType};
 use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
+use kctl_wire::MIME_JSON;
 use kctl_yaml::{YamlLimits, parse_yaml};
 
 use crate::context::CommandContext;
@@ -136,6 +137,7 @@ pub async fn run_patch(
     let options = PatchOptions {
         patch_type: args.patch_type.as_client_patch_type(),
         dry_run: args.dry_run.api_value().map(str::to_owned),
+        accept: Some(MIME_JSON.to_owned()),
         ..PatchOptions::default()
     };
     let _response = client

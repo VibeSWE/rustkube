@@ -25,10 +25,10 @@ impl KubeConfig {
     /// Existing cluster, context, and user names are kept. The first non-empty `current-context`
     /// wins. Preferences adopt the first non-empty colors setting.
     pub fn merge(&mut self, other: Self) {
-        if self.current_context.as_deref().is_none_or(str::is_empty)
-            && let Some(current) = other.current_context.filter(|value| !value.is_empty())
-        {
-            self.current_context = Some(current);
+        if self.current_context.as_deref().is_none_or(str::is_empty) {
+            if let Some(current) = other.current_context.filter(|value| !value.is_empty()) {
+                self.current_context = Some(current);
+            }
         }
         for (name, cluster) in other.clusters {
             self.clusters.entry(name).or_insert(cluster);

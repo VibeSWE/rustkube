@@ -72,10 +72,10 @@ fn format_aligned(headers: &[&str], rows: &[Vec<String>], no_headers: bool) -> S
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
             let width = cell.chars().count();
-            if let Some(slot) = widths.get_mut(index)
-                && width > *slot
-            {
-                *slot = width;
+            if let Some(slot) = widths.get_mut(index) {
+                if width > *slot {
+                    *slot = width;
+                }
             }
         }
     }
@@ -115,10 +115,10 @@ fn select_resources(ctx: &CommandContext, args: &ApiResourcesArgs) -> Vec<ApiRes
         if args.namespaced && !resource.is_namespaced() {
             continue;
         }
-        if let Some(group) = group_filter
-            && resource.group != group
-        {
-            continue;
+        if let Some(group) = group_filter {
+            if resource.group != group {
+                continue;
+            }
         }
         let key = (resource.group.clone(), resource.resource.clone());
         match chosen.get(&key) {

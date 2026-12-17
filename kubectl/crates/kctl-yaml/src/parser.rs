@@ -515,15 +515,15 @@ impl<'a> Parser<'a> {
         line_idx: usize,
         col: usize,
     ) -> Result<NodeId, YamlError> {
-        if let Some(tag) = prelude.tag
-            && tag != expected
-        {
-            return Err(self.err(
-                YamlErrorKind::InvalidTag,
-                line_idx,
-                col,
-                "tag does not match collection node",
-            ));
+        if let Some(tag) = prelude.tag {
+            if tag != expected {
+                return Err(self.err(
+                    YamlErrorKind::InvalidTag,
+                    line_idx,
+                    col,
+                    "tag does not match collection node",
+                ));
+            }
         }
         self.register_anchor(prelude, id, line_idx, col)?;
         Ok(id)

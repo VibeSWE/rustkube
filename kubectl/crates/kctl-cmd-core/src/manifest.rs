@@ -257,23 +257,24 @@ fn flatten_docs(docs: Vec<DynDoc>) -> Result<Vec<DynDoc>, CmdError> {
         if doc.node(root).is_none() || doc.is_null(root) {
             continue;
         }
-        if let Some(kind) = doc_kind(&doc)
-            && kind.ends_with("List")
-            && let Some(items_id) = doc.get_field(root, "items")
-            && let Some(items) = doc.array(items_id)
-        {
-            for &item in items {
-                let mut child = DynDoc::new_null();
-                let id = {
-                    let mut builder = child.builder();
-                    let id = builder.copy_subtree(&doc, item);
-                    builder.set_root(id);
-                    id
-                };
-                let _ = id;
-                out.push(child);
+        if let Some(kind) = doc_kind(&doc) {
+            if kind.ends_with("List") {
+                if let Some(items_id) = doc.get_field(root, "items") {
+                    if let Some(items) = doc.array(items_id) {
+                        for &item in items {
+                            let mut child = DynDoc::new_null();
+                            let id = {
+                                let mut builder = child.builder();
+                                let id = builder.copy_subtree(&doc, item);
+                                builder.set_root(id);
+                                id
+                            };
+                            let _ = id;
+                            out.push(child);
+                        }
+                    }
+                }
             }
-            continue;
         }
         out.push(doc);
     }

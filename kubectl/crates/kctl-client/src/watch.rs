@@ -228,19 +228,21 @@ impl WatchStream {
                 if event.event_type == WatchEventType::Bookmark && event.is_initial_events_end() {
                     self.initial_events_completed = true;
                 }
-                if event.event_type == WatchEventType::Error
-                    && let Ok(status) = decode_watch_status(&event.object, self.format)
-                    && (status.code == 410
-                        || status.reason.eq_ignore_ascii_case("Gone")
-                        || status.reason.eq_ignore_ascii_case("Expired"))
-                {
-                    return Err(ClientError::http_status(
-                        ClientErrorKind::Gone,
-                        410,
-                        Some(status),
-                        None,
-                        "watch expired with 410 Gone".to_owned(),
-                    ));
+                if event.event_type == WatchEventType::Error {
+                    if let Ok(status) = decode_watch_status(&event.object, self.format) {
+                        if status.code == 410
+                            || status.reason.eq_ignore_ascii_case("Gone")
+                            || status.reason.eq_ignore_ascii_case("Expired")
+                        {
+                            return Err(ClientError::http_status(
+                                ClientErrorKind::Gone,
+                                410,
+                                Some(status),
+                                None,
+                                "watch expired with 410 Gone".to_owned(),
+                            ));
+                        }
+                    }
                 }
                 return Ok(Some(event));
             }
@@ -277,10 +279,10 @@ impl WatchStream {
 }
 
 fn object_json_payload(object: &[u8]) -> &[u8] {
-    if object.starts_with(kctl_wire::K8S_MAGIC)
-        && let Ok(envelope) = kctl_wire::decode_k8s_envelope(object)
-    {
-        return envelope.raw;
+    if object.starts_with(kctl_wire::K8S_MAGIC) {
+        if let Ok(envelope) = kctl_wire::decode_k8s_envelope(object) {
+            return envelope.raw;
+        }
     }
     object
 }

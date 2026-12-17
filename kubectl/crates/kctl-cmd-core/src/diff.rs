@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use kctl_client::{GetOptions, KubeClient};
+use kctl_client::{GetOptions, KubeClient, PatchOptions, PatchType};
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_patch::LAST_APPLIED_ANNOTATION;
 use kctl_wire::MIME_JSON;
@@ -10,8 +10,8 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, diff_found_error, err_cold};
 use crate::manifest::{
-    collect_source_docs, doc_namespace, doc_to_yaml_string, namespace_for, require_doc_name,
-    resolve_doc_resource, set_metadata_string,
+    collect_source_docs, doc_namespace, doc_to_json_string, doc_to_yaml_string, namespace_for,
+    require_doc_name, resolve_doc_resource, set_metadata_string,
 };
 
 /// Arguments for the `diff` command.
@@ -76,20 +76,33 @@ pub async fn run_diff(
             doc_namespace(&doc),
         );
         let mut desired = doc;
-        if let Some(ns) = namespace.as_deref()
-            && doc_namespace(&desired) != Some(ns)
-        {
-            desired = set_metadata_string(&desired, "namespace", ns)?;
+        if let Some(ns) = namespace.as_deref() {
+            if doc_namespace(&desired) != Some(ns) {
+                desired = set_metadata_string(&desired, "namespace", ns)?;
+            }
         }
         let live = fetch_live(client, &resource.gvr(), namespace.as_deref(), &name).await?;
-        let live_yaml = match live {
+        let (live_yaml, desired_yaml) = match live {
             Some(live_doc) => {
                 let sanitized = sanitize_live_doc(&live_doc)?;
-                doc_to_yaml_string(&sanitized)?
+                let live_yaml = doc_to_yaml_string(&sanitized)?;
+                if let Some(merged) = dry_run_merged(
+                    client,
+                    &resource.gvr(),
+                    namespace.as_deref(),
+                    &name,
+                    &desired,
+                )
+                .await?
+                {
+                    let sanitized_merged = sanitize_live_doc(&merged)?;
+                    (live_yaml, doc_to_yaml_string(&sanitized_merged)?)
+                } else {
+                    (live_yaml, doc_to_yaml_string(&desired)?)
+                }
             }
-            None => String::new(),
+            None => (String::new(), doc_to_yaml_string(&desired)?),
         };
-        let desired_yaml = doc_to_yaml_string(&desired)?;
         if live_yaml != desired_yaml {
             had_diff = true;
             output.push_str(&unified_diff(&live_yaml, &desired_yaml));
@@ -102,6 +115,53 @@ pub async fn run_diff(
         return Err(diff_found_error());
     }
     Ok(())
+}
+
+async fn dry_run_merged(
+    client: &KubeClient,
+    gvr: &kctl_client::Gvr,
+    namespace: Option<&str>,
+    name: &str,
+    desired: &DynDoc,
+) -> Result<Option<DynDoc>, CmdError> {
+    let body = doc_to_json_string(desired)?;
+    let options = PatchOptions {
+        patch_type: PatchType::Apply,
+        dry_run: Some("All".to_owned()),
+        field_manager: Some("kubectl-diff".to_owned()),
+        force: true,
+        accept: Some(MIME_JSON.to_owned()),
+        ..PatchOptions::default()
+    };
+    let response = match client
+        .patch(gvr, namespace, name, body.as_bytes(), &options)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) if server_side_dry_run_unsupported(&error) => return Ok(None),
+        Err(error) => return Err(CmdError::from(error)),
+    };
+    match response.json_doc() {
+        Ok(doc)
+            if doc
+                .object(doc.root())
+                .is_some_and(|entries| !entries.is_empty()) =>
+        {
+            Ok(Some(doc))
+        }
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
+fn server_side_dry_run_unsupported(error: &kctl_client::ClientError) -> bool {
+    matches!(error.status_code(), Some(400 | 404 | 405 | 406 | 415 | 501))
+        || matches!(
+            error.kind(),
+            kctl_client::ClientErrorKind::BadRequest
+                | kctl_client::ClientErrorKind::NotFound
+                | kctl_client::ClientErrorKind::MethodNotAllowed
+                | kctl_client::ClientErrorKind::NotAcceptable
+        )
 }
 
 async fn fetch_live(
@@ -271,13 +331,13 @@ pub fn unified_diff(old_text: &str, new_text: &str) -> String {
             .saturating_add(context)
             .saturating_add(1)
             .min(edits.len());
-        if let Some(last) = ranges.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            ranges.push((start, end));
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
         }
+        ranges.push((start, end));
     }
     for (start, end) in ranges {
         let old_len = edits

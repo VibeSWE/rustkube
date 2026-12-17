@@ -479,20 +479,21 @@ fn find_complete_marker(args: &[&str]) -> Option<(usize, bool)> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Command<'a>, KctlError> {
-    if let Some((marker_index, no_desc)) = find_complete_marker(args)
-        && let Some(prefix) = args.get(..marker_index)
-        && parse_globals(prefix).is_ok_and(|parsed| parsed.rest.is_empty() && !parsed.help)
-    {
-        let argv: Vec<String> = args
-            .iter()
-            .enumerate()
-            .filter(|&(index, _)| index != marker_index)
-            .map(|(_, token)| (*token).to_owned())
-            .collect();
-        return Ok(Command::Invoke(Invocation::new(InvocationKind::Complete {
-            argv,
-            no_desc,
-        })));
+    if let Some((marker_index, no_desc)) = find_complete_marker(args) {
+        if let Some(prefix) = args.get(..marker_index) {
+            if parse_globals(prefix).is_ok_and(|parsed| parsed.rest.is_empty() && !parsed.help) {
+                let argv: Vec<String> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, _)| index != marker_index)
+                    .map(|(_, token)| (*token).to_owned())
+                    .collect();
+                return Ok(Command::Invoke(Invocation::new(InvocationKind::Complete {
+                    argv,
+                    no_desc,
+                })));
+            }
+        }
     }
 
     let parsed = parse_globals(args)?;
@@ -737,11 +738,11 @@ fn take_dry_run(
         *idx += 1;
         return DryRunMode::parse(value).map_err(KctlError::from);
     }
-    if let Some(&next) = args.get(*idx + 1)
-        && is_dry_run_word(next)
-    {
-        *idx += 2;
-        return DryRunMode::parse(next).map_err(KctlError::from);
+    if let Some(&next) = args.get(*idx + 1) {
+        if is_dry_run_word(next) {
+            *idx += 2;
+            return DryRunMode::parse(next).map_err(KctlError::from);
+        }
     }
     *idx += 1;
     Ok(DryRunMode::Client)
@@ -1058,21 +1059,24 @@ fn parse_patch(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         idx += 1;
     }
     if let Some(&resource) = positionals.first() {
-        if let Some((resource_type, name)) = resource.split_once('/')
-            && !resource_type.is_empty()
-            && !name.is_empty()
-            && positionals.len() == 1
-        {
-            resource_type.clone_into(&mut args.resource);
-            name.clone_into(&mut args.name);
-        } else {
+        let matched = match resource.split_once('/') {
+            Some((resource_type, name))
+                if !resource_type.is_empty() && !name.is_empty() && positionals.len() == 1 =>
+            {
+                resource_type.clone_into(&mut args.resource);
+                name.clone_into(&mut args.name);
+                true
+            }
+            _ => false,
+        };
+        if !matched {
             resource.clone_into(&mut args.resource);
         }
     }
-    if positionals.len() == 2
-        && let Some(&name) = positionals.get(1)
-    {
-        name.clone_into(&mut args.name);
+    if positionals.len() == 2 {
+        if let Some(&name) = positionals.get(1) {
+            name.clone_into(&mut args.name);
+        }
     }
     if positionals.len() > 2 {
         return Err(err_cold(
@@ -1343,13 +1347,15 @@ fn parse_meta(
         idx += 1;
     }
     if let Some((resource, tail)) = positionals.split_first() {
-        if let Some((resource_type, name)) = resource.split_once('/')
-            && !resource_type.is_empty()
-            && !name.is_empty()
-        {
-            resource_type.clone_into(&mut args.resource);
-            args.names.push(name.to_owned());
-        } else {
+        let matched = match resource.split_once('/') {
+            Some((resource_type, name)) if !resource_type.is_empty() && !name.is_empty() => {
+                resource_type.clone_into(&mut args.resource);
+                args.names.push(name.to_owned());
+                true
+            }
+            _ => false,
+        };
+        if !matched {
             (*resource).clone_into(&mut args.resource);
         }
         for &token in tail {
@@ -1638,11 +1644,10 @@ fn parse_type_name(positionals: &[&str], command: &str) -> Result<(String, Strin
         ));
     };
     if positionals.len() == 1 {
-        if let Some((resource, name)) = first.split_once('/')
-            && !resource.is_empty()
-            && !name.is_empty()
-        {
-            return Ok((resource.to_owned(), name.to_owned()));
+        if let Some((resource, name)) = first.split_once('/') {
+            if !resource.is_empty() && !name.is_empty() {
+                return Ok((resource.to_owned(), name.to_owned()));
+            }
         }
         return Err(err_cold(
             2,
@@ -1680,16 +1685,15 @@ fn parse_type_name_prefix(
             format!("{command} requires a resource type and object name"),
         ));
     };
-    if let Some((resource, name)) = first.split_once('/')
-        && !resource.is_empty()
-        && !name.is_empty()
-    {
-        let tail = positionals
-            .iter()
-            .skip(1)
-            .map(|token| (*token).to_owned())
-            .collect();
-        return Ok((resource.to_owned(), name.to_owned(), tail));
+    if let Some((resource, name)) = first.split_once('/') {
+        if !resource.is_empty() && !name.is_empty() {
+            let tail = positionals
+                .iter()
+                .skip(1)
+                .map(|token| (*token).to_owned())
+                .collect();
+            return Ok((resource.to_owned(), name.to_owned(), tail));
+        }
     }
     let Some(&name) = positionals.get(1) else {
         return Err(err_cold(
@@ -2164,6 +2168,11 @@ fn parse_run(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             args.env.push(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--labels").or_else(|| match_short_value(arg, "-l")) {
+            let value = take_value(rest, &mut idx, inline, "--labels")?;
+            args.labels.push(value.to_owned());
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--restart") {
             let value = take_value(rest, &mut idx, inline, "--restart")?;
             args.restart = Some(value.to_owned());
@@ -2599,10 +2608,10 @@ fn parse_taint(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         idx += 1;
     }
     let mut cursor = 0usize;
-    if let Some(&first) = positionals.first()
-        && matches!(first, "node" | "nodes")
-    {
-        cursor = 1;
+    if let Some(&first) = positionals.first() {
+        if matches!(first, "node" | "nodes") {
+            cursor = 1;
+        }
     }
     let Some(&node) = positionals.get(cursor) else {
         return Err(err_cold(2, "taint requires a node name"));

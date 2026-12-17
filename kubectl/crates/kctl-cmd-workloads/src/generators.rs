@@ -4,6 +4,7 @@ use kctl_client::{CreateOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{DryRunMode, resolve_resource_token};
+use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, field_str, get_json, j_doc, node_j, object_namespace,
@@ -96,6 +97,8 @@ pub struct RunArgs {
     pub port: Option<i64>,
     /// Environment entries (`KEY=VALUE`).
     pub env: Vec<String>,
+    /// Label entries (`KEY=VALUE`, comma-separated or repeated).
+    pub labels: Vec<String>,
     /// Restart policy (`Always`, `Never`, or `OnFailure`).
     pub restart: Option<String>,
     /// Dry-run execution mode.
@@ -186,10 +189,10 @@ fn parse_selector_entries(selector: &str) -> Result<Vec<(String, J)>, CmdError> 
         if item.is_empty() {
             continue;
         }
-        if let Some(key) = item.strip_suffix('-')
-            && !key.is_empty()
-            && !key.contains('=')
-        {
+        let key = item
+            .strip_suffix('-')
+            .filter(|key| !key.is_empty() && !key.contains('='));
+        if let Some(key) = key {
             entries.push((key.trim().to_owned(), J::Null));
         } else if let Some((key, value)) = item.split_once('=') {
             let key = key.trim();
@@ -303,10 +306,10 @@ pub async fn run_set(
             let mut env_patch = Vec::new();
             for raw in entries {
                 let item = raw.trim();
-                if let Some(key) = item.strip_suffix('-')
-                    && !key.is_empty()
-                    && !key.contains('=')
-                {
+                let delete_key = item
+                    .strip_suffix('-')
+                    .filter(|key| !key.is_empty() && !key.contains('='));
+                if let Some(key) = delete_key {
                     env_patch.push(J::obj(vec![
                         ("name", J::s(key)),
                         ("$patch", J::s("delete")),
@@ -611,10 +614,43 @@ pub async fn run_expose(
             &service_resource.gvr(),
             namespace.as_deref(),
             &body,
-            &CreateOptions::default(),
+            &CreateOptions {
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            },
         )
         .await?;
     write_line(out, &format!("service/{service_name} exposed"))
+}
+
+fn run_label_pairs(args: &RunArgs) -> Result<Vec<(String, J)>, CmdError> {
+    let mut label_pairs: Vec<(String, J)> = vec![("run".to_owned(), J::s(args.name.trim()))];
+    for raw in &args.labels {
+        for part in raw.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = item.split_once('=') else {
+                return Err(usage_error(format!(
+                    "invalid label `{raw}`: expected KEY=VALUE"
+                )));
+            };
+            let key = key.trim();
+            if key.is_empty() {
+                return Err(usage_error(format!("invalid label `{raw}`: empty key")));
+            }
+            if let Some(existing) = label_pairs
+                .iter_mut()
+                .find(|(existing, _)| existing.as_str() == key)
+            {
+                existing.1 = J::s(value.trim());
+            } else {
+                label_pairs.push((key.to_owned(), J::s(value.trim())));
+            }
+        }
+    }
+    Ok(label_pairs)
 }
 
 /// Executes `run` by creating a Pod.
@@ -685,13 +721,11 @@ pub async fn run_run(
         ));
     }
     let namespace = ctx.effective_namespace(args.namespace.as_deref());
+    let label_pairs = run_label_pairs(args)?;
     let metadata = vec![
         ("name".to_owned(), J::s(args.name.trim())),
         ("namespace".to_owned(), J::s(namespace.as_str())),
-        (
-            "labels".to_owned(),
-            J::obj(vec![("run", J::s(args.name.trim()))]),
-        ),
+        ("labels".to_owned(), J::obj_s(label_pairs)),
     ];
     let pod = J::obj(vec![
         ("apiVersion", J::s("v1")),
@@ -710,6 +744,7 @@ pub async fn run_run(
     if args.dry_run != DryRunMode::Client {
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
+            accept: Some(MIME_JSON.to_owned()),
             ..CreateOptions::default()
         };
         client

@@ -4,6 +4,7 @@ use kctl_client::{CreateOptions, Gvr, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::DryRunMode;
+use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, field, get_json, j_doc, node_j, patch_object, path_bool,
@@ -127,7 +128,15 @@ pub async fn run_auth_can_i(
         )
     };
     let response = client
-        .create(&gvr, None, &body, &CreateOptions::default())
+        .create(
+            &gvr,
+            None,
+            &body,
+            &CreateOptions {
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            },
+        )
         .await?;
     let doc = response.json_doc()?;
     let allowed = path_bool(&doc, &["status", "allowed"]).unwrap_or(false);
@@ -178,7 +187,10 @@ async fn auth_list(
             &Gvr::new("authorization.k8s.io", "v1", "selfsubjectrulesreviews"),
             None,
             &body,
-            &CreateOptions::default(),
+            &CreateOptions {
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            },
         )
         .await?;
     let doc = response.json_doc()?;
@@ -260,7 +272,10 @@ pub async fn run_auth_whoami(
             &Gvr::new("authentication.k8s.io", "v1", "selfsubjectreviews"),
             None,
             &body,
-            &CreateOptions::default(),
+            &CreateOptions {
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            },
         )
         .await?;
     let doc = response.json_doc()?;

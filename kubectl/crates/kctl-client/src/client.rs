@@ -173,6 +173,8 @@ pub struct CreateOptions {
     pub pretty: bool,
     /// Override request `Content-Type`.
     pub content_type: Option<String>,
+    /// Override the `Accept` header.
+    pub accept: Option<String>,
     /// Additional raw query parameters.
     pub extra_query: Vec<(String, String)>,
 }
@@ -190,6 +192,8 @@ pub struct UpdateOptions {
     pub pretty: bool,
     /// Override request `Content-Type`.
     pub content_type: Option<String>,
+    /// Override the `Accept` header.
+    pub accept: Option<String>,
     /// Additional raw query parameters.
     pub extra_query: Vec<(String, String)>,
 }
@@ -209,6 +213,8 @@ pub struct PatchOptions {
     pub force: bool,
     /// Request pretty-printed JSON.
     pub pretty: bool,
+    /// Override the `Accept` header.
+    pub accept: Option<String>,
     /// Additional raw query parameters.
     pub extra_query: Vec<(String, String)>,
 }
@@ -226,6 +232,8 @@ pub struct DeleteOptions {
     pub field_validation: Option<String>,
     /// Request pretty-printed JSON.
     pub pretty: bool,
+    /// Override the `Accept` header.
+    pub accept: Option<String>,
     /// Additional raw query parameters.
     pub extra_query: Vec<(String, String)>,
 }
@@ -253,6 +261,8 @@ pub struct DeleteCollectionOptions {
     pub field_validation: Option<String>,
     /// Request pretty-printed JSON.
     pub pretty: bool,
+    /// Override the `Accept` header.
+    pub accept: Option<String>,
     /// Additional raw query parameters.
     pub extra_query: Vec<(String, String)>,
 }
@@ -417,15 +427,16 @@ impl KubeClient {
             .build::<_, Full<Bytes>>(connector);
         let exec_cluster = cluster_from_resolved(&config);
         let mut exec_auth = ExecAuth::new();
-        if let Some(exec) = &config.exec
-            && config.token.is_none()
-            && config
-                .exec_credential
-                .as_ref()
-                .and_then(|credential| credential.token.as_ref())
-                .is_none()
-        {
-            let _ = exec_auth.credential(exec, Some(&exec_cluster))?;
+        if let Some(exec) = &config.exec {
+            if config.token.is_none()
+                && config
+                    .exec_credential
+                    .as_ref()
+                    .and_then(|credential| credential.token.as_ref())
+                    .is_none()
+            {
+                let _ = exec_auth.credential(exec, Some(&exec_cluster))?;
+            }
         }
         Ok(Self {
             inner: Arc::new(ClientInner {
@@ -652,7 +663,7 @@ impl KubeClient {
                     .clone()
                     .unwrap_or_else(|| MIME_JSON.to_owned()),
             ),
-            accept: Some(self.select_accept(None, false)),
+            accept: Some(self.select_accept(opts.accept.as_deref(), false)),
             if_none_match: None,
             allow_gzip: true,
             allow_406_fallback: true,
@@ -694,7 +705,7 @@ impl KubeClient {
                     .clone()
                     .unwrap_or_else(|| MIME_JSON.to_owned()),
             ),
-            accept: Some(self.select_accept(None, false)),
+            accept: Some(self.select_accept(opts.accept.as_deref(), false)),
             if_none_match: None,
             allow_gzip: true,
             allow_406_fallback: true,
@@ -735,7 +746,7 @@ impl KubeClient {
             path_and_query: url::join_path_query(&path, &url::encode_query(&pairs)),
             body: Some(Bytes::copy_from_slice(body)),
             content_type: Some(opts.patch_type.content_type().to_owned()),
-            accept: Some(self.select_accept(None, false)),
+            accept: Some(self.select_accept(opts.accept.as_deref(), false)),
             if_none_match: None,
             allow_gzip: true,
             allow_406_fallback: true,
@@ -779,7 +790,7 @@ impl KubeClient {
             path_and_query: url::join_path_query(&path, &url::encode_query(&pairs)),
             body: None,
             content_type: None,
-            accept: Some(self.select_accept(None, false)),
+            accept: Some(self.select_accept(opts.accept.as_deref(), false)),
             if_none_match: None,
             allow_gzip: true,
             allow_406_fallback: true,
@@ -833,7 +844,7 @@ impl KubeClient {
             path_and_query: url::join_path_query(&path, &url::encode_query(&pairs)),
             body: None,
             content_type: None,
-            accept: Some(self.select_accept(None, false)),
+            accept: Some(self.select_accept(opts.accept.as_deref(), false)),
             if_none_match: None,
             allow_gzip: true,
             allow_406_fallback: true,
@@ -900,10 +911,10 @@ impl KubeClient {
     }
 
     fn select_accept(&self, explicit: Option<&str>, as_table: bool) -> String {
-        if let Some(value) = explicit
-            && !value.trim().is_empty()
-        {
-            return value.to_owned();
+        if let Some(value) = explicit {
+            if !value.trim().is_empty() {
+                return value.to_owned();
+            }
         }
         if as_table {
             return ACCEPT_TABLE_OR_JSON.to_owned();
@@ -928,12 +939,14 @@ impl KubeClient {
             };
             if let Some(exec_token) = credential.token {
                 token = Some(exec_token);
-            } else if token.is_none()
-                && let Some(pre) = &self.inner.config.exec_credential
-                && let Some(exec_token) = &pre.token
-                && !exec_token.is_empty()
-            {
-                token = Some(exec_token.clone());
+            } else if token.is_none() {
+                if let Some(pre) = &self.inner.config.exec_credential {
+                    if let Some(exec_token) = &pre.token {
+                        if !exec_token.is_empty() {
+                            token = Some(exec_token.clone());
+                        }
+                    }
+                }
             }
         }
         let mut headers: Vec<(&'static str, HeaderValue)> = Vec::new();
@@ -948,18 +961,18 @@ impl KubeClient {
         } else if let (Some(username), Some(password)) = (
             self.inner.config.username.as_deref(),
             self.inner.config.password.as_ref(),
-        ) && !username.is_empty()
-            && !password.is_empty()
-        {
-            let raw_password = password.expose_secret();
-            let credentials = format!("{username}:{raw_password}");
-            let encoded = encode_base64(credentials.as_bytes());
-            let basic = format!("Basic {encoded}");
-            headers.push(("authorization", header_value(&basic, "authorization")?));
-            if !raw_password.is_empty() {
-                secrets.push(raw_password.to_owned());
+        ) {
+            if !username.is_empty() && !password.is_empty() {
+                let raw_password = password.expose_secret();
+                let credentials = format!("{username}:{raw_password}");
+                let encoded = encode_base64(credentials.as_bytes());
+                let basic = format!("Basic {encoded}");
+                headers.push(("authorization", header_value(&basic, "authorization")?));
+                if !raw_password.is_empty() {
+                    secrets.push(raw_password.to_owned());
+                }
+                secrets.push(encoded);
             }
-            secrets.push(encoded);
         }
         if let Some(user) = self
             .inner
@@ -987,13 +1000,14 @@ impl KubeClient {
                 ));
             }
         }
-        if let Some(proxy) = self.inner.config.proxy_url.as_deref()
-            && let Ok(proxy_url) = kctl_kubeconfig::ProxyUrl::from_url(proxy)
-            && let Some(password) = &proxy_url.password
-        {
-            let raw = password.expose_secret();
-            if !raw.is_empty() {
-                secrets.push(raw.to_owned());
+        if let Some(proxy) = self.inner.config.proxy_url.as_deref() {
+            if let Ok(proxy_url) = kctl_kubeconfig::ProxyUrl::from_url(proxy) {
+                if let Some(password) = &proxy_url.password {
+                    let raw = password.expose_secret();
+                    if !raw.is_empty() {
+                        secrets.push(raw.to_owned());
+                    }
+                }
             }
         }
         Ok(AuthSnapshot { headers, secrets })
@@ -1267,9 +1281,10 @@ fn detect_response_format(headers: &HeaderMap, body: &[u8]) -> WireFormat {
     if let Some(content_type) = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        && let Ok(format) = select_response_format(content_type)
     {
-        return format;
+        if let Ok(format) = select_response_format(content_type) {
+            return format;
+        }
     }
     if body.starts_with(K8S_MAGIC) {
         WireFormat::Protobuf

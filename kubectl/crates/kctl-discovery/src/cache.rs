@@ -19,6 +19,7 @@ pub const CACHE_MAGIC: &[u8; 4] = b"KDSC";
 /// Current binary discovery cache format version.
 pub const CACHE_VERSION: u8 = 1;
 
+#[allow(dead_code)] // Used in compile-time layout guard below (Rust 1.87 MSRV).
 const HEADER_LEN: usize = 4 + 1 + 4 + 4;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

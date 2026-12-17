@@ -647,16 +647,16 @@ impl StdinStream {
                         }
                     }
                 }
-                if let Ok(mut guard) = thread_waker.lock()
-                    && let Some(waker) = guard.take()
-                {
-                    waker.wake();
+                if let Ok(mut guard) = thread_waker.lock() {
+                    if let Some(waker) = guard.take() {
+                        waker.wake();
+                    }
                 }
             }
-            if let Ok(mut guard) = thread_waker.lock()
-                && let Some(waker) = guard.take()
-            {
-                waker.wake();
+            if let Ok(mut guard) = thread_waker.lock() {
+                if let Some(waker) = guard.take() {
+                    waker.wake();
+                }
             }
         }));
         Self {

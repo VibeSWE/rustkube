@@ -293,5 +293,161 @@ class RunCommandTest(unittest.TestCase):
             self.assertEqual(failing, [], proc.stdout + proc.stderr)
 
 
+def write_kubeconfig(path: Path, server_url: str) -> None:
+    path.write_text(
+        "apiVersion: v1\n"
+        "kind: Config\n"
+        "current-context: live-test\n"
+        "clusters:\n"
+        "- name: live-test\n"
+        "  cluster:\n"
+        f"    server: {server_url}\n"
+        "contexts:\n"
+        "- name: live-test\n"
+        "  context:\n"
+        "    cluster: live-test\n"
+        "    user: live-test\n"
+        "    namespace: default\n"
+        "users:\n"
+        "- name: live-test\n"
+        "  user:\n"
+        "    token: conformance-token\n",
+        encoding="utf-8",
+    )
+
+
+class LiveE2ETest(unittest.TestCase):
+    def test_write_junit_xml_round_trips_through_ingest_parser(self) -> None:
+        report = {
+            "schema_version": 1,
+            "suite": "kctl-live-e2e",
+            "summary": ratchet.summarize_report([
+                {"id": "live-e2e/protobuf/ok", "status": "pass"},
+                {"id": "live-e2e/protobuf/bad", "status": "fail"},
+                {"id": "live-e2e/json/skip", "status": "skipped"},
+            ]),
+            "tests": [
+                {"id": "live-e2e/protobuf/ok", "status": "pass", "duration_ms": 1.5},
+                {"id": "live-e2e/protobuf/bad", "status": "fail", "duration_ms": 2.0,
+                 "message": "boom\nsecond line"},
+                {"id": "live-e2e/json/skip", "status": "skipped", "duration_ms": 0.5,
+                 "message": "not applicable"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            junit = Path(raw_tmp) / "live.xml"
+            ratchet.write_junit_xml(report, junit)
+            parsed = ratchet.parse_junit_xml(junit)
+            by_id = {entry["id"]: entry for entry in parsed["tests"]}
+            self.assertEqual(by_id["live-e2e/protobuf/ok"]["status"], "pass")
+            self.assertEqual(by_id["live-e2e/protobuf/bad"]["status"], "fail")
+            self.assertIn("boom", by_id["live-e2e/protobuf/bad"]["message"])
+            self.assertEqual(by_id["live-e2e/json/skip"]["status"], "skipped")
+
+    def test_live_e2e_against_mock_apiserver_both_wire_modes(self) -> None:
+        if not (REAL_KCTL.is_file() and os.access(REAL_KCTL, os.X_OK)):
+            self.skipTest(f"compiled kctl binary not present at {REAL_KCTL}")
+        server = ratchet.MockServer()
+        server.start()
+        try:
+            with tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                kubeconfig = tmp / "kubeconfig.yaml"
+                write_kubeconfig(kubeconfig, server.base_url)
+                go_kubectl = Path(ratchet.DEFAULT_GO_KUBECTL)
+                if not (go_kubectl.is_file() and os.access(go_kubectl, os.X_OK)):
+                    go_kubectl = tmp / "go-kubectl-fallback"
+                    go_kubectl.write_text(
+                        f'#!/bin/sh\nexec "{REAL_KCTL}" "$@"\n', encoding="utf-8"
+                    )
+                    go_kubectl.chmod(0o755)
+                junit = tmp / "live-junit.xml"
+                report_path = tmp / "live-report.json"
+                proc = run_cli(
+                    "live-e2e",
+                    "--kctl", str(REAL_KCTL),
+                    "--kubeconfig", str(kubeconfig),
+                    "--namespace-prefix", "kctl-e2e-test",
+                    "--go-kubectl", str(go_kubectl),
+                    "--junit-out", str(junit),
+                    "--report", str(report_path),
+                    timeout=240.0,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                ratchet.validate_report(report, str(report_path))
+                self.assertEqual(report["suite"], "kctl-live-e2e")
+                self.assertEqual(report["wire_modes"], ["protobuf", "json"])
+                self.assertEqual(report["summary"]["fail"], 0)
+                self.assertEqual(report["summary"]["skipped"], 0)
+                catalog = [name for name, _ in ratchet.live_e2e_catalog()]
+                expected_ids = sorted(
+                    f"live-e2e/{wire}/{name}"
+                    for wire in ("protobuf", "json")
+                    for name in catalog
+                )
+                self.assertEqual(sorted(t["id"] for t in report["tests"]), expected_ids)
+                self.assertTrue(junit.is_file())
+                self.assertGreater(junit.stat().st_size, 0)
+                # JUnit output feeds directly into ingest-junit / check.
+                parsed = ratchet.parse_junit_xml(junit)
+                self.assertEqual(parsed["summary"]["fail"], 0)
+                self.assertEqual(parsed["summary"]["skipped"], 0)
+                self.assertEqual(parsed["summary"]["total"], len(expected_ids))
+                ledger_copy = tmp / "ledger.toml"
+                live_id = "live-e2e/protobuf/version"
+                write_ledger(ledger_copy, [(live_id, "pending")])
+                ingest = run_cli(
+                    "ingest-junit", "--junit", str(junit), "--ledger", str(ledger_copy),
+                    "--promote",
+                )
+                self.assertEqual(ingest.returncode, 0, ingest.stderr + ingest.stdout)
+                promoted = tomllib.loads(ledger_copy.read_text(encoding="utf-8"))
+                self.assertEqual(promoted["tests"][0]["status"], "pass")
+                # Default pass negotiates protobuf; JSON pass never Offer protobuf.
+                by_id = {t["id"]: t for t in report["tests"]}
+                pb_ns = by_id["live-e2e/protobuf/version"]["namespace"]
+                js_ns = by_id["live-e2e/json/version"]["namespace"]
+                self.assertNotEqual(pb_ns, js_ns)
+                headers = list(server.state.request_headers)
+                pb_accepts = [
+                    accept for _, path, accept in headers
+                    if f"/namespaces/{pb_ns}" in path
+                ]
+                js_accepts = [
+                    accept for _, path, accept in headers
+                    if f"/namespaces/{js_ns}" in path
+                ]
+                self.assertTrue(pb_accepts and js_accepts)
+                self.assertTrue(
+                    any("application/vnd.kubernetes.protobuf" in accept for accept in pb_accepts),
+                    f"default wire mode did not negotiate protobuf: {pb_accepts[:5]!r}",
+                )
+                self.assertFalse(
+                    any("kubernetes.protobuf" in accept for accept in js_accepts),
+                    f"JSON wire mode leaked protobuf Accept: {js_accepts[:5]!r}",
+                )
+                # Temporary namespaces were deleted cleanly.
+                with server.state.lock:
+                    remaining = [
+                        (obj.get("metadata") or {}).get("name", "")
+                        for obj in server.state.matching("", "v1", "namespaces", None)
+                    ]
+                self.assertFalse(
+                    [name for name in remaining if name.startswith("kctl-e2e-test-")],
+                    f"live-e2e left namespaces behind: {remaining}",
+                )
+        finally:
+            server.stop()
+
+    def test_live_e2e_requires_existing_kubeconfig(self) -> None:
+        proc = run_cli(
+            "live-e2e", "--kctl", sys.executable,
+            "--kubeconfig", "/nonexistent/kubeconfig",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("kubeconfig not found", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,7 @@ use kctl_client::{
 };
 use kctl_dyndoc::ScratchBuf;
 use kctl_kubeconfig::{SecretString, encode_base64};
-use kctl_wire::{K8S_MAGIC, ProtoWriter, encode_k8s_envelope};
+use kctl_wire::{K8S_MAGIC, MIME_JSON, ProtoWriter, encode_k8s_envelope};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
@@ -311,6 +311,42 @@ fn url_and_query_construction_is_rfc3986_exact() {
         join_path_query("/api/v1/pods", "limit=2"),
         "/api/v1/pods?limit=2"
     );
+}
+
+#[tokio::test]
+async fn create_options_accept_override_sends_json_accept_header() {
+    let server = TestServer::start(|req| {
+        if req.method.as_str() == "POST" {
+            return MockResponse::json(
+                201,
+                "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"cm-json\"}}",
+            );
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let client = test_client(&server.base_url);
+    let configmaps = Gvr::core("configmaps");
+    let created = client
+        .create(
+            &configmaps,
+            Some("demo"),
+            br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-json"}}"#,
+            &CreateOptions {
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            },
+        )
+        .await
+        .expect("create with JSON accept");
+    assert_eq!(created.status_code(), 201);
+    assert_eq!(created.format, WireFormat::Json);
+    let request = server
+        .requests_matching("POST", "/api/v1/namespaces/demo/configmaps")
+        .into_iter()
+        .next()
+        .expect("create request");
+    assert_eq!(request.header("accept"), Some("application/json"));
 }
 
 #[tokio::test]

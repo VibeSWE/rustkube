@@ -8,10 +8,10 @@
       ],
       "exit_code": 0,
       "iterations": 15,
-      "min_ms": 66.196,
-      "p50_ms": 81.847,
-      "p95_ms": 95.132,
-      "peak_rss_kib": 145580,
+      "min_ms": 55.311,
+      "p50_ms": 63.36,
+      "p95_ms": 68.191,
+      "peak_rss_kib": 144448,
       "supported": true
     },
     "cold_help": {
@@ -21,10 +21,10 @@
       ],
       "exit_code": 0,
       "iterations": 15,
-      "min_ms": 62.597,
-      "p50_ms": 85.065,
-      "p95_ms": 92.681,
-      "peak_rss_kib": 145192,
+      "min_ms": 53.815,
+      "p50_ms": 61.18,
+      "p95_ms": 80.227,
+      "peak_rss_kib": 144660,
       "supported": true
     },
     "cold_version_client": {
@@ -35,10 +35,10 @@
       ],
       "exit_code": 0,
       "iterations": 15,
-      "min_ms": 60.757,
-      "p50_ms": 78.461,
-      "p95_ms": 96.095,
-      "peak_rss_kib": 144756,
+      "min_ms": 53.945,
+      "p50_ms": 58.241,
+      "p95_ms": 76.118,
+      "peak_rss_kib": 144716,
       "supported": true
     },
     "kustomize_build": {
@@ -49,10 +49,54 @@
       ],
       "exit_code": 0,
       "iterations": 15,
-      "min_ms": 134.56,
-      "p50_ms": 156.284,
-      "p95_ms": 173.727,
-      "peak_rss_kib": 181256,
+      "min_ms": 107.747,
+      "p50_ms": 118.288,
+      "p95_ms": 143.87,
+      "peak_rss_kib": 179760,
+      "supported": true
+    },
+    "list_10k_jsonpath": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "--kubeconfig",
+        "<temp-kubeconfig>",
+        "--cache-dir",
+        "<temp-cache-dir>",
+        "get",
+        "pods",
+        "-A",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}{\"\\t\"}{.status.phase}{\"\\n\"}{end}",
+        "--request-timeout=30s"
+      ],
+      "exit_code": 0,
+      "iterations": 5,
+      "min_ms": 942.393,
+      "p50_ms": 959.11,
+      "p95_ms": 1107.62,
+      "peak_rss_kib": 315136,
+      "supported": true
+    },
+    "list_10k_wide": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "--kubeconfig",
+        "<temp-kubeconfig>",
+        "--cache-dir",
+        "<temp-cache-dir>",
+        "get",
+        "pods",
+        "-A",
+        "-o",
+        "wide",
+        "--request-timeout=30s"
+      ],
+      "exit_code": 0,
+      "iterations": 5,
+      "min_ms": 244.399,
+      "p50_ms": 253.409,
+      "p95_ms": 259.142,
+      "peak_rss_kib": 199268,
       "supported": true
     }
   },
@@ -64,5 +108,5 @@
   },
   "host": "ajs-mini-pc-02",
   "schema_version": 1,
-  "timestamp_utc": "2026-12-17T13:15:50Z"
+  "timestamp_utc": "2026-12-17T17:27:49Z"
 }

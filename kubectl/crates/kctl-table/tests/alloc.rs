@@ -3,10 +3,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kctl_dyndoc::ScratchBuf;
+use kctl_dyndoc::{ParseLimits, ScratchBuf, parse_json};
 use kctl_table::{
     TableFormatOptions, TableScratch, format_duration_human, format_quantity, format_table,
-    parse_quantity,
+    format_table_doc, parse_quantity,
 };
 use kctl_wire::{
     ObjectMeta, PartialObjectMetadata, Table, TableCell, TableColumnDefinition, TableObject,
@@ -134,13 +134,46 @@ fn warmed_format_and_quantity_paths_are_zero_alloc() {
     let fractional = parse_quantity("1500m").expect("parse fractional quantity");
     let binary = parse_quantity("1.5Gi").expect("parse binary quantity");
 
+    let doc_json = br#"{
+        "apiVersion": "meta.k8s.io/v1",
+        "kind": "Table",
+        "columnDefinitions": [
+            {"name": "Name", "type": "string", "format": "name", "priority": 0},
+            {"name": "Ready", "type": "string", "format": "", "priority": 0},
+            {"name": "Status", "type": "string", "format": "", "priority": 0},
+            {"name": "Restarts", "type": "integer", "format": "", "priority": 0},
+            {"name": "Age", "type": "string", "format": "", "priority": 0},
+            {"name": "Node", "type": "string", "format": "", "priority": 1}
+        ],
+        "rows": [
+            {
+                "cells": ["web-0", "1/1", "Running", 0, 1.5, "node-1"],
+                "object": {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web-0", "namespace": "default", "labels": {"app": "web", "tier": "frontend"}}}
+            },
+            {
+                "cells": ["web-1", "0/1", "Pending", false, "2d", "node-2"]
+            }
+        ]
+    }"#;
+    let table_doc = parse_json(doc_json, ParseLimits::default()).expect("parse table doc");
+
     let mut scratch = TableScratch::new();
     let mut out = ScratchBuf::with_capacity(1024);
+    let mut expected = ScratchBuf::with_capacity(1024);
 
     // Warm up capacities for table planning, widths, label ordering, and output.
-    format_table(&table, wide, &mut scratch, &mut out).expect("warm wide table");
+    format_table(&table, wide, &mut scratch, &mut expected).expect("warm wide table");
+    format_table_doc(&table_doc, wide, &mut scratch, &mut out).expect("warm wide doc table");
+    assert_eq!(
+        out.as_str(),
+        expected.as_str(),
+        "format_table_doc must match format_table byte-for-byte"
+    );
     out.reset();
     format_table(&table, standard, &mut scratch, &mut out).expect("warm standard table");
+    out.reset();
+    format_table_doc(&table_doc, standard, &mut scratch, &mut out)
+        .expect("warm standard doc table");
     out.reset();
     format_duration_human(65_664_000, &mut out);
     out.reset();
@@ -152,7 +185,12 @@ fn warmed_format_and_quantity_paths_are_zero_alloc() {
         out.reset();
         format_table(&table, wide, &mut scratch, &mut out).expect("steady wide table");
         out.reset();
+        format_table_doc(&table_doc, wide, &mut scratch, &mut out).expect("steady wide doc table");
+        out.reset();
         format_table(&table, standard, &mut scratch, &mut out).expect("steady standard table");
+        out.reset();
+        format_table_doc(&table_doc, standard, &mut scratch, &mut out)
+            .expect("steady standard doc table");
         out.reset();
         format_duration_human(3_564_000, &mut out);
         out.reset();

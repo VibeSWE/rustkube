@@ -117,10 +117,10 @@ fn prepare_docs(
             doc_namespace(&doc),
         );
         let mut desired = doc;
-        if let Some(ns) = namespace.as_deref()
-            && doc_namespace(&desired) != Some(ns)
-        {
-            desired = set_metadata_string(&desired, "namespace", ns)?;
+        if let Some(ns) = namespace.as_deref() {
+            if doc_namespace(&desired) != Some(ns) {
+                desired = set_metadata_string(&desired, "namespace", ns)?;
+            }
         }
         prepared.push(Prepared {
             resource,
@@ -184,6 +184,7 @@ async fn run_server_side_apply(
             field_manager: Some(field_manager),
             force: args.force_conflicts,
             dry_run: args.dry_run.api_value().map(str::to_owned),
+            accept: Some(MIME_JSON.to_owned()),
             ..PatchOptions::default()
         };
         let batch_options = ApplyBatchOptions {
@@ -240,6 +241,7 @@ async fn run_client_side_apply(
                 let opts = CreateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     field_manager: Some(field_manager.clone()),
+                    accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
                 };
                 let _response = client
@@ -282,6 +284,7 @@ async fn run_client_side_apply(
                     patch_type: PatchType::StrategicMerge,
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     field_manager: Some(field_manager.clone()),
+                    accept: Some(MIME_JSON.to_owned()),
                     ..PatchOptions::default()
                 };
                 let _response = client
