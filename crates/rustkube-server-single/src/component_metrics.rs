@@ -158,44 +158,50 @@ where
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct ComponentMetricsContext<'a, S: ControlPlaneStore> {
+    pub(crate) pki: &'a ClusterPki,
+    pub(crate) extra_client_cas: &'a [Vec<u8>],
+    pub(crate) pipeline: &'a Arc<ApiPipeline<S>>,
+    pub(crate) authn: &'a Arc<dyn rk_apiserver::Authenticator>,
+    pub(crate) authz: &'a Arc<dyn rk_apiserver::Authorizer>,
+    pub(crate) audit: &'a Arc<AuditSink>,
+    pub(crate) rbac_authoritative: &'a Arc<AtomicBool>,
+    pub(crate) rbac_syncer_healthy: &'a Arc<AtomicBool>,
+    pub(crate) admission_syncer_healthy: &'a Arc<AtomicBool>,
+    pub(crate) storage_snapshot: &'a StorageSnapshotSlot,
+}
+
 pub(crate) async fn serve_component_listeners<S>(
+    ctx: &ComponentMetricsContext<'_, S>,
     controller_manager_listener: Option<ComponentListener>,
     scheduler_listener: Option<ComponentListener>,
-    pki: &ClusterPki,
-    extra_client_cas: &[Vec<u8>],
-    pipeline: &Arc<ApiPipeline<S>>,
-    authn: &Arc<dyn rk_apiserver::Authenticator>,
-    authz: &Arc<dyn rk_apiserver::Authorizer>,
-    audit: &Arc<AuditSink>,
-    rbac_authoritative: &Arc<AtomicBool>,
-    rbac_syncer_healthy: &Arc<AtomicBool>,
-    admission_syncer_healthy: &Arc<AtomicBool>,
     ha_store: Option<Arc<HaRaftStore>>,
     rbac_fresh: Option<Arc<RbacFreshness>>,
     startup_status: Option<Arc<StartupStatus>>,
-    metrics_snapshot: Option<MetricsSnapshotProvider>,
 ) -> Result<(Option<HttpsHandle>, Option<HttpsHandle>), ServerError>
 where
     S: ControlPlaneStore,
     S::Watch: 'static,
 {
-    let tls = || pki.tls_config_with_extra_client_cas(extra_client_cas);
+    let tls = || {
+        ctx.pki
+            .tls_config_with_extra_client_cas(ctx.extra_client_cas)
+    };
     let controller_manager_https = match controller_manager_listener {
         Some(listener) => Some(serve_component_metrics_listener(
             listener,
             tls(),
-            Arc::clone(pipeline),
-            Arc::clone(authn),
-            Arc::clone(authz),
-            Arc::clone(audit),
-            Arc::clone(rbac_authoritative),
-            Arc::clone(rbac_syncer_healthy),
-            Arc::clone(admission_syncer_healthy),
+            Arc::clone(ctx.pipeline),
+            Arc::clone(ctx.authn),
+            Arc::clone(ctx.authz),
+            Arc::clone(ctx.audit),
+            Arc::clone(ctx.rbac_authoritative),
+            Arc::clone(ctx.rbac_syncer_healthy),
+            Arc::clone(ctx.admission_syncer_healthy),
             ha_store.clone(),
             rbac_fresh.clone(),
             startup_status.clone(),
-            metrics_snapshot,
+            snapshot_provider(ctx.storage_snapshot),
         )?),
         None => None,
     };
@@ -203,13 +209,13 @@ where
         Some(listener) => match serve_component_metrics_listener(
             listener,
             tls(),
-            Arc::clone(pipeline),
-            Arc::clone(authn),
-            Arc::clone(authz),
-            Arc::clone(audit),
-            Arc::clone(rbac_authoritative),
-            Arc::clone(rbac_syncer_healthy),
-            Arc::clone(admission_syncer_healthy),
+            Arc::clone(ctx.pipeline),
+            Arc::clone(ctx.authn),
+            Arc::clone(ctx.authz),
+            Arc::clone(ctx.audit),
+            Arc::clone(ctx.rbac_authoritative),
+            Arc::clone(ctx.rbac_syncer_healthy),
+            Arc::clone(ctx.admission_syncer_healthy),
             ha_store,
             rbac_fresh,
             startup_status,

@@ -49,7 +49,6 @@ use rk_apiserver::{
     RestResponse, TlsConfig,
 };
 use rk_client_api::Identity;
-use rk_metrics::{Format, PROMETHEUS_CONTENT_TYPE};
 use rk_raft_store::ha::{HaRaftStore, Role};
 use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
@@ -131,9 +130,7 @@ impl ListenerKind {
     }
 }
 
-/// Producer of scrape-time storage controller gauges (controller-manager listener).
-pub(crate) type MetricsSnapshotProvider =
-    Arc<dyn Fn() -> Option<rk_metrics::StorageSnapshot> + Send + Sync>;
+pub(crate) use crate::scrape::MetricsSnapshotProvider;
 
 struct Shared<S: KvStore> {
     /// Local applied view for authorized scrapes, including encrypted stores.
@@ -1017,47 +1014,14 @@ fn handle_metrics(
     if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
         return *denied;
     }
-    if verb == "delete" {
-        rk_metrics::global().reset();
-        crate::scrape::reset_watch_metrics();
-        let resp = full(RestResponse {
-            code: 200,
-            content_type: "text/plain; charset=utf-8",
-            body: b"metrics reset\n".to_vec(),
-            ..RestResponse::default()
-        });
-        return (resp, 200, String::new());
-    }
-    let format = if accept.contains("application/openmetrics-text") {
-        Format::OpenMetrics100
-    } else {
-        Format::PrometheusText004
-    };
-    let ct = if format == Format::OpenMetrics100 {
-        rk_metrics::OPENMETRICS_CONTENT_TYPE
-    } else {
-        PROMETHEUS_CONTENT_TYPE
-    };
-    if verb == "head" && raw_method != "HEAD" {
-        let resp = full(RestResponse {
-            code: 200,
-            content_type: ct,
-            body: Vec::new(),
-            ..RestResponse::default()
-        });
-        return (resp, 200, String::new());
-    }
-    let resp = full(RestResponse {
-        code: 200,
-        content_type: ct,
-        body: crate::scrape::encode_with_apf_and_storage(
-            format,
-            &snapshot(),
-            apf,
-            storage_controller,
-        ),
-        ..RestResponse::default()
-    });
+    let resp = full(crate::scrape::metrics_rest_response(
+        snapshot,
+        apf,
+        storage_controller,
+        raw_method,
+        &verb,
+        accept,
+    ));
     (resp, 200, String::new())
 }
 

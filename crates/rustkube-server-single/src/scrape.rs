@@ -1,9 +1,18 @@
 //! Scrape-only collectors for the HTTPS metrics endpoint. Host I/O never
 //! runs in the request counter or in the synchronous metrics kernel.
 
+use std::sync::Arc;
+
+use rk_apiserver::RestResponse;
 use rk_apiserver::registry::{ALL, ResourceDef};
-use rk_metrics::{Counter, FlushSink, Format, MetricType, MetricWriter, MetricsEncoder};
+use rk_metrics::{
+    Counter, FlushSink, Format, MetricType, MetricWriter, MetricsEncoder, PROMETHEUS_CONTENT_TYPE,
+};
 use rk_mvcc_cacher::{Snapshot, WatchActivity};
+
+/// Producer of scrape-time storage controller gauges (controller-manager listener).
+pub(crate) type MetricsSnapshotProvider =
+    Arc<dyn Fn() -> Option<rk_metrics::StorageSnapshot> + Send + Sync>;
 
 struct CacheCounters {
     initial: Counter,
@@ -67,6 +76,48 @@ pub(crate) fn encode_with_apf(
     apf: Option<&rk_apf::ApfController>,
 ) -> Vec<u8> {
     encode_with_apf_and_storage(format, snapshot, apf, None)
+}
+
+/// Builds the HTTP `/metrics` response payload for an authorized request.
+pub(crate) fn metrics_rest_response(
+    snapshot: impl FnOnce() -> Arc<Snapshot>,
+    apf: Option<&rk_apf::ApfController>,
+    storage_controller: Option<&rk_metrics::StorageSnapshot>,
+    raw_method: &str,
+    verb: &str,
+    accept: &str,
+) -> RestResponse {
+    if verb == "delete" {
+        rk_metrics::global().reset();
+        reset_watch_metrics();
+        return RestResponse {
+            code: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: b"metrics reset\n".to_vec(),
+            ..RestResponse::default()
+        };
+    }
+    let format = if accept.contains("application/openmetrics-text") {
+        Format::OpenMetrics100
+    } else {
+        Format::PrometheusText004
+    };
+    let content_type = if format == Format::OpenMetrics100 {
+        rk_metrics::OPENMETRICS_CONTENT_TYPE
+    } else {
+        PROMETHEUS_CONTENT_TYPE
+    };
+    let body = if verb == "head" && raw_method != "HEAD" {
+        Vec::new()
+    } else {
+        encode_with_apf_and_storage(format, &snapshot(), apf, storage_controller)
+    };
+    RestResponse {
+        code: 200,
+        content_type,
+        body,
+        ..RestResponse::default()
+    }
 }
 
 /// [`Self::encode_with_apf`] plus optional storage-controller scrape-time gauges

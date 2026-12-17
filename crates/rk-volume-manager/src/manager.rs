@@ -8057,40 +8057,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// (`kubernetes.io/csi:<driver>` for CSI, [`VolumePlugin::name`] for built-ins).
     #[must_use]
     pub fn volume_plugin_counts(&self) -> crate::state::VolumePluginCounts {
-        fn csi_label(driver: &str) -> String {
-            format!("kubernetes.io/csi:{driver}")
-        }
-        fn plugin_label(spec: &VolumeSpec) -> String {
-            match spec.as_csi() {
-                Some(csi) => csi_label(&csi.driver),
-                None => spec.plugin().name().to_owned(),
-            }
-        }
-        fn key_csi_driver(key: &UniqueVolumeName) -> Option<&str> {
-            key.as_str()
-                .strip_prefix("kubernetes.io/csi/")?
-                .split_once('^')
-                .map(|(driver, _)| driver)
-        }
         let st = self.shared.lock();
-        let mut out = crate::state::VolumePluginCounts::default();
-        for key in st.dsw.volume_keys() {
-            let Some(desired) = st.dsw.volume(key) else {
-                continue;
-            };
-            let label = plugin_label(&desired.spec);
-            *out.desired_state_of_world.entry(label).or_insert(0) += 1;
-        }
-        for (key, actual) in st.asw.iter() {
-            let label = match &actual.csi {
-                Some(identity) => csi_label(&identity.driver),
-                None if actual.plugin == VolumePlugin::Csi => key_csi_driver(key)
-                    .map_or_else(|| VolumePlugin::Csi.name().to_owned(), csi_label),
-                None => actual.plugin.name().to_owned(),
-            };
-            *out.actual_state_of_world.entry(label).or_insert(0) += 1;
-        }
-        out
+        crate::state::VolumePluginCounts::from_worlds(&st.dsw, &st.asw)
     }
 
     /// CSI unique volume names (`kubernetes.io/csi/<driver>^<handle>`) in
