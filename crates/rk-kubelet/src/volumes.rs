@@ -5206,11 +5206,12 @@ impl HostVolumeManager {
         }
     }
 
-    /// Maps an upstream `/var/lib/kubelet/...` hostPath to this server's
-    /// actual kubelet layout. External CSI driver manifests hard-code the
-    /// upstream root; RustKube keeps its kubelet state under `--data-dir`
-    /// (`<data-dir>/kubelet`) with CSI targets under `<root>/csi`. Paths
-    /// outside the legacy prefix are returned unchanged.
+    /// Maps the known upstream `/var/lib/kubelet/...` kubelet / CSI internal
+    /// state prefixes (`pods`, `plugins`, `plugins_registry`, `csi`) to this
+    /// server's actual layout under `--data-dir` (`<data-dir>/kubelet`).
+    /// Other `/var/lib/kubelet/...` paths (for example hostPath volumes
+    /// mounted by e2e tests) are returned verbatim, not redirected into the
+    /// private data dir. Paths outside the legacy prefix are unchanged too.
     #[must_use]
     fn host_path_for(&self, path: &str) -> PathBuf {
         let raw = Path::new(path);
@@ -5229,7 +5230,7 @@ impl HostVolumeManager {
             Some(f) if f == "plugins" => self.kubelet_root.join("csi").join("plugins"),
             Some(f) if f == "plugins_registry" => self.kubelet_root.join("plugins_registry"),
             Some(f) if f == "csi" => self.kubelet_root.join("csi"),
-            _ => return self.kubelet_root.join(rest),
+            _ => return raw.to_path_buf(),
         };
         if tail.as_os_str().is_empty() {
             base
@@ -8544,9 +8545,28 @@ mod legacy_kubelet_path_tests {
             Path::new("/data/kubelet/csi/pods/uid/volumes")
         );
         assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/csi/volumes"),
+            Path::new("/data/kubelet/csi/volumes")
+        );
+        assert_eq!(
             mgr.host_path_for("/data/kubelet/plugins/seaweedfs/csi.sock"),
             Path::new("/data/kubelet/plugins/seaweedfs/csi.sock")
         );
         assert_eq!(mgr.host_path_for("/dev"), Path::new("/dev"));
+    }
+
+    #[test]
+    fn non_internal_kubelet_host_paths_stay_literal() {
+        let mgr = HostVolumeManager::new(Path::new("/data/kubelet"), false);
+        // Upstream e2e mount-propagation hostPath: must remain in the host
+        // mount namespace, not be redirected into the server data dir.
+        assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/mount-propagation-1234"),
+            Path::new("/var/lib/kubelet/mount-propagation-1234")
+        );
+        assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/plugins-extra/x"),
+            Path::new("/var/lib/kubelet/plugins-extra/x")
+        );
     }
 }

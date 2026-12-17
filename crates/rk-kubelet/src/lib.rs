@@ -48,6 +48,7 @@
 
 pub mod adapters;
 pub mod allocation;
+mod allocation_retry;
 pub mod api;
 pub mod apparmor;
 pub mod checkpoint;

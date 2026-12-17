@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::Quantity;
 
+use crate::allocation_retry::{PendingResize, ResizeWaker};
 use crate::api::PodObj;
 use crate::checkpoint::CheckpointDir;
 use crate::config::NodeResources;
@@ -260,7 +261,7 @@ pub fn pod_alloc_of(pod: &v1::Pod) -> PodAlloc {
         .collect()
 }
 
-fn same_alloc(a: &PodAlloc, b: &PodAlloc) -> bool {
+pub(crate) fn same_alloc(a: &PodAlloc, b: &PodAlloc) -> bool {
     a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|o| v.same(o)))
 }
 
@@ -273,7 +274,7 @@ pub fn pod_level_alloc_of(pod: &v1::Pod) -> Option<ContainerAlloc> {
     (!a.is_empty()).then_some(a)
 }
 
-fn same_opt_alloc(a: Option<&ContainerAlloc>, b: Option<&ContainerAlloc>) -> bool {
+pub(crate) fn same_opt_alloc(a: Option<&ContainerAlloc>, b: Option<&ContainerAlloc>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => x.same(y),
@@ -466,10 +467,12 @@ pub enum ResizeDecision {
 }
 
 #[derive(Debug, Default)]
-struct State {
-    allocated: BTreeMap<String, PodAlloc>,
+pub(crate) struct State {
+    pub(crate) allocated: BTreeMap<String, PodAlloc>,
     /// Pod-level `spec.resources` allocation (`R\t...`).
-    pod_allocated: BTreeMap<String, ContainerAlloc>,
+    pub(crate) pod_allocated: BTreeMap<String, ContainerAlloc>,
+    /// Central deferred-resize retry queue (in memory only).
+    pub(crate) pending_resizes: BTreeMap<String, PendingResize>,
     actuated: BTreeMap<String, PodAlloc>,
     /// Pod-level `spec.resources` actuated state (`R\t...`).
     pod_actuated: BTreeMap<String, ContainerAlloc>,
@@ -484,7 +487,7 @@ struct State {
     /// never completes an `OnFailure` Job prematurely.
     resize_restart: BTreeMap<String, BTreeMap<String, String>>,
     /// Aggregate `(cpu milli, memory bytes)` requests of admitted pods.
-    admitted: BTreeMap<String, (i64, i64)>,
+    pub(crate) admitted: BTreeMap<String, (i64, i64)>,
     /// Admitted pods whose containers are all stopped while their worker
     /// still tears down sandbox / volumes / logs (upstream
     /// `IsPodKnownTerminated`, excluded by `filterOutInactivePods`). They no
@@ -493,7 +496,7 @@ struct State {
     /// published — but keep their allocation, checkpoints and host ports
     /// until [`AllocationManager::remove_pod`]. In memory only: a restarted
     /// kubelet counts them again until their cleanup finishes.
-    inactive: BTreeSet<String>,
+    pub(crate) inactive: BTreeSet<String>,
     /// F-304: pods restored from `allocated_pods_state` at startup that their
     /// worker has not reconciled yet. In memory only, seeded by
     /// [`AllocationManager::new`]. A restored pod is reconciled when it is
@@ -521,7 +524,7 @@ struct State {
     /// durably persisted.
     host_network: BTreeSet<String>,
     /// Previous write to `ALLOCATED_FILE` failed and must be retried.
-    allocated_dirty: bool,
+    pub(crate) allocated_dirty: bool,
     /// Previous write to `ACTUATED_FILE` failed and must be retried.
     actuated_dirty: bool,
     /// Previous write to `HOST_NETWORK_FILE` failed (or startup saw a corrupt
@@ -710,6 +713,7 @@ pub struct AllocationManager {
     persist_failures: AtomicU64,
     /// F-307: admissions answered [`AdmitError::Deferred`] since start.
     deferred_admissions: AtomicU64,
+    pub(crate) resize_waker: ResizeWaker,
 }
 
 fn insufficient(resource: &str, requested: i64, used: i64, capacity: i64) -> Rejection {
@@ -916,6 +920,7 @@ impl AllocationManager {
             state: Mutex::new(state),
             persist_failures: AtomicU64::new(0),
             deferred_admissions: AtomicU64::new(0),
+            resize_waker: ResizeWaker::default(),
         })
     }
 
@@ -936,7 +941,7 @@ impl AllocationManager {
                 .is_some_and(|end| tokio::time::Instant::now() < end)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1008,7 +1013,7 @@ impl AllocationManager {
         pods(&st.allocated) + pods(&st.actuated) + admitted + ports + uid_sets
     }
 
-    fn persist(&self, st: &mut State, allocated: bool) -> Result<()> {
+    pub(crate) fn persist(&self, st: &mut State, allocated: bool) -> Result<()> {
         let mut out = String::from("v1\n");
         let name = if allocated {
             for (uid, (cpu, mem)) in &st.admitted {
@@ -1077,7 +1082,7 @@ impl AllocationManager {
 
     /// Upstream `fitsRequest` over the active admitted pods other than `uid`
     /// (pods marked by [`Self::deactivate`] are skipped).
-    fn fits(
+    pub(crate) fn fits(
         &self,
         st: &State,
         uid: &str,
@@ -1279,91 +1284,6 @@ impl AllocationManager {
         }
         register_host_ports(&mut st, uid, ports);
         Ok(alloc)
-    }
-
-    /// Upstream `handlePodResourcesResize`: decides whether the desired
-    /// resources (container and pod-level) of an admitted `pod` can become
-    /// its allocation. `supported` is whether the runtime can update
-    /// resources in place.
-    ///
-    /// Persisted to `allocated_pods_state` **before** returning
-    /// [`ResizeDecision::Accepted`]: on a checkpoint write error the in-memory
-    /// allocation is rolled back and [`ResizeDecision::Error`] is returned.
-    pub fn resize(&self, pod: &Arc<PodObj>, supported: bool) -> ResizeDecision {
-        let uid = pod.metadata.uid.as_str();
-        let mut st = self.lock();
-        let desired = pod_alloc_of(pod);
-        let desired_pod = pod_level_alloc_of(pod);
-        let Some(cur_alloc) = st.allocated.get(uid) else {
-            return ResizeDecision::Unchanged;
-        };
-        let cur_pod = st.pod_allocated.get(uid);
-        if same_alloc(cur_alloc, &desired) && same_opt_alloc(cur_pod, desired_pod.as_ref()) {
-            if st.allocated_dirty {
-                if let Err(e) = self.persist(&mut st, true) {
-                    return ResizeDecision::Error(e.to_string());
-                }
-            }
-            return ResizeDecision::Unchanged;
-        }
-        if !supported {
-            return ResizeDecision::Pending {
-                reason: REASON_INFEASIBLE,
-                message: UNSUPPORTED_MESSAGE.to_owned(),
-            };
-        }
-        if let Err(r) = validate_pod_quantities(pod) {
-            return ResizeDecision::Pending {
-                reason: REASON_INFEASIBLE,
-                message: r.message,
-            };
-        }
-        let (cpu, mem) = match try_pod_requests(pod) {
-            Ok(v) => v,
-            Err(r) => {
-                return ResizeDecision::Pending {
-                    reason: REASON_INFEASIBLE,
-                    message: r.message,
-                };
-            }
-        };
-        if let Err(r) = self.fits(&st, uid, cpu, mem, false) {
-            return ResizeDecision::Pending {
-                reason: REASON_DEFERRED,
-                message: r.message,
-            };
-        }
-        let old_alloc = st.allocated.insert(uid.to_owned(), desired);
-        let old_pod = match desired_pod {
-            Some(pa) => st.pod_allocated.insert(uid.to_owned(), pa),
-            None => st.pod_allocated.remove(uid),
-        };
-        let old_admitted = st.admitted.insert(uid.to_owned(), (cpu, mem));
-        let was_dirty = st.allocated_dirty;
-        if let Err(e) = self.persist(&mut st, true) {
-            if let Some(old) = old_alloc {
-                st.allocated.insert(uid.to_owned(), old);
-            }
-            match old_pod {
-                Some(old) => {
-                    st.pod_allocated.insert(uid.to_owned(), old);
-                }
-                None => {
-                    st.pod_allocated.remove(uid);
-                }
-            }
-            match old_admitted {
-                Some(old) => {
-                    st.admitted.insert(uid.to_owned(), old);
-                }
-                None => {
-                    st.admitted.remove(uid);
-                }
-            }
-            st.allocated_dirty = was_dirty;
-            return ResizeDecision::Error(e.to_string());
-        }
-        ResizeDecision::Accepted
     }
 
     /// Snapshot of pod UIDs that currently hold any allocation/actuation record.
@@ -1676,6 +1596,7 @@ impl AllocationManager {
         st.inactive.remove(uid);
         st.unreconciled.remove(uid);
         st.host_ports.remove(uid);
+        st.pending_resizes.remove(uid);
         let old_act = st.actuated.remove(uid);
         let old_pod_act = st.pod_actuated.remove(uid);
         let old_dirty = st.actuation_dirty.remove(uid);
@@ -1722,6 +1643,8 @@ impl AllocationManager {
                 return Err(e);
             }
         }
+        drop(st);
+        let _ = self.retry_pending_resizes();
         Ok(())
     }
 
@@ -1755,6 +1678,7 @@ impl AllocationManager {
         }
         st.inactive.retain(|u| known.contains(u));
         st.unreconciled.retain(|u| known.contains(u));
+        st.pending_resizes.retain(|u, _| known.contains(u));
         st.host_ports.retain(|u, _| known.contains(u));
         let act_changed = st.actuated.keys().any(|u| !known.contains(u))
             || st.pod_actuated.keys().any(|u| !known.contains(u))
@@ -1794,6 +1718,8 @@ impl AllocationManager {
                 return Err(e);
             }
         }
+        drop(st);
+        let _ = self.retry_pending_resizes();
         Ok(())
     }
 
@@ -1807,11 +1733,19 @@ impl AllocationManager {
     /// restart the pod counts again until its cleanup finishes, which only
     /// over-counts.
     pub fn deactivate(&self, uid: &str) {
-        let mut st = self.lock();
-        if st.admitted.contains_key(uid) && !st.inactive.contains(uid) {
-            st.inactive.insert(uid.to_owned());
+        let freed = {
+            let mut st = self.lock();
+            let newly_inactive = st.admitted.contains_key(uid) && !st.inactive.contains(uid);
+            if newly_inactive {
+                st.inactive.insert(uid.to_owned());
+            }
+            st.unreconciled.remove(uid);
+            st.pending_resizes.remove(uid);
+            newly_inactive
+        };
+        if freed {
+            let _ = self.retry_pending_resizes();
         }
-        st.unreconciled.remove(uid);
     }
 
     /// F-307: re-registers the host ports of `pod` when it holds an
@@ -2888,10 +2822,11 @@ mod tests {
             m.actuated("p", "c1"),
             Some(ContainerAlloc::of(&container("c1", "1", "1Gi").resources))
         );
-        // Pods that vanished while the kubelet was down are forgotten.
+        // Pods that vanished while the kubelet was down are forgotten; the
+        // released capacity immediately retries and admits the pending resize.
         m.retain(&HashSet::from(["p".to_owned()])).unwrap();
-        assert_eq!(m.admitted_total(), (1000, GI));
-        assert_eq!(m.resize(&resized, true), ResizeDecision::Accepted);
+        assert_eq!(m.admitted_total(), (2000, GI));
+        assert_eq!(m.resize(&resized, true), ResizeDecision::Unchanged);
     }
 
     #[test]
