@@ -1,0 +1,494 @@
+//! `rollout status|restart|pause|resume|history|undo` commands.
+
+use std::time::{Duration, Instant};
+
+use kctl_client::{ListOptions, PatchType};
+use kctl_cmd_core::context::CommandContext;
+use kctl_cmd_core::error::CmdError;
+use kctl_cmd_core::manifest::resolve_resource_token;
+use kctl_dyndoc::DynDoc;
+use kctl_wire::MIME_JSON;
+
+use crate::util::{
+    J, field, field_i64, field_str, get_json, j_doc, map_pairs, node_j, now_rfc3339,
+    object_namespace, patch_object, path_node, path_str, singular, usage_error, write_line,
+    write_table,
+};
+
+/// Revision annotation set on Deployment ReplicaSets.
+pub const DEPLOYMENT_REVISION_ANNOTATION: &str = "deployment.kubernetes.io/revision";
+/// Change-cause annotation displayed in rollout history.
+pub const CHANGE_CAUSE_ANNOTATION: &str = "kubernetes.io/change-cause";
+
+/// Rollout subcommand.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RolloutAction {
+    /// Wait for a rollout to finish (`rollout status`).
+    #[default]
+    Status,
+    /// Trigger a pod template restart annotation update (`rollout restart`).
+    Restart,
+    /// Pause a Deployment rollout (`rollout pause`).
+    Pause,
+    /// Resume a paused Deployment rollout (`rollout resume`).
+    Resume,
+    /// List rollout revisions (`rollout history`).
+    History,
+    /// Roll back to a previous or explicit revision (`rollout undo`).
+    Undo,
+}
+
+/// Arguments for `rollout`.
+#[derive(Clone, Debug, Default)]
+pub struct RolloutArgs {
+    /// Rollout action.
+    pub action: RolloutAction,
+    /// Resource type token.
+    pub resource: String,
+    /// Target object name.
+    pub name: String,
+    /// Explicit namespace override.
+    pub namespace: Option<String>,
+    /// Optional status timeout (defaults to 60 seconds).
+    pub timeout: Option<Duration>,
+    /// Optional target revision for `rollout undo`.
+    pub to_revision: Option<i64>,
+}
+
+/// Executes a `rollout` subcommand.
+///
+/// # Errors
+/// Returns a command error for argument, API, decode, timeout, or output failures.
+pub async fn run_rollout(
+    ctx: &CommandContext,
+    args: &RolloutArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let client = ctx.require_client()?;
+    if args.resource.is_empty() || args.name.is_empty() {
+        return Err(usage_error(
+            "rollout requires a resource type and object name",
+        ));
+    }
+    let resource = resolve_resource_token(ctx, &args.resource)?;
+    let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
+    let gvr = resource.gvr();
+    match args.action {
+        RolloutAction::Restart => {
+            let patch = j_doc(&J::obj(vec![(
+                "spec",
+                J::obj(vec![(
+                    "template",
+                    J::obj(vec![(
+                        "metadata",
+                        J::obj(vec![(
+                            "annotations",
+                            J::obj(vec![(
+                                "kubectl.kubernetes.io/restartedAt",
+                                J::s(now_rfc3339()),
+                            )]),
+                        )]),
+                    )]),
+                )]),
+            )]))?;
+            patch_object(
+                client,
+                &gvr,
+                namespace.as_deref(),
+                &args.name,
+                &patch,
+                PatchType::Merge,
+                None,
+            )
+            .await?;
+            write_line(
+                out,
+                &format!("{}/{} restarted", singular(&resource), args.name),
+            )
+        }
+        RolloutAction::Pause | RolloutAction::Resume => {
+            let paused = args.action == RolloutAction::Pause;
+            let patch = j_doc(&J::obj(vec![(
+                "spec",
+                J::obj(vec![("paused", J::b(paused))]),
+            )]))?;
+            patch_object(
+                client,
+                &gvr,
+                namespace.as_deref(),
+                &args.name,
+                &patch,
+                PatchType::Merge,
+                None,
+            )
+            .await?;
+            let verb = if paused { "paused" } else { "resumed" };
+            write_line(
+                out,
+                &format!("{}/{} {verb}", singular(&resource), args.name),
+            )
+        }
+        RolloutAction::Status => {
+            let timeout = args.timeout.unwrap_or_else(|| Duration::from_secs(60));
+            wait_for_rollout(
+                client,
+                &resource,
+                namespace.as_deref(),
+                &args.name,
+                timeout,
+                out,
+            )
+            .await
+        }
+        RolloutAction::History => {
+            let rows =
+                history_rows(ctx, client, &resource, namespace.as_deref(), &args.name).await?;
+            write_table(out, &["REVISION", "CHANGE-CAUSE"], &rows, 0)
+        }
+        RolloutAction::Undo => {
+            undo_rollout(ctx, client, &resource, namespace.as_deref(), args).await?;
+            write_line(
+                out,
+                &format!("{}/{} rolled back", singular(&resource), args.name),
+            )
+        }
+    }
+}
+
+async fn wait_for_rollout(
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    timeout: Duration,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let deadline = Instant::now() + timeout;
+    let mut last_message = String::new();
+    loop {
+        let live = get_json(client, &resource.gvr(), namespace, name).await?;
+        let (done, message) = rollout_state(&live, &resource.kind);
+        if done {
+            return write_line(
+                out,
+                &format!("{} \"{name}\" successfully rolled out", singular(resource)),
+            );
+        }
+        if !message.is_empty() && message != last_message {
+            write_line(
+                out,
+                &format!(
+                    "Waiting for {} \"{name}\" rollout to finish: {message}",
+                    singular(resource)
+                ),
+            )?;
+            last_message = message;
+        }
+        if Instant::now() >= deadline {
+            return Err(usage_error(format!(
+                "timed out waiting for {} \"{name}\" rollout to finish",
+                singular(resource)
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn rollout_state(doc: &DynDoc, kind: &str) -> (bool, String) {
+    let generation = path_node(doc, &["metadata"])
+        .and_then(|meta| field_i64(doc, meta, "generation"))
+        .unwrap_or(0);
+    let status = path_node(doc, &["status"]);
+    let observed = status
+        .and_then(|node| field_i64(doc, node, "observedGeneration"))
+        .unwrap_or(generation);
+    if observed < generation {
+        return (
+            false,
+            format!("waiting for observedGeneration {observed} to reach {generation}"),
+        );
+    }
+    if let Some(status_node) = status
+        && let Some(conditions) = field(doc, status_node, "conditions")
+    {
+        if let Some(conditions_array) = doc.array(conditions) {
+            for &condition in conditions_array {
+                let condition_type = field_str(doc, condition, "type").unwrap_or("");
+                let condition_status = field_str(doc, condition, "status").unwrap_or("");
+                let reason = field_str(doc, condition, "reason").unwrap_or("");
+                if condition_type == "Progressing"
+                    && condition_status == "False"
+                    && reason == "ProgressDeadlineExceeded"
+                {
+                    return (
+                        false,
+                        format!("deployment exceeded its progress deadline ({reason})"),
+                    );
+                }
+            }
+        }
+    }
+    match kind {
+        "Deployment" | "ReplicaSet" | "StatefulSet" => {
+            let replicas = path_node(doc, &["spec"])
+                .and_then(|spec| field_i64(doc, spec, "replicas"))
+                .unwrap_or(1);
+            let updated = status
+                .and_then(|node| field_i64(doc, node, "updatedReplicas"))
+                .unwrap_or(0);
+            let ready = status
+                .and_then(|node| field_i64(doc, node, "readyReplicas"))
+                .unwrap_or(0);
+            let available = status
+                .and_then(|node| field_i64(doc, node, "availableReplicas"))
+                .unwrap_or(ready);
+            if updated < replicas {
+                return (
+                    false,
+                    format!("{updated} out of {replicas} new replicas have been updated"),
+                );
+            }
+            if ready < replicas {
+                return (
+                    false,
+                    format!("{ready} out of {replicas} replicas are ready"),
+                );
+            }
+            if available < replicas {
+                return (
+                    false,
+                    format!("{available} out of {replicas} replicas are available"),
+                );
+            }
+            if kind == "StatefulSet" {
+                let current = status
+                    .and_then(|node| field_str(doc, node, "currentRevision"))
+                    .unwrap_or("");
+                let update = status
+                    .and_then(|node| field_str(doc, node, "updateRevision"))
+                    .unwrap_or("");
+                if !current.is_empty() && !update.is_empty() && current != update {
+                    return (
+                        false,
+                        format!("waiting for revision {update}, currently {current}"),
+                    );
+                }
+            }
+            (true, String::new())
+        }
+        "DaemonSet" => {
+            let desired = status
+                .and_then(|node| field_i64(doc, node, "desiredNumberScheduled"))
+                .unwrap_or(0);
+            let updated = status
+                .and_then(|node| field_i64(doc, node, "updatedNumberScheduled"))
+                .unwrap_or(0);
+            let available = status
+                .and_then(|node| field_i64(doc, node, "numberAvailable"))
+                .unwrap_or(0);
+            if updated < desired {
+                return (
+                    false,
+                    format!("{updated} out of {desired} daemons have been updated"),
+                );
+            }
+            if available < desired {
+                return (
+                    false,
+                    format!("{available} out of {desired} daemons are available"),
+                );
+            }
+            (true, String::new())
+        }
+        _ => (true, String::new()),
+    }
+}
+
+struct RevisionEntry {
+    revision: i64,
+    change_cause: String,
+    template: Option<J>,
+}
+
+fn annotation<'a>(doc: &'a DynDoc, key: &str) -> Option<&'a str> {
+    let metadata = path_node(doc, &["metadata"])?;
+    let annotations = field(doc, metadata, "annotations")?;
+    field_str(doc, annotations, key)
+}
+
+fn selector_from_workload(doc: &DynDoc) -> Option<String> {
+    let match_labels = path_node(doc, &["spec", "selector", "matchLabels"])?;
+    let pairs = map_pairs(doc, match_labels);
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+async fn list_revision_entries(
+    ctx: &CommandContext,
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<Vec<RevisionEntry>, CmdError> {
+    let target = get_json(client, &resource.gvr(), namespace, name).await?;
+    let owner_uid = path_str(&target, &["metadata", "uid"])
+        .unwrap_or("")
+        .to_owned();
+    if resource.kind == "StatefulSet" {
+        let revisions = resolve_resource_token(ctx, "controllerrevision")?;
+        let options = ListOptions {
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        let docs = client
+            .list_all_pages(&revisions.gvr(), namespace, &options)
+            .await?;
+        let mut entries = Vec::new();
+        for doc in &docs {
+            let revision = path_node(doc, &["revision"])
+                .and_then(|id| doc.as_i64(id))
+                .or_else(|| {
+                    annotation(doc, DEPLOYMENT_REVISION_ANNOTATION).and_then(|v| v.parse().ok())
+                })
+                .unwrap_or(0);
+            let change_cause = annotation(doc, CHANGE_CAUSE_ANNOTATION)
+                .unwrap_or("<none>")
+                .to_owned();
+            let template = doc
+                .get_field(doc.root(), "data")
+                .filter(|_| owner_uid.is_empty() || owns_doc(doc, &owner_uid))
+                .map(|id| node_j(doc, id));
+            entries.push(RevisionEntry {
+                revision,
+                change_cause,
+                template,
+            });
+        }
+        entries.sort_by_key(|entry| entry.revision);
+        return Ok(entries);
+    }
+    let replicasets = resolve_resource_token(ctx, "replicaset")?;
+    let selector = selector_from_workload(&target);
+    let options = ListOptions {
+        label_selector: selector,
+        accept: Some(MIME_JSON.to_owned()),
+        ..ListOptions::default()
+    };
+    let docs = client
+        .list_all_pages(&replicasets.gvr(), namespace, &options)
+        .await?;
+    let mut entries = Vec::new();
+    for doc in &docs {
+        let Some(revision_text) = annotation(doc, DEPLOYMENT_REVISION_ANNOTATION) else {
+            continue;
+        };
+        let Ok(revision) = revision_text.parse::<i64>() else {
+            continue;
+        };
+        if !owner_uid.is_empty() && !owns_doc(doc, &owner_uid) {
+            continue;
+        }
+        let template = path_node(doc, &["spec", "template"]).map(|id| node_j(doc, id));
+        let change_cause = annotation(doc, CHANGE_CAUSE_ANNOTATION)
+            .unwrap_or("<none>")
+            .to_owned();
+        entries.push(RevisionEntry {
+            revision,
+            change_cause,
+            template,
+        });
+    }
+    entries.sort_by_key(|entry| entry.revision);
+    Ok(entries)
+}
+
+fn owns_doc(doc: &DynDoc, uid: &str) -> bool {
+    let Some(owners) = path_node(doc, &["metadata", "ownerReferences"]) else {
+        return true;
+    };
+    crate::util::array_nodes(doc, owners)
+        .into_iter()
+        .any(|owner| field_str(doc, owner, "uid").is_some_and(|value| value == uid))
+}
+
+async fn history_rows(
+    ctx: &CommandContext,
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<Vec<Vec<String>>, CmdError> {
+    if resource.kind != "Deployment" && resource.kind != "StatefulSet" {
+        return Err(usage_error(format!(
+            "rollout history is not supported for resource kind {}",
+            resource.kind
+        )));
+    }
+    let entries = list_revision_entries(ctx, client, resource, namespace, name).await?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| vec![entry.revision.to_string(), entry.change_cause])
+        .collect())
+}
+
+async fn undo_rollout(
+    ctx: &CommandContext,
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    args: &RolloutArgs,
+) -> Result<(), CmdError> {
+    if resource.kind != "Deployment" && resource.kind != "StatefulSet" {
+        return Err(usage_error(format!(
+            "rollout undo is not supported for resource kind {}",
+            resource.kind
+        )));
+    }
+    let entries = list_revision_entries(ctx, client, resource, namespace, &args.name).await?;
+    if entries.is_empty() {
+        return Err(usage_error("no rollout history found"));
+    }
+    let current = entries
+        .iter()
+        .map(|entry| entry.revision)
+        .max()
+        .unwrap_or(0);
+    let target = args.to_revision.unwrap_or(current - 1);
+    if target == current && args.to_revision.is_some() {
+        return Err(usage_error(format!(
+            "already at revision {current}; use --to-revision to choose another revision"
+        )));
+    }
+    let Some(entry) = entries.iter().find(|entry| entry.revision == target) else {
+        return Err(usage_error(format!(
+            "unable to find rollout revision {target}"
+        )));
+    };
+    let Some(template) = entry.template.clone() else {
+        return Err(usage_error(format!(
+            "revision {target} does not contain a pod template"
+        )));
+    };
+    let patch = j_doc(&J::obj(vec![(
+        "spec",
+        J::obj(vec![("template", template)]),
+    )]))?;
+    patch_object(
+        client,
+        &resource.gvr(),
+        namespace,
+        &args.name,
+        &patch,
+        PatchType::Merge,
+        None,
+    )
+    .await
+}

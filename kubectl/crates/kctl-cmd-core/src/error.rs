@@ -1,0 +1,232 @@
+//! Cold boxed error representation and exit codes for `kctl-cmd-core`.
+
+use std::fmt;
+
+use kctl_client::ClientError;
+use kctl_discovery::DiscoveryError;
+use kctl_dyndoc::Error as DocError;
+use kctl_gotemplate::TemplateError;
+use kctl_kubeconfig::KubeconfigError;
+use kctl_kustomize::KustomizeError;
+use kctl_openapi::OpenApiError;
+use kctl_patch::PatchError;
+use kctl_query::QueryError;
+use kctl_table::TableError;
+use kctl_wire::WireError;
+use kctl_yaml::YamlError;
+
+/// Broad category of a [`CmdError`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum CmdErrorKind {
+    /// Invalid command-line invocation or conflicting arguments.
+    Usage,
+    /// Local filesystem I/O failed.
+    Io,
+    /// JSON, YAML, or wire decoding failed.
+    Decode,
+    /// Kubernetes API request failed or returned a non-success status.
+    Api,
+    /// The requested resource or object does not exist.
+    NotFound,
+    /// A write conflicted with existing state.
+    Conflict,
+    /// An operation exceeded its timeout or deadline.
+    Timeout,
+    /// Kubeconfig loading or context resolution failed.
+    Kubeconfig,
+    /// API discovery failed.
+    Discovery,
+    /// A Kustomize build failed.
+    Kustomize,
+    /// Serialization, patching, query, or template evaluation failed.
+    Transform,
+    /// The requested command or output mode is not supported.
+    Unsupported,
+    /// `diff` found differences between live and desired state.
+    DiffFound,
+    /// Any other command failure.
+    Other,
+}
+
+impl CmdErrorKind {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Usage => "usage error",
+            Self::Io => "I/O error",
+            Self::Decode => "decode error",
+            Self::Api => "API error",
+            Self::NotFound => "not found",
+            Self::Conflict => "conflict",
+            Self::Timeout => "timeout",
+            Self::Kubeconfig => "kubeconfig error",
+            Self::Discovery => "discovery error",
+            Self::Kustomize => "kustomize error",
+            Self::Transform => "transform error",
+            Self::Unsupported => "unsupported operation",
+            Self::DiffFound => "",
+            Self::Other => "error",
+        }
+    }
+
+    const fn default_exit_code(self) -> u8 {
+        let _ = self;
+        1
+    }
+}
+
+impl fmt::Display for CmdErrorKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+#[derive(Debug)]
+struct CmdErrorInner {
+    kind: CmdErrorKind,
+    exit_code: u8,
+    detail: String,
+}
+
+/// Compact boxed command error (`<= 24 B`) carrying a process exit code.
+#[derive(Debug)]
+pub struct CmdError(Box<CmdErrorInner>);
+
+const _: () = assert!(core::mem::size_of::<CmdError>() <= 24);
+
+impl CmdError {
+    /// Returns the broad error category.
+    #[must_use]
+    pub fn kind(&self) -> CmdErrorKind {
+        self.0.kind
+    }
+
+    /// Returns the process exit code associated with this error.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        self.0.exit_code
+    }
+
+    /// Returns a human-readable detail message.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.0.detail
+    }
+
+    /// Overrides the exit code for this error.
+    #[must_use]
+    pub fn with_exit_code(mut self, exit_code: u8) -> Self {
+        self.0.exit_code = exit_code;
+        self
+    }
+}
+
+impl fmt::Display for CmdError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.detail.is_empty() {
+            formatter.write_str(self.0.kind.message())
+        } else {
+            write!(formatter, "{}: {}", self.0.kind, self.0.detail)
+        }
+    }
+}
+
+impl std::error::Error for CmdError {}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn err_cold(kind: CmdErrorKind, detail: impl Into<String>) -> CmdError {
+    CmdError(Box::new(CmdErrorInner {
+        kind,
+        exit_code: kind.default_exit_code(),
+        detail: detail.into(),
+    }))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn diff_found_error() -> CmdError {
+    CmdError(Box::new(CmdErrorInner {
+        kind: CmdErrorKind::DiffFound,
+        exit_code: 1,
+        detail: String::new(),
+    }))
+}
+
+impl From<ClientError> for CmdError {
+    fn from(error: ClientError) -> Self {
+        let kind = match error.kind() {
+            kctl_client::ClientErrorKind::NotFound => CmdErrorKind::NotFound,
+            kctl_client::ClientErrorKind::Conflict => CmdErrorKind::Conflict,
+            kctl_client::ClientErrorKind::Timeout => CmdErrorKind::Timeout,
+            _ if error.status_code().is_some() => CmdErrorKind::Api,
+            _ => CmdErrorKind::Other,
+        };
+        err_cold(kind, error.to_string())
+    }
+}
+
+impl From<DiscoveryError> for CmdError {
+    fn from(error: DiscoveryError) -> Self {
+        err_cold(CmdErrorKind::Discovery, error.to_string())
+    }
+}
+
+impl From<KubeconfigError> for CmdError {
+    fn from(error: KubeconfigError) -> Self {
+        err_cold(CmdErrorKind::Kubeconfig, error.to_string())
+    }
+}
+
+impl From<KustomizeError> for CmdError {
+    fn from(error: KustomizeError) -> Self {
+        err_cold(CmdErrorKind::Kustomize, error.to_string())
+    }
+}
+
+impl From<YamlError> for CmdError {
+    fn from(error: YamlError) -> Self {
+        err_cold(CmdErrorKind::Decode, error.to_string())
+    }
+}
+
+impl From<DocError> for CmdError {
+    fn from(error: DocError) -> Self {
+        err_cold(CmdErrorKind::Transform, error.to_string())
+    }
+}
+
+impl From<PatchError> for CmdError {
+    fn from(error: PatchError) -> Self {
+        err_cold(CmdErrorKind::Transform, error.to_string())
+    }
+}
+
+impl From<QueryError> for CmdError {
+    fn from(error: QueryError) -> Self {
+        err_cold(CmdErrorKind::Transform, error.to_string())
+    }
+}
+
+impl From<TemplateError> for CmdError {
+    fn from(error: TemplateError) -> Self {
+        err_cold(CmdErrorKind::Transform, error.to_string())
+    }
+}
+
+impl From<TableError> for CmdError {
+    fn from(error: TableError) -> Self {
+        err_cold(CmdErrorKind::Transform, error.to_string())
+    }
+}
+
+impl From<WireError> for CmdError {
+    fn from(error: WireError) -> Self {
+        err_cold(CmdErrorKind::Decode, error.to_string())
+    }
+}
+
+impl From<OpenApiError> for CmdError {
+    fn from(error: OpenApiError) -> Self {
+        err_cold(CmdErrorKind::Transform, error.to_string())
+    }
+}

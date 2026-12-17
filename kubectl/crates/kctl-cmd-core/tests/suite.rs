@@ -1,0 +1,2462 @@
+//! End-to-end tests for `kctl-cmd-core` against a stateful local mock Kubernetes API server.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::items_after_statements,
+    clippy::needless_pass_by_value,
+    clippy::uninlined_format_args,
+    clippy::large_stack_arrays
+)]
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use kctl_cmd_core::manifest::{doc_namespace, doc_to_json_string, set_metadata_string};
+use kctl_cmd_core::*;
+use kctl_dyndoc::{DynDoc, DynNode, ParseLimits, ScratchBuf, parse_json};
+use kctl_kubeconfig::load_from_paths;
+use kctl_patch::{
+    SmpSchemaLookup, apply_json_patch, apply_merge_patch, apply_strategic_merge_patch,
+};
+use kctl_yaml::YamlLimits;
+use tokio::net::TcpListener;
+
+const API_VERSIONS_JSON: &str = r#"{"kind":"APIVersions","versions":["v1"]}"#;
+const API_GROUPS_JSON: &str = r#"{
+  "kind":"APIGroupList",
+  "groups":[
+    {
+      "name":"apps",
+      "versions":[{"groupVersion":"apps/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"apps/v1","version":"v1"}
+    }
+  ]
+}"#;
+const CORE_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"v1",
+  "resources":[
+    {"name":"pods","singularName":"pod","namespaced":true,"kind":"Pod","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["po"],"categories":["all"]},
+    {"name":"pods/status","singularName":"","namespaced":true,"kind":"Pod","verbs":["get","patch","update"]},
+    {"name":"pods/log","singularName":"","namespaced":true,"kind":"Pod","verbs":["get"]},
+    {"name":"namespaces","singularName":"namespace","namespaced":false,"kind":"Namespace","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["ns"]},
+    {"name":"configmaps","singularName":"configmap","namespaced":true,"kind":"ConfigMap","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["cm"]},
+    {"name":"secrets","singularName":"secret","namespaced":true,"kind":"Secret","verbs":["get","list","watch","create","update","patch","delete"]},
+    {"name":"services","singularName":"service","namespaced":true,"kind":"Service","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["svc"],"categories":["all"]},
+    {"name":"serviceaccounts","singularName":"serviceaccount","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["sa"]}
+  ]
+}"#;
+const APPS_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"apps/v1",
+  "resources":[
+    {"name":"deployments","singularName":"deployment","namespaced":true,"kind":"Deployment","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["deploy"],"categories":["all"]}
+  ]
+}"#;
+const VERSION_JSON: &str = r#"{
+  "major":"1",
+  "minor":"30",
+  "gitVersion":"v1.30.0",
+  "gitCommit":"abc123",
+  "gitTreeState":"clean",
+  "buildDate":"2024-01-01T00:00:00Z",
+  "goVersion":"go1.22.0",
+  "compiler":"gc",
+  "platform":"linux/amd64"
+}"#;
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ObjKey {
+    group: String,
+    version: String,
+    resource: String,
+    namespace: Option<String>,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+struct StoredObject {
+    group: String,
+    version: String,
+    resource: String,
+    namespace: Option<String>,
+    name: String,
+    json: String,
+}
+
+struct ParsedRoute {
+    group: String,
+    version: String,
+    resource: String,
+    namespace: Option<String>,
+    name: Option<String>,
+    subresource: Option<String>,
+}
+
+enum ResourceRoute {
+    NotFound,
+    Resource(ParsedRoute),
+}
+
+fn parse_owned_resource(path: &str) -> ResourceRoute {
+    let trimmed = path.trim_matches('/');
+    let parts: Vec<&str> = trimmed
+        .split('/')
+        .filter(|value| !value.is_empty())
+        .collect();
+    let (group, version, rest) = match parts.first().copied() {
+        Some("api") => {
+            if parts.len() < 3 {
+                return ResourceRoute::NotFound;
+            }
+            (String::new(), parts[1].to_owned(), &parts[2..])
+        }
+        Some("apis") => {
+            if parts.len() < 4 {
+                return ResourceRoute::NotFound;
+            }
+            (parts[1].to_owned(), parts[2].to_owned(), &parts[3..])
+        }
+        _ => return ResourceRoute::NotFound,
+    };
+    if rest.is_empty() {
+        return ResourceRoute::NotFound;
+    }
+    let (namespace, resource, tail): (Option<String>, String, &[&str]) =
+        if rest.len() >= 3 && rest[0] == "namespaces" {
+            (Some(rest[1].to_owned()), rest[2].to_owned(), &rest[3..])
+        } else {
+            (None, rest[0].to_owned(), &rest[1..])
+        };
+    ResourceRoute::Resource(ParsedRoute {
+        group,
+        version,
+        resource,
+        namespace,
+        name: tail.first().map(|value| (*value).to_owned()),
+        subresource: tail.get(1).map(|value| (*value).to_owned()),
+    })
+}
+
+struct MockState {
+    store: BTreeMap<ObjKey, StoredObject>,
+    next_rv: u64,
+    requests: Vec<(String, String)>,
+    watch_events: BTreeMap<ObjKey, Vec<String>>,
+}
+
+#[derive(Clone)]
+struct MockServer {
+    inner: Arc<Mutex<MockState>>,
+}
+
+impl MockServer {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockState {
+                store: BTreeMap::new(),
+                next_rv: 1,
+                requests: Vec::new(),
+                watch_events: BTreeMap::new(),
+            })),
+        }
+    }
+
+    async fn start() -> (Self, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = Self::new();
+        let handler_server = server.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let server = handler_server.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let server = server.clone();
+                        async move { handle_request(req, server).await }
+                    });
+                    let _serve = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        (server, format!("http://{addr}"))
+    }
+
+    fn seed_object(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        name: &str,
+        json: &str,
+    ) {
+        let key = ObjKey {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        let stored = StoredObject {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+            json: json.to_owned(),
+        };
+        self.inner.lock().unwrap().store.insert(key, stored);
+    }
+
+    fn stored_json(&self, resource: &str, name: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .store
+            .values()
+            .find(|object| object.resource == resource && object.name == name)
+            .map(|object| object.json.clone())
+    }
+
+    fn remove_stored(&self, resource: &str, name: &str) {
+        let mut state = self.inner.lock().unwrap();
+        let keys: Vec<ObjKey> = state
+            .store
+            .iter()
+            .filter(|(_, object)| object.resource == resource && object.name == name)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            state.store.remove(&key);
+        }
+    }
+
+    fn set_condition(&self, resource: &str, name: &str, condition_type: &str, status: &str) {
+        let mut state = self.inner.lock().unwrap();
+        let key = state
+            .store
+            .iter()
+            .find(|(_, object)| object.resource == resource && object.name == name)
+            .map(|(key, _)| key.clone())
+            .expect("object to update");
+        let raw = state.store.get(&key).unwrap().json.clone();
+        let doc = parse_json(raw.as_bytes(), ParseLimits::default()).expect("parse stored");
+        let patch_text = format!(
+            "{{\"status\":{{\"conditions\":[{{\"type\":\"{}\",\"status\":\"{}\"}}]}}}}",
+            condition_type, status
+        );
+        let patch_doc =
+            parse_json(patch_text.as_bytes(), ParseLimits::default()).expect("parse patch");
+        let merged = apply_merge_patch(&doc, &patch_doc).expect("apply merge");
+        let json = doc_to_json_string(&merged).expect("encode");
+        state.next_rv += 1;
+        let stored = state.store.get_mut(&key).unwrap();
+        stored.json = json;
+    }
+
+    fn add_watch_event(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        event_type: &str,
+        object_json: &str,
+    ) {
+        let key = ObjKey {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: String::new(),
+        };
+        let line = format!("{{\"type\":\"{event_type}\",\"object\":{object_json}}}");
+        self.inner
+            .lock()
+            .unwrap()
+            .watch_events
+            .entry(key)
+            .or_default()
+            .push(line);
+    }
+
+    fn request_log(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().requests.clone()
+    }
+
+    fn clear_log(&self) {
+        self.inner.lock().unwrap().requests.clear();
+    }
+}
+
+fn json_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_response(status: u16, body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("response")
+}
+
+fn status_error(code: u16, reason: &str, message: &str) -> Response<Full<Bytes>> {
+    let body = format!(
+        "{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Failure\",\"message\":{},\"reason\":{},\"code\":{}}}",
+        json_quote(message),
+        json_quote(reason),
+        code
+    );
+    json_response(code, body)
+}
+
+fn parse_query(raw: Option<&str>) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let Some(raw) = raw else {
+        return pairs;
+    };
+    for part in raw.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        pairs.push((percent_decode(key), percent_decode(value)));
+    }
+    pairs
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_get<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    query
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn parse_object_bytes(bytes: &[u8]) -> Result<DynDoc, String> {
+    match parse_json(bytes, ParseLimits::default()) {
+        Ok(doc) => Ok(doc),
+        Err(json_error) => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|utf8_error| format!("{json_error}: {utf8_error}"))?;
+            kctl_yaml::parse_yaml(text, YamlLimits::default())
+                .map_err(|yaml_error| format!("{json_error}; {yaml_error}"))
+        }
+    }
+}
+
+fn render_node(doc: &DynDoc, id: kctl_dyndoc::NodeId) -> String {
+    match doc.node(id) {
+        Some(DynNode::Str(_)) => doc.as_str(id).unwrap_or("").to_owned(),
+        Some(DynNode::Bool(value)) => value.to_string(),
+        Some(DynNode::Int(value)) => value.to_string(),
+        Some(DynNode::Float(value)) => value.to_string(),
+        Some(DynNode::Null) | None => String::new(),
+        Some(DynNode::Array { .. } | DynNode::Object { .. }) => {
+            let mut buffer = ScratchBuf::new();
+            kctl_dyndoc::encode_node_json(doc, id, &mut buffer).expect("encode node");
+            buffer.as_str().to_owned()
+        }
+    }
+}
+
+fn field_path_value(doc: &DynDoc, path: &str) -> Option<String> {
+    let mut current = doc.root();
+    for segment in path.split('.') {
+        current = doc.get_field(current, segment)?;
+    }
+    Some(render_node(doc, current))
+}
+
+fn selector_matches(doc: &DynDoc, selector: &str, labels: bool) -> bool {
+    for term in selector.split(',') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = term.split_once("!=") {
+            let actual = if labels {
+                doc.get_field(doc.root(), "metadata")
+                    .and_then(|meta| doc.get_field(meta, "labels"))
+                    .and_then(|map| doc.get_field(map, key.trim()))
+                    .map(|id| render_node(doc, id))
+            } else {
+                field_path_value(doc, key.trim())
+            };
+            if actual.as_deref() == Some(value.trim()) {
+                return false;
+            }
+            continue;
+        }
+        let (key, value) = term
+            .split_once("==")
+            .or_else(|| term.split_once('='))
+            .unwrap_or((term, ""));
+        let actual = if labels {
+            doc.get_field(doc.root(), "metadata")
+                .and_then(|meta| doc.get_field(meta, "labels"))
+                .and_then(|map| doc.get_field(map, key.trim()))
+                .map(|id| render_node(doc, id))
+        } else {
+            field_path_value(doc, key.trim())
+        };
+        if actual.as_deref() != Some(value.trim()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn filter_objects(
+    objects: Vec<StoredObject>,
+    label_selector: Option<&str>,
+    field_selector: Option<&str>,
+) -> Vec<StoredObject> {
+    objects
+        .into_iter()
+        .filter(|object| {
+            let Ok(doc) = parse_json(object.json.as_bytes(), ParseLimits::default()) else {
+                return false;
+            };
+            label_selector.is_none_or(|selector| selector_matches(&doc, selector, true))
+                && field_selector.is_none_or(|selector| selector_matches(&doc, selector, false))
+        })
+        .collect()
+}
+
+fn matching_objects(
+    state: &MockState,
+    group: &str,
+    version: &str,
+    resource: &str,
+    namespace: Option<&str>,
+) -> Vec<StoredObject> {
+    state
+        .store
+        .values()
+        .filter(|object| {
+            object.group == group
+                && object.version == version
+                && object.resource == resource
+                && namespace.is_none_or(|ns| object.namespace.as_deref() == Some(ns))
+        })
+        .cloned()
+        .collect()
+}
+
+fn pod_conditions_ready(doc: &DynDoc) -> bool {
+    let Some(status) = doc.get_field(doc.root(), "status") else {
+        return false;
+    };
+    let Some(conditions) = doc.get_field(status, "conditions") else {
+        return false;
+    };
+    let Some(items) = doc.array(conditions) else {
+        return false;
+    };
+    items.iter().any(|&item| {
+        doc.get_field(item, "type").and_then(|id| doc.as_str(id)) == Some("Ready")
+            && doc.get_field(item, "status").and_then(|id| doc.as_str(id)) == Some("True")
+    })
+}
+
+fn build_table_json(resource: &str, raw_objects: &[String]) -> String {
+    let columns: Vec<(&str, &str, i32)> = match resource {
+        "pods" => vec![
+            ("Name", "name", 0),
+            ("Ready", "", 0),
+            ("Status", "", 0),
+            ("Restarts", "", 0),
+            ("Age", "", 0),
+            ("Node", "", 1),
+        ],
+        "deployments" => vec![
+            ("Name", "name", 0),
+            ("Ready", "", 0),
+            ("Up-to-date", "", 0),
+            ("Available", "", 0),
+            ("Age", "", 0),
+        ],
+        _ => vec![("Name", "name", 0), ("Age", "", 0)],
+    };
+    let column_json: Vec<String> = columns
+        .iter()
+        .map(|(name, format, priority)| {
+            format!(
+                "{{\"name\":{},\"type\":\"string\",\"format\":{},\"description\":\"\",\"priority\":{}}}",
+                json_quote(name),
+                json_quote(format),
+                priority
+            )
+        })
+        .collect();
+    let mut rows = Vec::with_capacity(raw_objects.len());
+    for raw in raw_objects {
+        let Ok(doc) = parse_json(raw.as_bytes(), ParseLimits::default()) else {
+            continue;
+        };
+        let name = field_path_value(&doc, "metadata.name").unwrap_or_default();
+        let cells: Vec<String> = if resource == "pods" {
+            let ready = if pod_conditions_ready(&doc) {
+                "1/1".to_owned()
+            } else {
+                "0/1".to_owned()
+            };
+            let phase = field_path_value(&doc, "status.phase")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "Pending".to_owned());
+            let restarts = doc
+                .get_field(doc.root(), "status")
+                .and_then(|status| doc.get_field(status, "containerStatuses"))
+                .and_then(|id| doc.array(id))
+                .map_or(0, |items| {
+                    items
+                        .iter()
+                        .filter_map(|&item| {
+                            doc.get_field(item, "restartCount")
+                                .and_then(|id| doc.as_i64(id))
+                        })
+                        .sum::<i64>()
+                });
+            let node = field_path_value(&doc, "spec.nodeName")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "<none>".to_owned());
+            vec![
+                name,
+                ready,
+                phase,
+                restarts.to_string(),
+                "1m".to_owned(),
+                node,
+            ]
+        } else if resource == "deployments" {
+            let desired = field_path_value(&doc, "spec.replicas").unwrap_or_else(|| "1".to_owned());
+            let ready =
+                field_path_value(&doc, "status.readyReplicas").unwrap_or_else(|| "0".to_owned());
+            vec![
+                name,
+                format!("{ready}/{desired}"),
+                desired,
+                ready,
+                "1m".to_owned(),
+            ]
+        } else {
+            vec![name, "1m".to_owned()]
+        };
+        let cells_json: Vec<String> = cells.iter().map(|cell| json_quote(cell)).collect();
+        rows.push(format!(
+            "{{\"cells\":[{}],\"object\":{}}}",
+            cells_json.join(","),
+            raw
+        ));
+    }
+    format!(
+        "{{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"Table\",\"metadata\":{{\"resourceVersion\":\"1\"}},\"columnDefinitions\":[{}],\"rows\":[{}]}}",
+        column_json.join(","),
+        rows.join(",")
+    )
+}
+
+fn apply_mock_patch(
+    content_type: &str,
+    existing: Option<&str>,
+    patch_doc: DynDoc,
+) -> Result<DynDoc, (u16, String, String)> {
+    let parse_base = |raw: &str| {
+        parse_json(raw.as_bytes(), ParseLimits::default())
+            .map_err(|error| (422u16, "Invalid".to_owned(), error.to_string()))
+    };
+    if content_type.contains("apply-patch") {
+        match existing {
+            Some(raw) => {
+                let base = parse_base(raw)?;
+                apply_merge_patch(&base, &patch_doc)
+                    .map_err(|error| (422, "Invalid".to_owned(), error.to_string()))
+            }
+            None => Ok(patch_doc),
+        }
+    } else if content_type.contains("strategic-merge-patch") {
+        let Some(raw) = existing else {
+            return Err((404, "NotFound".to_owned(), "object not found".to_owned()));
+        };
+        let base = parse_base(raw)?;
+        apply_strategic_merge_patch(&base, &patch_doc, &SmpSchemaLookup::new())
+            .map_err(|error| (422, "Invalid".to_owned(), error.to_string()))
+    } else if content_type.contains("merge-patch") {
+        let Some(raw) = existing else {
+            return Err((404, "NotFound".to_owned(), "object not found".to_owned()));
+        };
+        let base = parse_base(raw)?;
+        apply_merge_patch(&base, &patch_doc)
+            .map_err(|error| (422, "Invalid".to_owned(), error.to_string()))
+    } else if content_type.contains("json-patch") {
+        let Some(raw) = existing else {
+            return Err((404, "NotFound".to_owned(), "object not found".to_owned()));
+        };
+        let base = parse_base(raw)?;
+        apply_json_patch(&base, &patch_doc)
+            .map_err(|error| (422, "Invalid".to_owned(), error.to_string()))
+    } else {
+        Err((
+            400,
+            "BadRequest".to_owned(),
+            format!("unsupported patch content type `{content_type}`"),
+        ))
+    }
+}
+
+fn normalized_stored_doc(doc: DynDoc, namespace: Option<&str>, rv: Option<&str>) -> DynDoc {
+    let mut out = doc;
+    if let Some(ns) = namespace
+        && doc_namespace(&out).is_none()
+    {
+        out = set_metadata_string(&out, "namespace", ns).expect("set namespace");
+    }
+    if let Some(rv) = rv {
+        out = set_metadata_string(&out, "resourceVersion", rv).expect("set rv");
+    }
+    out
+}
+
+fn watch_collection_response(
+    state: &MockState,
+    group: &str,
+    version: &str,
+    resource: &str,
+    namespace: Option<&str>,
+    label_selector: Option<&str>,
+    field_selector: Option<&str>,
+) -> Response<Full<Bytes>> {
+    let key = ObjKey {
+        group: group.to_owned(),
+        version: version.to_owned(),
+        resource: resource.to_owned(),
+        namespace: namespace.map(str::to_owned),
+        name: String::new(),
+    };
+    let mut lines = state.watch_events.get(&key).cloned().unwrap_or_default();
+    if lines.is_empty() {
+        let objects = filter_objects(
+            matching_objects(state, group, version, resource, namespace),
+            label_selector,
+            field_selector,
+        );
+        for object in objects {
+            lines.push(format!("{{\"type\":\"ADDED\",\"object\":{}}}", object.json));
+        }
+    }
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("watch response")
+}
+
+async fn handle_request(
+    request: Request<Incoming>,
+    server: MockServer,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let (parts, body) = request.into_parts();
+    let body_bytes = body
+        .collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .unwrap_or_default();
+    let method = parts.method.as_str().to_owned();
+    let path = parts.uri.path().to_owned();
+    let query = parse_query(parts.uri.query());
+    let accept = parts
+        .headers
+        .get("accept")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let content_type = parts
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let request_target = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.to_string(), |pq| pq.as_str().to_owned());
+    server
+        .inner
+        .lock()
+        .unwrap()
+        .requests
+        .push((method.clone(), request_target));
+
+    let response = match path.as_str() {
+        "/api" => json_response(200, API_VERSIONS_JSON.to_owned()),
+        "/apis" => json_response(200, API_GROUPS_JSON.to_owned()),
+        "/api/v1" => json_response(200, CORE_API_RESOURCES_JSON.to_owned()),
+        "/apis/apps/v1" => json_response(200, APPS_API_RESOURCES_JSON.to_owned()),
+        "/version" => json_response(200, VERSION_JSON.to_owned()),
+        _ => match parse_owned_resource(&path) {
+            ResourceRoute::NotFound => status_error(404, "NotFound", "not found"),
+            ResourceRoute::Resource(route) => handle_resource(
+                &server,
+                &method,
+                &route,
+                &query,
+                &accept,
+                &content_type,
+                &body_bytes,
+            ),
+        },
+    };
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_resource(
+    server: &MockServer,
+    method: &str,
+    route: &ParsedRoute,
+    query: &[(String, String)],
+    accept: &str,
+    content_type: &str,
+    body_bytes: &[u8],
+) -> Response<Full<Bytes>> {
+    let mut state = server.inner.lock().unwrap();
+    let _subresource = route.subresource.as_deref();
+    let namespace = route.namespace.as_deref();
+    let label_selector = query_get(query, "labelSelector");
+    let field_selector = query_get(query, "fieldSelector");
+    let dry_run = query_get(query, "dryRun").is_some();
+    match method {
+        "GET" => {
+            if let Some(name) = route.name.as_deref() {
+                let key = ObjKey {
+                    group: route.group.clone(),
+                    version: route.version.clone(),
+                    resource: route.resource.clone(),
+                    namespace: route.namespace.clone(),
+                    name: name.to_owned(),
+                };
+                let Some(stored) = state.store.get(&key).cloned() else {
+                    return status_error(
+                        404,
+                        "NotFound",
+                        &format!("{} \"{}\" not found", route.resource, name),
+                    );
+                };
+                if accept.to_ascii_lowercase().contains("table") {
+                    return json_response(
+                        200,
+                        build_table_json(&route.resource, std::slice::from_ref(&stored.json)),
+                    );
+                }
+                return json_response(200, stored.json);
+            }
+            if query_get(query, "watch") == Some("true") {
+                return watch_collection_response(
+                    &state,
+                    &route.group,
+                    &route.version,
+                    &route.resource,
+                    namespace,
+                    label_selector,
+                    field_selector,
+                );
+            }
+            let objects = filter_objects(
+                matching_objects(
+                    &state,
+                    &route.group,
+                    &route.version,
+                    &route.resource,
+                    namespace,
+                ),
+                label_selector,
+                field_selector,
+            );
+            if accept.to_ascii_lowercase().contains("table") {
+                let raws: Vec<String> = objects.into_iter().map(|object| object.json).collect();
+                return json_response(200, build_table_json(&route.resource, &raws));
+            }
+            let items: Vec<String> = objects.into_iter().map(|object| object.json).collect();
+            json_response(
+                200,
+                format!(
+                    "{{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{{\"resourceVersion\":\"1\"}},\"items\":[{}]}}",
+                    items.join(",")
+                ),
+            )
+        }
+        "POST" => {
+            let Ok(doc) = parse_object_bytes(body_bytes) else {
+                return status_error(400, "BadRequest", "invalid object body");
+            };
+            let name = doc
+                .get_field(doc.root(), "metadata")
+                .and_then(|meta| doc.get_field(meta, "name"))
+                .and_then(|id| doc.as_str(id))
+                .unwrap_or("")
+                .to_owned();
+            if name.is_empty() {
+                return status_error(422, "Invalid", "metadata.name is required");
+            }
+            let key = ObjKey {
+                group: route.group.clone(),
+                version: route.version.clone(),
+                resource: route.resource.clone(),
+                namespace: route.namespace.clone(),
+                name: name.clone(),
+            };
+            if state.store.contains_key(&key) {
+                return status_error(
+                    409,
+                    "AlreadyExists",
+                    &format!("{} \"{}\" already exists", route.resource, name),
+                );
+            }
+            state.next_rv += 1;
+            let rv = state.next_rv.to_string();
+            let normalized = normalized_stored_doc(doc, namespace, Some(&rv));
+            let json = doc_to_json_string(&normalized).expect("encode object");
+            if !dry_run {
+                state.store.insert(
+                    key,
+                    StoredObject {
+                        group: route.group.clone(),
+                        version: route.version.clone(),
+                        resource: route.resource.clone(),
+                        namespace: route.namespace.clone(),
+                        name,
+                        json: json.clone(),
+                    },
+                );
+            }
+            json_response(201, json)
+        }
+        "PUT" => {
+            let Some(name) = route.name.as_deref() else {
+                return status_error(400, "BadRequest", "missing object name");
+            };
+            let key = ObjKey {
+                group: route.group.clone(),
+                version: route.version.clone(),
+                resource: route.resource.clone(),
+                namespace: route.namespace.clone(),
+                name: name.to_owned(),
+            };
+            if !state.store.contains_key(&key) {
+                return status_error(
+                    404,
+                    "NotFound",
+                    &format!("{} \"{}\" not found", route.resource, name),
+                );
+            }
+            let Ok(doc) = parse_object_bytes(body_bytes) else {
+                return status_error(400, "BadRequest", "invalid object body");
+            };
+            state.next_rv += 1;
+            let rv = state.next_rv.to_string();
+            let normalized = normalized_stored_doc(doc, namespace, Some(&rv));
+            let json = doc_to_json_string(&normalized).expect("encode object");
+            if !dry_run {
+                if let Some(stored) = state.store.get_mut(&key) {
+                    stored.json.clone_from(&json);
+                }
+            }
+            json_response(200, json)
+        }
+        "PATCH" => {
+            let Some(name) = route.name.as_deref() else {
+                return status_error(400, "BadRequest", "missing object name");
+            };
+            let key = ObjKey {
+                group: route.group.clone(),
+                version: route.version.clone(),
+                resource: route.resource.clone(),
+                namespace: route.namespace.clone(),
+                name: name.to_owned(),
+            };
+            let existing_json = state.store.get(&key).map(|object| object.json.clone());
+            let Ok(patch_doc) = parse_object_bytes(body_bytes) else {
+                return status_error(400, "BadRequest", "invalid patch body");
+            };
+            let merged = match apply_mock_patch(content_type, existing_json.as_deref(), patch_doc) {
+                Ok(doc) => doc,
+                Err((code, reason, message)) => return status_error(code, &reason, &message),
+            };
+            state.next_rv += 1;
+            let rv = state.next_rv.to_string();
+            let normalized = normalized_stored_doc(merged, namespace, Some(&rv));
+            let json = doc_to_json_string(&normalized).expect("encode object");
+            if !dry_run {
+                state.store.insert(
+                    key,
+                    StoredObject {
+                        group: route.group.clone(),
+                        version: route.version.clone(),
+                        resource: route.resource.clone(),
+                        namespace: route.namespace.clone(),
+                        name: name.to_owned(),
+                        json: json.clone(),
+                    },
+                );
+            }
+            json_response(200, json)
+        }
+        "DELETE" => {
+            let Some(name) = route.name.as_deref() else {
+                return status_error(400, "BadRequest", "missing object name");
+            };
+            let key = ObjKey {
+                group: route.group.clone(),
+                version: route.version.clone(),
+                resource: route.resource.clone(),
+                namespace: route.namespace.clone(),
+                name: name.to_owned(),
+            };
+            if !state.store.contains_key(&key) {
+                return status_error(
+                    404,
+                    "NotFound",
+                    &format!("{} \"{}\" not found", route.resource, name),
+                );
+            }
+            if !dry_run {
+                state.store.remove(&key);
+            }
+            json_response(
+                200,
+                format!(
+                    "{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Success\",\"details\":{{\"name\":{},\"kind\":{}}}}}",
+                    json_quote(name),
+                    json_quote(&route.resource)
+                ),
+            )
+        }
+        _ => status_error(405, "MethodNotAllowed", "method not allowed"),
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kctl-cmd-core-{prefix}-{}-{counter}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+struct TestEnv {
+    server: MockServer,
+    _tmp: TempDir,
+    ctx: CommandContext,
+}
+
+async fn setup_env() -> TestEnv {
+    let (server, base_url) = MockServer::start().await;
+    let tmp = TempDir::new("env");
+    let kubeconfig = tmp.path().join("kubeconfig");
+    let yaml = format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: test\nclusters:\n- name: test\n  cluster:\n    server: {base_url}\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\n    namespace: default\nusers:\n- name: test\n  user:\n    token: test-token\n"
+    );
+    fs::write(&kubeconfig, yaml).expect("write kubeconfig");
+    let flags = GlobalFlags {
+        kubeconfig: Some(kubeconfig),
+        cache_dir: Some(tmp.path().join("cache")),
+        ..GlobalFlags::default()
+    };
+    let ctx = CommandContext::connect(&flags).await.expect("connect");
+    TestEnv {
+        server,
+        _tmp: tmp,
+        ctx,
+    }
+}
+
+fn copy_dir_recursive(source: &Path, target: &Path) {
+    fs::create_dir_all(target).expect("create target dir");
+    for entry in fs::read_dir(source).expect("read source dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        let dest = target.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &dest);
+        } else {
+            fs::copy(&path, &dest).expect("copy file");
+        }
+    }
+}
+
+fn golden_kustomize_03() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/kustomize/03-generators-hash")
+}
+
+fn pod_json(name: &str, app: &str, phase: &str, node: &str, restarts: i64, ready: bool) -> String {
+    let conditions = if ready {
+        "[{\"type\":\"Ready\",\"status\":\"True\"}]"
+    } else {
+        "[{\"type\":\"Ready\",\"status\":\"False\"}]"
+    };
+    let node_field = if node.is_empty() {
+        String::new()
+    } else {
+        format!(",\"nodeName\":\"{node}\"")
+    };
+    format!(
+        "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"name\":\"{name}\",\"namespace\":\"default\",\"labels\":{{\"app\":\"{app}\"}}}},\"spec\":{{\"containers\":[{{\"name\":\"web\",\"image\":\"nginx:1.27\"}}]{node_field}}},\"status\":{{\"phase\":\"{phase}\",\"conditions\":{conditions},\"containerStatuses\":[{{\"name\":\"web\",\"restartCount\":{restarts}}}]}}}}"
+    )
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).expect("utf8")
+}
+
+#[tokio::test]
+async fn apply_kustomize_golden_and_server_side_wave_order() {
+    let env = setup_env().await;
+    let overlay = golden_kustomize_03().join("input/overlays/prod");
+    let args = ApplyArgs {
+        kustomize: Some(overlay.clone()),
+        ..ApplyArgs::default()
+    };
+    let mut out = Vec::new();
+    run_apply(&env.ctx, &args, &mut out)
+        .await
+        .expect("apply -k golden");
+    let text = text_of(&out);
+    let order = [
+        ("configmap/app-config-772thmfk8t created", "configmap"),
+        ("secret/app-secret-mtbbb5ct57 created", "secret"),
+        ("deployment/app created", "deployment"),
+    ];
+    let mut last_position = 0usize;
+    for (needle, _) in order {
+        let position = text.find(needle).unwrap_or_else(|| {
+            panic!("missing status line `{needle}` in:\n{text}");
+        });
+        assert!(
+            position >= last_position,
+            "apply status out of order:\n{text}"
+        );
+        last_position = position;
+    }
+
+    let configmap_raw = env
+        .server
+        .stored_json("configmaps", "app-config-772thmfk8t")
+        .expect("configmap stored");
+    let configmap = parse_json(configmap_raw.as_bytes(), ParseLimits::default()).expect("parse");
+    let data = configmap
+        .get_field(configmap.root(), "data")
+        .expect("configmap data");
+    assert_eq!(
+        data_field(&configmap, data, "API_BASE_URL").as_deref(),
+        Some("https://api.golden.invalid")
+    );
+    assert_eq!(
+        data_field(&configmap, data, "SHARED_KEY").as_deref(),
+        Some("from-overlay-literal")
+    );
+    assert!(configmap.get_field(configmap.root(), "metadata").is_some());
+
+    let secret_raw = env
+        .server
+        .stored_json("secrets", "app-secret-mtbbb5ct57")
+        .expect("secret stored");
+    let secret = parse_json(secret_raw.as_bytes(), ParseLimits::default()).expect("parse");
+    assert_eq!(
+        secret
+            .get_field(secret.root(), "type")
+            .and_then(|id| secret.as_str(id)),
+        Some("Opaque")
+    );
+
+    let deployment_raw = env
+        .server
+        .stored_json("deployments", "app")
+        .expect("deployment stored");
+    assert!(deployment_raw.contains("app-config-772thmfk8t"));
+    assert!(deployment_raw.contains("app-secret-mtbbb5ct57"));
+
+    let mut second_out = Vec::new();
+    run_apply(&env.ctx, &args, &mut second_out)
+        .await
+        .expect("second apply -k");
+    let second_text = text_of(&second_out);
+    assert!(
+        second_text.contains("configmap/app-config-772thmfk8t unchanged"),
+        "expected unchanged configmap:\n{second_text}"
+    );
+    assert!(
+        second_text.contains("secret/app-secret-mtbbb5ct57 unchanged"),
+        "expected unchanged secret:\n{second_text}"
+    );
+    assert!(
+        second_text.contains("deployment/app unchanged"),
+        "expected unchanged deployment:\n{second_text}"
+    );
+
+    // Server-side apply wave ordering: wave 0 (Namespace) must precede wave 1 (ConfigMap)
+    // even when the ConfigMap appears first in the manifest stream.
+    env.server.clear_log();
+    let tmp = TempDir::new("ssa");
+    let manifest = tmp.path().join("ssa.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: ssa-cm\ndata:\n  key: value\n---\napiVersion: v1\nkind: Namespace\nmetadata:\n  name: ssa-ns\n",
+    )
+    .expect("write manifest");
+    let mut ssa_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            server_side: true,
+            force_conflicts: true,
+            ..ApplyArgs::default()
+        },
+        &mut ssa_out,
+    )
+    .await
+    .expect("server-side apply");
+    let ssa_text = text_of(&ssa_out);
+    assert!(ssa_text.contains("configmap/ssa-cm serverside-applied"));
+    assert!(ssa_text.contains("namespace/ssa-ns serverside-applied"));
+    let log = env.server.request_log();
+    let patch_paths: Vec<&str> = log
+        .iter()
+        .filter(|(method, _)| method == "PATCH")
+        .map(|(_, target)| target.as_str())
+        .collect();
+    let ns_index = patch_paths
+        .iter()
+        .position(|target| target.contains("/namespaces/ssa-ns"))
+        .expect("namespace PATCH request");
+    let cm_index = patch_paths
+        .iter()
+        .position(|target| target.contains("/configmaps/ssa-cm"))
+        .expect("configmap PATCH request");
+    assert!(
+        ns_index < cm_index,
+        "namespace wave must precede workload wave: {patch_paths:?}"
+    );
+    assert!(env.server.stored_json("configmaps", "ssa-cm").is_some());
+    assert!(env.server.stored_json("namespaces", "ssa-ns").is_some());
+}
+
+fn data_field(doc: &DynDoc, data_id: kctl_dyndoc::NodeId, key: &str) -> Option<String> {
+    doc.get_field(data_id, key)
+        .and_then(|id| doc.as_str(id))
+        .map(str::to_owned)
+}
+
+#[tokio::test]
+async fn get_formats_sorting_selectors_and_watch() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-b",
+        &pod_json("pod-b", "web", "Running", "node-1", 2, true),
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "api", "Pending", "node-2", 0, false),
+    );
+
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get table");
+    let table_text = text_of(&out);
+    assert!(table_text.contains("NAME"));
+    assert!(table_text.contains("READY"));
+    assert!(table_text.contains("STATUS"));
+    assert!(table_text.contains("pod-a"));
+    assert!(table_text.contains("pod-b"));
+    assert!(!table_text.contains("NODE"));
+
+    let mut wide_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Wide,
+                show_labels: true,
+                show_kind: true,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut wide_out,
+    )
+    .await
+    .expect("get wide");
+    let wide_text = text_of(&wide_out);
+    assert!(wide_text.contains("NODE"));
+    assert!(wide_text.contains("LABELS"));
+    assert!(wide_text.contains("node-1"));
+    assert!(wide_text.contains("pod/pod-b"));
+
+    let mut name_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut name_out,
+    )
+    .await
+    .expect("get name");
+    let name_text = text_of(&name_out);
+    assert!(name_text.contains("pods/pod-a"));
+    assert!(name_text.contains("pods/pod-b"));
+
+    let mut json_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Json,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut json_out,
+    )
+    .await
+    .expect("get json");
+    let json_doc = parse_json(&json_out, ParseLimits::default()).expect("parse get json");
+    assert_eq!(
+        json_doc
+            .get_field(json_doc.root(), "kind")
+            .and_then(|id| json_doc.as_str(id)),
+        Some("List")
+    );
+    let items = json_doc
+        .get_field(json_doc.root(), "items")
+        .and_then(|id| json_doc.array(id))
+        .expect("items array");
+    assert_eq!(items.len(), 2);
+
+    let mut yaml_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Yaml,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut yaml_out,
+    )
+    .await
+    .expect("get yaml");
+    let yaml_text = text_of(&yaml_out);
+    assert!(yaml_text.contains("kind: List"));
+    assert!(yaml_text.contains("name: pod-a"));
+
+    let mut jsonpath_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::JsonPath("{.items[*].metadata.name}".to_owned()),
+                sort_by: Some(".metadata.name".to_owned()),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut jsonpath_out,
+    )
+    .await
+    .expect("get jsonpath");
+    let jsonpath_text = text_of(&jsonpath_out);
+    assert_eq!(jsonpath_text, "pod-a pod-b");
+
+    let mut columns_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::CustomColumns(
+                    "NAME:.metadata.name,PHASE:.status.phase".to_owned(),
+                ),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut columns_out,
+    )
+    .await
+    .expect("get custom columns");
+    let columns_text = text_of(&columns_out);
+    assert!(columns_text.contains("NAME"));
+    assert!(columns_text.contains("PHASE"));
+    assert!(columns_text.contains("Running"));
+
+    let mut template_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::GoTemplate(
+                    "{{range .items}}{{.metadata.name}} {{end}}".to_owned(),
+                ),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut template_out,
+    )
+    .await
+    .expect("get go-template");
+    assert_eq!(text_of(&template_out), "pod-a pod-b ");
+
+    let mut field_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            field_selector: Some("metadata.name=pod-a".to_owned()),
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut field_out,
+    )
+    .await
+    .expect("get field selector");
+    let field_text = text_of(&field_out);
+    assert!(field_text.contains("pods/pod-a"));
+    assert!(!field_text.contains("pods/pod-b"));
+
+    let mut label_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            selector: Some("app=web".to_owned()),
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut label_out,
+    )
+    .await
+    .expect("get label selector");
+    let label_text = text_of(&label_out);
+    assert!(label_text.contains("pods/pod-b"));
+    assert!(!label_text.contains("pods/pod-a"));
+
+    let watch_pod = pod_json("pod-watch", "web", "Running", "node-3", 0, true);
+    env.server
+        .add_watch_event("", "v1", "pods", Some("default"), "ADDED", &watch_pod);
+    env.server
+        .add_watch_event("", "v1", "pods", Some("default"), "MODIFIED", &watch_pod);
+    env.server
+        .add_watch_event("", "v1", "pods", Some("default"), "DELETED", &watch_pod);
+    let mut watch_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            watch: true,
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut watch_out,
+    )
+    .await
+    .expect("get watch");
+    let watch_text = text_of(&watch_out);
+    let occurrences = watch_text.matches("pods/pod-watch").count();
+    assert!(
+        occurrences >= 3,
+        "expected streaming watch events in output:\n{watch_text}"
+    );
+}
+
+#[tokio::test]
+async fn diff_clean_after_apply_and_exit_one_after_local_change() {
+    let env = setup_env().await;
+    let golden = golden_kustomize_03();
+    let tmp = TempDir::new("diff");
+    let copy_root = tmp.path().join("case");
+    copy_dir_recursive(&golden.join("input"), &copy_root);
+    let overlay = copy_root.join("overlays/prod");
+
+    let mut apply_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            kustomize: Some(overlay.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut apply_out,
+    )
+    .await
+    .expect("apply");
+
+    let mut diff_out = Vec::new();
+    run_diff(
+        &env.ctx,
+        &DiffArgs {
+            kustomize: Some(overlay.clone()),
+            ..DiffArgs::default()
+        },
+        &mut diff_out,
+    )
+    .await
+    .expect("clean diff");
+    assert!(
+        diff_out.is_empty(),
+        "expected no diff after apply, got:\n{}",
+        text_of(&diff_out)
+    );
+
+    let deployment_path = copy_root.join("base/deployment.yaml");
+    let deployment = fs::read_to_string(&deployment_path).expect("read deployment");
+    assert!(deployment.contains("replicas: 1"));
+    fs::write(
+        &deployment_path,
+        deployment.replace("replicas: 1", "replicas: 3"),
+    )
+    .expect("write deployment");
+
+    let mut changed_diff = Vec::new();
+    let error = run_diff(
+        &env.ctx,
+        &DiffArgs {
+            kustomize: Some(overlay),
+            ..DiffArgs::default()
+        },
+        &mut changed_diff,
+    )
+    .await
+    .expect_err("diff should report differences");
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(error.kind(), CmdErrorKind::DiffFound);
+    let diff_text = text_of(&changed_diff);
+    assert!(diff_text.contains("--- live"), "{diff_text}");
+    assert!(diff_text.contains("+++ merged"), "{diff_text}");
+    assert!(diff_text.contains("@@"), "{diff_text}");
+    assert!(
+        diff_text
+            .lines()
+            .any(|line| line.starts_with('-') && line.contains("replicas: 1")),
+        "{diff_text}"
+    );
+    assert!(
+        diff_text
+            .lines()
+            .any(|line| line.starts_with('+') && line.contains("replicas: 3")),
+        "{diff_text}"
+    );
+}
+
+#[tokio::test]
+async fn patch_label_annotate_create_replace_delete_and_wait() {
+    let env = setup_env().await;
+    let pod_v1 = r#"{
+      "apiVersion":"v1","kind":"Pod",
+      "metadata":{"name":"pod-a","namespace":"default","labels":{"app":"web","keep":"yes"},"annotations":{"existing":"1"}},
+      "spec":{"containers":[{"name":"web","image":"nginx:1.25","ports":[{"containerPort":80}]}]},
+      "status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}]}
+    }"#;
+    env.server
+        .seed_object("", "v1", "pods", Some("default"), "pod-a", pod_v1);
+
+    let mut out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "pod".to_owned(),
+            name: "pod-a".to_owned(),
+            patch_type: PatchKind::Strategic,
+            patch: Some(
+                r#"{"spec":{"containers":[{"name":"web","image":"nginx:1.27"}]}}"#.to_owned(),
+            ),
+            ..PatchArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("strategic patch");
+    assert_eq!(text_of(&out), "pod/pod-a patched\n");
+    let stored = parse_json(
+        env.server.stored_json("pods", "pod-a").unwrap().as_bytes(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    let containers = stored
+        .get_field(stored.root(), "spec")
+        .and_then(|spec| stored.get_field(spec, "containers"))
+        .unwrap();
+    let first = stored.array(containers).unwrap()[0];
+    assert_eq!(
+        stored
+            .get_field(first, "image")
+            .and_then(|id| stored.as_str(id)),
+        Some("nginx:1.27")
+    );
+    assert!(stored.get_field(first, "ports").is_some());
+
+    let mut merge_out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "pod".to_owned(),
+            name: "pod-a".to_owned(),
+            patch_type: PatchKind::Merge,
+            patch: Some(r#"{"metadata":{"labels":{"tier":"backend"}}}"#.to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut merge_out,
+    )
+    .await
+    .expect("merge patch");
+    let stored = parse_json(
+        env.server.stored_json("pods", "pod-a").unwrap().as_bytes(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        stored
+            .get_field(stored.root(), "metadata")
+            .and_then(|meta| stored.get_field(meta, "labels"))
+            .and_then(|labels| stored.get_field(labels, "tier"))
+            .and_then(|id| stored.as_str(id)),
+        Some("backend")
+    );
+    assert_eq!(
+        stored
+            .get_field(stored.root(), "metadata")
+            .and_then(|meta| stored.get_field(meta, "labels"))
+            .and_then(|labels| stored.get_field(labels, "keep"))
+            .and_then(|id| stored.as_str(id)),
+        Some("yes")
+    );
+
+    let tmp = TempDir::new("patch");
+    let patch_file = tmp.path().join("json-patch.json");
+    fs::write(
+        &patch_file,
+        r#"[{"op":"replace","path":"/spec/containers/0/image","value":"nginx:1.28"}]"#,
+    )
+    .unwrap();
+    let mut json_patch_out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "pod".to_owned(),
+            name: "pod-a".to_owned(),
+            patch_type: PatchKind::Json,
+            patch_file: Some(patch_file),
+            ..PatchArgs::default()
+        },
+        &mut json_patch_out,
+    )
+    .await
+    .expect("json patch");
+    assert!(
+        env.server
+            .stored_json("pods", "pod-a")
+            .unwrap()
+            .contains("nginx:1.28")
+    );
+
+    // Dry-run patch must not mutate the stored object.
+    let mut dry_out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "pod".to_owned(),
+            name: "pod-a".to_owned(),
+            patch_type: PatchKind::Merge,
+            patch: Some(r#"{"metadata":{"labels":{"dry":"true"}}}"#.to_owned()),
+            dry_run: DryRunMode::Client,
+            ..PatchArgs::default()
+        },
+        &mut dry_out,
+    )
+    .await
+    .expect("dry-run patch");
+    assert!(text_of(&dry_out).contains("patched (dry run)"));
+    assert!(
+        !env.server
+            .stored_json("pods", "pod-a")
+            .unwrap()
+            .contains("\"dry\"")
+    );
+
+    let mut label_out = Vec::new();
+    run_label(
+        &env.ctx,
+        &MetaArgs {
+            resource: "pod".to_owned(),
+            names: vec!["pod-a".to_owned()],
+            updates: vec!["team=core".to_owned(), "app=web".to_owned()],
+            ..MetaArgs::default()
+        },
+        &mut label_out,
+    )
+    .await
+    .expect("label");
+    assert_eq!(text_of(&label_out), "pod/pod-a labeled\n");
+    assert!(
+        env.server
+            .stored_json("pods", "pod-a")
+            .unwrap()
+            .contains("team=\\\"core\\\"")
+            || env
+                .server
+                .stored_json("pods", "pod-a")
+                .unwrap()
+                .contains("\"team\":\"core\"")
+    );
+    let conflict = run_label(
+        &env.ctx,
+        &MetaArgs {
+            resource: "pod".to_owned(),
+            names: vec!["pod-a".to_owned()],
+            updates: vec!["app=evil".to_owned()],
+            overwrite: false,
+            ..MetaArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("label conflict without overwrite");
+    assert_eq!(conflict.kind(), CmdErrorKind::Conflict);
+    run_label(
+        &env.ctx,
+        &MetaArgs {
+            resource: "pod".to_owned(),
+            names: vec!["pod-a".to_owned()],
+            updates: vec!["app=evil".to_owned()],
+            overwrite: true,
+            ..MetaArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("label overwrite");
+    assert!(
+        env.server
+            .stored_json("pods", "pod-a")
+            .unwrap()
+            .contains("evil")
+    );
+
+    let mut annotate_out = Vec::new();
+    run_annotate(
+        &env.ctx,
+        &MetaArgs {
+            resource: "pod".to_owned(),
+            names: vec!["pod-a".to_owned()],
+            updates: vec!["owner=platform".to_owned(), "existing-".to_owned()],
+            ..MetaArgs::default()
+        },
+        &mut annotate_out,
+    )
+    .await
+    .expect("annotate");
+    assert_eq!(text_of(&annotate_out), "pod/pod-a annotated\n");
+    let stored_annotations = parse_json(
+        env.server.stored_json("pods", "pod-a").unwrap().as_bytes(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    let annotations = stored_annotations
+        .get_field(stored_annotations.root(), "metadata")
+        .and_then(|meta| stored_annotations.get_field(meta, "annotations"))
+        .unwrap();
+    assert_eq!(
+        stored_annotations
+            .get_field(annotations, "owner")
+            .and_then(|id| stored_annotations.as_str(id)),
+        Some("platform")
+    );
+    assert!(
+        stored_annotations
+            .get_field(annotations, "existing")
+            .is_none()
+    );
+
+    let waiter_server = env.server.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        waiter_server.set_condition("pods", "pod-a", "Ready", "True");
+    });
+    let mut wait_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            names: vec!["pod-a".to_owned()],
+            condition: "condition=Ready".to_owned(),
+            timeout: Some(Duration::from_secs(3)),
+            poll_interval: Some(Duration::from_millis(20)),
+            ..WaitArgs::default()
+        },
+        &mut wait_out,
+    )
+    .await
+    .expect("wait condition Ready");
+
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            names: vec!["pod-a".to_owned()],
+            condition: "jsonpath={.status.phase}=Running".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(20)),
+            ..WaitArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("wait jsonpath");
+
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-slow",
+        &pod_json("pod-slow", "api", "Pending", "", 0, false),
+    );
+    let slow_err = run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            names: vec!["pod-slow".to_owned()],
+            condition: "condition=Ready=True".to_owned(),
+            timeout: Some(Duration::from_millis(80)),
+            poll_interval: Some(Duration::from_millis(15)),
+            ..WaitArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("wait should time out");
+    assert_eq!(slow_err.kind(), CmdErrorKind::Timeout);
+
+    let deleter_server = env.server.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        deleter_server.remove_stored("pods", "pod-a");
+    });
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod/pod-a".to_owned()],
+            condition: "delete".to_owned(),
+            timeout: Some(Duration::from_secs(3)),
+            poll_interval: Some(Duration::from_millis(20)),
+            ..WaitArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("wait delete");
+    assert!(env.server.stored_json("pods", "pod-a").is_none());
+
+    // create generators: namespace, configmap, secret
+    let mut ns_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("namespace".to_owned()),
+            name: Some("demo".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut ns_out,
+    )
+    .await
+    .expect("create namespace");
+    assert!(env.server.stored_json("namespaces", "demo").is_some());
+    assert!(text_of(&ns_out).contains("namespace/demo created"));
+
+    let gen_file = tmp.path().join("literal.txt");
+    fs::write(&gen_file, "from-file-value").unwrap();
+    let env_file = tmp.path().join("sample.env");
+    fs::write(&env_file, "ENV_A=alpha\n# comment\nENV_B=beta\n").unwrap();
+    let mut cm_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-one".to_owned()),
+            literals: vec!["A=1".to_owned(), "B=two".to_owned()],
+            from_files: vec![format!("KEY={}", gen_file.display())],
+            from_env_files: vec![env_file.display().to_string()],
+            ..CreateArgs::default()
+        },
+        &mut cm_out,
+    )
+    .await
+    .expect("create configmap");
+    assert!(text_of(&cm_out).contains("configmap/cfg-one created"));
+    let cfg = parse_json(
+        env.server
+            .stored_json("configmaps", "cfg-one")
+            .unwrap()
+            .as_bytes(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    let data = cfg.get_field(cfg.root(), "data").unwrap();
+    assert_eq!(data_field(&cfg, data, "A").as_deref(), Some("1"));
+    assert_eq!(
+        data_field(&cfg, data, "KEY").as_deref(),
+        Some("from-file-value")
+    );
+    assert_eq!(data_field(&cfg, data, "ENV_A").as_deref(), Some("alpha"));
+
+    let mut secret_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("secret".to_owned()),
+            name: Some("sec-one".to_owned()),
+            literals: vec!["TOKEN=secret".to_owned()],
+            secret_type: Some("Opaque".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut secret_out,
+    )
+    .await
+    .expect("create secret");
+    assert!(text_of(&secret_out).contains("secret/sec-one created"));
+    let secret = parse_json(
+        env.server
+            .stored_json("secrets", "sec-one")
+            .unwrap()
+            .as_bytes(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        secret
+            .get_field(secret.root(), "type")
+            .and_then(|id| secret.as_str(id)),
+        Some("Opaque")
+    );
+    assert_eq!(
+        data_field(
+            &secret,
+            secret.get_field(secret.root(), "data").unwrap(),
+            "TOKEN"
+        )
+        .as_deref(),
+        Some(kctl_kubeconfig::encode_base64(b"secret").as_str())
+    );
+
+    // create -f and replace (PUT + --force delete/recreate)
+    let create_manifest = tmp.path().join("cfg-file.yaml");
+    fs::write(
+        &create_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-file\ndata:\n  A: old\n",
+    )
+    .unwrap();
+    let mut create_file_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(create_manifest.clone()),
+            ..CreateArgs::default()
+        },
+        &mut create_file_out,
+    )
+    .await
+    .expect("create -f");
+    assert!(text_of(&create_file_out).contains("configmap/cfg-file created"));
+    assert!(env.server.stored_json("configmaps", "cfg-file").is_some());
+
+    fs::write(
+        &create_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-file\ndata:\n  A: updated\n",
+    )
+    .unwrap();
+    let mut replace_out = Vec::new();
+    run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            filename: Some(create_manifest.clone()),
+            ..ReplaceArgs::default()
+        },
+        &mut replace_out,
+    )
+    .await
+    .expect("replace");
+    assert!(text_of(&replace_out).contains("configmap/cfg-file replaced"));
+    assert!(
+        env.server
+            .stored_json("configmaps", "cfg-file")
+            .unwrap()
+            .contains("updated")
+    );
+
+    fs::write(
+        &create_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-file\ndata:\n  A: forced\n",
+    )
+    .unwrap();
+    let mut replace_force_out = Vec::new();
+    run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            filename: Some(create_manifest.clone()),
+            force: true,
+            ..ReplaceArgs::default()
+        },
+        &mut replace_force_out,
+    )
+    .await
+    .expect("replace --force");
+    assert!(text_of(&replace_force_out).contains("configmap/cfg-file replaced"));
+    assert!(
+        env.server
+            .stored_json("configmaps", "cfg-file")
+            .unwrap()
+            .contains("forced")
+    );
+
+    // delete named, ignore-not-found, and delete -f
+    let mut delete_out = Vec::new();
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["configmap".to_owned()],
+            names: vec!["cfg-one".to_owned()],
+            ..DeleteArgs::default()
+        },
+        &mut delete_out,
+    )
+    .await
+    .expect("delete named");
+    assert_eq!(text_of(&delete_out), "configmap \"cfg-one\" deleted\n");
+    assert!(env.server.stored_json("configmaps", "cfg-one").is_none());
+    let missing = run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["configmap".to_owned()],
+            names: vec!["cfg-one".to_owned()],
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("delete missing object");
+    assert_eq!(missing.kind(), CmdErrorKind::NotFound);
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["configmap".to_owned()],
+            names: vec!["cfg-one".to_owned()],
+            ignore_not_found: true,
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("delete ignore-not-found");
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            filename: Some(create_manifest),
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("delete -f");
+    assert!(env.server.stored_json("configmaps", "cfg-file").is_none());
+
+    // delete with label selector and --all
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-x",
+        &pod_json("pod-x", "web", "Running", "", 0, true),
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-y",
+        &pod_json("pod-y", "api", "Running", "", 0, true),
+    );
+    let mut selector_delete_out = Vec::new();
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["pods".to_owned()],
+            selector: Some("app=web".to_owned()),
+            ..DeleteArgs::default()
+        },
+        &mut selector_delete_out,
+    )
+    .await
+    .expect("delete selector");
+    let selector_text = text_of(&selector_delete_out);
+    assert!(selector_text.contains("pod \"pod-x\" deleted"));
+    assert!(!selector_text.contains("pod-y"));
+    assert!(env.server.stored_json("pods", "pod-x").is_none());
+    assert!(env.server.stored_json("pods", "pod-y").is_some());
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["pods".to_owned()],
+            all: true,
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("delete --all");
+    assert!(env.server.stored_json("pods", "pod-y").is_none());
+    assert!(env.server.stored_json("pods", "pod-slow").is_none());
+}
+
+#[tokio::test]
+async fn config_subcommands_cover_contexts_view_and_mutations() {
+    let tmp = TempDir::new("config");
+    let kubeconfig = tmp.path().join("config");
+    let yaml = r#"apiVersion: v1
+kind: Config
+current-context: ctx-a
+clusters:
+- name: cl-a
+  cluster:
+    server: http://127.0.0.1:1
+- name: cl-b
+  cluster:
+    server: http://127.0.0.1:2
+      insecure-skip-tls-verify: true
+contexts:
+- name: ctx-a
+  context:
+    cluster: cl-a
+    user: u-a
+    namespace: ns-a
+- name: ctx-b
+  context:
+    cluster: cl-b
+    user: u-b
+    namespace: ns-b
+users:
+- name: u-a
+  user:
+    token: super-secret-token
+- name: u-b
+  user:
+    token: other-token
+"#;
+    // Fix indentation for insecure-skip-tls-verify field to be valid YAML.
+    let yaml = yaml.replace(
+        "    server: http://127.0.0.1:2\n      insecure-skip-tls-verify: true",
+        "    server: http://127.0.0.1:2\n    insecure-skip-tls-verify: true",
+    );
+    fs::write(&kubeconfig, yaml).unwrap();
+
+    let mut contexts_out = Vec::new();
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::GetContexts,
+        },
+        &mut contexts_out,
+    )
+    .expect("get-contexts");
+    let contexts_text = text_of(&contexts_out);
+    assert!(contexts_text.contains("CURRENT"));
+    assert!(contexts_text.contains("ctx-a"));
+    assert!(contexts_text.contains("ctx-b"));
+    assert!(contexts_text.lines().any(|line| line.starts_with('*')));
+
+    let mut current_out = Vec::new();
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::CurrentContext,
+        },
+        &mut current_out,
+    )
+    .expect("current-context");
+    assert_eq!(text_of(&current_out), "ctx-a\n");
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::UseContext {
+                name: "ctx-b".to_owned(),
+            },
+        },
+        &mut Vec::new(),
+    )
+    .expect("use-context");
+    let loaded = load_from_paths([&kubeconfig]).expect("reload");
+    assert_eq!(loaded.current_context.as_deref(), Some("ctx-b"));
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetContext {
+                name: "ctx-c".to_owned(),
+                cluster: Some("cl-b".to_owned()),
+                user: Some("u-b".to_owned()),
+                namespace: Some("ns-c".to_owned()),
+            },
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-context");
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCluster {
+                name: "cl-new".to_owned(),
+                server: Some("https://example.invalid".to_owned()),
+                certificate_authority: Some("/tmp/ca.crt".to_owned()),
+                insecure_skip_tls_verify: Some(true),
+            },
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-cluster");
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCredentials {
+                name: "u-new".to_owned(),
+                token: Some("new-token".to_owned()),
+                username: Some("admin".to_owned()),
+                password: Some("pw".to_owned()),
+                client_certificate: Some("/tmp/client.crt".to_owned()),
+                client_key: Some("/tmp/client.key".to_owned()),
+            },
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-credentials");
+    let loaded = load_from_paths([&kubeconfig]).expect("reload mutations");
+    let ctx_c = loaded.contexts.get("ctx-c").expect("ctx-c");
+    assert_eq!(ctx_c.cluster, "cl-b");
+    assert_eq!(ctx_c.user, "u-b");
+    assert_eq!(ctx_c.namespace.as_deref(), Some("ns-c"));
+    let cluster_new = loaded.clusters.get("cl-new").expect("cl-new");
+    assert_eq!(cluster_new.server, "https://example.invalid");
+    assert_eq!(cluster_new.insecure_skip_tls_verify, Some(true));
+    let user_new = loaded.users.get("u-new").expect("u-new");
+    assert_eq!(
+        user_new
+            .token
+            .as_ref()
+            .map(kctl_kubeconfig::SecretString::expose_secret),
+        Some("new-token")
+    );
+    assert_eq!(user_new.username.as_deref(), Some("admin"));
+
+    let mut view_out = Vec::new();
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::View {
+                minify: true,
+                raw: false,
+            },
+        },
+        &mut view_out,
+    )
+    .expect("view minify redacted");
+    let view_text = text_of(&view_out);
+    assert!(view_text.contains("ctx-b"));
+    assert!(!view_text.contains("ctx-a"));
+    assert!(view_text.contains("REDACTED"));
+    assert!(!view_text.contains("super-secret-token"));
+
+    let mut raw_view = Vec::new();
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig),
+            action: ConfigAction::View {
+                minify: false,
+                raw: true,
+            },
+        },
+        &mut raw_view,
+    )
+    .expect("view raw");
+    let raw_text = text_of(&raw_view);
+    assert!(raw_text.contains("super-secret-token"));
+    assert!(raw_text.contains("ctx-a"));
+}
+
+#[tokio::test]
+async fn info_api_resources_api_versions_and_version() {
+    let env = setup_env().await;
+
+    let mut resources_out = Vec::new();
+    run_api_resources(&env.ctx, &ApiResourcesArgs::default(), &mut resources_out)
+        .expect("api-resources");
+    let resources_text = text_of(&resources_out);
+    assert!(resources_text.contains("NAME"));
+    assert!(resources_text.contains("SHORTNAMES"));
+    assert!(resources_text.contains("APIVERSION"));
+    assert!(resources_text.contains("NAMESPACED"));
+    assert!(resources_text.contains("KIND"));
+    assert!(resources_text.contains("pods"));
+    assert!(resources_text.contains("deployments"));
+    assert!(resources_text.contains("apps/v1"));
+
+    let mut namespaced_out = Vec::new();
+    run_api_resources(
+        &env.ctx,
+        &ApiResourcesArgs {
+            namespaced: true,
+            ..ApiResourcesArgs::default()
+        },
+        &mut namespaced_out,
+    )
+    .expect("api-resources namespaced");
+    let namespaced_text = text_of(&namespaced_out);
+    assert!(namespaced_text.contains("pods"));
+    assert!(
+        !namespaced_text
+            .lines()
+            .any(|line| line.starts_with("namespaces "))
+    );
+
+    let mut group_out = Vec::new();
+    run_api_resources(
+        &env.ctx,
+        &ApiResourcesArgs {
+            api_group: Some("apps".to_owned()),
+            ..ApiResourcesArgs::default()
+        },
+        &mut group_out,
+    )
+    .expect("api-resources group");
+    let group_text = text_of(&group_out);
+    assert!(group_text.contains("deployments"));
+    assert!(!group_text.contains("pods"));
+
+    let mut no_headers_out = Vec::new();
+    run_api_resources(
+        &env.ctx,
+        &ApiResourcesArgs {
+            api_group: Some("apps".to_owned()),
+            no_headers: true,
+            output: ApiResourcesFormat::Name,
+            ..ApiResourcesArgs::default()
+        },
+        &mut no_headers_out,
+    )
+    .expect("api-resources name");
+    assert_eq!(text_of(&no_headers_out), "deployments.apps\n");
+
+    let mut wide_out = Vec::new();
+    run_api_resources(
+        &env.ctx,
+        &ApiResourcesArgs {
+            api_group: Some("apps".to_owned()),
+            output: ApiResourcesFormat::Wide,
+            ..ApiResourcesArgs::default()
+        },
+        &mut wide_out,
+    )
+    .expect("api-resources wide");
+    assert!(text_of(&wide_out).contains("VERBS"));
+
+    let mut versions_out = Vec::new();
+    run_api_versions(&env.ctx, &mut versions_out).expect("api-versions");
+    let versions_text = text_of(&versions_out);
+    let version_lines: Vec<&str> = versions_text.lines().collect();
+    assert!(version_lines.contains(&"v1"));
+    assert!(version_lines.contains(&"apps/v1"));
+    assert!(version_lines.windows(2).all(|pair| pair[0] <= pair[1]));
+
+    let mut client_version = Vec::new();
+    run_version(
+        &env.ctx,
+        &VersionArgs { client_only: true },
+        &mut client_version,
+    )
+    .await
+    .expect("version client");
+    let client_text = text_of(&client_version);
+    assert!(client_text.contains("Client Version: v"));
+    assert!(!client_text.contains("Server Version"));
+
+    let mut server_version = Vec::new();
+    run_version(
+        &env.ctx,
+        &VersionArgs { client_only: false },
+        &mut server_version,
+    )
+    .await
+    .expect("version server");
+    let server_text = text_of(&server_version);
+    assert!(server_text.contains("Client Version: v"));
+    assert!(server_text.contains("Server Version: v1.30.0"));
+
+    let offline = CommandContext::offline("default");
+    let mut offline_out = Vec::new();
+    run_api_resources(
+        &offline,
+        &ApiResourcesArgs {
+            output: ApiResourcesFormat::Name,
+            ..ApiResourcesArgs::default()
+        },
+        &mut offline_out,
+    )
+    .expect("offline api-resources");
+    assert!(text_of(&offline_out).contains("pods"));
+
+    // kustomize wrapper emits canonical YAML for the golden overlay.
+    let mut kustomize_out = Vec::new();
+    run_kustomize(
+        &KustomizeArgs {
+            dir: Some(golden_kustomize_03().join("input/overlays/prod")),
+            load_restrictor: None,
+        },
+        &mut kustomize_out,
+    )
+    .expect("kustomize");
+    let kustomize_text = text_of(&kustomize_out);
+    assert!(kustomize_text.contains("kind: ConfigMap"));
+    assert!(kustomize_text.contains("app-config-772thmfk8t"));
+    assert!(kustomize_text.contains("kind: Deployment"));
+}

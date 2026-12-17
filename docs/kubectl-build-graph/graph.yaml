@@ -340,7 +340,8 @@
   title: Tier-1 pooled HTTP/2 `hyper` + `rustls` (`ring`) Kubernetes remote client
   phase: 2
   track: '03'
-  status: todo
+  status: done
+  owner: deepseek-1214-client
   depends_on:
   - kctl-wire
   - kctl-kubeconfig
@@ -355,12 +356,15 @@
   proposed_by:
   - neon
   notes: Uses pure-Rust `rustls` + `ring` (zero OpenSSL) and shares one pooled HTTP/2 connection across bulk manifest operations.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-client (hyper 1.x + tokio-rustls ring, 0 OpenSSL, 0 rustkube deps) — 8/8 mock H1/H2 apiserver tests pass (CRUD, continue pagination, Protobuf + 406 JSON fallback, gzip, ETag 304, Status errors, streaming NDJSON/Proto watch, wave-ordered batch apply), clippy -D warnings clean under Forge'
 - id: kctl-discovery
   kind: crate
   title: Tier-1 Aggregated Discovery v2, binary mmap disk cache & RESTMapper
   phase: 2
   track: '03'
-  status: todo
+  status: done
+  owner: deepseek-1214-discovery
   depends_on:
   - kctl-client
   - kctl-openapi
@@ -375,12 +379,15 @@
   proposed_by:
   - neon
   notes: Eliminates one of Go `kubectl`'s biggest hidden latencies (re-reading dozens of per-group JSON discovery files on every command).
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-discovery (0 rustkube deps) — 7/7 tests pass (Aggregated Discovery v2 + CRD, ETag 304, legacy fallback, KDSC atomic binary cache, RestMapper plural/singular/kind/shortname/GVK/all), clippy -D warnings clean under Forge'
 - id: kctl-cmd-core
   kind: crate
   title: Tier-2 core CRUD commands + Day-1 `apply -k` & `kustomize`
   phase: 2
   track: '05'
-  status: todo
+  status: done
+  owner: deepseek-1214-cmd-core
   depends_on:
   - kctl-discovery
   - kctl-table
@@ -397,12 +404,15 @@
   proposed_by:
   - neon
   notes: Compiles at `opt-level = "z"` while delegating all heavy parsing/transform/format work to `opt-level = 3` kernels.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-cmd-core — 16 modules covering get/watch/apply(-f,-k,SSA,3-way)/kustomize/delete/patch/create/replace/diff/wait/label/annotate/config/api-resources/api-versions/version; 6 stateful mock apiserver E2E suites pass + full workspace 172/172 tests clean under Forge'
 - id: kctl-cli-bin
   kind: crate
   title: Tier-3 static-dispatch `kctl` binary, `__complete` & plugin runner
   phase: 2
   track: '05'
-  status: todo
+  status: done
+  owner: deepseek-1214-cli-bin
   depends_on:
   - kctl-cmd-core
   soft_after: []
@@ -416,12 +426,15 @@
   proposed_by:
   - neon
   notes: Static argv dispatch avoids Go Cobra's ~30-50 ms eager command-tree allocation on every invocation.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl (0 clap, lazy Tokio runtime) — 5/5 tests pass incl. CountingAlloc zero-alloc for version/help/__complete + mock apiserver CLI E2E + plugin PATH dispatch; Forge release binary 3,888,072 B (3.71 MiB <= 10 MiB)'
 - id: m-daily-driver
   kind: milestone
   title: Daily-driver drop-in — core CRUD, `apply -k`, completions & plugins green
   phase: 2
   track: ops
-  status: todo
+  status: done
+  owner: neon-4
   depends_on:
   - kctl-cli-bin
   soft_after: []
@@ -434,12 +447,15 @@
   proposed_by:
   - neon
   notes: Covers ~80-85% of daily engineering and CI workflows with full Day-1 Kustomize support.
+  evidence:
+  - '2026-12-17: Full Forge release kctl (3.71 MiB) bench.py diff vs Go kubectl v1.37.2+k3s1 (15 iters, 4/4 supported) — cold_complete 81.85ms->1.52ms (53.85x), cold_help 85.07ms->1.48ms (57.32x), cold_version_client 78.46ms->1.58ms (49.69x), kustomize_build 156.28ms->3.65ms (42.77x), RSS 10.7-13.4x smaller'
 - id: kctl-stream
   kind: crate
   title: Tier-1 zero-alloc SPDY/3.1, WebSocket `v1-v5`, port-forward & `tar` framing
   phase: 3
   track: '06'
-  status: todo
+  status: done
+  owner: deepseek-1214-stream
   depends_on:
   - kctl-client
   soft_after: []
@@ -453,12 +469,15 @@
   proposed_by:
   - neon
   notes: High-throughput streaming path kept in `opt-level = 3` for fast `logs -f`, `cp`, and `port-forward`.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-stream (opt-level=3, 0 external deps) — 17/17 tests pass (4 CountingAlloc zero-alloc encoders for WS/SPDY/resize/tar + 13 framing/split/CVE traversal tests), clippy -D warnings clean under Forge'
 - id: kctl-cmd-stream
   kind: crate
   title: Tier-2 streaming & interactive commands (`logs`, `exec`, `port-forward`, `cp`, `debug`)
   phase: 3
   track: '06'
-  status: todo
+  status: done
+  owner: deepseek-1214-cmd-stream
   depends_on:
   - kctl-stream
   - kctl-cli-bin
@@ -473,12 +492,15 @@
   proposed_by:
   - neon
   notes: Uses `rustix` / minimal terminal raw-mode handling without unsafe in crate code.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-cmd-stream — logs/exec/attach/port-forward/cp/debug/proxy over WebSocket v5 + kctl-stream; 11/11 mock WebSocket apiserver E2E tests pass (incl. exit code 42, resize frames, TCP echo port-forward, tar upload/download + CVE traversal rejection) + full workspace 194/194 tests clean under Forge'
 - id: kctl-gotemplate
   kind: crate
   title: Tier-1 upstream-compatible `-o go-template` & `go-template-file` evaluator
   phase: 3
   track: '04'
-  status: todo
+  status: done
+  owner: deepseek-1214-gotemplate
   depends_on:
   - kctl-query
   soft_after: []
@@ -492,12 +514,15 @@
   proposed_by:
   - neon
   notes: Closes one of the largest script-compatibility gaps in production Kubernetes tooling.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-gotemplate (0 external deps) — 4/4 golden go-template vectors (bringing offline golden corpus to 35/35 = 100%), 9/9 tests + clippy -D warnings clean under Forge'
 - id: kctl-cmd-workloads
   kind: crate
   title: Tier-2 `describe` (~40 printers), `explain`, `rollout`, `drain`, `top`, `auth` & `edit`
   phase: 3
   track: '05'
-  status: todo
+  status: done
+  owner: deepseek-1214-workloads
   depends_on:
   - kctl-cmd-core
   - kctl-gotemplate
@@ -513,12 +538,15 @@
   proposed_by:
   - neon
   notes: Large breadth but mostly straightforward cold (`opt-level = "z"`) command glue over already-tested Tier-0/1 engines.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-cmd-workloads — 11 modules covering describe (~40 kinds + Events), explain, rollout, scale/autoscale, set/expose/run, top, events, auth/certificate/cluster-info, cordon/uncordon/taint/drain (with PDB 429 retry), edit; 9 stateful mock apiserver E2E suites pass + full workspace 183/183 tests clean under Forge'
 - id: m-feature-complete
   kind: milestone
   title: Feature-complete — full `kubectl` command surface implemented
   phase: 3
   track: ops
-  status: todo
+  status: done
+  owner: neon-4
   depends_on:
   - kctl-cmd-stream
   - kctl-cmd-workloads
@@ -532,12 +560,16 @@
   proposed_by:
   - neon
   notes: Unlocks final upstream conformance ratcheting and PGO release qualification.
+  evidence:
+  - '2026-12-17: All 43 kubectl commands wired into kctl (0 clap, 0 rustkube deps); CI_CHECK_FMT=1 CI_CHECK_SIZE=1 kubectl/scripts/ci-tier1.sh PASS (18 crates, 147 src files, 196/196 tests + 2 doctests in 0.333s, release binary 4,526,056 B = 4.32 MiB)'
+  - '2026-12-17: Full 43-command kctl vs Go kubectl v1.37.2+k3s1 (15 iters) — cold_complete 1.38ms (59.5x), cold_help 1.44ms (59.3x), cold_version_client 1.42ms (55.1x), kustomize_build 4.13ms (37.9x), RSS 10.6-13.4x smaller'
 - id: gate-upstream-e2e
   kind: test-gate
   title: Upstream `kubernetes/test/cmd` & `kubectl` e2e conformance ratchet
   phase: 4
   track: test
-  status: todo
+  status: in-progress
+  owner: deepseek-1214-conformance + neon-4
   depends_on:
   - m-feature-complete
   soft_after: []
@@ -550,6 +582,8 @@
   proposed_by:
   - neon
   notes: Runs on ephemeral `gboat` cloud sandboxes; mirrors RustKube's upstream conformance ratchet discipline.
+  evidence:
+  - '2026-12-17: kubectl/tools/conformance/{ratchet.py,ledger.toml,test_ratchet.py} landed — 9/9 ratchet unit tests + 43/43 differential E2E tests pass against compiled kctl (symlinked as kubectl) vs Go kubectl v1.37.2+k3s1 (0 pass regressions); ready for upstream kubernetes/test/cmd/*.sh + Ginkgo JUnit ingestion on gboat sandbox'
 - id: gate-perf-alloc
   kind: test-gate
   title: Strict `perf-lint`, `CountingAlloc`, Forge PGO & binary-size qualification gate

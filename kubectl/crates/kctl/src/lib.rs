@@ -1,23 +1,99 @@
 //! Independent high-performance Rust `kubectl` (`kctl`) CLI entry primitives.
 //!
 //! Enforces RustKube's cold/hot split and zero-allocation argv routing so
-//! `kctl version --client` and shell completions complete in `< 3 ms`.
+//! `kctl version --client`, `kctl --help`, and `kctl __complete` complete in `< 3 ms`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
+pub mod completion;
+mod dispatch;
+mod parser;
+pub mod plugin;
+
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
 
+use kctl_cmd_core::CmdErrorKind;
 use kctl_kustomize::{BuildOptions, LoadRestrictions, build_yaml};
+
+use crate::completion::CompletionShell;
 
 /// Client version metadata reported by `kctl version --client`.
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default maximum retained capacity for [`ScratchBuf`] before shrinking.
 pub const SCRATCH_MAX_RETAIN_BYTES: usize = 64 * 1024;
+
+const HELP_TEXT: &str = concat!(
+    "kctl ",
+    env!("CARGO_PKG_VERSION"),
+    " — independent Rust kubectl\n\
+Usage:\n  \
+kctl [command] [flags]\n\n\
+Core Commands:\n  \
+get             Display one or many resources\n  \
+apply           Apply a configuration to a resource by file name or stdin\n  \
+kustomize       Build a kustomization target from a directory\n  \
+delete          Delete resources by file names, resources and names, or selectors\n  \
+patch           Update fields of a resource\n  \
+create          Create a resource from a file or from stdin\n  \
+replace         Replace a resource by file name or stdin\n  \
+diff            Diff the live version against a would-be applied version\n  \
+wait            Wait for a specific condition on one or many resources\n  \
+label           Update the labels on a resource\n  \
+annotate        Update the annotations on a resource\n  \
+config          Modify kubeconfig files\n  \
+api-resources   Print the supported API resources on the server\n  \
+api-versions    Print the supported API versions on the server\n  \
+version         Print the client and server version information\n  \
+completion      Output shell completion code for bash, zsh, fish, or powershell\n  \
+plugin          Provides utilities for interacting with plugins\n\n\
+Workload & Admin Commands:\n  \
+describe        Show details of a specific resource or group of resources\n  \
+explain         Documentation of resources, fields, and field paths\n  \
+rollout         Manage the rollout of a resource (status, restart, pause, resume, history, undo)\n  \
+scale           Set a new size for a resource\n  \
+autoscale       Auto-scale a Deployment, ReplicaSet, StatefulSet, or ReplicationController\n  \
+set             Set specific features on objects (image, env, resources, selector, serviceaccount, subject)\n  \
+expose          Expose a resource as a new Kubernetes service\n  \
+run             Run a particular image on the cluster\n  \
+top             Display resource usage (nodes, pods)\n  \
+events          List events for the cluster\n  \
+auth            Inspect authorization (can-i, whoami)\n  \
+certificate     Modify certificate signing requests (approve, deny)\n  \
+cordon          Mark node as unschedulable\n  \
+uncordon        Mark node as schedulable\n  \
+drain           Drain node in preparation for maintenance\n  \
+taint           Update the taints on one or more nodes\n  \
+cluster-info    Display cluster information\n  \
+edit            Edit a resource on the server\n\n\
+Streaming & Interactive Commands:\n  \
+logs            Print the logs for a container in a pod\n  \
+exec            Execute a command in a container\n  \
+attach          Attach to a running container\n  \
+port-forward    Forward one or more local ports to a pod\n  \
+cp              Copy files between local filesystem and pods\n  \
+debug           Create debugging sessions for workloads and nodes\n  \
+proxy           Run a proxy to the Kubernetes API server\n\n\
+Global Flags:\n  \
+--kubeconfig string          Path to the kubeconfig file to use\n  \
+--context string             The name of the kubeconfig context to use\n  \
+-n, --namespace string       The namespace scope for this request\n  \
+-A, --all-namespaces         Across all namespaces\n  \
+-s, --server string          The address and port of the Kubernetes API server\n  \
+--token string               Bearer token for authentication\n  \
+--insecure-skip-tls-verify   Skip TLS certificate verification\n  \
+--request-timeout string     Request timeout (for example 30s)\n  \
+--cache-dir string           Discovery cache directory\n  \
+-h, --help                   Help for kctl\n\n\
+Examples:\n  \
+kctl kustomize overlays/prod\n  \
+kctl version --client\n  \
+kctl --help"
+);
 
 /// Compact boxed error (`<= 24 B`) keeping hot `Result` paths small.
 #[derive(Debug)]
@@ -26,6 +102,7 @@ pub struct KctlError(Box<KctlErrorInner>);
 #[derive(Debug)]
 struct KctlErrorInner {
     exit_code: u8,
+    silent: bool,
     detail: String,
 }
 
@@ -36,6 +113,12 @@ impl KctlError {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         self.0.exit_code
+    }
+
+    /// Returns `true` when the error should be rendered as `error: ...` on stderr.
+    #[must_use]
+    pub fn should_report(&self) -> bool {
+        !self.0.silent
     }
 }
 
@@ -49,11 +132,41 @@ impl std::error::Error for KctlError {}
 
 #[cold]
 #[inline(never)]
-fn err_cold(exit_code: u8, detail: impl Into<String>) -> KctlError {
+pub(crate) fn err_cold(exit_code: u8, detail: impl Into<String>) -> KctlError {
     KctlError(Box::new(KctlErrorInner {
         exit_code,
+        silent: false,
         detail: detail.into(),
     }))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn err_silent(exit_code: u8) -> KctlError {
+    KctlError(Box::new(KctlErrorInner {
+        exit_code,
+        silent: true,
+        detail: String::new(),
+    }))
+}
+
+impl From<kctl_cmd_core::CmdError> for KctlError {
+    fn from(error: kctl_cmd_core::CmdError) -> Self {
+        let exit_code = error.exit_code();
+        let rendered = error.to_string();
+        let silent = rendered.is_empty() || error.kind() == CmdErrorKind::DiffFound;
+        KctlError(Box::new(KctlErrorInner {
+            exit_code,
+            silent,
+            detail: rendered,
+        }))
+    }
+}
+
+impl From<kctl_kustomize::KustomizeError> for KctlError {
+    fn from(error: kctl_kustomize::KustomizeError) -> Self {
+        err_cold(1, format!("kustomize build failed: {error}"))
+    }
 }
 
 /// Reusable byte buffer that caps retained capacity at [`SCRATCH_MAX_RETAIN_BYTES`].
@@ -90,8 +203,31 @@ impl ScratchBuf {
     }
 }
 
+/// Borrowed request for Cobra-compatible `__complete` / `__completeNoDesc`.
+#[derive(Debug, Copy, Clone)]
+pub struct CompleteRequest<'a> {
+    /// Tokens following the completion marker (the final token is the word being completed).
+    pub argv: &'a [&'a str],
+    /// When `true`, omit tab-separated descriptions (`__completeNoDesc`).
+    pub no_desc: bool,
+}
+
+/// Full parsed invocation produced by [`parser`] for stateful commands and plugin dispatch.
+#[derive(Debug)]
+pub struct Invocation(Box<parser::InvocationKind>);
+
+impl Invocation {
+    pub(crate) fn new(kind: parser::InvocationKind) -> Self {
+        Self(Box::new(kind))
+    }
+
+    pub(crate) fn kind(&self) -> &parser::InvocationKind {
+        &self.0
+    }
+}
+
 /// Top-level statically dispatched command (zero `clap` eager tree init).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum Command<'a> {
     /// Print top-level usage text.
     Help,
@@ -104,36 +240,115 @@ pub enum Command<'a> {
         /// Path load restriction policy (`LoadRestrictionsRootOnly` default).
         load_restrictions: LoadRestrictions,
     },
+    /// Emit Cobra-compatible `__complete` candidates without allocating.
+    Complete(CompleteRequest<'a>),
+    /// Emit a shell completion hook script.
+    Completion {
+        /// Target shell.
+        shell: CompletionShell,
+        /// Invoked binary name embedded into the generated script.
+        bin: &'a str,
+    },
+    /// Full parsed invocation for stateful commands, plugin dispatch, or owned completions.
+    Invoke(Invocation),
 }
 
 const _: () = assert!(core::mem::size_of::<Command<'_>>() <= 32);
+
+impl PartialEq for Command<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Help, Self::Help) | (Self::VersionClient, Self::VersionClient) => true,
+            (
+                Self::Kustomize {
+                    dir: left_dir,
+                    load_restrictions: left_restrictions,
+                },
+                Self::Kustomize {
+                    dir: right_dir,
+                    load_restrictions: right_restrictions,
+                },
+            ) => left_dir == right_dir && left_restrictions == right_restrictions,
+            (
+                Self::Completion {
+                    shell: left_shell,
+                    bin: left_bin,
+                },
+                Self::Completion {
+                    shell: right_shell,
+                    bin: right_bin,
+                },
+            ) => left_shell == right_shell && left_bin == right_bin,
+            (Self::Complete(left), Self::Complete(right)) => {
+                left.argv == right.argv && left.no_desc == right.no_desc
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Command<'_> {}
 
 /// Parses CLI arguments without heap allocation on the happy path.
 ///
 /// # Errors
 /// Returns a cold boxed [`KctlError`] on unsupported commands or flags.
 pub fn parse_args<'a>(args: &'a [&'a str]) -> Result<Command<'a>, KctlError> {
-    let Some((&cmd, rest)) = args.split_first() else {
+    parse_args_with_bin("kctl", args)
+}
+
+/// Parses CLI arguments using the invoked binary name for generated completion scripts.
+///
+/// # Errors
+/// Returns a cold boxed [`KctlError`] on unsupported commands or flags.
+pub fn parse_args_with_bin<'a>(
+    bin: &'a str,
+    args: &'a [&'a str],
+) -> Result<Command<'a>, KctlError> {
+    let Some((&first, rest)) = args.split_first() else {
         return Ok(Command::Help);
     };
-    match cmd {
+    match first {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "version" => {
-            if rest.is_empty() || rest == ["--client"] || rest == ["--client=true"] {
-                Ok(Command::VersionClient)
-            } else {
-                Err(err_cold(
-                    2,
-                    format!("unsupported `version` arguments: {}", rest.join(" ")),
-                ))
-            }
+        "__complete" => Ok(Command::Complete(CompleteRequest {
+            argv: rest,
+            no_desc: false,
+        })),
+        "__completeNoDesc" => Ok(Command::Complete(CompleteRequest {
+            argv: rest,
+            no_desc: true,
+        })),
+        "version" if is_fast_client_version(rest) => Ok(Command::VersionClient),
+        "completion"
+            if rest.len() == 1 && !rest.first().is_some_and(|shell| shell.starts_with('-')) =>
+        {
+            let Some(raw_shell) = rest.first().copied() else {
+                return Ok(Command::Help);
+            };
+            let shell = CompletionShell::parse(raw_shell)?;
+            Ok(Command::Completion { shell, bin })
         }
-        "kustomize" => parse_kustomize_args(rest),
-        other => Err(err_cold(
-            1,
-            format!("unknown or unimplemented command `{other}`"),
-        )),
+        "kustomize" if !parser::contains_global_flag(rest) => parse_kustomize_args(rest),
+        _ => {
+            if !first.starts_with('-')
+                && !parser::is_builtin_command(first)
+                && let Some((program, remaining)) = plugin::find_command(args)
+            {
+                let owned_args: Vec<String> =
+                    remaining.iter().map(|token| (*token).to_owned()).collect();
+                let kind = parser::InvocationKind::Plugin {
+                    program,
+                    args: owned_args,
+                };
+                return Ok(Command::Invoke(Invocation::new(kind)));
+            }
+            parser::parse_full(bin, args)
+        }
     }
+}
+
+fn is_fast_client_version(rest: &[&str]) -> bool {
+    rest.len() == 1 && matches!(rest.first().copied(), Some("--client" | "--client=true"))
 }
 
 fn parse_kustomize_args<'a>(rest: &'a [&'a str]) -> Result<Command<'a>, KctlError> {
@@ -172,8 +387,8 @@ fn parse_kustomize_args<'a>(rest: &'a [&'a str]) -> Result<Command<'a>, KctlErro
 
 fn parse_load_restrictor(val: &str) -> Result<LoadRestrictions, KctlError> {
     match val {
-        "LoadRestrictionsRootOnly" => Ok(LoadRestrictions::RootOnly),
-        "LoadRestrictionsNone" => Ok(LoadRestrictions::None),
+        "LoadRestrictionsRootOnly" | "RootOnly" => Ok(LoadRestrictions::RootOnly),
+        "LoadRestrictionsNone" | "None" => Ok(LoadRestrictions::None),
         other => Err(err_cold(
             2,
             format!(
@@ -183,18 +398,29 @@ fn parse_load_restrictor(val: &str) -> Result<LoadRestrictions, KctlError> {
     }
 }
 
-/// Executes a parsed [`Command`] into the provided output stream.
+/// Executes a parsed [`Command`] into the provided output stream, writing diagnostics to stderr.
 ///
 /// # Errors
-/// Returns a cold boxed [`KctlError`] if command execution or writing to `out` fails.
+/// Returns a cold boxed [`KctlError`] if command execution or writing fails.
 pub fn execute(cmd: Command<'_>, out: &mut impl Write) -> Result<(), KctlError> {
+    let mut err = std::io::stderr().lock();
+    execute_io(cmd, out, &mut err)
+}
+
+/// Executes a parsed [`Command`] with explicit output and error streams.
+///
+/// Networked commands lazily construct a single-threaded Tokio runtime; offline commands never
+/// initialize a runtime.
+///
+/// # Errors
+/// Returns a cold boxed [`KctlError`] if command execution or writing fails.
+pub fn execute_io<W: Write, E: Write>(
+    cmd: Command<'_>,
+    out: &mut W,
+    err: &mut E,
+) -> Result<(), KctlError> {
     match cmd {
-        Command::Help => writeln!(
-            out,
-            "kctl {CLIENT_VERSION} — independent Rust kubectl (Day-1 Kustomize)\n\
-             Usage:\n  kctl kustomize [dir] [--load-restrictor=LoadRestrictionsRootOnly|LoadRestrictionsNone]\n  kctl version --client\n  kctl --help"
-        )
-        .map_err(|e| err_cold(1, format!("write failed: {e}"))),
+        Command::Help => write_static(out, HELP_TEXT),
         Command::VersionClient => writeln!(out, "Client Version: v{CLIENT_VERSION} (kctl)")
             .map_err(|e| err_cold(1, format!("write failed: {e}"))),
         Command::Kustomize {
@@ -206,12 +432,19 @@ pub fn execute(cmd: Command<'_>, out: &mut impl Write) -> Result<(), KctlError> 
                 load_restrictions,
                 ..BuildOptions::default()
             };
-            build_yaml(Path::new(dir), opts, &mut buf)
-                .map_err(|e| err_cold(1, format!("kustomize build failed: {e}")))?;
+            build_yaml(Path::new(dir), opts, &mut buf)?;
             out.write_all(buf.as_slice())
                 .map_err(|e| err_cold(1, format!("write failed: {e}")))
         }
+        Command::Complete(request) => completion::run_complete(request, out, err),
+        Command::Completion { shell, bin } => completion::write_script(shell, bin, out),
+        Command::Invoke(invocation) => dispatch::execute_invocation(invocation.kind(), out, err),
     }
+}
+
+fn write_static(out: &mut impl Write, text: &str) -> Result<(), KctlError> {
+    out.write_all(text.as_bytes())
+        .map_err(|e| err_cold(1, format!("write failed: {e}")))
 }
 
 #[cfg(test)]

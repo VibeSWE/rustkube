@@ -1,0 +1,243 @@
+//! `api-resources`, `api-versions`, and `version` informational commands.
+
+use std::collections::BTreeMap;
+
+use kctl_client::version_path;
+use kctl_discovery::ApiResource;
+use kctl_wire::MIME_JSON;
+
+use crate::context::CommandContext;
+use crate::error::{CmdError, CmdErrorKind, err_cold};
+
+/// Output mode for `api-resources`.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ApiResourcesFormat {
+    /// Aligned table with default columns.
+    #[default]
+    Table,
+    /// Plain resource names (`resource` or `resource.group`).
+    Name,
+    /// Aligned table including extra columns such as verbs.
+    Wide,
+}
+
+impl ApiResourcesFormat {
+    /// Parses an output format value (`table`, `name`, or `wide`).
+    ///
+    /// # Errors
+    /// Returns a usage error for unknown formats.
+    pub fn parse(raw: &str) -> Result<Self, CmdError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "table" | "default" => Ok(Self::Table),
+            "name" => Ok(Self::Name),
+            "wide" => Ok(Self::Wide),
+            other => Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid api-resources output `{other}`; expected name, table, or wide"),
+            )),
+        }
+    }
+}
+
+/// Arguments for the `api-resources` command.
+#[derive(Clone, Debug, Default)]
+pub struct ApiResourcesArgs {
+    /// Restrict output to namespaced resources.
+    pub namespaced: bool,
+    /// Restrict output to one API group (empty matches the core group).
+    pub api_group: Option<String>,
+    /// Suppress the header row.
+    pub no_headers: bool,
+    /// Output format.
+    pub output: ApiResourcesFormat,
+}
+
+/// Arguments for the `version` command.
+#[derive(Clone, Debug, Default)]
+pub struct VersionArgs {
+    /// Only print the client version without contacting the API server.
+    pub client_only: bool,
+}
+
+fn write_output(out: &mut impl std::io::Write, text: &str) -> Result<(), CmdError> {
+    out.write_all(text.as_bytes())
+        .map_err(|error| err_cold(CmdErrorKind::Io, format!("failed to write output: {error}")))
+}
+
+fn format_aligned(headers: &[&str], rows: &[Vec<String>], no_headers: bool) -> String {
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|header| header.chars().count())
+        .collect();
+    for row in rows {
+        for (index, cell) in row.iter().enumerate() {
+            let width = cell.chars().count();
+            if let Some(slot) = widths.get_mut(index)
+                && width > *slot
+            {
+                *slot = width;
+            }
+        }
+    }
+    let mut text = String::new();
+    if !no_headers {
+        let header_cells: Vec<String> = headers.iter().map(|value| (*value).to_owned()).collect();
+        text.push_str(&format_row(&header_cells, &widths));
+        text.push('\n');
+    }
+    for row in rows {
+        text.push_str(&format_row(row, &widths));
+        text.push('\n');
+    }
+    text
+}
+
+fn format_row(cells: &[String], widths: &[usize]) -> String {
+    let mut line = String::new();
+    let last = cells.len().saturating_sub(1);
+    for (index, cell) in cells.iter().enumerate() {
+        line.push_str(cell);
+        if index != last {
+            let width = widths.get(index).copied().unwrap_or(0);
+            let padding = width.saturating_sub(cell.chars().count()).saturating_add(3);
+            for _ in 0..padding {
+                line.push(' ');
+            }
+        }
+    }
+    line.trim_end().to_owned()
+}
+
+fn select_resources(ctx: &CommandContext, args: &ApiResourcesArgs) -> Vec<ApiResource> {
+    let group_filter = args.api_group.as_deref().filter(|value| !value.is_empty());
+    let mut chosen: BTreeMap<(String, String), &ApiResource> = BTreeMap::new();
+    for resource in ctx.mapper().list_resources() {
+        if args.namespaced && !resource.is_namespaced() {
+            continue;
+        }
+        if let Some(group) = group_filter
+            && resource.group != group
+        {
+            continue;
+        }
+        let key = (resource.group.clone(), resource.resource.clone());
+        match chosen.get(&key) {
+            Some(existing) => {
+                if !existing.preferred && resource.preferred {
+                    chosen.insert(key, resource);
+                }
+            }
+            None => {
+                chosen.insert(key, resource);
+            }
+        }
+    }
+    chosen.into_values().cloned().collect()
+}
+
+/// Executes `api-resources` and writes the formatted catalog to `out`.
+///
+/// # Errors
+/// Returns a command error for argument or I/O failures.
+pub fn run_api_resources(
+    ctx: &CommandContext,
+    args: &ApiResourcesArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let resources = select_resources(ctx, args);
+    if args.output == ApiResourcesFormat::Name {
+        let mut text = String::new();
+        for resource in resources {
+            text.push_str(&resource.resource);
+            if !resource.group.is_empty() {
+                text.push('.');
+                text.push_str(&resource.group);
+            }
+            text.push('\n');
+        }
+        return write_output(out, &text);
+    }
+    let wide = args.output == ApiResourcesFormat::Wide;
+    let headers: Vec<&str> = if wide {
+        vec![
+            "NAME",
+            "SHORTNAMES",
+            "APIVERSION",
+            "NAMESPACED",
+            "KIND",
+            "VERBS",
+        ]
+    } else {
+        vec!["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND"]
+    };
+    let rows: Vec<Vec<String>> = resources
+        .iter()
+        .map(|resource| {
+            let mut row = vec![
+                resource.resource.clone(),
+                resource.short_names.join(","),
+                resource.api_version(),
+                if resource.is_namespaced() {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                },
+                resource.kind.clone(),
+            ];
+            if wide {
+                row.push(resource.verbs.join(","));
+            }
+            row
+        })
+        .collect();
+    let text = format_aligned(&headers, &rows, args.no_headers);
+    write_output(out, &text)
+}
+
+/// Executes `api-versions` and writes sorted group/version strings to `out`.
+///
+/// # Errors
+/// Returns a command error for I/O failures.
+pub fn run_api_versions(
+    ctx: &CommandContext,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let mut text = String::new();
+    for version in ctx.mapper().list_api_versions() {
+        text.push_str(&version);
+        text.push('\n');
+    }
+    write_output(out, &text)
+}
+
+/// Executes `version` and writes client and (unless `--client`) server version lines to `out`.
+///
+/// # Errors
+/// Returns a command error for client, API, decode, or I/O failures.
+pub async fn run_version(
+    ctx: &CommandContext,
+    args: &VersionArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let mut text = format!("Client Version: v{}\n", env!("CARGO_PKG_VERSION"));
+    if !args.client_only {
+        let client = ctx.require_client()?;
+        let response = client.raw_get(version_path(), MIME_JSON, None).await?;
+        let doc = response.json_doc()?;
+        let root = doc.root();
+        let git_version = doc
+            .get_field(root, "gitVersion")
+            .and_then(|id| doc.as_str(id))
+            .unwrap_or("");
+        if git_version.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Decode,
+                "server /version response is missing gitVersion",
+            ));
+        }
+        text.push_str("Server Version: ");
+        text.push_str(git_version);
+        text.push('\n');
+    }
+    write_output(out, &text)
+}

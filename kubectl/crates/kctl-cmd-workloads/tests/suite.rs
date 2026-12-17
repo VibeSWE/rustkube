@@ -1,0 +1,1909 @@
+//! End-to-end integration tests for `kctl-cmd-workloads` against a stateful mock API server.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::needless_pass_by_value,
+    clippy::uninlined_format_args,
+    clippy::large_stack_arrays,
+    clippy::similar_names
+)]
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::{HeaderMap, Method, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use kctl_client::{ClientOptions, KubeClient, ResolvedClientConfig};
+use kctl_cmd_core::context::CommandContext;
+use kctl_cmd_workloads::*;
+use kctl_discovery::RestMapper;
+use kctl_dyndoc::{DynDoc, NodeId, ParseLimits, ScratchBuf, encode_json, parse_json};
+use kctl_patch::{SmpSchemaLookup, apply_merge_patch, apply_strategic_merge_patch};
+use tokio::net::TcpListener;
+
+#[derive(Clone, Debug)]
+struct TestRequest {
+    method: Method,
+    uri: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl TestRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|value| value.to_str().ok())
+    }
+}
+
+struct MockResponse {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Bytes,
+}
+
+impl MockResponse {
+    fn json(status: u16, body: impl Into<Bytes>) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type", "application/json".to_owned())],
+            body: body.into(),
+        }
+    }
+
+    fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+
+    fn into_response(self) -> Response<Full<Bytes>> {
+        let mut builder = Response::builder().status(self.status);
+        for (name, value) in self.headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(Full::new(self.body)).expect("response body")
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ObjKey {
+    group: String,
+    resource: String,
+    namespace: Option<String>,
+    name: String,
+}
+
+struct MockState {
+    store: BTreeMap<ObjKey, String>,
+    eviction_429_remaining: u32,
+}
+
+impl MockState {
+    fn new() -> Self {
+        Self {
+            store: BTreeMap::new(),
+            eviction_429_remaining: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MockServer {
+    inner: Arc<Mutex<MockState>>,
+}
+
+impl MockServer {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockState::new())),
+        }
+    }
+
+    fn seed(&self, group: &str, resource: &str, namespace: Option<&str>, json: &str) {
+        let doc = parse_json(json.as_bytes(), ParseLimits::default()).expect("seed json");
+        let name = jstr(&doc, &["metadata", "name"])
+            .expect("seed metadata.name")
+            .to_owned();
+        let key = ObjKey {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name,
+        };
+        self.inner
+            .lock()
+            .expect("state lock")
+            .store
+            .insert(key, json.to_owned());
+    }
+
+    fn stored(&self, group: &str, resource: &str, namespace: Option<&str>, name: &str) -> String {
+        let key = ObjKey {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        self.inner
+            .lock()
+            .expect("state lock")
+            .store
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing object {key:?}"))
+    }
+
+    fn stored_doc(
+        &self,
+        group: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> DynDoc {
+        let text = self.stored(group, resource, namespace, name);
+        parse_json(text.as_bytes(), ParseLimits::default()).expect("stored json")
+    }
+
+    fn set_eviction_429(&self, count: u32) {
+        self.inner
+            .lock()
+            .expect("state lock")
+            .eviction_429_remaining = count;
+    }
+}
+
+struct TestServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<TestRequest>>>,
+}
+
+impl TestServer {
+    async fn start_real(mock: MockServer) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let mock = mock.clone();
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |req: http::Request<Incoming>| {
+                        let mock = mock.clone();
+                        let recorded = Arc::clone(&recorded);
+                        async move {
+                            let method = req.method().clone();
+                            let uri = req
+                                .uri()
+                                .path_and_query()
+                                .map_or_else(|| req.uri().to_string(), |pq| pq.as_str().to_owned());
+                            let headers = req.headers().clone();
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            let test_request = TestRequest {
+                                method,
+                                uri,
+                                headers,
+                                body,
+                            };
+                            recorded
+                                .lock()
+                                .expect("recorded lock")
+                                .push(test_request.clone());
+                            let response = handle_request(&mock, &test_request).into_response();
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _serve_result = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            requests,
+        }
+    }
+
+    fn requests(&self) -> Vec<TestRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Route {
+    group: String,
+    _version: String,
+    resource: String,
+    namespace: Option<String>,
+    name: Option<String>,
+    subresource: Option<String>,
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high * 16 + low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_route(raw_path: &str) -> Option<Route> {
+    let decoded = percent_decode(raw_path);
+    let parts: Vec<&str> = decoded
+        .trim_matches('/')
+        .split('/')
+        .filter(|value| !value.is_empty())
+        .collect();
+    let (group, version, rest): (String, String, &[&str]) = match parts.first().copied()? {
+        "api" => {
+            if parts.len() < 3 {
+                return None;
+            }
+            (String::new(), parts[1].to_owned(), &parts[2..])
+        }
+        "apis" => {
+            if parts.len() < 4 {
+                return None;
+            }
+            (parts[1].to_owned(), parts[2].to_owned(), &parts[3..])
+        }
+        _ => return None,
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (namespace, resource, tail): (Option<String>, String, &[&str]) =
+        if rest.len() >= 3 && rest[0] == "namespaces" {
+            (Some(rest[1].to_owned()), rest[2].to_owned(), &rest[3..])
+        } else {
+            (None, rest[0].to_owned(), &rest[1..])
+        };
+    Some(Route {
+        group,
+        _version: version,
+        resource,
+        namespace,
+        name: tail.first().map(|value| (*value).to_owned()),
+        subresource: tail.get(1).map(|value| (*value).to_owned()),
+    })
+}
+
+fn parse_query(query: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode(key), percent_decode(value));
+    }
+    out
+}
+
+fn jnode(doc: &DynDoc, path: &[&str]) -> Option<NodeId> {
+    let mut current = doc.root();
+    for key in path {
+        current = doc.get_field(current, key)?;
+    }
+    Some(current)
+}
+
+fn jstr<'a>(doc: &'a DynDoc, path: &[&str]) -> Option<&'a str> {
+    jnode(doc, path).and_then(|id| doc.as_str(id))
+}
+
+fn jint(doc: &DynDoc, path: &[&str]) -> Option<i64> {
+    jnode(doc, path).and_then(|id| doc.as_i64(id))
+}
+
+fn jbool(doc: &DynDoc, path: &[&str]) -> Option<bool> {
+    jnode(doc, path).and_then(|id| doc.as_bool(id))
+}
+
+fn jvalue_string(doc: &DynDoc, path: &[&str]) -> Option<String> {
+    let id = jnode(doc, path)?;
+    match doc.node(id) {
+        Some(kctl_dyndoc::DynNode::Str(span)) => Some(doc.str_span(*span).to_owned()),
+        Some(kctl_dyndoc::DynNode::Bool(flag)) => Some(flag.to_string()),
+        Some(kctl_dyndoc::DynNode::Int(value)) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn doc_json(doc: &DynDoc) -> String {
+    let mut buffer = ScratchBuf::new();
+    encode_json(doc, &mut buffer).expect("encode json");
+    buffer.as_str().to_owned()
+}
+
+fn merge_json_text(base: &str, patch: &str) -> String {
+    let base_doc = parse_json(base.as_bytes(), ParseLimits::default()).expect("base json");
+    let patch_doc = parse_json(patch.as_bytes(), ParseLimits::default()).expect("patch json");
+    let merged = apply_merge_patch(&base_doc, &patch_doc).expect("merge patch");
+    doc_json(&merged)
+}
+
+fn selector_matches(doc: &DynDoc, selector: &str) -> bool {
+    for term in selector.split(',') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = term.split_once('=') else {
+            continue;
+        };
+        let path: Vec<&str> = key.split('.').collect();
+        let Some(actual) = jvalue_string(doc, &path) else {
+            return false;
+        };
+        if actual != value {
+            return false;
+        }
+    }
+    true
+}
+
+fn label_matches(doc: &DynDoc, selector: &str) -> bool {
+    for term in selector.split(',') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = term.split_once('=') else {
+            continue;
+        };
+        let actual = jstr(doc, &["metadata", "labels", key]);
+        if actual != Some(value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn status_error(status: u16, reason: &str, message: &str) -> MockResponse {
+    MockResponse::json(
+        status,
+        format!(
+            "{{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"message\":\"{message}\",\"reason\":\"{reason}\",\"code\":{status}}}"
+        ),
+    )
+}
+
+fn handle_request(mock: &MockServer, req: &TestRequest) -> MockResponse {
+    let (raw_path, query) = req.uri.split_once('?').unwrap_or((&req.uri, ""));
+    let Some(route) = parse_route(raw_path) else {
+        return status_error(404, "NotFound", "unknown route");
+    };
+    let params = parse_query(query);
+    match req.method.as_str() {
+        "GET" => handle_get(mock, &route, &params),
+        "POST" => handle_post(mock, req, &route),
+        "PATCH" => handle_patch(mock, req, &route, raw_path),
+        "PUT" => handle_put(mock, req, &route),
+        "DELETE" => handle_delete(mock, &route),
+        _ => status_error(405, "MethodNotAllowed", "method not allowed"),
+    }
+}
+
+fn handle_get(mock: &MockServer, route: &Route, params: &BTreeMap<String, String>) -> MockResponse {
+    let state = mock.inner.lock().expect("state lock");
+    if route.subresource.as_deref() == Some("status") {
+        // status GET returns the same stored object.
+    }
+    if route.resource == "version" {
+        return MockResponse::json(200, "{\"gitVersion\":\"v1.30.0\"}");
+    }
+    if let Some(name) = route.name.as_deref() {
+        let key = ObjKey {
+            group: route.group.clone(),
+            resource: route.resource.clone(),
+            namespace: route.namespace.clone(),
+            name: name.to_owned(),
+        };
+        return match state.store.get(&key) {
+            Some(doc) => MockResponse::json(200, doc.clone()),
+            None => status_error(404, "NotFound", "object not found"),
+        };
+    }
+    let mut items = Vec::new();
+    for (key, doc_text) in &state.store {
+        if key.group != route.group || key.resource != route.resource {
+            continue;
+        }
+        if let Some(ns) = route.namespace.as_deref()
+            && key.namespace.as_deref() != Some(ns)
+        {
+            continue;
+        }
+        let doc = parse_json(doc_text.as_bytes(), ParseLimits::default()).expect("stored json");
+        if let Some(field_selector) = params.get("fieldSelector")
+            && !selector_matches(&doc, field_selector)
+        {
+            continue;
+        }
+        if let Some(label_selector) = params.get("labelSelector")
+            && !label_matches(&doc, label_selector)
+        {
+            continue;
+        }
+        items.push(doc_text.clone());
+    }
+    let body = format!(
+        "{{\"apiVersion\":\"v1\",\"kind\":\"List\",\"items\":[{}]}}",
+        items.join(",")
+    );
+    MockResponse::json(200, body)
+}
+
+fn handle_post(mock: &MockServer, req: &TestRequest, route: &Route) -> MockResponse {
+    let body_doc = match parse_json(&req.body, ParseLimits::default()) {
+        Ok(doc) => doc,
+        Err(error) => return status_error(400, "BadRequest", &error.to_string()),
+    };
+    let kind = jstr(&body_doc, &["kind"]).unwrap_or("").to_owned();
+    let mut state = mock.inner.lock().expect("state lock");
+    if kind == "Eviction" {
+        if state.eviction_429_remaining > 0 {
+            state.eviction_429_remaining -= 1;
+            return status_error(429, "TooManyRequests", "pdb blocks eviction")
+                .header("retry-after", "0");
+        }
+        let namespace = jstr(&body_doc, &["metadata", "namespace"])
+            .map(str::to_owned)
+            .or_else(|| route.namespace.clone());
+        let name = jstr(&body_doc, &["metadata", "name"])
+            .map(str::to_owned)
+            .or_else(|| route.name.clone())
+            .unwrap_or_default();
+        if let Some(ns) = namespace {
+            state.store.remove(&ObjKey {
+                group: String::new(),
+                resource: "pods".to_owned(),
+                namespace: Some(ns),
+                name,
+            });
+        }
+        return MockResponse::json(
+            200,
+            "{\"apiVersion\":\"policy/v1\",\"kind\":\"Status\",\"status\":\"Success\"}",
+        );
+    }
+    if route.group == "authorization.k8s.io" && route.resource == "selfsubjectaccessreviews" {
+        let verb = jstr(&body_doc, &["spec", "resourceAttributes", "verb"]).unwrap_or("");
+        let allowed = verb != "delete";
+        return MockResponse::json(
+            201,
+            format!(
+                "{{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SelfSubjectAccessReview\",\"status\":{{\"allowed\":{allowed}}}}}"
+            ),
+        );
+    }
+    if route.group == "authorization.k8s.io" && route.resource == "subjectaccessreviews" {
+        let verb = jstr(&body_doc, &["spec", "resourceAttributes", "verb"]).unwrap_or("");
+        let user = jstr(&body_doc, &["spec", "user"]).unwrap_or("");
+        let allowed = verb != "delete" && user != "denied";
+        return MockResponse::json(
+            201,
+            format!(
+                "{{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SubjectAccessReview\",\"status\":{{\"allowed\":{allowed}}}}}"
+            ),
+        );
+    }
+    if route.group == "authorization.k8s.io" && route.resource == "selfsubjectrulesreviews" {
+        return MockResponse::json(
+            201,
+            "{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SelfSubjectRulesReview\",\"status\":{\"incomplete\":false,\"resourceRules\":[{\"apiGroups\":[\"\"],\"resources\":[\"pods\"],\"resourceNames\":[],\"verbs\":[\"get\",\"list\"]}],\"nonResourceRules\":[]}}",
+        );
+    }
+    if route.group == "authentication.k8s.io" && route.resource == "selfsubjectreviews" {
+        return MockResponse::json(
+            201,
+            "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"SelfSubjectReview\",\"status\":{\"userInfo\":{\"username\":\"tester\",\"uid\":\"u-1\",\"groups\":[\"developers\",\"system:authenticated\"]}}}",
+        );
+    }
+    let name = match jstr(&body_doc, &["metadata", "name"]) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => return status_error(422, "Invalid", "metadata.name is required"),
+    };
+    let namespace = route
+        .namespace
+        .clone()
+        .or_else(|| jstr(&body_doc, &["metadata", "namespace"]).map(str::to_owned));
+    let mut patch = format!("{{\"metadata\":{{\"uid\":\"uid-{name}\",\"resourceVersion\":\"1\"");
+    if let Some(ns) = namespace.as_deref() {
+        let ns_part = format!(",\"namespace\":\"{ns}\"");
+        patch.push_str(&ns_part);
+    }
+    if jnode(&body_doc, &["spec"]).is_some() {
+        patch.push_str(",\"generation\":1");
+    }
+    patch.push_str("}}");
+    let body_text = req.body.clone();
+    let body_text = String::from_utf8_lossy(&body_text).into_owned();
+    let stored = merge_json_text(&body_text, &patch);
+    state.store.insert(
+        ObjKey {
+            group: route.group.clone(),
+            resource: route.resource.clone(),
+            namespace,
+            name,
+        },
+        stored.clone(),
+    );
+    MockResponse::json(201, stored)
+}
+
+fn handle_patch(
+    mock: &MockServer,
+    req: &TestRequest,
+    route: &Route,
+    _raw_path: &str,
+) -> MockResponse {
+    let Some(name) = route.name.as_deref() else {
+        return status_error(400, "BadRequest", "patch requires an object name");
+    };
+    let mut state = mock.inner.lock().expect("state lock");
+    let key = ObjKey {
+        group: route.group.clone(),
+        resource: route.resource.clone(),
+        namespace: route.namespace.clone(),
+        name: name.to_owned(),
+    };
+    let Some(existing) = state.store.get(&key).cloned() else {
+        return status_error(404, "NotFound", "object not found");
+    };
+    let live = parse_json(existing.as_bytes(), ParseLimits::default()).expect("stored json");
+    let Ok(patch_doc) = parse_json(&req.body, ParseLimits::default()) else {
+        return status_error(400, "BadRequest", "invalid patch body");
+    };
+    let content_type = req.header("content-type").unwrap_or("");
+    let merged = if content_type.contains("strategic-merge-patch") {
+        match apply_strategic_merge_patch(&live, &patch_doc, &SmpSchemaLookup::new()) {
+            Ok(doc) => doc,
+            Err(error) => return status_error(422, "Invalid", &error.to_string()),
+        }
+    } else {
+        match apply_merge_patch(&live, &patch_doc) {
+            Ok(doc) => doc,
+            Err(error) => return status_error(422, "Invalid", &error.to_string()),
+        }
+    };
+    let merged = if route.subresource.as_deref() == Some("status") {
+        let status_patch = format!("{{\"status\":{}}}", doc_json(&merged));
+        let base = parse_json(existing.as_bytes(), ParseLimits::default()).expect("stored");
+        let patch = parse_json(status_patch.as_bytes(), ParseLimits::default()).expect("patch");
+        match apply_merge_patch(&base, &patch) {
+            Ok(doc) => doc,
+            Err(error) => return status_error(422, "Invalid", &error.to_string()),
+        }
+    } else {
+        merged
+    };
+    let text = doc_json(&merged);
+    state.store.insert(key, text.clone());
+    MockResponse::json(200, text)
+}
+
+fn handle_put(mock: &MockServer, req: &TestRequest, route: &Route) -> MockResponse {
+    let Some(name) = route.name.as_deref() else {
+        return status_error(400, "BadRequest", "put requires a name");
+    };
+    let Ok(doc) = parse_json(&req.body, ParseLimits::default()) else {
+        return status_error(400, "BadRequest", "invalid body");
+    };
+    let text = doc_json(&doc);
+    let mut state = mock.inner.lock().expect("state lock");
+    state.store.insert(
+        ObjKey {
+            group: route.group.clone(),
+            resource: route.resource.clone(),
+            namespace: route.namespace.clone(),
+            name: name.to_owned(),
+        },
+        text.clone(),
+    );
+    MockResponse::json(200, text)
+}
+
+fn handle_delete(mock: &MockServer, route: &Route) -> MockResponse {
+    let Some(name) = route.name.as_deref() else {
+        return status_error(400, "BadRequest", "delete requires a name");
+    };
+    let mut state = mock.inner.lock().expect("state lock");
+    state.store.remove(&ObjKey {
+        group: route.group.clone(),
+        resource: route.resource.clone(),
+        namespace: route.namespace.clone(),
+        name: name.to_owned(),
+    });
+    MockResponse::json(
+        200,
+        "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Success\"}",
+    )
+}
+
+fn test_context(server: &TestServer) -> CommandContext {
+    let config = ResolvedClientConfig {
+        server: server.base_url.clone(),
+        namespace: "default".to_owned(),
+        ..ResolvedClientConfig::default()
+    };
+    let client = KubeClient::from_config(config, ClientOptions::default()).expect("client");
+    CommandContext::from_client_and_mapper(Some(client), RestMapper::builtin_offline(), "default")
+}
+
+async fn harness() -> (TestServer, MockServer, CommandContext) {
+    let mock = MockServer::new();
+    let server = TestServer::start_real(mock.clone()).await;
+    let ctx = test_context(&server);
+    (server, mock, ctx)
+}
+
+fn temp_path(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir().join(format!("kctl-workloads-test-{tag}-{nanos}"))
+}
+
+#[tokio::test]
+async fn describe_pod_deployment_service_secret_node_and_events() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{
+          "apiVersion":"v1","kind":"Pod",
+          "metadata":{"name":"web","namespace":"default","uid":"pod-uid","labels":{"app":"web"},"annotations":{"tier":"frontend"}},
+          "spec":{
+            "priority":100,"nodeName":"node1",
+            "initContainers":[{"name":"init","image":"busybox:1.36"}],
+            "containers":[{
+              "name":"web","image":"nginx:1.25",
+              "ports":[{"containerPort":80,"protocol":"TCP"}],
+              "resources":{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"100m","memory":"64Mi"}},
+              "livenessProbe":{"httpGet":{"path":"/healthz","port":80},"initialDelaySeconds":5},
+              "readinessProbe":{"tcpSocket":{"port":80}},
+              "env":[{"name":"MODE","value":"prod"}],
+              "volumeMounts":[{"name":"data","mountPath":"/data","readOnly":true}]
+            }],
+            "volumes":[{"name":"data","emptyDir":{}}],
+            "tolerations":[{"key":"dedicated","operator":"Equal","value":"gpu","effect":"NoSchedule"}]
+          },
+          "status":{
+            "phase":"Running","podIP":"10.0.0.5","qosClass":"Burstable","startTime":"2026-12-17T08:00:00Z",
+            "containerStatuses":[{"name":"web","ready":true,"restartCount":2,"state":{"running":{"startedAt":"2026-12-17T08:00:01Z"}}}],
+            "conditions":[{"type":"Ready","status":"True","reason":"ContainersReady"}]
+          }
+        }"#,
+    );
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"web.1","namespace":"default"},"involvedObject":{"kind":"Pod","name":"web","uid":"pod-uid"},"type":"Normal","reason":"Scheduled","message":"Successfully assigned default/web to node1","lastTimestamp":"2026-12-17T09:00:00Z","source":{"component":"default-scheduler"}}"#,
+    );
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"Deployment",
+          "metadata":{"name":"api","namespace":"default","uid":"dep-uid","labels":{"app":"api"}},
+          "spec":{
+            "replicas":2,
+            "selector":{"matchLabels":{"app":"api"}},
+            "strategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":"25%","maxSurge":"25%"}},
+            "template":{"metadata":{"labels":{"app":"api"}},"spec":{"containers":[{"name":"api","image":"api:1"}]}}
+          },
+          "status":{"replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2,"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable"}]}
+        }"#,
+    );
+    mock.seed(
+        "",
+        "services",
+        Some("default"),
+        r#"{
+          "apiVersion":"v1","kind":"Service",
+          "metadata":{"name":"api","namespace":"default","labels":{"app":"api"}},
+          "spec":{"type":"ClusterIP","clusterIP":"10.0.0.10","selector":{"app":"api"},"ports":[{"port":80,"targetPort":8080,"nodePort":30080,"protocol":"TCP"}]}
+        }"#,
+    );
+    mock.seed(
+        "",
+        "endpoints",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"api","namespace":"default"},"subsets":[{"addresses":[{"ip":"10.1.1.1"}],"ports":[{"port":8080,"protocol":"TCP"}]}]}"#,
+    );
+    mock.seed(
+        "",
+        "secrets",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"creds","namespace":"default"},"type":"Opaque","data":{"password":"c3VwZXJzZWNyZXQ="}}"#,
+    );
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"node1.1","namespace":"default"},"involvedObject":{"kind":"Node","name":"node1","uid":"node-uid"},"type":"Normal","reason":"NodeReady","message":"Node node1 is ready","lastTimestamp":"2026-12-17T09:00:00Z","source":{"component":"kubelet"}}"#,
+    );
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{
+          "apiVersion":"v1","kind":"Node",
+          "metadata":{"name":"node1","uid":"node-uid","labels":{"node-role.kubernetes.io/control-plane":""},"annotations":{"note":"primary"}},
+          "spec":{"unschedulable":false,"taints":[{"key":"dedicated","value":"gpu","effect":"NoSchedule"}]},
+          "status":{
+            "conditions":[{"type":"Ready","status":"True","reason":"KubeletReady","lastHeartbeatTime":"2026-12-17T09:00:00Z","lastTransitionTime":"2026-12-17T08:00:00Z","message":"ready"}],
+            "addresses":[{"type":"InternalIP","address":"192.168.1.10"}],
+            "capacity":{"cpu":"8","memory":"32Gi","pods":"110"},
+            "allocatable":{"cpu":"7500m","memory":"30Gi","pods":"100"},
+            "nodeInfo":{"kubeletVersion":"v1.30.0","osImage":"Linux","kernelVersion":"6.8","operatingSystem":"linux","architecture":"amd64","containerRuntimeVersion":"containerd://1.7"}
+          }
+        }"#,
+    );
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["pod/web".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe pod");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Name:",
+        "web",
+        "Priority:",
+        "Node:",
+        "Status:",
+        "Running",
+        "Init Containers:",
+        "Containers:",
+        "Image:",
+        "nginx:1.25",
+        "Ports:",
+        "80/TCP",
+        "Limits:",
+        "Requests:",
+        "Liveness:",
+        "Readiness:",
+        "Environment:",
+        "MODE:",
+        "prod",
+        "Mounts:",
+        "/data from data (ro)",
+        "Volumes:",
+        "EmptyDir",
+        "QoS Class:",
+        "Tolerations:",
+        "Conditions:",
+        "Events:",
+        "Scheduled",
+        "Successfully assigned",
+    ] {
+        assert!(
+            text.contains(needle),
+            "pod describe missing `{needle}` in:\n{text}"
+        );
+    }
+
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["deployment/api".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe deployment");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Replicas:",
+        "2 desired | 2 updated | 2 total | 2 available | 0 unavailable",
+        "StrategyType:",
+        "RollingUpdate",
+        "Pod Template:",
+        "Containers:",
+        "api:1",
+        "Conditions:",
+        "Available",
+    ] {
+        assert!(
+            text.contains(needle),
+            "deployment describe missing `{needle}` in:\n{text}"
+        );
+    }
+
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["service/api".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe service");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Type:",
+        "ClusterIP",
+        "IP:",
+        "10.0.0.10",
+        "Port:",
+        "80/TCP",
+        "TargetPort:",
+        "8080/TCP",
+        "NodePort:",
+        "30080/TCP",
+        "Endpoints:",
+        "10.1.1.1:8080/TCP",
+    ] {
+        assert!(
+            text.contains(needle),
+            "service describe missing `{needle}` in:\n{text}"
+        );
+    }
+
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["secret/creds".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe secret");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("Type:"));
+    assert!(text.contains("Opaque"));
+    assert!(text.contains("password:"));
+    assert!(text.contains("11 bytes"));
+    assert!(
+        !text.contains("supersecret"),
+        "secret plaintext leaked:\n{text}"
+    );
+    assert!(
+        !text.contains("c3VwZXJzZWNyZXQ="),
+        "secret base64 leaked:\n{text}"
+    );
+
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["node/node1".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe node");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Name:",
+        "node1",
+        "Roles:",
+        "control-plane",
+        "Taints:",
+        "NoSchedule",
+        "Conditions:",
+        "Ready",
+        "Addresses:",
+        "192.168.1.10",
+        "Capacity:",
+        "32Gi",
+        "Allocatable:",
+        "30Gi",
+        "System Info:",
+        "v1.30.0",
+        "Non-terminated Pods:",
+        "CPU Requests",
+        "Events:",
+        "node-uid",
+    ] {
+        if needle == "node-uid" {
+            // Field selector must carry the node UID for event lookup.
+            let requests = _server.requests();
+            assert!(requests.iter().any(|req| {
+                let decoded = percent_decode(&req.uri);
+                decoded.contains("events") && decoded.contains("involvedObject.uid=node-uid")
+            }));
+        } else {
+            assert!(
+                text.contains(needle),
+                "node describe missing `{needle}` in:\n{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn explain_deployment_spec_template() {
+    let (_server, _mock, ctx) = harness().await;
+    let mut out = Vec::new();
+    run_explain(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment.spec.template".to_owned(),
+            api_version: None,
+            recursive: false,
+        },
+        &mut out,
+    )
+    .expect("explain");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("KIND:     Deployment"), "{text}");
+    assert!(text.contains("VERSION:  apps/v1"), "{text}");
+    assert!(text.contains("FIELD:    spec.template"), "{text}");
+    assert!(text.contains("DESCRIPTION:"), "{text}");
+    assert!(text.contains("FIELDS:"), "{text}");
+}
+
+async fn seed_rollout_deployment(mock: &MockServer) {
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"Deployment",
+          "metadata":{"name":"roll","namespace":"default","uid":"roll-uid","generation":2},
+          "spec":{"replicas":2,"selector":{"matchLabels":{"app":"roll"}},"template":{"metadata":{"labels":{"app":"roll"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}},
+          "status":{"observedGeneration":2,"replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}
+        }"#,
+    );
+    mock.seed(
+        "apps",
+        "replicasets",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"ReplicaSet",
+          "metadata":{"name":"roll-v1","namespace":"default","labels":{"app":"roll"},"annotations":{"deployment.kubernetes.io/revision":"1","kubernetes.io/change-cause":"initial"},"ownerReferences":[{"kind":"Deployment","name":"roll","uid":"roll-uid"}]},
+          "spec":{"replicas":0,"template":{"metadata":{"labels":{"app":"roll"}},"spec":{"containers":[{"name":"web","image":"nginx:1.24"}]}}}
+        }"#,
+    );
+    mock.seed(
+        "apps",
+        "replicasets",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"ReplicaSet",
+          "metadata":{"name":"roll-v2","namespace":"default","labels":{"app":"roll"},"annotations":{"deployment.kubernetes.io/revision":"2","kubernetes.io/change-cause":"update image"},"ownerReferences":[{"kind":"Deployment","name":"roll","uid":"roll-uid"}]},
+          "spec":{"replicas":2,"template":{"metadata":{"labels":{"app":"roll"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}}
+        }"#,
+    );
+}
+
+#[tokio::test]
+async fn rollout_status_restart_pause_resume_history_and_undo() {
+    let (_server, mock, ctx) = harness().await;
+    seed_rollout_deployment(&mock).await;
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Status,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            timeout: Some(Duration::from_secs(2)),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout status");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("successfully rolled out"), "{text}");
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Restart,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout restart");
+    assert!(String::from_utf8(out).unwrap().contains("restarted"));
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "roll");
+    let restarted = jstr(
+        &dep,
+        &[
+            "spec",
+            "template",
+            "metadata",
+            "annotations",
+            "kubectl.kubernetes.io/restartedAt",
+        ],
+    );
+    assert!(restarted.is_some(), "restart annotation missing");
+
+    for (action, expected_paused) in [(RolloutAction::Pause, true), (RolloutAction::Resume, false)]
+    {
+        let mut out = Vec::new();
+        run_rollout(
+            &ctx,
+            &RolloutArgs {
+                action,
+                resource: "deployment".to_owned(),
+                name: "roll".to_owned(),
+                ..RolloutArgs::default()
+            },
+            &mut out,
+        )
+        .await
+        .expect("rollout pause/resume");
+        let dep = mock.stored_doc("apps", "deployments", Some("default"), "roll");
+        assert_eq!(jbool(&dep, &["spec", "paused"]), Some(expected_paused));
+    }
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::History,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout history");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("REVISION"), "{text}");
+    assert!(text.contains("CHANGE-CAUSE"), "{text}");
+    assert!(text.contains("initial"), "{text}");
+    assert!(text.contains("update image"), "{text}");
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            to_revision: Some(1),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout undo");
+    assert!(String::from_utf8(out).unwrap().contains("rolled back"));
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "roll");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let array = dep.array(containers).unwrap();
+    let first = array[0];
+    assert_eq!(jstr_pod(&dep, first, "image"), Some("nginx:1.24"));
+}
+
+fn jstr_pod<'a>(doc: &'a DynDoc, node: NodeId, key: &str) -> Option<&'a str> {
+    doc.get_field(node, key).and_then(|id| doc.as_str(id))
+}
+
+#[tokio::test]
+async fn scale_and_autoscale() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"Deployment",
+          "metadata":{"name":"scale-d","namespace":"default","resourceVersion":"42"},
+          "spec":{"replicas":2,"selector":{"matchLabels":{"app":"scale"}},"template":{"metadata":{"labels":{"app":"scale"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}}}
+        }"#,
+    );
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            resource: "deployment".to_owned(),
+            name: "scale-d".to_owned(),
+            replicas: 4,
+            current_replicas: Some(2),
+            resource_version: Some("42".to_owned()),
+            namespace: None,
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale");
+    assert!(String::from_utf8(out).unwrap().contains("scaled"));
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "scale-d");
+    assert_eq!(jint(&dep, &["spec", "replicas"]), Some(4));
+
+    let mut out = Vec::new();
+    run_autoscale(
+        &ctx,
+        &AutoscaleArgs {
+            resource: "deployment".to_owned(),
+            name: "scale-d".to_owned(),
+            min: 2,
+            max: 8,
+            cpu_percent: Some(80),
+            namespace: None,
+            hpa_name: None,
+        },
+        &mut out,
+    )
+    .await
+    .expect("autoscale");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("horizontalpodautoscaler/scale-d autoscaled"),
+        "{text}"
+    );
+    let hpa = mock.stored_doc(
+        "autoscaling",
+        "horizontalpodautoscalers",
+        Some("default"),
+        "scale-d",
+    );
+    assert_eq!(jstr(&hpa, &["apiVersion"]), Some("autoscaling/v2"));
+    assert_eq!(jstr(&hpa, &["kind"]), Some("HorizontalPodAutoscaler"));
+    assert_eq!(jint(&hpa, &["spec", "minReplicas"]), Some(2));
+    assert_eq!(jint(&hpa, &["spec", "maxReplicas"]), Some(8));
+    assert_eq!(
+        jstr(&hpa, &["spec", "scaleTargetRef", "kind"]),
+        Some("Deployment")
+    );
+    assert_eq!(
+        jstr(&hpa, &["spec", "scaleTargetRef", "name"]),
+        Some("scale-d")
+    );
+    let metrics = jnode(&hpa, &["spec", "metrics"]).unwrap();
+    let metric = hpa.array(metrics).unwrap()[0];
+    let target = hpa.get_field(metric, "resource").unwrap();
+    let inner = hpa.get_field(target, "target").unwrap();
+    assert_eq!(
+        hpa.get_field(inner, "averageUtilization")
+            .and_then(|id| hpa.as_i64(id)),
+        Some(80)
+    );
+}
+
+#[tokio::test]
+async fn set_image_env_resources_expose_and_run() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"Deployment",
+          "metadata":{"name":"gen-d","namespace":"default"},
+          "spec":{
+            "replicas":1,
+            "selector":{"matchLabels":{"app":"gen"}},
+            "template":{"metadata":{"labels":{"app":"gen"}},"spec":{"containers":[
+              {"name":"web","image":"nginx:1.24","env":[{"name":"OLD","value":"1"}]},
+              {"name":"sidecar","image":"busybox:1.36"}
+            ]}}
+          }
+        }"#,
+    );
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Image {
+                updates: vec!["web=nginx:1.25".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "gen-d".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set image");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "gen-d");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let items = dep.array(containers).unwrap();
+    assert_eq!(jstr_pod(&dep, items[0], "image"), Some("nginx:1.25"));
+    assert_eq!(jstr_pod(&dep, items[1], "image"), Some("busybox:1.36"));
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: vec!["NEW=hello".to_owned(), "OLD-".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "gen-d".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "gen-d");
+    let web = {
+        let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+        let items = dep.array(containers).unwrap();
+        items
+            .iter()
+            .copied()
+            .find(|&node| jstr_pod(&dep, node, "name") == Some("web"))
+            .unwrap()
+    };
+    let env = dep.get_field(web, "env").unwrap();
+    let env_items = dep.array(env).unwrap();
+    assert_eq!(env_items.len(), 1);
+    assert_eq!(jstr_pod(&dep, env_items[0], "name"), Some("NEW"));
+    assert_eq!(jstr_pod(&dep, env_items[0], "value"), Some("hello"));
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=500m,memory=256Mi".to_owned()],
+                requests: vec!["cpu=100m".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "gen-d".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set resources");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "gen-d");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let items = dep.array(containers).unwrap();
+    let web = items
+        .iter()
+        .copied()
+        .find(|&node| jstr_pod(&dep, node, "name") == Some("web"))
+        .unwrap();
+    assert_eq!(
+        jstr_pod(&dep, dep.get_field(web, "resources").unwrap(), "limits"),
+        None
+    );
+    let resources = dep.get_field(web, "resources").unwrap();
+    let limits = dep.get_field(resources, "limits").unwrap();
+    let requests = dep.get_field(resources, "requests").unwrap();
+    assert_eq!(
+        dep.get_field(limits, "cpu").and_then(|id| dep.as_str(id)),
+        Some("500m")
+    );
+    assert_eq!(
+        dep.get_field(limits, "memory")
+            .and_then(|id| dep.as_str(id)),
+        Some("256Mi")
+    );
+    assert_eq!(
+        dep.get_field(requests, "cpu").and_then(|id| dep.as_str(id)),
+        Some("100m")
+    );
+
+    let mut out = Vec::new();
+    run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "deployment".to_owned(),
+            name: "gen-d".to_owned(),
+            namespace: None,
+            port: 80,
+            target_port: Some("8080".to_owned()),
+            port_name: Some("http".to_owned()),
+            protocol: None,
+            service_type: Some("NodePort".to_owned()),
+            service_name: Some("gen-svc".to_owned()),
+        },
+        &mut out,
+    )
+    .await
+    .expect("expose");
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("service/gen-svc exposed")
+    );
+    let svc = mock.stored_doc("", "services", Some("default"), "gen-svc");
+    assert_eq!(jstr(&svc, &["spec", "selector", "app"]), Some("gen"));
+    assert_eq!(jstr(&svc, &["spec", "type"]), Some("NodePort"));
+    assert_eq!(jint(&svc, &["spec", "ports"]), None);
+    let ports = jnode(&svc, &["spec", "ports"]).unwrap();
+    let port = svc.array(ports).unwrap()[0];
+    assert_eq!(
+        svc.get_field(port, "port").and_then(|id| svc.as_i64(id)),
+        Some(80)
+    );
+    assert_eq!(
+        svc.get_field(port, "targetPort")
+            .and_then(|id| svc.as_i64(id)),
+        Some(8080)
+    );
+
+    let mut out = Vec::new();
+    run_run(
+        &ctx,
+        &RunArgs {
+            name: "demo".to_owned(),
+            image: "busybox:1.36".to_owned(),
+            port: Some(8080),
+            env: vec!["GREETING=hi".to_owned()],
+            restart: Some("Never".to_owned()),
+            dry_run: kctl_cmd_core::DryRunMode::None,
+            namespace: None,
+            command_args: vec!["echo".to_owned(), "hi".to_owned()],
+        },
+        &mut out,
+    )
+    .await
+    .expect("run");
+    assert!(String::from_utf8(out).unwrap().contains("pod/demo created"));
+    let pod = mock.stored_doc("", "pods", Some("default"), "demo");
+    assert_eq!(jstr(&pod, &["spec", "restartPolicy"]), Some("Never"));
+    let containers = jnode(&pod, &["spec", "containers"]).unwrap();
+    let container = pod.array(containers).unwrap()[0];
+    assert_eq!(jstr_pod(&pod, container, "image"), Some("busybox:1.36"));
+    let args = pod.get_field(container, "args").unwrap();
+    let arg_items = pod.array(args).unwrap();
+    assert_eq!(arg_items.len(), 2);
+    assert_eq!(pod.as_str(arg_items[0]), Some("echo"));
+}
+
+#[tokio::test]
+async fn top_nodes_pods_and_events() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "metrics.k8s.io",
+        "nodes",
+        None,
+        r#"{"apiVersion":"metrics.k8s.io/v1beta1","kind":"NodeMetrics","metadata":{"name":"node1"},"usage":{"cpu":"250m","memory":"128Mi"}}"#,
+    );
+    mock.seed(
+        "metrics.k8s.io",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"metrics.k8s.io/v1beta1","kind":"PodMetrics","metadata":{"name":"web","namespace":"default"},"containers":[{"name":"app","usage":{"cpu":"100m","memory":"64Mi"}},{"name":"side","usage":{"cpu":"50m","memory":"32Mi"}}]}"#,
+    );
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-a","namespace":"default"},"involvedObject":{"kind":"Pod","name":"web"},"type":"Normal","reason":"Scheduled","message":"scheduled web","lastTimestamp":"2026-12-17T09:00:00Z"}"#,
+    );
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-b","namespace":"default"},"involvedObject":{"kind":"Pod","name":"broken"},"type":"Warning","reason":"Failed","message":"failed broken","lastTimestamp":"2026-12-17T09:05:00Z"}"#,
+    );
+
+    let mut out = Vec::new();
+    run_top(
+        &ctx,
+        &TopArgs {
+            target: TopTarget::Nodes,
+            ..TopArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("top nodes");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("NAME"), "{text}");
+    assert!(text.contains("CPU(cores)"), "{text}");
+    assert!(text.contains("MEMORY(bytes)"), "{text}");
+    assert!(text.contains("node1"), "{text}");
+    assert!(text.contains("250m"), "{text}");
+    assert!(text.contains("128Mi"), "{text}");
+
+    let mut out = Vec::new();
+    run_top(
+        &ctx,
+        &TopArgs {
+            target: TopTarget::Pods,
+            namespace: None,
+            all_namespaces: false,
+            containers: false,
+            sort_by: Some("cpu".to_owned()),
+        },
+        &mut out,
+    )
+    .await
+    .expect("top pods");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("NAMESPACE"), "{text}");
+    assert!(text.contains("web"), "{text}");
+    assert!(text.contains("150m"), "{text}");
+    assert!(text.contains("96Mi"), "{text}");
+
+    let mut out = Vec::new();
+    run_top(
+        &ctx,
+        &TopArgs {
+            target: TopTarget::Pods,
+            containers: true,
+            ..TopArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("top pods containers");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("CONTAINER"), "{text}");
+    assert!(text.contains("app"), "{text}");
+    assert!(text.contains("side"), "{text}");
+    assert!(text.contains("100m"), "{text}");
+    assert!(text.contains("50m"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            for_object: Some("pod/web".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events for pod");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("scheduled web"), "{text}");
+    assert!(!text.contains("failed broken"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            types: vec!["Warning".to_owned()],
+            sort_by: Some(".metadata.name".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events warning");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("failed broken"), "{text}");
+    assert!(!text.contains("scheduled web"), "{text}");
+}
+
+#[tokio::test]
+async fn auth_can_i_whoami_certificate_and_cluster_info() {
+    let (_server, mock, ctx) = harness().await;
+    let mut out = Vec::new();
+    run_auth_can_i(
+        &ctx,
+        &AuthCanIArgs {
+            verb: "get".to_owned(),
+            resource: "pods".to_owned(),
+            ..AuthCanIArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("can-i get");
+    assert_eq!(String::from_utf8(out).unwrap(), "yes\n");
+
+    let mut out = Vec::new();
+    let error = run_auth_can_i(
+        &ctx,
+        &AuthCanIArgs {
+            verb: "delete".to_owned(),
+            resource: "pods/web".to_owned(),
+            ..AuthCanIArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("can-i delete denied");
+    assert_eq!(String::from_utf8(out).unwrap(), "no\n");
+    assert_eq!(error.exit_code(), 1);
+
+    let mut out = Vec::new();
+    run_auth_can_i(
+        &ctx,
+        &AuthCanIArgs {
+            verb: "get".to_owned(),
+            resource: "pods".to_owned(),
+            as_user: Some("alice".to_owned()),
+            ..AuthCanIArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("can-i as");
+    assert_eq!(String::from_utf8(out).unwrap(), "yes\n");
+
+    let mut out = Vec::new();
+    run_auth_can_i(
+        &ctx,
+        &AuthCanIArgs {
+            verb: "get".to_owned(),
+            resource: "pods".to_owned(),
+            list: true,
+            ..AuthCanIArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("can-i list");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Resources"), "{text}");
+    assert!(text.contains("pods"), "{text}");
+    assert!(text.contains("get,list"), "{text}");
+
+    let mut out = Vec::new();
+    run_auth_whoami(&ctx, &AuthWhoamiArgs::default(), &mut out)
+        .await
+        .expect("whoami");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Username: tester"), "{text}");
+    assert!(text.contains("UID: u-1"), "{text}");
+    assert!(
+        text.contains("Groups: developers,system:authenticated"),
+        "{text}"
+    );
+
+    mock.seed(
+        "certificates.k8s.io",
+        "certificatesigningrequests",
+        None,
+        r#"{"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"name":"csr-1"},"status":{"conditions":[]}}"#,
+    );
+    let mut out = Vec::new();
+    run_certificate(
+        &ctx,
+        &CertificateArgs {
+            decision: Some(CertificateDecision::Approve),
+            csr_name: "csr-1".to_owned(),
+            reason: None,
+            dry_run: kctl_cmd_core::DryRunMode::None,
+        },
+        &mut out,
+    )
+    .await
+    .expect("certificate approve");
+    assert!(String::from_utf8(out).unwrap().contains("approved"));
+    let csr = mock.stored_doc(
+        "certificates.k8s.io",
+        "certificatesigningrequests",
+        None,
+        "csr-1",
+    );
+    let conditions = jnode(&csr, &["status", "conditions"]).unwrap();
+    let first = csr.array(conditions).unwrap()[0];
+    assert_eq!(jstr_pod(&csr, first, "type"), Some("Approved"));
+    assert_eq!(jstr_pod(&csr, first, "reason"), Some("KubectlApprove"));
+
+    mock.seed(
+        "",
+        "services",
+        Some("kube-system"),
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"kube-dns","namespace":"kube-system"},"spec":{"ports":[{"port":53}]}}"#,
+    );
+    mock.seed(
+        "",
+        "services",
+        Some("kube-system"),
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"metrics-server","namespace":"kube-system"},"spec":{"ports":[{"port":443}]}}"#,
+    );
+    let mut out = Vec::new();
+    run_cluster_info(&ctx, &mut out)
+        .await
+        .expect("cluster-info");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("Kubernetes control plane is running at http://"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CoreDNS is running at kube-system/kube-dns"),
+        "{text}"
+    );
+    assert!(
+        text.contains("metrics-server is running at kube-system/metrics-server"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn cordon_uncordon_taint_and_drain() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node1","uid":"n1"},"spec":{"unschedulable":false}}"#,
+    );
+    let mut out = Vec::new();
+    run_cordon(
+        &ctx,
+        &CordonArgs {
+            node: "node1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::None,
+        },
+        &mut out,
+    )
+    .await
+    .expect("cordon");
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("node/node1 cordoned")
+    );
+    let node = mock.stored_doc("", "nodes", None, "node1");
+    assert_eq!(jbool(&node, &["spec", "unschedulable"]), Some(true));
+
+    let mut out = Vec::new();
+    run_uncordon(
+        &ctx,
+        &UncordonArgs {
+            node: "node1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::None,
+        },
+        &mut out,
+    )
+    .await
+    .expect("uncordon");
+    let node = mock.stored_doc("", "nodes", None, "node1");
+    assert_eq!(jbool(&node, &["spec", "unschedulable"]), Some(false));
+
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "node1".to_owned(),
+            taints: vec!["dedicated=gpu:NoSchedule".to_owned()],
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint add");
+    let node = mock.stored_doc("", "nodes", None, "node1");
+    let taints = jnode(&node, &["spec", "taints"]).unwrap();
+    assert_eq!(node.array(taints).unwrap().len(), 1);
+    let first = node.array(taints).unwrap()[0];
+    assert_eq!(jstr_pod(&node, first, "key"), Some("dedicated"));
+    assert_eq!(jstr_pod(&node, first, "value"), Some("gpu"));
+
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "node1".to_owned(),
+            taints: vec!["dedicated=gpu:NoSchedule-".to_owned()],
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint remove");
+    let node = mock.stored_doc("", "nodes", None, "node1");
+    let taints = jnode(&node, &["spec", "taints"]).unwrap();
+    assert_eq!(node.array(taints).unwrap().len(), 0);
+
+    // DaemonSet guard: without --ignore-daemonsets drain fails.
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node2","uid":"n2"},"spec":{"unschedulable":false}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("kube-system"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"ds-pod","namespace":"kube-system","ownerReferences":[{"kind":"DaemonSet","name":"ds","uid":"ds-uid"}]},"spec":{"nodeName":"node2","containers":[{"name":"agent","image":"agent:1"}]},"status":{"phase":"Running"}}"#,
+    );
+    let mut out = Vec::new();
+    let error = run_drain(
+        &ctx,
+        &DrainArgs {
+            node: "node2".to_owned(),
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("daemonset guard");
+    assert!(error.to_string().contains("DaemonSet"), "{error}");
+    let mut out = Vec::new();
+    run_drain(
+        &ctx,
+        &DrainArgs {
+            node: "node2".to_owned(),
+            ignore_daemonsets: true,
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("drain ignore daemonsets");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("node/node2 cordoned"), "{text}");
+    assert!(text.contains("Ignoring DaemonSet-managed"), "{text}");
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|req| req.uri.contains("eviction"))
+    );
+
+    // Eviction API with one 429 PDB retry, then success and pod removal.
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node3","uid":"n3"},"spec":{"unschedulable":false}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"app-pod","namespace":"default","ownerReferences":[{"kind":"ReplicaSet","name":"rs","uid":"rs-uid"}]},"spec":{"nodeName":"node3","containers":[{"name":"app","image":"app:1"}]},"status":{"phase":"Running"}}"#,
+    );
+    mock.set_eviction_429(1);
+    let mut out = Vec::new();
+    run_drain(
+        &ctx,
+        &DrainArgs {
+            node: "node3".to_owned(),
+            grace_period: Some(5),
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("drain eviction");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("node/node3 cordoned"), "{text}");
+    assert!(text.contains("pod/app-pod evicted"), "{text}");
+    let eviction_requests: Vec<TestRequest> = server
+        .requests()
+        .into_iter()
+        .filter(|req| {
+            req.method == Method::POST
+                && req.uri.contains("app-pod")
+                && req.uri.contains("eviction")
+        })
+        .collect();
+    assert_eq!(eviction_requests.len(), 2, "expected one retry after 429");
+    let body_text = String::from_utf8_lossy(&eviction_requests[0].body).into_owned();
+    assert!(body_text.contains("\"policy/v1\""), "{body_text}");
+    assert!(body_text.contains("\"Eviction\""), "{body_text}");
+    assert!(
+        !mock
+            .inner
+            .lock()
+            .expect("state lock")
+            .store
+            .contains_key(&ObjKey {
+                group: String::new(),
+                resource: "pods".to_owned(),
+                namespace: Some("default".to_owned()),
+                name: "app-pod".to_owned(),
+            }),
+        "evicted pod should be removed from the store"
+    );
+}
+
+#[tokio::test]
+async fn edit_changes_object_and_cancels_when_unchanged() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "configmaps",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"edit-cm","namespace":"default"},"data":{"key":"old"}}"#,
+    );
+    let script = temp_path("editor-change.sh");
+    let script_text = "#!/bin/sh\nprintf 'apiVersion: v1\\nkind: ConfigMap\\nmetadata:\\n  name: edit-cm\\n  namespace: default\\ndata:\\n  key: new\\n' > \"$1\"\n";
+    fs::write(&script, script_text).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+    }
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "configmap".to_owned(),
+            name: "edit-cm".to_owned(),
+            namespace: None,
+            editor: Some(vec![script.to_string_lossy().into_owned()]),
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit changed");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("edited"), "{text}");
+    let cm = mock.stored_doc("", "configmaps", Some("default"), "edit-cm");
+    assert_eq!(jstr(&cm, &["data", "key"]), Some("new"));
+    if let Err(_error) = fs::remove_file(&script) {}
+
+    let noop = temp_path("editor-noop.sh");
+    fs::write(&noop, "#!/bin/sh\nexit 0\n").expect("write noop editor");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&noop).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&noop, perms).expect("chmod");
+    }
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "configmap".to_owned(),
+            name: "edit-cm".to_owned(),
+            namespace: None,
+            editor: Some(vec![noop.to_string_lossy().into_owned()]),
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit unchanged");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Edit cancelled, no changes made."), "{text}");
+    let cm = mock.stored_doc("", "configmaps", Some("default"), "edit-cm");
+    assert_eq!(jstr(&cm, &["data", "key"]), Some("new"));
+    if let Err(_error) = fs::remove_file(&noop) {}
+}

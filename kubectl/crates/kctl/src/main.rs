@@ -4,18 +4,28 @@
 #![deny(clippy::indexing_slicing)]
 
 use std::io::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
+    let raw: Vec<String> = std::env::args().collect();
+    let Some((bin, rest)) = raw.split_first() else {
+        return ExitCode::SUCCESS;
+    };
+    let bin_name = Path::new(bin)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("kctl");
+    let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
 
-    match kctl::parse_args(&refs).and_then(|cmd| kctl::execute(cmd, &mut stdout)) {
+    match kctl::parse_args_with_bin(bin_name, &refs)
+        .and_then(|cmd| kctl::execute_io(cmd, &mut stdout, &mut stderr))
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            if writeln!(stderr, "error: {err}").is_err() {
+            if err.should_report() && writeln!(stderr, "error: {err}").is_err() {
                 return ExitCode::from(err.exit_code());
             }
             ExitCode::from(err.exit_code())

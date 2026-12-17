@@ -37,6 +37,13 @@ members = [
     "crates/kctl-table",
     "crates/kctl-query",
     "crates/kctl-kubeconfig",
+    "crates/kctl-client",
+    "crates/kctl-discovery",
+    "crates/kctl-stream",
+    "crates/kctl-gotemplate",
+    "crates/kctl-cmd-core",
+    "crates/kctl-cmd-stream",
+    "crates/kctl-cmd-workloads",
     "crates/kctl-xtask",
 ]
 
@@ -55,6 +62,30 @@ kctl-wire = { path = "crates/kctl-wire" }
 kctl-patch = { path = "crates/kctl-patch" }
 kctl-openapi = { path = "crates/kctl-openapi" }
 kctl-kustomize = { path = "crates/kctl-kustomize" }
+kctl-query = { path = "crates/kctl-query" }
+kctl-table = { path = "crates/kctl-table" }
+kctl-kubeconfig = { path = "crates/kctl-kubeconfig" }
+kctl-client = { path = "crates/kctl-client" }
+kctl-discovery = { path = "crates/kctl-discovery" }
+kctl-stream = { path = "crates/kctl-stream" }
+kctl-gotemplate = { path = "crates/kctl-gotemplate" }
+kctl-cmd-core = { path = "crates/kctl-cmd-core" }
+kctl-cmd-stream = { path = "crates/kctl-cmd-stream" }
+kctl-cmd-workloads = { path = "crates/kctl-cmd-workloads" }
+# Minimal pure-Rust HTTP/2 + rustls (ring) network stack (zero OpenSSL, zero reqwest, zero aws-lc-rs).
+bytes = "1.11"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio = { version = "1.48", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tower-service = "0.3"
+webpki-roots = "1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -159,6 +190,31 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.kctl-query]
+opt-level = 3
+
+[profile.release.package.kctl-stream]
+opt-level = 3
+
+# CPU-hot third-party compression, TLS/crypto, and HTTP/2 dependencies.
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.h2]
+opt-level = 3
+
+[profile.release.package.hyper]
 opt-level = 3
 
 [profile.release]

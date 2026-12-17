@@ -1,0 +1,3139 @@
+//! Full static argv parser mapping flags into `kctl-cmd-core` argument structs.
+
+use std::path::PathBuf;
+
+use kctl_cmd_core::output::OutputFormat;
+use kctl_cmd_core::{
+    ApiResourcesArgs, ApiResourcesFormat, ApplyArgs, ConfigAction, ConfigArgs, CreateArgs,
+    DeleteArgs, DiffArgs, DryRunMode, GetArgs, GlobalFlags, KustomizeArgs, MetaArgs, PatchArgs,
+    PatchKind, ReplaceArgs, VersionArgs, WaitArgs, parse_duration, parse_load_restrictor,
+};
+use kctl_cmd_stream::{
+    AttachArgs, CpArgs, DebugArgs, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
+};
+use kctl_cmd_workloads::{
+    AuthCanIArgs, AuthWhoamiArgs, AutoscaleArgs, CertificateArgs, CertificateDecision, CordonArgs,
+    DescribeArgs, DrainArgs, EditArgs, EventsArgs, ExplainArgs, ExposeArgs, RolloutAction,
+    RolloutArgs, RunArgs, ScaleArgs, SetAction, SetArgs, TaintArgs, TopArgs, TopTarget,
+    UncordonArgs,
+};
+
+use crate::completion::CompletionShell;
+use crate::{Command, Invocation, KctlError, err_cold};
+
+/// Parsed full command dispatched outside the zero-allocation fast path.
+#[derive(Debug)]
+pub(crate) enum InvocationKind {
+    Get {
+        flags: GlobalFlags,
+        args: GetArgs,
+    },
+    Apply {
+        flags: GlobalFlags,
+        args: ApplyArgs,
+    },
+    Kustomize(KustomizeArgs),
+    Delete {
+        flags: GlobalFlags,
+        args: DeleteArgs,
+    },
+    Patch {
+        flags: GlobalFlags,
+        args: PatchArgs,
+    },
+    Create {
+        flags: GlobalFlags,
+        args: CreateArgs,
+    },
+    Replace {
+        flags: GlobalFlags,
+        args: ReplaceArgs,
+    },
+    Diff {
+        flags: GlobalFlags,
+        args: DiffArgs,
+    },
+    Wait {
+        flags: GlobalFlags,
+        args: WaitArgs,
+    },
+    Label {
+        flags: GlobalFlags,
+        args: MetaArgs,
+    },
+    Annotate {
+        flags: GlobalFlags,
+        args: MetaArgs,
+    },
+    Config(ConfigArgs),
+    ApiResources {
+        flags: GlobalFlags,
+        args: ApiResourcesArgs,
+    },
+    ApiVersions {
+        flags: GlobalFlags,
+    },
+    Version {
+        flags: GlobalFlags,
+        args: VersionArgs,
+        output: Option<String>,
+    },
+    Describe {
+        flags: GlobalFlags,
+        args: DescribeArgs,
+    },
+    Explain {
+        flags: GlobalFlags,
+        args: ExplainArgs,
+    },
+    Rollout {
+        flags: GlobalFlags,
+        args: RolloutArgs,
+    },
+    Scale {
+        flags: GlobalFlags,
+        args: ScaleArgs,
+    },
+    Autoscale {
+        flags: GlobalFlags,
+        args: AutoscaleArgs,
+    },
+    Set {
+        flags: GlobalFlags,
+        args: SetArgs,
+    },
+    Expose {
+        flags: GlobalFlags,
+        args: ExposeArgs,
+    },
+    Run {
+        flags: GlobalFlags,
+        args: RunArgs,
+    },
+    Top {
+        flags: GlobalFlags,
+        args: TopArgs,
+    },
+    Events {
+        flags: GlobalFlags,
+        args: EventsArgs,
+    },
+    AuthCanI {
+        flags: GlobalFlags,
+        args: AuthCanIArgs,
+    },
+    AuthWhoami {
+        flags: GlobalFlags,
+        args: AuthWhoamiArgs,
+    },
+    Certificate {
+        flags: GlobalFlags,
+        args: CertificateArgs,
+    },
+    Cordon {
+        flags: GlobalFlags,
+        args: CordonArgs,
+    },
+    Uncordon {
+        flags: GlobalFlags,
+        args: UncordonArgs,
+    },
+    Drain {
+        flags: GlobalFlags,
+        args: DrainArgs,
+    },
+    Taint {
+        flags: GlobalFlags,
+        args: TaintArgs,
+    },
+    ClusterInfo {
+        flags: GlobalFlags,
+    },
+    Edit {
+        flags: GlobalFlags,
+        args: EditArgs,
+    },
+    Logs {
+        flags: GlobalFlags,
+        args: LogsArgs,
+    },
+    Exec {
+        flags: GlobalFlags,
+        args: ExecArgs,
+    },
+    Attach {
+        flags: GlobalFlags,
+        args: AttachArgs,
+    },
+    PortForward {
+        flags: GlobalFlags,
+        args: PortForwardArgs,
+    },
+    Cp {
+        flags: GlobalFlags,
+        args: CpArgs,
+    },
+    Debug {
+        flags: GlobalFlags,
+        args: DebugArgs,
+    },
+    Proxy {
+        flags: GlobalFlags,
+        args: ProxyArgs,
+    },
+    PluginList {
+        name_only: bool,
+    },
+    Plugin {
+        program: PathBuf,
+        args: Vec<String>,
+    },
+    Complete {
+        argv: Vec<String>,
+        no_desc: bool,
+    },
+}
+
+impl InvocationKind {}
+
+struct ParsedGlobals<'a> {
+    flags: GlobalFlags,
+    insecure_skip_tls_verify_set: bool,
+    rest: Vec<&'a str>,
+    help: bool,
+}
+
+fn match_long<'a>(arg: &'a str, long: &str) -> Option<Option<&'a str>> {
+    if arg == long {
+        return Some(None);
+    }
+    arg.strip_prefix(long)
+        .and_then(|rest| rest.strip_prefix('='))
+        .map(Some)
+}
+
+fn match_short_value<'a>(arg: &'a str, short: &str) -> Option<Option<&'a str>> {
+    if arg == short {
+        return Some(None);
+    }
+    let rest = arg.strip_prefix(short)?;
+    if let Some(value) = rest.strip_prefix('=') {
+        return Some(Some(value));
+    }
+    if !rest.is_empty() && !rest.starts_with('-') {
+        return Some(Some(rest));
+    }
+    None
+}
+
+fn match_short_bool<'a>(arg: &'a str, short: &str) -> Option<Option<&'a str>> {
+    if arg == short {
+        return Some(None);
+    }
+    arg.strip_prefix(short)
+        .and_then(|rest| rest.strip_prefix('='))
+        .map(Some)
+}
+
+fn take_value<'a>(
+    args: &'a [&'a str],
+    idx: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+) -> Result<&'a str, KctlError> {
+    if let Some(value) = inline {
+        *idx += 1;
+        return Ok(value);
+    }
+    let Some(&value) = args.get(*idx + 1) else {
+        return Err(err_cold(2, format!("flag `{flag}` requires a value")));
+    };
+    *idx += 2;
+    Ok(value)
+}
+
+fn parse_bool_text(raw: &str, flag: &str) -> Result<bool, KctlError> {
+    if raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("1")
+        || raw.eq_ignore_ascii_case("t")
+        || raw.eq_ignore_ascii_case("yes")
+    {
+        Ok(true)
+    } else if raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("0")
+        || raw.eq_ignore_ascii_case("f")
+        || raw.eq_ignore_ascii_case("no")
+    {
+        Ok(false)
+    } else {
+        Err(err_cold(2, format!("invalid boolean `{raw}` for `{flag}`")))
+    }
+}
+
+fn take_bool(idx: &mut usize, inline: Option<&str>, flag: &str) -> Result<bool, KctlError> {
+    if let Some(raw) = inline {
+        *idx += 1;
+        parse_bool_text(raw, flag)
+    } else {
+        *idx += 1;
+        Ok(true)
+    }
+}
+
+pub(crate) fn contains_global_flag(tokens: &[&str]) -> bool {
+    tokens.iter().any(|token| is_global_flag_token(token))
+}
+
+pub(crate) fn is_builtin_command(command: &str) -> bool {
+    matches!(
+        command,
+        "get"
+            | "apply"
+            | "kustomize"
+            | "delete"
+            | "patch"
+            | "create"
+            | "replace"
+            | "diff"
+            | "wait"
+            | "label"
+            | "annotate"
+            | "config"
+            | "api-resources"
+            | "api-versions"
+            | "version"
+            | "plugin"
+            | "completion"
+            | "describe"
+            | "explain"
+            | "rollout"
+            | "scale"
+            | "autoscale"
+            | "set"
+            | "expose"
+            | "run"
+            | "top"
+            | "events"
+            | "auth"
+            | "certificate"
+            | "cordon"
+            | "uncordon"
+            | "drain"
+            | "taint"
+            | "cluster-info"
+            | "edit"
+            | "logs"
+            | "exec"
+            | "attach"
+            | "port-forward"
+            | "cp"
+            | "debug"
+            | "proxy"
+            | "help"
+            | "-h"
+            | "--help"
+            | "__complete"
+            | "__completeNoDesc"
+    )
+}
+
+fn is_global_flag_token(token: &str) -> bool {
+    if matches!(token, "--") {
+        return false;
+    }
+    let name = token.split_once('=').map_or(token, |(name, _)| name);
+    matches!(
+        name,
+        "-h" | "--help"
+            | "--kubeconfig"
+            | "--context"
+            | "-n"
+            | "--namespace"
+            | "-A"
+            | "--all-namespaces"
+            | "-s"
+            | "--server"
+            | "--token"
+            | "--insecure-skip-tls-verify"
+            | "--request-timeout"
+            | "--cache-dir"
+    ) || (token.starts_with("-n")
+        && !token.starts_with("--")
+        && token.len() > 2
+        && token.as_bytes().get(2).is_some_and(|byte| *byte != b'-'))
+}
+
+fn parse_request_timeout(raw: &str) -> Result<Option<u64>, KctlError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("0s") {
+        return Ok(None);
+    }
+    let duration = parse_duration(trimmed).map_err(KctlError::from)?;
+    let millis = duration.as_millis();
+    if millis == 0 {
+        Ok(None)
+    } else {
+        let whole_secs = duration.as_secs();
+        Ok(Some(whole_secs.max(1)))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError> {
+    let mut flags = GlobalFlags::default();
+    let mut insecure_skip_tls_verify_set = false;
+    let mut rest = Vec::new();
+    let mut help = false;
+    let mut idx = 0usize;
+    let mut after_double_dash = false;
+    while let Some(&arg) = args.get(idx) {
+        if after_double_dash {
+            rest.push(arg);
+            idx += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            rest.push(arg);
+            idx += 1;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--help").or_else(|| match_short_bool(arg, "-h")) {
+            let enabled = take_bool(&mut idx, inline, "--help")?;
+            if enabled {
+                help = true;
+            }
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--kubeconfig") {
+            let value = take_value(args, &mut idx, inline, "--kubeconfig")?;
+            flags.kubeconfig = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--context") {
+            let value = take_value(args, &mut idx, inline, "--context")?;
+            flags.context = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--namespace").or_else(|| match_short_value(arg, "-n"))
+        {
+            let value = take_value(args, &mut idx, inline, "--namespace")?;
+            flags.namespace = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--all-namespaces").or_else(|| match_short_bool(arg, "-A"))
+        {
+            flags.all_namespaces = take_bool(&mut idx, inline, "--all-namespaces")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--server").or_else(|| match_short_value(arg, "-s")) {
+            let value = take_value(args, &mut idx, inline, "--server")?;
+            flags.server = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--token") {
+            let value = take_value(args, &mut idx, inline, "--token")?;
+            flags.token = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--insecure-skip-tls-verify") {
+            flags.insecure_skip_tls_verify =
+                take_bool(&mut idx, inline, "--insecure-skip-tls-verify")?;
+            insecure_skip_tls_verify_set = true;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--request-timeout") {
+            let value = take_value(args, &mut idx, inline, "--request-timeout")?;
+            flags.request_timeout_secs = parse_request_timeout(value)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--cache-dir") {
+            let value = take_value(args, &mut idx, inline, "--cache-dir")?;
+            flags.cache_dir = Some(PathBuf::from(value));
+            continue;
+        }
+        rest.push(arg);
+        idx += 1;
+    }
+    Ok(ParsedGlobals {
+        flags,
+        insecure_skip_tls_verify_set,
+        rest,
+        help,
+    })
+}
+
+fn find_complete_marker(args: &[&str]) -> Option<(usize, bool)> {
+    for (index, &token) in args.iter().enumerate() {
+        if token == "__complete" {
+            return Some((index, false));
+        }
+        if token == "__completeNoDesc" {
+            return Some((index, true));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Command<'a>, KctlError> {
+    if let Some((marker_index, no_desc)) = find_complete_marker(args)
+        && let Some(prefix) = args.get(..marker_index)
+        && parse_globals(prefix).is_ok_and(|parsed| parsed.rest.is_empty() && !parsed.help)
+    {
+        let argv: Vec<String> = args
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| index != marker_index)
+            .map(|(_, token)| (*token).to_owned())
+            .collect();
+        return Ok(Command::Invoke(Invocation::new(InvocationKind::Complete {
+            argv,
+            no_desc,
+        })));
+    }
+
+    let parsed = parse_globals(args)?;
+    if parsed.help {
+        return Ok(Command::Help);
+    }
+    let globals = parsed.flags;
+    let insecure_set = parsed.insecure_skip_tls_verify_set;
+    let rest = parsed.rest;
+    let Some(&command) = rest.first() else {
+        return Ok(Command::Help);
+    };
+    let cmd_rest = rest.get(1..).unwrap_or(&[]);
+    match command {
+        "get" => parse_get(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "apply" => {
+            parse_apply(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "kustomize" => {
+            parse_kustomize_command(cmd_rest).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "delete" => {
+            parse_delete(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "patch" => {
+            parse_patch(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "create" => {
+            parse_create(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "replace" => {
+            parse_replace(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "diff" => parse_diff(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "wait" => parse_wait(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "label" => {
+            parse_meta(cmd_rest, globals, false).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "annotate" => {
+            parse_meta(cmd_rest, globals, true).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "config" => parse_config(cmd_rest, &globals, insecure_set)
+            .map(|kind| Command::Invoke(Invocation::new(kind))),
+        "api-resources" => parse_api_resources(cmd_rest, globals)
+            .map(|kind| Command::Invoke(Invocation::new(kind))),
+        "api-versions" => {
+            parse_api_versions(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "version" => {
+            parse_version(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "describe" => {
+            parse_describe(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "explain" => {
+            parse_explain(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "rollout" => {
+            parse_rollout(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "scale" => {
+            parse_scale(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "autoscale" => {
+            parse_autoscale(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "set" => parse_set(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "expose" => {
+            parse_expose(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "run" => parse_run(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "top" => parse_top(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "events" => {
+            parse_events(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "auth" => parse_auth(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "certificate" => {
+            parse_certificate(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "cordon" => {
+            parse_cordon(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "uncordon" => {
+            parse_uncordon(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "drain" => {
+            parse_drain(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "taint" => {
+            parse_taint(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "cluster-info" => {
+            parse_cluster_info(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "edit" => parse_edit(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "logs" => parse_logs(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "exec" => parse_exec(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "attach" => {
+            parse_attach(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "port-forward" => {
+            parse_port_forward(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "cp" => parse_cp(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "debug" => {
+            parse_debug(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "proxy" => {
+            parse_proxy(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+        }
+        "plugin" => parse_plugin(cmd_rest).map(|kind| Command::Invoke(Invocation::new(kind))),
+        "completion" => parse_completion_command(cmd_rest, bin),
+        other => {
+            if let Some((program, remaining)) = crate::plugin::find_command(&rest) {
+                let owned_args = remaining.iter().map(|token| (*token).to_owned()).collect();
+                return Ok(Command::Invoke(Invocation::new(InvocationKind::Plugin {
+                    program,
+                    args: owned_args,
+                })));
+            }
+            Err(err_cold(
+                1,
+                format!("unknown command \"{other}\" for \"kctl\""),
+            ))
+        }
+    }
+}
+
+fn parse_completion_command<'a>(rest: &[&str], bin: &'a str) -> Result<Command<'a>, KctlError> {
+    let Some(&shell_raw) = rest.first() else {
+        return Err(err_cold(
+            2,
+            "completion requires a shell argument (bash, zsh, fish, or powershell)",
+        ));
+    };
+    if rest.len() > 1 {
+        return Err(err_cold(
+            2,
+            format!(
+                "unexpected extra arguments for `completion`: {}",
+                rest.join(" ")
+            ),
+        ));
+    }
+    let shell = CompletionShell::parse(shell_raw)?;
+    Ok(Command::Completion { shell, bin })
+}
+
+fn parse_kustomize_command(rest: &[&str]) -> Result<InvocationKind, KctlError> {
+    let mut dir: Option<PathBuf> = None;
+    let mut load_restrictor: Option<String> = None;
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--load-restrictor") {
+            let value = take_value(rest, &mut idx, inline, "--load-restrictor")?;
+            let parsed = parse_load_restrictor(Some(value)).map_err(KctlError::from)?;
+            load_restrictor = Some(match parsed {
+                kctl_kustomize::LoadRestrictions::RootOnly => "RootOnly".to_owned(),
+                kctl_kustomize::LoadRestrictions::None => "None".to_owned(),
+            });
+        } else if arg == "--" {
+            for &value in rest.get(idx + 1..).unwrap_or(&[]) {
+                if dir.is_none() {
+                    dir = Some(PathBuf::from(value));
+                } else {
+                    return Err(err_cold(
+                        2,
+                        format!("unexpected extra argument `{value}` for `kustomize`"),
+                    ));
+                }
+            }
+            break;
+        } else if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `kustomize`")));
+        } else if dir.is_none() {
+            dir = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(err_cold(
+                2,
+                format!("unexpected extra argument `{arg}` for `kustomize`"),
+            ));
+        }
+    }
+    Ok(InvocationKind::Kustomize(KustomizeArgs {
+        dir,
+        load_restrictor,
+    }))
+}
+
+fn parse_output_format(raw: &str) -> Result<OutputFormat, KctlError> {
+    let value = raw.trim();
+    match value {
+        "" | "table" | "default" => Ok(OutputFormat::Default),
+        "wide" => Ok(OutputFormat::Wide),
+        "name" => Ok(OutputFormat::Name),
+        "json" => Ok(OutputFormat::Json),
+        "yaml" | "yml" => Ok(OutputFormat::Yaml),
+        other => {
+            if let Some(expr) = other.strip_prefix("jsonpath=") {
+                Ok(OutputFormat::JsonPath(expr.to_owned()))
+            } else if let Some(spec) = other.strip_prefix("custom-columns=") {
+                Ok(OutputFormat::CustomColumns(spec.to_owned()))
+            } else if let Some(path) = other.strip_prefix("custom-columns-file=") {
+                Ok(OutputFormat::CustomColumnsFile(PathBuf::from(path)))
+            } else if let Some(source) = other
+                .strip_prefix("go-template=")
+                .or_else(|| other.strip_prefix("template="))
+            {
+                Ok(OutputFormat::GoTemplate(source.to_owned()))
+            } else if let Some(path) = other
+                .strip_prefix("go-template-file=")
+                .or_else(|| other.strip_prefix("templatefile="))
+            {
+                Ok(OutputFormat::GoTemplateFile(PathBuf::from(path)))
+            } else {
+                Err(err_cold(
+                    2,
+                    format!(
+                        "unsupported output format `{other}`; expected table, wide, name, json, yaml, jsonpath=, custom-columns=, go-template=, or a *-file variant"
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+fn is_dry_run_word(word: &str) -> bool {
+    word.eq_ignore_ascii_case("none")
+        || word.eq_ignore_ascii_case("client")
+        || word.eq_ignore_ascii_case("server")
+        || word.eq_ignore_ascii_case("true")
+        || word.eq_ignore_ascii_case("false")
+}
+
+fn take_dry_run(
+    args: &[&str],
+    idx: &mut usize,
+    inline: Option<&str>,
+) -> Result<DryRunMode, KctlError> {
+    if let Some(value) = inline {
+        *idx += 1;
+        return DryRunMode::parse(value).map_err(KctlError::from);
+    }
+    if let Some(&next) = args.get(*idx + 1)
+        && is_dry_run_word(next)
+    {
+        *idx += 2;
+        return DryRunMode::parse(next).map_err(KctlError::from);
+    }
+    *idx += 1;
+    Ok(DryRunMode::Client)
+}
+
+fn split_positionals<'a>(positionals: &'a [&'a str]) -> (Vec<String>, Vec<String>) {
+    let mut resources = Vec::new();
+    let mut names = Vec::new();
+    if !positionals.is_empty() && positionals.iter().all(|token| token.contains('/')) {
+        for token in positionals {
+            resources.push((*token).to_owned());
+        }
+        return (resources, names);
+    }
+    if let Some((first, rest)) = positionals.split_first() {
+        resources.push((*first).to_owned());
+        for name in rest {
+            names.push((*name).to_owned());
+        }
+    }
+    (resources, names)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = GetArgs {
+        namespace: globals.namespace.clone(),
+        all_namespaces: globals.all_namespaces,
+        ..GetArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output.format = parse_output_format(value)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--watch").or_else(|| match_short_bool(arg, "-w")) {
+            args.watch = take_bool(&mut idx, inline, "--watch")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--field-selector") {
+            let value = take_value(rest, &mut idx, inline, "--field-selector")?;
+            args.field_selector = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--sort-by") {
+            let value = take_value(rest, &mut idx, inline, "--sort-by")?;
+            args.sort_by = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--no-headers") {
+            args.output.no_headers = take_bool(&mut idx, inline, "--no-headers")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--show-labels") {
+            args.output.show_labels = take_bool(&mut idx, inline, "--show-labels")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--show-kind") {
+            args.output.show_kind = take_bool(&mut idx, inline, "--show-kind")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--chunk-size") {
+            let value = take_value(rest, &mut idx, inline, "--chunk-size")?;
+            let parsed = value.parse::<u32>().map_err(|_error| {
+                err_cold(2, format!("invalid --chunk-size `{value}`: expected u32"))
+            })?;
+            args.chunk_size = Some(parsed);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--allow-missing-template-keys") {
+            args.output.allow_missing_template_keys =
+                take_bool(&mut idx, inline, "--allow-missing-template-keys")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `get`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resources, names) = split_positionals(&positionals);
+    args.resources = resources;
+    args.names = names;
+    Ok(InvocationKind::Get {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ApplyArgs {
+        namespace: globals.namespace.clone(),
+        ..ApplyArgs::default()
+    };
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--kustomize")?;
+            args.kustomize = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--server-side") {
+            args.server_side = take_bool(&mut idx, inline, "--server-side")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--force-conflicts") {
+            args.force_conflicts = take_bool(&mut idx, inline, "--force-conflicts")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--field-manager") {
+            let value = take_value(rest, &mut idx, inline, "--field-manager")?;
+            args.field_manager = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--prune") {
+            let _ = take_bool(&mut idx, inline, "--prune")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--prune-allowlist") {
+            let _ = take_value(rest, &mut idx, inline, "--prune-allowlist")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--load-restrictor") {
+            let value = take_value(rest, &mut idx, inline, "--load-restrictor")?;
+            args.load_restrictor = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        if arg == "--" {
+            idx += 1;
+            continue;
+        }
+        return Err(err_cold(2, format!("unknown argument `{arg}` for `apply`")));
+    }
+    Ok(InvocationKind::Apply {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = DeleteArgs {
+        namespace: globals.namespace.clone(),
+        all_namespaces: globals.all_namespaces,
+        ..DeleteArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--kustomize")?;
+            args.kustomize = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--load-restrictor") {
+            let value = take_value(rest, &mut idx, inline, "--load-restrictor")?;
+            args.load_restrictor = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--all") {
+            args.all = take_bool(&mut idx, inline, "--all")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--ignore-not-found") {
+            args.ignore_not_found = take_bool(&mut idx, inline, "--ignore-not-found")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--grace-period") {
+            let value = take_value(rest, &mut idx, inline, "--grace-period")?;
+            let parsed = value.parse::<i64>().map_err(|_error| {
+                err_cold(
+                    2,
+                    format!("invalid --grace-period `{value}`: expected integer"),
+                )
+            })?;
+            args.grace_period = Some(parsed);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--force") {
+            args.force = take_bool(&mut idx, inline, "--force")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--cascade") {
+            let value = take_value(rest, &mut idx, inline, "--cascade")?;
+            args.cascade = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `delete`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resources, names) = split_positionals(&positionals);
+    args.resources = resources;
+    args.names = names;
+    Ok(InvocationKind::Delete {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_patch(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = PatchArgs {
+        namespace: globals.namespace.clone(),
+        ..PatchArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--type") {
+            let value = take_value(rest, &mut idx, inline, "--type")?;
+            args.patch_type = PatchKind::parse(value)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--patch").or_else(|| match_short_value(arg, "-p")) {
+            let value = take_value(rest, &mut idx, inline, "--patch")?;
+            args.patch = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--patch-file") {
+            let value = take_value(rest, &mut idx, inline, "--patch-file")?;
+            args.patch_file = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--subresource") {
+            let value = take_value(rest, &mut idx, inline, "--subresource")?;
+            args.subresource = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `patch`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    if let Some(&resource) = positionals.first() {
+        if let Some((resource_type, name)) = resource.split_once('/')
+            && !resource_type.is_empty()
+            && !name.is_empty()
+            && positionals.len() == 1
+        {
+            resource_type.clone_into(&mut args.resource);
+            name.clone_into(&mut args.name);
+        } else {
+            resource.clone_into(&mut args.resource);
+        }
+    }
+    if positionals.len() == 2
+        && let Some(&name) = positionals.get(1)
+    {
+        name.clone_into(&mut args.name);
+    }
+    if positionals.len() > 2 {
+        return Err(err_cold(
+            2,
+            "patch accepts only a resource type and object name",
+        ));
+    }
+    Ok(InvocationKind::Patch {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = CreateArgs {
+        namespace: globals.namespace.clone(),
+        ..CreateArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--from-literal") {
+            let value = take_value(rest, &mut idx, inline, "--from-literal")?;
+            args.literals.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--from-file") {
+            let value = take_value(rest, &mut idx, inline, "--from-file")?;
+            args.from_files.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--from-env-file") {
+            let value = take_value(rest, &mut idx, inline, "--from-env-file")?;
+            args.from_env_files.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--type") {
+            let value = take_value(rest, &mut idx, inline, "--type")?;
+            args.secret_type = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `create`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    if args.filename.is_none() {
+        if let Some(&generator) = positionals.first() {
+            args.generator = Some(generator.to_ascii_lowercase());
+            let mut cursor = 1usize;
+            if args.generator.as_deref() == Some("secret")
+                && positionals
+                    .get(cursor)
+                    .is_some_and(|token| token.eq_ignore_ascii_case("generic"))
+            {
+                cursor += 1;
+            }
+            if let Some(&name) = positionals.get(cursor) {
+                args.name = Some(name.to_owned());
+                cursor += 1;
+            }
+            if positionals.len() > cursor {
+                return Err(err_cold(2, "unexpected extra arguments for `create`"));
+            }
+        }
+    }
+    Ok(InvocationKind::Create {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ReplaceArgs {
+        namespace: globals.namespace.clone(),
+        ..ReplaceArgs::default()
+    };
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--force") {
+            args.force = take_bool(&mut idx, inline, "--force")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        return Err(err_cold(
+            2,
+            format!("unknown argument `{arg}` for `replace`"),
+        ));
+    }
+    Ok(InvocationKind::Replace {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_diff(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = DiffArgs {
+        namespace: globals.namespace.clone(),
+        ..DiffArgs::default()
+    };
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--kustomize")?;
+            args.kustomize = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--load-restrictor") {
+            let value = take_value(rest, &mut idx, inline, "--load-restrictor")?;
+            args.load_restrictor = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--server-side") {
+            let _ = take_bool(&mut idx, inline, "--server-side")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--field-manager") {
+            let _ = take_value(rest, &mut idx, inline, "--field-manager")?;
+            continue;
+        }
+        return Err(err_cold(2, format!("unknown argument `{arg}` for `diff`")));
+    }
+    Ok(InvocationKind::Diff {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_wait(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = WaitArgs {
+        namespace: globals.namespace.clone(),
+        ..WaitArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--for") {
+            let value = take_value(rest, &mut idx, inline, "--for")?;
+            value.clone_into(&mut args.condition);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--timeout") {
+            let value = take_value(rest, &mut idx, inline, "--timeout")?;
+            args.timeout = Some(parse_duration(value)?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let _ = take_value(rest, &mut idx, inline, "--selector")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--all") {
+            let _ = take_bool(&mut idx, inline, "--all")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `wait`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resources, names) = split_positionals(&positionals);
+    args.resources = resources;
+    args.names = names;
+    Ok(InvocationKind::Wait {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_meta(
+    rest: &[&str],
+    globals: GlobalFlags,
+    annotate: bool,
+) -> Result<InvocationKind, KctlError> {
+    let mut args = MetaArgs {
+        namespace: globals.namespace.clone(),
+        ..MetaArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--overwrite") {
+            args.overwrite = take_bool(&mut idx, inline, "--overwrite")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            let command = if annotate { "annotate" } else { "label" };
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `{command}`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    if let Some((resource, tail)) = positionals.split_first() {
+        if let Some((resource_type, name)) = resource.split_once('/')
+            && !resource_type.is_empty()
+            && !name.is_empty()
+        {
+            resource_type.clone_into(&mut args.resource);
+            args.names.push(name.to_owned());
+        } else {
+            (*resource).clone_into(&mut args.resource);
+        }
+        for &token in tail {
+            if token.contains('=') || token.ends_with('-') {
+                args.updates.push(token.to_owned());
+            } else {
+                args.names.push(token.to_owned());
+            }
+        }
+    }
+    if annotate {
+        Ok(InvocationKind::Annotate {
+            flags: globals,
+            args,
+        })
+    } else {
+        Ok(InvocationKind::Label {
+            flags: globals,
+            args,
+        })
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_config(
+    rest: &[&str],
+    globals: &GlobalFlags,
+    insecure_skip_tls_verify_set: bool,
+) -> Result<InvocationKind, KctlError> {
+    let base_kubeconfig = globals.kubeconfig.clone();
+    let Some(&action) = rest.first() else {
+        return Err(err_cold(
+            2,
+            "config requires a subcommand (get-contexts, current-context, use-context, view, set-context, set-cluster, set-credentials)",
+        ));
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut minify = false;
+    let mut raw = false;
+    let mut cluster: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut certificate_authority: Option<String> = None;
+    let mut username: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut client_certificate: Option<String> = None;
+    let mut client_key: Option<String> = None;
+    let mut idx = 1usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--minify") {
+            minify = take_bool(&mut idx, inline, "--minify")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--raw") {
+            raw = take_bool(&mut idx, inline, "--raw")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--flatten") {
+            let _ = take_bool(&mut idx, inline, "--flatten")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--cluster") {
+            let value = take_value(rest, &mut idx, inline, "--cluster")?;
+            cluster = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--user") {
+            let value = take_value(rest, &mut idx, inline, "--user")?;
+            user = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--certificate-authority") {
+            let value = take_value(rest, &mut idx, inline, "--certificate-authority")?;
+            certificate_authority = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--username") {
+            let value = take_value(rest, &mut idx, inline, "--username")?;
+            username = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--password") {
+            let value = take_value(rest, &mut idx, inline, "--password")?;
+            password = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--client-certificate") {
+            let value = take_value(rest, &mut idx, inline, "--client-certificate")?;
+            client_certificate = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--client-key") {
+            let value = take_value(rest, &mut idx, inline, "--client-key")?;
+            client_key = Some(value.to_owned());
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `config`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let action = match action {
+        "get-contexts" => ConfigAction::GetContexts,
+        "current-context" => ConfigAction::CurrentContext,
+        "use-context" => {
+            let Some(&name) = positionals.first() else {
+                return Err(err_cold(2, "config use-context requires a context name"));
+            };
+            ConfigAction::UseContext {
+                name: name.to_owned(),
+            }
+        }
+        "view" => ConfigAction::View { minify, raw },
+        "set-context" => {
+            let Some(&name) = positionals.first() else {
+                return Err(err_cold(2, "config set-context requires a context name"));
+            };
+            ConfigAction::SetContext {
+                name: name.to_owned(),
+                cluster,
+                user,
+                namespace: globals.namespace.clone(),
+            }
+        }
+        "set-cluster" => {
+            let Some(&name) = positionals.first() else {
+                return Err(err_cold(2, "config set-cluster requires a cluster name"));
+            };
+            ConfigAction::SetCluster {
+                name: name.to_owned(),
+                server: globals.server.clone(),
+                certificate_authority,
+                insecure_skip_tls_verify: insecure_skip_tls_verify_set
+                    .then_some(globals.insecure_skip_tls_verify),
+            }
+        }
+        "set-credentials" => {
+            let Some(&name) = positionals.first() else {
+                return Err(err_cold(2, "config set-credentials requires a user name"));
+            };
+            ConfigAction::SetCredentials {
+                name: name.to_owned(),
+                token: globals.token.clone(),
+                username,
+                password,
+                client_certificate,
+                client_key,
+            }
+        }
+        other => {
+            return Err(err_cold(2, format!("unknown config subcommand `{other}`")));
+        }
+    };
+    Ok(InvocationKind::Config(ConfigArgs {
+        kubeconfig: base_kubeconfig,
+        action,
+    }))
+}
+
+fn parse_api_resources(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ApiResourcesArgs::default();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--namespaced") {
+            args.namespaced = take_bool(&mut idx, inline, "--namespaced")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--api-group") {
+            let value = take_value(rest, &mut idx, inline, "--api-group")?;
+            args.api_group = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--no-headers") {
+            args.no_headers = take_bool(&mut idx, inline, "--no-headers")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = ApiResourcesFormat::parse(value).map_err(KctlError::from)?;
+            continue;
+        }
+        return Err(err_cold(
+            2,
+            format!("unknown argument `{arg}` for `api-resources`"),
+        ));
+    }
+    Ok(InvocationKind::ApiResources {
+        flags: globals,
+        args,
+    })
+}
+
+fn parse_api_versions(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    if let Some(&arg) = rest.first() {
+        return Err(err_cold(
+            2,
+            format!("unknown argument `{arg}` for `api-versions`"),
+        ));
+    }
+    Ok(InvocationKind::ApiVersions { flags: globals })
+}
+
+fn parse_version(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = VersionArgs::default();
+    let mut output: Option<String> = None;
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--client") {
+            args.client_only = take_bool(&mut idx, inline, "--client")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            output = Some(value.to_owned());
+            continue;
+        }
+        return Err(err_cold(
+            2,
+            format!("unknown argument `{arg}` for `version`"),
+        ));
+    }
+    Ok(InvocationKind::Version {
+        flags: globals,
+        args,
+        output,
+    })
+}
+
+fn parse_plugin(rest: &[&str]) -> Result<InvocationKind, KctlError> {
+    let Some(&subcommand) = rest.first() else {
+        return Err(err_cold(2, "plugin requires a subcommand (list)"));
+    };
+    if subcommand != "list" {
+        return Err(err_cold(
+            2,
+            format!("unknown plugin subcommand `{subcommand}`"),
+        ));
+    }
+    let mut name_only = false;
+    let mut idx = 1usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--name-only") {
+            name_only = take_bool(&mut idx, inline, "--name-only")?;
+            continue;
+        }
+        return Err(err_cold(
+            2,
+            format!("unknown argument `{arg}` for `plugin list`"),
+        ));
+    }
+    Ok(InvocationKind::PluginList { name_only })
+}
+
+fn parse_i64_flag(value: &str, flag: &str) -> Result<i64, KctlError> {
+    value
+        .trim()
+        .parse::<i64>()
+        .map_err(|_error| err_cold(2, format!("invalid {flag} `{value}`: expected integer")))
+}
+
+fn parse_u64_flag(value: &str, flag: &str) -> Result<u64, KctlError> {
+    value.trim().parse::<u64>().map_err(|_error| {
+        err_cold(
+            2,
+            format!("invalid {flag} `{value}`: expected unsigned integer"),
+        )
+    })
+}
+
+fn parse_u16_flag(value: &str, flag: &str) -> Result<u16, KctlError> {
+    value
+        .trim()
+        .parse::<u16>()
+        .map_err(|_error| err_cold(2, format!("invalid {flag} `{value}`: expected port number")))
+}
+
+fn parse_type_name(positionals: &[&str], command: &str) -> Result<(String, String), KctlError> {
+    let Some(&first) = positionals.first() else {
+        return Err(err_cold(
+            2,
+            format!("{command} requires a resource type and object name"),
+        ));
+    };
+    if positionals.len() == 1 {
+        if let Some((resource, name)) = first.split_once('/')
+            && !resource.is_empty()
+            && !name.is_empty()
+        {
+            return Ok((resource.to_owned(), name.to_owned()));
+        }
+        return Err(err_cold(
+            2,
+            format!("{command} requires a resource type and object name"),
+        ));
+    }
+    let Some(&name) = positionals.get(1) else {
+        return Err(err_cold(
+            2,
+            format!("{command} requires a resource type and object name"),
+        ));
+    };
+    if let Some(&extra) = positionals.get(2) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `{command}`"),
+        ));
+    }
+    if first.contains('/') {
+        return Err(err_cold(
+            2,
+            format!("unexpected argument `{name}` after `{first}` for `{command}`"),
+        ));
+    }
+    Ok((first.to_owned(), name.to_owned()))
+}
+
+fn parse_type_name_prefix(
+    positionals: &[&str],
+    command: &str,
+) -> Result<(String, String, Vec<String>), KctlError> {
+    let Some(&first) = positionals.first() else {
+        return Err(err_cold(
+            2,
+            format!("{command} requires a resource type and object name"),
+        ));
+    };
+    if let Some((resource, name)) = first.split_once('/')
+        && !resource.is_empty()
+        && !name.is_empty()
+    {
+        let tail = positionals
+            .iter()
+            .skip(1)
+            .map(|token| (*token).to_owned())
+            .collect();
+        return Ok((resource.to_owned(), name.to_owned(), tail));
+    }
+    let Some(&name) = positionals.get(1) else {
+        return Err(err_cold(
+            2,
+            format!("{command} requires a resource type and object name"),
+        ));
+    };
+    if first.contains('/') {
+        return Err(err_cold(
+            2,
+            format!("invalid resource target `{first}` for `{command}`"),
+        ));
+    }
+    let tail = positionals
+        .iter()
+        .skip(2)
+        .map(|token| (*token).to_owned())
+        .collect();
+    Ok((first.to_owned(), name.to_owned(), tail))
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_describe(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = DescribeArgs {
+        namespace: globals.namespace.clone(),
+        all_namespaces: globals.all_namespaces,
+        ..DescribeArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) =
+            match_long(arg, "--all-namespaces").or_else(|| match_short_bool(arg, "-A"))
+        {
+            args.all_namespaces = take_bool(&mut idx, inline, "--all-namespaces")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let _ = take_value(rest, &mut idx, inline, "--selector")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `describe`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resources, names) = split_positionals(&positionals);
+    args.resources = resources;
+    args.names = names;
+    Ok(InvocationKind::Describe {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_explain(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ExplainArgs::default();
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--api-version") {
+            let value = take_value(rest, &mut idx, inline, "--api-version")?;
+            args.api_version = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `explain`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&resource) = positionals.first() else {
+        return Err(err_cold(
+            2,
+            "explain requires a resource and optional field path",
+        ));
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `explain`"),
+        ));
+    }
+    resource.clone_into(&mut args.resource);
+    Ok(InvocationKind::Explain {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_rollout(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let Some(&action_word) = rest.first() else {
+        return Err(err_cold(
+            2,
+            "rollout requires a subcommand (status, restart, pause, resume, history, undo)",
+        ));
+    };
+    let action = match action_word {
+        "status" => RolloutAction::Status,
+        "restart" => RolloutAction::Restart,
+        "pause" => RolloutAction::Pause,
+        "resume" => RolloutAction::Resume,
+        "history" => RolloutAction::History,
+        "undo" => RolloutAction::Undo,
+        other => {
+            return Err(err_cold(2, format!("unknown rollout subcommand `{other}`")));
+        }
+    };
+    let mut args = RolloutArgs {
+        action,
+        namespace: globals.namespace.clone(),
+        ..RolloutArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 1usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--timeout") {
+            let value = take_value(rest, &mut idx, inline, "--timeout")?;
+            args.timeout = Some(parse_duration(value)?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--to-revision") {
+            let value = take_value(rest, &mut idx, inline, "--to-revision")?;
+            args.to_revision = Some(parse_i64_flag(value, "--to-revision")?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `rollout`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resource, name) = parse_type_name(&positionals, "rollout")?;
+    args.resource = resource;
+    args.name = name;
+    Ok(InvocationKind::Rollout {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_scale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ScaleArgs {
+        namespace: globals.namespace.clone(),
+        ..ScaleArgs::default()
+    };
+    let mut replicas: Option<i64> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--replicas") {
+            let value = take_value(rest, &mut idx, inline, "--replicas")?;
+            replicas = Some(parse_i64_flag(value, "--replicas")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--current-replicas") {
+            let value = take_value(rest, &mut idx, inline, "--current-replicas")?;
+            args.current_replicas = Some(parse_i64_flag(value, "--current-replicas")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--resource-version") {
+            let value = take_value(rest, &mut idx, inline, "--resource-version")?;
+            args.resource_version = Some(value.to_owned());
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `scale`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(replicas) = replicas else {
+        return Err(err_cold(2, "scale requires --replicas"));
+    };
+    let (resource, name) = parse_type_name(&positionals, "scale")?;
+    args.resource = resource;
+    args.name = name;
+    args.replicas = replicas;
+    Ok(InvocationKind::Scale {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_autoscale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = AutoscaleArgs {
+        namespace: globals.namespace.clone(),
+        min: 1,
+        ..AutoscaleArgs::default()
+    };
+    let mut max: Option<i64> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--min") {
+            let value = take_value(rest, &mut idx, inline, "--min")?;
+            args.min = parse_i64_flag(value, "--min")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--max") {
+            let value = take_value(rest, &mut idx, inline, "--max")?;
+            max = Some(parse_i64_flag(value, "--max")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--cpu-percent") {
+            let value = take_value(rest, &mut idx, inline, "--cpu-percent")?;
+            args.cpu_percent = Some(parse_i64_flag(value, "--cpu-percent")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--name") {
+            let value = take_value(rest, &mut idx, inline, "--name")?;
+            args.hpa_name = Some(value.to_owned());
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `autoscale`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(max) = max else {
+        return Err(err_cold(2, "autoscale requires --max"));
+    };
+    let (resource, name) = parse_type_name(&positionals, "autoscale")?;
+    args.resource = resource;
+    args.name = name;
+    args.max = max;
+    Ok(InvocationKind::Autoscale {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let Some(&action) = rest.first() else {
+        return Err(err_cold(
+            2,
+            "set requires a subcommand (image, env, resources, selector, serviceaccount, subject)",
+        ));
+    };
+    if !matches!(
+        action,
+        "image" | "env" | "resources" | "selector" | "serviceaccount" | "subject"
+    ) {
+        return Err(err_cold(2, format!("unknown set subcommand `{action}`")));
+    }
+    let mut args = SetArgs {
+        namespace: globals.namespace.clone(),
+        ..SetArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut limits: Vec<String> = Vec::new();
+    let mut requests: Vec<String> = Vec::new();
+    let mut subjects: Vec<String> = Vec::new();
+    let mut idx = 1usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) =
+            match_long(arg, "--containers").or_else(|| match_short_value(arg, "-c"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--containers")?;
+            for part in value.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    args.containers.push(trimmed.to_owned());
+                }
+            }
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--limits") {
+            let value = take_value(rest, &mut idx, inline, "--limits")?;
+            limits.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--requests") {
+            let value = take_value(rest, &mut idx, inline, "--requests")?;
+            requests.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--subjects") {
+            let value = take_value(rest, &mut idx, inline, "--subjects")?;
+            for part in value.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    subjects.push(trimmed.to_owned());
+                }
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(
+                2,
+                format!("unknown flag `{arg}` for `set {action}`"),
+            ));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resource, name, tail) = parse_type_name_prefix(&positionals, "set")?;
+    args.resource = resource;
+    args.name = name;
+    let set_action = match action {
+        "image" => SetAction::Image { updates: tail },
+        "env" => SetAction::Env { entries: tail },
+        "resources" => SetAction::Resources { limits, requests },
+        "selector" => {
+            if tail.is_empty() {
+                return Err(err_cold(2, "set selector requires a selector expression"));
+            }
+            let mut selector = tail.join(",");
+            if selector.trim().is_empty() {
+                return Err(err_cold(2, "set selector requires a selector expression"));
+            }
+            selector = selector.trim().to_owned();
+            SetAction::Selector { selector }
+        }
+        "serviceaccount" => {
+            let Some(service_account) = tail.first() else {
+                return Err(err_cold(
+                    2,
+                    "set serviceaccount requires a service account name",
+                ));
+            };
+            if tail.len() > 1 {
+                return Err(err_cold(
+                    2,
+                    "set serviceaccount accepts one service account",
+                ));
+            }
+            SetAction::ServiceAccount {
+                service_account: service_account.clone(),
+            }
+        }
+        "subject" => {
+            for item in tail {
+                for part in item.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        subjects.push(trimmed.to_owned());
+                    }
+                }
+            }
+            SetAction::Subject { subjects }
+        }
+        _ => return Err(err_cold(2, format!("unknown set subcommand `{action}`"))),
+    };
+    args.action = Some(set_action);
+    Ok(InvocationKind::Set {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_expose(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ExposeArgs {
+        namespace: globals.namespace.clone(),
+        ..ExposeArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--port") {
+            let value = take_value(rest, &mut idx, inline, "--port")?;
+            args.port = parse_i64_flag(value, "--port")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--target-port") {
+            let value = take_value(rest, &mut idx, inline, "--target-port")?;
+            args.target_port = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--name").or_else(|| match_long(arg, "--service-name"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--name")?;
+            args.service_name = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--protocol") {
+            let value = take_value(rest, &mut idx, inline, "--protocol")?;
+            args.protocol = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--type") {
+            let value = take_value(rest, &mut idx, inline, "--type")?;
+            args.service_type = Some(value.to_owned());
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `expose`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resource, name) = parse_type_name(&positionals, "expose")?;
+    args.resource = resource;
+    args.name = name;
+    Ok(InvocationKind::Expose {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_run(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = RunArgs {
+        namespace: globals.namespace.clone(),
+        ..RunArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut command_args: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            for &token in rest.get(idx + 1..).unwrap_or(&[]) {
+                command_args.push(token.to_owned());
+            }
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--image") {
+            let value = take_value(rest, &mut idx, inline, "--image")?;
+            value.clone_into(&mut args.image);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--port") {
+            let value = take_value(rest, &mut idx, inline, "--port")?;
+            args.port = Some(parse_i64_flag(value, "--port")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--env").or_else(|| match_short_value(arg, "-e")) {
+            let value = take_value(rest, &mut idx, inline, "--env")?;
+            args.env.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--restart") {
+            let value = take_value(rest, &mut idx, inline, "--restart")?;
+            args.restart = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `run`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&name) = positionals.first() else {
+        return Err(err_cold(2, "run requires a name and an image"));
+    };
+    name.clone_into(&mut args.name);
+    for &extra in positionals.iter().skip(1) {
+        command_args.push(extra.to_owned());
+    }
+    args.command_args = command_args;
+    Ok(InvocationKind::Run {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_top(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = TopArgs {
+        namespace: globals.namespace.clone(),
+        all_namespaces: globals.all_namespaces,
+        ..TopArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--containers") {
+            args.containers = take_bool(&mut idx, inline, "--containers")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--sort-by") {
+            let value = take_value(rest, &mut idx, inline, "--sort-by")?;
+            args.sort_by = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--all-namespaces").or_else(|| match_short_bool(arg, "-A"))
+        {
+            args.all_namespaces = take_bool(&mut idx, inline, "--all-namespaces")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `top`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&target) = positionals.first() else {
+        return Err(err_cold(2, "top requires a target (nodes or pods)"));
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `top`"),
+        ));
+    }
+    args.target = match target {
+        "nodes" | "node" => TopTarget::Nodes,
+        "pods" | "pod" => TopTarget::Pods,
+        other => {
+            return Err(err_cold(
+                2,
+                format!("unknown top target `{other}`; expected nodes or pods"),
+            ));
+        }
+    };
+    Ok(InvocationKind::Top {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_events(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = EventsArgs {
+        namespace: globals.namespace.clone(),
+        all_namespaces: globals.all_namespaces,
+        ..EventsArgs::default()
+    };
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--for") {
+            let value = take_value(rest, &mut idx, inline, "--for")?;
+            args.for_object = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--types") {
+            let value = take_value(rest, &mut idx, inline, "--types")?;
+            args.types.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--sort-by") {
+            let value = take_value(rest, &mut idx, inline, "--sort-by")?;
+            args.sort_by = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--all-namespaces").or_else(|| match_short_bool(arg, "-A"))
+        {
+            args.all_namespaces = take_bool(&mut idx, inline, "--all-namespaces")?;
+            continue;
+        }
+        return Err(err_cold(
+            2,
+            format!("unknown argument `{arg}` for `events`"),
+        ));
+    }
+    Ok(InvocationKind::Events {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_auth(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let Some(&subcommand) = rest.first() else {
+        return Err(err_cold(2, "auth requires a subcommand (can-i or whoami)"));
+    };
+    match subcommand {
+        "can-i" => {
+            let mut args = AuthCanIArgs {
+                namespace: globals.namespace.clone(),
+                ..AuthCanIArgs::default()
+            };
+            let mut positionals: Vec<&str> = Vec::new();
+            let mut idx = 1usize;
+            while let Some(&arg) = rest.get(idx) {
+                if arg == "--" {
+                    positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+                    break;
+                }
+                if let Some(inline) = match_long(arg, "--as") {
+                    let value = take_value(rest, &mut idx, inline, "--as")?;
+                    args.as_user = Some(value.to_owned());
+                    continue;
+                }
+                if let Some(inline) = match_long(arg, "--list") {
+                    args.list = take_bool(&mut idx, inline, "--list")?;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Err(err_cold(
+                        2,
+                        format!("unknown flag `{arg}` for `auth can-i`"),
+                    ));
+                }
+                positionals.push(arg);
+                idx += 1;
+            }
+            if args.list && positionals.is_empty() {
+                "list".clone_into(&mut args.verb);
+                "*".clone_into(&mut args.resource);
+            } else {
+                let Some(&verb) = positionals.first() else {
+                    return Err(err_cold(2, "auth can-i requires a verb and a resource"));
+                };
+                let Some(&resource) = positionals.get(1) else {
+                    return Err(err_cold(2, "auth can-i requires a verb and a resource"));
+                };
+                if let Some(&extra) = positionals.get(2) {
+                    return Err(err_cold(
+                        2,
+                        format!("unexpected extra argument `{extra}` for `auth can-i`"),
+                    ));
+                }
+                verb.clone_into(&mut args.verb);
+                resource.clone_into(&mut args.resource);
+            }
+            Ok(InvocationKind::AuthCanI {
+                flags: globals,
+                args,
+            })
+        }
+        "whoami" => {
+            let mut args = AuthWhoamiArgs::default();
+            let mut idx = 1usize;
+            while let Some(&arg) = rest.get(idx) {
+                if let Some(inline) = match_long(arg, "--as") {
+                    let value = take_value(rest, &mut idx, inline, "--as")?;
+                    args.as_user = Some(value.to_owned());
+                    continue;
+                }
+                return Err(err_cold(
+                    2,
+                    format!("unknown argument `{arg}` for `auth whoami`"),
+                ));
+            }
+            Ok(InvocationKind::AuthWhoami {
+                flags: globals,
+                args,
+            })
+        }
+        other => Err(err_cold(2, format!("unknown auth subcommand `{other}`"))),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_certificate(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let Some(&subcommand) = rest.first() else {
+        return Err(err_cold(
+            2,
+            "certificate requires a subcommand (approve or deny)",
+        ));
+    };
+    let decision = match subcommand {
+        "approve" => CertificateDecision::Approve,
+        "deny" => CertificateDecision::Deny,
+        other => {
+            return Err(err_cold(
+                2,
+                format!("unknown certificate subcommand `{other}`"),
+            ));
+        }
+    };
+    let mut args = CertificateArgs {
+        decision: Some(decision),
+        ..CertificateArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 1usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--reason") {
+            let value = take_value(rest, &mut idx, inline, "--reason")?;
+            args.reason = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(
+                2,
+                format!("unknown flag `{arg}` for `certificate {subcommand}`"),
+            ));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&csr_name) = positionals.first() else {
+        return Err(err_cold(
+            2,
+            "certificate requires a CertificateSigningRequest name",
+        ));
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `certificate`"),
+        ));
+    }
+    csr_name.clone_into(&mut args.csr_name);
+    Ok(InvocationKind::Certificate {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_cordon(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = CordonArgs::default();
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `cordon`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&node) = positionals.first() else {
+        return Err(err_cold(2, "cordon requires a node name"));
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `cordon`"),
+        ));
+    }
+    node.clone_into(&mut args.node);
+    Ok(InvocationKind::Cordon {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_uncordon(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = UncordonArgs::default();
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `uncordon`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&node) = positionals.first() else {
+        return Err(err_cold(2, "uncordon requires a node name"));
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `uncordon`"),
+        ));
+    }
+    node.clone_into(&mut args.node);
+    Ok(InvocationKind::Uncordon {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_drain(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = DrainArgs::default();
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--ignore-daemonsets") {
+            args.ignore_daemonsets = take_bool(&mut idx, inline, "--ignore-daemonsets")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--delete-emptydir-data")
+            .or_else(|| match_long(arg, "--delete-local-data"))
+        {
+            args.delete_emptydir_data = take_bool(&mut idx, inline, "--delete-emptydir-data")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--force") {
+            args.force = take_bool(&mut idx, inline, "--force")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--grace-period") {
+            let value = take_value(rest, &mut idx, inline, "--grace-period")?;
+            args.grace_period = Some(parse_i64_flag(value, "--grace-period")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--disable-eviction") {
+            args.disable_eviction = take_bool(&mut idx, inline, "--disable-eviction")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `drain`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&node) = positionals.first() else {
+        return Err(err_cold(2, "drain requires a node name"));
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `drain`"),
+        ));
+    }
+    node.clone_into(&mut args.node);
+    Ok(InvocationKind::Drain {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_taint(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = TaintArgs::default();
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--overwrite") {
+            args.overwrite = take_bool(&mut idx, inline, "--overwrite")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `taint`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let mut cursor = 0usize;
+    if let Some(&first) = positionals.first()
+        && matches!(first, "node" | "nodes")
+    {
+        cursor = 1;
+    }
+    let Some(&node) = positionals.get(cursor) else {
+        return Err(err_cold(2, "taint requires a node name"));
+    };
+    node.clone_into(&mut args.node);
+    for &taint in positionals.get(cursor + 1..).unwrap_or(&[]) {
+        args.taints.push(taint.to_owned());
+    }
+    Ok(InvocationKind::Taint {
+        flags: globals,
+        args,
+    })
+}
+
+fn parse_cluster_info(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    if let Some(&arg) = rest.first() {
+        return Err(err_cold(
+            2,
+            format!("unknown argument `{arg}` for `cluster-info`"),
+        ));
+    }
+    Ok(InvocationKind::ClusterInfo { flags: globals })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_edit(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = EditArgs {
+        namespace: globals.namespace.clone(),
+        ..EditArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--editor") {
+            let value = take_value(rest, &mut idx, inline, "--editor")?;
+            args.editor = Some(vec![value.to_owned()]);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `edit`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let (resource, name) = parse_type_name(&positionals, "edit")?;
+    args.resource = resource;
+    args.name = name;
+    Ok(InvocationKind::Edit {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_logs(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = LogsArgs {
+        namespace: globals.namespace.clone(),
+        ..LogsArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) =
+            match_long(arg, "--container").or_else(|| match_short_value(arg, "-c"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--container")?;
+            args.container = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--all-containers") {
+            args.all_containers = take_bool(&mut idx, inline, "--all-containers")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--follow").or_else(|| match_short_bool(arg, "-f")) {
+            args.follow = take_bool(&mut idx, inline, "--follow")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--previous").or_else(|| match_short_bool(arg, "-p"))
+        {
+            args.previous = take_bool(&mut idx, inline, "--previous")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--tail") {
+            let value = take_value(rest, &mut idx, inline, "--tail")?;
+            args.tail = Some(parse_i64_flag(value, "--tail")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--since") {
+            let value = take_value(rest, &mut idx, inline, "--since")?;
+            args.since = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--since-time") {
+            let value = take_value(rest, &mut idx, inline, "--since-time")?;
+            args.since_time = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--timestamps") {
+            args.timestamps = take_bool(&mut idx, inline, "--timestamps")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--prefix") {
+            args.prefix = take_bool(&mut idx, inline, "--prefix")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--limit-bytes") {
+            let value = take_value(rest, &mut idx, inline, "--limit-bytes")?;
+            args.limit_bytes = Some(parse_u64_flag(value, "--limit-bytes")?);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `logs`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&target) = positionals.first() else {
+        if args.selector.is_none() {
+            return Err(err_cold(2, "logs requires a pod or resource target"));
+        }
+        return Ok(InvocationKind::Logs {
+            flags: globals,
+            args,
+        });
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `logs`"),
+        ));
+    }
+    target.clone_into(&mut args.target);
+    Ok(InvocationKind::Logs {
+        flags: globals,
+        args,
+    })
+}
+
+fn short_bool_cluster(arg: &str) -> Option<&str> {
+    let rest = arg.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') || rest.contains('=') {
+        return None;
+    }
+    let mut saw = false;
+    for ch in rest.chars() {
+        if matches!(ch, 'i' | 't') {
+            saw = true;
+        } else {
+            return None;
+        }
+    }
+    saw.then_some(rest)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_exec(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ExecArgs {
+        namespace: globals.namespace.clone(),
+        stdout: true,
+        stderr: true,
+        ..ExecArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut command_args: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            for &token in rest.get(idx + 1..).unwrap_or(&[]) {
+                command_args.push(token.to_owned());
+            }
+            break;
+        }
+        if let Some(cluster) = short_bool_cluster(arg) {
+            for ch in cluster.chars() {
+                match ch {
+                    'i' => args.stdin = true,
+                    't' => args.tty = true,
+                    _ => {}
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--container").or_else(|| match_short_value(arg, "-c"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--container")?;
+            args.container = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--stdin").or_else(|| match_short_bool(arg, "-i")) {
+            args.stdin = take_bool(&mut idx, inline, "--stdin")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--stdout") {
+            args.stdout = take_bool(&mut idx, inline, "--stdout")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--stderr") {
+            args.stderr = take_bool(&mut idx, inline, "--stderr")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
+            args.tty = take_bool(&mut idx, inline, "--tty")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `exec`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&pod) = positionals.first() else {
+        return Err(err_cold(2, "exec requires a pod name and a command"));
+    };
+    pod.clone_into(&mut args.pod);
+    for &extra in positionals.iter().skip(1) {
+        command_args.push(extra.to_owned());
+    }
+    args.command = command_args;
+    if args.command.is_empty() {
+        return Err(err_cold(2, "exec requires a command to run after `--`"));
+    }
+    Ok(InvocationKind::Exec {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_attach(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = AttachArgs {
+        namespace: globals.namespace.clone(),
+        stdout: true,
+        stderr: true,
+        ..AttachArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(cluster) = short_bool_cluster(arg) {
+            for ch in cluster.chars() {
+                match ch {
+                    'i' => args.stdin = true,
+                    't' => args.tty = true,
+                    _ => {}
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--container").or_else(|| match_short_value(arg, "-c"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--container")?;
+            args.container = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--stdin").or_else(|| match_short_bool(arg, "-i")) {
+            args.stdin = take_bool(&mut idx, inline, "--stdin")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--stdout") {
+            args.stdout = take_bool(&mut idx, inline, "--stdout")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--stderr") {
+            args.stderr = take_bool(&mut idx, inline, "--stderr")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
+            args.tty = take_bool(&mut idx, inline, "--tty")?;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `attach`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&pod) = positionals.first() else {
+        return Err(err_cold(2, "attach requires a pod name"));
+    };
+    if let Some(&extra) = positionals.get(1) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `attach`"),
+        ));
+    }
+    pod.clone_into(&mut args.pod);
+    Ok(InvocationKind::Attach {
+        flags: globals,
+        args,
+    })
+}
+
+fn is_resource_kind_token(token: &str) -> bool {
+    matches!(
+        token,
+        "pod"
+            | "pods"
+            | "svc"
+            | "service"
+            | "services"
+            | "deploy"
+            | "deployment"
+            | "deployments"
+            | "sts"
+            | "statefulset"
+            | "statefulsets"
+            | "ds"
+            | "daemonset"
+            | "daemonsets"
+            | "job"
+            | "jobs"
+    )
+}
+
+fn looks_like_port_spec(token: &str) -> bool {
+    token.contains(':') || token.trim().parse::<u16>().is_ok()
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_port_forward(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = PortForwardArgs {
+        namespace: globals.namespace.clone(),
+        ..PortForwardArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--address") {
+            let value = take_value(rest, &mut idx, inline, "--address")?;
+            value.clone_into(&mut args.address);
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(
+                2,
+                format!("unknown flag `{arg}` for `port-forward`"),
+            ));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&first) = positionals.first() else {
+        return Err(err_cold(
+            2,
+            "port-forward requires a target and at least one port mapping",
+        ));
+    };
+    let mut start = 1usize;
+    if first.contains('/') {
+        first.clone_into(&mut args.target);
+    } else if is_resource_kind_token(first)
+        && positionals
+            .get(1)
+            .is_some_and(|token| !looks_like_port_spec(token))
+    {
+        let Some(&name) = positionals.get(1) else {
+            return Err(err_cold(
+                2,
+                "port-forward requires a target and at least one port mapping",
+            ));
+        };
+        args.target = format!("{first}/{name}");
+        start = 2;
+    } else {
+        first.clone_into(&mut args.target);
+    }
+    for &spec in positionals.get(start..).unwrap_or(&[]) {
+        args.ports.push(spec.to_owned());
+    }
+    Ok(InvocationKind::PortForward {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_cp(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = CpArgs {
+        namespace: globals.namespace.clone(),
+        ..CpArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if let Some(inline) =
+            match_long(arg, "--container").or_else(|| match_short_value(arg, "-c"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--container")?;
+            args.container = Some(value.to_owned());
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `cp`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&src) = positionals.first() else {
+        return Err(err_cold(2, "cp requires a source and a destination"));
+    };
+    let Some(&dest) = positionals.get(1) else {
+        return Err(err_cold(2, "cp requires a source and a destination"));
+    };
+    if let Some(&extra) = positionals.get(2) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `cp`"),
+        ));
+    }
+    src.clone_into(&mut args.src);
+    dest.clone_into(&mut args.dest);
+    Ok(InvocationKind::Cp {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_debug(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = DebugArgs {
+        namespace: globals.namespace.clone(),
+        ..DebugArgs::default()
+    };
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut command_args: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if arg == "--" {
+            for &token in rest.get(idx + 1..).unwrap_or(&[]) {
+                command_args.push(token.to_owned());
+            }
+            break;
+        }
+        if let Some(inline) = match_long(arg, "--image") {
+            let value = take_value(rest, &mut idx, inline, "--image")?;
+            args.image = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--target") {
+            let value = take_value(rest, &mut idx, inline, "--target")?;
+            args.target_container = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--container").or_else(|| match_short_value(arg, "-c"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--container")?;
+            args.container = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--env").or_else(|| match_short_value(arg, "-e")) {
+            let value = take_value(rest, &mut idx, inline, "--env")?;
+            args.env.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--command") {
+            let value = take_value(rest, &mut idx, inline, "--command")?;
+            for part in value.split_whitespace() {
+                command_args.push(part.to_owned());
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(err_cold(2, format!("unknown flag `{arg}` for `debug`")));
+        }
+        positionals.push(arg);
+        idx += 1;
+    }
+    let Some(&target) = positionals.first() else {
+        return Err(err_cold(2, "debug requires a pod or node target"));
+    };
+    target.clone_into(&mut args.target);
+    for &extra in positionals.iter().skip(1) {
+        command_args.push(extra.to_owned());
+    }
+    args.command = command_args;
+    Ok(InvocationKind::Debug {
+        flags: globals,
+        args,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_proxy(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
+    let mut args = ProxyArgs::default();
+    let mut idx = 0usize;
+    while let Some(&arg) = rest.get(idx) {
+        if let Some(inline) = match_long(arg, "--address") {
+            let value = take_value(rest, &mut idx, inline, "--address")?;
+            value.clone_into(&mut args.address);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--port") {
+            let value = take_value(rest, &mut idx, inline, "--port")?;
+            args.port = parse_u16_flag(value, "--port")?;
+            continue;
+        }
+        return Err(err_cold(2, format!("unknown argument `{arg}` for `proxy`")));
+    }
+    Ok(InvocationKind::Proxy {
+        flags: globals,
+        args,
+    })
+}

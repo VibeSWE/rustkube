@@ -1,0 +1,222 @@
+# kctl differential & conformance ratchet ledger (gate-upstream-e2e)
+# Schema v1 monotonic pass-only ratchet: once a test has status = "pass",
+# any failing, skipped, or missing result is a regression (non-zero exit).
+# Update only with: ratchet.py run --promote or ratchet.py ingest-junit --promote
+schema_version = 1
+kubernetes_version = "v1.37.2"
+kustomize_version = "v5.8.1"
+
+[[tests]]
+id = "kustomize/01-basic-resources"
+status = "pass"
+track = "differential-kustomize"
+
+[[tests]]
+id = "kustomize/02-overlays-transform"
+status = "pass"
+track = "differential-kustomize"
+
+[[tests]]
+id = "kustomize/03-generators-hash"
+status = "pass"
+track = "differential-kustomize"
+
+[[tests]]
+id = "kustomize/04-patches-smp-json6902"
+status = "pass"
+track = "differential-kustomize"
+
+[[tests]]
+id = "kustomize/05-components-replacements"
+status = "pass"
+track = "differential-kustomize"
+
+[[tests]]
+id = "kustomize/06-negative-traversal"
+status = "pass"
+track = "differential-kustomize"
+
+[[tests]]
+id = "kustomize/07-negative-cycle"
+status = "pass"
+track = "differential-kustomize"
+
+[[tests]]
+id = "cli/version-client"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/help"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/complete-get"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/completion-bash"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/completion-zsh"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/completion-fish"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/completion-powershell"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/plugin-discovery-exit-code"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "cli/symlink-kubectl"
+status = "pass"
+track = "differential-cli"
+
+[[tests]]
+id = "e2e/api-versions"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/api-resources"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/version"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/apply-kustomize-03"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-table"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-wide"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-name"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-json"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-yaml"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-jsonpath"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-custom-columns"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-go-template"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/get-sort-by"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/diff-clean"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/diff-modified"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/patch"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/label"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/annotate"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/create-namespace"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/create-configmap"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/create-secret"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/delete-ignore-not-found"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/wait"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/config-get-contexts"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/config-current-context"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/config-use-context"
+status = "pass"
+track = "e2e-apiserver"
+
+[[tests]]
+id = "e2e/config-view"
+status = "pass"
+track = "e2e-apiserver"

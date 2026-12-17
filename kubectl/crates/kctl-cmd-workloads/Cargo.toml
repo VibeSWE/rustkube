@@ -1,0 +1,34 @@
+[package]
+name = "kctl-cmd-workloads"
+description = "Tier-2 workload & admin commands: describe, explain, rollout, scale, set, top, events, auth, drain, taint, edit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kctl-client.workspace = true
+kctl-cmd-core.workspace = true
+kctl-discovery.workspace = true
+kctl-dyndoc.workspace = true
+kctl-gotemplate.workspace = true
+kctl-kubeconfig.workspace = true
+kctl-openapi.workspace = true
+kctl-patch.workspace = true
+kctl-query.workspace = true
+kctl-table.workspace = true
+kctl-wire.workspace = true
+kctl-yaml.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "http1", "http2", "tokio"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

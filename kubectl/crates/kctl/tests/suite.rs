@@ -1,0 +1,1138 @@
+//! End-to-end tests for the `kctl` binary against a local hyper mock Kubernetes API server.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::items_after_statements,
+    clippy::needless_pass_by_value,
+    clippy::uninlined_format_args,
+    clippy::large_stack_arrays,
+    clippy::map_err_ignore,
+    clippy::format_push_string
+)]
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use kctl_dyndoc::{ParseLimits, parse_json};
+use tokio::net::TcpListener;
+
+const API_VERSIONS_JSON: &str = r#"{"kind":"APIVersions","versions":["v1"]}"#;
+const API_GROUPS_JSON: &str = r#"{
+  "kind":"APIGroupList",
+  "groups":[
+    {
+      "name":"apps",
+      "versions":[{"groupVersion":"apps/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"apps/v1","version":"v1"}
+    }
+  ]
+}"#;
+const CORE_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"v1",
+  "resources":[
+    {"name":"pods","singularName":"pod","namespaced":true,"kind":"Pod","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["po"],"categories":["all"]},
+    {"name":"configmaps","singularName":"configmap","namespaced":true,"kind":"ConfigMap","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["cm"]},
+    {"name":"secrets","singularName":"secret","namespaced":true,"kind":"Secret","verbs":["get","list","watch","create","update","patch","delete"]},
+    {"name":"namespaces","singularName":"namespace","namespaced":false,"kind":"Namespace","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["ns"]},
+    {"name":"widgets","singularName":"widget","namespaced":true,"kind":"Widget","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["wdg"]}
+  ]
+}"#;
+const APPS_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"apps/v1",
+  "resources":[
+    {"name":"deployments","singularName":"deployment","namespaced":true,"kind":"Deployment","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["deploy"],"categories":["all"]}
+  ]
+}"#;
+const VERSION_JSON: &str = r#"{
+  "major":"1",
+  "minor":"30",
+  "gitVersion":"v1.30.0",
+  "gitCommit":"abc123",
+  "gitTreeState":"clean",
+  "buildDate":"2024-01-01T00:00:00Z",
+  "goVersion":"go1.22.0",
+  "compiler":"gc",
+  "platform":"linux/amd64"
+}"#;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kctl-cli-{prefix}-{}-{counter}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+type Store = Arc<Mutex<BTreeMap<String, String>>>;
+
+fn json_response(status: u16, body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("response")
+}
+
+fn text_response(status: u16, body: String) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain")
+        .body(Full::new(Bytes::from(body)))
+        .expect("response")
+}
+
+fn json_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn status_error(code: u16, reason: &str, message: &str) -> Response<Full<Bytes>> {
+    let body = format!(
+        "{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Failure\",\"message\":{},\"reason\":{},\"code\":{}}}",
+        json_quote(message),
+        json_quote(reason),
+        code
+    );
+    json_response(code, body)
+}
+
+fn is_collection_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    [
+        "/pods",
+        "/configmaps",
+        "/secrets",
+        "/namespaces",
+        "/widgets",
+        "/deployments",
+        "/events",
+        "/certificatesigningrequests",
+        "/selfsubjectrulesreviews",
+    ]
+    .iter()
+    .any(|suffix| trimmed.ends_with(suffix))
+}
+
+fn object_name_from_json(body: &[u8]) -> Option<String> {
+    let doc = parse_json(body, ParseLimits::default()).ok()?;
+    kctl_cmd_core::manifest::doc_name(&doc).map(str::to_owned)
+}
+
+fn list_response(store: &BTreeMap<String, String>, collection: &str) -> Response<Full<Bytes>> {
+    let prefix = format!("{collection}/");
+    let items: Vec<&str> = store
+        .iter()
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let body = format!(
+        "{{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{{\"resourceVersion\":\"1\"}},\"items\":[{}]}}",
+        items.join(",")
+    );
+    json_response(200, body)
+}
+
+fn handle_get(path: &str, store: &Store) -> Response<Full<Bytes>> {
+    match path {
+        "/api" => return json_response(200, API_VERSIONS_JSON.to_owned()),
+        "/apis" => return json_response(200, API_GROUPS_JSON.to_owned()),
+        "/api/v1" => return json_response(200, CORE_API_RESOURCES_JSON.to_owned()),
+        "/apis/apps/v1" => return json_response(200, APPS_API_RESOURCES_JSON.to_owned()),
+        "/version" => return json_response(200, VERSION_JSON.to_owned()),
+        _ => {}
+    }
+    if path.ends_with("/log") {
+        return text_response(200, "log-line-one\nlog-line-two\n".to_owned());
+    }
+    let store = store.lock().expect("store lock");
+    if let Some(body) = store.get(path) {
+        return json_response(200, body.clone());
+    }
+    if is_collection_path(path) {
+        return list_response(&store, path);
+    }
+    status_error(404, "NotFound", &format!("{path} not found"))
+}
+
+fn handle_method(
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+    store: &Store,
+) -> Response<Full<Bytes>> {
+    match method {
+        "GET" => handle_get(path, store),
+        "POST" => {
+            if path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+                let body = String::from_utf8_lossy(body_bytes);
+                let allowed = !body.contains("\"verb\":\"delete\"");
+                return json_response(
+                    200,
+                    format!(
+                        "{{\"apiVersion\":\"authorization.k8s.io/v1\",\"kind\":\"SelfSubjectAccessReview\",\"status\":{{\"allowed\":{allowed}}}}}"
+                    ),
+                );
+            }
+            if path == "/apis/authentication.k8s.io/v1/selfsubjectreviews" {
+                return json_response(
+                    200,
+                    "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"SelfSubjectReview\",\"status\":{\"userInfo\":{\"username\":\"tester\",\"uid\":\"u-1\",\"groups\":[\"developers\"]}}}"
+                        .to_owned(),
+                );
+            }
+            let Some(name) = object_name_from_json(body_bytes) else {
+                return status_error(400, "BadRequest", "invalid object body");
+            };
+            let body = String::from_utf8_lossy(body_bytes).into_owned();
+            let key = format!("{path}/{name}");
+            let mut store = store.lock().expect("store lock");
+            if store.contains_key(&key) {
+                return status_error(409, "AlreadyExists", &format!("{name} already exists"));
+            }
+            store.insert(key, body.clone());
+            json_response(201, body)
+        }
+        "PUT" => {
+            let body = String::from_utf8_lossy(body_bytes).into_owned();
+            let mut store = store.lock().expect("store lock");
+            if !store.contains_key(path) {
+                return status_error(404, "NotFound", &format!("{path} not found"));
+            }
+            store.insert(path.to_owned(), body.clone());
+            json_response(200, body)
+        }
+        "PATCH" => {
+            let store = store.lock().expect("store lock");
+            match store.get(path) {
+                Some(body) => json_response(200, body.clone()),
+                None => status_error(404, "NotFound", &format!("{path} not found")),
+            }
+        }
+        "DELETE" => {
+            let mut store = store.lock().expect("store lock");
+            if store.remove(path).is_none() {
+                return status_error(404, "NotFound", &format!("{path} not found"));
+            }
+            json_response(
+                200,
+                "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Success\"}"
+                    .to_owned(),
+            )
+        }
+        _ => status_error(405, "MethodNotAllowed", "method not allowed"),
+    }
+}
+
+const EXIT42_STATUS: &str = r#"{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"42"}]}}"#;
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let mut message = data.to_vec();
+    let bit_len = u64::try_from(data.len()).unwrap_or(0).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in message.chunks_exact(64) {
+        let mut words = [0u32; 80];
+        for (index, word) in chunk.chunks_exact(4).enumerate() {
+            words[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for index in 16..80 {
+            words[index] =
+                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
+                    .rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (index, &word) in words.iter().enumerate() {
+            let (function, constant) = match index {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(function)
+                .wrapping_add(e)
+                .wrapping_add(constant)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (index, word) in state.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = chunk.get(1).map_or(0, |value| u32::from(*value));
+        let third = chunk.get(2).map_or(0, |value| u32::from(*value));
+        let combined = (first << 16) | (second << 8) | third;
+        let indexes = [
+            (combined >> 18) & 63,
+            (combined >> 12) & 63,
+            (combined >> 6) & 63,
+            combined & 63,
+        ];
+        for (position, index) in indexes.iter().enumerate() {
+            let in_padding =
+                (chunk.len() == 1 && position > 1) || (chunk.len() == 2 && position == 3);
+            if in_padding {
+                out.push('=');
+            } else {
+                let table_index = usize::try_from(*index).unwrap_or(0);
+                out.push(char::from(TABLE[table_index]));
+            }
+        }
+    }
+    out
+}
+
+fn compute_ws_accept(key: &str) -> String {
+    let mut input = key.as_bytes().to_vec();
+    input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64_encode(&sha1(&input))
+}
+
+fn ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x80 | opcode);
+    if payload.len() <= 125 {
+        frame.push(u8::try_from(payload.len()).unwrap_or(0));
+    } else if payload.len() <= 0xffff {
+        frame.push(126);
+        frame.extend_from_slice(
+            &u16::try_from(payload.len())
+                .unwrap_or(u16::MAX)
+                .to_be_bytes(),
+        );
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(
+            &u64::try_from(payload.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+async fn send_ws_frame<W>(io: &mut W, opcode: u8, payload: &[u8]) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let frame = ws_frame(opcode, payload);
+    tokio::io::AsyncWriteExt::write_all(io, &frame).await?;
+    tokio::io::AsyncWriteExt::flush(io).await
+}
+
+async fn send_ws_channel<W>(io: &mut W, channel: u8, payload: &[u8]) -> std::io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut message = Vec::with_capacity(payload.len() + 1);
+    message.push(channel);
+    message.extend_from_slice(payload);
+    send_ws_frame(io, 2, &message).await
+}
+
+fn handle_upgrade(request: &mut Request<Incoming>, path: &str) -> Response<Full<Bytes>> {
+    let key = request
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let offered = request
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let selected = if offered.contains("v5.channel.k8s.io") {
+        "v5.channel.k8s.io"
+    } else if offered.contains("v4.channel.k8s.io") {
+        "v4.channel.k8s.io"
+    } else {
+        "channel.k8s.io"
+    };
+    let accept = compute_ws_accept(&key);
+    let on_upgrade = hyper::upgrade::on(request);
+    let attach = path.ends_with("/attach");
+    let exit42 = path.contains("/pods/exit42/");
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let mut io = TokioIo::new(upgraded);
+        if attach {
+            let _sent = send_ws_channel(&mut io, 1, b"attach-out\n").await;
+            let _sent = send_ws_channel(&mut io, 2, b"attach-err\n").await;
+            let _sent = send_ws_channel(&mut io, 255, &[]).await;
+        } else if exit42 {
+            let _sent = send_ws_channel(&mut io, 1, b"before-exit").await;
+            let _sent = send_ws_channel(&mut io, 2, b"bad-news").await;
+            let _sent = send_ws_channel(&mut io, 3, EXIT42_STATUS.as_bytes()).await;
+            let _sent = send_ws_channel(&mut io, 255, &[]).await;
+        } else {
+            let _sent = send_ws_channel(&mut io, 1, b"exec-ok\n").await;
+            let _sent = send_ws_channel(&mut io, 255, &[]).await;
+        }
+        let _closed = send_ws_frame(&mut io, 8, &[]).await;
+    });
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(
+        http::header::UPGRADE,
+        http::HeaderValue::from_static("websocket"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("sec-websocket-accept"),
+        http::HeaderValue::from_str(&accept).expect("accept"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("sec-websocket-protocol"),
+        http::HeaderValue::from_static(selected),
+    );
+    response
+}
+
+async fn handle_request(
+    mut request: Request<Incoming>,
+    store: Store,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let path = request.uri().path().to_owned();
+    let is_upgrade = request
+        .headers()
+        .get("upgrade")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    if is_upgrade && (path.ends_with("/exec") || path.ends_with("/attach")) {
+        return Ok(handle_upgrade(&mut request, &path));
+    }
+    let (parts, body) = request.into_parts();
+    let method = parts.method.as_str().to_owned();
+    let body_bytes = body
+        .collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .unwrap_or_default();
+    let response = handle_method(&method, &path, &body_bytes, &store);
+    Ok(response)
+}
+
+struct MockServer {
+    base_url: String,
+    store: Store,
+}
+
+impl MockServer {
+    fn start() -> Self {
+        let store: Store = Arc::new(Mutex::new(BTreeMap::new()));
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(1);
+        let thread_store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mock runtime");
+            runtime.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock server");
+                let addr = listener.local_addr().expect("mock addr");
+                sender
+                    .send(format!("http://{addr}"))
+                    .expect("send base url");
+                loop {
+                    let Ok((stream, _peer)) = listener.accept().await else {
+                        break;
+                    };
+                    let server_store = Arc::clone(&thread_store);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let service = service_fn(move |req: Request<Incoming>| {
+                            let server_store = Arc::clone(&server_store);
+                            async move { handle_request(req, server_store).await }
+                        });
+                        let _serve = AutoServerBuilder::new(TokioExecutor::new())
+                            .serve_connection_with_upgrades(io, service)
+                            .await;
+                    });
+                }
+            });
+        });
+        let base_url = receiver.recv().expect("mock base url");
+        Self { base_url, store }
+    }
+
+    fn seed_pod(&self, name: &str) {
+        let body = format!(
+            "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"name\":\"{name}\",\"namespace\":\"default\",\"labels\":{{\"app\":\"demo\"}}}},\"spec\":{{\"containers\":[{{\"name\":\"web\",\"image\":\"nginx:1.27\"}}]}},\"status\":{{\"phase\":\"Running\"}}}}"
+        );
+        self.store
+            .lock()
+            .expect("store lock")
+            .insert(format!("/api/v1/namespaces/default/pods/{name}"), body);
+    }
+
+    fn seed_deployment(&self, name: &str) {
+        let body = format!(
+            "{{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"metadata\":{{\"name\":\"{name}\",\"namespace\":\"default\"}},\"spec\":{{\"replicas\":2,\"selector\":{{\"matchLabels\":{{\"app\":\"demo\"}}}},\"template\":{{\"metadata\":{{\"labels\":{{\"app\":\"demo\"}}}},\"spec\":{{\"containers\":[{{\"name\":\"web\",\"image\":\"nginx:1.27\"}}]}}}}}},\"status\":{{\"observedGeneration\":1,\"replicas\":2,\"updatedReplicas\":2,\"readyReplicas\":2,\"availableReplicas\":2}}}}"
+        );
+        self.store.lock().expect("store lock").insert(
+            format!("/apis/apps/v1/namespaces/default/deployments/{name}"),
+            body,
+        );
+    }
+}
+
+fn kubeconfig(base_url: &str) -> String {
+    format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: test\nclusters:\n- name: test\n  cluster:\n    server: {base_url}\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\n    namespace: default\n- name: other\n  context:\n    cluster: test\n    user: test\n    namespace: default\nusers:\n- name: test\n  user:\n    token: test-token\n"
+    )
+}
+
+fn run_cli(args: &[&str], home: &Path, path_override: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kctl"));
+    command.args(args);
+    command.env("HOME", home);
+    command.env_remove("KUBECONFIG");
+    if let Some(path) = path_override {
+        command.env("PATH", path);
+    }
+    command.output().expect("run kctl")
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn golden_overlay() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/golden/kustomize/03-generators-hash/input/overlays/prod")
+}
+
+#[test]
+fn cli_apply_get_diff_completions_against_mock_apiserver() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    server.seed_pod("pod-b");
+    let temp = TempDir::new("e2e");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let version = run_cli(&["version", "--client"], temp.path(), None);
+    assert!(version.status.success());
+    assert!(stdout_of(&version).starts_with("Client Version: v"));
+
+    let help = run_cli(&["--help"], temp.path(), None);
+    assert!(help.status.success());
+    assert!(stdout_of(&help).contains("Usage:"));
+
+    let get = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "get",
+            "pods",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(get.status.success(), "get failed: {}", stderr_of(&get));
+    assert_eq!(stdout_of(&get), "pod-a pod-b");
+
+    let overlay = golden_overlay();
+    let overlay_arg = overlay.to_string_lossy().into_owned();
+    let diff_before = run_cli(
+        &["--kubeconfig", &kubeconfig_arg, "diff", "-k", &overlay_arg],
+        temp.path(),
+        None,
+    );
+    assert_eq!(diff_before.status.code(), Some(1));
+    assert!(stdout_of(&diff_before).contains("--- live"));
+    assert!(!stderr_of(&diff_before).contains("error:"));
+
+    let apply = run_cli(
+        &["--kubeconfig", &kubeconfig_arg, "apply", "-k", &overlay_arg],
+        temp.path(),
+        None,
+    );
+    assert!(
+        apply.status.success(),
+        "apply failed: {}",
+        stderr_of(&apply)
+    );
+    let apply_out = stdout_of(&apply);
+    assert!(apply_out.contains("configmap/app-config-772thmfk8t created"));
+    assert!(apply_out.contains("secret/app-secret-mtbbb5ct57 created"));
+    assert!(apply_out.contains("deployment/app created"));
+
+    let diff_after = run_cli(
+        &["--kubeconfig", &kubeconfig_arg, "diff", "-k", &overlay_arg],
+        temp.path(),
+        None,
+    );
+    assert!(
+        diff_after.status.success(),
+        "diff after apply failed: stdout={} stderr={}",
+        stdout_of(&diff_after),
+        stderr_of(&diff_after)
+    );
+    assert_eq!(stdout_of(&diff_after), "");
+
+    let complete = run_cli(&["__complete", "get", ""], temp.path(), None);
+    assert!(complete.status.success());
+    let complete_out = stdout_of(&complete);
+    assert!(complete_out.contains("pods\tPod\n"));
+    assert!(complete_out.ends_with(":4\n"));
+
+    let complete_flags = run_cli(&["__complete", "--na"], temp.path(), None);
+    assert!(complete_flags.status.success());
+    assert!(stdout_of(&complete_flags).contains("--namespace\t"));
+    assert!(stdout_of(&complete_flags).ends_with(":4\n"));
+
+    let complete_contexts = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "__complete",
+            "config",
+            "use-context",
+            "",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(complete_contexts.status.success());
+    let contexts_out = stdout_of(&complete_contexts);
+    assert!(contexts_out.contains("test\t"));
+    assert!(contexts_out.contains("other\t"));
+    assert!(contexts_out.ends_with(":4\n"));
+
+    let complete_cached = run_cli(
+        &["--kubeconfig", &kubeconfig_arg, "__complete", "get", "wid"],
+        temp.path(),
+        None,
+    );
+    assert!(
+        complete_cached.status.success(),
+        "cached completion failed: {}",
+        stderr_of(&complete_cached)
+    );
+    assert!(stdout_of(&complete_cached).contains("widgets\tWidget\n"));
+
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let script = run_cli(&["completion", shell], temp.path(), None);
+        assert!(
+            script.status.success(),
+            "completion {shell} failed: {}",
+            stderr_of(&script)
+        );
+        let script_text = stdout_of(&script);
+        assert!(script_text.contains("__complete"));
+        assert!(script_text.contains("kctl"));
+    }
+
+    let bash_script = run_cli(&["completion", "bash"], temp.path(), None);
+    let mut child = Command::new("bash")
+        .arg("-n")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bash -n");
+    child
+        .stdin
+        .as_mut()
+        .expect("bash stdin")
+        .write_all(&bash_script.stdout)
+        .expect("write script");
+    let checked = child.wait_with_output().expect("bash -n");
+    assert!(
+        checked.status.success(),
+        "bash completion script invalid: {}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+}
+
+fn write_plugin(path: &Path, content: &str) {
+    fs::write(path, content).expect("write plugin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut permissions = fs::metadata(path).expect("plugin metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod plugin");
+    }
+}
+
+#[test]
+fn plugin_discovery_dispatch_shadowing_and_exit_codes() {
+    let temp = TempDir::new("plugin");
+    let bin_dir = temp.path().join("bin");
+    let bin2_dir = temp.path().join("bin2");
+    fs::create_dir_all(&bin_dir).expect("bin dir");
+    fs::create_dir_all(&bin2_dir).expect("bin2 dir");
+    write_plugin(
+        &bin_dir.join("kubectl-hello"),
+        "#!/bin/sh\necho \"hello-plugin:$*\"\nexit 0\n",
+    );
+    write_plugin(
+        &bin_dir.join("kubectl-fail"),
+        "#!/bin/sh\necho \"failing-plugin:$*\" >&2\nexit 7\n",
+    );
+    write_plugin(
+        &bin_dir.join("kubectl-foo_bar"),
+        "#!/bin/sh\necho \"foo-bar-plugin:$*\"\nexit 0\n",
+    );
+    write_plugin(
+        &bin2_dir.join("kubectl-hello"),
+        "#!/bin/sh\necho \"shadowed-plugin:$*\"\nexit 0\n",
+    );
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}:{base_path}", bin_dir.display(), bin2_dir.display());
+
+    let list = run_cli(&["plugin", "list"], temp.path(), Some(&path_env));
+    assert_eq!(
+        list.status.code(),
+        Some(1),
+        "shadowed plugin should emit warning exit: stdout={} stderr={}",
+        stdout_of(&list),
+        stderr_of(&list)
+    );
+    let list_out = stdout_of(&list);
+    assert!(list_out.contains("The following compatible plugins are available:"));
+    assert!(list_out.contains(&bin_dir.join("kubectl-hello").to_string_lossy().into_owned()));
+    assert!(
+        list_out.contains(
+            &bin_dir
+                .join("kubectl-foo_bar")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert!(
+        !list_out.contains(
+            &bin2_dir
+                .join("kubectl-hello")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    let list_err = stderr_of(&list);
+    assert!(list_err.contains("overshadowed by a similarly named plugin"));
+    assert!(list_err.contains("1 plugin warning was found"));
+
+    let clean_path = format!("{}:{base_path}", bin_dir.display());
+    let list_clean = run_cli(&["plugin", "list"], temp.path(), Some(&clean_path));
+    assert!(
+        list_clean.status.success(),
+        "plugin list failed: {}",
+        stderr_of(&list_clean)
+    );
+    assert_eq!(stderr_of(&list_clean), "");
+
+    let list_names = run_cli(
+        &["plugin", "list", "--name-only"],
+        temp.path(),
+        Some(&clean_path),
+    );
+    assert!(list_names.status.success());
+    let names_out = stdout_of(&list_names);
+    assert!(names_out.contains("kubectl-hello"));
+    assert!(names_out.contains("kubectl-foo_bar"));
+    assert!(names_out.contains("kubectl-fail"));
+
+    let hello = run_cli(&["hello", "alpha", "beta"], temp.path(), Some(&clean_path));
+    assert!(hello.status.success());
+    assert_eq!(stdout_of(&hello), "hello-plugin:alpha beta\n");
+
+    let foo_bar = run_cli(&["foo-bar", "gamma"], temp.path(), Some(&clean_path));
+    assert!(foo_bar.status.success());
+    assert_eq!(stdout_of(&foo_bar), "foo-bar-plugin:gamma\n");
+
+    let multi_word = run_cli(&["foo", "bar", "delta"], temp.path(), Some(&clean_path));
+    assert!(multi_word.status.success());
+    assert_eq!(stdout_of(&multi_word), "foo-bar-plugin:delta\n");
+
+    let failing = run_cli(&["fail", "boom"], temp.path(), Some(&clean_path));
+    assert_eq!(failing.status.code(), Some(7));
+    assert_eq!(stdout_of(&failing), "");
+    assert_eq!(stderr_of(&failing), "failing-plugin:boom\n");
+}
+
+#[test]
+fn cli_workload_admin_commands_and_completions_against_mock_apiserver() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    server.seed_deployment("web");
+    let temp = TempDir::new("workloads");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let describe = run_cli(
+        &["--kubeconfig", &kubeconfig_arg, "describe", "pod", "pod-a"],
+        temp.path(),
+        None,
+    );
+    assert!(
+        describe.status.success(),
+        "describe failed: {}",
+        stderr_of(&describe)
+    );
+    let describe_out = stdout_of(&describe);
+    assert!(describe_out.contains("Name:"), "{describe_out}");
+    assert!(describe_out.contains("pod-a"), "{describe_out}");
+
+    let explain = run_cli(&["explain", "deployment.spec.template"], temp.path(), None);
+    assert!(
+        explain.status.success(),
+        "explain failed: {}",
+        stderr_of(&explain)
+    );
+    let explain_out = stdout_of(&explain);
+    assert!(
+        explain_out.contains("KIND:     Deployment"),
+        "{explain_out}"
+    );
+    assert!(
+        explain_out.contains("FIELD:    spec.template"),
+        "{explain_out}"
+    );
+
+    let rollout = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "rollout",
+            "restart",
+            "deployment/web",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        rollout.status.success(),
+        "rollout restart failed: {}",
+        stderr_of(&rollout)
+    );
+    assert!(stdout_of(&rollout).contains("deployment/web restarted"));
+
+    let rollout_status = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "rollout",
+            "status",
+            "deployment/web",
+            "--timeout=5s",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        rollout_status.status.success(),
+        "rollout status failed: {}",
+        stderr_of(&rollout_status)
+    );
+    assert!(stdout_of(&rollout_status).contains("deployment \"web\" successfully rolled out"));
+
+    let scale = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "scale",
+            "deployment/web",
+            "--replicas=3",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        scale.status.success(),
+        "scale failed: {}",
+        stderr_of(&scale)
+    );
+    assert!(stdout_of(&scale).contains("deployment/web scaled"));
+
+    let can_i = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "auth",
+            "can-i",
+            "get",
+            "pods",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        can_i.status.success(),
+        "auth can-i failed: {}",
+        stderr_of(&can_i)
+    );
+    assert_eq!(stdout_of(&can_i), "yes\n");
+
+    let denied = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "auth",
+            "can-i",
+            "delete",
+            "pods",
+        ],
+        temp.path(),
+        None,
+    );
+    assert_eq!(denied.status.code(), Some(1));
+    assert_eq!(stdout_of(&denied), "no\n");
+    assert!(stderr_of(&denied).contains("access denied"));
+
+    let complete_rollout = run_cli(&["__complete", "rollout", ""], temp.path(), None);
+    assert!(complete_rollout.status.success());
+    let rollout_candidates = stdout_of(&complete_rollout);
+    assert!(
+        rollout_candidates.contains("status\t"),
+        "{rollout_candidates}"
+    );
+    assert!(
+        rollout_candidates.contains("restart\t"),
+        "{rollout_candidates}"
+    );
+    assert!(
+        rollout_candidates.contains("undo\t"),
+        "{rollout_candidates}"
+    );
+    assert!(rollout_candidates.ends_with(":4\n"));
+
+    let complete_set = run_cli(&["__complete", "set", ""], temp.path(), None);
+    assert!(complete_set.status.success());
+    let set_candidates = stdout_of(&complete_set);
+    assert!(set_candidates.contains("image\t"), "{set_candidates}");
+    assert!(set_candidates.contains("env\t"), "{set_candidates}");
+    assert!(
+        set_candidates.contains("serviceaccount\t"),
+        "{set_candidates}"
+    );
+    assert!(set_candidates.contains("subject\t"), "{set_candidates}");
+    assert!(set_candidates.ends_with(":4\n"));
+
+    let complete_top = run_cli(&["__complete", "top", ""], temp.path(), None);
+    assert!(complete_top.status.success());
+    let top_candidates = stdout_of(&complete_top);
+    assert!(top_candidates.contains("nodes\t"), "{top_candidates}");
+    assert!(top_candidates.contains("pods\t"), "{top_candidates}");
+
+    let help = run_cli(&["--help"], temp.path(), None);
+    assert!(help.status.success());
+    let help_out = stdout_of(&help);
+    for command in [
+        "describe",
+        "explain",
+        "rollout",
+        "scale",
+        "auth",
+        "logs",
+        "exec",
+        "port-forward",
+        "debug",
+        "proxy",
+    ] {
+        assert!(help_out.contains(command), "help missing {command}");
+    }
+}
+
+#[test]
+fn cli_streaming_logs_exec_exit_code_and_attach_against_mock_apiserver() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    let temp = TempDir::new("streaming");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let logs = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "logs",
+            "pod-a",
+            "-c",
+            "web",
+            "--tail=1",
+            "--timestamps",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(logs.status.success(), "logs failed: {}", stderr_of(&logs));
+    assert!(stdout_of(&logs).contains("log-line-one"));
+
+    let logs_prefix = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "logs",
+            "pod-a",
+            "-c",
+            "web",
+            "--prefix",
+            "--limit-bytes=1024",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        logs_prefix.status.success(),
+        "logs prefix failed: {}",
+        stderr_of(&logs_prefix)
+    );
+    assert!(
+        stdout_of(&logs_prefix).contains("[pod/pod-a/web] log-line-one"),
+        "{}",
+        stdout_of(&logs_prefix)
+    );
+
+    let exec = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "exec",
+            "exit42",
+            "-c",
+            "web",
+            "--",
+            "sh",
+            "-c",
+            "exit 42",
+        ],
+        temp.path(),
+        None,
+    );
+    assert_eq!(exec.status.code(), Some(42));
+    assert_eq!(stdout_of(&exec), "before-exit");
+    let exec_err = stderr_of(&exec);
+    assert!(exec_err.contains("bad-news"), "{exec_err}");
+    assert!(
+        exec_err.contains("command terminated with non-zero exit code"),
+        "{exec_err}"
+    );
+
+    let attach = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "attach",
+            "attach-pod",
+            "-c",
+            "web",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        attach.status.success(),
+        "attach failed: {}",
+        stderr_of(&attach)
+    );
+    assert_eq!(stdout_of(&attach), "attach-out\n");
+    assert_eq!(stderr_of(&attach), "attach-err\n");
+}

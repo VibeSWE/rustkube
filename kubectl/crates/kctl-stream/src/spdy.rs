@@ -1,0 +1,455 @@
+//! SPDY/3.1 frame codecs and zero-alloc stored-block SYN_STREAM encoder.
+
+use kctl_dyndoc::ScratchBuf;
+
+use crate::error::{StreamError, StreamErrorKind, err_cold};
+
+/// Default maximum buffered SPDY frame payload size (16 MiB).
+pub const DEFAULT_MAX_SPDY_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+/// SPDY/3.1 control frame type.
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SpdyControlType {
+    /// Open a new stream (`SYN_STREAM`, `1`).
+    SynStream = 1,
+    /// Reply to a stream open (`SYN_REPLY`, `2`).
+    SynReply = 2,
+    /// Reset/abort a stream (`RST_STREAM`, `3`).
+    RstStream = 3,
+    /// Endpoint settings (`SETTINGS`, `4`).
+    Settings = 4,
+    /// Keepalive ping (`PING`, `6`).
+    Ping = 6,
+    /// Graceful connection shutdown (`GOAWAY`, `7`).
+    GoAway = 7,
+    /// Additional header block (`HEADERS`, `8`).
+    Headers = 8,
+    /// Flow-control window update (`WINDOW_UPDATE`, `9`).
+    WindowUpdate = 9,
+}
+
+const _: () = assert!(core::mem::size_of::<SpdyControlType>() <= 2);
+
+impl SpdyControlType {
+    /// Returns the 16-bit control type wire value.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Decodes a 16-bit SPDY control type.
+    ///
+    /// # Errors
+    /// Returns [`StreamErrorKind::InvalidFrame`] for unknown control types.
+    pub fn from_u16(value: u16) -> Result<Self, StreamError> {
+        match value {
+            1 => Ok(Self::SynStream),
+            2 => Ok(Self::SynReply),
+            3 => Ok(Self::RstStream),
+            4 => Ok(Self::Settings),
+            6 => Ok(Self::Ping),
+            7 => Ok(Self::GoAway),
+            8 => Ok(Self::Headers),
+            9 => Ok(Self::WindowUpdate),
+            _ => Err(err_cold(
+                StreamErrorKind::InvalidFrame,
+                2,
+                "unknown SPDY control frame type",
+            )),
+        }
+    }
+}
+
+/// Borrowed decoded SPDY/3.1 data or control frame.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SpdyFrameRef<'a> {
+    /// Data frame carrying stream bytes (`C = 0`).
+    Data {
+        /// 31-bit stream identifier.
+        stream_id: u32,
+        /// Final-frame flag (`FIN`).
+        fin: bool,
+        /// Frame payload bytes.
+        payload: &'a [u8],
+    },
+    /// Control frame payload (`C = 1`, version `3`).
+    Control {
+        /// Decoded control frame type.
+        control_type: SpdyControlType,
+        /// Control flags byte.
+        flags: u8,
+        /// Frame payload bytes.
+        payload: &'a [u8],
+    },
+}
+
+const _: () = assert!(core::mem::size_of::<SpdyFrameRef<'static>>() <= 40);
+
+/// Appends a SPDY/3.1 data frame (`C = 0`, stream id, `FIN`, payload).
+pub fn encode_spdy_data_frame(stream_id: u32, fin: bool, payload: &[u8], out: &mut ScratchBuf) {
+    let id = stream_id & 0x7FFF_FFFF;
+    out.push_bytes(&id.to_be_bytes());
+    out.push_byte(if fin { 0x01 } else { 0x00 });
+    push_u24(payload.len(), out);
+    out.push_bytes(payload);
+}
+
+/// Appends a SPDY/3.1 `WINDOW_UPDATE` control frame.
+pub fn encode_spdy_window_update(stream_id: u32, delta: u32, out: &mut ScratchBuf) {
+    push_control_header(SpdyControlType::WindowUpdate, 0, 8, out);
+    out.push_bytes(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+    out.push_bytes(&(delta & 0x7FFF_FFFF).to_be_bytes());
+}
+
+/// Appends a SPDY/3.1 `PING` control frame.
+pub fn encode_spdy_ping(ping_id: u32, out: &mut ScratchBuf) {
+    push_control_header(SpdyControlType::Ping, 0, 4, out);
+    out.push_bytes(&ping_id.to_be_bytes());
+}
+
+/// Appends a SPDY/3.1 `RST_STREAM` control frame.
+pub fn encode_spdy_rst_stream(stream_id: u32, status_code: u32, out: &mut ScratchBuf) {
+    push_control_header(SpdyControlType::RstStream, 0, 8, out);
+    out.push_bytes(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+    out.push_bytes(&status_code.to_be_bytes());
+}
+
+/// Appends a SPDY/3.1 `SYN_STREAM` control frame with a stored-block zlib
+/// header block carrying `streamType`, `port`, and `requestID` headers.
+pub fn encode_spdy_syn_stream_stored(
+    stream_id: u32,
+    priority: u8,
+    stream_type: &str,
+    port: u16,
+    request_id: u32,
+    out: &mut ScratchBuf,
+) {
+    let mut port_buf = [0u8; 10];
+    let port_digits = format_u32(u32::from(port), &mut port_buf);
+    let mut request_buf = [0u8; 10];
+    let request_digits = format_u32(request_id, &mut request_buf);
+
+    let raw_len = header_pair_len("streamType", stream_type)
+        .saturating_add(header_pair_len("port", ""))
+        .saturating_add(port_digits.len())
+        .saturating_add(header_pair_len("requestID", ""))
+        .saturating_add(request_digits.len());
+    let block_len = zlib_stored_len(raw_len);
+    let payload_len = 9usize.saturating_add(block_len);
+
+    push_control_header(SpdyControlType::SynStream, 0, payload_len, out);
+    out.push_bytes(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+    out.push_bytes(&0u32.to_be_bytes());
+    out.push_byte(priority & 0x07);
+
+    let mut zlib = StoredZlibWriter::new(out, raw_len);
+    zlib.write_header(b"streamType", stream_type.as_bytes());
+    zlib.write_header(b"port", port_digits);
+    zlib.write_header(b"requestID", request_digits);
+    zlib.finish();
+}
+
+fn header_pair_len(name: &str, value: &str) -> usize {
+    8usize
+        .saturating_add(name.len())
+        .saturating_add(value.len())
+}
+
+fn zlib_stored_len(raw_len: usize) -> usize {
+    let blocks = if raw_len == 0 {
+        1
+    } else {
+        raw_len
+            .saturating_add(65_534)
+            .checked_div(65_535)
+            .unwrap_or(1)
+    };
+    raw_len
+        .saturating_add(blocks.saturating_mul(5))
+        .saturating_add(6)
+}
+
+fn push_control_header(
+    control_type: SpdyControlType,
+    flags: u8,
+    payload_len: usize,
+    out: &mut ScratchBuf,
+) {
+    out.push_byte(0x80);
+    out.push_byte(0x03);
+    out.push_bytes(&control_type.as_u16().to_be_bytes());
+    out.push_byte(flags);
+    push_u24(payload_len, out);
+}
+
+fn push_u24(length: usize, out: &mut ScratchBuf) {
+    let value = u32::try_from(length).unwrap_or(0x00FF_FFFF) & 0x00FF_FFFF;
+    let bytes = value.to_be_bytes();
+    for &byte in bytes.iter().skip(1) {
+        out.push_byte(byte);
+    }
+}
+
+fn format_u32(value: u32, buf: &mut [u8; 10]) -> &[u8] {
+    let mut remaining = value;
+    let mut position = buf.len();
+    loop {
+        position = position.saturating_sub(1);
+        let digit = u8::try_from(remaining % 10).unwrap_or(0);
+        if let Some(slot) = buf.get_mut(position) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    buf.get(position..).unwrap_or(&[])
+}
+
+struct StoredZlibWriter<'a> {
+    out: &'a mut ScratchBuf,
+    total_remaining: usize,
+    block_remaining: usize,
+    started: bool,
+    adler_a: u32,
+    adler_b: u32,
+}
+
+impl<'a> StoredZlibWriter<'a> {
+    fn new(out: &'a mut ScratchBuf, total_len: usize) -> Self {
+        out.push_byte(0x78);
+        out.push_byte(0x01);
+        Self {
+            out,
+            total_remaining: total_len,
+            block_remaining: 0,
+            started: false,
+            adler_a: 1,
+            adler_b: 0,
+        }
+    }
+
+    fn begin_block(&mut self) {
+        let block_len = self.total_remaining.min(65_535);
+        let final_flag = if self.total_remaining <= 65_535 {
+            0x01u8
+        } else {
+            0x00u8
+        };
+        self.out.push_byte(final_flag);
+        let len = u16::try_from(block_len).unwrap_or(0);
+        self.out.push_bytes(&len.to_le_bytes());
+        self.out.push_bytes(&(!len).to_le_bytes());
+        self.block_remaining = block_len;
+        self.started = true;
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if self.block_remaining == 0 {
+                self.begin_block();
+            }
+            let take = rest.len().min(self.block_remaining);
+            let chunk = rest.get(..take).unwrap_or(&[]);
+            self.out.push_bytes(chunk);
+            for &byte in chunk {
+                self.adler_a = self.adler_a.wrapping_add(u32::from(byte)) % 65_521;
+                self.adler_b = self.adler_b.wrapping_add(self.adler_a) % 65_521;
+            }
+            self.block_remaining = self.block_remaining.saturating_sub(take);
+            self.total_remaining = self.total_remaining.saturating_sub(take);
+            rest = rest.get(take..).unwrap_or(&[]);
+        }
+    }
+
+    fn write_header(&mut self, name: &[u8], value: &[u8]) {
+        let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+        self.write_bytes(&name_len.to_be_bytes());
+        self.write_bytes(name);
+        let value_len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        self.write_bytes(&value_len.to_be_bytes());
+        self.write_bytes(value);
+    }
+
+    fn finish(mut self) {
+        if !self.started {
+            self.begin_block();
+        }
+        let adler = (self.adler_b << 16) | self.adler_a;
+        self.out.push_bytes(&adler.to_be_bytes());
+    }
+}
+
+struct SpdyHeader {
+    control_type: Option<SpdyControlType>,
+    stream_id: u32,
+    fin: bool,
+    flags: u8,
+    payload_len: usize,
+}
+
+fn parse_spdy_header(
+    bytes: &[u8],
+    max_frame_size: usize,
+) -> Result<Option<SpdyHeader>, StreamError> {
+    let Some(header_bytes) = bytes.get(..8) else {
+        return Ok(None);
+    };
+    let mut it = header_bytes.iter().copied();
+    let b0 = it.next().unwrap_or(0);
+    let b1 = it.next().unwrap_or(0);
+    let b2 = it.next().unwrap_or(0);
+    let b3 = it.next().unwrap_or(0);
+    let b4 = it.next().unwrap_or(0);
+    let b5 = it.next().unwrap_or(0);
+    let b6 = it.next().unwrap_or(0);
+    let b7 = it.next().unwrap_or(0);
+    let is_control = b0 & 0x80 != 0;
+    let length = (usize::from(b5) << 16) | (usize::from(b6) << 8) | usize::from(b7);
+    if length > max_frame_size {
+        return Err(err_cold(
+            StreamErrorKind::FrameTooLarge,
+            5,
+            "SPDY frame exceeds maximum size",
+        ));
+    }
+    if is_control {
+        let version = (u16::from(b0 & 0x7F) << 8) | u16::from(b1);
+        if version != 3 {
+            return Err(err_cold(
+                StreamErrorKind::InvalidFrame,
+                0,
+                "unsupported SPDY control frame version",
+            ));
+        }
+        let raw_type = (u16::from(b2) << 8) | u16::from(b3);
+        let control_type = SpdyControlType::from_u16(raw_type)?;
+        Ok(Some(SpdyHeader {
+            control_type: Some(control_type),
+            stream_id: 0,
+            fin: false,
+            flags: b4,
+            payload_len: length,
+        }))
+    } else {
+        let stream_id =
+            (u32::from(b0) << 24) | (u32::from(b1) << 16) | (u32::from(b2) << 8) | u32::from(b3);
+        Ok(Some(SpdyHeader {
+            control_type: None,
+            stream_id: stream_id & 0x7FFF_FFFF,
+            fin: b4 & 0x01 != 0,
+            flags: b4,
+            payload_len: length,
+        }))
+    }
+}
+
+/// Split-tolerant incremental SPDY/3.1 frame decoder with a reusable buffer.
+pub struct SpdyDecoder {
+    max_frame_size: usize,
+    buf: ScratchBuf,
+    consumed: usize,
+}
+
+impl Default for SpdyDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpdyDecoder {
+    /// Creates a decoder with [`DEFAULT_MAX_SPDY_FRAME_SIZE`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_frame_size(DEFAULT_MAX_SPDY_FRAME_SIZE)
+    }
+
+    /// Creates a decoder with a custom maximum frame payload size in bytes.
+    #[must_use]
+    pub fn with_max_frame_size(max_frame_size: usize) -> Self {
+        Self {
+            max_frame_size,
+            buf: ScratchBuf::new(),
+            consumed: 0,
+        }
+    }
+
+    /// Returns the configured maximum frame payload size.
+    #[must_use]
+    pub const fn max_frame_size(&self) -> usize {
+        self.max_frame_size
+    }
+
+    /// Returns the number of unread buffered bytes.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.consumed)
+    }
+
+    /// Drops all buffered bytes (retaining small capacities).
+    pub fn clear(&mut self) {
+        self.buf.reset();
+        self.consumed = 0;
+    }
+
+    /// Appends bytes from an arbitrary TCP chunk, preserving incomplete frames.
+    ///
+    /// # Errors
+    /// Currently always returns `Ok(())`; frame limits are enforced while
+    /// decoding the next frame header.
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<(), StreamError> {
+        self.compact();
+        self.buf.push_bytes(chunk);
+        Ok(())
+    }
+
+    /// Returns the next complete frame, or `None` when more bytes are needed.
+    ///
+    /// # Errors
+    /// Returns [`StreamErrorKind::InvalidFrame`] or [`StreamErrorKind::FrameTooLarge`]
+    /// on malformed frame headers.
+    pub fn next_frame(&mut self) -> Result<Option<SpdyFrameRef<'_>>, StreamError> {
+        self.compact();
+        let bytes = self.buf.as_slice();
+        let Some(header) = parse_spdy_header(bytes, self.max_frame_size)? else {
+            return Ok(None);
+        };
+        let total = 8usize.checked_add(header.payload_len).ok_or_else(|| {
+            err_cold(
+                StreamErrorKind::FrameTooLarge,
+                5,
+                "SPDY frame size overflow",
+            )
+        })?;
+        if bytes.len() < total {
+            return Ok(None);
+        }
+        self.consumed = total;
+        let bytes = self.buf.as_slice();
+        let payload = bytes.get(8..total).unwrap_or(&[]);
+        let frame = match header.control_type {
+            Some(control_type) => SpdyFrameRef::Control {
+                control_type,
+                flags: header.flags,
+                payload,
+            },
+            None => SpdyFrameRef::Data {
+                stream_id: header.stream_id,
+                fin: header.fin,
+                payload,
+            },
+        };
+        Ok(Some(frame))
+    }
+
+    fn compact(&mut self) {
+        if self.consumed > 0 {
+            let consumed = self.consumed.min(self.buf.len());
+            self.buf.as_mut_vec().drain(..consumed);
+            self.consumed = 0;
+        }
+    }
+}

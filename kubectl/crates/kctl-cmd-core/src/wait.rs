@@ -1,0 +1,322 @@
+//! `kctl wait` command polling conditions, deletes, and jsonpath assertions with timeouts.
+
+use std::time::Duration;
+
+use kctl_client::{GetOptions, KubeClient};
+use kctl_discovery::ApiResource;
+use kctl_dyndoc::{DynDoc, ScratchBuf};
+use kctl_query::{JsonPath, QueryScratch};
+use kctl_wire::MIME_JSON;
+
+use crate::context::CommandContext;
+use crate::error::{CmdError, CmdErrorKind, err_cold};
+use crate::manifest::{resolve_resource_token, singular_name};
+
+/// Parsed `--for` wait condition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WaitCondition {
+    /// Wait for `status.conditions[type == name].status == value` (default value `True`).
+    Condition {
+        /// Condition type name (for example `Ready`).
+        name: String,
+        /// Expected condition status value (for example `True`).
+        value: String,
+    },
+    /// Wait for the object to be deleted (GET returns 404).
+    Delete,
+    /// Wait until a Kubernetes jsonpath expression renders `expected`.
+    JsonPath {
+        /// Compiled-on-demand jsonpath expression.
+        expr: String,
+        /// Expected rendered value.
+        expected: String,
+    },
+}
+
+impl WaitCondition {
+    /// Parses a `--for=<condition>` specification.
+    ///
+    /// # Errors
+    /// Returns a usage error for malformed conditions.
+    pub fn parse(raw: &str) -> Result<Self, CmdError> {
+        let text = raw.trim();
+        if text == "delete" {
+            return Ok(Self::Delete);
+        }
+        if let Some(rest) = text.strip_prefix("condition=") {
+            let (name, value) = match rest.split_once('=') {
+                Some((name, value)) => (name.trim(), value.trim()),
+                None => (rest.trim(), "True"),
+            };
+            if name.is_empty() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "condition wait requires a condition name",
+                ));
+            }
+            return Ok(Self::Condition {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        if let Some(rest) = text.strip_prefix("jsonpath=") {
+            let Some((expr, expected)) = rest.split_once('=') else {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "jsonpath wait condition must be jsonpath=<expr>=<value>",
+                ));
+            };
+            if expr.trim().is_empty() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "jsonpath wait condition requires an expression",
+                ));
+            }
+            return Ok(Self::JsonPath {
+                expr: expr.trim().to_owned(),
+                expected: expected.to_owned(),
+            });
+        }
+        Err(err_cold(
+            CmdErrorKind::Usage,
+            format!(
+                "invalid --for condition `{raw}`; expected condition=<Name>[=<Value>], delete, or jsonpath=<expr>=<value>"
+            ),
+        ))
+    }
+}
+
+/// Arguments for the `wait` command.
+#[derive(Clone, Debug, Default)]
+pub struct WaitArgs {
+    /// Resource type tokens (comma-separated, `resource/name` syntax supported).
+    pub resources: Vec<String>,
+    /// Object names to wait on for the requested resource(s).
+    pub names: Vec<String>,
+    /// Raw `--for` condition specification.
+    pub condition: String,
+    /// Optional timeout duration.
+    pub timeout: Option<Duration>,
+    /// Explicit namespace override.
+    pub namespace: Option<String>,
+    /// Optional polling interval override (defaults to 100 ms).
+    pub poll_interval: Option<Duration>,
+}
+
+/// Parses a Go-style duration string such as `5s`, `250ms`, `1m`, or `1h`.
+///
+/// # Errors
+/// Returns a usage error for malformed durations.
+pub fn parse_duration(raw: &str) -> Result<Duration, CmdError> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(err_cold(CmdErrorKind::Usage, "duration must not be empty"));
+    }
+    let (number, multiplier_ms) = if let Some(rest) = text.strip_suffix("ms") {
+        (rest, 1u64)
+    } else if let Some(rest) = text.strip_suffix('s') {
+        (rest, 1_000u64)
+    } else if let Some(rest) = text.strip_suffix('m') {
+        (rest, 60_000u64)
+    } else if let Some(rest) = text.strip_suffix('h') {
+        (rest, 3_600_000u64)
+    } else {
+        (text, 1_000u64)
+    };
+    let value: u64 = number
+        .trim()
+        .parse()
+        .map_err(|_error| err_cold(CmdErrorKind::Usage, format!("invalid duration `{raw}`")))?;
+    let millis = value.checked_mul(multiplier_ms).ok_or_else(|| {
+        err_cold(
+            CmdErrorKind::Usage,
+            format!("duration `{raw}` is out of range"),
+        )
+    })?;
+    Ok(Duration::from_millis(millis))
+}
+
+struct WaitTarget {
+    resource: ApiResource,
+    name: String,
+    namespace: Option<String>,
+}
+
+fn parse_targets(ctx: &CommandContext, args: &WaitArgs) -> Result<Vec<WaitTarget>, CmdError> {
+    let mut targets = Vec::new();
+    for raw in &args.resources {
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let (resource_token, inline_name) = match token.split_once('/') {
+                Some((resource, name)) if !resource.is_empty() && !name.is_empty() => {
+                    (resource, Some(name.to_owned()))
+                }
+                _ => (token, None),
+            };
+            let resource = resolve_resource_token(ctx, resource_token)?;
+            let names: Vec<String> = match inline_name {
+                Some(name) => vec![name],
+                None => args.names.clone(),
+            };
+            if names.is_empty() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "wait requires at least one object name",
+                ));
+            }
+            let namespace = if resource.is_namespaced() {
+                Some(ctx.effective_namespace(args.namespace.as_deref()))
+            } else {
+                None
+            };
+            for name in names {
+                targets.push(WaitTarget {
+                    resource: resource.clone(),
+                    name,
+                    namespace: namespace.clone(),
+                });
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "wait requires at least one resource",
+        ));
+    }
+    Ok(targets)
+}
+
+/// Executes `wait` until all targets satisfy the condition or the timeout expires.
+///
+/// # Errors
+/// Returns a command error for argument, resolution, API, timeout, or query failures.
+pub async fn run_wait(
+    ctx: &CommandContext,
+    args: &WaitArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let _ = out;
+    let client = ctx.require_client()?;
+    let condition = WaitCondition::parse(&args.condition)?;
+    let targets = parse_targets(ctx, args)?;
+    let compiled_jsonpath = match &condition {
+        WaitCondition::JsonPath { expr, .. } => Some(JsonPath::compile(expr)?),
+        _ => None,
+    };
+    let interval = args
+        .poll_interval
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or_else(|| Duration::from_millis(100));
+    let start = tokio::time::Instant::now();
+    loop {
+        let mut all_ready = true;
+        for target in &targets {
+            let ready =
+                target_satisfied(client, target, &condition, compiled_jsonpath.as_ref()).await?;
+            if !ready {
+                all_ready = false;
+            }
+        }
+        if all_ready {
+            return Ok(());
+        }
+        if let Some(timeout) = args.timeout {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                let first = targets.first();
+                let detail = match first {
+                    Some(target) => format!(
+                        "timed out waiting for the condition on {}/{}",
+                        singular_name(&target.resource),
+                        target.name
+                    ),
+                    None => "timed out waiting for the condition".to_owned(),
+                };
+                return Err(err_cold(CmdErrorKind::Timeout, detail));
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            tokio::time::sleep(interval.min(remaining)).await;
+        } else {
+            tokio::time::sleep(interval).await;
+        }
+    }
+}
+
+async fn target_satisfied(
+    client: &KubeClient,
+    target: &WaitTarget,
+    condition: &WaitCondition,
+    compiled_jsonpath: Option<&JsonPath>,
+) -> Result<bool, CmdError> {
+    let options = GetOptions {
+        accept: Some(MIME_JSON.to_owned()),
+        ..GetOptions::default()
+    };
+    match client
+        .get(
+            &target.resource.gvr(),
+            target.namespace.as_deref(),
+            &target.name,
+            &options,
+        )
+        .await
+    {
+        Ok(response) => {
+            let doc = response.json_doc()?;
+            evaluate_condition(&doc, condition, compiled_jsonpath)
+        }
+        Err(error) if error.kind() == kctl_client::ClientErrorKind::NotFound => {
+            Ok(matches!(condition, WaitCondition::Delete))
+        }
+        Err(error) => Err(CmdError::from(error)),
+    }
+}
+
+fn evaluate_condition(
+    doc: &DynDoc,
+    condition: &WaitCondition,
+    compiled_jsonpath: Option<&JsonPath>,
+) -> Result<bool, CmdError> {
+    match condition {
+        WaitCondition::Delete => Ok(false),
+        WaitCondition::Condition { name, value } => Ok(condition_matches(doc, name, value)),
+        WaitCondition::JsonPath { expected, .. } => {
+            let Some(path) = compiled_jsonpath else {
+                return Err(err_cold(
+                    CmdErrorKind::Transform,
+                    "jsonpath condition was not compiled",
+                ));
+            };
+            let mut query_scratch = QueryScratch::new();
+            let mut buffer = ScratchBuf::new();
+            path.eval(doc, &mut query_scratch, &mut buffer)?;
+            Ok(buffer.as_str() == expected.as_str())
+        }
+    }
+}
+
+fn condition_matches(doc: &DynDoc, name: &str, expected: &str) -> bool {
+    let root = doc.root();
+    let Some(status) = doc.get_field(root, "status") else {
+        return false;
+    };
+    let Some(conditions) = doc.get_field(status, "conditions") else {
+        return false;
+    };
+    let Some(items) = doc.array(conditions) else {
+        return false;
+    };
+    for &item in items {
+        let condition_type = doc.get_field(item, "type").and_then(|id| doc.as_str(id));
+        if condition_type != Some(name) {
+            continue;
+        }
+        let status_value = doc.get_field(item, "status").and_then(|id| doc.as_str(id));
+        return status_value == Some(expected);
+    }
+    false
+}

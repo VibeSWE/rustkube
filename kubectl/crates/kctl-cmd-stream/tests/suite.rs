@@ -1,0 +1,1272 @@
+//! End-to-end tests for `kctl-cmd-stream` against a local mock Kubernetes API server.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::items_after_statements,
+    clippy::needless_pass_by_value,
+    clippy::uninlined_format_args,
+    clippy::large_stack_arrays,
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation
+)]
+
+use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use kctl_client::{ClientOptions, KubeClient, ResolvedClientConfig};
+use kctl_cmd_core::CommandContext;
+use kctl_cmd_stream::{
+    AttachArgs, CpArgs, DebugArgs, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
+    parse_port_mapping, run_attach, run_cp, run_debug, run_exec, run_exec_with_resize, run_logs,
+    run_port_forward, run_proxy,
+};
+use kctl_discovery::RestMapper;
+use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
+use kctl_kubeconfig::SecretString;
+use kctl_stream::{
+    ChannelId, ResizeEvent, WsDecoder, WsOpcode, compute_ws_accept, decode_resize_frame,
+    encode_tar_end_of_archive, encode_tar_header, encode_tar_padding,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+
+const VERSION_JSON: &str = r#"{"major":"1","minor":"30","gitVersion":"v1.30.0","gitCommit":"abc123","gitTreeState":"clean","buildDate":"2024-01-01T00:00:00Z","goVersion":"go1.22.0","compiler":"gc","platform":"linux/amd64"}"#;
+const EXIT42_STATUS: &str = r#"{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"42"}]}}"#;
+
+#[derive(Default)]
+struct MockState {
+    requests: Vec<(String, String)>,
+    auth_headers: Vec<String>,
+    upload_tar: Vec<u8>,
+    download_tar: Vec<u8>,
+    ephemeral_patches: Vec<String>,
+    created_pods: Vec<String>,
+    resize_events: Vec<(u16, u16)>,
+}
+
+struct MockServer {
+    state: Arc<Mutex<MockState>>,
+}
+
+impl MockServer {
+    async fn start() -> (Self, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let handler_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&handler_state);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let state = Arc::clone(&state);
+                        async move { Ok::<_, Infallible>(handle_request(request, state).await) }
+                    });
+                    let _result =
+                        hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                            .serve_connection_with_upgrades(io, service)
+                            .await;
+                });
+            }
+        });
+        (Self { state }, format!("http://{addr}"))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, MockState> {
+        self.state.lock().expect("state lock")
+    }
+}
+
+fn query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((percent_decode(key), percent_decode(value)))
+        })
+        .collect()
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query_pairs(query)
+        .into_iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = hex_value(bytes[index + 1]);
+            let low = hex_value(bytes[index + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push((high << 4) | low);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn path_segments(path: &str) -> Vec<&str> {
+    path.trim_matches('/').split('/').collect()
+}
+
+fn pod_from_path(path: &str) -> String {
+    let segments = path_segments(path);
+    segments
+        .iter()
+        .position(|segment| *segment == "pods")
+        .and_then(|index| segments.get(index + 1))
+        .copied()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn json_response(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = http::StatusCode::from_u16(status).expect("status");
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn text_response(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = http::StatusCode::from_u16(status).expect("status");
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/plain"),
+    );
+    response
+}
+
+async fn handle_request(
+    mut request: Request<Incoming>,
+    state: Arc<Mutex<MockState>>,
+) -> Response<Full<Bytes>> {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().unwrap_or("").to_owned();
+    let path_and_query = match request.uri().query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.clone(),
+    };
+    {
+        let mut locked = state.lock().expect("state lock");
+        locked
+            .requests
+            .push((method.to_string(), path_and_query.clone()));
+        if let Some(auth) = request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+        {
+            locked.auth_headers.push(auth.to_owned());
+        }
+    }
+    let is_upgrade = request
+        .headers()
+        .get("upgrade")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let is_ws_path =
+        path.ends_with("/exec") || path.ends_with("/attach") || path.ends_with("/portforward");
+    if is_upgrade && is_ws_path {
+        return handle_upgrade(&mut request, &path, &query, state).await;
+    }
+    let segments = path_segments(&path);
+    if method == http::Method::GET && path == "/version" {
+        return json_response(200, VERSION_JSON);
+    }
+    if method == http::Method::GET && path.ends_with("/log") && segments.len() >= 7 {
+        let pod = pod_from_path(&path);
+        let container = query_value(&query, "container").unwrap_or_default();
+        let container_label = if container.is_empty() {
+            "default".to_owned()
+        } else {
+            container
+        };
+        let tail = query_value(&query, "tailLines")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(2)
+            .min(10);
+        let timestamps = query_value(&query, "timestamps").is_some();
+        let mut body = String::new();
+        for index in 1..=tail {
+            if timestamps {
+                body.push_str("2024-01-01T00:00:00Z ");
+            }
+            let _fmt = writeln!(body, "log-{pod}-{container_label}-line{index}");
+        }
+        return text_response(200, body);
+    }
+    if method == http::Method::GET
+        && segments.len() == 5
+        && segments.first() == Some(&"api")
+        && segments.get(1) == Some(&"v1")
+        && segments.get(2) == Some(&"namespaces")
+        && segments.get(4) == Some(&"pods")
+    {
+        let selector = query_value(&query, "labelSelector").unwrap_or_default();
+        let names: Vec<&str> = if selector.contains("app=demo") {
+            vec!["demo-a", "demo-b"]
+        } else if selector.contains("app=svc") {
+            vec!["svc-pod"]
+        } else if selector.contains("app=web") {
+            vec!["web-1"]
+        } else {
+            vec!["demo"]
+        };
+        let items: Vec<String> = names
+            .iter()
+            .map(|name| format!("{{\"metadata\":{{\"name\":\"{name}\"}}}}"))
+            .collect();
+        let body = format!(
+            "{{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"items\":[{}]}}",
+            items.join(",")
+        );
+        return json_response(200, body);
+    }
+    if method == http::Method::GET && segments.len() == 6 && segments.get(4) == Some(&"pods") {
+        let pod = segments[5];
+        let body = format!(
+            "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"name\":\"{pod}\"}},\"spec\":{{\"containers\":[{{\"name\":\"app\"}}]}}}}"
+        );
+        return json_response(200, body);
+    }
+    if method == http::Method::PATCH && path.ends_with("/ephemeralcontainers") {
+        let body = request
+            .into_body()
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&body).into_owned();
+        state
+            .lock()
+            .expect("state lock")
+            .ephemeral_patches
+            .push(text);
+        return json_response(
+            200,
+            "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"demo\"}}",
+        );
+    }
+    if method == http::Method::POST && segments.len() == 5 && segments.get(4) == Some(&"pods") {
+        let body = request
+            .into_body()
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&body).into_owned();
+        state.lock().expect("state lock").created_pods.push(text);
+        return json_response(
+            201,
+            "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"created\"}}",
+        );
+    }
+    if method == http::Method::GET && segments.get(4) == Some(&"services") {
+        return json_response(
+            200,
+            "{\"apiVersion\":\"v1\",\"kind\":\"Service\",\"spec\":{\"selector\":{\"app\":\"svc\"}}}",
+        );
+    }
+    if method == http::Method::GET
+        && segments.len() == 7
+        && segments.first() == Some(&"apis")
+        && segments.get(3) == Some(&"namespaces")
+        && segments.get(5) == Some(&"deployments")
+    {
+        return json_response(
+            200,
+            "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\",\"spec\":{\"selector\":{\"matchLabels\":{\"app\":\"web\"}}}}",
+        );
+    }
+    json_response(
+        404,
+        "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"NotFound\",\"message\":\"not found\",\"code\":404}",
+    )
+}
+
+async fn handle_upgrade(
+    request: &mut Request<Incoming>,
+    path: &str,
+    query: &str,
+    state: Arc<Mutex<MockState>>,
+) -> Response<Full<Bytes>> {
+    let key = request
+        .headers()
+        .get("sec-websocket-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let offered = request
+        .headers()
+        .get("sec-websocket-protocol")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let selected = if offered.contains("v5.channel.k8s.io") {
+        "v5.channel.k8s.io"
+    } else if offered.contains("v4.channel.k8s.io") {
+        "v4.channel.k8s.io"
+    } else {
+        "channel.k8s.io"
+    };
+    let accept = compute_ws_accept(&key);
+    let on_upgrade = hyper::upgrade::on(request);
+    let pod = pod_from_path(path);
+    let route = if path.ends_with("/exec") {
+        "exec"
+    } else if path.ends_with("/attach") {
+        "attach"
+    } else {
+        "portforward"
+    };
+    let route_query = query.to_owned();
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let io = TokioIo::new(upgraded);
+        let _result = run_ws_endpoint(io, route, pod, route_query, state).await;
+    });
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(
+        http::header::UPGRADE,
+        http::HeaderValue::from_static("websocket"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("sec-websocket-accept"),
+        http::HeaderValue::from_str(&accept).expect("accept"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("sec-websocket-protocol"),
+        http::HeaderValue::from_static(selected),
+    );
+    response
+}
+
+fn encode_server_frame(opcode: WsOpcode, payload: &[u8], out: &mut Vec<u8>) {
+    out.push(0x80 | opcode.as_u8());
+    if payload.len() <= 125 {
+        out.push(payload.len() as u8);
+    } else if payload.len() <= 0xFFFF {
+        out.push(126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+}
+
+async fn send_ws_frame<T: AsyncWrite + Unpin>(
+    io: &mut T,
+    opcode: WsOpcode,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    encode_server_frame(opcode, payload, &mut out);
+    io.write_all(&out).await?;
+    io.flush().await
+}
+
+async fn send_ws_channel<T: AsyncWrite + Unpin>(
+    io: &mut T,
+    channel: ChannelId,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut message = Vec::with_capacity(payload.len() + 1);
+    message.push(channel.as_u8());
+    message.extend_from_slice(payload);
+    send_ws_frame(io, WsOpcode::Binary, &message).await
+}
+
+async fn close_ws<T: AsyncWrite + Unpin>(io: &mut T) {
+    let _result = send_ws_frame(io, WsOpcode::Close, &[]).await;
+}
+
+async fn run_ws_endpoint<T: AsyncRead + AsyncWrite + Unpin + Send>(
+    mut io: T,
+    route: &str,
+    pod: String,
+    query: String,
+    state: Arc<Mutex<MockState>>,
+) -> io::Result<()> {
+    match route {
+        "portforward" => run_portforward_ws(&mut io).await,
+        "attach" => {
+            send_ws_channel(&mut io, ChannelId::Stdout, b"attach-out\n").await?;
+            send_ws_channel(&mut io, ChannelId::Stderr, b"attach-err\n").await?;
+            send_ws_channel(&mut io, ChannelId::Close, &[]).await?;
+            close_ws(&mut io).await;
+            Ok(())
+        }
+        _ => run_exec_ws(&mut io, &pod, &query, state).await,
+    }
+}
+
+async fn run_portforward_ws<T: AsyncRead + AsyncWrite + Unpin>(io: &mut T) -> io::Result<()> {
+    let mut decoder = WsDecoder::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let read = io.read(&mut buf).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        decoder.feed(&buf[..read]).unwrap();
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            if frame.opcode == WsOpcode::Close {
+                return Ok(());
+            }
+            if frame.opcode != WsOpcode::Binary && frame.opcode != WsOpcode::Text {
+                continue;
+            }
+            let Some(&first) = frame.payload.first() else {
+                continue;
+            };
+            let Ok(channel) = ChannelId::from_u8(first) else {
+                continue;
+            };
+            let payload = &frame.payload[1..];
+            if channel == ChannelId::Stdin {
+                send_ws_channel(io, ChannelId::Stdout, payload).await?;
+            } else if channel == ChannelId::Close {
+                send_ws_channel(io, ChannelId::Close, &[]).await?;
+                close_ws(io).await;
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn run_exec_ws<T: AsyncRead + AsyncWrite + Unpin + Send>(
+    io: &mut T,
+    pod: &str,
+    query: &str,
+    state: Arc<Mutex<MockState>>,
+) -> io::Result<()> {
+    match pod {
+        "exit42" => {
+            send_ws_channel(io, ChannelId::Stdout, b"before-exit").await?;
+            send_ws_channel(io, ChannelId::Stderr, b"bad-news").await?;
+            send_ws_channel(io, ChannelId::Error, EXIT42_STATUS.as_bytes()).await?;
+            send_ws_channel(io, ChannelId::Close, &[]).await?;
+            close_ws(io).await;
+            Ok(())
+        }
+        "download" | "cve" => {
+            let archive = state.lock().expect("state lock").download_tar.clone();
+            for chunk in archive.chunks(512) {
+                send_ws_channel(io, ChannelId::Stdout, chunk).await?;
+            }
+            send_ws_channel(io, ChannelId::Close, &[]).await?;
+            close_ws(io).await;
+            Ok(())
+        }
+        "resize" => loop_exec_frames(io, "resize", query, state).await,
+        "echo" => loop_exec_frames(io, "echo", query, state).await,
+        "upload" => loop_exec_frames(io, "upload", query, state).await,
+        _ => {
+            send_ws_channel(io, ChannelId::Close, &[]).await?;
+            close_ws(io).await;
+            Ok(())
+        }
+    }
+}
+
+async fn loop_exec_frames<T: AsyncRead + AsyncWrite + Unpin + Send>(
+    io: &mut T,
+    pod: &str,
+    _query: &str,
+    state: Arc<Mutex<MockState>>,
+) -> io::Result<()> {
+    let mut decoder = WsDecoder::new();
+    let mut buf = vec![0u8; 8192];
+    let mut upload_data = Vec::new();
+    loop {
+        let read = io.read(&mut buf).await?;
+        if read == 0 {
+            if pod == "upload" {
+                state.lock().expect("state lock").upload_tar = upload_data;
+            }
+            return Ok(());
+        }
+        decoder.feed(&buf[..read]).unwrap();
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            if frame.opcode == WsOpcode::Close {
+                if pod == "upload" {
+                    state.lock().expect("state lock").upload_tar = upload_data;
+                }
+                return Ok(());
+            }
+            if frame.opcode != WsOpcode::Binary && frame.opcode != WsOpcode::Text {
+                continue;
+            }
+            let Some(&first) = frame.payload.first() else {
+                continue;
+            };
+            let Ok(channel) = ChannelId::from_u8(first) else {
+                continue;
+            };
+            if channel == ChannelId::Resize {
+                if let Ok(event) = decode_resize_frame(frame.payload) {
+                    state
+                        .lock()
+                        .expect("state lock")
+                        .resize_events
+                        .push((event.width, event.height));
+                    if pod == "resize" {
+                        let text = format!("resize:{}x{}", event.width, event.height);
+                        send_ws_channel(io, ChannelId::Stdout, text.as_bytes()).await?;
+                        send_ws_channel(io, ChannelId::Close, &[]).await?;
+                        close_ws(io).await;
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            let payload = &frame.payload[1..];
+            match channel {
+                ChannelId::Stdin if pod == "echo" => {
+                    send_ws_channel(io, ChannelId::Stdout, payload).await?;
+                    let mut error_text = b"err:".to_vec();
+                    error_text.extend_from_slice(payload);
+                    send_ws_channel(io, ChannelId::Stderr, &error_text).await?;
+                }
+                ChannelId::Stdin if pod == "upload" => {
+                    upload_data.extend_from_slice(payload);
+                }
+                ChannelId::Close => {
+                    if pod == "upload" {
+                        state.lock().expect("state lock").upload_tar = upload_data;
+                    }
+                    send_ws_channel(io, ChannelId::Close, &[]).await?;
+                    close_ws(io).await;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn test_client(server: &str, token: Option<&str>) -> KubeClient {
+    let config = ResolvedClientConfig {
+        server: server.to_owned(),
+        namespace: "default".to_owned(),
+        token: token.map(SecretString::new),
+        ..ResolvedClientConfig::default()
+    };
+    KubeClient::from_config(config, ClientOptions::default()).expect("client")
+}
+
+fn test_context(server: &str) -> CommandContext {
+    CommandContext::from_client_and_mapper(
+        Some(test_client(server, None)),
+        RestMapper::builtin_offline(),
+        "default",
+    )
+}
+
+fn test_context_with_token(server: &str, token: &str) -> CommandContext {
+    CommandContext::from_client_and_mapper(
+        Some(test_client(server, Some(token))),
+        RestMapper::builtin_offline(),
+        "default",
+    )
+}
+
+struct MemoryReader {
+    data: Vec<u8>,
+    position: usize,
+}
+
+impl MemoryReader {
+    fn new(data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            data: data.into(),
+            position: 0,
+        }
+    }
+}
+
+impl AsyncRead for MemoryReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let remaining = self.data.get(self.position..).unwrap_or(&[]);
+        let take = remaining.len().min(buf.remaining());
+        if take == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let chunk = &remaining[..take];
+        buf.put_slice(chunk);
+        self.position += take;
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct MemoryWriter {
+    data: Vec<u8>,
+}
+
+impl MemoryWriter {
+    fn new() -> Self {
+        Self { data: Vec::new() }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.data).into_owned()
+    }
+}
+
+impl AsyncWrite for MemoryWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.data.extend_from_slice(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Clone)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl SharedWriter {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    fn text(&self) -> String {
+        let bytes = self.0.lock().expect("writer lock").clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("writer lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn temp_path(label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join("kctl-cmd-stream-tests");
+    fs::create_dir_all(&root).expect("create test root");
+    root.join(format!("{label}-{}-{counter}", std::process::id()))
+}
+
+async fn wait_for_output(writer: &SharedWriter, needle: &str) -> String {
+    for _ in 0..200 {
+        let text = writer.text();
+        if text.contains(needle) {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for `{needle}` in `{}`", writer.text());
+}
+
+fn parse_port_after(text: &str, marker: &str) -> u16 {
+    let tail = text
+        .split(marker)
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing marker `{marker}` in `{text}`"));
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u16>().expect("port digits")
+}
+
+#[test]
+fn parse_port_mapping_forms() {
+    assert_eq!(
+        parse_port_mapping("8080:80").expect("mapping"),
+        kctl_cmd_stream::PortMapping {
+            local_port: 8080,
+            remote_port: 80
+        }
+    );
+    assert_eq!(
+        parse_port_mapping("8080").expect("mapping"),
+        kctl_cmd_stream::PortMapping {
+            local_port: 8080,
+            remote_port: 8080
+        }
+    );
+    assert_eq!(
+        parse_port_mapping(":80").expect("mapping"),
+        kctl_cmd_stream::PortMapping {
+            local_port: 0,
+            remote_port: 80
+        }
+    );
+    assert!(parse_port_mapping("").is_err());
+    assert!(parse_port_mapping("abc:80").is_err());
+}
+
+#[tokio::test]
+async fn logs_single_pod_prefix_tail_timestamps_and_workload() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = LogsArgs {
+        target: "demo".to_owned(),
+        container: Some("app".to_owned()),
+        prefix: true,
+        tail: Some(2),
+        timestamps: true,
+        ..LogsArgs::default()
+    };
+    run_logs(&ctx, &args, &mut out).await.expect("logs");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("[pod/demo/app] 2024-01-01T00:00:00Z log-demo-app-line1"));
+    assert!(text.contains("[pod/demo/app] 2024-01-01T00:00:00Z log-demo-app-line2"));
+    {
+        let state = server.state();
+        let log_request = state
+            .requests
+            .iter()
+            .find(|(_, target)| target.contains("/pods/demo/log"))
+            .expect("log request");
+        assert!(log_request.1.contains("container=app"));
+        assert!(log_request.1.contains("tailLines=2"));
+        assert!(log_request.1.contains("timestamps=true"));
+    }
+
+    let mut workload_out = Vec::new();
+    let workload_args = LogsArgs {
+        target: "deploy/web".to_owned(),
+        container: Some("app".to_owned()),
+        ..LogsArgs::default()
+    };
+    run_logs(&ctx, &workload_args, &mut workload_out)
+        .await
+        .expect("workload logs");
+    let workload_text = String::from_utf8(workload_out).expect("utf8");
+    assert!(workload_text.contains("log-web-1-app-line1"));
+
+    let mut follow_out = Vec::new();
+    let follow_args = LogsArgs {
+        target: "demo".to_owned(),
+        container: Some("app".to_owned()),
+        follow: true,
+        ..LogsArgs::default()
+    };
+    run_logs(&ctx, &follow_args, &mut follow_out)
+        .await
+        .expect("follow logs");
+    let follow_text = String::from_utf8(follow_out).expect("utf8");
+    assert!(follow_text.contains("log-demo-app-line1"));
+    assert!(
+        server
+            .state()
+            .requests
+            .iter()
+            .any(|(_, target)| target.contains("/pods/demo/log") && target.contains("follow=true"))
+    );
+}
+
+#[tokio::test]
+async fn logs_multi_pod_selector_aggregation() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = LogsArgs {
+        selector: Some("app=demo".to_owned()),
+        container: Some("app".to_owned()),
+        ..LogsArgs::default()
+    };
+    run_logs(&ctx, &args, &mut out)
+        .await
+        .expect("logs selector");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("log-demo-a-app-line1"));
+    assert!(text.contains("log-demo-b-app-line1"));
+    let state = server.state();
+    assert!(state.requests.iter().any(|(_, target)| {
+        target.contains("/pods?") && target.contains("labelSelector=app%3Ddemo")
+    }));
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|(_, target)| target.contains("/pods/demo-a/log"))
+    );
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|(_, target)| target.contains("/pods/demo-b/log"))
+    );
+}
+
+#[tokio::test]
+async fn exec_stdin_stdout_stderr_and_exit_code() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = ExecArgs {
+        pod: "echo".to_owned(),
+        container: Some("app".to_owned()),
+        command: vec!["sh".to_owned(), "-c".to_owned(), "cat".to_owned()],
+        stdin: true,
+        stdout: true,
+        stderr: true,
+        tty: false,
+        ..ExecArgs::default()
+    };
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let code = run_exec(
+        &ctx,
+        &args,
+        MemoryReader::new(b"hello".to_vec()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .expect("exec echo");
+    assert_eq!(code, 0);
+    assert_eq!(stdout.text(), "hello");
+    assert!(stderr.text().contains("err:hello"));
+    {
+        let state = server.state();
+        let exec_request = state
+            .requests
+            .iter()
+            .find(|(_, target)| target.contains("/pods/echo/exec"))
+            .expect("exec request");
+        assert!(exec_request.1.contains("container=app"));
+        assert!(exec_request.1.contains("command=sh"));
+        assert!(exec_request.1.contains("command=-c"));
+        assert!(exec_request.1.contains("command=cat"));
+        assert!(exec_request.1.contains("stdin=true"));
+        assert!(exec_request.1.contains("stdout=true"));
+        assert!(exec_request.1.contains("stderr=true"));
+    }
+
+    let exit_args = ExecArgs {
+        pod: "exit42".to_owned(),
+        command: vec!["sh".to_owned(), "-c".to_owned(), "exit 42".to_owned()],
+        stdout: true,
+        stderr: true,
+        ..ExecArgs::default()
+    };
+    let mut exit_stdout = MemoryWriter::new();
+    let mut exit_stderr = MemoryWriter::new();
+    let code = run_exec(
+        &ctx,
+        &exit_args,
+        MemoryReader::new(Vec::new()),
+        &mut exit_stdout,
+        &mut exit_stderr,
+    )
+    .await
+    .expect("exec exit42");
+    assert_eq!(code, 42);
+    assert_eq!(exit_stdout.text(), "before-exit");
+    assert!(exit_stderr.text().contains("bad-news"));
+}
+
+#[tokio::test]
+async fn exec_resize_frame_round_trip() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = ExecArgs {
+        pod: "resize".to_owned(),
+        command: vec!["sh".to_owned()],
+        stdin: true,
+        stdout: true,
+        stderr: true,
+        tty: true,
+        ..ExecArgs::default()
+    };
+    let (mut stdin_writer, stdin_reader) = tokio::io::duplex(64);
+    let (resize_tx, resize_rx) = mpsc::channel::<ResizeEvent>(4);
+    resize_tx
+        .send(ResizeEvent {
+            width: 132,
+            height: 43,
+        })
+        .await
+        .expect("send resize");
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let code = run_exec_with_resize(
+        &ctx,
+        &args,
+        stdin_reader,
+        &mut stdout,
+        &mut stderr,
+        Some(resize_rx),
+    )
+    .await
+    .expect("exec resize");
+    assert_eq!(code, 0);
+    assert!(stdout.text().contains("resize:132x43"));
+    assert_eq!(server.state().resize_events, vec![(132, 43)]);
+    drop(stdin_writer.write_all(b"unused").await);
+}
+
+#[tokio::test]
+async fn attach_channel_demux() {
+    let (_server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = AttachArgs {
+        pod: "attach".to_owned(),
+        stdout: true,
+        stderr: true,
+        ..AttachArgs::default()
+    };
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let code = run_attach(
+        &ctx,
+        &args,
+        MemoryReader::new(Vec::new()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .expect("attach");
+    assert_eq!(code, 0);
+    assert_eq!(stdout.text(), "attach-out\n");
+    assert_eq!(stderr.text(), "attach-err\n");
+}
+
+#[tokio::test]
+async fn port_forward_round_trip_and_shutdown() {
+    let (server, url) = MockServer::start().await;
+    let ctx = Arc::new(test_context(&url));
+    let args = PortForwardArgs {
+        target: "pod/demo".to_owned(),
+        address: "127.0.0.1".to_owned(),
+        ports: vec![":80".to_owned()],
+        ..PortForwardArgs::default()
+    };
+    let writer = SharedWriter::new();
+    let mut task_writer = writer.clone();
+    let task_ctx = Arc::clone(&ctx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_port_forward(&task_ctx, &args, &mut task_writer, Some(shutdown_rx)).await
+    });
+    let output = wait_for_output(&writer, "Forwarding from 127.0.0.1:").await;
+    let local_port = parse_port_after(&output, "Forwarding from 127.0.0.1:");
+    let mut tcp = TcpStream::connect(("127.0.0.1", local_port))
+        .await
+        .expect("connect local port-forward");
+    tcp.write_all(b"ping-forward").await.expect("tcp write");
+    let mut response = vec![0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut response))
+        .await
+        .expect("echo timeout")
+        .expect("echo read");
+    assert_eq!(&response, b"ping-forward");
+    drop(tcp);
+    shutdown_tx.send(()).expect("shutdown send");
+    let mappings = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("shutdown timeout")
+        .expect("task join")
+        .expect("port-forward result");
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].local_port, local_port);
+    assert_eq!(mappings[0].remote_port, 80);
+    assert!(
+        server.state().requests.iter().any(
+            |(_, target)| target == "/api/v1/namespaces/default/pods/demo/portforward?ports=80"
+        )
+    );
+}
+
+#[tokio::test]
+async fn cp_upload_streams_tar_archive() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let local = temp_path("upload.txt");
+    fs::write(&local, b"hello cp upload").expect("write local");
+    let mut out = Vec::new();
+    let args = CpArgs {
+        src: local.to_string_lossy().into_owned(),
+        dest: "upload:/tmp/dest".to_owned(),
+        ..CpArgs::default()
+    };
+    run_cp(&ctx, &args, &mut out).await.expect("cp upload");
+    let archive = server.state().upload_tar.clone();
+    assert!(!archive.is_empty());
+    let mut reader = kctl_stream::TarReader::new();
+    reader.feed(&archive).expect("feed archive");
+    let mut found = false;
+    while let Some(entry) = reader.next_entry().expect("tar entry") {
+        if entry.path.contains("upload.txt") {
+            assert_eq!(entry.data, b"hello cp upload");
+            found = true;
+        }
+    }
+    assert!(found, "upload archive missing file entry");
+    let state = server.state();
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|(method, target)| { method == "GET" && target.contains("/pods/upload/exec") })
+    );
+    assert!(
+        state
+            .requests
+            .iter()
+            .any(|(_, target)| target.contains("command=tar") && target.contains("-xmf"))
+    );
+    drop(fs::remove_file(&local));
+}
+
+#[tokio::test]
+async fn cp_download_extracts_and_rejects_cve_traversal() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut archive = kctl_dyndoc::ScratchBuf::with_capacity(2048);
+    encode_tar_header("pkg/", 0, 0o755, true, &mut archive).expect("dir header");
+    encode_tar_header("pkg/hello.txt", 10, 0o644, false, &mut archive).expect("file header");
+    archive.push_bytes(b"downloaded");
+    encode_tar_padding(10, &mut archive);
+    encode_tar_end_of_archive(&mut archive);
+    server.state().download_tar = archive.as_slice().to_vec();
+
+    let dest = temp_path("download-dir");
+    let mut out = Vec::new();
+    let args = CpArgs {
+        src: "download:/tmp/pkg".to_owned(),
+        dest: dest.to_string_lossy().into_owned(),
+        ..CpArgs::default()
+    };
+    run_cp(&ctx, &args, &mut out).await.expect("cp download");
+    let extracted = fs::read(dest.join("pkg").join("hello.txt")).expect("extracted file");
+    assert_eq!(extracted, b"downloaded");
+    drop(fs::remove_dir_all(&dest));
+
+    let mut malicious = kctl_dyndoc::ScratchBuf::with_capacity(2048);
+    encode_tar_header("../escape", 7, 0o644, false, &mut malicious).expect("evil header");
+    malicious.push_bytes(b"pwned!!");
+    encode_tar_padding(7, &mut malicious);
+    encode_tar_end_of_archive(&mut malicious);
+    server.state().download_tar = malicious.as_slice().to_vec();
+    let dest_root = temp_path("cve-root");
+    fs::create_dir_all(&dest_root).expect("create cve root");
+    let dest = dest_root.join("out");
+    let mut out = Vec::new();
+    let args = CpArgs {
+        src: "cve:/tmp/x".to_owned(),
+        dest: dest.to_string_lossy().into_owned(),
+        ..CpArgs::default()
+    };
+    let error = run_cp(&ctx, &args, &mut out)
+        .await
+        .expect_err("must reject traversal tar");
+    assert!(
+        error.detail().contains("unsafe") || error.detail().contains("tar"),
+        "unexpected error: {}",
+        error.detail()
+    );
+    assert!(!dest_root.join("escape").exists());
+    drop(fs::remove_dir_all(&dest_root));
+}
+
+#[tokio::test]
+async fn debug_ephemeral_container_and_node_pod() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: "pod/demo".to_owned(),
+        image: Some("nicolaka/netshoot".to_owned()),
+        target_container: Some("app".to_owned()),
+        container: Some("debugger".to_owned()),
+        env: vec!["A=B".to_owned()],
+        command: vec!["sh".to_owned()],
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug ephemeral");
+    {
+        let state = server.state();
+        assert_eq!(state.ephemeral_patches.len(), 1);
+        let patch = &state.ephemeral_patches[0];
+        assert!(patch.contains("\"name\":\"debugger\""));
+        assert!(patch.contains("\"image\":\"nicolaka/netshoot\""));
+        assert!(patch.contains("\"targetContainerName\":\"app\""));
+        assert!(patch.contains("\"name\":\"A\""));
+        assert!(patch.contains("\"value\":\"B\""));
+        assert!(patch.contains("\"sh\""));
+        assert!(state.requests.iter().any(|(method, target)| {
+            method == "PATCH" && target.contains("/pods/demo/ephemeralcontainers")
+        }));
+    }
+
+    let mut node_out = Vec::new();
+    let node_args = DebugArgs {
+        target: "node/node-1".to_owned(),
+        image: Some("busybox:1.36".to_owned()),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &node_args, &mut node_out)
+        .await
+        .expect("debug node");
+    let state = server.state();
+    assert_eq!(state.created_pods.len(), 1);
+    let doc: DynDoc = parse_json(state.created_pods[0].as_bytes(), ParseLimits::default())
+        .expect("created pod json");
+    assert_eq!(
+        doc.get_field(doc.root(), "kind")
+            .and_then(|id| doc.as_str(id)),
+        Some("Pod")
+    );
+    let spec = doc.get_field(doc.root(), "spec").expect("spec node");
+    assert_eq!(
+        doc.get_field(spec, "nodeName")
+            .and_then(|id| doc.as_str(id)),
+        Some("node-1")
+    );
+    assert_eq!(
+        doc.get_field(spec, "hostNetwork")
+            .and_then(|id| doc.as_bool(id)),
+        Some(true)
+    );
+    let containers = doc
+        .get_field(spec, "containers")
+        .and_then(|id| doc.array(id))
+        .expect("containers");
+    let container = containers[0];
+    assert_eq!(
+        doc.get_field(container, "image")
+            .and_then(|id| doc.as_str(id)),
+        Some("busybox:1.36")
+    );
+    let security = doc
+        .get_field(container, "securityContext")
+        .expect("securityContext");
+    assert_eq!(
+        doc.get_field(security, "privileged")
+            .and_then(|id| doc.as_bool(id)),
+        Some(true)
+    );
+    assert!(state.requests.iter().any(|(method, target)| {
+        method == "POST" && target == "/api/v1/namespaces/default/pods"
+    }));
+}
+
+#[tokio::test]
+async fn proxy_forwards_version_with_kubeconfig_auth() {
+    let (server, url) = MockServer::start().await;
+    let ctx = Arc::new(test_context_with_token(&url, "test-token"));
+    let args = ProxyArgs {
+        address: "127.0.0.1".to_owned(),
+        port: 0,
+    };
+    let writer = SharedWriter::new();
+    let mut task_writer = writer.clone();
+    let task_ctx = Arc::clone(&ctx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_proxy(&task_ctx, &args, &mut task_writer, Some(shutdown_rx)).await
+    });
+    let output = wait_for_output(&writer, "Starting to serve on ").await;
+    let port = parse_port_after(&output, "Starting to serve on 127.0.0.1:");
+    let mut tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect proxy");
+    tcp.write_all(b"GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("proxy request write");
+    let mut raw_response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut raw_response))
+        .await
+        .expect("proxy response timeout")
+        .expect("proxy response read");
+    let response_text = String::from_utf8_lossy(&raw_response);
+    assert!(response_text.starts_with("HTTP/1.1 200"));
+    assert!(response_text.contains("\"gitVersion\":\"v1.30.0\""));
+    assert!(
+        server
+            .state()
+            .auth_headers
+            .iter()
+            .any(|value| value == "Bearer test-token")
+    );
+    shutdown_tx.send(()).expect("proxy shutdown send");
+    let addr = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy shutdown timeout")
+        .expect("proxy task join")
+        .expect("proxy result");
+    assert_eq!(addr.port(), port);
+}

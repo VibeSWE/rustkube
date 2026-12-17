@@ -1,0 +1,26 @@
+[package]
+name = "kctl-discovery"
+description = "Tier-1 Aggregated Discovery v2, compact binary disk cache and RESTMapper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kctl-client.workspace = true
+kctl-dyndoc.workspace = true
+kctl-openapi.workspace = true
+kctl-wire.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "http1", "http2", "tokio"] }
+kctl-kubeconfig.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
