@@ -239,22 +239,36 @@ pub fn verify_task_maps(proc_task: BorrowedFd<'_>, expected: UserNsMapping) -> i
     Ok(())
 }
 
-/// Persists `m` into `<dir>/userns.map` via a sibling temp file + atomic rename.
+/// Persists `m` into `<dir>/userns.map` via a sibling temp file, `fsync`,
+/// atomic rename, and parent directory `fsync`.
 ///
 /// # Errors
-/// I/O error creating, writing or renaming the metadata file.
+/// I/O error creating, writing, syncing or renaming the metadata file.
 pub fn write_sandbox_map_file(dir: &Path, m: UserNsMapping) -> io::Result<()> {
     let tmp = dir.join(".userns.map.tmp");
     let dst = dir.join(USERNS_MAP_FILE);
-    std::fs::write(&tmp, format_id_map(m))
-        .map_err(|e| io::Error::new(e.kind(), format!("write {}: {e}", tmp.display())))?;
+    let write_res = (|| -> io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, format_id_map(m).as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        drop(std::fs::remove_file(&tmp));
+        return Err(io::Error::new(
+            e.kind(),
+            format!("write {}: {e}", tmp.display()),
+        ));
+    }
     std::fs::rename(&tmp, &dst).map_err(|e| {
         drop(std::fs::remove_file(&tmp));
         io::Error::new(
             e.kind(),
             format!("rename {} -> {}: {e}", tmp.display(), dst.display()),
         )
-    })
+    })?;
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io::Error::new(e.kind(), format!("fsync {}: {e}", dir.display())))
 }
 
 /// Reads `<dir>/userns.map`, returning `None` if absent or malformed.

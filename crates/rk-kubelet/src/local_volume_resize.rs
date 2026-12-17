@@ -140,6 +140,118 @@ fn is_block_device(_ft: std::fs::FileType) -> bool {
     false
 }
 
+/// Default upper bound on filesystem resize/probe subprocess execution
+/// (`resize2fs`, `xfs_growfs`, `blkid`).
+pub const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl SystemResizeRunner {
+    /// Runs `program` with `args`, killing and reaping it if it does not exit
+    /// within `timeout`.
+    ///
+    /// # Errors
+    /// Returns an error if spawning, waiting, or running `program` fails, or if
+    /// `timeout` elapses before the subprocess exits.
+    pub fn run_command_with_timeout(
+        program: &str,
+        args: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("run {program}: {e}"))?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let drain = |name: &str, pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::Builder::new()
+                .name(name.to_owned())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(mut r) = pipe {
+                        drop(r.read_to_end(&mut buf));
+                    }
+                    buf
+                })
+        };
+        let stdout_reader = match drain(
+            "resize-stdout",
+            stdout_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("spawn stdout reader for {program}: {e}"));
+            }
+        };
+        let stderr_reader = match drain(
+            "resize-stderr",
+            stderr_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                drop(stdout_reader.join());
+                return Err(format!("spawn stderr reader for {program}: {e}"));
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        let mut poll_delay = Duration::from_millis(1);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        drop(child.kill());
+                        drop(child.wait());
+                        // Do not block on pipe reader joins: a grandchild may still hold
+                        // inherited stdout/stderr descriptors open past the timeout.
+                        drop(stdout_reader);
+                        drop(stderr_reader);
+                        return Err(format!(
+                            "{program} timed out after {}ms",
+                            timeout.as_millis()
+                        ));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(poll_delay.min(remaining));
+                    poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    drop(stdout_reader.join());
+                    drop(stderr_reader.join());
+                    return Err(format!("wait {program}: {e}"));
+                }
+            }
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        if status.success() {
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
+        } else {
+            Err(format!(
+                "{program} failed ({status}): {}",
+                String::from_utf8_lossy(&stderr).trim()
+            ))
+        }
+    }
+}
+
 impl LocalResizeRunner for SystemResizeRunner {
     fn path_kind(&self, path: &str) -> Result<LocalPathKind, String> {
         metadata_kind(path)
@@ -157,19 +269,7 @@ impl LocalResizeRunner for SystemResizeRunner {
     }
 
     fn run_command(&self, program: &str, args: &[String]) -> Result<String, String> {
-        let output = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("run {program}: {e}"))?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(format!(
-                "{program} failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
+        Self::run_command_with_timeout(program, args, DEFAULT_COMMAND_TIMEOUT)
     }
 }
 
@@ -653,5 +753,23 @@ mod tests {
         assert!(!local_path_has_online_resize(
             "/definitely/missing/local-path"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_hung_subprocess() {
+        let start = std::time::Instant::now();
+        let err = SystemResizeRunner::run_command_with_timeout(
+            "/bin/sh",
+            &["-c".to_owned(), "sleep 10".to_owned()],
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("hung resize subprocess must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must kill hung child promptly, took {:?}",
+            start.elapsed()
+        );
     }
 }

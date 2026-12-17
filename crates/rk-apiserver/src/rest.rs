@@ -5381,10 +5381,8 @@ mod tests {
                 .any(|(k, v)| *k == "Content-Encoding" && v == "zstd")
         );
         #[allow(clippy::disallowed_methods, reason = "test fixture")]
-        assert_eq!(
-            zstd::bulk::decompress(&tiny_force_zstd.body, 4096).unwrap(),
-            vec![b'a'; 512]
-        );
+        let decoded_tiny = zstd::bulk::decompress(&tiny_force_zstd.body, 4096).unwrap();
+        assert_eq!(decoded_tiny, vec![b'a'; 512]);
     }
 
     #[test]

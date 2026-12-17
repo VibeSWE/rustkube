@@ -1032,10 +1032,8 @@ mod tests {
         assert_eq!(ca.body_bytes().as_ref(), big.as_slice());
         assert_eq!(gunzip(&ca.gzipped_bytes(), big.len()), big);
         #[allow(clippy::disallowed_methods, reason = "test fixture")]
-        assert_eq!(
-            zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap(),
-            big
-        );
+        let zout_big = zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap();
+        assert_eq!(zout_big, big);
     }
 
     #[test]
@@ -1133,10 +1131,8 @@ mod tests {
             .clone();
         assert!(zetag.ends_with("-zstd\""), "{zetag}");
         #[allow(clippy::disallowed_methods, reason = "test fixture")]
-        assert_eq!(
-            zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap(),
-            art.body().as_ref()
-        );
+        let zdecoded = zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap();
+        assert_eq!(zdecoded, art.body().as_ref());
         // Matching `-zstd` ETag returns 304; identity ETag does NOT match zstd representation.
         assert_eq!(
             serve(

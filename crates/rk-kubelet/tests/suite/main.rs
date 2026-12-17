@@ -12,6 +12,7 @@
 )]
 
 mod apparmor_adopt;
+mod async_responsiveness;
 mod harness;
 mod kill_grace;
 
