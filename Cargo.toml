@@ -379,7 +379,7 @@ rustkube-server-base = { path = "crates/rustkube-server-base" }
 rustkube-server-managed-rt = { path = "crates/rustkube-server-managed-rt" }
 rustkube-server-node-stream = { path = "crates/rustkube-server-node-stream" }
 rustkube-server-podnet = { path = "crates/rustkube-server-podnet" }
-rustkube-server-single = { path = "crates/rustkube-server-single" }
+rustkube-server-single = { path = "crates/rustkube-server-single", default-features = false }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-device-plugin = { path = "crates/rk-device-plugin" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
@@ -412,6 +412,11 @@ proptest = { version = "1.11", default-features = false, features = ["std"] }
 aes = { version = "=0.8.4", features = ["zeroize"] }
 cbc = { version = "=0.1.2", features = ["alloc", "block-padding", "zeroize"] }
 crypto_secretbox = { version = "=0.1.1", default-features = false, features = ["alloc", "salsa20"] }
+# Shipped server/agent global allocator (`rustkube-server-single`, `rustkube`):
+# eliminates glibc ptmalloc2 multi-thread arena lock contention and 5s periodic
+# `malloc_trim(0)` sweeps; `no_thp` keeps RSS purge granularity at 64 KiB on
+# memory-constrained nodes. MIT, zero runtime deps (`cc` build-dep already in graph).
+mimalloc = { version = "=0.1.52", default-features = false, features = ["no_thp"] }
 
 [workspace.lints.rust]
 # Denied workspace-wide; `cargo xtask dep-lint` enforces `UNSAFE_CODE_SRC_ALLOWLIST` so
@@ -581,6 +586,96 @@ opt-level = 3
 
 [profile.release.package.hyper]
 opt-level = 3
+
+# Hot third-party allocator, I/O, HTTP, TLS, buffer, hashing, and serialization crates.
+[profile.release.package.mimalloc]
+opt-level = 3
+
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.hashbrown]
+opt-level = 3
+
+[profile.release.package.serde]
+opt-level = 3
+
+[profile.release.package.serde_core]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.httparse]
+opt-level = 3
+
+[profile.release.package.http]
+opt-level = 3
+
+[profile.release.package.http-body]
+opt-level = 3
+
+[profile.release.package.http-body-util]
+opt-level = 3
+
+[profile.release.package.hyper-util]
+opt-level = 3
+
+[profile.release.package.mio]
+opt-level = 3
+
+[profile.release.package.tokio-rustls]
+opt-level = 3
+
+[profile.release.package.rustls-webpki]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.itoa]
+opt-level = 3
+
+[profile.release.package.zmij]
+opt-level = 3
+
+[profile.release.package.base64]
+opt-level = 3
+
+[profile.release.package.smallvec]
+opt-level = 3
+
+[profile.release.package.indexmap]
+opt-level = 3
+
+# Medium-to-large hot third-party runtime and regex crates: `opt-level = 2` gets
+# full speed optimization (inlining + vectorization) without `-O3` code-size blowup.
+[profile.release.package.tokio]
+opt-level = 2
+
+[profile.release.package.regex-automata]
+opt-level = 2
+
+# Hot Tier-0/1 internal crates outside `DESIGNATED_HOT_KERNEL_CRATES`: `opt-level = 2`
+# avoids `"z"` codegen overhead on every API request without violating `opt-level = 3`
+# hot-kernel boundary rules (`cargo xtask dep-lint`).
+[profile.release.package.rk-api-meta]
+opt-level = 2
+
+[profile.release.package.rk-raft-store]
+opt-level = 2
+
+[profile.release.package.rk-ssa]
+opt-level = 2
+
+[profile.release.package.rk-schema]
+opt-level = 2
+
+[profile.release.package.rk-apf]
+opt-level = 2
 
 # Fast gate build (`cargo build --profile gate`, binary in target/gate/; `RK_COLAB_PROFILE=gate`
 # in tools/colab-offload/rk-colab-job). For intermediate VM gates ONLY: the binary-size gate,

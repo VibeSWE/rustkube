@@ -3,6 +3,10 @@
 
 use std::process::ExitCode;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     // Resident `pidns-init` (PID 1 of `shareProcessNamespace: true` pods) runs
     // an indefinite `poll` loop: dispatch it before collecting `Vec<OsString>`

@@ -61,6 +61,7 @@ rustkube-rt.workspace = true
 # `rustkube agent`'s kubelet endpoint handlers are the embedded node's own
 # (`node_kubelet_server`: runtime streaming seam, `/metrics/resource`,
 # `/stats/summary`), not a copy.
+mimalloc = { workspace = true, optional = true }
 rustkube-server-single.workspace = true
 # The kubelet endpoint verifies its own serving chain (WebPKI, `serverAuth`,
 # node IP) against the cluster CA before installing / serving it.
@@ -79,6 +80,10 @@ tracing = { version = "0.1", default-features = false, features = ["release_max_
 zeroize = "1"
 
 [features]
+default = ["mimalloc"]
+# Use `mimalloc` as the process global allocator (default). Disable via
+# `--no-default-features` to fall back to the system allocator.
+mimalloc = ["dep:mimalloc", "rustkube-server-single/mimalloc"]
 console = ["rustkube-server-single/console"]
 # F-115: honor the `RK_TEST_EXPORT_PUBLISH_FAULT` publication fault hook of
 # `migrate export-snapshot`. Test builds only (enabled through the self
