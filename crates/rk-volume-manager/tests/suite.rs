@@ -678,7 +678,9 @@ async fn driver_registration_after_pod_admission_is_awaited() {
     let mut wc = PluginWatcherConfig::new(&reg_dir);
     wc.fallback_poll_interval = Duration::from_millis(50);
     let _w = PluginWatcher::new(wc, registry.clone()).spawn();
-    let csi = tmp.path().join("late.sock");
+    let plugins_dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let csi = plugins_dir.join("late.sock");
     let _s = d.serve(&csi).unwrap();
     let _r = MockRegistrar::csi("late.csi", &csi)
         .serve(&reg_dir.join("late-reg.sock"))
