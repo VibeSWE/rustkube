@@ -23,8 +23,9 @@
 //! `ContainerPort.containerPort` `0`, `Container.name` `""`).
 
 use rk_api_meta::schema::{
-    DefaultOp, DefaultSource, FieldDesc, INLINE, Kind, ListType, MSG_STRUCT_ATOMIC, MapType, MsgId,
-    NameRef, OMIT_EMPTY, OMIT_ZERO, PATCH_MERGE, Shape, SmpMeta, defaults_of, smp_lookup,
+    DefaultOp, DefaultSource, FieldDesc, INLINE, Kind, ListType, MSG_JSON_UNION_MASK,
+    MSG_STRUCT_ATOMIC, MapType, MsgId, NameRef, OMIT_EMPTY, OMIT_ZERO, PATCH_MERGE, Shape, SmpMeta,
+    defaults_of, smp_lookup,
 };
 
 use super::dynschema::{DynKind, DynList, NodeIdx};
@@ -252,9 +253,18 @@ fn msg_atomic(reg: &Registry, msg: MsgId) -> bool {
         .is_some_and(|s| s.flags & MSG_STRUCT_ATOMIC != 0)
 }
 
+/// Polymorphic `apiextensions/v1` JSON unions (`JSONSchemaPropsOrArray`,
+/// `JSONSchemaPropsOrBool`, `JSONSchemaPropsOrStringArray`) publish untyped
+/// OpenAPI schemas and therefore map to [`Ty::Deduced`] in `schemaconv`.
+fn msg_is_json_union(reg: &Registry, msg: MsgId) -> bool {
+    reg.schema(msg)
+        .is_some_and(|s| s.flags & MSG_JSON_UNION_MASK != 0)
+}
+
 impl Elem {
     pub(crate) fn ty(self, reg: &Registry) -> Ty {
         match self {
+            Self::Msg(m) if msg_is_json_union(reg, m) => Ty::Deduced,
             Self::Msg(m) => Ty::Struct {
                 msg: m,
                 atomic: msg_atomic(reg, m),
@@ -282,6 +292,7 @@ fn field_ty(reg: &Registry, owner: MsgId, idx: u8, f: FieldDesc) -> Ty {
     let elem = elem_of(f);
     match f.shape() {
         Shape::Value | Shape::Opt => match elem {
+            Elem::Msg(m) if msg_is_json_union(reg, m) => Ty::Deduced,
             Elem::Msg(m) => {
                 let field_atomic = meta.is_some_and(|m| m.map_type == MapType::Atomic);
                 let field_granular = meta.is_some_and(|m| m.map_type == MapType::Granular);
@@ -368,6 +379,9 @@ fn merge_key_keys(g: &'static GroupTables, m: &SmpMeta) -> Option<Keys> {
 
 /// Root type of a message.
 pub(crate) fn root(reg: &Registry, msg: MsgId) -> Ty {
+    if msg_is_json_union(reg, msg) {
+        return Ty::Deduced;
+    }
     Ty::Struct {
         msg,
         atomic: msg_atomic(reg, msg),

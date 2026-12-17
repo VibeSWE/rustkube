@@ -27,8 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_meta::schema::{
-    FieldDesc, INLINE, Kind, ListType, MSG_STRUCT_ATOMIC, MSG_STRUCT_GRANULAR, MapType, MsgId,
-    OMIT_EMPTY, OMIT_ZERO, OPTIONAL, PATCH_MERGE, PATCH_REPLACE, PATCH_RETAIN_KEYS, Shape, SmpMeta,
+    FieldDesc, INLINE, Kind, ListType, MSG_JSON_UNION_MASK, MSG_STRUCT_ATOMIC, MSG_STRUCT_GRANULAR,
+    MapType, MsgId, OMIT_EMPTY, OMIT_ZERO, OPTIONAL, PATCH_MERGE, PATCH_REPLACE, PATCH_RETAIN_KEYS,
+    Shape, SmpMeta,
 };
 use serde_json::{Map, Value, json};
 
@@ -49,6 +50,8 @@ pub const FIELDS_V1: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.FieldsV1";
 pub const RAW_EXTENSION: &str = "io.k8s.apimachinery.pkg.runtime.RawExtension";
 /// `metav1.Patch` (PATCH request bodies).
 pub const PATCH: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.Patch";
+/// `apiextensions/v1.JSON` (arbitrary JSON value; untyped schema).
+pub const JSON: &str = "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSON";
 
 /// Which OpenAPI dialect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +126,9 @@ fn special(name: &str, flavor: Flavor) -> Option<Value> {
         (PATCH, _) => json!({
             "description": "Patch is provided to give a concrete name and type to the Kubernetes PATCH request body.",
             "type": "object"
+        }),
+        (JSON, _) => json!({
+            "description": "JSON represents any valid JSON value. These types are supported: bool, int64, float64, string, []interface{}, map[string]interface{} and nil."
         }),
         _ => return None,
     })
@@ -204,10 +210,21 @@ impl<'a> Definitions<'a> {
     }
 
     fn message_schema(&mut self, id: MsgId) -> Value {
+        let dm = tables::definition_name(id).and_then(|n| meta::definition(self.meta, &n));
+        // Polymorphic apiextensions/v1 JSON union types (`JSONSchemaPropsOrArray`,
+        // `JSONSchemaPropsOrBool`, `JSONSchemaPropsOrStringArray`) have custom
+        // JSON marshaling and publish untyped schemas in upstream Kubernetes
+        // OpenAPI v2/v3 (no `type` and no Go wrapper `properties`).
+        if tables::group_of(id).is_some_and(|g| g.message_flag(id, MSG_JSON_UNION_MASK)) {
+            let mut m = Map::new();
+            if let Some(d) = dm.and_then(meta::DefMeta::description) {
+                m.insert("description".to_owned(), Value::from(d));
+            }
+            return Value::Object(m);
+        }
         let mut props = Map::new();
         let mut required = Vec::new();
         self.collect(id, &mut props, &mut required, 0);
-        let dm = tables::definition_name(id).and_then(|n| meta::definition(self.meta, &n));
         let mut m = Map::new();
         if let Some(dm) = dm {
             // Upstream's explicit list is authoritative.
@@ -300,7 +317,8 @@ impl<'a> Definitions<'a> {
             Kind::IntOrString => self.reference_named(INT_OR_STRING),
             Kind::FieldsV1 => self.reference_named(FIELDS_V1),
             Kind::RawExtension => self.reference_named(RAW_EXTENSION),
-            Kind::Any | Kind::Json => json!({ "type": "object" }),
+            Kind::Json => self.reference_named(JSON),
+            Kind::Any => json!({ "type": "object" }),
             Kind::Msg => self.reference_msg(f.msg),
         }
     }
@@ -710,6 +728,56 @@ mod tests {
                     assert!(d["description"].is_string(), "{name}");
                 }
             }
+        }
+    }
+
+    /// `apiextensions.k8s.io/v1` polymorphic JSON union types and `JSON` must
+    /// publish untyped schemas (no `"type"`, no Go wrapper `"properties"`),
+    /// matching upstream Kubernetes v1.37 so `kubectl apply` validates CRDs
+    /// using `items`, `additionalProperties`, `enum`, `default`, and
+    /// `dependencies`.
+    #[test]
+    fn apiextensions_json_unions_and_json_are_untyped_like_upstream() {
+        for flavor in [Flavor::V2, Flavor::V3] {
+            let defs = all_definitions(flavor);
+            for name in [
+                JSON,
+                "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSONSchemaPropsOrArray",
+                "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSONSchemaPropsOrBool",
+                "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSONSchemaPropsOrStringArray",
+            ] {
+                let d = &defs[name];
+                assert!(d.is_object(), "{name} missing ({flavor:?})");
+                assert!(
+                    d.get("type").is_none(),
+                    "{name} must be untyped ({flavor:?}): {d}"
+                );
+                assert!(
+                    d.get("properties").is_none(),
+                    "{name} must not expose Go wrapper fields ({flavor:?}): {d}"
+                );
+                assert!(
+                    d["description"].is_string(),
+                    "{name} must carry description ({flavor:?}): {d}"
+                );
+            }
+            let props = &defs["io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1.JSONSchemaProps"]
+                ["properties"];
+            let prefix = flavor.ref_prefix();
+            assert_eq!(
+                props["enum"]["items"]["$ref"],
+                json!(format!("{prefix}{JSON}")),
+                "JSONSchemaProps.enum.items ({flavor:?})"
+            );
+            let default_ref = match flavor {
+                Flavor::V2 => &props["default"]["$ref"],
+                Flavor::V3 => &props["default"]["allOf"][0]["$ref"],
+            };
+            assert_eq!(
+                default_ref,
+                &json!(format!("{prefix}{JSON}")),
+                "JSONSchemaProps.default ({flavor:?})"
+            );
         }
     }
 }
