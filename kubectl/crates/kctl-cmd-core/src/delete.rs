@@ -59,6 +59,8 @@ pub struct DeleteArgs {
     pub wait: bool,
     /// Output format override (`-o`/`--output`).
     pub output: Option<String>,
+    /// Raw API path and query string (`--raw /api/v1/...`); bypasses resource rendering.
+    pub raw: Option<String>,
 }
 
 impl Default for DeleteArgs {
@@ -83,6 +85,7 @@ impl Default for DeleteArgs {
             timeout: None,
             wait: true,
             output: None,
+            raw: None,
         }
     }
 }
@@ -130,6 +133,19 @@ pub async fn run_delete(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    if let Some(raw) = args.raw.as_deref() {
+        if !raw.starts_with('/') {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("--raw path must start with `/`: `{raw}`"),
+            ));
+        }
+        let response = client.delete_raw(raw).await?;
+        out.write_all(response.body()).map_err(|error| {
+            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+        })?;
+        return Ok(());
+    }
     let output_format = match args.output.as_deref() {
         Some(raw) => Some(OutputFormat::parse(raw)?),
         None => None,

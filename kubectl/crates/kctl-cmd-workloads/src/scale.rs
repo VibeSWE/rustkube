@@ -16,7 +16,8 @@ use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_json_bytes, get_json, j_doc, object_namespace, singular, usage_error, write_line,
+    J, doc_json_bytes, get_json, j_doc, object_namespace, singular, stamp_last_applied,
+    usage_error, write_line,
 };
 
 /// Arguments for the `scale` command.
@@ -141,6 +142,42 @@ pub struct AutoscaleArgs {
     pub namespace: Option<String>,
     /// Optional generated HorizontalPodAutoscaler name override.
     pub hpa_name: Option<String>,
+    /// Optional manifest file (`-f`/`--filename`) targeting objects to autoscale.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest files targeting objects to autoscale.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recurse into directories supplied via filenames.
+    pub filename_recursive: bool,
+    /// Stamp `kubectl.kubernetes.io/last-applied-configuration` on the created HPA.
+    pub save_config: bool,
+}
+
+async fn resolve_manifest_targets(
+    ctx: &CommandContext,
+    filename: Option<&std::path::Path>,
+    extra_filenames: &[PathBuf],
+    filename_recursive: bool,
+    namespace_override: Option<&str>,
+) -> Result<Vec<ScaleTarget>, CmdError> {
+    let docs = collect_all_source_docs(filename, extra_filenames, filename_recursive, None, None)?;
+    let mut targets = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        let resource = resolve_doc_resource_async(ctx, doc).await?;
+        let name = require_doc_name(doc)?;
+        let namespace = namespace_for(
+            &resource,
+            namespace_override,
+            false,
+            ctx.default_namespace(),
+            doc_namespace(doc),
+        );
+        targets.push(ScaleTarget {
+            resource,
+            namespace,
+            name,
+        });
+    }
+    Ok(targets)
 }
 
 async fn resolve_scale_targets(
@@ -149,31 +186,14 @@ async fn resolve_scale_targets(
 ) -> Result<Vec<ScaleTarget>, CmdError> {
     let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
     if has_sources {
-        let docs = collect_all_source_docs(
+        return resolve_manifest_targets(
+            ctx,
             args.filename.as_deref(),
             &args.extra_filenames,
             args.filename_recursive,
-            None,
-            None,
-        )?;
-        let mut targets = Vec::with_capacity(docs.len());
-        for doc in &docs {
-            let resource = resolve_doc_resource_async(ctx, doc).await?;
-            let name = require_doc_name(doc)?;
-            let namespace = namespace_for(
-                &resource,
-                args.namespace.as_deref(),
-                false,
-                ctx.default_namespace(),
-                doc_namespace(doc),
-            );
-            targets.push(ScaleTarget {
-                resource,
-                namespace,
-                name,
-            });
-        }
-        return Ok(targets);
+            args.namespace.as_deref(),
+        )
+        .await;
     }
     if args.resource.is_empty() || args.name.is_empty() {
         return Err(usage_error(
@@ -298,7 +318,8 @@ pub async fn run_autoscale(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    if args.resource.is_empty() || args.name.is_empty() {
+    let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if !has_sources && (args.resource.trim().is_empty() || args.name.trim().is_empty()) {
         return Err(usage_error(
             "autoscale requires a resource type and object name",
         ));
@@ -313,80 +334,95 @@ pub async fn run_autoscale(
             return Err(usage_error("cpu-percent must be a positive integer"));
         }
     }
-    let target = ctx.resolve_resource(&args.resource).await?;
-    let namespace = object_namespace(ctx, &target, args.namespace.as_deref());
-    let mut metadata = vec![(
-        "name".to_owned(),
-        J::s(
-            args.hpa_name
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .unwrap_or(&args.name),
-        ),
-    )];
-    if let Some(ns) = namespace.as_deref() {
-        metadata.push(("namespace".to_owned(), J::s(ns)));
-    }
-    let scale_target = J::obj(vec![
-        ("apiVersion", J::s(target.api_version())),
-        ("kind", J::s(target.kind.as_str())),
-        ("name", J::s(args.name.as_str())),
-    ]);
-    let mut spec_pairs = vec![
-        ("scaleTargetRef", scale_target),
-        ("minReplicas", J::Int(args.min)),
-        ("maxReplicas", J::Int(args.max)),
-    ];
-    if let Some(percent) = args.cpu_percent {
-        let metric = J::obj(vec![
-            ("type", J::s("Resource")),
-            (
-                "resource",
-                J::obj(vec![
-                    ("name", J::s("cpu")),
-                    (
-                        "target",
-                        J::obj(vec![
-                            ("type", J::s("Utilization")),
-                            ("averageUtilization", J::Int(percent)),
-                        ]),
-                    ),
-                ]),
-            ),
-        ]);
-        spec_pairs.push(("metrics", J::arr(vec![metric])));
-    }
-    let object = J::obj(vec![
-        ("apiVersion", J::s("autoscaling/v2")),
-        ("kind", J::s("HorizontalPodAutoscaler")),
-        ("metadata", J::obj_s(metadata)),
-        ("spec", J::obj(spec_pairs)),
-    ]);
-    let doc = j_doc(&object)?;
-    let body = doc_json_bytes(&doc)?;
-    let hpa_name = args
-        .hpa_name
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&args.name);
-    let gvr = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
-    client
-        .create(
-            &gvr,
-            namespace.as_deref(),
-            &body,
-            &CreateOptions {
-                accept: Some(MIME_JSON.to_owned()),
-                ..CreateOptions::default()
-            },
+    let targets = if has_sources {
+        resolve_manifest_targets(
+            ctx,
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            args.namespace.as_deref(),
         )
-        .await?;
-    let resource = match ctx.resolve_resource("horizontalpodautoscaler").await {
-        Ok(resource) => Some(resource),
-        Err(_) => ctx.resolve_resource("hpa").await.ok(),
+        .await?
+    } else {
+        let resource = ctx.resolve_resource(&args.resource).await?;
+        let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
+        vec![ScaleTarget {
+            resource,
+            namespace,
+            name: args.name.clone(),
+        }]
     };
-    let singular_name = resource
-        .as_ref()
-        .map_or("horizontalpodautoscaler", |value| singular(value));
-    write_line(out, &format!("{singular_name}/{hpa_name} autoscaled"))
+    let min_replicas = if args.min <= 0 { 1 } else { args.min };
+    for target in &targets {
+        let hpa_name = args
+            .hpa_name
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&target.name);
+        let mut metadata = vec![("name".to_owned(), J::s(hpa_name))];
+        if let Some(ns) = target.namespace.as_deref() {
+            metadata.push(("namespace".to_owned(), J::s(ns)));
+        }
+        let scale_target = J::obj(vec![
+            ("apiVersion", J::s(target.resource.api_version())),
+            ("kind", J::s(target.resource.kind.as_str())),
+            ("name", J::s(target.name.as_str())),
+        ]);
+        let mut spec_pairs = vec![
+            ("scaleTargetRef", scale_target),
+            ("minReplicas", J::Int(min_replicas)),
+            ("maxReplicas", J::Int(args.max)),
+        ];
+        if let Some(percent) = args.cpu_percent {
+            let metric = J::obj(vec![
+                ("type", J::s("Resource")),
+                (
+                    "resource",
+                    J::obj(vec![
+                        ("name", J::s("cpu")),
+                        (
+                            "target",
+                            J::obj(vec![
+                                ("type", J::s("Utilization")),
+                                ("averageUtilization", J::Int(percent)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]);
+            spec_pairs.push(("metrics", J::arr(vec![metric])));
+        }
+        let object = J::obj(vec![
+            ("apiVersion", J::s("autoscaling/v2")),
+            ("kind", J::s("HorizontalPodAutoscaler")),
+            ("metadata", J::obj_s(metadata)),
+            ("spec", J::obj(spec_pairs)),
+        ]);
+        let mut doc = j_doc(&object)?;
+        if args.save_config {
+            doc = stamp_last_applied(&doc, false)?;
+        }
+        let body = doc_json_bytes(&doc)?;
+        let gvr = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
+        client
+            .create(
+                &gvr,
+                target.namespace.as_deref(),
+                &body,
+                &CreateOptions {
+                    accept: Some(MIME_JSON.to_owned()),
+                    ..CreateOptions::default()
+                },
+            )
+            .await?;
+        let resource = match ctx.resolve_resource("horizontalpodautoscaler").await {
+            Ok(resource) => Some(resource),
+            Err(_) => ctx.resolve_resource("hpa").await.ok(),
+        };
+        let singular_name = resource
+            .as_ref()
+            .map_or("horizontalpodautoscaler", |value| singular(value));
+        write_line(out, &format!("{singular_name}/{hpa_name} autoscaled"))?;
+    }
+    Ok(())
 }

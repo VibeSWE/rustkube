@@ -74,6 +74,41 @@ fn matching_brace_end(text: &str) -> Option<usize> {
     None
 }
 
+/// Splits an unbraced jsonpath condition on its first top-level `=`.
+fn split_unbraced_jsonpath(text: &str) -> (&str, &str) {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '[' | '(' | '{' => depth = depth.saturating_add(1),
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
+                let expr = text.get(..index).unwrap_or("");
+                let expected = text.get(index + 1..).unwrap_or("");
+                return (expr, expected);
+            }
+            _ => {}
+        }
+    }
+    (text, "")
+}
+
 impl WaitCondition {
     /// Parses a `--for=<condition>` specification.
     ///
@@ -105,7 +140,7 @@ impl WaitCondition {
         }
         if let Some(rest) = text.strip_prefix("jsonpath=") {
             let trimmed = rest.trim();
-            let (expr, expected) = if trimmed.starts_with('{') {
+            let (expr, expected): (String, &str) = if trimmed.starts_with('{') {
                 let Some(end) = matching_brace_end(trimmed) else {
                     return Err(err_cold(
                         CmdErrorKind::Usage,
@@ -125,21 +160,32 @@ impl WaitCondition {
                     ));
                 };
                 let after = after.trim_start();
-                if after.is_empty() {
-                    (expr, None)
+                let expected = if after.is_empty() {
+                    ""
                 } else if let Some(expected) = after.strip_prefix('=') {
-                    (expr, Some(expected))
+                    expected
                 } else {
                     return Err(err_cold(
                         CmdErrorKind::Usage,
                         "jsonpath wait condition expected `=<value>` after the expression",
                     ));
-                }
+                };
+                (expr.to_owned(), expected)
             } else {
-                match trimmed.split_once('=') {
-                    Some((expr, expected)) => (expr.trim(), Some(expected)),
-                    None => (trimmed, None),
+                let (expr, expected) = split_unbraced_jsonpath(trimmed);
+                let expr = expr.trim();
+                if expr.is_empty() {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        "jsonpath wait condition requires an expression",
+                    ));
                 }
+                let expr = if expr.starts_with('.') || expr.starts_with('$') {
+                    expr.to_owned()
+                } else {
+                    format!(".{expr}")
+                };
+                (format!("{{{expr}}}"), expected)
             };
             if expr.trim().is_empty() {
                 return Err(err_cold(
@@ -148,8 +194,8 @@ impl WaitCondition {
                 ));
             }
             return Ok(Self::JsonPath {
-                expr: expr.trim().to_owned(),
-                expected: expected.unwrap_or_default().to_owned(),
+                expr,
+                expected: expected.to_owned(),
             });
         }
         Err(err_cold(
@@ -379,13 +425,7 @@ pub async fn run_wait(
         if all_ready {
             for target in &targets {
                 let resource = qualified_singular_name(&target.resource);
-                let status = match &condition {
-                    WaitCondition::Condition { .. }
-                    | WaitCondition::JsonPath { .. }
-                    | WaitCondition::Delete => "condition met",
-                    WaitCondition::Create => "created",
-                };
-                write_status_line(out, &format!("{resource}/{} {status}", target.name))?;
+                write_status_line(out, &format!("{resource}/{} condition met", target.name))?;
             }
             return Ok(());
         }

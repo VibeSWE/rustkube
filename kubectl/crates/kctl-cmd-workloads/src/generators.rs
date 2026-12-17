@@ -1,6 +1,6 @@
 //! `set`, `expose`, and `run` generator commands.
 
-use kctl_client::{CreateOptions, PatchType};
+use kctl_client::{CreateOptions, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::DryRunMode;
@@ -8,7 +8,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, field_str, get_json, j_doc, node_j, object_namespace,
-    patch_object, path_node, singular, stamp_last_applied, usage_error, write_line,
+    patch_object, path_node, path_str, singular, stamp_last_applied, usage_error, write_line,
 };
 
 /// Action performed by `set`.
@@ -63,6 +63,8 @@ pub struct SetArgs {
     pub containers: Vec<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Apply the action to every object of the resource in scope (`--all`).
+    pub all: bool,
 }
 
 /// Arguments for `expose`.
@@ -228,14 +230,64 @@ pub async fn run_set(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    if args.resource.is_empty() || args.name.is_empty() {
+    if args.resource.trim().is_empty() {
         return Err(usage_error("set requires a resource type and object name"));
     }
+    if args.action.is_none() {
+        return Err(usage_error("set requires an action"));
+    }
+    let resource = ctx.resolve_resource(&args.resource).await?;
+    let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
+    if args.all && args.name.trim().is_empty() {
+        let options = ListOptions {
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        let docs = client
+            .list_all_pages(&resource.gvr(), namespace.as_deref(), &options)
+            .await?;
+        let mut names: Vec<String> = docs
+            .iter()
+            .filter_map(|doc| path_str(doc, &["metadata", "name"]).map(str::to_owned))
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        for name in names {
+            let target_args = SetArgs {
+                name,
+                ..args.clone()
+            };
+            run_set_one(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                &target_args,
+                out,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    if args.name.trim().is_empty() {
+        return Err(usage_error("set requires a resource type and object name"));
+    }
+    run_set_one(ctx, client, &resource, namespace.as_deref(), args, out).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_set_one(
+    ctx: &CommandContext,
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    args: &SetArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
     let Some(action) = args.action.as_ref() else {
         return Err(usage_error("set requires an action"));
     };
-    let resource = ctx.resolve_resource(&args.resource).await?;
-    let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
     let gvr = resource.gvr();
     let verb;
     let mut patch_type = PatchType::StrategicMerge;
@@ -271,8 +323,7 @@ pub async fn run_set(
                     let names = match &live_containers {
                         Some(names) => names.clone(),
                         None => {
-                            let live =
-                                get_json(client, &gvr, namespace.as_deref(), &args.name).await?;
+                            let live = get_json(client, &gvr, namespace, &args.name).await?;
                             let names: Vec<String> = collect_containers(&live, &path)
                                 .into_iter()
                                 .map(|(name, _)| name)
@@ -332,7 +383,7 @@ pub async fn run_set(
                 }
                 env_patch.push(J::obj(vec![("name", J::s(key)), ("value", J::s(value))]));
             }
-            let live = get_json(client, &gvr, namespace.as_deref(), &args.name).await?;
+            let live = get_json(client, &gvr, namespace, &args.name).await?;
             let all = collect_containers(&live, &path);
             let names = selected_container_names(&all, &args.containers);
             if names.is_empty() {
@@ -379,7 +430,7 @@ pub async fn run_set(
                     resource.kind
                 ))
             })?;
-            let live = get_json(client, &gvr, namespace.as_deref(), &args.name).await?;
+            let live = get_json(client, &gvr, namespace, &args.name).await?;
             let all = collect_containers(&live, &path);
             let names = selected_container_names(&all, &args.containers);
             if names.is_empty() {
@@ -458,7 +509,7 @@ pub async fn run_set(
             let mut merged = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
             if args.dry_run != DryRunMode::Client {
-                let live = get_json(client, &gvr, namespace.as_deref(), &args.name).await?;
+                let live = get_json(client, &gvr, namespace, &args.name).await?;
                 if let Some(existing_node) = live.get_field(live.root(), "subjects") {
                     for item in array_nodes(&live, existing_node) {
                         let key = (
@@ -536,7 +587,7 @@ pub async fn run_set(
         patch_object(
             client,
             &gvr,
-            namespace.as_deref(),
+            namespace,
             &args.name,
             &patch,
             patch_type,
@@ -548,7 +599,7 @@ pub async fn run_set(
         out,
         &format!(
             "{}/{} {verb}{}",
-            singular(&resource),
+            singular(resource),
             args.name,
             args.dry_run.status_suffix()
         ),

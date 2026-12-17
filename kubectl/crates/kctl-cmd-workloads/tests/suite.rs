@@ -1354,10 +1354,30 @@ async fn rollout_status_restart_pause_resume_history_and_undo() {
     .await
     .expect("rollout history");
     let text = String::from_utf8(out).expect("utf8");
-    assert!(text.contains("REVISION"), "{text}");
-    assert!(text.contains("CHANGE-CAUSE"), "{text}");
-    assert!(text.contains("initial"), "{text}");
-    assert!(text.contains("update image"), "{text}");
+    assert!(text.contains("REVISION  CHANGE-CAUSE\n"), "{text}");
+    assert!(text.contains("\n1         initial\n"), "{text}");
+    assert!(text.contains("\n2         update image\n"), "{text}");
+
+    let mut missing = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            to_revision: Some(99),
+            ..RolloutArgs::default()
+        },
+        &mut missing,
+    )
+    .await
+    .expect_err("missing undo revision");
+    assert!(
+        error
+            .to_string()
+            .contains("unable to find specified revision 99"),
+        "{error}"
+    );
 
     let mut out = Vec::new();
     run_rollout(
@@ -1379,6 +1399,13 @@ async fn rollout_status_restart_pause_resume_history_and_undo() {
     let array = dep.array(containers).unwrap();
     let first = array[0];
     assert_eq!(jstr_pod(&dep, first, "image"), Some("nginx:1.24"));
+    assert_eq!(
+        jstr(
+            &dep,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        ),
+        Some("initial")
+    );
 }
 
 fn jstr_pod<'a>(doc: &'a DynDoc, node: NodeId, key: &str) -> Option<&'a str> {
@@ -1429,6 +1456,7 @@ async fn scale_and_autoscale() {
             cpu_percent: Some(80),
             namespace: None,
             hpa_name: None,
+            ..AutoscaleArgs::default()
         },
         &mut out,
     )
@@ -3590,4 +3618,282 @@ async fn set_subject_dry_run_client_and_server() {
     assert_eq!(items.len(), 2);
     assert_eq!(jstr_pod(&rb, items[0], "name"), Some("alice"));
     assert_eq!(jstr_pod(&rb, items[1], "name"), Some("bob"));
+}
+
+#[tokio::test]
+async fn autoscale_from_filename_stamps_last_applied_configuration() {
+    let (_server, mock, ctx) = harness().await;
+    let manifest = temp_path("frontend-controller.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: frontend\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: frontend\n  template:\n    metadata:\n      labels:\n        app: frontend\n    spec:\n      containers:\n      - name: frontend\n        image: gcr.io/google-samples/hello-app:1.0\n",
+    )
+    .expect("write autoscale manifest");
+    let mut out = Vec::new();
+    run_autoscale(
+        &ctx,
+        &AutoscaleArgs {
+            max: 2,
+            filename: Some(manifest.clone()),
+            save_config: true,
+            ..AutoscaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("autoscale from filename");
+    fs::remove_file(&manifest).expect("remove manifest");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("horizontalpodautoscaler/frontend autoscaled"),
+        "{text}"
+    );
+    let hpa = mock.stored_doc(
+        "autoscaling",
+        "horizontalpodautoscalers",
+        Some("default"),
+        "frontend",
+    );
+    assert_eq!(jstr(&hpa, &["apiVersion"]), Some("autoscaling/v2"));
+    assert_eq!(jstr(&hpa, &["kind"]), Some("HorizontalPodAutoscaler"));
+    assert_eq!(jint(&hpa, &["spec", "minReplicas"]), Some(1));
+    assert_eq!(jint(&hpa, &["spec", "maxReplicas"]), Some(2));
+    assert_eq!(
+        jstr(&hpa, &["spec", "scaleTargetRef", "name"]),
+        Some("frontend")
+    );
+    let annotation = jstr(
+        &hpa,
+        &[
+            "metadata",
+            "annotations",
+            "kubectl.kubernetes.io/last-applied-configuration",
+        ],
+    )
+    .expect("last-applied-configuration annotation");
+    let applied = parse_json(annotation.as_bytes(), ParseLimits::default())
+        .expect("parse last-applied-configuration");
+    assert_eq!(jstr(&applied, &["kind"]), Some("HorizontalPodAutoscaler"));
+    assert_eq!(jstr(&applied, &["metadata", "name"]), Some("frontend"));
+    assert_eq!(jint(&applied, &["spec", "maxReplicas"]), Some(2));
+}
+
+#[tokio::test]
+async fn set_subject_all_updates_multiple_objects_and_preserves_subjects() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"rb-a","namespace":"default"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"alice"}]}"#,
+    );
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"rb-b","namespace":"default"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"carol"}]}"#,
+    );
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Subject {
+                subjects: vec!["user=test-all-user".to_owned()],
+            }),
+            resource: "rolebinding".to_owned(),
+            all: true,
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set subject --all rolebindings");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("rolebinding/rb-a subject updated"), "{text}");
+    assert!(text.contains("rolebinding/rb-b subject updated"), "{text}");
+    for (name, existing) in [("rb-a", "alice"), ("rb-b", "carol")] {
+        let rb = mock.stored_doc(
+            "rbac.authorization.k8s.io",
+            "rolebindings",
+            Some("default"),
+            name,
+        );
+        let subjects = jnode(&rb, &["subjects"]).unwrap();
+        let names: Vec<&str> = rb
+            .array(subjects)
+            .unwrap()
+            .iter()
+            .map(|&node| jstr_pod(&rb, node, "name").unwrap())
+            .collect();
+        assert_eq!(names, vec![existing, "test-all-user"]);
+    }
+
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "clusterrolebindings",
+        None,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"crb-a"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"dave"}]}"#,
+    );
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "clusterrolebindings",
+        None,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"crb-b"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"erin"}]}"#,
+    );
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Subject {
+                subjects: vec!["user=test-all-user".to_owned()],
+            }),
+            resource: "clusterrolebinding".to_owned(),
+            all: true,
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set subject --all clusterrolebindings");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("clusterrolebinding/crb-a subject updated"),
+        "{text}"
+    );
+    assert!(
+        text.contains("clusterrolebinding/crb-b subject updated"),
+        "{text}"
+    );
+    for (name, existing) in [("crb-a", "dave"), ("crb-b", "erin")] {
+        let crb = mock.stored_doc(
+            "rbac.authorization.k8s.io",
+            "clusterrolebindings",
+            None,
+            name,
+        );
+        let subjects = jnode(&crb, &["subjects"]).unwrap();
+        let names: Vec<&str> = crb
+            .array(subjects)
+            .unwrap()
+            .iter()
+            .map(|&node| jstr_pod(&crb, node, "name").unwrap())
+            .collect();
+        assert_eq!(names, vec![existing, "test-all-user"]);
+    }
+}
+
+#[tokio::test]
+async fn describe_chunk_size_and_show_events_control_list_requests() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","namespace":"default","uid":"pod-1"},"spec":{"containers":[{"name":"web","image":"nginx"}]},"status":{"phase":"Running"}}"#,
+    );
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"demo.1","namespace":"default"},"involvedObject":{"kind":"Pod","name":"demo","uid":"pod-1"},"type":"Normal","reason":"Scheduled","message":"assigned to node1","lastTimestamp":"2026-12-17T09:00:00Z","source":{"component":"default-scheduler"}}"#,
+    );
+
+    let mut out = Vec::new();
+    let before = server.requests().len();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["pod/demo".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe default");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("Events:"), "{text}");
+    assert!(text.contains("Scheduled"), "{text}");
+    let after = server.requests();
+    let event_requests: Vec<String> = after[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .filter(|uri| uri.contains("/events"))
+        .collect();
+    assert!(!event_requests.is_empty());
+    assert!(
+        event_requests.iter().any(|uri| uri.contains("limit=500")),
+        "{event_requests:?}"
+    );
+
+    let mut out = Vec::new();
+    let before = server.requests().len();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["pod/demo".to_owned()],
+            chunk_size: Some(42),
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe custom chunk size");
+    let after = server.requests();
+    let event_requests: Vec<String> = after[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .filter(|uri| uri.contains("/events"))
+        .collect();
+    assert!(
+        event_requests.iter().any(|uri| uri.contains("limit=42")),
+        "{event_requests:?}"
+    );
+
+    let mut out = Vec::new();
+    let before = server.requests().len();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["pod/demo".to_owned()],
+            show_events: false,
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe without events");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(!text.contains("Events:"), "{text}");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| !percent_decode(&request.uri).contains("/events")),
+        "show-events=false must not fetch events"
+    );
+
+    let mut out = Vec::new();
+    let before = server.requests().len();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["pod/demo".to_owned()],
+            chunk_size: Some(0),
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe unlimited chunk size");
+    let after = server.requests();
+    let event_requests: Vec<String> = after[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .filter(|uri| uri.contains("/events"))
+        .collect();
+    assert!(!event_requests.is_empty());
+    assert!(
+        event_requests.iter().all(|uri| !uri.contains("limit=")),
+        "{event_requests:?}"
+    );
 }

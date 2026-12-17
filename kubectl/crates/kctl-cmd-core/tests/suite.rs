@@ -4341,6 +4341,16 @@ async fn wait_prints_status_lines_create_delete_and_filtered_jsonpath() {
         }
     );
     assert_eq!(
+        WaitCondition::parse(
+            r#"jsonpath=spec.template.spec.containers[?(@.name=="busybox")].image=busybox"#
+        )
+        .expect("parse unbraced filtered jsonpath"),
+        WaitCondition::JsonPath {
+            expr: r#"{.spec.template.spec.containers[?(@.name=="busybox")].image}"#.to_owned(),
+            expected: "busybox".to_owned(),
+        }
+    );
+    assert_eq!(
         WaitCondition::parse(r#"jsonpath={.status.phase}"#).expect("parse non-empty jsonpath"),
         WaitCondition::JsonPath {
             expr: "{.status.phase}".to_owned(),
@@ -4428,7 +4438,7 @@ async fn wait_prints_status_lines_create_delete_and_filtered_jsonpath() {
     )
     .await
     .expect("wait create");
-    assert_eq!(text_of(&create_out), "pod/web created\n");
+    assert_eq!(text_of(&create_out), "pod/web condition met\n");
     let create_gets = env
         .server
         .request_log()
@@ -5392,6 +5402,59 @@ async fn delete_cluster_scoped_resource_prints_qualified_name() {
 }
 
 #[tokio::test]
+async fn delete_raw_writes_response_body_verbatim_and_hits_exact_path() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "tester-update-cm",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"tester-update-cm","namespace":"default"},"data":{"key1":"config1"}}"#,
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            raw: Some("/api/v1/namespaces/default/configmaps/tester-update-cm".to_owned()),
+            ..DeleteArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("delete --raw");
+    assert_eq!(
+        text_of(&out),
+        r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Success","details":{"name":"tester-update-cm","kind":"configmaps"}}"#
+    );
+    assert!(
+        env.server
+            .stored_json("configmaps", "tester-update-cm")
+            .is_none()
+    );
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "DELETE" && target == "/api/v1/namespaces/default/configmaps/tester-update-cm"
+        }),
+        "missing delete --raw request: {log:?}"
+    );
+
+    let bad_raw = run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            raw: Some("api/v1/namespaces/default/configmaps/tester-update-cm".to_owned()),
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("raw path without leading slash");
+    assert_eq!(bad_raw.kind(), CmdErrorKind::Usage);
+}
+
+#[tokio::test]
 async fn create_and_replace_raw_forward_body_and_verbatim_response() {
     let env = setup_env().await;
     let tmp = TempDir::new("raw");
@@ -5695,7 +5758,7 @@ async fn wait_unbraced_jsonpath_parses_and_missing_fields_keep_polling() {
     assert_eq!(
         WaitCondition::parse("jsonpath=.status.readyReplicas=1").expect("parse readyReplicas"),
         WaitCondition::JsonPath {
-            expr: ".status.readyReplicas".to_owned(),
+            expr: "{.status.readyReplicas}".to_owned(),
             expected: "1".to_owned(),
         }
     );
@@ -5703,11 +5766,11 @@ async fn wait_unbraced_jsonpath_parses_and_missing_fields_keep_polling() {
         WaitCondition::parse("jsonpath=.status.unavailableReplicas=1")
             .expect("parse unavailableReplicas"),
         WaitCondition::JsonPath {
-            expr: ".status.unavailableReplicas".to_owned(),
+            expr: "{.status.unavailableReplicas}".to_owned(),
             expected: "1".to_owned(),
         }
     );
-    let compiled = kctl_query::JsonPath::compile(".status.readyReplicas").expect("compile path");
+    let compiled = kctl_query::JsonPath::compile("{.status.readyReplicas}").expect("compile path");
     let doc = parse_json(
         br#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"ready"},"status":{"readyReplicas":1}}"#,
         ParseLimits::default(),

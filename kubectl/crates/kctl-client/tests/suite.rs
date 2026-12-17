@@ -1533,6 +1533,43 @@ async fn raw_post_and_put_send_json_body_and_return_verbatim_bytes() {
 }
 
 #[tokio::test]
+async fn raw_delete_returns_verbatim_bytes_and_hits_exact_path() {
+    let server = TestServer::start(|req| {
+        if req.method == Method::DELETE
+            && req.uri == "/api/v1/namespaces/default/configmaps/tester-update-cm"
+        {
+            return MockResponse::raw(200, "raw-delete-response-bytes");
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let client = test_client(&server.base_url);
+
+    let deleted = client
+        .delete_raw("/api/v1/namespaces/default/configmaps/tester-update-cm")
+        .await
+        .expect("delete_raw");
+    assert_eq!(deleted.status_code(), 200);
+    assert_eq!(deleted.body(), b"raw-delete-response-bytes");
+    let delete_request = server
+        .requests_matching(
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/tester-update-cm",
+        )
+        .into_iter()
+        .next()
+        .expect("delete request");
+    assert_eq!(delete_request.header("accept"), Some("*/*"));
+    assert!(delete_request.body.is_empty());
+
+    let invalid = client
+        .delete_raw("api/v1/namespaces/default/configmaps/tester-update-cm")
+        .await
+        .expect_err("invalid raw delete path");
+    assert_eq!(invalid.kind(), ClientErrorKind::InvalidUrl);
+}
+
+#[tokio::test]
 async fn invalid_configuration_errors_do_not_leak_secrets() {
     let config = test_config("ftp://invalid.example");
     let err =

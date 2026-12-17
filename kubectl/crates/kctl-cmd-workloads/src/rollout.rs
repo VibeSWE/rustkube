@@ -12,7 +12,7 @@ use kctl_wire::MIME_JSON;
 use crate::util::{
     J, field, field_i64, field_str, get_json, j_doc, map_pairs, node_j, now_rfc3339,
     object_namespace, patch_object, path_node, path_str, singular, usage_error, write_line,
-    write_table,
+    write_text,
 };
 
 /// Revision annotation set on Deployment ReplicaSets.
@@ -204,7 +204,7 @@ async fn run_rollout_one(
                 out,
                 &format!("{}/{}", qualified_resource_name(resource), name),
             )?;
-            write_table(out, &["REVISION", "CHANGE-CAUSE"], &rows, 0)
+            write_history_table(out, &rows)
         }
         RolloutAction::Undo => {
             undo_rollout(ctx, client, resource, namespace, args).await?;
@@ -219,6 +219,34 @@ async fn run_rollout_one(
             )
         }
     }
+}
+
+fn write_history_table(
+    out: &mut impl std::io::Write,
+    rows: &[Vec<String>],
+) -> Result<(), CmdError> {
+    let max_revision_width = rows
+        .iter()
+        .filter_map(|row| row.first())
+        .map(|revision| revision.chars().count())
+        .max()
+        .unwrap_or(0);
+    let revision_width = max_revision_width.max(8) + 2;
+    let mut text = history_row("REVISION", "CHANGE-CAUSE", revision_width);
+    for row in rows {
+        let revision = row.first().map_or("", String::as_str);
+        let cause = row.get(1).map_or("", String::as_str);
+        text.push_str(&history_row(revision, cause, revision_width));
+    }
+    write_text(out, &text)
+}
+
+fn history_row(revision: &str, cause: &str, revision_width: usize) -> String {
+    let padding = revision_width.saturating_sub(revision.chars().count());
+    let mut line = format!("{revision}{}{cause}", " ".repeat(padding));
+    line.truncate(line.trim_end().len());
+    line.push('\n');
+    line
 }
 
 async fn wait_for_rollout(
@@ -607,7 +635,7 @@ async fn undo_rollout(
     }
     let Some(entry) = entries.iter().find(|entry| entry.revision == target) else {
         return Err(usage_error(format!(
-            "unable to find rollout revision {target}"
+            "unable to find specified revision {target}"
         )));
     };
     let Some(template) = entry.template.clone() else {
@@ -615,10 +643,20 @@ async fn undo_rollout(
             "revision {target} does not contain a pod template"
         )));
     };
-    let patch = j_doc(&J::obj(vec![(
-        "spec",
-        J::obj(vec![("template", template)]),
-    )]))?;
+    let mut patch_pairs = vec![("spec".to_owned(), J::obj(vec![("template", template)]))];
+    if target != current && !entry.change_cause.is_empty() && entry.change_cause != "<none>" {
+        patch_pairs.push((
+            "metadata".to_owned(),
+            J::obj(vec![(
+                "annotations",
+                J::obj(vec![(
+                    CHANGE_CAUSE_ANNOTATION,
+                    J::s(entry.change_cause.clone()),
+                )]),
+            )]),
+        ));
+    }
+    let patch = j_doc(&J::Object(patch_pairs))?;
     if args.dry_run == DryRunMode::Client {
         return Ok(());
     }

@@ -14,6 +14,12 @@ enum MatchKind {
     ShortName,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GroupMatch {
+    Exact,
+    Prefix,
+}
+
 struct ParsedToken<'a> {
     name: &'a str,
     version: Option<&'a str>,
@@ -151,6 +157,22 @@ impl RestMapper {
             }
             return Ok((first, warnings));
         }
+        if parsed
+            .group
+            .as_deref()
+            .is_some_and(|group| !group.is_empty())
+        {
+            for kind in [
+                MatchKind::Resource,
+                MatchKind::Singular,
+                MatchKind::Kind,
+                MatchKind::ShortName,
+            ] {
+                if let Some(resource) = self.find_prefix_matching(&parsed, kind) {
+                    return Ok((resource, Vec::new()));
+                }
+            }
+        }
         Err(err_cold(
             DiscoveryErrorKind::UnknownResource,
             format!("the server doesn't have a resource type \"{trimmed}\""),
@@ -163,7 +185,7 @@ impl RestMapper {
             let Some(resource) = self.resources.get(index) else {
                 continue;
             };
-            if !token_matches(resource, token, MatchKind::ShortName) {
+            if !token_matches(resource, token, MatchKind::ShortName, GroupMatch::Exact) {
                 continue;
             }
             if let Some(position) = candidates.iter().position(|existing| {
@@ -196,7 +218,24 @@ impl RestMapper {
             let Some(resource) = self.resources.get(index) else {
                 continue;
             };
-            if !token_matches(resource, token, kind) {
+            if !token_matches(resource, token, kind, GroupMatch::Exact) {
+                continue;
+            }
+            return Some(resource);
+        }
+        None
+    }
+
+    fn find_prefix_matching(
+        &self,
+        token: &ParsedToken<'_>,
+        kind: MatchKind,
+    ) -> Option<&ApiResource> {
+        for &index in &self.order {
+            let Some(resource) = self.resources.get(index) else {
+                continue;
+            };
+            if !token_matches(resource, token, kind, GroupMatch::Prefix) {
                 continue;
             }
             return Some(resource);
@@ -335,7 +374,12 @@ fn is_version_like(segment: &str) -> bool {
     matches!(chars.next(), Some('v')) && matches!(chars.next(), Some(byte) if byte.is_ascii_digit())
 }
 
-fn token_matches(resource: &ApiResource, token: &ParsedToken<'_>, kind: MatchKind) -> bool {
+fn token_matches(
+    resource: &ApiResource,
+    token: &ParsedToken<'_>,
+    kind: MatchKind,
+    group_match: GroupMatch,
+) -> bool {
     let name_matches = match kind {
         MatchKind::Resource => resource.resource == token.name,
         MatchKind::Singular => resource.singular_name.eq_ignore_ascii_case(token.name),
@@ -354,7 +398,14 @@ fn token_matches(resource: &ApiResource, token: &ParsedToken<'_>, kind: MatchKin
         }
     }
     if let Some(group) = token.group.as_deref() {
-        if resource.group != group {
+        let group_matches = match group_match {
+            GroupMatch::Exact => resource.group == group,
+            GroupMatch::Prefix => resource
+                .group
+                .get(..group.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(group)),
+        };
+        if !group_matches {
             return false;
         }
     }

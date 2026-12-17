@@ -14,7 +14,7 @@ use crate::util::{
 };
 
 /// Arguments for `describe`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DescribeArgs {
     /// Resource tokens, optionally using `resource/name` syntax and commas.
     pub resources: Vec<String>,
@@ -24,6 +24,23 @@ pub struct DescribeArgs {
     pub namespace: Option<String>,
     /// Include objects across all namespaces.
     pub all_namespaces: bool,
+    /// Pagination chunk size for list requests (`--chunk-size`).
+    pub chunk_size: Option<u32>,
+    /// Include associated events in the description (`--show-events`).
+    pub show_events: bool,
+}
+
+impl Default for DescribeArgs {
+    fn default() -> Self {
+        Self {
+            resources: Vec::new(),
+            names: Vec::new(),
+            namespace: None,
+            all_namespaces: false,
+            chunk_size: None,
+            show_events: true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -47,6 +64,11 @@ pub async fn run_describe(
     if args.resources.is_empty() {
         return Err(usage_error("describe requires at least one resource type"));
     }
+    let limit = match args.chunk_size {
+        Some(0) => None,
+        Some(size) => Some(size),
+        None => Some(500),
+    };
     let mut printed = 0usize;
     for raw in &args.resources {
         for part in raw.split(',') {
@@ -83,9 +105,19 @@ pub async fn run_describe(
                 let doc = get_json(client, &resource.gvr(), namespace.as_deref(), &name).await?;
                 let kind = doc_kind(&doc).unwrap_or(resource.kind.as_str()).to_owned();
                 let uid = doc_uid(&doc).map(str::to_owned);
-                let events =
-                    fetch_events(client, namespace.as_deref(), &kind, &name, uid.as_deref())
-                        .await?;
+                let events = if args.show_events {
+                    fetch_events(
+                        client,
+                        namespace.as_deref(),
+                        &kind,
+                        &name,
+                        uid.as_deref(),
+                        limit,
+                    )
+                    .await?
+                } else {
+                    Vec::new()
+                };
                 let mut extras = Extras {
                     events,
                     endpoints: None,
@@ -100,6 +132,7 @@ pub async fn run_describe(
                 if kind == "Node" {
                     let options = ListOptions {
                         field_selector: Some(format!("spec.nodeName={name}")),
+                        limit,
                         accept: Some(MIME_JSON.to_owned()),
                         ..ListOptions::default()
                     };

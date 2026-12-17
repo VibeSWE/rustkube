@@ -561,6 +561,7 @@ pub(crate) async fn fetch_events(
     kind: &str,
     name: &str,
     uid: Option<&str>,
+    limit: Option<u32>,
 ) -> Result<Vec<DynDoc>, CmdError> {
     let mut selector = format!("involvedObject.name={name}");
     if let Some(uid_value) = uid.filter(|value| !value.is_empty()) {
@@ -569,6 +570,7 @@ pub(crate) async fn fetch_events(
     }
     let mut options = ListOptions {
         field_selector: Some(selector),
+        limit,
         accept: Some(MIME_JSON.to_owned()),
         ..ListOptions::default()
     };

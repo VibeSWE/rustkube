@@ -387,6 +387,7 @@ struct ClientInner {
 #[derive(Clone)]
 pub struct KubeClient {
     inner: Arc<ClientInner>,
+    verbosity: u8,
 }
 
 impl std::fmt::Debug for KubeClient {
@@ -394,6 +395,7 @@ impl std::fmt::Debug for KubeClient {
         f.debug_struct("KubeClient")
             .field("namespace", &self.inner.config.namespace)
             .field("wire_preference", &self.inner.options.wire_preference)
+            .field("verbosity", &self.verbosity)
             .finish()
     }
 }
@@ -451,7 +453,28 @@ impl KubeClient {
                 exec_auth: tokio::sync::Mutex::new(exec_auth),
                 exec_cluster,
             }),
+            verbosity: 0,
         })
+    }
+
+    /// Sets the request logging verbosity (`-v`/`--v`).
+    ///
+    /// Levels of `6` or higher log each HTTP request to stderr without credentials.
+    pub fn set_verbosity(&mut self, level: u8) {
+        self.verbosity = level;
+    }
+
+    /// Returns a copy of this client with the given request logging verbosity.
+    #[must_use]
+    pub fn with_verbosity(mut self, level: u8) -> Self {
+        self.verbosity = level;
+        self
+    }
+
+    /// Returns the configured request logging verbosity.
+    #[must_use]
+    pub fn verbosity(&self) -> u8 {
+        self.verbosity
     }
 
     /// Returns the default namespace from the resolved kubeconfig context.
@@ -541,6 +564,31 @@ impl KubeClient {
         body: Vec<u8>,
     ) -> Result<RawResponse, ClientError> {
         self.raw_write(Method::PUT, path_and_query, body).await
+    }
+
+    /// Performs a raw authenticated `DELETE` request for an arbitrary API path and query string.
+    ///
+    /// Sends `Accept: */*` so the response body can be consumed verbatim by `delete --raw`.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] for invalid paths, transport failures, or non-2xx responses.
+    pub async fn delete_raw(&self, path_and_query: &str) -> Result<RawResponse, ClientError> {
+        if !path_and_query.starts_with('/') {
+            return Err(ClientError::invalid_url(
+                "raw request path must start with `/`",
+            ));
+        }
+        let spec = RequestSpec {
+            method: Method::DELETE,
+            path_and_query: path_and_query.to_owned(),
+            body: None,
+            content_type: None,
+            accept: Some("*/*".to_owned()),
+            if_none_match: None,
+            allow_gzip: true,
+            allow_406_fallback: false,
+        };
+        self.send_spec(&spec).await
     }
 
     async fn raw_write(
@@ -1167,13 +1215,18 @@ impl KubeClient {
     ) -> Result<RawResponse, ClientError> {
         let auth = self.auth_snapshot().await?;
         let request = self.build_request(spec, accept_override, &auth)?;
+        let method = request.method().clone();
+        let full_url = request.uri().to_string();
         let timeout = self.inner.options.request_timeout;
         let max_bytes = self.inner.options.max_response_bytes;
+        let verbosity = self.verbosity;
+        let started = std::time::Instant::now();
         let future = async {
             let response = self.inner.http.request(request).await.map_err(|err| {
                 err_cold(ClientErrorKind::Http, format!("HTTP request failed: {err}"))
             })?;
             let status = response.status();
+            log_request(verbosity, &method, &full_url, status, started.elapsed());
             let headers = response.headers().clone();
             let encoded = collect_body(response.into_body(), max_bytes).await?;
             let body = maybe_decompress(encoded, &headers, max_bytes)?;
@@ -1216,7 +1269,11 @@ impl KubeClient {
     ) -> Result<WatchStream, ClientError> {
         let auth = self.auth_snapshot().await?;
         let request = self.build_request(spec, accept_override, &auth)?;
+        let method = request.method().clone();
+        let full_url = request.uri().to_string();
         let timeout = self.inner.options.request_timeout;
+        let verbosity = self.verbosity;
+        let started = std::time::Instant::now();
         let response: Response<Incoming> =
             match tokio::time::timeout(timeout, self.inner.http.request(request)).await {
                 Ok(Ok(response)) => response,
@@ -1233,6 +1290,7 @@ impl KubeClient {
                 }
             };
         let status = response.status();
+        log_request(verbosity, &method, &full_url, status, started.elapsed());
         let headers = response.headers().clone();
         if !status.is_success() {
             let max_bytes = self.inner.options.max_response_bytes;
@@ -1251,6 +1309,17 @@ impl KubeClient {
             format,
             self.inner.options.max_watch_frame_bytes,
         ))
+    }
+}
+
+#[allow(clippy::print_stderr)]
+fn log_request(verbosity: u8, method: &Method, url: &str, status: StatusCode, elapsed: Duration) {
+    if verbosity >= 6 {
+        eprintln!(
+            "I0000 00:00:00.000000       1 round_trippers.go:553] {method} {url} {} in {} milliseconds",
+            status.as_u16(),
+            elapsed.as_millis()
+        );
     }
 }
 

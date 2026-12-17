@@ -433,10 +433,15 @@ fn is_global_flag_token(token: &str) -> bool {
             | "--as-group"
             | "--as-uid"
             | "--as-user-extra"
-    ) || (token.starts_with("-n")
-        && !token.starts_with("--")
-        && token.len() > 2
-        && token.as_bytes().get(2).is_some_and(|byte| *byte != b'-'))
+            | "-v"
+            | "--v"
+    ) || token
+        .strip_prefix("-v")
+        .is_some_and(|rest| rest.starts_with(|ch: char| ch.is_ascii_digit()))
+        || (token.starts_with("-n")
+            && !token.starts_with("--")
+            && token.len() > 2
+            && token.as_bytes().get(2).is_some_and(|byte| *byte != b'-'))
 }
 
 fn parse_request_timeout(raw: &str) -> Result<Option<u64>, KctlError> {
@@ -560,6 +565,12 @@ fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError
                 ));
             }
             flags.as_user_extra.push((key.to_owned(), val.to_owned()));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--v").or_else(|| match_short_value(arg, "-v")) {
+            let value = take_value(args, &mut idx, inline, "-v")?;
+            let parsed = parse_u64_flag(value, "-v")?;
+            flags.verbosity = u8::try_from(parsed).unwrap_or(u8::MAX);
             continue;
         }
         rest.push(arg);
@@ -1199,6 +1210,11 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
             let value = take_value(rest, &mut idx, inline, "--output")?;
             args.output = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--raw") {
+            let value = take_value(rest, &mut idx, inline, "--raw")?;
+            args.raw = Some(value.to_owned());
             continue;
         }
         if arg.starts_with('-') {
@@ -2310,6 +2326,18 @@ fn parse_describe(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind,
             let _ = take_value(rest, &mut idx, inline, "--selector")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--chunk-size") {
+            let value = take_value(rest, &mut idx, inline, "--chunk-size")?;
+            let parsed = parse_u64_flag(value, "--chunk-size")?;
+            args.chunk_size = Some(u32::try_from(parsed).map_err(|_error| {
+                err_cold(2, format!("--chunk-size `{value}` is out of range"))
+            })?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--show-events") {
+            args.show_events = take_bool(&mut idx, inline, "--show-events")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `describe`")));
         }
@@ -2562,6 +2590,21 @@ fn parse_autoscale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind
             args.hpa_name = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--save-config") {
+            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `autoscale`")));
         }
@@ -2571,9 +2614,11 @@ fn parse_autoscale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind
     let Some(max) = max else {
         return Err(err_cold(2, "autoscale requires --max"));
     };
-    let (resource, name) = parse_type_name(&positionals, "autoscale")?;
-    args.resource = resource;
-    args.name = name;
+    if args.filename.is_none() || !positionals.is_empty() {
+        let (resource, name) = parse_type_name(&positionals, "autoscale")?;
+        args.resource = resource;
+        args.name = name;
+    }
     args.max = max;
     Ok(InvocationKind::Autoscale {
         flags: globals,
@@ -2660,6 +2705,10 @@ fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             args.dry_run = take_dry_run(rest, &mut idx, inline)?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--all") {
+            args.all = take_bool(&mut idx, inline, "--all")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(
                 2,
@@ -2669,7 +2718,15 @@ fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         positionals.push(arg);
         idx += 1;
     }
-    let (resource, name, tail) = parse_type_name_prefix(&positionals, "set")?;
+    let (resource, name, tail) = if args.all
+        && positionals.len() == 1
+        && !positionals.first().is_some_and(|p| p.contains('/'))
+    {
+        let resource = positionals.first().copied().unwrap_or_default().to_owned();
+        (resource, String::new(), Vec::new())
+    } else {
+        parse_type_name_prefix(&positionals, "set")?
+    };
     args.resource = resource;
     args.name = name;
     let set_action = match action {

@@ -47,6 +47,8 @@ pub struct GlobalFlags {
     pub as_uid: Option<String>,
     /// Impersonated user extra headers (`--as-user-extra`, repeatable).
     pub as_user_extra: Vec<(String, String)>,
+    /// Request logging verbosity (`-v`/`--v`).
+    pub verbosity: u8,
 }
 
 /// Execution context holding the connected client, REST mapper, namespace, and schema registry.
@@ -109,7 +111,8 @@ impl CommandContext {
             options.request_timeout = Duration::from_secs(seconds.max(1));
         }
         options.user_agent = format!("kctl/{}", env!("CARGO_PKG_VERSION"));
-        let client = KubeClient::from_config(resolved, options)?;
+        let mut client = KubeClient::from_config(resolved, options)?;
+        client.set_verbosity(flags.verbosity);
         let cache_dir = flags.cache_dir.clone().or_else(default_cache_dir);
         let cache_path = cache_dir
             .as_ref()

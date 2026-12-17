@@ -911,6 +911,14 @@ fn rest_mapper_resolves_tokens_gvks_and_categories() {
     assert_eq!(qualified.group, "apps");
     assert_eq!(qualified.version, "v1");
     assert_eq!(qualified.kind, "Deployment");
+    let prefixed = mapper.resolve("hpa.autoscal").expect("group prefix match");
+    assert_eq!(prefixed.resource, "horizontalpodautoscalers");
+    assert_eq!(prefixed.group, "autoscaling");
+    let prefixed_warnings = mapper
+        .resolve_with_warnings("hpa.autoscal")
+        .expect("group prefix match with warnings");
+    assert_eq!(prefixed_warnings.0.resource, "horizontalpodautoscalers");
+    assert!(prefixed_warnings.1.is_empty());
     assert_eq!(
         mapper.resolve("namespaces").expect("namespaces").scope,
         ResourceScope::Cluster
