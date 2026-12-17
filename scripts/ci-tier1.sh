@@ -208,11 +208,23 @@ for pkg in "${workspace_exclude_pkgs[@]}"; do
 done
 
 # Optional package shards for the test part (CI matrix): the shard's packages
-# replace --workspace for test/doctest selection. The workspace bins build
-# stays whole: integration tests spawn binaries from other packages
-# (rustkube-rt -> rustkube-launch / rustkube-anchor).
+# replace --workspace for test/doctest selection. Sharded runs only pre-build
+# cross-package runtime fixture binaries (`rustkube-anchor`, `rustkube-rt`)
+# when the shard tests `rustkube-rt`, instead of building every workspace bin
+# redundantly on every shard.
 shard_pkgs=()
 shard_pkg_flags=()
+shard_doctest_pkgs=()
+server_single_split=""
+# Exact De Morgan split of rustkube-server-single (~703s vs ~730s CPU):
+# `:include` passes `--filter` for these 4 prefixes; `:exclude` passes `-- --skip`
+# for the exact same 4 prefixes so every existing and future test runs once.
+server_single_split_filters=(
+    csi_bridge::
+    ha_server::
+    terminating_readiness::
+    rest_controllers::
+)
 if [[ -n "${CI_TIER1_SHARD:-}" ]]; then
     shard_count=${CI_TIER1_SHARDS:-1}
     if ! [[ "$shard_count" =~ ^[1-9][0-9]*$ && "$CI_TIER1_SHARD" =~ ^[0-9]+$ ]] \
@@ -222,14 +234,30 @@ if [[ -n "${CI_TIER1_SHARD:-}" ]]; then
     fi
     metadata=$(mktemp)
     cargo metadata --locked --format-version 1 --no-deps > "$metadata"
-    read -r -a shard_pkgs < <(python3 scripts/tier1-shard.py --metadata "$metadata" \
-        --shard "$CI_TIER1_SHARD" --shards "$shard_count" --exclude "${workspace_exclude_pkgs[@]}")
+    shard_py_args=(--metadata "$metadata" --shard "$CI_TIER1_SHARD" --shards "$shard_count" --exclude "${workspace_exclude_pkgs[@]}")
+    if (( shard_count >= 4 )); then
+        shard_py_args+=(--split-server-single)
+    fi
+    read -r -a raw_shard_pkgs < <(python3 scripts/tier1-shard.py "${shard_py_args[@]}")
     rm -f "$metadata"
-    (( ${#shard_pkgs[@]} > 0 )) || { echo "ERROR: shard $CI_TIER1_SHARD/$shard_count is empty" >&2; exit 2; }
-    for pkg in "${shard_pkgs[@]}"; do
-        shard_pkg_flags+=(-p "$pkg")
+    (( ${#raw_shard_pkgs[@]} > 0 )) || { echo "ERROR: shard $CI_TIER1_SHARD/$shard_count is empty" >&2; exit 2; }
+    for tok in "${raw_shard_pkgs[@]}"; do
+        case "$tok" in
+            rustkube-server-single:include)
+                server_single_split=include
+                ;;
+            rustkube-server-single:exclude)
+                server_single_split=exclude
+                shard_doctest_pkgs+=(rustkube-server-single)
+                ;;
+            *)
+                shard_pkgs+=("$tok")
+                shard_pkg_flags+=(-p "$tok")
+                shard_doctest_pkgs+=("$tok")
+                ;;
+        esac
     done
-    echo "==> [tier1] test shard $((CI_TIER1_SHARD + 1))/$shard_count: ${#shard_pkgs[@]} packages"
+    echo "==> [tier1] test shard $((CI_TIER1_SHARD + 1))/$shard_count: ${#shard_pkgs[@]} packages${server_single_split:+ + rustkube-server-single:${server_single_split}}"
 fi
 
 discover_doctest_pkg_flags() {
@@ -296,25 +324,51 @@ elif want test || [[ "$tier1_part" == test-rest ]]; then
             workspace_excludes+=(--exclude "$pkg")
         done
     fi
-    # Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
-    # before running integration tests so warm snapshots never leak pre-rename binaries.
+    # Prune stale snapshot binaries before building runtime helpers so warm
+    # snapshots never leak pre-rename binaries. Also ensure CARGO_TARGET_TMPDIR
+    # exists when warm `target/debug` caches are restored without `target/tmp`.
     rm -f target/debug/rustkube-anchor target/debug/rustkube-launch \
           target/forge/debug/rustkube-anchor target/forge/debug/rustkube-launch
+    mkdir -p "${cargo_target_dir}/tmp" target/forge/tmp
     resolve_forge_cmd
-    run_step "workspace binaries (--locked --workspace --bins)" "${forge_cmd[@]}" build --locked --workspace "${workspace_excludes[@]}" --bins
-    if (( ${#shard_pkg_flags[@]} > 0 )); then
-        test_selection=("${shard_pkg_flags[@]}")
+    if [[ -n "${CI_TIER1_SHARD:-}" ]]; then
+        # Sharded CI: each package's own CARGO_BIN_EXE_* binaries are built
+        # automatically by `forge test --fast -p <pkg>`. Only `rustkube-rt`
+        # integration tests look for sibling `rustkube-anchor` / `rustkube-launch`.
+        if [[ " ${shard_pkgs[*]} " == *" rustkube-rt "* ]]; then
+            run_step "runtime fixture binaries (-p rustkube-anchor -p rustkube-rt --bins)" \
+                "${forge_cmd[@]}" build --locked -p rustkube-anchor -p rustkube-rt --bins
+        fi
     else
-        test_selection=(--workspace "${workspace_excludes[@]}")
+        run_step "workspace binaries (--locked --workspace --bins)" "${forge_cmd[@]}" build --locked --workspace "${workspace_excludes[@]}" --bins
     fi
-    run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked "${test_selection[@]}"
+    if [[ -n "$server_single_split" ]]; then
+        split_args=()
+        if [[ "$server_single_split" == "include" ]]; then
+            for f in "${server_single_split_filters[@]}"; do
+                split_args+=(--filter "$f")
+            done
+        else
+            split_args+=(--)
+            for f in "${server_single_split_filters[@]}"; do
+                split_args+=(--skip "$f")
+            done
+        fi
+        run_step "rustkube-server-single tests (${server_single_split} half)" \
+            "${forge_cmd[@]}" test --fast --locked -p rustkube-server-single "${split_args[@]}"
+    fi
+    if (( ${#shard_pkg_flags[@]} > 0 )); then
+        run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked "${shard_pkg_flags[@]}"
+    elif [[ -z "$server_single_split" ]]; then
+        run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked --workspace "${workspace_excludes[@]}"
+    fi
     discover_doctest_pkg_flags
-    if (( ${#shard_pkgs[@]} > 0 )); then
+    if [[ -n "${CI_TIER1_SHARD:-}" ]]; then
         # Keep only the doctest packages of this shard (pairs of -p <pkg>).
         sharded_doctest_flags=()
         for ((i = 0; i < ${#doctest_pkg_flags[@]}; i += 2)); do
             pkg=${doctest_pkg_flags[i + 1]}
-            if [[ " ${shard_pkgs[*]} " == *" $pkg "* ]]; then
+            if [[ " ${shard_doctest_pkgs[*]} " == *" $pkg "* ]]; then
                 sharded_doctest_flags+=("${doctest_pkg_flags[i]}" "$pkg")
             fi
         done
