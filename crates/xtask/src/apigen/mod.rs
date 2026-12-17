@@ -492,6 +492,7 @@ fn atomic_write(abs: &Path, contents: &[u8]) -> Result<(), ApigenError> {
         .write_all(contents)
         .and_then(|()| fh.sync_all())
         .map_err(|e| io_err(&tmp, &e))
+        // PERF-ALLOW(unfsynced-dir-rename): developer-run checked-in codegen; git tracks final files.
         .and_then(|()| fs::rename(&tmp, abs).map_err(|e| io_err(abs, &e)));
     if res.is_err() {
         // Best-effort temp file cleanup while propagating atomic-write error.

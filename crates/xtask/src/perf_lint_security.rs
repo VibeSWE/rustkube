@@ -924,9 +924,12 @@ pub(crate) fn check_unfsynced_dir_rename_hardened(ctx: &mut FileCtx<'_>) {
                     && matches!(
                         t.text.as_str(),
                         "sync_dir"
+                            | "sync_dir_fd"
                             | "sync_parent"
+                            | "sync_parent_dir"
                             | "sync_chain"
                             | "sync_directory"
+                            | "dir_sync"
                             | "fsync_dir"
                             | "fsync_parent"
                             | "fsync_parent_dir"

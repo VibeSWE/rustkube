@@ -844,6 +844,8 @@ impl OutputFile {
                 Err(e) => return Err(io_err("link into place", &self.dest, e.into())),
             }
         }
+        rustix::fs::fsync(&self.dir)
+            .map_err(|e| io_err("fsync parent dir", &self.dest, e.into()))?;
         Ok(out)
     }
 }

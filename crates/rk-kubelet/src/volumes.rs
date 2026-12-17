@@ -6517,6 +6517,7 @@ impl VolumeManager for HostVolumeManager {
         }
         renameat(&pod_dir, tmp.as_str(), &pod_dir, name)
             .map_err(|e| vol_err("rename temp into", &e))?;
+        rk_mount::rustix::fs::fsync(&pod_dir).map_err(|e| vol_err("fsync pod dir", &e))?;
         let fd = pin_child(&pod_dir, name)?;
         Ok(Some((final_path, VolumeHandle::new(fd))))
     }

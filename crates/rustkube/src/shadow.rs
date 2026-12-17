@@ -402,7 +402,15 @@ fn write_report(path: &Path, body: &str) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(fail)
         .and_then(|()| check_report_target(path))
-        .and_then(|()| std::fs::rename(&tmp, path).map_err(fail));
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(fail))
+        .and_then(|()| {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::File::open(parent)
+                    .and_then(|d| d.sync_all())
+                    .map_err(fail)?;
+            }
+            Ok(())
+        });
     drop(file);
     if written.is_err() {
         drop(std::fs::remove_file(&tmp));

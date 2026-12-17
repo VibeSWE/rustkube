@@ -499,6 +499,7 @@ impl VolData {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+        // PERF-ALLOW(unfsynced-dir-rename): write_renamed_file delegates directory fsync to store() / store_durable() callers.
         std::fs::rename(&tmp, dir.join(VOL_DATA_FILE))?;
         Ok(f)
     }

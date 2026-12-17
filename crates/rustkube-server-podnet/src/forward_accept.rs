@@ -593,12 +593,78 @@ impl Iptables for Tool<'_> {
     }
 }
 
+const IPTABLES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn iptables_with(tool: &str, args: &[String]) -> std::io::Result<std::process::Output> {
-    Command::new(tool)
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(tool)
         .arg("-w")
         .arg(LOCK_WAIT_SECS)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::Builder::new()
+        .name("iptables-stdout".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe {
+                drop(r.read_to_end(&mut buf));
+            }
+            buf
+        });
+    let stderr_reader = std::thread::Builder::new()
+        .name("iptables-stderr".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe {
+                drop(r.read_to_end(&mut buf));
+            }
+            buf
+        });
+    let deadline = Instant::now() + IPTABLES_TIMEOUT;
+    let mut poll_delay = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{tool} timed out after {}s", IPTABLES_TIMEOUT.as_secs()),
+                    ));
+                }
+                std::thread::sleep(poll_delay.min(deadline.saturating_duration_since(now)));
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// The kernel's reference count of `chain` from `iptables -L <chain> -n`:

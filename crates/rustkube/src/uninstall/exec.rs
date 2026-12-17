@@ -166,11 +166,12 @@ fn delete_overlay_device(name: &str) -> Result<(), String> {
     rk_cni::overlay::delete_link(link.index).map_err(|e| format!("delete {name}: {e}"))
 }
 
+const UNINSTALL_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn run_tool(prog: &str, args: &[&str]) -> Result<(), String> {
-    let o = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    let mut cmd = Command::new(prog);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = crate::service::command_output_with_timeout(&mut cmd, None, UNINSTALL_CMD_TIMEOUT)
         .map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
         return Ok(());
@@ -368,21 +369,16 @@ fn delete_hostport(h: &HostportRules) -> Result<(), String> {
         return Ok(());
     }
     let prog = format!("{}-restore", h.tool);
-    let mut child = Command::new(&prog)
-        .args(["--noflush", "-w"])
-        .stdin(Stdio::piped())
+    let mut cmd = Command::new(&prog);
+    cmd.args(["--noflush", "-w"])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{prog}: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(fresh.restore_script().as_bytes())
-            .map_err(|e| format!("{prog} stdin: {e}"))?;
-    }
-    let o = child
-        .wait_with_output()
-        .map_err(|e| format!("{prog}: {e}"))?;
+        .stderr(Stdio::piped());
+    let o = crate::service::command_output_with_timeout(
+        &mut cmd,
+        Some(fresh.restore_script().as_bytes().to_vec()),
+        UNINSTALL_CMD_TIMEOUT,
+    )
+    .map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
         Ok(())
     } else {

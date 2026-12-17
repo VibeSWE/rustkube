@@ -625,6 +625,7 @@ impl CriLog {
             }
             Err(e) => {
                 // Keep logging to the old one.
+                // PERF-ALLOW(unfsynced-dir-rename): best-effort rollback of non-durable container log rotation.
                 let _ignored = rustix::fs::renameat(&self.dir, &rotated.1, &self.dir, &self.name);
                 return Err(e);
             }
@@ -648,6 +649,7 @@ fn rename_noreplace(dir: BorrowedFd<'_>, from: &OsStr, to: &OsStr) -> rustix::io
         Err(rustix::io::Errno::INVAL) => {
             match rustix::fs::statat(dir, to, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(_) => Err(rustix::io::Errno::EXIST),
+                // PERF-ALLOW(unfsynced-dir-rename): container log rotation is intentionally not fsync-durable.
                 Err(rustix::io::Errno::NOENT) => rustix::fs::renameat(dir, from, dir, to),
                 Err(e) => Err(e),
             }

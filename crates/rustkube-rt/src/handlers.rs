@@ -1768,14 +1768,58 @@ impl Rt {
         let mut cmd = std::process::Command::new(&self.cfg.launch_bin);
         // argv[0] picks the launch role when `--launch` is the multicall `rustkube`.
         std::os::unix::process::CommandExt::arg0(&mut cmd, crate::LAUNCH_ARGV0);
-        let out = cmd
-            .arg("sandbox")
+        cmd.arg("sandbox")
             .args(spec.to_args())
             .env_clear()
             .stdin(Stdio::from(dir.try_clone()?))
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()?;
+            .stderr(Stdio::piped());
+        let out = {
+            use std::io::Read as _;
+            const SANDBOX_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+            let mut child = cmd.spawn()?;
+            let stderr_pipe = child.stderr.take();
+            let stderr_reader = std::thread::Builder::new()
+                .name("sandbox-stderr".to_owned())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(mut r) = stderr_pipe {
+                        drop(r.read_to_end(&mut buf));
+                    }
+                    buf
+                });
+            let deadline = std::time::Instant::now() + SANDBOX_LAUNCH_TIMEOUT;
+            let mut poll_delay = std::time::Duration::from_millis(1);
+            let status = loop {
+                match child.try_wait()? {
+                    Some(st) => break st,
+                    None => {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            drop(child.kill());
+                            drop(child.wait());
+                            drop(stderr_reader);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "sandbox launch timed out after 30s",
+                            ));
+                        }
+                        std::thread::sleep(poll_delay.min(deadline.saturating_duration_since(now)));
+                        poll_delay = (poll_delay * 2).min(std::time::Duration::from_millis(25));
+                    }
+                }
+            };
+            let stderr = stderr_reader
+                .ok()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr,
+            }
+        };
         if out.status.success() {
             Ok(())
         } else {
