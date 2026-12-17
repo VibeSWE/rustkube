@@ -1642,8 +1642,8 @@ async fn sweep_orphans<E: KubeletEnv>(
                 let uid_owned = uid.clone();
                 let (alloc_ok, userns_ok, ev_ok, prior_ok) = sh
                     .blocking(move |sh| {
-                        let alloc_ok =
-                            sh.release_devices(&uid_owned) && sh.alloc.remove_pod(&uid_owned).is_ok();
+                        let alloc_ok = sh.release_devices(&uid_owned)
+                            && sh.alloc.remove_pod(&uid_owned).is_ok();
                         let userns_ok = sh.userns.release(&uid_owned).is_ok();
                         let ev_ok = sh.eviction_ckpt.release(&uid_owned).is_ok();
                         let prior_ok = sh.prior_ckpt.release(&uid_owned).is_ok();
@@ -2252,9 +2252,10 @@ async fn node_status_loop<E: KubeletEnv>(
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
         let device_resources = if sh.devices.is_some() {
             sh.blocking(|sh| {
-                sh.devices
-                    .as_ref()
-                    .map_or_else(|| sh.former_devices.clone(), crate::devices::DeviceManager::node_resources)
+                sh.devices.as_ref().map_or_else(
+                    || sh.former_devices.clone(),
+                    crate::devices::DeviceManager::node_resources,
+                )
             })
             .await
         } else {

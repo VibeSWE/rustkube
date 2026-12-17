@@ -596,8 +596,7 @@ impl PriorCheckpoint {
         // The marker is durable BEFORE the damaged file moves: a crash in
         // between finds the damaged file (or the marker) again, never
         // neither. Performed without holding `inner` across `fsync`.
-        self.store
-            .store_synced(RECOVERY_FILE, encoded.as_bytes())?;
+        self.store.store_synced(RECOVERY_FILE, encoded.as_bytes())?;
         let aside_done = match &aside_name {
             Some(aside) => self.store.set_aside(PRIOR_FILE, aside).is_ok(),
             None => true,
@@ -636,8 +635,7 @@ impl PriorCheckpoint {
             let encoded = encode_marker(&next);
             (next, encoded)
         };
-        self.store
-            .store_synced(RECOVERY_FILE, encoded.as_bytes())?;
+        self.store.store_synced(RECOVERY_FILE, encoded.as_bytes())?;
         self.lock().uncertain = next;
         Ok(())
     }

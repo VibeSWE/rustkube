@@ -644,7 +644,12 @@ impl DeviceManager {
             Self::sync_registered_inner(&io_lock, &store, &state, names)
         })
         .await
-        .map_err(|e| err(ErrorKind::Volume, format!("device sync_registered task: {e}")))?
+        .map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("device sync_registered task: {e}"),
+            )
+        })?
     }
 
     fn wanted<'p>(&self, st: &State, pod: &'p v1::Pod) -> Vec<Wanted<'p>> {

@@ -784,10 +784,8 @@ mod tests {
     fn run_parser_with_timeout_kills_hung_parser() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = std::env::temp_dir().join(format!(
-            "rk-rt-apparmor-timeout-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rk-rt-apparmor-timeout-{}", std::process::id()));
         drop(std::fs::create_dir_all(&dir));
         let script = dir.join("hung-parser.sh");
         std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();

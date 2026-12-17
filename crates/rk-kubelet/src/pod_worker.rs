@@ -4131,7 +4131,9 @@ impl<E: KubeletEnv> Worker<E> {
             .supports_user_namespaces_for_handler(runtime_handler)
         {
             let uid = self.uid.clone();
-            self.sh.blocking(move |sh| sh.userns.get_or_create(&uid)).await
+            self.sh
+                .blocking(move |sh| sh.userns.get_or_create(&uid))
+                .await
         } else {
             Err(err(
                 ErrorKind::Runtime,
@@ -5421,7 +5423,9 @@ impl<E: KubeletEnv> Worker<E> {
                 .as_ref()
                 .is_some_and(|d| pod_dirty || pod_actuated.as_ref().is_none_or(|a| !d.same(a)));
 
-        let ctrs_to_actuate = self.collect_resize_containers(&pod, groups, supported).await;
+        let ctrs_to_actuate = self
+            .collect_resize_containers(&pod, groups, supported)
+            .await;
 
         let is_initial_pod_cgroup = pod_needs_actuation
             && !accepted
@@ -7974,8 +7978,7 @@ impl<E: KubeletEnv> Worker<E> {
         )?;
         let mut all_devices = devices.devices;
         all_devices.extend(crate::volumes::container_volume_devices(c, vols, &ro_vols)?);
-        let mut mounts =
-            crate::devices::with_plugin_mounts_async(devices.mounts, volumes).await?;
+        let mut mounts = crate::devices::with_plugin_mounts_async(devices.mounts, volumes).await?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
                 .iter()

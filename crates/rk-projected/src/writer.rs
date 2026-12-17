@@ -855,10 +855,7 @@ mod durability_tests {
         } else {
             std::env::temp_dir()
         };
-        let dir = base.join(format!(
-            "rk-projected-durable-test-{}",
-            std::process::id()
-        ));
+        let dir = base.join(format!("rk-projected-durable-test-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         let fd = std::fs::File::open(&dir).unwrap();

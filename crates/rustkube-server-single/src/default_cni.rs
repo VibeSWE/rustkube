@@ -1103,7 +1103,10 @@ mod tests {
         );
         let on_disk = std::fs::read_to_string(conf_dir.join(FILE_NAME)).expect("read conflist");
         assert_eq!(on_disk, rendered);
-        assert!(is_owned(&on_disk), "written conflist must carry ownership marker");
+        assert!(
+            is_owned(&on_disk),
+            "written conflist must carry ownership marker"
+        );
         assert_eq!(
             write_owned(&conf_dir, &rendered).expect("idempotent write"),
             WriteOutcome::Unchanged
