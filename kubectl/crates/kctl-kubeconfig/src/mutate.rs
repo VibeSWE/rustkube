@@ -1,5 +1,7 @@
 //! `kubectl config` style mutation helpers and canonical YAML serialization.
 
+use std::collections::BTreeMap;
+
 use kctl_dyndoc::{DocBuilder, DynDoc, NodeId, ScratchBuf};
 use kctl_yaml::encode_yaml;
 
@@ -46,6 +48,30 @@ fn push_string_array(builder: &mut DocBuilder<'_>, values: &[String]) -> NodeId 
         items.push(builder.push_str(value));
     }
     builder.push_array(&items)
+}
+
+fn push_impersonate_user_extra(
+    builder: &mut DocBuilder<'_>,
+    values: &[(String, String)],
+) -> Result<NodeId, KubeconfigError> {
+    let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (key, value) in values {
+        grouped
+            .entry(key.as_str())
+            .or_default()
+            .push(value.as_str());
+    }
+    let mut map_entries: Vec<(String, NodeId)> = Vec::with_capacity(grouped.len());
+    for (key, items) in grouped {
+        let strings: Vec<String> = items.into_iter().map(str::to_owned).collect();
+        let array = push_string_array(builder, &strings);
+        map_entries.push((key.to_owned(), array));
+    }
+    let refs: Vec<(&str, NodeId)> = map_entries
+        .iter()
+        .map(|(key, id)| (key.as_str(), *id))
+        .collect();
+    builder.push_object(&refs).map_err(map_doc_error)
 }
 
 fn build_cluster(
@@ -256,6 +282,10 @@ fn build_user(
     if !user.impersonate_groups.is_empty() {
         let groups = push_string_array(builder, &user.impersonate_groups);
         entries.push(("as-groups", groups));
+    }
+    if !user.impersonate_user_extra.is_empty() {
+        let extra = push_impersonate_user_extra(builder, &user.impersonate_user_extra)?;
+        entries.push(("as-user-extra", extra));
     }
     builder.push_object(&entries).map_err(map_doc_error)
 }

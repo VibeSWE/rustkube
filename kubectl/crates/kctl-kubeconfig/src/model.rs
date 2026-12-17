@@ -143,6 +143,8 @@ pub struct UserConfig {
     pub impersonate_uid: Option<String>,
     /// Impersonated group names (`as-groups`).
     pub impersonate_groups: Vec<String>,
+    /// Extra impersonation headers (`as-user-extra`), preserving repeated keys.
+    pub impersonate_user_extra: Vec<(String, String)>,
 }
 
 /// Command-line style overrides applied while resolving a context.
@@ -174,6 +176,8 @@ pub struct Overrides {
     pub impersonate_uid: Option<String>,
     /// Impersonated group names override.
     pub impersonate_groups: Vec<String>,
+    /// Impersonated user extras override.
+    pub impersonate_user_extra: Vec<(String, String)>,
 }
 
 /// Fully resolved client connection configuration ready for transport setup.
@@ -225,4 +229,6 @@ pub struct ResolvedClientConfig {
     pub impersonate_uid: Option<String>,
     /// Impersonated group names.
     pub impersonate_groups: Vec<String>,
+    /// Impersonated user extras.
+    pub impersonate_user_extra: Vec<(String, String)>,
 }

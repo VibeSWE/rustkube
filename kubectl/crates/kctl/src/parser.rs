@@ -432,6 +432,7 @@ fn is_global_flag_token(token: &str) -> bool {
             | "--as"
             | "--as-group"
             | "--as-uid"
+            | "--as-user-extra"
     ) || (token.starts_with("-n")
         && !token.starts_with("--")
         && token.len() > 2
@@ -542,6 +543,23 @@ fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError
         if let Some(inline) = match_long(arg, "--as-uid") {
             let value = take_value(args, &mut idx, inline, "--as-uid")?;
             flags.as_uid = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--as-user-extra") {
+            let value = take_value(args, &mut idx, inline, "--as-user-extra")?;
+            let Some((key, val)) = value.split_once('=') else {
+                return Err(err_cold(
+                    2,
+                    format!("invalid --as-user-extra `{value}`: expected key=value"),
+                ));
+            };
+            if key.is_empty() {
+                return Err(err_cold(
+                    2,
+                    format!("invalid --as-user-extra `{value}`: key must not be empty"),
+                ));
+            }
+            flags.as_user_extra.push((key.to_owned(), val.to_owned()));
             continue;
         }
         rest.push(arg);
@@ -923,10 +941,14 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
                 take_bool(&mut idx, inline, "--allow-missing-template-keys")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--ignore-not-found") {
+            args.ignore_not_found = take_bool(&mut idx, inline, "--ignore-not-found")?;
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
         {
             let value = take_value(rest, &mut idx, inline, "--filename")?;
-            args.filename = Some(PathBuf::from(value));
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
             continue;
         }
         if let Some(inline) =
@@ -961,6 +983,15 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
     })
 }
 
+fn push_filename(primary: &mut Option<PathBuf>, extra: &mut Vec<PathBuf>, value: &str) {
+    let path = PathBuf::from(value);
+    if primary.is_none() {
+        *primary = Some(path);
+    } else {
+        extra.push(path);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = ApplyArgs {
@@ -972,7 +1003,7 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
         {
             let value = take_value(rest, &mut idx, inline, "--filename")?;
-            args.filename = Some(PathBuf::from(value));
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
             continue;
         }
         if let Some(inline) =
@@ -1070,7 +1101,7 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
         {
             let value = take_value(rest, &mut idx, inline, "--filename")?;
-            args.filename = Some(PathBuf::from(value));
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
             continue;
         }
         if let Some(inline) =
@@ -1268,7 +1299,7 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
         {
             let value = take_value(rest, &mut idx, inline, "--filename")?;
-            args.filename = Some(PathBuf::from(value));
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
             continue;
         }
         if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
@@ -1504,7 +1535,7 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
         if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
         {
             let value = take_value(rest, &mut idx, inline, "--filename")?;
-            args.filename = Some(PathBuf::from(value));
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
             continue;
         }
         if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
@@ -1604,6 +1635,7 @@ fn parse_diff(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
 fn parse_wait(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = WaitArgs {
         namespace: globals.namespace.clone(),
+        all_namespaces: globals.all_namespaces,
         ..WaitArgs::default()
     };
     let mut positionals: Vec<&str> = Vec::new();
@@ -1625,11 +1657,23 @@ fn parse_wait(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
         }
         if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
         {
-            let _ = take_value(rest, &mut idx, inline, "--selector")?;
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--all") {
-            let _ = take_bool(&mut idx, inline, "--all")?;
+            args.all = take_bool(&mut idx, inline, "--all")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
             continue;
         }
         if arg.starts_with('-') {
@@ -3733,6 +3777,15 @@ fn parse_debug(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         if let Some(inline) = match_long(arg, "--custom") {
             let value = take_value(rest, &mut idx, inline, "--custom")?;
             args.custom_profile = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--set-image") {
+            let value = take_value(rest, &mut idx, inline, "--set-image")?;
+            push_comma_values(&mut args.set_image, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--replace") {
+            args.replace = take_bool(&mut idx, inline, "--replace")?;
             continue;
         }
         if arg.starts_with('-') {

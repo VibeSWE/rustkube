@@ -14,10 +14,9 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_source_docs, doc_namespace, is_crd_resource,
-    load_path_docs, namespace_for, normalize_field_validation, require_doc_name,
-    resolve_doc_resource_async, set_annotation, set_metadata_string, singular_name,
-    write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_namespace, is_crd_resource,
+    namespace_for, normalize_field_validation, require_doc_name, resolve_doc_resource_async,
+    set_annotation, set_metadata_string, singular_name, write_status_line,
 };
 use crate::value::Value;
 
@@ -151,6 +150,8 @@ pub enum CreateSubcommand {
 pub struct CreateArgs {
     /// Manifest file, directory, or `-` for stdin.
     pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
     /// Recursively traverse directories passed to `filename`.
     pub filename_recursive: bool,
     /// Generator resource kind (`namespace`, `configmap`, `secret`, `deployment`, ...).
@@ -232,6 +233,8 @@ pub struct CreateArgs {
 pub struct ReplaceArgs {
     /// Manifest file, directory, or `-` for stdin.
     pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
     /// Recursively traverse directories passed to `filename`.
     pub filename_recursive: bool,
     /// Delete and recreate the object instead of issuing `PUT`.
@@ -283,6 +286,95 @@ fn parse_file_spec(raw: &str) -> Result<(String, PathBuf), CmdError> {
         }
     };
     Ok((key, path))
+}
+
+fn parse_optional_file_key(raw: &str) -> (Option<String>, PathBuf) {
+    match raw.split_once('=') {
+        Some((key, path)) if !key.is_empty() => (Some(key.to_owned()), PathBuf::from(path)),
+        _ => (None, PathBuf::from(raw)),
+    }
+}
+
+fn insert_configmap_bytes(
+    data: &mut BTreeMap<String, String>,
+    binary_data: &mut BTreeMap<String, String>,
+    key: String,
+    bytes: &[u8],
+) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            data.insert(key, text.to_owned());
+        }
+        Err(_) => {
+            binary_data.insert(key, encode_base64_bytes(bytes));
+        }
+    }
+}
+
+fn add_configmap_from_file(
+    data: &mut BTreeMap<String, String>,
+    binary_data: &mut BTreeMap<String, String>,
+    spec: &str,
+) -> Result<(), CmdError> {
+    let (explicit_key, path) = parse_optional_file_key(spec);
+    let metadata = fs::metadata(&path).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to read {}: {error}", path.display()),
+        )
+    })?;
+    if metadata.is_dir() {
+        let entries = fs::read_dir(&path).map_err(|error| {
+            err_cold(
+                CmdErrorKind::Io,
+                format!("failed to read directory {}: {error}", path.display()),
+            )
+        })?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                err_cold(
+                    CmdErrorKind::Io,
+                    format!("failed to read directory {}: {error}", path.display()),
+                )
+            })?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let file_type = entry.file_type().map_err(|error| {
+                err_cold(
+                    CmdErrorKind::Io,
+                    format!("failed to inspect {}: {error}", entry.path().display()),
+                )
+            })?;
+            if !file_type.is_file() {
+                continue;
+            }
+            files.push((name.to_owned(), entry.path()));
+        }
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        for (name, file_path) in files {
+            let bytes = read_bytes_file(&file_path)?;
+            insert_configmap_bytes(data, binary_data, name, &bytes);
+        }
+    } else {
+        let key = match explicit_key {
+            Some(key) => key,
+            None => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(spec)
+                .to_owned(),
+        };
+        let bytes = read_bytes_file(&path)?;
+        insert_configmap_bytes(data, binary_data, key, &bytes);
+    }
+    Ok(())
 }
 
 fn read_text_file(path: &Path) -> Result<String, CmdError> {
@@ -1780,8 +1872,14 @@ pub async fn run_create(
     if let Some(subcommand) = &args.subcommand {
         return run_subcommand(ctx, client, subcommand, args, out).await;
     }
-    if let Some(filename) = &args.filename {
-        let docs = load_path_docs(filename, args.filename_recursive)?;
+    if args.filename.is_some() || !args.extra_filenames.is_empty() {
+        let docs = collect_all_source_docs(
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            None,
+            None,
+        )?;
         for doc in docs {
             let resource = resolve_doc_resource_async(ctx, &doc).await?;
             let name = require_doc_name(&doc)?;
@@ -1857,16 +1955,7 @@ pub async fn run_create(
                 data.insert(key, value);
             }
             for spec in &args.from_files {
-                let (key, path) = parse_file_spec(spec)?;
-                let bytes = read_bytes_file(&path)?;
-                match std::str::from_utf8(&bytes) {
-                    Ok(text) => {
-                        data.insert(key, text.to_owned());
-                    }
-                    Err(_) => {
-                        binary_data.insert(key, encode_base64_bytes(&bytes));
-                    }
-                }
+                add_configmap_from_file(&mut data, &mut binary_data, spec)?;
             }
             for env_path in &args.from_env_files {
                 let content = read_text_file(Path::new(env_path))?;
@@ -1958,8 +2047,9 @@ pub async fn run_replace(
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
-    let docs = collect_source_docs(
+    let docs = collect_all_source_docs(
         args.filename.as_deref(),
+        &args.extra_filenames,
         args.filename_recursive,
         None,
         None,

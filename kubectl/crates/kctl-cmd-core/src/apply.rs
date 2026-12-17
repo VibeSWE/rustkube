@@ -19,7 +19,7 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_source_docs, doc_annotation, doc_api_version,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_annotation, doc_api_version,
     doc_kind, doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string, empty_object_doc,
     is_crd_resource, is_empty_object, namespace_for, normalize_field_validation, require_doc_name,
     resolve_doc_resource_async, set_annotation, set_metadata_string, singular_name,
@@ -51,6 +51,8 @@ const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
 pub struct ApplyArgs {
     /// Manifest file, directory, or `-` for stdin.
     pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
     /// Recursively traverse directories passed to `filename`.
     pub filename_recursive: bool,
     /// Kustomize directory to build and apply (`-k`).
@@ -191,8 +193,9 @@ pub async fn run_apply(
             "--prune requires --selector or --all",
         ));
     }
-    let docs = collect_source_docs(
+    let docs = collect_all_source_docs(
         args.filename.as_deref(),
+        &args.extra_filenames,
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),

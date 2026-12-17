@@ -4838,3 +4838,354 @@ async fn field_validation_normalization_and_record_annotations() {
         "missing strict fieldValidation query on apply create: {log:?}"
     );
 }
+
+#[tokio::test]
+async fn wait_supports_all_selector_file_multiple_targets_and_empty_delete() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-b",
+        &pod_json("pod-b", "web", "Running", "node-2", 0, true),
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-api",
+        &pod_json("pod-api", "api", "Running", "node-1", 0, true),
+    );
+    let other_pod = pod_json("pod-other", "web", "Running", "node-3", 0, true)
+        .replace("\"namespace\":\"default\"", "\"namespace\":\"other\"");
+    env.server
+        .seed_object("", "v1", "pods", Some("other"), "pod-other", &other_pod);
+
+    let mut multi_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod/pod-a".to_owned(), "pod/pod-b".to_owned()],
+            condition: "condition=Ready=True".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut multi_out,
+    )
+    .await
+    .expect("wait multiple type/name targets");
+    let multi_text = text_of(&multi_out);
+    assert!(multi_text.contains("pod/pod-a condition met"));
+    assert!(multi_text.contains("pod/pod-b condition met"));
+
+    let mut all_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            all: true,
+            condition: "condition=Ready=True".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut all_out,
+    )
+    .await
+    .expect("wait --all");
+    let all_text = text_of(&all_out);
+    assert!(all_text.contains("pod/pod-a condition met"));
+    assert!(all_text.contains("pod/pod-b condition met"));
+    assert!(all_text.contains("pod/pod-api condition met"));
+    assert!(!all_text.contains("pod-other"));
+
+    let mut all_ns_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            all: true,
+            all_namespaces: true,
+            condition: "condition=Ready=True".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut all_ns_out,
+    )
+    .await
+    .expect("wait --all -A");
+    let all_ns_text = text_of(&all_ns_out);
+    assert!(
+        all_ns_text.contains("pod/pod-other condition met"),
+        "expected cross-namespace pod in output:\n{all_ns_text}"
+    );
+
+    let mut selector_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            selector: Some("app=web".to_owned()),
+            condition: "condition=Ready=True".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut selector_out,
+    )
+    .await
+    .expect("wait -l");
+    let selector_text = text_of(&selector_out);
+    assert!(selector_text.contains("pod/pod-a condition met"));
+    assert!(selector_text.contains("pod/pod-b condition met"));
+    assert!(!selector_text.contains("pod-api"));
+    assert!(!selector_text.contains("pod-other"));
+
+    let tmp = TempDir::new("wait-file");
+    let manifest = tmp.path().join("pods.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-a\n  namespace: default\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-b\n  namespace: default\n",
+    )
+    .unwrap();
+    let mut file_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            filename: Some(manifest),
+            condition: "condition=Ready=True".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut file_out,
+    )
+    .await
+    .expect("wait -f");
+    let file_text = text_of(&file_out);
+    assert!(file_text.contains("pod/pod-a condition met"));
+    assert!(file_text.contains("pod/pod-b condition met"));
+
+    let mut empty_delete_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["deployment".to_owned()],
+            all: true,
+            condition: "delete".to_owned(),
+            timeout: Some(Duration::from_millis(100)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut empty_delete_out,
+    )
+    .await
+    .expect("wait --all delete with no targets");
+    assert!(empty_delete_out.is_empty());
+
+    let mut empty_selector_delete_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            selector: Some("app=missing".to_owned()),
+            condition: "delete".to_owned(),
+            timeout: Some(Duration::from_millis(100)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut empty_selector_delete_out,
+    )
+    .await
+    .expect("wait -l delete with no targets");
+    assert!(empty_selector_delete_out.is_empty());
+}
+
+#[tokio::test]
+async fn get_ignore_not_found_skips_named_and_manifest_misses() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-present",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-present","namespace":"default"}}"#,
+    );
+
+    let error = run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["configmap".to_owned()],
+            names: vec!["cm-missing".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("missing named resource must fail without ignore-not-found");
+    assert_eq!(error.kind(), CmdErrorKind::NotFound);
+
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["configmap".to_owned()],
+            names: vec!["cm-missing".to_owned()],
+            ignore_not_found: true,
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get --ignore-not-found");
+    assert!(out.is_empty());
+
+    let tmp = TempDir::new("get-ignore-manifest");
+    let manifest = tmp.path().join("configmaps.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-present\n  namespace: default\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-missing\n  namespace: default\n",
+    )
+    .unwrap();
+    let mut manifest_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest),
+            ignore_not_found: true,
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut manifest_out,
+    )
+    .await
+    .expect("get -f --ignore-not-found");
+    assert_eq!(text_of(&manifest_out), "configmap/cm-present\n");
+}
+
+#[tokio::test]
+async fn repeatable_manifest_sources_apply_to_create_and_get() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("extra-files");
+    let first = tmp.path().join("first.yaml");
+    let second = tmp.path().join("second.yaml");
+    fs::write(
+        &first,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-first\ndata:\n  A: one\n",
+    )
+    .unwrap();
+    fs::write(
+        &second,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-second\ndata:\n  B: two\n",
+    )
+    .unwrap();
+
+    let mut create_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(first.clone()),
+            extra_filenames: vec![second.clone()],
+            ..CreateArgs::default()
+        },
+        &mut create_out,
+    )
+    .await
+    .expect("create with repeatable -f");
+    let create_text = text_of(&create_out);
+    assert!(create_text.contains("configmap/cm-first created"));
+    assert!(create_text.contains("configmap/cm-second created"));
+    assert!(env.server.stored_json("configmaps", "cm-first").is_some());
+    assert!(env.server.stored_json("configmaps", "cm-second").is_some());
+
+    let mut get_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(first),
+            extra_filenames: vec![second],
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut get_out,
+    )
+    .await
+    .expect("get with repeatable -f");
+    let get_text = text_of(&get_out);
+    assert!(get_text.contains("configmap/cm-first"));
+    assert!(get_text.contains("configmap/cm-second"));
+}
+
+#[tokio::test]
+async fn create_configmap_from_directory_routes_text_binary_and_skips_hidden_and_subdirs() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("configmap-from-dir");
+    let dir = tmp.path().join("bundle");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("alpha.txt"), "hello directory").unwrap();
+    let binary_bytes = [0xff_u8, 0xfe, 0x00, 0x01, 0x80];
+    fs::write(dir.join("blob.bin"), binary_bytes).unwrap();
+    fs::write(dir.join(".hidden"), "do not include").unwrap();
+    let nested = dir.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("inner.txt"), "skip nested").unwrap();
+
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-dir".to_owned()),
+            from_files: vec![dir.display().to_string()],
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create configmap from directory");
+    assert_eq!(text_of(&out), "configmap/cfg-dir created\n");
+    let doc = stored_doc(&env.server, "configmaps", "cfg-dir");
+    let data = doc.get_field(doc.root(), "data").expect("data field");
+    assert_eq!(
+        data_field(&doc, data, "alpha.txt").as_deref(),
+        Some("hello directory")
+    );
+    assert!(data_field(&doc, data, ".hidden").is_none());
+    assert!(data_field(&doc, data, "nested/inner.txt").is_none());
+    assert!(data_field(&doc, data, "inner.txt").is_none());
+    assert!(data_field(&doc, data, "blob.bin").is_none());
+    let binary_data = doc
+        .get_field(doc.root(), "binaryData")
+        .expect("binaryData field");
+    assert_eq!(
+        data_field(&doc, binary_data, "blob.bin").as_deref(),
+        Some(kctl_kubeconfig::encode_base64(&binary_bytes).as_str())
+    );
+}

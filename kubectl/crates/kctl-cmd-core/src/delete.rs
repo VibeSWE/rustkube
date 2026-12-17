@@ -8,7 +8,7 @@ use kctl_discovery::ApiResource;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, collect_source_docs, doc_name, doc_namespace, is_crd_resource, namespace_for,
+    DryRunMode, collect_all_source_docs, doc_name, doc_namespace, is_crd_resource, namespace_for,
     require_doc_name, resolve_doc_resource_async, singular_name, write_status_line,
 };
 
@@ -21,6 +21,8 @@ pub struct DeleteArgs {
     pub names: Vec<String>,
     /// Manifest file, directory, or `-` for stdin.
     pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
     /// Recursively traverse directories passed to `filename`.
     pub filename_recursive: bool,
     /// Kustomize directory to build and delete (`-k`).
@@ -105,9 +107,10 @@ pub async fn run_delete(
                 .push(("timeoutSeconds".to_owned(), timeout_seconds.to_string()));
         }
     }
-    if args.filename.is_some() || args.kustomize.is_some() {
-        let docs = collect_source_docs(
+    if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
+        let docs = collect_all_source_docs(
             args.filename.as_deref(),
+            &args.extra_filenames,
             args.filename_recursive,
             args.kustomize.as_deref(),
             args.load_restrictor.as_deref(),

@@ -8,7 +8,7 @@ use flate2::read::GzDecoder;
 use http::header::{
     ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, IF_NONE_MATCH, RETRY_AFTER, USER_AGENT,
 };
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client as LegacyClient;
@@ -370,7 +370,7 @@ impl RawResponse {
 }
 
 struct AuthSnapshot {
-    headers: Vec<(&'static str, HeaderValue)>,
+    headers: Vec<(HeaderName, HeaderValue)>,
     secrets: Vec<String>,
 }
 
@@ -964,12 +964,15 @@ impl KubeClient {
                 }
             }
         }
-        let mut headers: Vec<(&'static str, HeaderValue)> = Vec::new();
+        let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
         let mut secrets: Vec<String> = Vec::new();
         if let Some(token) = &token {
             let raw = token.expose_secret();
             let bearer = format!("Bearer {raw}");
-            headers.push(("authorization", header_value(&bearer, "authorization")?));
+            headers.push((
+                HeaderName::from_static("authorization"),
+                header_value(&bearer, "authorization")?,
+            ));
             if !raw.is_empty() {
                 secrets.push(raw.to_owned());
             }
@@ -982,7 +985,10 @@ impl KubeClient {
                 let credentials = format!("{username}:{raw_password}");
                 let encoded = encode_base64(credentials.as_bytes());
                 let basic = format!("Basic {encoded}");
-                headers.push(("authorization", header_value(&basic, "authorization")?));
+                headers.push((
+                    HeaderName::from_static("authorization"),
+                    header_value(&basic, "authorization")?,
+                ));
                 if !raw_password.is_empty() {
                     secrets.push(raw_password.to_owned());
                 }
@@ -996,7 +1002,10 @@ impl KubeClient {
             .as_deref()
             .filter(|value| !value.is_empty())
         {
-            headers.push(("impersonate-user", header_value(user, "impersonate-user")?));
+            headers.push((
+                HeaderName::from_static("impersonate-user"),
+                header_value(user, "impersonate-user")?,
+            ));
         }
         if let Some(uid) = self
             .inner
@@ -1005,15 +1014,27 @@ impl KubeClient {
             .as_deref()
             .filter(|value| !value.is_empty())
         {
-            headers.push(("impersonate-uid", header_value(uid, "impersonate-uid")?));
+            headers.push((
+                HeaderName::from_static("impersonate-uid"),
+                header_value(uid, "impersonate-uid")?,
+            ));
         }
         for group in &self.inner.config.impersonate_groups {
             if !group.is_empty() {
                 headers.push((
-                    "impersonate-group",
+                    HeaderName::from_static("impersonate-group"),
                     header_value(group, "impersonate-group")?,
                 ));
             }
+        }
+        for (key, value) in &self.inner.config.impersonate_user_extra {
+            let header_name = format!("impersonate-extra-{}", encode_extra_key(key));
+            let name = HeaderName::from_bytes(header_name.as_bytes()).map_err(|_err| {
+                ClientError::invalid_config(format!(
+                    "invalid impersonate-extra header name for key `{key}`"
+                ))
+            })?;
+            headers.push((name, header_value(value, "impersonate-extra")?));
         }
         if let Some(proxy) = self.inner.config.proxy_url.as_deref() {
             if let Ok(proxy_url) = kctl_kubeconfig::ProxyUrl::from_url(proxy) {
@@ -1053,7 +1074,7 @@ impl KubeClient {
             builder = builder.header(IF_NONE_MATCH, header_value(etag, "if-none-match")?);
         }
         for (name, value) in &auth.headers {
-            builder = builder.header(*name, value.clone());
+            builder = builder.header(name.clone(), value.clone());
         }
         let body = spec.body.clone().unwrap_or_default();
         builder
@@ -1222,6 +1243,27 @@ fn normalize_base_url(server: &str) -> Result<String, ClientError> {
 fn header_value(value: &str, what: &str) -> Result<HeaderValue, ClientError> {
     HeaderValue::from_str(value)
         .map_err(|_err| ClientError::invalid_config(format!("invalid {what} header value")))
+}
+
+fn encode_extra_key(key: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(key.len());
+    for &byte in key.as_bytes() {
+        let allowed = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if allowed {
+            out.push(char::from(byte.to_ascii_lowercase()));
+        } else {
+            out.push('%');
+            if let (Some(high), Some(low)) = (
+                HEX.get(usize::from(byte >> 4)),
+                HEX.get(usize::from(byte & 0x0f)),
+            ) {
+                out.push(char::from(*high));
+                out.push(char::from(*low));
+            }
+        }
+    }
+    out
 }
 
 fn is_plain_json_accept(value: &str) -> bool {

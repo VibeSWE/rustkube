@@ -86,7 +86,7 @@ suite = "authorization"
 
 [[tests]]
 id = "upstream-cmd/authorization/run_impersonation_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "authorization"
 
@@ -218,7 +218,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_baseline_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -230,7 +230,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_legacy_node_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -242,13 +242,13 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_netadmin_node_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_netadmin_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 

@@ -12,7 +12,7 @@ use kctl_wire::{MIME_JSON, Table};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    collect_source_docs, doc_name, doc_namespace, namespace_for, qualified_singular_name,
+    collect_all_source_docs, doc_name, doc_namespace, namespace_for, qualified_singular_name,
     require_doc_name, resolve_doc_resource_async, singular_name, split_list_items,
     write_status_line,
 };
@@ -27,6 +27,8 @@ pub struct GetArgs {
     pub names: Vec<String>,
     /// Manifest file, directory, or `-` for stdin (`-f`).
     pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
     /// Recursively traverse directories passed to `filename` (`-R`).
     pub filename_recursive: bool,
     /// Kustomize directory to build and fetch objects from (`-k`).
@@ -53,6 +55,8 @@ pub struct GetArgs {
     pub output: OutputOptions,
     /// Raw API path and query string (`--raw /api/v1`); bypasses resource rendering.
     pub raw: Option<String>,
+    /// Skip objects that are not found instead of returning an error.
+    pub ignore_not_found: bool,
 }
 
 struct ResourceRequest {
@@ -162,7 +166,7 @@ pub async fn run_get(
         }
         return Ok(());
     }
-    if args.filename.is_some() || args.kustomize.is_some() {
+    if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
         return run_get_from_sources(ctx, client, args, out).await;
     }
     let requests = parse_requests(ctx, args).await?;
@@ -323,7 +327,16 @@ pub async fn run_get(
                     },
                     ..GetOptions::default()
                 };
-                let response = client.get(&gvr, namespace.as_deref(), name, &opts).await?;
+                let response = match client.get(&gvr, namespace.as_deref(), name, &opts).await {
+                    Ok(response) => response,
+                    Err(error)
+                        if args.ignore_not_found
+                            && error.kind() == kctl_client::ClientErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(CmdError::from(error)),
+                };
                 let doc = response.json_doc()?;
                 if table_request && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
                     let decoded = Table::from_doc(&doc)?;
@@ -393,8 +406,9 @@ async fn run_get_from_sources(
     args: &GetArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let docs = collect_source_docs(
+    let docs = collect_all_source_docs(
         args.filename.as_deref(),
+        &args.extra_filenames,
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
@@ -457,9 +471,19 @@ async fn run_get_from_sources(
                 },
                 ..GetOptions::default()
             };
-            let response = client
+            let response = match client
                 .get(&gvr, target.namespace.as_deref(), &target.name, &opts)
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                Err(error)
+                    if args.ignore_not_found
+                        && error.kind() == kctl_client::ClientErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(CmdError::from(error)),
+            };
             let doc = response.json_doc()?;
             if table_request && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
                 let decoded = Table::from_doc(&doc)?;

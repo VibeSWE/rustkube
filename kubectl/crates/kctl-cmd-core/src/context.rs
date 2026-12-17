@@ -45,6 +45,8 @@ pub struct GlobalFlags {
     pub as_user: Option<String>,
     /// Impersonated user UID (`--as-uid`).
     pub as_uid: Option<String>,
+    /// Impersonated user extra headers (`--as-user-extra`, repeatable).
+    pub as_user_extra: Vec<(String, String)>,
 }
 
 /// Execution context holding the connected client, REST mapper, namespace, and schema registry.
@@ -98,6 +100,7 @@ impl CommandContext {
             impersonate: flags.as_user.clone(),
             impersonate_uid: flags.as_uid.clone(),
             impersonate_groups: flags.as_groups.clone(),
+            impersonate_user_extra: flags.as_user_extra.clone(),
             ..Overrides::default()
         };
         let resolved = resolve_context(&config, &overrides)?;

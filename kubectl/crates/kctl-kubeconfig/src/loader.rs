@@ -113,6 +113,48 @@ fn string_array(doc: &DynDoc, obj: NodeId, key: &str) -> Result<Vec<String>, Kub
     Ok(out)
 }
 
+fn parse_impersonate_extra(
+    doc: &DynDoc,
+    obj: NodeId,
+) -> Result<Vec<(String, String)>, KubeconfigError> {
+    let Some(id) = doc.get_field(obj, "as-user-extra") else {
+        return Ok(Vec::new());
+    };
+    if doc.is_null(id) {
+        return Ok(Vec::new());
+    }
+    let Some(entries) = doc.object(id) else {
+        return Err(invalid_structure("field `as-user-extra` must be a mapping"));
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let key = doc.entry_key(entry);
+        let value = entry.val;
+        if doc.is_null(value) {
+            return Err(invalid_structure(format!(
+                "field `as-user-extra` entry `{key}` must be a string or array of strings"
+            )));
+        }
+        if let Some(items) = doc.array(value) {
+            for &item in items {
+                let Some(text) = doc.as_str(item) else {
+                    return Err(invalid_structure(format!(
+                        "field `as-user-extra` entry `{key}` entries must be strings"
+                    )));
+                };
+                out.push((key.to_owned(), text.to_owned()));
+            }
+        } else if let Some(text) = doc.as_str(value) {
+            out.push((key.to_owned(), text.to_owned()));
+        } else {
+            return Err(invalid_structure(format!(
+                "field `as-user-extra` entry `{key}` must be a string or array of strings"
+            )));
+        }
+    }
+    Ok(out)
+}
+
 fn optional_base64_secret(
     doc: &DynDoc,
     obj: NodeId,
@@ -257,6 +299,7 @@ fn parse_user(
     let impersonate = optional_string(doc, node, "as")?;
     let impersonate_uid = optional_string(doc, node, "as-uid")?;
     let impersonate_groups = string_array(doc, node, "as-groups")?;
+    let impersonate_user_extra = parse_impersonate_extra(doc, node)?;
     Ok(UserConfig {
         token,
         token_file,
@@ -270,6 +313,7 @@ fn parse_user(
         impersonate,
         impersonate_uid,
         impersonate_groups,
+        impersonate_user_extra,
     })
 }
 
@@ -569,6 +613,10 @@ fn apply_impersonation_overrides(user: &mut UserConfig, overrides: &Overrides) {
         user.impersonate_groups
             .clone_from(&overrides.impersonate_groups);
     }
+    if !overrides.impersonate_user_extra.is_empty() {
+        user.impersonate_user_extra
+            .clone_from(&overrides.impersonate_user_extra);
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -821,6 +869,7 @@ fn resolve_context_inner(
         impersonate: user.impersonate,
         impersonate_uid: user.impersonate_uid,
         impersonate_groups: user.impersonate_groups,
+        impersonate_user_extra: user.impersonate_user_extra,
     })
 }
 
@@ -953,5 +1002,6 @@ pub fn in_cluster_config_from(
         impersonate: None,
         impersonate_uid: None,
         impersonate_groups: Vec::new(),
+        impersonate_user_extra: Vec::new(),
     })
 }

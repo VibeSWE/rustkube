@@ -303,6 +303,12 @@ async fn handle_request(
                 "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-src\",\"namespace\":\"default\",\"uid\":\"uid-1\",\"resourceVersion\":\"42\",\"creationTimestamp\":\"2024-01-01T00:00:00Z\",\"managedFields\":[],\"selfLink\":\"/legacy\",\"generation\":3,\"labels\":{\"app\":\"demo\"}},\"spec\":{\"nodeName\":\"node-a\",\"shareProcessNamespace\":false,\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"}]},\"status\":{\"phase\":\"Running\"}}",
             );
         }
+        if pod == "copy-plain" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-plain\",\"namespace\":\"default\",\"uid\":\"uid-plain\",\"resourceVersion\":\"7\",\"creationTimestamp\":\"2024-01-01T00:00:00Z\",\"labels\":{\"app\":\"plain\"}},\"spec\":{\"nodeName\":\"node-a\",\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"},{\"name\":\"sidecar\",\"image\":\"busybox:1.35\"}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
         let body = format!(
             "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"name\":\"{pod}\"}},\"spec\":{{\"containers\":[{{\"name\":\"app\"}}]}}}}"
         );
@@ -338,6 +344,12 @@ async fn handle_request(
         return json_response(
             201,
             "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"created\"}}",
+        );
+    }
+    if method == http::Method::DELETE && segments.len() == 6 && segments.get(4) == Some(&"pods") {
+        return json_response(
+            200,
+            "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Success\"}",
         );
     }
     if method == http::Method::GET && segments.get(4) == Some(&"services") {
@@ -1424,13 +1436,27 @@ async fn debug_ephemeral_container_and_node_pod() {
             .and_then(|id| doc.as_str(id)),
         Some("busybox:1.36")
     );
-    let security = doc
-        .get_field(container, "securityContext")
-        .expect("securityContext");
+    assert!(doc.get_field(container, "securityContext").is_none());
+    let mount = doc
+        .get_field(container, "volumeMounts")
+        .and_then(|id| doc.array(id))
+        .and_then(|mounts| mounts.first())
+        .expect("volumeMounts");
     assert_eq!(
-        doc.get_field(security, "privileged")
-            .and_then(|id| doc.as_bool(id)),
-        Some(true)
+        doc.get_field(*mount, "mountPath")
+            .and_then(|id| doc.as_str(id)),
+        Some("/host")
+    );
+    let volume = doc
+        .get_field(spec, "volumes")
+        .and_then(|id| doc.array(id))
+        .and_then(|volumes| volumes.first())
+        .expect("volumes");
+    let host_path = doc.get_field(*volume, "hostPath").expect("hostPath");
+    assert_eq!(
+        doc.get_field(host_path, "path")
+            .and_then(|id| doc.as_str(id)),
+        Some("/")
     );
     assert!(state.requests.iter().any(|(method, target)| {
         method == "POST" && target == "/api/v1/namespaces/default/pods"
@@ -1543,14 +1569,10 @@ async fn debug_profiles_apply_to_ephemeral_containers() {
         );
         let security = container.get_field(container.root(), "securityContext");
         match profile {
-            "legacy" => assert!(security.is_none(), "legacy adds no securityContext"),
-            "general" | "baseline" => {
-                let security = security.expect("securityContext");
+            "legacy" | "general" | "baseline" => {
                 assert!(
-                    !container
-                        .get_field(security, "privileged")
-                        .and_then(|id| container.as_bool(id))
-                        .unwrap_or(false)
+                    security.is_none(),
+                    "{profile} adds no securityContext on ephemeral containers"
                 );
             }
             "netadmin" => {
@@ -1653,12 +1675,9 @@ async fn debug_profiles_apply_to_node_debug_pods() {
                 assert!(bool_field("hostPID"));
                 assert!(bool_field("hostIPC"));
                 assert!(has_host_volume);
-                let security = security.expect("legacy node privileged");
-                assert_eq!(
-                    container
-                        .get_field(security, "privileged")
-                        .and_then(|id| container.as_bool(id)),
-                    Some(true)
+                assert!(
+                    security.is_none(),
+                    "legacy node debug mounts host namespaces without a securityContext"
                 );
             }
             "general" => {
@@ -1666,12 +1685,9 @@ async fn debug_profiles_apply_to_node_debug_pods() {
                 assert!(bool_field("hostPID"));
                 assert!(bool_field("hostIPC"));
                 assert!(has_host_volume);
-                let security = security.expect("general securityContext");
                 assert!(
-                    !container
-                        .get_field(security, "privileged")
-                        .and_then(|id| container.as_bool(id))
-                        .unwrap_or(false)
+                    security.is_none(),
+                    "general node debug omits securityContext when empty"
                 );
             }
             "baseline" => {
@@ -1679,18 +1695,15 @@ async fn debug_profiles_apply_to_node_debug_pods() {
                 assert!(!bool_field("hostPID"));
                 assert!(!bool_field("hostIPC"));
                 assert!(!has_host_volume);
-                let security = security.expect("baseline securityContext");
                 assert!(
-                    !container
-                        .get_field(security, "privileged")
-                        .and_then(|id| container.as_bool(id))
-                        .unwrap_or(false)
+                    security.is_none(),
+                    "baseline node debug omits securityContext"
                 );
             }
             "netadmin" => {
                 assert!(bool_field("hostNetwork"));
-                assert!(!bool_field("hostPID"));
-                assert!(!bool_field("hostIPC"));
+                assert!(bool_field("hostPID"));
+                assert!(bool_field("hostIPC"));
                 assert!(!has_host_volume);
                 let security = security.expect("netadmin securityContext");
                 let caps = container
@@ -1770,7 +1783,6 @@ async fn debug_copy_to_clones_pod_with_debug_container() {
     let args = DebugArgs {
         target: "pod/copy-src".to_owned(),
         copy_to: Some("copied-pod".to_owned()),
-        share_processes: true,
         profile: Some("restricted".to_owned()),
         image: Some("nicolaka/netshoot".to_owned()),
         stdin: true,
@@ -1859,6 +1871,7 @@ async fn debug_copy_to_clones_pod_with_debug_container() {
         target: "pod/copy-src".to_owned(),
         copy_to: Some("copied-same-node".to_owned()),
         same_node: true,
+        share_processes: false,
         ..DebugArgs::default()
     };
     run_debug(&ctx, &same_node_args, &mut same_node_out)
@@ -1872,11 +1885,155 @@ async fn debug_copy_to_clones_pod_with_debug_container() {
             .and_then(|id| same_doc.as_str(id)),
         Some("node-a")
     );
-    assert_ne!(
+    assert_eq!(
         same_doc
             .get_field(same_spec, "shareProcessNamespace")
             .and_then(|id| same_doc.as_bool(id)),
-        Some(true)
+        Some(false)
+    );
+}
+
+#[test]
+fn debug_args_default_share_processes_enabled() {
+    let args = DebugArgs::default();
+    assert!(args.share_processes);
+    assert!(args.set_image.is_empty());
+    assert!(!args.replace);
+}
+
+#[tokio::test]
+async fn debug_copy_to_share_processes_false_omits_namespace_sharing() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: "pod/copy-plain".to_owned(),
+        copy_to: Some("copied-no-share".to_owned()),
+        share_processes: false,
+        image: Some("busybox:1.36".to_owned()),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug copy-to without share processes");
+    let doc = last_created_pod(&server);
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    assert!(
+        doc.get_field(spec, "shareProcessNamespace").is_none(),
+        "share_processes=false must not enable process namespace sharing"
+    );
+}
+
+#[tokio::test]
+async fn debug_copy_to_set_image_without_image() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: "pod/copy-src".to_owned(),
+        copy_to: Some("copied-set-image".to_owned()),
+        set_image: vec!["app=busybox:1.36".to_owned()],
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug copy-to set-image");
+    let doc = last_created_pod(&server);
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    assert_eq!(
+        doc.get_field(spec, "shareProcessNamespace")
+            .and_then(|id| doc.as_bool(id)),
+        Some(true),
+        "copy-to defaults shareProcessNamespace to true"
+    );
+    let containers = doc
+        .get_field(spec, "containers")
+        .and_then(|id| doc.array(id))
+        .expect("containers");
+    assert_eq!(
+        containers.len(),
+        1,
+        "set-image-only copy adds no debug container"
+    );
+    let container = containers[0];
+    assert_eq!(
+        doc.get_field(container, "name")
+            .and_then(|id| doc.as_str(id)),
+        Some("app")
+    );
+    assert_eq!(
+        doc.get_field(container, "image")
+            .and_then(|id| doc.as_str(id)),
+        Some("busybox:1.36")
+    );
+
+    let mut wildcard_writer = Vec::new();
+    let wildcard_args = DebugArgs {
+        target: "pod/copy-plain".to_owned(),
+        copy_to: Some("copied-wildcard".to_owned()),
+        set_image: vec![
+            "*=alpine:3.19".to_owned(),
+            "sidecar=busybox:1.36".to_owned(),
+        ],
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &wildcard_args, &mut wildcard_writer)
+        .await
+        .expect("debug copy-to set-image wildcard");
+    let wildcard_doc = last_created_pod(&server);
+    let wildcard_spec = wildcard_doc
+        .get_field(wildcard_doc.root(), "spec")
+        .expect("spec");
+    let wildcard_containers = wildcard_doc
+        .get_field(wildcard_spec, "containers")
+        .and_then(|id| wildcard_doc.array(id))
+        .expect("containers");
+    assert_eq!(wildcard_containers.len(), 2);
+    let images: Vec<Option<&str>> = wildcard_containers
+        .iter()
+        .map(|id| {
+            wildcard_doc
+                .get_field(*id, "image")
+                .and_then(|image_id| wildcard_doc.as_str(image_id))
+        })
+        .collect();
+    assert_eq!(images, vec![Some("alpine:3.19"), Some("busybox:1.36")]);
+}
+
+#[tokio::test]
+async fn debug_copy_to_replace_deletes_source_pod() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: "pod/copy-src".to_owned(),
+        copy_to: Some("replacement".to_owned()),
+        replace: true,
+        image: Some("busybox:1.36".to_owned()),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug copy-to replace");
+    let state = server.state();
+    assert_eq!(state.created_pods.len(), 1);
+    let create_index = state
+        .requests
+        .iter()
+        .position(|(method, target)| {
+            method == "POST" && target == "/api/v1/namespaces/default/pods"
+        })
+        .expect("create request");
+    let delete_index = state
+        .requests
+        .iter()
+        .position(|(method, target)| {
+            method == "DELETE" && target.starts_with("/api/v1/namespaces/default/pods/copy-src")
+        })
+        .expect("delete request");
+    assert!(
+        create_index < delete_index,
+        "source pod must be deleted after the copy is created"
     );
 }
 

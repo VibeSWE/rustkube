@@ -206,6 +206,40 @@ pub fn collect_source_docs(
     Ok(docs)
 }
 
+/// Collects manifest documents from all `-f` sources plus `-k`, in order.
+///
+/// # Errors
+/// Returns a usage error when neither a filename, extra filenames, nor kustomize source is
+/// provided, or an error from loading a source.
+pub fn collect_all_source_docs(
+    filename: Option<&Path>,
+    extra: &[PathBuf],
+    recursive: bool,
+    kustomize: Option<&Path>,
+    load_restrictor: Option<&str>,
+) -> Result<Vec<DynDoc>, CmdError> {
+    if filename.is_none() && extra.is_empty() && kustomize.is_none() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "must specify one of -f/--filename or -k/--kustomize",
+        ));
+    }
+    let mut docs = Vec::new();
+    if let Some(path) = filename {
+        let mut loaded = load_path_docs(path, recursive)?;
+        docs.append(&mut loaded);
+    }
+    for path in extra {
+        let mut loaded = load_path_docs(path, recursive)?;
+        docs.append(&mut loaded);
+    }
+    if let Some(dir) = kustomize {
+        let mut built = build_kustomize_docs(dir, load_restrictor)?;
+        docs.append(&mut built);
+    }
+    Ok(docs)
+}
+
 fn collect_manifest_files(
     dir: &Path,
     recursive: bool,

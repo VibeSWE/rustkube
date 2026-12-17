@@ -983,6 +983,15 @@ async fn status_errors_retry_after_auth_headers_and_secret_redaction() {
     config.impersonate = Some("alice".to_owned());
     config.impersonate_uid = Some("uid-1".to_owned());
     config.impersonate_groups = vec!["dev".to_owned(), "ops".to_owned()];
+    config.impersonate_user_extra = vec![
+        (
+            "scopes.authorization.openshift.io".to_owned(),
+            "user:full".to_owned(),
+        ),
+        ("foo".to_owned(), "bar".to_owned()),
+        ("foo".to_owned(), "baz".to_owned()),
+        ("with space".to_owned(), "encoded".to_owned()),
+    ];
     let client = KubeClient::from_config(config, ClientOptions::default()).expect("auth client");
     let pods = Gvr::core("pods");
 
@@ -1064,6 +1073,18 @@ async fn status_errors_retry_after_auth_headers_and_secret_redaction() {
     assert_eq!(
         auth_request.headers_all("impersonate-group"),
         vec!["dev".to_owned(), "ops".to_owned()]
+    );
+    assert_eq!(
+        auth_request.header("impersonate-extra-scopes.authorization.openshift.io"),
+        Some("user:full")
+    );
+    assert_eq!(
+        auth_request.headers_all("impersonate-extra-foo"),
+        vec!["bar".to_owned(), "baz".to_owned()]
+    );
+    assert_eq!(
+        auth_request.header("impersonate-extra-with%20space"),
+        Some("encoded")
     );
 
     let mut basic_config = test_config(&server.base_url);

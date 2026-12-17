@@ -212,6 +212,98 @@ fn overrides_impersonate_uid_replaces_user_uid() {
 }
 
 #[test]
+fn as_user_extra_loads_overrides_and_round_trips() {
+    let yaml = "\
+apiVersion: v1
+kind: Config
+current-context: ctx
+clusters:
+- name: c
+  cluster:
+    server: https://example.invalid:6443
+users:
+- name: u
+  user:
+    as-user-extra:
+      foo: bar
+      scopes.authorization.openshift.io:
+      - user:full
+      - user:info
+      single: value
+contexts:
+- name: ctx
+  context:
+    cluster: c
+    user: u
+";
+    let config = parse_kubeconfig_yaml(yaml).unwrap();
+    let user = config.users.get("u").unwrap();
+    assert_eq!(user.impersonate_user_extra.len(), 4);
+    assert!(
+        user.impersonate_user_extra
+            .contains(&("foo".to_owned(), "bar".to_owned()))
+    );
+    assert!(user.impersonate_user_extra.contains(&(
+        "scopes.authorization.openshift.io".to_owned(),
+        "user:full".to_owned()
+    )));
+    assert!(user.impersonate_user_extra.contains(&(
+        "scopes.authorization.openshift.io".to_owned(),
+        "user:info".to_owned()
+    )));
+    assert!(
+        user.impersonate_user_extra
+            .contains(&("single".to_owned(), "value".to_owned()))
+    );
+
+    let resolved = resolve_context(&config, &Overrides::default()).unwrap();
+    assert_eq!(resolved.impersonate_user_extra, user.impersonate_user_extra);
+
+    let override_extra = vec![
+        ("baz".to_owned(), "one".to_owned()),
+        ("baz".to_owned(), "two".to_owned()),
+        (
+            "scopes.authorization.openshift.io".to_owned(),
+            "override".to_owned(),
+        ),
+    ];
+    let overridden = resolve_context(
+        &config,
+        &Overrides {
+            impersonate_user_extra: override_extra.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(overridden.impersonate_user_extra, override_extra);
+
+    let mut mutated = config.clone();
+    mutated.users.get_mut("u").unwrap().impersonate_user_extra = vec![
+        ("foo".to_owned(), "one".to_owned()),
+        ("foo".to_owned(), "two".to_owned()),
+        (
+            "scopes.authorization.openshift.io".to_owned(),
+            "user:full".to_owned(),
+        ),
+    ];
+    let serialized = serialize_kubeconfig_yaml(&mutated, false).unwrap();
+    assert!(serialized.contains("as-user-extra"));
+    let reparsed = parse_kubeconfig_yaml(&serialized).unwrap();
+    let reparsed_user = reparsed.users.get("u").unwrap();
+    assert_eq!(
+        reparsed_user.impersonate_user_extra,
+        vec![
+            ("foo".to_owned(), "one".to_owned()),
+            ("foo".to_owned(), "two".to_owned()),
+            (
+                "scopes.authorization.openshift.io".to_owned(),
+                "user:full".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn relative_path_resolution_and_base64_decoding() {
     let tmp = TempDir::new("relative");
     fs::write(tmp.path().join("ca.crt"), b"FAKE-CA").unwrap();

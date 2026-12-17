@@ -1,8 +1,9 @@
 //! `kctl wait` command polling conditions, deletes, and jsonpath assertions with timeouts.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
-use kctl_client::{GetOptions, KubeClient};
+use kctl_client::{GetOptions, KubeClient, ListOptions};
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, ScratchBuf};
 use kctl_query::{JsonPath, QueryScratch};
@@ -10,7 +11,11 @@ use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
-use crate::manifest::{qualified_singular_name, singular_name, write_status_line};
+use crate::manifest::{
+    collect_source_docs, doc_name, doc_namespace, namespace_for, qualified_singular_name,
+    require_doc_name, resolve_doc_resource_async, singular_name, split_list_items,
+    write_status_line,
+};
 
 /// Parsed `--for` wait condition.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -171,6 +176,16 @@ pub struct WaitArgs {
     pub namespace: Option<String>,
     /// Optional polling interval override (defaults to 100 ms).
     pub poll_interval: Option<Duration>,
+    /// Wait on all objects of the requested resource type (`--all`).
+    pub all: bool,
+    /// Label selector restricting listed objects (`-l`/`--selector`).
+    pub selector: Option<String>,
+    /// List namespaced resources across all namespaces (`-A`/`--all-namespaces`).
+    pub all_namespaces: bool,
+    /// Manifest file, directory, or `-` for stdin (`-f`).
+    pub filename: Option<PathBuf>,
+    /// Recursively traverse directories passed to `filename`.
+    pub filename_recursive: bool,
 }
 
 /// Parses a Go-style duration string such as `5s`, `250ms`, `1m`, or `1h`.
@@ -214,6 +229,25 @@ struct WaitTarget {
 
 async fn parse_targets(ctx: &CommandContext, args: &WaitArgs) -> Result<Vec<WaitTarget>, CmdError> {
     let mut targets = Vec::new();
+    if let Some(filename) = args.filename.as_deref() {
+        let docs = collect_source_docs(Some(filename), args.filename_recursive, None, None)?;
+        for doc in &docs {
+            let resource = resolve_doc_resource_async(ctx, doc).await?;
+            let name = require_doc_name(doc)?;
+            let namespace = namespace_for(
+                &resource,
+                args.namespace.as_deref(),
+                args.all_namespaces,
+                ctx.default_namespace(),
+                doc_namespace(doc),
+            );
+            targets.push(WaitTarget {
+                resource,
+                name,
+                namespace,
+            });
+        }
+    }
     for raw in &args.resources {
         for part in raw.split(',') {
             let token = part.trim();
@@ -227,31 +261,77 @@ async fn parse_targets(ctx: &CommandContext, args: &WaitArgs) -> Result<Vec<Wait
                 _ => (token, None),
             };
             let resource = ctx.resolve_resource(resource_token).await?;
-            let names: Vec<String> = match inline_name {
-                Some(name) => vec![name],
-                None => args.names.clone(),
-            };
-            if names.is_empty() {
-                return Err(err_cold(
-                    CmdErrorKind::Usage,
-                    "wait requires at least one object name",
-                ));
-            }
             let namespace = if resource.is_namespaced() {
                 Some(ctx.effective_namespace(args.namespace.as_deref()))
             } else {
                 None
             };
-            for name in names {
+            if let Some(name) = inline_name {
                 targets.push(WaitTarget {
-                    resource: resource.clone(),
+                    resource,
                     name,
-                    namespace: namespace.clone(),
+                    namespace,
                 });
+                continue;
             }
+            if !args.names.is_empty() {
+                for name in &args.names {
+                    targets.push(WaitTarget {
+                        resource: resource.clone(),
+                        name: name.clone(),
+                        namespace: namespace.clone(),
+                    });
+                }
+                continue;
+            }
+            if args.all || args.selector.is_some() {
+                let list_namespace = if resource.is_namespaced() {
+                    if args.all_namespaces {
+                        None
+                    } else {
+                        namespace.clone()
+                    }
+                } else {
+                    None
+                };
+                let list_options = ListOptions {
+                    label_selector: args.selector.clone(),
+                    accept: Some(MIME_JSON.to_owned()),
+                    ..ListOptions::default()
+                };
+                let client = ctx.require_client()?;
+                let response = client
+                    .list(&resource.gvr(), list_namespace.as_deref(), &list_options)
+                    .await?;
+                let list_doc = response.json_doc()?;
+                for item in split_list_items(&list_doc)? {
+                    let Some(name) = doc_name(&item) else {
+                        continue;
+                    };
+                    let target_namespace = if resource.is_namespaced() {
+                        if args.all_namespaces {
+                            doc_namespace(&item).map(str::to_owned)
+                        } else {
+                            namespace.clone()
+                        }
+                    } else {
+                        None
+                    };
+                    targets.push(WaitTarget {
+                        resource: resource.clone(),
+                        name: name.to_owned(),
+                        namespace: target_namespace,
+                    });
+                }
+                continue;
+            }
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "wait requires at least one object name",
+            ));
         }
     }
-    if targets.is_empty() {
+    if targets.is_empty() && args.resources.is_empty() && args.filename.is_none() {
         return Err(err_cold(
             CmdErrorKind::Usage,
             "wait requires at least one resource",
