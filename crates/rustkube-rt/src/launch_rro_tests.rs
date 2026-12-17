@@ -319,9 +319,9 @@ fn enter_userns_or_run(test_name: &str) -> bool {
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             let stdout = String::from_utf8_lossy(&o.stdout);
-            if std::env::var("RK_REQUIRE_PRIVILEGED").as_deref() == Ok("1")
-                || !stderr.contains("unshare failed")
-            {
+            let userns_denied = stderr.contains("unshare failed")
+                || (stderr.contains("unshare:") && stderr.contains("Operation not permitted"));
+            if std::env::var("RK_REQUIRE_PRIVILEGED").as_deref() == Ok("1") || !userns_denied {
                 panic!(
                     "userns mount test failed (status={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
                     o.status
