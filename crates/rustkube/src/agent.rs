@@ -189,6 +189,7 @@ options:
   --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
   --log-root <PATH>               CRI pod-log root (default: <data-dir>/logs; must match
                                   rustkube-rt --log-root)
+  --pod-manifest-path <PATH>      directory or file of static Pod manifests (default: disabled)
   --pod-cidr <CIDR>               spec.podCIDR registered for this Node
   --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
                                   (EFFECT: NoSchedule, PreferNoSchedule, NoExecute)
@@ -534,6 +535,9 @@ pub struct AgentConfig {
     pub data_dir: PathBuf,
     /// Optional CRI pod-log root override (`--log-root`; default `<data-dir>/logs`).
     pub log_root: Option<PathBuf>,
+    /// Optional static pod manifest directory or file (`--pod-manifest-path`;
+    /// disabled by default).
+    pub pod_manifest_path: Option<PathBuf>,
     /// `spec.podCIDR`.
     pub pod_cidr: Option<String>,
     /// Registration taints (`--register-with-taints`).
@@ -633,6 +637,7 @@ impl AgentConfig {
             client_ca_file: None,
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
             log_root: None,
+            pod_manifest_path: None,
             pod_cidr: None,
             taints: Vec::new(),
             labels: BTreeMap::new(),
@@ -744,6 +749,13 @@ impl AgentConfig {
             rk_kubelet::log_layout::LogLayout::validate_pod_logs_dir(log_root)
                 .map_err(|e| agent_err(e.detail().to_owned()))?;
         }
+        if let Some(manifest_path) = &self.pod_manifest_path {
+            if manifest_path.as_os_str().is_empty()
+                || manifest_path.to_string_lossy().contains('\0')
+            {
+                return Err(agent_err("--pod-manifest-path must be a non-empty path"));
+            }
+        }
         if let AgentRuntime::Rt { cgroup_parent, .. } = &self.runtime {
             if !cgroup_parent.is_absolute() {
                 return Err(agent_err("--cgroup-parent must be an absolute path"));
@@ -817,6 +829,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cgroup_parent = None;
     let mut data_dir = None;
     let mut log_root = None;
+    let mut pod_manifest_path = None;
     let mut pod_cidr = None;
     let mut fake = false;
     let mut no_default_cni = false;
@@ -946,6 +959,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
             "--data-dir" => data_dir = Some(PathBuf::from(value)),
             "--log-root" => log_root = Some(PathBuf::from(value)),
+            "--pod-manifest-path" => {
+                pod_manifest_path = (!value.is_empty()).then(|| PathBuf::from(value));
+            }
             "--pod-cidr" => pod_cidr = Some(value),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
@@ -1073,6 +1089,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 cgroup_parent,
                 data_dir,
                 log_root,
+                pod_manifest_path,
                 pod_cidr,
                 taints,
                 labels,
@@ -1138,6 +1155,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             cgroup_parent,
             data_dir,
             log_root,
+            pod_manifest_path,
             pod_cidr,
             taints,
             labels,
@@ -1170,6 +1188,7 @@ struct CommonFlags {
     cgroup_parent: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     log_root: Option<PathBuf>,
+    pod_manifest_path: Option<PathBuf>,
     pod_cidr: Option<String>,
     taints: Vec<TaintSpec>,
     labels: BTreeMap<String, String>,
@@ -1206,6 +1225,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         cfg.data_dir = d;
     }
     cfg.log_root = f.log_root;
+    cfg.pod_manifest_path = f.pod_manifest_path;
     cfg.pod_cidr = f.pod_cidr;
     cfg.pod_overlay = f.pod_overlay;
     cfg.pod_overlay_given = f.overlay_given;
@@ -2717,6 +2737,7 @@ impl AgentKubelet {
         kcfg.kubelet_port = i32::from(kubelet_port);
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.set_log_layout(&cfg.log_layout());
+        kcfg.static_pod_path.clone_from(&cfg.pod_manifest_path);
         kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         kcfg.taints.clone_from(&cfg.taints);

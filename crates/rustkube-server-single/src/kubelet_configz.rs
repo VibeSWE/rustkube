@@ -113,6 +113,9 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     put("clusterDNS", json!(kubelet.cluster_dns));
     put("resolvConf", json!(path_str(&kubelet.resolv_conf_path)));
     put("podLogsDir", json!(path_str(&kubelet.log_root)));
+    if let Some(path) = &kubelet.static_pod_path {
+        put("staticPodPath", json!(path_str(path)));
+    }
     put(
         "nodeStatusUpdateFrequency",
         json!(go_duration(kubelet.node_status_update_frequency)),
@@ -518,5 +521,17 @@ mod tests {
         assert_eq!(with_healthz["healthzPort"], 10248);
         assert_eq!(with_healthz["healthzBindAddress"], "127.0.0.1");
         assert_eq!(with_healthz["readOnlyPort"], 10255);
+    }
+
+    #[test]
+    fn emits_static_pod_path_only_when_configured() {
+        let mut k = sample_config();
+        k.static_pod_path = Some(PathBuf::from("/etc/kubernetes/manifests"));
+        let doc: Value =
+            serde_json::from_slice(&render(&k, &serving(ConfigzRuntime::Native))).unwrap();
+        assert_eq!(
+            doc[CONFIGZ_KUBELET_KEY]["staticPodPath"],
+            json!("/etc/kubernetes/manifests")
+        );
     }
 }

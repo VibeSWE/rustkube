@@ -291,6 +291,7 @@ mod node_shutdown;
 mod pod_logs;
 mod psa_conformance;
 mod rbac_semantics;
+mod static_mirror_pods;
 // RC16FB-01 / RC16FB-03: kube-apiserver-client signer, VAP status.
 mod rc17_csr_vap;
 mod rest_controllers;

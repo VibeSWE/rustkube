@@ -111,6 +111,7 @@ Options:
                                ~/.local/share/rustkube)
   --log-root <PATH>            CRI pod-log root (default: <data-dir>/logs; e.g. /var/log/pods
                                for upstream layout with sibling /var/log/containers symlinks)
+  --pod-manifest-path <PATH>   Directory or file of static Pod manifests (default: disabled)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
                                a real runtime so pods reach the API, else 127.0.0.1:6443)
@@ -1243,6 +1244,9 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         }
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--log-root" => state.cfg.log_root = Some(PathBuf::from(value)),
+        "--pod-manifest-path" => {
+            state.cfg.pod_manifest_path = (!value.is_empty()).then(|| PathBuf::from(value));
+        }
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
         "--audit-policy-file" => {

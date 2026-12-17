@@ -519,3 +519,28 @@ fn advertise_host_defaults_and_ipv6_bracketing() {
     c.advertise_host = Some("api.example.test".into());
     assert_eq!(c.advertise_host(), "api.example.test");
 }
+
+#[test]
+fn parses_and_validates_pod_manifest_path_flag() {
+    use crate::cli::{Command, is_known_flag, parse_args};
+    assert!(is_known_flag("--pod-manifest-path"));
+
+    let Command::RunSingleNode(default_cfg) = parse_args(["server"]).unwrap() else {
+        panic!("expected RunSingleNode");
+    };
+    assert_eq!(default_cfg.pod_manifest_path, None);
+
+    let Command::RunSingleNode(cfg) =
+        parse_args(["server", "--pod-manifest-path", "/etc/kubernetes/manifests"]).unwrap()
+    else {
+        panic!("expected RunSingleNode");
+    };
+    assert_eq!(
+        cfg.pod_manifest_path,
+        Some(PathBuf::from("/etc/kubernetes/manifests"))
+    );
+
+    let mut bad = ServerConfig::for_tests("/tmp/x");
+    bad.pod_manifest_path = Some(PathBuf::new());
+    assert!(bad.validate().is_err());
+}

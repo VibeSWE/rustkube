@@ -71,14 +71,20 @@ pub mod log_layout;
 #[cfg(target_os = "linux")]
 pub mod logind;
 pub mod manager;
+pub mod mirror_pod;
 pub mod node;
 pub mod node_drain;
 pub mod node_shutdown;
+pub mod pod_lookup;
 pub(crate) mod pod_worker;
 pub mod prior_checkpoint;
 pub mod probes;
 pub mod router;
 pub mod runtime;
+pub(crate) mod static_pod_yaml;
+pub mod static_pods;
+#[cfg(test)]
+mod static_pods_tests;
 pub mod status;
 pub mod sysctl;
 pub mod termination;

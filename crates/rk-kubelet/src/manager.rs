@@ -124,19 +124,39 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Routes one informer event to the pod worker owning its UID.
+/// Routes one informer event to the pod worker owning its UID (or, for a
+/// managed mirror pod, to the static pod controller — never spawning a
+/// duplicate `PodSource::Api` runtime worker).
 fn dispatch<E: KubeletEnv>(sh: &Arc<Shared<E>>, ev: &InformerEvent<PodObj>) {
+    let handle_one = |p: &Arc<PodObj>, removed: bool| {
+        if sh.mirrors.is_managed_mirror_pod(
+            &p.0,
+            sh.config.static_pod_path.is_some(),
+            &sh.config.node_name,
+        ) {
+            if let Some(tx) = lock(&sh.mirror_events).as_ref() {
+                let mev = if removed {
+                    crate::static_pods::MirrorInformerEvent::Deleted(Arc::clone(p))
+                } else {
+                    crate::static_pods::MirrorInformerEvent::Upsert(Arc::clone(p))
+                };
+                let _sent = tx.try_send(mev).is_ok();
+            }
+            return;
+        }
+        upsert(sh, p, removed);
+    };
     match ev {
-        InformerEvent::Added(p) | InformerEvent::Resync(p) => upsert(sh, p, false),
+        InformerEvent::Added(p) | InformerEvent::Resync(p) => handle_one(p, false),
         InformerEvent::Modified { old, new } => {
             if old.metadata.uid != new.metadata.uid {
                 // Delete + recreate collapsed into one event (relist): the
                 // old UID is gone, the new UID is a brand-new pod.
-                upsert(sh, old, true);
+                handle_one(old, true);
             }
-            upsert(sh, new, false);
+            handle_one(new, false);
         }
-        InformerEvent::Deleted(p) => upsert(sh, p, true),
+        InformerEvent::Deleted(p) => handle_one(p, true),
     }
 }
 
@@ -545,6 +565,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         } else {
             Vec::new()
         };
+        let mirrors = Arc::new(crate::mirror_pod::MirrorUidMap::new());
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -557,7 +578,8 @@ impl<E: KubeletEnv> Kubelet<E> {
             ),
             status: StatusManager::new(Arc::clone(&deps.client), ctx.clone())
                 .with_lister(informer.lister())
-                .with_clock(Arc::clone(&deps.clock)),
+                .with_clock(Arc::clone(&deps.clock))
+                .with_mirrors(Arc::clone(&mirrors)),
             probes: ProbeManager::new(probe_tx),
             backoff: Backoff::new(
                 config.backoff_initial,
@@ -593,6 +615,8 @@ impl<E: KubeletEnv> Kubelet<E> {
             service_informer: Mutex::new(None),
             runtime_class_cache: RuntimeClassCache::new(shutdown_rx),
             pleg_active: AtomicBool::new(false),
+            mirrors,
+            mirror_events: Mutex::new(None),
             deps,
             health: Arc::clone(&health),
             config,
@@ -835,6 +859,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             self.informer.lister(),
             self.shared.status.observed_cache(),
         )
+        .with_mirrors(Arc::clone(&self.shared.mirrors))
     }
 
     fn spawn(&self, fut: impl core::future::Future<Output = ()> + Send + 'static) {
@@ -864,6 +889,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             dm.adopt_node_resources(&node);
         }
         self.lease.set_node_uid(&node.metadata.uid);
+        sh.mirrors.set_node_uid(&node.metadata.uid);
         // Upstream `kubelet.go`: the node lease controller runs on its own
         // right after registration, independent of pod sync / orphan sweeps.
         self.spawn(lease_loop(
@@ -915,11 +941,26 @@ impl<E: KubeletEnv> Kubelet<E> {
         // started before any worker can exist.
         let publisher = Arc::clone(sh);
         self.spawn(async move { publisher.status.run_publisher().await });
+        let static_mirror_rx = sh.config.static_pod_path.as_ref().map(|_| {
+            let (tx, rx) = mpsc::channel(256);
+            *lock(&sh.mirror_events) = Some(tx);
+            rx
+        });
         self.start_informer();
         self.informer
             .wait_for_sync()
             .await
             .map_err(|e| err(ErrorKind::Api, format!("pod informer sync: {e}")))?;
+        if let (Some(manifest_path), Some(mirror_rx)) =
+            (sh.config.static_pod_path.clone(), static_mirror_rx)
+        {
+            self.spawn(crate::static_pods::run_controller(
+                Arc::clone(sh),
+                manifest_path,
+                self.informer.lister(),
+                mirror_rx,
+            ));
+        }
         if !complete_history_recovery(sh, &self.informer) {
             self.orphans_pending.store(true, Ordering::Release);
         }
@@ -1480,13 +1521,14 @@ async fn sweep_orphans<E: KubeletEnv>(
             return Err(e);
         }
     };
-    // 2. Then what the API (cache) knows.
-    let known: HashSet<String> = informer
+    // 2. Then what the API (cache) knows, plus active static pod UIDs.
+    let mut known: HashSet<String> = informer
         .lister()
         .list_all()
         .iter()
         .map(|p| p.metadata.uid.clone())
         .collect();
+    known.extend(sh.mirrors.static_uids());
     candidates.retain(|u, _| !known.contains(u));
     // Never bulk-prune `userns` or `alloc` against a stale worker snapshot,
     // and never release checkpointed user-ID ranges while volume or rootfs
@@ -1668,7 +1710,7 @@ fn surviving_orphan<E: KubeletEnv>(
     let senders = lock(&sh.senders);
     leaked
         .iter()
-        .any(|u| !known.contains(u) && !senders.contains_key(u))
+        .any(|u| !known.contains(u) && !senders.contains_key(u) && !sh.mirrors.is_static_uid(u))
 }
 
 /// Final re-check of an orphan candidate; on success the UID is marked as
@@ -1704,7 +1746,7 @@ async fn claim_orphan<E: KubeletEnv>(
         .iter()
         .any(|p| p.metadata.uid == uid);
     let senders = lock(&sh.senders);
-    if in_cache || senders.contains_key(uid) {
+    if in_cache || senders.contains_key(uid) || sh.mirrors.is_static_uid(uid) {
         return Claim::Skip;
     }
     // Exclusive: a concurrent sweep that already claimed this UID owns its
@@ -2190,6 +2232,7 @@ async fn node_status_loop<E: KubeletEnv>(
                 .await
                 {
                     lease.set_node_uid(&node.metadata.uid);
+                    sh.mirrors.set_node_uid(&node.metadata.uid);
                     node_uid.clone_from(&node.metadata.uid);
                     reporter = NodeStatusReporter::default();
                     lock(&stats).node_reregistrations += 1;

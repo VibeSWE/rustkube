@@ -244,6 +244,11 @@ impl NodeStreamingBackend {
     /// names (a sandbox of the same name but another UID — a previous Pod still
     /// being torn down — is never chosen), else the newest one of that name.
     async fn sandbox(&self, pod: &PodRef) -> Result<SandboxInfo, BackendError> {
+        let resolved_uid = pod.uid.as_deref().map(|u| {
+            self.pods
+                .as_ref()
+                .map_or_else(|| u.to_owned(), |p| p.runtime_uid(u))
+        });
         self.runtime
             .sandboxes()
             .await?
@@ -251,7 +256,7 @@ impl NodeStreamingBackend {
             .filter(|s| {
                 s.namespace == pod.namespace
                     && s.name == pod.name
-                    && pod.uid.as_deref().is_none_or(|u| u == s.pod_uid)
+                    && resolved_uid.as_deref().is_none_or(|u| u == s.pod_uid)
             })
             .max_by_key(|s| s.created_ns)
             .ok_or_else(|| match &pod.uid {
@@ -365,7 +370,8 @@ impl NodeStreamingBackend {
                     )));
                 }
             }
-            let pod_dir = format!("{}_{}_{pod_uid}", pod_ref.namespace, pod_ref.name);
+            let runtime_uid = pods.runtime_uid(&pod_uid);
+            let pod_dir = format!("{}_{}_{runtime_uid}", pod_ref.namespace, pod_ref.name);
             let full_cid = match validate_container_log_status(
                 &pod_ref.name,
                 &pod_status,
@@ -377,7 +383,7 @@ impl NodeStreamingBackend {
                     if let Some(prev_target) = self
                         .fallback_previous_disk_log(
                             &pod_status,
-                            &pod_uid,
+                            &runtime_uid,
                             &pod_dir,
                             &target.container,
                         )
@@ -393,38 +399,25 @@ impl NodeStreamingBackend {
                 .strip_prefix(CONTAINER_ID_PREFIX)
                 .unwrap_or(full_cid.as_str());
             let sb = self.runtime.sandboxes().await?.into_iter().find(|s| {
-                s.pod_uid == pod_uid && s.namespace == pod_ref.namespace && s.name == pod_ref.name
+                s.pod_uid == runtime_uid
+                    && s.namespace == pod_ref.namespace
+                    && s.name == pod_ref.name
             });
-            if let Some(sb) = sb {
-                if let Some(c) = self
-                    .runtime
-                    .containers(&pod_uid)
+            let runtime_hit = if let Some(sb) = sb {
+                self.runtime
+                    .containers(&runtime_uid)
                     .await?
                     .into_iter()
                     .find(|c| c.id == raw_cid && c.name == target.container)
-                {
-                    (sb, c)
-                } else {
-                    let Some(attempt) =
-                        verified_attempt_from_cid(&pod_uid, &target.container, raw_cid)
-                    else {
-                        return Err(BackendError::not_found(format!(
-                            "container {:?} ({raw_cid}) in pod {}/{} not found in runtime",
-                            target.container, pod_ref.namespace, pod_ref.name
-                        )));
-                    };
-                    return self
-                        .verify_disk_log_target(
-                            pod_dir,
-                            &target.container,
-                            attempt,
-                            pod_ref,
-                            raw_cid,
-                        )
-                        .await;
-                }
+                    .map(|c| (sb, c))
             } else {
-                let Some(attempt) = verified_attempt_from_cid(&pod_uid, &target.container, raw_cid)
+                None
+            };
+            if let Some(hit) = runtime_hit {
+                hit
+            } else {
+                let Some(attempt) =
+                    verified_attempt_from_cid(&runtime_uid, &target.container, raw_cid)
                 else {
                     return Err(BackendError::not_found(format!(
                         "container {:?} ({raw_cid}) in pod {}/{} not found in runtime",
@@ -651,7 +644,7 @@ impl NodeStreamingBackend {
         };
         let requested = pods
             .pod_and_status(&target.pod.namespace, &target.pod.name)
-            .filter(|(pod, _)| pod.metadata.uid == c.pod_uid)
+            .filter(|(pod, _)| pods.runtime_uid(&pod.metadata.uid) == c.pod_uid)
             .map(|(pod, _)| resolve_by_name(&pod, &target.container));
         let requested = match requested {
             Some(Ok(p)) => p,
@@ -727,7 +720,7 @@ impl NodeStreamingBackend {
         let Some((pod, _)) = pods.pod_and_status(&target.pod.namespace, &target.pod.name) else {
             return false;
         };
-        if pod.metadata.uid != c.pod_uid {
+        if pods.runtime_uid(&pod.metadata.uid) != c.pod_uid {
             return false;
         }
         let spec = &pod.spec;
@@ -774,10 +767,11 @@ impl NodeStreamingBackend {
             let Some((current, _status)) = pods.pod_and_status(&pod.namespace, &pod.name) else {
                 return Err(BackendError::not_found("pod does not exist"));
             };
-            let uid = current.metadata.uid.clone();
-            if uid.is_empty() || pod.uid.as_ref().is_some_and(|u| *u != uid) {
+            let api_uid = current.metadata.uid.clone();
+            if api_uid.is_empty() || pod.uid.as_ref().is_some_and(|u| *u != api_uid) {
                 return Err(BackendError::not_found("pod not found"));
             }
+            let uid = pods.runtime_uid(&api_uid);
             let matching = self
                 .runtime
                 .sandboxes()
@@ -2019,6 +2013,9 @@ fn ensure_fake_log(path: &Path, line: &[u8]) -> io::Result<()> {
         Err(e) => Err(e),
     }
 }
+
+#[cfg(test)]
+mod mirror_log_tests;
 
 #[cfg(test)]
 mod tests {
