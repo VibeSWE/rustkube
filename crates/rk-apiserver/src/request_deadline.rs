@@ -665,6 +665,81 @@ pub(crate) fn bound(own: Instant) -> Instant {
     deadline().map_or(own, |d| own.min(d))
 }
 
+/// Zero-allocation header snapshot for timeout error formatting (`HeaderValue`
+/// clones are `Bytes`-backed atomic refcounts; only multi-header `Accept`
+/// allocates a comma-joined `String`).
+enum TimeoutHeader {
+    Empty,
+    Single(http::HeaderValue),
+    Multi(String),
+}
+
+impl TimeoutHeader {
+    fn from_single(headers: &http::HeaderMap, name: http::header::HeaderName) -> Self {
+        headers.get(name).cloned().map_or(Self::Empty, Self::Single)
+    }
+
+    fn from_list(headers: &http::HeaderMap, name: &http::header::HeaderName) -> Self {
+        let mut iter = headers.get_all(name).iter();
+        let Some(first) = iter.next() else {
+            return Self::Empty;
+        };
+        if iter.next().is_none() {
+            return Self::Single(first.clone());
+        }
+        let mut joined = String::new();
+        for v in headers.get_all(name) {
+            let Ok(s) = v.to_str() else { continue };
+            if !joined.is_empty() {
+                joined.push_str(", ");
+            }
+            joined.push_str(s);
+        }
+        Self::Multi(joined)
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Single(v) => v.to_str().unwrap_or(""),
+            Self::Multi(s) => s.as_str(),
+        }
+    }
+}
+
+/// Snapshot of the minimal request metadata needed to render a `504` timeout
+/// error response without eagerly allocating `String`s on the hot path.
+pub(crate) struct TimeoutMeta {
+    uri: http::Uri,
+    accept: TimeoutHeader,
+    user_agent: TimeoutHeader,
+}
+
+impl TimeoutMeta {
+    pub(crate) fn from_parts(parts: &http::request::Parts) -> Self {
+        Self {
+            uri: parts.uri.clone(),
+            accept: TimeoutHeader::from_list(&parts.headers, &http::header::ACCEPT),
+            user_agent: TimeoutHeader::from_single(&parts.headers, http::header::USER_AGENT),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn error_response(&self, e: &ApiError) -> crate::rest::RestResponse {
+        let target = self
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        crate::rest::error_response_for_request(
+            self.accept.as_str(),
+            target,
+            self.user_agent.as_str(),
+            e,
+        )
+    }
+}
+
 #[cfg(test)]
 #[path = "request_deadline_tests.rs"]
 mod tests;

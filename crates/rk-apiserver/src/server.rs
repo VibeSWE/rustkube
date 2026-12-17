@@ -1091,77 +1091,6 @@ struct RequestMeta<'a> {
     accept: &'a str,
 }
 
-/// Zero-allocation header snapshot for timeout error formatting (`HeaderValue`
-/// clones are `Bytes`-backed atomic refcounts; only multi-header `Accept`
-/// allocates a comma-joined `String`).
-enum TimeoutHeader {
-    Empty,
-    Single(http::HeaderValue),
-    Multi(String),
-}
-
-impl TimeoutHeader {
-    fn from_single(headers: &http::HeaderMap, name: http::header::HeaderName) -> Self {
-        headers.get(name).cloned().map_or(Self::Empty, Self::Single)
-    }
-
-    fn from_list(headers: &http::HeaderMap, name: &http::header::HeaderName) -> Self {
-        let mut iter = headers.get_all(name).iter();
-        let Some(first) = iter.next() else {
-            return Self::Empty;
-        };
-        if iter.next().is_none() {
-            return Self::Single(first.clone());
-        }
-        Self::Multi(header_list_cow(headers, name).into_owned())
-    }
-
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Empty => "",
-            Self::Single(v) => v.to_str().unwrap_or(""),
-            Self::Multi(s) => s.as_str(),
-        }
-    }
-}
-
-struct TimeoutMeta {
-    uri: http::Uri,
-    accept: TimeoutHeader,
-    user_agent: TimeoutHeader,
-}
-
-impl TimeoutMeta {
-    fn from_parts(parts: &http::request::Parts) -> Self {
-        Self {
-            uri: parts.uri.clone(),
-            accept: TimeoutHeader::from_list(&parts.headers, &http::header::ACCEPT),
-            user_agent: TimeoutHeader::from_single(&parts.headers, http::header::USER_AGENT),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn timeout_response(&self, head: bool, e: &ApiError) -> (Response<ResBody>, bool) {
-        let target = self
-            .uri
-            .path_and_query()
-            .map_or("/", http::uri::PathAndQuery::as_str);
-        (
-            build(
-                error_response_for_request(
-                    self.accept.as_str(),
-                    target,
-                    self.user_agent.as_str(),
-                    e,
-                ),
-                head,
-            ),
-            false,
-        )
-    }
-}
-
 /// Serve under the deadline measured at receipt. Non-mutating bounded requests
 /// run pinned in place (no `Box::pin`, single URL parse threaded into APF and
 /// REST); mutating requests run via `serve_detached` so a pending write can
@@ -1182,19 +1111,19 @@ where
     if !received.is_bounded() {
         return handle_request_parsed(shared, peer, parts, body, parsed).await;
     }
-    let meta = TimeoutMeta::from_parts(&parts);
+    let meta = crate::request_deadline::TimeoutMeta::from_parts(&parts);
     if !received.is_mutating() {
         return received
             .serve(
                 handle_request_parsed(shared, peer, parts, body, parsed),
-                |e| meta.timeout_response(head, &e),
+                |e| (build(meta.error_response(&e), head), false),
             )
             .await;
     }
     let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
     let handler = async move { handle_request(&shared, &peer, parts, body).await };
     received
-        .serve_detached(handler, |e| meta.timeout_response(head, &e))
+        .serve_detached(handler, |e| (build(meta.error_response(&e), head), false))
         .await
 }
 
