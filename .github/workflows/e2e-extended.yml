@@ -188,6 +188,7 @@ jobs:
       RK_NIGHTLY_GUARD: "0"     # no K3s on this runner, so the homelab load guard does not apply
       RK_2N_IFACE: host0        # nspawn node interface
       RK_2N_DEBUG_CAPTURE: "1"
+      RK_2N_LOCAL_CSI: "1"      # keep built-in local.csi.rustkube.io + default StorageClass (like kind's standard)
     steps:
       - name: Free runner disk and stop Docker
         run: |

@@ -2021,9 +2021,7 @@ impl<E: KubeletEnv> Worker<E> {
         // budget. The status manager already has the last observation.
         if self.is_deleting() && self.st.failed.is_none() {
             let pod = self.status_pod();
-            if let Some(status) =
-                crate::status::graceful_deletion_status(&pod, to_time(self.sh.deps.clock.now()))
-            {
+            if let Some(status) = crate::status::graceful_deletion_status(&pod) {
                 self.record_status(&status, false);
             }
         }
