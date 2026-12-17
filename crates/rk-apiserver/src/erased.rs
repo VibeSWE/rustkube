@@ -90,7 +90,11 @@ pub(crate) trait DynApiObj: Any + Send + Sync + fmt::Debug {
     ) -> Result<(), WireError>;
     fn encode_json(&self, out: &mut Vec<u8>) -> Result<(), WireError>;
     fn encode_protobuf_body_len(&self) -> Result<usize, WireError>;
-    fn encode_protobuf_body(&self, out: &mut Vec<u8>) -> Result<(), WireError>;
+    fn encode_protobuf_body_with_len(
+        &self,
+        body_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError>;
     fn encode_partial_json(&self, version: MetaVersion, out: &mut Vec<u8>)
     -> Result<(), WireError>;
     fn encode_partial_protobuf(
@@ -272,8 +276,12 @@ impl<K: ApiKind> DynApiObj for K {
         rk_wire::encode_protobuf_body_len(self)
     }
 
-    fn encode_protobuf_body(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
-        rk_wire::encode_protobuf_body(self, out)
+    fn encode_protobuf_body_with_len(
+        &self,
+        body_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), WireError> {
+        rk_wire::encode_protobuf_body_with_len(self, body_len, out)
     }
 
     fn encode_partial_json(

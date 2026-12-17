@@ -1377,7 +1377,7 @@ pub(crate) struct ImpersonationModeCache {
 
 #[derive(Debug, Default)]
 struct ModeCacheInner {
-    map: HashMap<u128, usize>,
+    map: HashMap<u128, usize, crate::rest::Fnv1aBuildHasher>,
     order: VecDeque<u128>,
 }
 
@@ -1392,7 +1392,11 @@ struct DecisionCacheKey {
 
 #[derive(Debug, Default)]
 struct ExpiringDecisionCache {
-    map: HashMap<Arc<DecisionCacheKey>, (ImpersonationOutcome, Instant, u64)>,
+    map: HashMap<
+        Arc<DecisionCacheKey>,
+        (ImpersonationOutcome, Instant, u64),
+        crate::rest::Fnv1aBuildHasher,
+    >,
     order: VecDeque<(Instant, u64, Arc<DecisionCacheKey>)>,
     next_gen: u64,
 }

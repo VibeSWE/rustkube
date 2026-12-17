@@ -115,6 +115,26 @@ pub fn apply_doc<M: Message>(
     apply_doc_by_id(M::MSG, kind, doc, patch, validation)
 }
 
+/// Non-generic core of [`apply_doc`] returning only the patched [`DynDoc`] and
+/// strict-decoding warnings so callers can encode into a reusable scratch
+/// buffer without allocating an owned canonical JSON `Vec<u8>`.
+pub(crate) fn apply_doc_only_by_id(
+    msg_id: MsgId,
+    kind: PatchKind,
+    doc: &DynDoc,
+    patch: &[u8],
+    validation: rk_wire::FieldValidation,
+) -> ApiResult<(DynDoc, Vec<String>)> {
+    let opts = PatchOptions {
+        limits: PatchLimits::default(),
+        field_validation: ssa_validation(validation),
+    };
+    let out =
+        rk_ssa::apply_patch_with_options(kind.ssa(), doc, patch, descriptor_by_id(msg_id), &opts)
+            .map_err(|e| ApiError::from_status(e.to_status()))?;
+    Ok((out.doc, out.warnings))
+}
+
 /// Non-generic core of [`apply_doc`].
 pub(crate) fn apply_doc_by_id(
     msg_id: MsgId,
@@ -123,18 +143,12 @@ pub(crate) fn apply_doc_by_id(
     patch: &[u8],
     validation: rk_wire::FieldValidation,
 ) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
-    let opts = PatchOptions {
-        limits: PatchLimits::default(),
-        field_validation: ssa_validation(validation),
-    };
-    let out =
-        rk_ssa::apply_patch_with_options(kind.ssa(), doc, patch, descriptor_by_id(msg_id), &opts)
-            .map_err(|e| ApiError::from_status(e.to_status()))?;
+    let (patched, warnings) = apply_doc_only_by_id(msg_id, kind, doc, patch, validation)?;
     let json = crate::rest::with_stage_vec_infallible(|buf| {
         buf.reserve(patch.len().saturating_add(256));
-        out.doc.encode_canonical(buf);
+        patched.encode_canonical(buf);
     });
-    Ok((out.doc, json, out.warnings))
+    Ok((patched, json, warnings))
 }
 
 /// Applies `patch` of `kind` to the JSON document `current` (the stored
