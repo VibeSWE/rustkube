@@ -301,6 +301,6 @@ fn the_real_binary_saves_online_snapshot_via_kubeconfig_and_enforces_fences() {
         .unwrap();
     assert_eq!(bad_cons.status.code(), Some(2), "{bad_cons:?}");
 
-    let _ = srv.kill();
-    let _ = srv.wait();
+    drop(srv.kill());
+    drop(srv.wait());
 }

@@ -24,7 +24,7 @@ const SNAPSHOT_ACCEPT: &str = "application/octet-stream";
 /// Flags that are only valid for online snapshot saves.
 pub(super) const ONLINE_ONLY: [&str; 3] = ["--endpoint", "--consistency", "--timeout"];
 
-fn map_client_err(e: ClientError) -> Error {
+fn map_client_err(e: &ClientError) -> Error {
     let kind = match e.status_code() {
         Some(400 | 401 | 403 | 405 | 409 | 412) => ErrorKind::Refused,
         Some(501) => ErrorKind::Unsupported,
@@ -40,7 +40,7 @@ fn map_client_err(e: ClientError) -> Error {
 pub(super) fn save_online(p: &Parsed, file: &Path) -> Result<SaveReport, Failure> {
     let kubeconfig = match p.get("--kubeconfig") {
         Some(k) => k.to_owned(),
-        None => std::env::var("KUBECONFIG").map_err(|_| {
+        None => std::env::var("KUBECONFIG").map_err(|_err| {
             Failure::Usage(
                 "--endpoint requires --kubeconfig (or KUBECONFIG) for TLS/auth".to_owned(),
             )
@@ -77,7 +77,7 @@ pub(super) fn save_online(p: &Parsed, file: &Path) -> Result<SaveReport, Failure
         if endpoint.is_empty() {
             return Err(Failure::Usage("--endpoint must not be empty".to_owned()));
         }
-        cfg.server_url = endpoint.to_owned();
+        endpoint.clone_into(&mut cfg.server_url);
     }
     cfg.timeouts.request_timeout = timeout;
     cfg.timeouts.watch_idle_timeout = Some(timeout);
@@ -102,12 +102,14 @@ pub(super) fn save_online(p: &Parsed, file: &Path) -> Result<SaveReport, Failure
     let overwrite = p.has("--force");
     let dest = file.to_path_buf();
     let rep = rt.block_on(async move {
-        let mut ctx = RequestContext::default();
-        ctx.timeout = Some(timeout);
+        let ctx = RequestContext {
+            timeout: Some(timeout),
+            ..Default::default()
+        };
         let mut stream = client
             .post_path_stream(&ctx, "/raft/snapshot", &query, Some(SNAPSHOT_ACCEPT))
             .await
-            .map_err(map_client_err)?;
+            .map_err(|e| map_client_err(&e))?;
 
         let (tx, mut rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_CHANNEL_DEPTH);
         let writer_task = tokio::task::spawn_blocking(move || {
@@ -131,8 +133,8 @@ pub(super) fn save_online(p: &Parsed, file: &Path) -> Result<SaveReport, Failure
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    let mapped = map_client_err(e);
-                    let _ = tx.send(Err(mapped.detail().to_owned())).await;
+                    let mapped = map_client_err(&e);
+                    drop(tx.send(Err(mapped.detail().to_owned())).await);
                     stream_err = Some(mapped);
                     break;
                 }

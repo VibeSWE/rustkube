@@ -838,7 +838,11 @@ impl OutputFile {
         let f = rustix::fs::openat(
             &self.dir,
             tmp,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDWR
+                .union(OFlags::CREATE)
+                .union(OFlags::EXCL)
+                .union(OFlags::NOFOLLOW)
+                .union(OFlags::CLOEXEC),
             Mode::from_raw_mode(0o600),
         )
         .map(File::from)

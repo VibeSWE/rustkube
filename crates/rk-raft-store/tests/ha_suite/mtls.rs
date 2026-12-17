@@ -1513,9 +1513,9 @@ fn ha_capture_linearizable_from_follower_and_serializable_on_quorum_loss() {
     // Linearizable capture must fail once quorum is lost (does not silently return stale state).
     let survivor = std::sync::Arc::new(stores.remove(&follower).unwrap());
     let probe = std::sync::Arc::clone(&survivor);
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let t = std::thread::spawn(move || {
-        let _ = tx.send(block_on(probe.capture_with(ReadConsistency::Linearizable)).is_ok());
+        let _sent = tx.send(block_on(probe.capture_with(ReadConsistency::Linearizable)).is_ok());
     });
     match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(true) => panic!("linearizable capture must not succeed without quorum"),
@@ -1523,7 +1523,7 @@ fn ha_capture_linearizable_from_follower_and_serializable_on_quorum_loss() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
     }
     survivor.shutdown();
-    let _ = t.join();
+    drop(t.join());
 }
 
 #[test]
@@ -1574,7 +1574,7 @@ fn bench_ha_capture_latency() {
     ] {
         // Warmup
         for _ in 0..5 {
-            let _ = block_on(stores[&node].capture_with(consistency));
+            drop(block_on(stores[&node].capture_with(consistency)));
         }
         let mut us = Vec::with_capacity(50);
         for _ in 0..50 {
