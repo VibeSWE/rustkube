@@ -36,6 +36,7 @@
 //!
 //! `DST_SEED` / `DST_ITERS` select the sweep (default: 128 seeds from 0, coverage enforced).
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -1,5 +1,6 @@
 //! Tests for `CertificateSubjectRestriction` (N4) and `DefaultIngressClass` (W5).
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::BTreeMap;
 
 use rk_admission::plugins::certificate_subject_restriction::{

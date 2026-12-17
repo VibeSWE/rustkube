@@ -2,6 +2,7 @@
 //! R2-1, R2-2, R3-1, R3-2, R3-3 and R4-A2 images, torn writes into fresh and recycled
 //! slots, the legacy minor-0 rule, and [`WalEngine::prepare_step`].
 
+#![allow(clippy::cast_possible_truncation)]
 use core::ops::Range;
 
 use crate::engine::WalEngine;

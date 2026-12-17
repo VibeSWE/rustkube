@@ -109,7 +109,7 @@ const CKPT_FIXED: u64 = 48 + 4;
 const CKPT_ENTRY_FIXED: u64 = 4 + 4 + 24;
 
 /// Restore knobs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RestoreOptions {
     /// Exchange a non-empty target with the restored dir and keep its previous contents
     /// as `<name>.pre-restore-<nonce>` instead of refusing (never while its store runs).
@@ -124,6 +124,20 @@ pub struct RestoreOptions {
     /// [`DEFAULT_MAX_CHECKPOINT_BYTES`]). A larger one is refused before any target is
     /// created or swapped — the store would otherwise skip it and start empty.
     pub max_checkpoint_bytes: u64,
+}
+
+impl std::fmt::Debug for RestoreOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RestoreOptions")
+            .field("force", &self.force)
+            .field("cluster_id", &self.cluster_id)
+            .field(
+                "cluster_token",
+                &self.cluster_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("max_checkpoint_bytes", &self.max_checkpoint_bytes)
+            .finish()
+    }
 }
 
 impl Default for RestoreOptions {

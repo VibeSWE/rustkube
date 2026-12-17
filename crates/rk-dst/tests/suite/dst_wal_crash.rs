@@ -13,6 +13,7 @@
 //!   corrupted, or resurrected frame is ever accepted);
 //! * recovery is idempotent and the writer resumes exactly after the last valid frame.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::panic)]
 
 use std::cell::{Cell, RefCell};

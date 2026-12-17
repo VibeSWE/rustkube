@@ -1,5 +1,6 @@
 //! Rust ⇄ Rust end-to-end tests over in-memory transports.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Duration;

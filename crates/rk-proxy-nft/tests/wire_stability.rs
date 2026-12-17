@@ -10,6 +10,7 @@
 //! 58aa88ae, after the GETGEN-fence `BATCH_END` flag change), not from the code
 //! under test.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

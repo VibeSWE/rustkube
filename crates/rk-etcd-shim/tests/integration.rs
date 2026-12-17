@@ -4,6 +4,7 @@
 //! over real loopback HTTP/2 gRPC and HTTP/1.1 `/health`/`/version` connections,
 //! plus generic `KvStore` interoperability using `rk_dst::SimKvStore`.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::too_many_lines, clippy::expect_used)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

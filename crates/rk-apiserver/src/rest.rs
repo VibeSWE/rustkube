@@ -806,8 +806,12 @@ fn summarize_data(data: &[u8], max: usize) -> String {
     } else {
         let mut h = String::with_capacity(head.len() * 2);
         for &b in head {
-            h.push(char::from(HEX[usize::from(b >> 4)]));
-            h.push(char::from(HEX[usize::from(b & 0x0f)]));
+            h.push(char::from(
+                HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'),
+            ));
+            h.push(char::from(
+                HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0'),
+            ));
         }
         h
     };

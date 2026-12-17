@@ -585,8 +585,8 @@ impl LabelEnum for RequestScope {
 /// Compile-time lookup table of exact 3-digit HTTP status strings `"100"`..`"999"`
 /// (2.7 KiB in `.rodata`) so every 3-digit HTTP status code resolves to a `&'static str`
 /// in O(1) with zero heap allocation and is never collapsed to `"other"`.
-// BCE: compile-time table init (`n < 900`, so `n * 3 + 2 < 2700 == buf.len()`).
-#[allow(clippy::indexing_slicing)]
+// BCE: compile-time table init (`n < 900`, digits `< 10`, `n * 3 + 2 < 2700`).
+#[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
 const HTTP_CODE_3DIGIT_BYTES: [u8; 900 * 3] = {
     let mut buf = [0u8; 900 * 3];
     let mut n = 0usize;
@@ -2916,6 +2916,7 @@ mod tests {
                 .expect("le label must parse as f64");
             #[allow(
                 clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
                 reason = "histogram le labels are positive finite seconds"
             )]
             let expected_ns = (parsed * 1_000_000_000.0).round() as u64;

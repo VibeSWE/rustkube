@@ -159,9 +159,14 @@
 
 #![warn(missing_docs)]
 // Frozen Phase-0 spike (ADR-001 decided): it predates the workspace result-drop
-// lints (`cf8ef19`), and its best-effort `oneshot`/channel sends and stringly
-// spike errors are not worth rewriting. Shipped crates keep these lints denied.
-#![allow(clippy::let_underscore_must_use, clippy::map_err_ignore)]
+// and truncation lints (`cf8ef19`), and its best-effort `oneshot`/channel sends,
+// stringly spike errors, and spike casts are not worth rewriting. Shipped crates
+// keep these lints denied.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::let_underscore_must_use,
+    clippy::map_err_ignore
+)]
 
 pub mod net;
 pub mod wal;

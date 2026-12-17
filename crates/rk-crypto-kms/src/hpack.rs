@@ -27,16 +27,16 @@ fn bad(detail: &'static str) -> KmsError {
 fn put_int(out: &mut Vec<u8>, prefix_bits: u32, flags: u8, mut v: usize) {
     let max = (1usize << prefix_bits) - 1;
     if v < max {
-        out.push(flags | v as u8);
+        out.push(flags | u8::try_from(v).unwrap_or(0));
         return;
     }
-    out.push(flags | max as u8);
+    out.push(flags | u8::try_from(max).unwrap_or(0));
     v -= max;
     while v >= 0x80 {
-        out.push((v & 0x7f) as u8 | 0x80);
+        out.push(u8::try_from(v & 0x7f).unwrap_or(0) | 0x80);
         v >>= 7;
     }
-    out.push(v as u8);
+    out.push(u8::try_from(v).unwrap_or(0));
 }
 
 fn put_str(out: &mut Vec<u8>, s: &[u8]) {
@@ -346,5 +346,19 @@ mod tests {
         assert!(huffman_decode(&[0x1E], &mut Vec::new()).is_err());
         // Header-list cap.
         assert!(d.decode(&block, 64, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn put_int_exact_prefix_max_emits_zero_continuation() {
+        // RFC 7541 §5.1: values equal to 2^N - 1 must set all prefix bits and append a 0x00 byte.
+        let mut out = Vec::new();
+        put_int(&mut out, 7, 0x80, 127);
+        assert_eq!(out, [0xff, 0x00]);
+        out.clear();
+        put_int(&mut out, 4, 0x00, 15);
+        assert_eq!(out, [0x0f, 0x00]);
+        out.clear();
+        put_int(&mut out, 7, 0x80, 126);
+        assert_eq!(out, [0xfe]);
     }
 }

@@ -14,7 +14,8 @@
     clippy::expect_used,
     clippy::panic,
     clippy::let_underscore_must_use,
-    clippy::map_err_ignore
+    clippy::map_err_ignore,
+    clippy::cast_possible_truncation
 )]
 
 use std::collections::{BTreeMap, VecDeque};

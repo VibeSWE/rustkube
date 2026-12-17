@@ -5,6 +5,7 @@
 //! passing (`HelperServer` + `ScmBackend`), real Linux PTYs (`TIOCSWINSZ`), real TCP
 //! forwarding, and cgroup v2 `/metrics/resource` scraping.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

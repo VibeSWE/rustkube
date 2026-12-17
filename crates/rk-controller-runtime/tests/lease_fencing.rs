@@ -19,6 +19,7 @@
 //!    jumps, ambiguous write resolutions, monotonic gate step-downs, and stale-write
 //!    rejections all occurred.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -10,6 +10,7 @@
 //! The oracle commit log ([`DstMvcc::audit_log`]) is reconstructed independently from
 //! acknowledged-or-ambiguous `TxnOutcome`s, never from the store's watch machinery.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(dead_code, clippy::panic)]
 
 use std::collections::BTreeMap;

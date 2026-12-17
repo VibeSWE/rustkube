@@ -7,6 +7,7 @@
 //! 4. Extreme `f64` formatting (`1e100`, `1e-100`, `f64::MAX`, `f64::MIN_POSITIVE`, `-0.0`,
 //!    `NaN`, `+Inf`, `-Inf`).
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::too_many_lines)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

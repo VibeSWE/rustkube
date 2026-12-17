@@ -712,6 +712,7 @@ impl Layout {
         let man_target = if parent_dir(manifest) == parent {
             rel.join(GEN_MANIFEST)
         } else {
+            // PERF-ALLOW(unpinned-fs-confinement): resolves operator-supplied --out parent into an absolute symlink target, not a confinement check.
             fs::canonicalize(parent)
                 .map_err(|e| io_err("resolve", parent, &e))?
                 .join(&rel)

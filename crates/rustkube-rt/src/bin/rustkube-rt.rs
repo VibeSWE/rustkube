@@ -6,6 +6,8 @@
 //! Normally spawned (and respawned) by `rustkube-anchor`, which sets
 //! `RK_RT_GENERATION`; see [`rustkube_rt::rt::main_with_args`].
 
+#![deny(clippy::indexing_slicing)]
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

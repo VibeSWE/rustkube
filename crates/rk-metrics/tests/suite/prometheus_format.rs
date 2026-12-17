@@ -1,6 +1,7 @@
 //! Prometheus Text Exposition Format 0.0.4 & OpenMetrics 1.0.0 specification tests,
 //! float formatting edge cases, and upstream Kubernetes v1.37 parity verification.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 

@@ -489,6 +489,7 @@ mod tests {
         assert_eq!(Headers::decode_block(&raw).unwrap(), headers);
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     fn raw_block(pairs: &[(&str, &str)]) -> Vec<u8> {
         let mut raw = Vec::new();
         raw.extend_from_slice(&(pairs.len() as u32).to_be_bytes());

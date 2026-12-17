@@ -23,6 +23,7 @@
 //! ([`RotationStamp::after`]).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
 use core::fmt;

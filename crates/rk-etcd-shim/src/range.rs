@@ -113,13 +113,17 @@ fn is_prefix_end(prefix: &[u8], range_end: &[u8]) -> bool {
     if range_end.len() != pos + 1 {
         return false;
     }
-    range_end[..pos] == prefix[..pos] && range_end[pos] == prefix[pos] + 1
+    range_end.get(..pos) == prefix.get(..pos)
+        && range_end
+            .get(pos)
+            .zip(prefix.get(pos))
+            .is_some_and(|(&r, &p)| r == p.wrapping_add(1))
 }
 
 /// Longest byte prefix shared by `a` and `b`.
 pub fn longest_common_prefix(a: &[u8], b: &[u8]) -> Vec<u8> {
     let len = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-    a[..len].to_vec()
+    a.get(..len).unwrap_or(a).to_vec()
 }
 
 /// Apply etcd `min/max` mod/create revision filters in place.

@@ -2368,6 +2368,7 @@ pub fn release_rootfs_with(container_dir: &Path, mounts: &mut impl MountTable) -
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
 

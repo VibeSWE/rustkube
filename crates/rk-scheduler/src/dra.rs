@@ -2538,8 +2538,9 @@ impl DraWriteLog {
                 self.entries.len() - 1
             }
         };
-        // `idx` is in bounds by construction.
         let len = self.entries.len();
+        // BCE: `idx` is in bounds by construction (`position` or `len - 1` after `push`).
+        #[allow(clippy::indexing_slicing)]
         &mut self.entries[idx.min(len - 1)]
     }
 }
@@ -4307,6 +4308,7 @@ struct CleanupLease {
     namespace: String,
     name: String,
     uid: String,
+    // PERF-ALLOW(secret-derive-debug): formatted as `{pod_uid}/{entry_uid}/{attempt}`, not credential material.
     token: String,
     /// Local (monotonic) expiry: taken **before** the acquiring patch was
     /// sent, so it never outlives the server-side lease.

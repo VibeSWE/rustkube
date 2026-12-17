@@ -149,7 +149,7 @@ pub const DEFAULT_HA_RETRY_PERIOD: Duration = Duration::from_secs(2);
 
 /// 3-voter (1..=7) HA control-plane consensus & Lease leader-election settings
 /// for `rustkube server --ha-cluster` / `server --node-id N --initial-cluster ...`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct HaClusterConfig {
     /// This voter's 1-based Raft node ID (must be present in [`Self::initial_cluster`]).
     pub node_id: NodeId,
@@ -181,6 +181,26 @@ pub struct HaClusterConfig {
     pub renew_deadline: Duration,
     /// Interval between Lease acquire/renew attempts (`retry_period * 1.2 < renew_deadline`).
     pub retry_period: Duration,
+}
+
+impl std::fmt::Debug for HaClusterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HaClusterConfig")
+            .field("node_id", &self.node_id)
+            .field("cluster_token", &"<redacted>")
+            .field("initial_cluster", &self.initial_cluster)
+            .field("raft_bind_addr", &self.raft_bind_addr)
+            .field("raft_tls_dir", &self.raft_tls_dir)
+            .field("dns_suffix", &self.dns_suffix)
+            .field("tick", &self.tick)
+            .field("election_ticks", &self.election_ticks)
+            .field("fault_wal_stall_file", &self.fault_wal_stall_file)
+            .field("fault_rbac_publish_delay", &self.fault_rbac_publish_delay)
+            .field("lease_duration", &self.lease_duration)
+            .field("renew_deadline", &self.renew_deadline)
+            .field("retry_period", &self.retry_period)
+            .finish()
+    }
 }
 
 impl Default for HaClusterConfig {

@@ -11,6 +11,7 @@
 //! core crates remains intact (`cargo xtask dep-lint`).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
 pub mod backend;

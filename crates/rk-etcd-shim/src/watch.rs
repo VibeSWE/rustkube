@@ -133,10 +133,8 @@ impl OutboundSink {
     /// Send a `WatchResponse` respecting both channel capacity and the byte budget.
     /// Returns `false` if the client closed the response stream.
     async fn send(&self, resp: WatchResponse) -> bool {
-        let charge = resp
-            .encoded_len()
-            .clamp(1, MAX_STREAM_OUTBOUND_BYTES)
-            .min(u32::MAX as usize) as u32;
+        let charge = u32::try_from(resp.encoded_len().clamp(1, MAX_STREAM_OUTBOUND_BYTES))
+            .unwrap_or(u32::MAX);
         let permit = tokio::select! {
             biased;
             _ = self.tx.closed() => return false,
@@ -160,10 +158,8 @@ impl OutboundSink {
         resp: WatchResponse,
         cancel_rx: &mut oneshot::Receiver<()>,
     ) -> SendOutcome {
-        let charge = resp
-            .encoded_len()
-            .clamp(1, MAX_STREAM_OUTBOUND_BYTES)
-            .min(u32::MAX as usize) as u32;
+        let charge = u32::try_from(resp.encoded_len().clamp(1, MAX_STREAM_OUTBOUND_BYTES))
+            .unwrap_or(u32::MAX);
         let permit = tokio::select! {
             biased;
             _ = self.tx.closed() => return SendOutcome::Closed,
@@ -1214,12 +1210,15 @@ async fn emit_batch_with_limit<S: KvStore>(
     let mut rev_events: Vec<mvccpb::Event> = Vec::new();
 
     let mut i = 0usize;
-    while i < batch.len() {
-        let rev = batch[i].rev().get();
+    while let Some(first) = batch.get(i) {
+        let rev = first.rev().get();
         rev_events.clear();
         let mut rev_bytes = 0usize;
-        while i < batch.len() && batch[i].rev().get() == rev {
-            if let Some(proto_ev) = convert_watch_event(ctx, &batch[i], last_notified_rev) {
+        while let Some(ev) = batch.get(i) {
+            if ev.rev().get() != rev {
+                break;
+            }
+            if let Some(proto_ev) = convert_watch_event(ctx, ev, last_notified_rev) {
                 rev_bytes = rev_bytes.saturating_add(proto_ev.encoded_len());
                 rev_events.push(proto_ev);
             }

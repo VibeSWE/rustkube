@@ -7,6 +7,7 @@
 //!   then lowest alphabetical name), and respects explicit `spec.ingressClassName`
 //!   and legacy `kubernetes.io/ingress.class` annotations.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::BTreeMap;
 use std::time::Duration;
 

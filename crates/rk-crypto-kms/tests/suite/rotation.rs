@@ -1,6 +1,7 @@
 //! Exit criterion 2: online rotation re-encrypts in place (across keys and providers),
 //! old keys can then be destroyed, and concurrent writers never lose an update.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};

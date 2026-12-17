@@ -60,10 +60,11 @@ pub(crate) fn check_crate_unsafe_and_root_attrs(
     let roots = collect_crate_root_files(crate_dir)?;
     let is_hot = is_designated_hot_kernel_crate(&pkg.name);
     let tier = classify_tier(&pkg.name);
-    let requires_forbid_unsafe =
-        is_shipped_crate(&pkg.name, tier) && !is_unsafe_code_src_allowlisted(&pkg.name);
+    let is_shipped = is_shipped_crate(&pkg.name, tier);
+    let requires_deny_indexing = is_hot || is_shipped;
+    let requires_forbid_unsafe = is_shipped && !is_unsafe_code_src_allowlisted(&pkg.name);
 
-    if !is_hot && !requires_forbid_unsafe {
+    if !requires_deny_indexing && !requires_forbid_unsafe {
         return Ok(());
     }
 
@@ -71,12 +72,12 @@ pub(crate) fn check_crate_unsafe_and_root_attrs(
         let raw = fs::read_to_string(&abs_path)
             .map_err(|err| format!("failed to read `{}`: {err}", abs_path.display()))?;
         let (has_forbid_unsafe, has_deny_indexing) = find_inner_lint_attrs(&raw);
-        if is_hot && !has_deny_indexing {
+        if requires_deny_indexing && !has_deny_indexing {
             violations.push(Violation {
                 rule: RuleId::HotCrateMissingIndexingDeny,
                 crate_name: pkg.name.clone(),
                 message: format!(
-                    "designated hot kernel `{}` crate root `{rel_path}` must declare `#![deny(clippy::indexing_slicing)]` (AGENTS.md §2)",
+                    "shipped crate `{}` crate root `{rel_path}` must declare `#![deny(clippy::indexing_slicing)]`",
                     pkg.name
                 ),
                 path: Vec::new(),

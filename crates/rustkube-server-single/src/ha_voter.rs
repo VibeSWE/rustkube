@@ -124,7 +124,7 @@ pub fn validate_election_ticks(ticks: u32) -> Result<(), ServerError> {
 }
 
 /// Configuration of one `--ha-voter` process.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HaVoterConfig {
     /// Data root; the replica lives in `<data-dir>/ha/{wal,checkpoints}`.
     pub data_dir: PathBuf,
@@ -165,6 +165,28 @@ pub struct HaVoterConfig {
     /// voter inherits the server's, with the minimum age already capped at its
     /// compaction retention.
     pub history: crate::history::HistoryBudget,
+}
+
+impl std::fmt::Debug for HaVoterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HaVoterConfig")
+            .field("data_dir", &self.data_dir)
+            .field("node_id", &self.node_id)
+            .field("cluster_token", &"<redacted>")
+            .field("initial_cluster", &self.initial_cluster)
+            .field("raft_bind_addr", &self.raft_bind_addr)
+            .field("client_bind_addr", &self.client_bind_addr)
+            .field("tls_dir", &self.tls_dir)
+            .field("dns_suffix", &self.dns_suffix)
+            .field("wal", &self.wal)
+            .field("tick", &self.tick)
+            .field("election_ticks", &self.election_ticks)
+            .field("write_timeout", &self.write_timeout)
+            .field("fault_wal_stall_file", &self.fault_wal_stall_file)
+            .field("forward_writes", &self.forward_writes)
+            .field("history", &self.history)
+            .finish()
+    }
 }
 
 impl Default for HaVoterConfig {

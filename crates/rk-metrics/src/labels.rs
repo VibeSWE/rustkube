@@ -294,6 +294,7 @@ impl<T, const K: usize> Index<T, K> {
     #[inline]
     fn bucket(&self, hash: u64) -> Option<&AtomicUsize> {
         // `buckets.len()` is a power of two; truncating the hash keeps its low bits.
+        #[allow(clippy::cast_possible_truncation)]
         let at = (hash as usize) & (self.buckets.len() - 1);
         self.buckets.get(at)
     }

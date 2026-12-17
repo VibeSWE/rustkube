@@ -611,7 +611,9 @@ pub fn lower(ir: &Ir, manifest: &Manifest) -> Result<Model, ApigenError> {
         };
         let mut first_field = 0usize;
         for (mi, m) in g.messages.iter().enumerate() {
-            let id = gm.msg_base.saturating_add(mi as u16);
+            let id = gm
+                .msg_base
+                .saturating_add(u16::try_from(mi).unwrap_or(u16::MAX));
             let mm = lower_message(&g.key, m, id, first_field, &mut gm, &locs, |target| {
                 crate_deps(ci, crate_of[target].unwrap_or_default())
             })?;
@@ -745,7 +747,7 @@ fn index_messages(ir: &Ir) -> Result<(BTreeMap<String, MsgLoc>, Vec<usize>), Api
                 MsgLoc {
                     group: gi,
                     index: mi,
-                    id: id as u16,
+                    id: u16::try_from(id).unwrap_or(u16::MAX),
                 },
             );
         }
@@ -884,7 +886,7 @@ fn lower_message(
         first_field,
         proto_off,
         lut_off,
-        max_tag: max_tag as u16,
+        max_tag: u16::try_from(max_tag).unwrap_or(u16::MAX),
         n_flat: 0,
     })
 }
@@ -1578,7 +1580,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let name = format!("{prefix}{i}");
-                field(&name, &name, first_tag + i as u32)
+                field(&name, &name, first_tag + u32::try_from(i).unwrap_or(0))
             })
             .collect()
     }

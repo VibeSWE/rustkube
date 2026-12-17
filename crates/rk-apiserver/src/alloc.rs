@@ -689,7 +689,12 @@ impl ServiceAllocConfig {
                 "--service-cluster-ip-range must not contain more than two entries".to_owned(),
             );
         }
-        let primary: IpCidr = parts[0]
+        let Some(first_raw) = parts.first() else {
+            return Err(
+                "--service-cluster-ip-range must contain at least one valid cidr".to_owned(),
+            );
+        };
+        let primary: IpCidr = first_raw
             .parse()
             .map_err(|e| format!("service-cluster-ip-range[0]: {e}"))?;
         primary.validate_primary()?;

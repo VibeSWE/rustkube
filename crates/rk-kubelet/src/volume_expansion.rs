@@ -450,6 +450,8 @@ pub enum ExpansionSource {
     },
 }
 
+const _: () = assert!(core::mem::size_of::<ExpansionSource>() <= 1024);
+
 /// One `persistentVolumeClaim` volume of a pod bound to a CSI or in-tree
 /// `local` PV.
 #[derive(Clone, Debug, PartialEq, Eq)]

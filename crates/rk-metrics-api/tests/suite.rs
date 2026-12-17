@@ -9,6 +9,7 @@
 //!   independent cAdvisor-style reading and of the CPU time actually
 //!   burned).
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

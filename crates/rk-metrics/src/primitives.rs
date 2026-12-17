@@ -618,6 +618,7 @@ impl<const N: usize> Histogram<N> {
             self.inc_inf();
             return;
         }
+        #[allow(clippy::cast_possible_truncation)] // `nanos <= u64::MAX` checked above.
         self.observe_raw(spec, nanos as u64);
     }
 
@@ -648,6 +649,7 @@ impl<const N: usize> Histogram<N> {
         }
         #[allow(
             clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
             reason = "secs > 0.0 and finite < MAX_OBSERVABLE_SECS checked above"
         )]
         self.observe_raw(spec, ns as u64);
@@ -802,6 +804,7 @@ impl<const N: usize> Histogram64<N> {
             self.inc_inf();
             return;
         }
+        #[allow(clippy::cast_possible_truncation)] // `nanos <= u64::MAX` checked above.
         self.observe_raw(spec, nanos as u64);
     }
 
@@ -832,6 +835,7 @@ impl<const N: usize> Histogram64<N> {
         }
         #[allow(
             clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
             reason = "secs > 0.0 and finite < MAX_OBSERVABLE_SECS checked above"
         )]
         self.observe_raw(spec, ns as u64);
@@ -975,6 +979,7 @@ impl<const N: usize> FastHistogram<N> {
             self.inf.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        #[allow(clippy::cast_possible_truncation)] // `nanos <= u64::MAX` checked above.
         self.observe_raw(spec, nanos as u64);
     }
 
@@ -999,6 +1004,7 @@ impl<const N: usize> FastHistogram<N> {
         }
         #[allow(
             clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
             reason = "secs > 0.0 and finite < MAX_OBSERVABLE_SECS checked above"
         )]
         self.observe_raw(spec, ns as u64);

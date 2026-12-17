@@ -15,6 +15,7 @@
 //! Fixed RNG seed unless `PROPTEST_RNG_SEED` is set; no regression files; `PROPTEST_CASES`
 //! scales every suite.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

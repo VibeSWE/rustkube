@@ -144,6 +144,8 @@ impl SymbolTable {
     /// valid across [`Self::maybe_rehash`].
     fn find_slot_hashed(&self, bytes: &[u8], hash: u64) -> Option<SymId> {
         let mask = self.table.len() - 1;
+        // Intentional: low bits of 64-bit hash index a power-of-two table.
+        #[allow(clippy::cast_possible_truncation)]
         let mut idx = (hash as usize) & mask;
         while let Some(&entry) = self.table.get(idx) {
             if entry == BUCKET_EMPTY {
@@ -168,6 +170,8 @@ impl SymbolTable {
     /// [`Self::insert_bucket`] with a precomputed `hash_bytes` of the symbol text.
     fn insert_bucket_hashed(&mut self, hash: u64, raw_id: u32) {
         let mask = self.table.len() - 1;
+        // Intentional: low bits of 64-bit hash index a power-of-two table.
+        #[allow(clippy::cast_possible_truncation)]
         let mut idx = (hash as usize) & mask;
         while let Some(bucket) = self.table.get_mut(idx) {
             let entry = *bucket;
@@ -184,6 +188,8 @@ impl SymbolTable {
 
     fn remove_bucket(&mut self, bytes: &[u8], raw_id: u32) {
         let mask = self.table.len() - 1;
+        // Intentional: low bits of 64-bit hash index a power-of-two table.
+        #[allow(clippy::cast_possible_truncation)]
         let mut idx = (hash_bytes(bytes) as usize) & mask;
         while let Some(bucket) = self.table.get_mut(idx) {
             let entry = *bucket;
@@ -217,12 +223,14 @@ impl SymbolTable {
                 continue;
             }
             let bytes = self.slot_bytes(slot);
+            // Intentional: low bits of 64-bit hash index a power-of-two table.
+            #[allow(clippy::cast_possible_truncation)]
             let mut idx = (hash_bytes(bytes) as usize) & mask;
             while next.get(idx).copied() != Some(BUCKET_EMPTY) {
                 idx = (idx + 1) & mask;
             }
             if let Some(bucket) = next.get_mut(idx) {
-                *bucket = raw_id as u32;
+                *bucket = u32::try_from(raw_id).unwrap_or(u32::MAX);
             }
         }
         self.table = next;
@@ -332,13 +340,15 @@ impl SymbolTable {
                 let start = slot.off as usize;
                 let end = start + slot.len as usize;
                 let h = hash_bytes(arena.get(start..end).unwrap_or(&[]));
+                // Intentional: low bits of 64-bit hash index a power-of-two table.
+                #[allow(clippy::cast_possible_truncation)]
                 let mut pos = (h as usize) & mask;
                 while let Some(bucket) = table.get_mut(pos) {
                     let entry = *bucket;
                     if entry == BUCKET_EMPTY {
                         break;
                     }
-                    if entry == idx as u32 {
+                    if usize::try_from(entry).ok() == Some(idx) {
                         *bucket = BUCKET_TOMBSTONE;
                         *tombstones += 1;
                         break;
@@ -348,7 +358,7 @@ impl SymbolTable {
                 slot.epoch = SLOT_DEAD_EPOCH;
                 *live_count -= 1;
                 *dead_bytes += slot.len as usize;
-                free.push(idx as u32);
+                free.push(u32::try_from(idx).unwrap_or(u32::MAX));
                 freed += 1;
             }
         }
@@ -370,7 +380,7 @@ impl SymbolTable {
                 }
                 let start = slot.off as usize;
                 let end = start + slot.len as usize;
-                let new_off = fresh.len() as u32;
+                let new_off = u32::try_from(fresh.len()).unwrap_or(u32::MAX);
                 if let Some(slice) = self.arena.get(start..end) {
                     fresh.extend_from_slice(slice);
                 }
@@ -395,7 +405,7 @@ impl SymbolTable {
             trimmed_tail = true;
         }
         if trimmed_tail {
-            let limit = self.slots.len() as u32;
+            let limit = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
             self.free.retain(|&id| id < limit);
         }
         if self.slots.capacity() > self.slots.len().saturating_mul(2) + 64 {

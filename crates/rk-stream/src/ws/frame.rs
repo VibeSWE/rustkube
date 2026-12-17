@@ -459,7 +459,7 @@ mod tests {
         let (mut client, mut server) = pair();
         for len in [0usize, 1, 7, 8, 9, 125, 126, 127, 65_535, 65_536, 200_000] {
             let payload: Bytes = (0..len)
-                .map(|i| (i * 31 % 251) as u8)
+                .map(|i| u8::try_from(i * 31 % 251).unwrap_or(0))
                 .collect::<Vec<_>>()
                 .into();
             let mut wire = BytesMut::new();

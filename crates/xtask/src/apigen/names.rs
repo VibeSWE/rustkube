@@ -52,8 +52,8 @@ impl NameBlob {
         }
         // `end` fits in u16, so do `off` and `len`.
         Ok(NameRef {
-            off: off as u16,
-            len: s.len() as u16,
+            off: u16::try_from(off).unwrap_or(u16::MAX),
+            len: u16::try_from(s.len()).unwrap_or(u16::MAX),
         })
     }
 

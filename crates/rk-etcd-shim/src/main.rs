@@ -27,6 +27,7 @@
 //! etcd-native (an empty store is revision `1`); see [`rk_etcd_shim::revision`].
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -123,7 +124,7 @@ fn parse_bool_value(flag: &str, raw: &str) -> Result<bool, String> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct CliOptions {
     listen_client_urls: Vec<String>,
     advertise_client_urls: Vec<String>,
@@ -172,6 +173,26 @@ struct CliOptions {
     /// `--auto-compaction-mode=revision` with a non-zero retention was requested
     /// (unsupported: compaction stays off and a warning is printed).
     auto_compaction_revision_mode: bool,
+}
+
+impl std::fmt::Debug for CliOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliOptions")
+            .field("name", &self.name)
+            .field("backend", &self.backend)
+            .field("listen_client_urls", &self.listen_client_urls)
+            .field("advertise_client_urls", &self.advertise_client_urls)
+            .field("listen_peer_urls", &self.listen_peer_urls)
+            .field(
+                "initial_advertise_peer_urls",
+                &self.initial_advertise_peer_urls,
+            )
+            .field("initial_cluster", &self.initial_cluster)
+            .field("initial_cluster_token", &"<redacted>")
+            .field("cluster_client_urls", &self.cluster_client_urls)
+            .field("data_dir", &self.data_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CliOptions {

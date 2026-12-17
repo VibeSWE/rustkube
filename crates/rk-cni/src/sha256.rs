@@ -28,20 +28,26 @@ pub(crate) fn digest(data: &[u8]) -> [u8; 32] {
 
     let rem = chunks.remainder();
     let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
+    if let Some(dst) = tail.get_mut(..rem.len()) {
+        dst.copy_from_slice(rem);
+    }
+    if let Some(slot) = tail.get_mut(rem.len()) {
+        *slot = 0x80;
+    }
 
     let total_tail = if rem.len() < 56 { 64 } else { 128 };
-    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    if let Some(dst) = tail.get_mut(total_tail - 8..total_tail) {
+        dst.copy_from_slice(&bit_len.to_be_bytes());
+    }
 
-    compress(&mut state, &tail[..64]);
+    compress(&mut state, tail.get(..64).unwrap_or(&[]));
     if total_tail == 128 {
-        compress(&mut state, &tail[64..128]);
+        compress(&mut state, tail.get(64..128).unwrap_or(&[]));
     }
 
     let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    for (word, slot) in state.iter().zip(out.chunks_exact_mut(4)) {
+        slot.copy_from_slice(&word.to_be_bytes());
     }
     out
 }
@@ -51,40 +57,45 @@ pub(crate) fn hex_lower(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        out.push(char::from(
+            HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'),
+        ));
+        out.push(char::from(
+            HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0'),
+        ));
     }
     out
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
-        w[i] = u32::from_be_bytes([
-            block[i * 4],
-            block[i * 4 + 1],
-            block[i * 4 + 2],
-            block[i * 4 + 3],
-        ]);
+    for (dst, chunk) in w.iter_mut().zip(block.chunks_exact(4)).take(16) {
+        if let Ok(arr) = <[u8; 4]>::try_from(chunk) {
+            *dst = u32::from_be_bytes(arr);
+        }
     }
     for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
+        // BCE: `w` has fixed length 64 and `16 <= i < 64`, so all offsets are in `0..64`.
+        #[allow(clippy::indexing_slicing)]
+        let (w15, w2, w16, w7) = (w[i - 15], w[i - 2], w[i - 16], w[i - 7]);
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        // BCE: `w` has fixed length 64 and `16 <= i < 64`.
+        #[allow(clippy::indexing_slicing)]
+        {
+            w[i] = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+        }
     }
 
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
+    for (&ki, &wi) in K.iter().zip(w.iter()) {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ ((!e) & g);
         let temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
+            .wrapping_add(ki)
+            .wrapping_add(wi);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let temp2 = s0.wrapping_add(maj);

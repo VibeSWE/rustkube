@@ -25,6 +25,7 @@
 //! * a watch from `INITIAL_REVISION` replays to the final live state with a
 //!   consistent `prev_kv` chain.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::panic, clippy::too_many_lines)]
 
 use std::cell::RefCell;

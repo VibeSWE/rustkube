@@ -111,7 +111,7 @@ fn push_varint(mut v: u64, out: &mut Vec<u8>) {
         out.push(((v & 0x7f) as u8) | 0x80);
         v >>= 7;
     }
-    out.push(v as u8);
+    out.push(u8::try_from(v).unwrap_or(0));
 }
 
 fn push_bytes_field(field_num: u64, data: &[u8], out: &mut Vec<u8>) {

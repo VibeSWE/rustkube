@@ -99,7 +99,7 @@ impl Revision {
                 dst.copy_from_slice(pair);
             }
         }
-        *first = b'0' + v as u8;
+        *first = b'0' + u8::try_from(v).unwrap_or(0);
         Ok(out)
     }
 

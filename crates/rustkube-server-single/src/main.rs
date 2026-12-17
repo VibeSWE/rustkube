@@ -2,6 +2,7 @@
 //! `rustkube server`); see [`rustkube_server_single::entry`].
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 
 use std::process::ExitCode;
 

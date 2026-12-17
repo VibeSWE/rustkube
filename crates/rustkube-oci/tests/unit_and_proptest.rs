@@ -1,5 +1,6 @@
 //! Unit tests and `proptest` fuzzing suites for `rustkube-oci` (unprivileged Tier-1 CI).
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

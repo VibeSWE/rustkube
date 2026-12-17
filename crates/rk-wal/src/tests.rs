@@ -2,6 +2,7 @@
 //! recovery / sealing / recycling / chain-break policy / replay on [`MemStore`], and the
 //! threaded group-commit [`Wal`].
 
+#![allow(clippy::cast_possible_truncation)]
 use core::ops::ControlFlow;
 use std::sync::Arc;
 

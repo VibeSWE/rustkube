@@ -616,6 +616,7 @@ pub struct KubernetesClaims {
     pub pod: Option<ObjectRef>,
     /// Optional bound Secret name + UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // PERF-ALLOW(secret-derive-debug): ObjectRef holds only name and UID, not secret data.
     pub secret: Option<ObjectRef>,
     /// Optional bound Node name and optional UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1038,6 +1039,7 @@ pub struct IssueTokenParams {
     /// Optional bound Pod reference.
     pub pod: Option<ObjectRef>,
     /// Optional bound Secret reference.
+    // PERF-ALLOW(secret-derive-debug): ObjectRef holds only name and UID, not secret data.
     pub secret: Option<ObjectRef>,
     /// Optional bound Node reference (or Pod-scheduled Node metadata).
     pub node: Option<NodeRef>,

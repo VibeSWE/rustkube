@@ -2685,7 +2685,9 @@ pub(crate) mod tests {
                 } else {
                     900 << 10
                 };
-                let v: Vec<u8> = (0..len).map(|j| (j % 251) as u8).collect();
+                let v: Vec<u8> = (0..len)
+                    .map(|j| u8::try_from(j % 251).unwrap_or(0))
+                    .collect();
                 let out = store.txn(TxnRequest::create(k.clone(), v.clone())).await;
                 assert!(
                     matches!(out, Ok(TxnOutcome::Committed { .. })),

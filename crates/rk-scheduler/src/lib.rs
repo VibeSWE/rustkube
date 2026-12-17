@@ -32,6 +32,7 @@
 //!   ([`node_admits`]).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
 pub mod defaults;
