@@ -1,0 +1,15 @@
+[package]
+name = "kctl"
+description = "Independent high-performance Rust kubectl drop-in binary with Day-1 Kustomize"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kctl-dyndoc.workspace = true
+kctl-kustomize.workspace = true
+
+[lints]
+workspace = true

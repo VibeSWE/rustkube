@@ -1,0 +1,7 @@
+{
+  "build_path": "kustomize/06-negative-traversal/input",
+  "case": "06-negative-traversal",
+  "exit_code": 1,
+  "stderr": "error: accumulating resources: accumulation err='accumulating resources from '../outside.yaml': security; file '<GOLDEN_ROOT>/kustomize/06-negative-traversal/outside.yaml' is not in or below '<GOLDEN_ROOT>/kustomize/06-negative-traversal/input'': must build at directory: '<GOLDEN_ROOT>/kustomize/06-negative-traversal/outside.yaml': file is not directory\n",
+  "stdout": ""
+}

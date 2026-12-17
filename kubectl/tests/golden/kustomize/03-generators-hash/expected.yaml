@@ -1,0 +1,65 @@
+apiVersion: v1
+data:
+  API_BASE_URL: https://api.golden.invalid
+  BASE_LITERAL: FAKE-TEST-ONLY-base-literal
+  LOG_LEVEL: info
+  OVERLAY_LITERAL: FAKE-TEST-ONLY-overlay-literal
+  SHARED_KEY: from-overlay-literal
+  app.properties: |
+    mode=golden
+    enabled=true
+kind: ConfigMap
+metadata:
+  labels:
+    golden.example.io/generated-by: kustomize
+  name: app-config-772thmfk8t
+---
+apiVersion: v1
+data:
+  REPLACED_ONLY: RkFLRS1URVNULU9OTFktcmVwbGFjZWQtb25seQ==
+  TOKEN: RkFLRS1URVNULU9OTFktcmVwbGFjZWQtdG9rZW4=
+kind: Secret
+metadata:
+  labels:
+    golden.example.io/generated-by: kustomize
+  name: app-secret-mtbbb5ct57
+type: Opaque
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/name: app
+  name: app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: app
+    spec:
+      containers:
+      - envFrom:
+        - configMapRef:
+            name: app-config-772thmfk8t
+        - secretRef:
+            name: app-secret-mtbbb5ct57
+        image: nginx:1.27.0
+        name: app
+        volumeMounts:
+        - mountPath: /etc/app
+          name: config
+          readOnly: true
+        - mountPath: /etc/app-secret
+          name: secret
+          readOnly: true
+      volumes:
+      - configMap:
+          name: app-config-772thmfk8t
+        name: config
+      - name: secret
+        secret:
+          secretName: app-secret-mtbbb5ct57

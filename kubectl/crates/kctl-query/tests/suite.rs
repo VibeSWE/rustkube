@@ -1,0 +1,495 @@
+//! Golden query case verification (`jsonpath`, `custom-columns`, `sort-by`) and edge cases.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
+
+use std::fs;
+use std::path::Path;
+
+use kctl_dyndoc::{DynDoc, DynNode, NodeId, ParseLimits, ScratchBuf, encode_node_json, parse_json};
+use kctl_query::{CustomColumns, JsonPath, QueryErrorKind, QueryScratch, sort_list_indices};
+
+fn cases_doc() -> DynDoc {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/query/cases.json");
+    let text = fs::read_to_string(&path).expect("read query golden cases.json");
+    parse_json(text.as_bytes(), ParseLimits::default()).expect("parse cases.json")
+}
+
+fn load_fixture(cases: &DynDoc, name: &str) -> DynDoc {
+    let root = cases.root();
+    let fixtures = cases.get_field(root, "fixtures").expect("fixtures field");
+    let fixture_id = cases
+        .get_field(fixtures, name)
+        .unwrap_or_else(|| panic!("missing fixture {name}"));
+    let mut buffer = ScratchBuf::new();
+    encode_node_json(cases, fixture_id, &mut buffer).expect("encode fixture JSON");
+    parse_json(buffer.as_slice(), ParseLimits::default()).expect("parse fixture JSON")
+}
+
+fn pods() -> DynDoc {
+    let cases = cases_doc();
+    load_fixture(&cases, "pods")
+}
+
+fn pod() -> DynDoc {
+    let cases = cases_doc();
+    load_fixture(&cases, "pod")
+}
+
+fn eval(doc: &DynDoc, expr: &str) -> String {
+    let path = JsonPath::compile(expr).unwrap_or_else(|err| panic!("compile `{expr}`: {err}"));
+    let mut scratch = QueryScratch::new();
+    let mut out = ScratchBuf::new();
+    path.eval(doc, &mut scratch, &mut out)
+        .unwrap_or_else(|err| panic!("eval `{expr}`: {err}"));
+    out.as_str().to_owned()
+}
+
+fn reorder_list_items(doc: &mut DynDoc, order: &[usize]) {
+    let root = doc.root();
+    let items_id = doc.get_field(root, "items").expect("items field");
+    let Some(DynNode::Array { start, len }) = doc.node(items_id).copied() else {
+        panic!("items is not an array");
+    };
+    let start = usize::try_from(start).expect("array start");
+    let len = usize::try_from(len).expect("array len");
+    let end = start.checked_add(len).expect("array end");
+    let original: Vec<NodeId> = doc.items.get(start..end).expect("items slice").to_vec();
+    let reordered: Vec<NodeId> = order
+        .iter()
+        .map(|&index| {
+            original
+                .get(index)
+                .copied()
+                .expect("sorted index in bounds")
+        })
+        .collect();
+    let slice = doc.items.get_mut(start..end).expect("items slice mut");
+    slice.copy_from_slice(&reordered);
+}
+
+#[test]
+fn golden_query_cases_all_match() {
+    let cases = cases_doc();
+    let root = cases.root();
+    let cases_id = cases.get_field(root, "cases").expect("cases field");
+    let case_ids = cases.array(cases_id).expect("cases array");
+    assert!(!case_ids.is_empty(), "golden cases must not be empty");
+
+    let mut verified = 0usize;
+    for &case_id in case_ids {
+        let name = cases
+            .get_field(case_id, "name")
+            .and_then(|id| cases.as_str(id))
+            .expect("case name");
+        let mode = cases
+            .get_field(case_id, "mode")
+            .and_then(|id| cases.as_str(id))
+            .expect("case mode");
+        if mode == "go-template" {
+            continue;
+        }
+        let fixture_name = cases
+            .get_field(case_id, "fixture")
+            .and_then(|id| cases.as_str(id))
+            .expect("case fixture");
+        let expected = cases
+            .get_field(case_id, "expected")
+            .and_then(|id| cases.as_str(id))
+            .expect("case expected");
+        let mut doc = load_fixture(&cases, fixture_name);
+        match mode {
+            "jsonpath" => {
+                if let Some(sort_by_id) = cases.get_field(case_id, "sort_by") {
+                    let sort_by = cases.as_str(sort_by_id).expect("sort_by string");
+                    let items_node = doc.get_field(doc.root(), "items").expect("items field");
+                    let order = sort_list_indices(&doc, items_node, sort_by)
+                        .unwrap_or_else(|err| panic!("case {name}: sort failed: {err}"));
+                    reorder_list_items(&mut doc, &order);
+                }
+                let expression = cases
+                    .get_field(case_id, "expression")
+                    .and_then(|id| cases.as_str(id))
+                    .expect("jsonpath expression");
+                let path = JsonPath::compile(expression)
+                    .unwrap_or_else(|err| panic!("case {name}: compile failed: {err}"));
+                let mut scratch = QueryScratch::new();
+                let mut out = ScratchBuf::new();
+                path.eval(&doc, &mut scratch, &mut out)
+                    .unwrap_or_else(|err| panic!("case {name}: eval failed: {err}"));
+                assert_eq!(out.as_str(), expected, "case {name}");
+                verified += 1;
+            }
+            "custom-columns" => {
+                let columns = cases
+                    .get_field(case_id, "columns")
+                    .and_then(|id| cases.as_str(id))
+                    .expect("custom-columns spec");
+                let no_headers = cases
+                    .get_field(case_id, "no_headers")
+                    .and_then(|id| cases.as_bool(id))
+                    .unwrap_or(false);
+                let printer = CustomColumns::parse(columns)
+                    .unwrap_or_else(|err| panic!("case {name}: parse columns failed: {err}"));
+                let mut scratch = QueryScratch::new();
+                let mut out = ScratchBuf::new();
+                printer
+                    .format(&doc, &mut scratch, &mut out, no_headers)
+                    .unwrap_or_else(|err| panic!("case {name}: format failed: {err}"));
+                assert_eq!(out.as_str(), expected, "case {name}");
+                verified += 1;
+            }
+            other => panic!("case {name}: unexpected query mode `{other}`"),
+        }
+    }
+    assert_eq!(
+        verified, 10,
+        "expected 10 non-go-template golden query cases"
+    );
+}
+
+#[test]
+fn paths_support_escaped_keys_brackets_indexes_slices_and_wildcards() {
+    let pods = pods();
+    assert_eq!(eval(&pods, "{.items[0].metadata.name}"), "pod-b");
+    assert_eq!(eval(&pods, "{.items[-1].metadata.name}"), "pod-a");
+    assert_eq!(eval(&pods, "{.items[0:2].metadata.name}"), "pod-b pod-c");
+    assert_eq!(eval(&pods, "{.items[1:].metadata.name}"), "pod-c pod-a");
+    assert_eq!(
+        eval(&pods, "{.items[*].metadata.name}"),
+        "pod-b pod-c pod-a"
+    );
+    assert_eq!(eval(&pods, "{.items[9].metadata.name}"), "");
+
+    let pod = pod();
+    assert_eq!(eval(&pod, "{.spec.containers[*].name}"), "web sidecar");
+    assert_eq!(eval(&pod, "{.spec.containers[0:1].name}"), "web");
+    assert_eq!(eval(&pod, "{.spec.containers[-1].name}"), "sidecar");
+    assert_eq!(eval(&pod, "{.spec.containers[5].name}"), "");
+    assert_eq!(eval(&pod, "{.spec.containers[5:10].name}"), "");
+    assert_eq!(
+        eval(&pod, "{.metadata.annotations['app.kubernetes.io/name']}"),
+        "web-frontend"
+    );
+    assert_eq!(
+        eval(&pod, "{.metadata.annotations[\"golden.example.io/owner\"]}"),
+        "kctl"
+    );
+    assert_eq!(eval(&pod, "{.metadata.labels.*}"), "web frontend");
+    assert_eq!(
+        eval(&pod, "{.metadata.annotations.app\\.kubernetes\\.io/name}"),
+        "web-frontend"
+    );
+}
+
+#[test]
+fn templates_support_literals_escapes_root_and_relative_context() {
+    let pod = pod();
+    assert_eq!(
+        eval(&pod, "prefix{\"\\t\"}{.metadata.name}{\"\\n\"}suffix"),
+        "prefix\tpod-a\nsuffix"
+    );
+    assert_eq!(eval(&pod, "{.metadata.name}{'|'}{.kind}"), "pod-a|Pod");
+    assert_eq!(eval(&pod, "{$.metadata.name}"), "pod-a");
+
+    let pods = pods();
+    assert_eq!(
+        eval(&pods, "{range .items[*]}{.metadata.name}:{$.kind};{end}"),
+        "pod-b:List;pod-c:List;pod-a:List;"
+    );
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{range .items[*]}{range .spec.containers[*]}{.name}{","}{end}{";"}{end}"#
+        ),
+        "api,;job,;web,sidecar,;"
+    );
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{range .items[?(@.spec.nodeName=="node-a")]}{.metadata.name}{" "}{end}"#
+        ),
+        "pod-c pod-a "
+    );
+    assert_eq!(
+        eval(&pods, "{range .items[0:2]}{.metadata.name}{end}"),
+        "pod-bpod-c"
+    );
+    assert_eq!(
+        eval(&pods, "{range $i, $v := .items[*]}{.metadata.name}{end}"),
+        "pod-bpod-cpod-a"
+    );
+}
+
+#[test]
+fn filters_support_operators_existence_and_grouping() {
+    let pods = pods();
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{.items[?(@.status.phase=="Running")].metadata.name}"#
+        ),
+        "pod-a"
+    );
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{.items[?(@.status.phase=='Running')].metadata.name}"#
+        ),
+        "pod-a"
+    );
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{.items[?(@.status.phase!="Running")].metadata.name}"#
+        ),
+        "pod-b pod-c"
+    );
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{.items[?(@.spec.nodeName=="node-a" && @.status.phase=="Running")].metadata.name}"#
+        ),
+        "pod-a"
+    );
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{.items[?(@.status.phase=="Pending" || @.status.phase=="Succeeded")].metadata.name}"#
+        ),
+        "pod-b pod-c"
+    );
+    assert_eq!(
+        eval(
+            &pods,
+            r#"{.items[?(!(@.status.phase=="Running"))].metadata.name}"#
+        ),
+        "pod-b pod-c"
+    );
+    assert_eq!(
+        eval(&pods, "{.items[?(@.status.podIP)].metadata.name}"),
+        "pod-b pod-c pod-a"
+    );
+    assert_eq!(
+        eval(&pods, "{.items[?(@.status.missing)].metadata.name}"),
+        ""
+    );
+    let pod = pod();
+    assert_eq!(
+        eval(&pod, r#"{.spec.containers[?(@.name=="sidecar")].image}"#),
+        "registry.golden.invalid/sidecar:2.0.0"
+    );
+
+    let numbers = parse_json(
+        br#"{"items":[
+            {"name":"a","n":1,"flag":true,"tag":"x","score":1.5},
+            {"name":"b","n":2,"flag":false,"tag":"y","score":2.5},
+            {"name":"c","n":3,"flag":true,"tag":"z","score":3.5},
+            {"name":"d","n":4,"flag":false,"tag":"w","score":4.5}
+        ]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse numeric filter doc");
+    assert_eq!(eval(&numbers, "{.items[?(@.n>=2 && @.n<4)].name}"), "b c");
+    assert_eq!(eval(&numbers, "{.items[?(@.n<2 || @.n>3)].name}"), "a d");
+    assert_eq!(eval(&numbers, "{.items[?(!@.flag)].name}"), "b d");
+    assert_eq!(eval(&numbers, "{.items[?(@.flag)].name}"), "a c");
+    assert_eq!(eval(&numbers, "{.items[?(@.n!=2 && @.n<=3)].name}"), "a c");
+    assert_eq!(
+        eval(&numbers, r#"{.items[?(@.tag>="y" && @.tag<="z")].name}"#),
+        "b c"
+    );
+    assert_eq!(eval(&numbers, "{.items[?(@.score>2.5)].name}"), "c d");
+    assert_eq!(eval(&numbers, "{.items[?(@.n==2.0)].name}"), "b");
+    assert_eq!(eval(&numbers, "{.items[?(@.missing)].name}"), "");
+}
+
+#[test]
+fn renders_scalar_values_and_missing_fields() {
+    let doc = parse_json(
+        br#"{"a":1,"b":-2,"c":1.5,"d":true,"e":false,"f":null,"g":"hi"}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse scalar doc");
+    assert_eq!(
+        eval(&doc, "{.a}{\",\"}{.b}{\",\"}{.c}{\",\"}{.d}{\",\"}{.e}"),
+        "1,-2,1.5,true,false"
+    );
+    assert_eq!(eval(&doc, "{.f}"), "");
+    assert_eq!(eval(&doc, "{.g}"), "hi");
+    assert_eq!(eval(&doc, "{.missing}"), "");
+    let pod = pod();
+    assert_eq!(eval(&pod, "{.metadata.name}{\" \"}{.kind}"), "pod-a Pod");
+    assert_eq!(eval(&pod, "{.metadata.name}"), "pod-a");
+}
+
+#[test]
+fn compile_errors_report_kinds_and_offsets() {
+    let cases = [
+        ("{", QueryErrorKind::UnterminatedAction),
+        (
+            "{range .items[*]}{.metadata.name}",
+            QueryErrorKind::UnterminatedRange,
+        ),
+        ("{end}", QueryErrorKind::UnexpectedEnd),
+        ("{range }", QueryErrorKind::UnexpectedEof),
+        ("{.items[?(@.a==)]}", QueryErrorKind::InvalidFilter),
+        ("{.items[abc]}", QueryErrorKind::InvalidIndex),
+        ("{.items[0:2:0]}", QueryErrorKind::InvalidSlice),
+        ("{}", QueryErrorKind::UnexpectedToken),
+        ("{.items[0}", QueryErrorKind::UnexpectedEof),
+        (
+            "{.metadata.name} trailing {",
+            QueryErrorKind::UnterminatedAction,
+        ),
+        ("{.bad path}", QueryErrorKind::UnexpectedToken),
+    ];
+    for (expr, expected_kind) in cases {
+        let Err(err) = JsonPath::compile(expr) else {
+            panic!("expr `{expr}` should fail");
+        };
+        assert_eq!(err.kind(), expected_kind, "expr `{expr}`: {err}");
+        assert!(!err.detail().is_empty(), "expr `{expr}` has empty detail");
+        assert!(
+            err.to_string().contains("byte"),
+            "display should carry offset: {err}"
+        );
+    }
+}
+
+#[test]
+fn eval_nodes_returns_selected_nodes_from_current_context() {
+    let doc = pods();
+    let items_node = doc.get_field(doc.root(), "items").expect("items field");
+    let items = doc.array(items_node).expect("items array");
+    let path = JsonPath::compile(".metadata.name").expect("compile path");
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    for &item in items {
+        path.eval_nodes(&doc, item, &mut out)
+            .expect("eval nodes from item");
+        assert_eq!(out.len(), 1);
+        names.push(doc.as_str(out[0]).expect("name string").to_owned());
+    }
+    assert_eq!(names, vec!["pod-b", "pod-c", "pod-a"]);
+
+    path.eval_nodes(&doc, doc.root(), &mut out)
+        .expect("eval nodes from root");
+    assert!(out.is_empty());
+}
+
+#[test]
+fn custom_columns_handle_missing_values_single_objects_and_files() {
+    let pods = pods();
+    let printer = CustomColumns::parse("NAME:.metadata.name,GPU:.spec.gpu").expect("parse columns");
+    let mut scratch = QueryScratch::new();
+    let mut out = ScratchBuf::new();
+    printer
+        .format(&pods, &mut scratch, &mut out, false)
+        .expect("format missing values");
+    assert_eq!(
+        out.as_str(),
+        "NAME    GPU\npod-b   <none>\npod-c   <none>\npod-a   <none>\n"
+    );
+
+    let file_spec =
+        "# columns for pods\nNAME:.metadata.name, NODE:.spec.nodeName # node\n# trailing\n";
+    let printer = CustomColumns::parse_file(file_spec).expect("parse columns file");
+    out.reset();
+    printer
+        .format(&pods, &mut scratch, &mut out, true)
+        .expect("format no headers");
+    assert_eq!(
+        out.as_str(),
+        "pod-b   node-b\npod-c   node-a\npod-a   node-a\n"
+    );
+
+    let pod = pod();
+    let printer = CustomColumns::parse("NAME:.metadata.name,CONTAINERS:.spec.containers[*].name")
+        .expect("parse single object columns");
+    out.reset();
+    printer
+        .format(&pod, &mut scratch, &mut out, false)
+        .expect("format single object");
+    assert_eq!(out.as_str(), "NAME    CONTAINERS\npod-a   web,sidecar\n");
+
+    let printer = CustomColumns::parse("VERYLONGHEADER:.metadata.name").expect("parse lone column");
+    out.reset();
+    printer
+        .format(&pod, &mut scratch, &mut out, true)
+        .expect("format no headers lone");
+    assert_eq!(out.as_str(), "pod-a\n");
+    out.reset();
+    printer
+        .format(&pod, &mut scratch, &mut out, false)
+        .expect("format headers lone");
+    assert_eq!(out.as_str(), "VERYLONGHEADER\npod-a\n");
+
+    out.reset();
+    printer.print(&pod, &mut out, false).expect("print helper");
+    assert_eq!(out.as_str(), "VERYLONGHEADER\npod-a\n");
+}
+
+#[test]
+fn custom_columns_reject_malformed_specs() {
+    for spec in ["", "NAME", ":.metadata.name", "NAME:"] {
+        let Err(err) = CustomColumns::parse(spec) else {
+            panic!("spec `{spec}` should fail");
+        };
+        assert_eq!(err.kind(), QueryErrorKind::InvalidColumns, "spec `{spec}`");
+    }
+}
+
+#[test]
+fn sort_list_indices_handles_numbers_missing_values_and_ties() {
+    let doc = parse_json(
+        br#"{"items":[
+            {"name":"a","rank":2,"score":1.5},
+            {"name":"b","rank":10,"score":0.5},
+            {"name":"c"},
+            {"name":"d","rank":2,"score":2.5},
+            {"name":"e","rank":10,"score":0.5},
+            {"name":"f","rank":-1,"score":-1.0}
+        ]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse sort doc");
+    let root = doc.root();
+    assert_eq!(
+        sort_list_indices(&doc, root, ".rank").expect("sort by rank"),
+        vec![5, 0, 3, 1, 4, 2]
+    );
+    assert_eq!(
+        sort_list_indices(&doc, root, ".score").expect("sort by score"),
+        vec![5, 1, 4, 0, 3, 2]
+    );
+    assert_eq!(
+        sort_list_indices(&doc, root, "{.name}").expect("sort braced path"),
+        vec![0, 1, 2, 3, 4, 5]
+    );
+    let items_node = doc.get_field(root, "items").expect("items field");
+    assert_eq!(
+        sort_list_indices(&doc, items_node, ".rank").expect("sort by array node"),
+        vec![5, 0, 3, 1, 4, 2]
+    );
+    let err = sort_list_indices(&doc, doc.get_field(root, "items").expect("items"), ".bad[")
+        .expect_err("invalid sort path");
+    assert_eq!(err.kind(), QueryErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn sort_list_indices_handles_empty_lists_and_non_lists() {
+    let empty = parse_json(br#"{"items":[]}"#, ParseLimits::default()).expect("parse empty list");
+    let order = sort_list_indices(&empty, empty.root(), ".metadata.name").expect("sort empty");
+    assert!(order.is_empty());
+
+    let not_list = parse_json(br#"{"kind":"Pod"}"#, ParseLimits::default()).expect("parse object");
+    let err = sort_list_indices(&not_list, not_list.root(), ".metadata.name")
+        .expect_err("non-list should fail");
+    assert_eq!(err.kind(), QueryErrorKind::InvalidNode);
+}

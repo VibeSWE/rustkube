@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: telemetry-config
+  labels:
+    app.kubernetes.io/component: telemetry
+data:
+  metrics_endpoint: https://metrics.golden.invalid/ingest
+  scrape_interval: 30s

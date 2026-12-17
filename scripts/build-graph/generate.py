@@ -1,14 +1,28 @@
-"""Generate the agent spec, wiki pages (Mermaid) and interactive HTML graph from docs/build-graph/graph.yaml.
+"""Generate the agent spec, wiki pages (Mermaid) and interactive HTML graph from a build graph.
 
-Outputs go to target/build-graph/. Page IDs are fixed UUIDs (docs/build-graph/mayfly.json) so pages can
-link with page:ID before upload. Usage: python3 scripts/build-graph/generate.py
+Defaults to RustKube (`docs/build-graph/graph.yaml` -> `target/build-graph/`).
+Pass `--graph kubectl` to generate the independent Rust kubectl Mayfly wiki
+(`docs/kubectl-build-graph/graph.yaml` -> `target/kubectl-build-graph/`).
+
+Page IDs are fixed UUIDs (`mayfly.json`) so pages can link with page:ID before upload.
+Usage: python3 scripts/build-graph/generate.py [--graph rustkube|kubectl]
 """
-import json, pathlib, uuid, collections, yaml, html, datetime
+import argparse, json, pathlib, uuid, collections, yaml, html, datetime
+
+PARSER = argparse.ArgumentParser(description="Generate Mayfly wiki pages and interactive HTML from graph.yaml")
+PARSER.add_argument("--graph", choices=("rustkube", "kubectl"), default="rustkube",
+                    help="Which build graph to generate (default: rustkube)")
+ARGS = PARSER.parse_args()
+GRAPH_NAME = ARGS.graph
 
 HERE = pathlib.Path(__file__).parent
 ROOT = HERE.parent.parent
-DOC = ROOT / "docs/build-graph"
-G = ROOT / "target/build-graph"
+if GRAPH_NAME == "kubectl":
+    DOC = ROOT / "docs/kubectl-build-graph"
+    G = ROOT / "target/kubectl-build-graph"
+else:
+    DOC = ROOT / "docs/build-graph"
+    G = ROOT / "target/build-graph"
 G.mkdir(parents=True, exist_ok=True)
 nodes_list = yaml.safe_load((DOC / "graph.yaml").read_text())
 N = {n["id"]: n for n in nodes_list}
@@ -30,14 +44,36 @@ def validate():
 validate()
 TODAY = datetime.date.today().isoformat()
 EFFORT_DAYS = {"S": 2, "M": 5, "L": 15, "XL": 30}
-PHASES = {0: "Phase 0 · Baseline, spikes & harnesses", 1: "Phase 1 · First pod, K3s interop & kubectl core",
-          2: "Phase 2 · CRDs, CSI, aggregation & 3-node HA", 3: "Phase 3 · Conformance & hardening", 4: "Phase 4 · K3s cutover"}
-TRACKS = {"01": "Storage & consensus", "02": "API server & wire", "03": "Types & CRDs", "04": "Security & admission",
-          "05": "Scheduler", "06": "Controllers", "07": "Kubelet & runtime", "08": "Networking", "09": "Volumes & CSI",
-          "10": "Deployment & ops", "test": "Tests & client tools", "ops": "Homelab ops & milestones"}
+if GRAPH_NAME == "kubectl":
+    PHASES = {
+        0: "Phase 0 · Foundations, Forge workspace & baselines",
+        1: "Phase 1 · Hot kernels & Kustomize Day-1",
+        2: "Phase 2 · Transport, discovery & core CRUD",
+        3: "Phase 3 · Streaming, workloads, describe & templates",
+        4: "Phase 4 · Conformance ratchet, Forge PGO & GA",
+    }
+    TRACKS = {
+        "00": "Workspace, Forge & guardrails",
+        "01": "Hot kernels (DOM, YAML, wire, patch)",
+        "02": "Kustomize Day-1 engine",
+        "03": "Transport, auth & discovery",
+        "04": "Queries, templates & table output",
+        "05": "Commands & CLI",
+        "06": "Streaming & interactive I/O",
+        "test": "Differential, perf & conformance gates",
+        "ops": "Milestones & release",
+    }
+    PAGES = ["home", "agent-spec", "phase-0", "phase-1", "phase-2", "phase-3", "phase-4",
+             "kustomize-day1", "perf-scorecard"]
+else:
+    PHASES = {0: "Phase 0 · Baseline, spikes & harnesses", 1: "Phase 1 · First pod, K3s interop & kubectl core",
+              2: "Phase 2 · CRDs, CSI, aggregation & 3-node HA", 3: "Phase 3 · Conformance & hardening", 4: "Phase 4 · K3s cutover"}
+    TRACKS = {"01": "Storage & consensus", "02": "API server & wire", "03": "Types & CRDs", "04": "Security & admission",
+              "05": "Scheduler", "06": "Controllers", "07": "Kubelet & runtime", "08": "Networking", "09": "Volumes & CSI",
+              "10": "Deployment & ops", "test": "Tests & client tools", "ops": "Homelab ops & milestones"}
+    PAGES = ["home", "agent-spec", "phase-0", "phase-1", "phase-2", "phase-3", "phase-4", "client-tools", "synthesis"]
 
 # ---- page ids ---------------------------------------------------------------
-PAGES = ["home", "agent-spec", "phase-0", "phase-1", "phase-2", "phase-3", "phase-4", "client-tools", "synthesis"]
 mayfly_meta = json.loads((DOC / "mayfly.json").read_text())
 pids = mayfly_meta["pages"]
 missing = [p for p in PAGES if p not in pids]
@@ -93,50 +129,96 @@ for m in milestones:
     m_edges += [(a, m) for a in sorted(direct, key=topo.index)]
 
 # ---- spec (agent-readable) --------------------------------------------------
-cp_first = critical_path("first-pod-single-node")
-spec = {
-    "schema_version": 1,
-    "revision": 2,
-    "graph": "rustkube-build-order",
-    "updated": TODAY,
-    "source_of_truth": "Statuses: the yaml block on the wiki page 'Agent spec' (agents edit status/owner/evidence/blocked_reason there). Structure: docs/build-graph/graph.yaml in the rustkube repo, changed by reviewed commits. scripts/build-graph/mayfly.py pull merges wiki statuses into the repo; push republishes.",
-    "authors": "Merged by Claude Opus 5.5 from independent proposals by Claude Fable 5.2, Gemini 4 Neon and GPT-6.2 Astra.",
-    "protocol": {
-        "ready": "A node is READY when status is todo and every id in depends_on has status done.",
-        "soft_after": "Ordering preference only. Never treat it as blocking.",
-        "pick_next": ["READY nodes only", "lowest phase first",
-                      "prefer nodes on critical_paths of the next unreached milestone",
-                      "then the node that unblocks the most descendants (computed.unblocks)"],
-        "start": "Set status: in-progress and owner: <agent-or-person> before starting, so two agents never take the same node.",
-        "done": "Set status: done only when every exit_criteria item is verifiably met; add evidence: [links to PRs, CI runs, reports].",
-        "blocked": "Set status: blocked with a blocked_reason when an exit criterion cannot be met; do not silently change depends_on.",
-        "graph_changes": "Adding, removing or re-pointing nodes or depends_on edges needs human approval: propose it as a wiki comment on the node's heading in its phase page.",
-        "ids": "ids are stable and never renamed; crate ids equal Cargo package names.",
-        "homelab_safety": ["Never act on the production K3s cluster (dogfood: homelab-cluster or k3s-interop) before k3s-baseline-captured is done.",
-                           "Anything that writes to production K3s, restarts K3s or touches the mini PCs needs explicit human go-ahead.",
-                           "dogfood: homelab-test-node work runs only on the dedicated wipeable test machine.",
-                           "Heavy builds, upstream Go suites and fault-injection runs go to ephemeral gboat cloud sandboxes (dogfood: cloud-sandbox), not the mini PCs; keep ajs-mini-pc-02 light. Delete sandboxes when done."],
-        "effort_scale_days": EFFORT_DAYS,
-    },
-    "enums": {
-        "kind": ["crate", "spike", "tooling", "ops", "test-gate", "milestone"],
-        "status": ["todo", "in-progress", "blocked", "done"],
-        "phase": PHASES,
-        "track": TRACKS,
-        "effort": "S <= 2 days, M <= 1 week, L <= 3 weeks, XL > 3 weeks (one person)",
-        "dogfood": {"none": "offline/CI only", "k3s-interop": "runs against the live K3s API with an opt-in or read-only scope",
-                    "homelab-test-node": "dedicated wipeable mini PC / VM", "homelab-cluster": "the three production mini PCs",
-                    "cloud-sandbox": "ephemeral gboat cloud sandbox; never the mini PCs"},
-    },
-    "computed": {
-        "note": f"Snapshot as of {TODAY}; recompute from nodes after any status change.",
-        "ready_now": ready_now,
-        "milestone_order": milestones,
-        "critical_paths": {m: {"remaining_effort_days": critical_path(m)[0], "path": critical_path(m)[1]} for m in milestones},
-        "unblocks": {i: unblocks[i] for i in topo if unblocks[i] >= 10},
-    },
-    "nodes": nodes_list,
-}
+if GRAPH_NAME == "kubectl":
+    spec = {
+        "schema_version": 1,
+        "revision": 1,
+        "graph": "kubectl-build-order",
+        "updated": TODAY,
+        "source_of_truth": "Statuses: the yaml block on the wiki page 'Agent spec' (agents edit status/owner/evidence/blocked_reason there). Structure: docs/kubectl-build-graph/graph.yaml in the rustkube repo, changed by reviewed commits. scripts/build-graph/mayfly.py --graph kubectl pull merges wiki statuses into the repo; push republishes.",
+        "authors": "Independent Rust kubectl workspace plan (Kustomize Day-1, Forge-first everywhere, zero rustkube crate dependencies).",
+        "protocol": {
+            "ready": "A node is READY when status is todo and every id in depends_on has status done.",
+            "soft_after": "Ordering preference only. Never treat it as blocking.",
+            "pick_next": ["READY nodes only", "lowest phase first",
+                          "prefer nodes on critical_paths of the next unreached milestone",
+                          "then the node that unblocks the most descendants (computed.unblocks)"],
+            "start": "Set status: in-progress and owner: <agent-or-person> before starting, so two agents never take the same node.",
+            "done": "Set status: done only when every exit_criteria item is verifiably met; add evidence: [links to PRs, CI runs, reports].",
+            "blocked": "Set status: blocked with a blocked_reason when an exit criterion cannot be met; do not silently change depends_on.",
+            "graph_changes": "Adding, removing or re-pointing nodes or depends_on edges needs human approval: propose it as a wiki comment on the node's heading in its phase page.",
+            "ids": "ids are stable and never renamed; crate ids equal Cargo package names in kubectl/.",
+            "forge_first": [
+                "Use `kubectl/dev` (Forge v0.2.2) for all dev, clippy, xtask, verify-crate.sh, ci-tier1.sh, and local PGO (`kubectl/dev release`) runs.",
+                "Reserve Cargo/LLVM strictly for official CI/CD release artifact pipelines (`KCTL_RELEASE_PIPELINE=1`), MSRV 1.87.0 checks, and explicit `KCTL_DEV_TOOL=cargo` controls.",
+                "Heavy builds and upstream Go kubectl e2e suites run on ephemeral gboat cloud sandboxes (`dogfood: cloud-sandbox`); delete sandboxes when done.",
+            ],
+            "independence": "Zero dependencies on `rk-*` or `rustkube*` crates; verified on every PR by `kubectl/dev xtask dep-lint`.",
+            "effort_scale_days": EFFORT_DAYS,
+        },
+        "enums": {
+            "kind": ["crate", "spike", "tooling", "ops", "test-gate", "milestone"],
+            "status": ["todo", "in-progress", "blocked", "done"],
+            "phase": PHASES,
+            "track": TRACKS,
+            "effort": "S <= 2 days, M <= 1 week, L <= 3 weeks, XL > 3 weeks (one person)",
+            "dogfood": {"none": "offline/CI only", "k3s-interop": "runs against K3s/kind/RustKube test clusters",
+                        "cloud-sandbox": "ephemeral gboat cloud sandbox; delete on exit"},
+        },
+        "computed": {
+            "note": f"Snapshot as of {TODAY}; recompute from nodes after any status change.",
+            "ready_now": ready_now,
+            "milestone_order": milestones,
+            "critical_paths": {m: {"remaining_effort_days": critical_path(m)[0], "path": critical_path(m)[1]} for m in milestones},
+            "unblocks": {i: unblocks[i] for i in topo if unblocks[i] >= 5},
+        },
+        "nodes": nodes_list,
+    }
+else:
+    cp_first = critical_path("first-pod-single-node")
+    spec = {
+        "schema_version": 1,
+        "revision": 2,
+        "graph": "rustkube-build-order",
+        "updated": TODAY,
+        "source_of_truth": "Statuses: the yaml block on the wiki page 'Agent spec' (agents edit status/owner/evidence/blocked_reason there). Structure: docs/build-graph/graph.yaml in the rustkube repo, changed by reviewed commits. scripts/build-graph/mayfly.py pull merges wiki statuses into the repo; push republishes.",
+        "authors": "Merged by Claude Opus 5.5 from independent proposals by Claude Fable 5.2, Gemini 4 Neon and GPT-6.2 Astra.",
+        "protocol": {
+            "ready": "A node is READY when status is todo and every id in depends_on has status done.",
+            "soft_after": "Ordering preference only. Never treat it as blocking.",
+            "pick_next": ["READY nodes only", "lowest phase first",
+                          "prefer nodes on critical_paths of the next unreached milestone",
+                          "then the node that unblocks the most descendants (computed.unblocks)"],
+            "start": "Set status: in-progress and owner: <agent-or-person> before starting, so two agents never take the same node.",
+            "done": "Set status: done only when every exit_criteria item is verifiably met; add evidence: [links to PRs, CI runs, reports].",
+            "blocked": "Set status: blocked with a blocked_reason when an exit criterion cannot be met; do not silently change depends_on.",
+            "graph_changes": "Adding, removing or re-pointing nodes or depends_on edges needs human approval: propose it as a wiki comment on the node's heading in its phase page.",
+            "ids": "ids are stable and never renamed; crate ids equal Cargo package names.",
+            "homelab_safety": ["Never act on the production K3s cluster (dogfood: homelab-cluster or k3s-interop) before k3s-baseline-captured is done.",
+                               "Anything that writes to production K3s, restarts K3s or touches the mini PCs needs explicit human go-ahead.",
+                               "dogfood: homelab-test-node work runs only on the dedicated wipeable test machine.",
+                               "Heavy builds, upstream Go suites and fault-injection runs go to ephemeral gboat cloud sandboxes (dogfood: cloud-sandbox), not the mini PCs; keep ajs-mini-pc-02 light. Delete sandboxes when done."],
+            "effort_scale_days": EFFORT_DAYS,
+        },
+        "enums": {
+            "kind": ["crate", "spike", "tooling", "ops", "test-gate", "milestone"],
+            "status": ["todo", "in-progress", "blocked", "done"],
+            "phase": PHASES,
+            "track": TRACKS,
+            "effort": "S <= 2 days, M <= 1 week, L <= 3 weeks, XL > 3 weeks (one person)",
+            "dogfood": {"none": "offline/CI only", "k3s-interop": "runs against the live K3s API with an opt-in or read-only scope",
+                        "homelab-test-node": "dedicated wipeable mini PC / VM", "homelab-cluster": "the three production mini PCs",
+                        "cloud-sandbox": "ephemeral gboat cloud sandbox; never the mini PCs"},
+        },
+        "computed": {
+            "note": f"Snapshot as of {TODAY}; recompute from nodes after any status change.",
+            "ready_now": ready_now,
+            "milestone_order": milestones,
+            "critical_paths": {m: {"remaining_effort_days": critical_path(m)[0], "path": critical_path(m)[1]} for m in milestones},
+            "unblocks": {i: unblocks[i] for i in topo if unblocks[i] >= 10},
+        },
+        "nodes": nodes_list,
+    }
 spec_yaml = yaml.safe_dump(spec, sort_keys=False, width=140, allow_unicode=True)
 (G / "build-graph.yaml").write_text(spec_yaml)
 (G / "build-graph.json").write_text(json.dumps(spec, indent=1))
@@ -202,16 +284,26 @@ def node_section(i):
     if n.get("evidence"): out += ["", "_Evidence:_"] + [f"- {e}" for e in n["evidence"]]
     return "\n".join(o for o in out if o is not None)
 
-NAV = (f"{plink('home','Overview')} · {plink('agent-spec','Agent spec')} · " +
-       " · ".join(plink(f"phase-{p}", f"Phase {p}") for p in range(5)) +
-       f" · {plink('client-tools','Client-tool testing')} · {plink('synthesis','How this was made')}")
+if GRAPH_NAME == "kubectl":
+    NAV = (f"{plink('home','Overview')} · {plink('agent-spec','Agent spec')} · " +
+           " · ".join(plink(f"phase-{p}", f"Phase {p}") for p in range(5)) +
+           f" · {plink('kustomize-day1','Kustomize Day-1')} · {plink('perf-scorecard','Perf scorecard')}")
+    SLUG_PREFIX = "kubectl-build-graph"
+    GROUPS = [("Foundations, hot kernels & Kustomize Day-1", {"00", "01", "02"}),
+              ("Transport, queries, commands & streaming", {"03", "04", "05", "06"}),
+              ("Gates & milestones", {"test", "ops"})]
+else:
+    NAV = (f"{plink('home','Overview')} · {plink('agent-spec','Agent spec')} · " +
+           " · ".join(plink(f"phase-{p}", f"Phase {p}") for p in range(5)) +
+           f" · {plink('client-tools','Client-tool testing')} · {plink('synthesis','How this was made')}")
+    SLUG_PREFIX = "rustkube-build-graph"
+    GROUPS = [("API, types, storage & security", {"01", "02", "03", "04", "10"}),
+              ("Scheduler, controllers, node plane & networking", {"05", "06", "07", "08", "09"}),
+              ("Tests, client tools, ops & milestones", {"test", "ops"})]
 
 pages = {}
 
 # ---- phase pages ------------------------------------------------------------
-GROUPS = [("API, types, storage & security", {"01", "02", "03", "04", "10"}),
-          ("Scheduler, controllers, node plane & networking", {"05", "06", "07", "08", "09"}),
-          ("Tests, client tools, ops & milestones", {"test", "ops"})]
 for p in range(5):
     ids = [i for i in topo if N[i]["phase"] == p]
     src = mermaid(ids)
@@ -230,9 +322,9 @@ for p in range(5):
             "## Diagram", "", LEGEND, "", *[b + "\n" for b in blocks],
             "## Nodes in build order", ""]
     body += [node_section(i) + "\n" for i in ids]
-    pages[f"phase-{p}"] = (f"rustkube-build-graph/phase-{p}", PHASES[p], "\n".join(body))
+    pages[f"phase-{p}"] = (f"{SLUG_PREFIX}/phase-{p}", PHASES[p], "\n".join(body))
 
-# ---- home -------------------------------------------------------------------
+# ---- home & graph-specific pages -------------------------------------------
 done = [i for i in topo if N[i]["status"] == "done"]
 kinds = collections.Counter(n["kind"] for n in nodes_list)
 m_src = ["flowchart TB"]
@@ -241,11 +333,162 @@ for m in milestones:
     m_src.append("  " + mnode(m, label=f"{m}<br/>~{d}d critical path"))
 for a, b in m_edges: m_src.append(f"  {MID[a]} --> {MID[b]}")
 m_src += CLASSDEF.splitlines()
-cp_days, cp_path = cp_first
-cp_src = mermaid(cp_path, direction="TB", include_ext=False, label=lambda i: f"{i} · {N[i]['effort']}")
-k3s_days, k3s_path = critical_path("k3s-interop-dogfood")
 
-home = f"""# RustKube build order
+if GRAPH_NAME == "kubectl":
+    cp_k_days, cp_k_path = critical_path("m-kustomize-day1")
+    cp_dd_days, cp_dd_path = critical_path("m-daily-driver")
+    cp_ga_days, cp_ga_path = critical_path("m-ga")
+    cp_days, cp_path = cp_ga_days, cp_ga_path
+    cp_src = mermaid(cp_ga_path, direction="TB", include_ext=False, label=lambda i: f"{i} · {N[i]['effort']}")
+
+    home = f"""# Rust kubectl (`kctl`) build order
+
+{NAV}
+
+This wiki holds the dependency graph for building an **independent, fully compatible, high-performance Rust `kubectl`**
+(`kubectl/` workspace in this repo, zero dependencies on `rustkube` crates), with **native Kustomize Day-1** and
+**Forge-first everywhere** (`kubectl/dev`).
+
+- **Humans:** start with the milestone & critical-path diagrams below, then open a phase page or the interactive graph in **Artifacts**.
+- **Agents:** read {plink('agent-spec', 'Agent spec')}. Its yaml block is the source of truth, with the Forge-first workflow and node claim/finish protocol.
+
+_Updated {TODAY}. Reviewed source of truth: `docs/kubectl-build-graph/graph.yaml`._
+
+## Where things stand
+
+| | |
+|---|---|
+| Nodes | {len(nodes_list)} ({', '.join(f'{v} {k}' for k, v in kinds.items())}) |
+| Done | {len(done)}: {ilist(done)} |
+| Ready to start now | {len(ready_now)} nodes (listed below) |
+| Critical path to Kustomize Day-1 (`m-kustomize-day1`) | ~{cp_k_days} person-days across {len(cp_k_path)} nodes |
+| Critical path to Daily-Driver Drop-in (`m-daily-driver`) | ~{cp_dd_days} person-days across {len(cp_dd_path)} nodes |
+| Critical path to GA Release (`m-ga`) | ~{cp_ga_days} person-days across {len(cp_ga_path)} nodes |
+
+Critical-path days are the longest chain of dependent work, assuming parallel tracks overlap. Effort: S ≤ 2d, M ≤ 1w, L ≤ 3w, XL > 3w.
+
+## Milestones
+
+{LEGEND}
+
+{fence(chr(10).join(m_src))}
+
+## Critical path to GA
+
+{fence(cp_src)}
+
+## Ready to start now
+
+| Node | Kind | Phase | Effort | Unblocks | Runs on |
+|---|---|---|---|---|---|
+""" + "\n".join(
+        f"| `{i}` | {N[i]['kind']} | {N[i]['phase']} | {N[i]['effort']} | {unblocks[i]} | {N[i]['dogfood']} |"
+        for i in sorted(ready_now, key=lambda i: (N[i]["phase"], -unblocks[i]))) + f"""
+
+## Phases
+
+""" + "\n".join(
+        f"- {plink(f'phase-{p}', PHASES[p])}: {sum(1 for n in nodes_list if n['phase']==p)} nodes, "
+        f"~{sum(remaining(n['id']) for n in nodes_list if n['phase']==p)} person-days" for p in range(5)) + """
+
+## Core architectural decisions
+
+1. **Zero `rustkube` crate dependencies:** `kubectl/` is its own Cargo workspace excluded from root `Cargo.toml`. `kctl-xtask dep-lint` fails if any crate imports `rk-*` or `rustkube*`.
+2. **Kustomize Day-1:** `kctl-kustomize` is built in Phase 1 directly over `kctl-dyndoc` + `kctl-yaml` + `kctl-patch` + `kctl-openapi`, and `apply -k` lands in Phase 2 core CRUD.
+3. **Forge-first everywhere:** `kubectl/dev` uses Forge v0.2.2 for dev, clippy, `xtask`, `verify-crate.sh`, `ci-tier1.sh`, and local PGO (`kubectl/dev release`). Cargo/LLVM is reserved for official release artifact pipelines (`KCTL_RELEASE_PIPELINE=1`), MSRV 1.87.0, and explicit `KCTL_DEV_TOOL=cargo` controls.
+4. **Hot vs. Cold split:** Tier-0/1 data kernels compile at `opt-level = 3` (zero async, zero `unsafe`, `#![deny(clippy::indexing_slicing)]`, `CountingAlloc` zero-alloc steady-state tests); CLI/command crates compile at `opt-level = "z"` (`lto = "fat"`, `panic = "abort"`, `strip = "symbols"`).
+5. **Differential parity from Phase 0:** Pinned Go `kubectl` baselines and Kustomize golden outputs gate every milestone.
+"""
+    pages["home"] = (SLUG_PREFIX, "Rust kubectl (kctl) build order", home)
+
+    agent = f"""# Agent spec: Rust kubectl (`kctl`) build graph
+
+{NAV}
+
+This page is the machine-readable source of truth for the independent Rust `kubectl` build order.
+Parse the single `yaml` code block below. The `nodes` list is authoritative, and `computed` is a convenience snapshot.
+
+## Protocol
+
+1. **Ready:** a node is ready when `status: todo` and every id in `depends_on` has `status: done`. `soft_after` is an ordering hint only.
+2. **Pick:** choose ready nodes in the lowest phase first. Prefer nodes on `computed.critical_paths` of the next unreached milestone, then the highest `computed.unblocks`.
+3. **Claim:** set `status: in-progress` and `owner:` with `If-Match` before starting.
+4. **Finish:** set `status: done` only when every `exit_criteria` item is verifiably met, with `evidence:`.
+5. **Forge-first everywhere:** run `kubectl/dev setup` on fresh hosts/VMs and use `kubectl/dev` (Forge v0.2.2) for all dev, clippy, `xtask`, `verify-crate.sh`, and `ci-tier1.sh` runs. Reserve `cargo` strictly for `KCTL_RELEASE_PIPELINE=1`, MSRV 1.87.0, and explicit `KCTL_DEV_TOOL=cargo` LLVM controls.
+6. **Zero RustKube deps:** never add any `rk-*` or `rustkube*` dependency in `kubectl/`.
+7. **Cloud sandboxes:** run heavy builds and upstream Go `kubectl` suites on ephemeral `gboat` sandboxes (`./scripts/gboat-new.sh` -> `./scripts/gboat-sync.sh` -> `gboat rm`).
+
+Sync with `python3 scripts/build-graph/mayfly.py --graph kubectl pull|check|push` and regenerate with `python3 scripts/build-graph/generate.py --graph kubectl`.
+
+## Graph
+
+```yaml
+{spec_yaml}```
+"""
+    pages["agent-spec"] = (f"{SLUG_PREFIX}/agent-spec", "Agent spec (machine-readable graph)", agent)
+
+    k_ids = sorted(ancestors("m-kustomize-day1") | {"m-kustomize-day1", "kctl-cmd-core", "kctl-cli-bin", "m-daily-driver"}, key=topo.index)
+    kustomize_page = f"""# Kustomize Day-1 compatibility matrix
+
+{NAV}
+
+Native Kustomize v5 support is a **Day-1 deliverable** (Phase 1 offline engine + Phase 2 live `apply -k`), running directly
+over `kctl-dyndoc`, `kctl-yaml`, `kctl-patch`, and `kctl-openapi` at `opt-level = 3`.
+
+## Dependency subgraph
+
+{LEGEND}
+
+{fence(mermaid(k_ids, direction="LR", include_ext=False))}
+
+## Day-1 feature matrix
+
+| Feature | Crate | Target Gate | Status |
+|---|---|---|---|
+| `kustomization.yaml` / `kustomization.yml` / `Kustomization` loader | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| Recursive `resources`, bases & multi-layer overlays | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| `components` composition | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| `configMapGenerator` & `secretGenerator` (exact SHA-256 content-hash suffix + `behavior`) | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| `patches` (inline/file SMP + JSON6902 + target selectors) | `kctl-patch` + `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| `replacements` (source -> target field propagation) | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| `namespace`, `namePrefix`, `nameSuffix`, cross-resource name references | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| `replicas`, `images`, `labels` / `commonLabels` / `commonAnnotations` | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| `LoadRestrictionsRootOnly` traversal guard | `kctl-kustomize` | `gate-kustomize` | {N['kctl-kustomize']['status']} |
+| Live `kctl apply -k <dir>` (ordered HTTP/2 pipelining + SSA/3-way) | `kctl-cmd-core` | `m-daily-driver` | {N['kctl-cmd-core']['status']} |
+"""
+    pages["kustomize-day1"] = (f"{SLUG_PREFIX}/kustomize-day1", "Kustomize Day-1 compatibility matrix", kustomize_page)
+
+    perf_page = f"""# Differential & performance scorecard
+
+{NAV}
+
+Every performance target is measured apples-to-apples against pinned upstream Go `kubectl` by `kctl-baseline-bench`
+and enforced by `gate-kustomize`, `m-daily-driver`, and `gate-perf-alloc`.
+
+## Target budgets vs. upstream Go `kubectl`
+
+| Metric / Workload | Upstream Go `kubectl` (typical) | `kctl` Gate Target | Enforcing Node |
+|---|---|---|---|
+| Cold start (`version --client`, `__complete`) | 25–60 ms, 15–40 MiB RSS | **<= 3 ms**, <= 8 MiB RSS | `kctl-cli-bin` / `gate-perf-alloc` |
+| Warm discovery cache load | 5–15 ms (multi-file JSON) | **< 0.5 ms** (single binary mmap) | `kctl-discovery` |
+| Offline `kustomize build` (multi-overlay corpus) | 1.0x baseline | **>= 5x faster**, >= 3x lower RSS | `gate-kustomize` |
+| Large list (`get pods -A`, 10k objs, `-o wide` / `jsonpath`) | 0.8–4+ s, 250–700 MiB RSS | **>= 4x faster**, >= 3x lower RSS | `kctl-query` / `gate-perf-alloc` |
+| Streaming `logs -f` / `port-forward` steady-state allocs | GC churn per frame | **0 steady-state heap allocs** (`CountingAlloc`) | `kctl-stream` / `gate-perf-alloc` |
+| Stripped release binary size | ~55 MiB | **<= 12 MiB** (<= 10 MiB at Phase 2) | `kctl-workspace` / `gate-perf-alloc` |
+
+## Build & verification policy (Forge-first)
+
+- **Default everywhere:** `kubectl/dev` runs Forge v0.2.2 (`check`, `clippy`, `test --fast`, `xtask`, `verify-crate.sh`, `ci-tier1.sh`, and `kubectl/dev release` native PGO).
+- **Cargo/LLVM reserve:** `KCTL_RELEASE_PIPELINE=1` / `KCTL_DEV_TOOL=cargo` for official release artifact builds, MSRV 1.87.0 verification, and explicit LLVM controls.
+"""
+    pages["perf-scorecard"] = (f"{SLUG_PREFIX}/perf-scorecard", "Differential & performance scorecard", perf_page)
+
+else:
+    cp_days, cp_path = cp_first
+    cp_src = mermaid(cp_path, direction="TB", include_ext=False, label=lambda i: f"{i} · {N[i]['effort']}")
+    k3s_days, k3s_path = critical_path("k3s-interop-dogfood")
+
+    home = f"""# RustKube build order
 
 {NAV}
 
@@ -294,14 +537,14 @@ All hard dependencies are done. Sorted by phase, then by how much work each one 
 | Node | Kind | Phase | Effort | Unblocks | Runs on |
 |---|---|---|---|---|---|
 """ + "\n".join(
-    f"| `{i}` | {N[i]['kind']} | {N[i]['phase']} | {N[i]['effort']} | {unblocks[i]} | {N[i]['dogfood']} |"
-    for i in sorted(ready_now, key=lambda i: (N[i]["phase"], -unblocks[i]))) + f"""
+        f"| `{i}` | {N[i]['kind']} | {N[i]['phase']} | {N[i]['effort']} | {unblocks[i]} | {N[i]['dogfood']} |"
+        for i in sorted(ready_now, key=lambda i: (N[i]["phase"], -unblocks[i]))) + f"""
 
 ## Phases
 
 """ + "\n".join(
-    f"- {plink(f'phase-{p}', PHASES[p])}: {sum(1 for n in nodes_list if n['phase']==p)} nodes, "
-    f"~{sum(remaining(n['id']) for n in nodes_list if n['phase']==p)} person-days" for p in range(5)) + f"""
+        f"- {plink(f'phase-{p}', PHASES[p])}: {sum(1 for n in nodes_list if n['phase']==p)} nodes, "
+        f"~{sum(remaining(n['id']) for n in nodes_list if n['phase']==p)} person-days" for p in range(5)) + f"""
 
 ## The main ordering decisions
 
@@ -311,10 +554,10 @@ All hard dependencies are done. Sorted by phase, then by how much work each one 
 4. **The first pod does not wait for durable storage, SSA, streaming or Helm.** Durability gates `single-node-dogfood`. The kubectl capability groups each gate on exactly the server features they use.
 5. **Client-tool suites are written and proven against K3s in Phase 0**, so every later kubectl/Helm/client-go gate is a diff against a known-good control.
 """
-pages["home"] = ("rustkube-build-graph", "RustKube build order", home)
+    pages["home"] = ("rustkube-build-graph", "RustKube build order", home)
 
-# ---- agent spec -------------------------------------------------------------
-agent = f"""# Agent spec: RustKube build graph
+    # ---- agent spec -------------------------------------------------------------
+    agent = f"""# Agent spec: RustKube build graph
 
 {NAV}
 
@@ -347,46 +590,46 @@ Optional, added while working: `owner`, `evidence`, `blocked_reason`.
 ```yaml
 {spec_yaml}```
 """
-pages["agent-spec"] = ("rustkube-build-graph/agent-spec", "Agent spec (machine-readable graph)", agent)
+    pages["agent-spec"] = ("rustkube-build-graph/agent-spec", "Agent spec (machine-readable graph)", agent)
 
-# ---- client tools -----------------------------------------------------------
-TOOLS = [
-    ("kubectl v1.36 / v1.37 / v1.38", "kubernetes/kubectl (SIG CLI)", [i for i in topo if i.startswith("test-kubectl-")] + ["kubectl-core-green"]),
-    ("kustomize (standalone and `kubectl -k`)", "kubernetes-sigs/kustomize", ["test-kubectl-apply-client"]),
-    ("client-go v0.36–v0.38", "kubernetes/client-go", ["test-client-go-core", "test-controller-runtime-operator"]),
-    ("controller-runtime / kubebuilder", "kubernetes-sigs", ["test-controller-runtime-operator"]),
-    ("python, java, javascript, csharp clients", "kubernetes-client org", ["test-client-libs-polyglot"]),
-    ("krew and kubectl plugins", "kubernetes-sigs/krew", ["test-kubectl-krew-plugins"]),
-    ("kube-state-metrics", "kubernetes/kube-state-metrics", ["test-kube-state-metrics"]),
-    ("metrics-server", "kubernetes-sigs/metrics-server", ["test-metrics-server-apiservice"]),
-    ("crictl", "kubernetes-sigs/cri-tools", ["test-crictl"]),
-    ("CoreDNS (default cluster DNS)", "CNCF / coredns", ["test-coredns-stock"]),
-    ("Helm 3.x and 4.x", "CNCF / helm (not the k8s org; used by the roadmap exit gates)", ["helm-chart-installs"]),
-    ("e2e.test + sonobuoy (conformance)", "kubernetes/kubernetes + sonobuoy", ["test-sonobuoy-quick", "conformance-70", "conformance-100"]),
-]
-tool_rows = []
-for name, owner, gates in TOOLS:
-    ph = sorted({N[g]["phase"] for g in gates})
-    tool_rows.append(f"| {name} | {owner} | {ilist(gates)} | {', '.join(map(str, ph))} |")
-kgates = [i for i in topo if i.startswith("test-kubectl-")]
-krows = []
-for g in kgates:
-    srv = [d for d in N[g]["depends_on"] if not d.startswith("test-") and d not in ("tool-kubectl-skew-harness", "kubectl-core-green")]
-    krows.append(f"| `{g}` | {N[g]['title']} | {N[g]['phase']} | {ilist(srv)} |")
-test_ids = [i for i in topo if N[i]["kind"] in ("test-gate", "milestone") or i in ("tool-kubectl-skew-harness", "tool-conformance-ratchet", "ops-k3s-corpus-and-census")]
-test_ids = [i for i in test_ids if N[i]["phase"] <= 3]
-def gate_mermaid(ids):
-    s = set(ids); lines = ["flowchart LR"]
-    for i in ids: lines.append("  " + mnode(i, label=i))
-    for i in ids:
-        anc = ancestors(i) & s
-        direct = {a for a in anc if not any(a in ancestors(b) for b in anc if b != a)}
-        for a in sorted(direct, key=topo.index): lines.append(f"  {MID[a]} --> {MID[i]}")
-    lines += CLASSDEF.splitlines()
-    return "\n".join(lines)
-p01 = [i for i in test_ids if N[i]["phase"] <= 1]
-p23 = [i for i in test_ids if N[i]["phase"] >= 2] + ["kubectl-core-green", "three-node-ha"]
-client = f"""# Client-tool testing
+    # ---- client tools -----------------------------------------------------------
+    TOOLS = [
+        ("kubectl v1.36 / v1.37 / v1.38", "kubernetes/kubectl (SIG CLI)", [i for i in topo if i.startswith("test-kubectl-")] + ["kubectl-core-green"]),
+        ("kustomize (standalone and `kubectl -k`)", "kubernetes-sigs/kustomize", ["test-kubectl-apply-client"]),
+        ("client-go v0.36–v0.38", "kubernetes/client-go", ["test-client-go-core", "test-controller-runtime-operator"]),
+        ("controller-runtime / kubebuilder", "kubernetes-sigs", ["test-controller-runtime-operator"]),
+        ("python, java, javascript, csharp clients", "kubernetes-client org", ["test-client-libs-polyglot"]),
+        ("krew and kubectl plugins", "kubernetes-sigs/krew", ["test-kubectl-krew-plugins"]),
+        ("kube-state-metrics", "kubernetes/kube-state-metrics", ["test-kube-state-metrics"]),
+        ("metrics-server", "kubernetes-sigs/metrics-server", ["test-metrics-server-apiservice"]),
+        ("crictl", "kubernetes-sigs/cri-tools", ["test-crictl"]),
+        ("CoreDNS (default cluster DNS)", "CNCF / coredns", ["test-coredns-stock"]),
+        ("Helm 3.x and 4.x", "CNCF / helm (not the k8s org; used by the roadmap exit gates)", ["helm-chart-installs"]),
+        ("e2e.test + sonobuoy (conformance)", "kubernetes/kubernetes + sonobuoy", ["test-sonobuoy-quick", "conformance-70", "conformance-100"]),
+    ]
+    tool_rows = []
+    for name, owner, gates in TOOLS:
+        ph = sorted({N[g]["phase"] for g in gates})
+        tool_rows.append(f"| {name} | {owner} | {ilist(gates)} | {', '.join(map(str, ph))} |")
+    kgates = [i for i in topo if i.startswith("test-kubectl-")]
+    krows = []
+    for g in kgates:
+        srv = [d for d in N[g]["depends_on"] if not d.startswith("test-") and d not in ("tool-kubectl-skew-harness", "kubectl-core-green")]
+        krows.append(f"| `{g}` | {N[g]['title']} | {N[g]['phase']} | {ilist(srv)} |")
+    test_ids = [i for i in topo if N[i]["kind"] in ("test-gate", "milestone") or i in ("tool-kubectl-skew-harness", "tool-conformance-ratchet", "ops-k3s-corpus-and-census")]
+    test_ids = [i for i in test_ids if N[i]["phase"] <= 3]
+    def gate_mermaid(ids):
+        s = set(ids); lines = ["flowchart LR"]
+        for i in ids: lines.append("  " + mnode(i, label=i))
+        for i in ids:
+            anc = ancestors(i) & s
+            direct = {a for a in anc if not any(a in ancestors(b) for b in anc if b != a)}
+            for a in sorted(direct, key=topo.index): lines.append(f"  {MID[a]} --> {MID[i]}")
+        lines += CLASSDEF.splitlines()
+        return "\n".join(lines)
+    p01 = [i for i in test_ids if N[i]["phase"] <= 1]
+    p23 = [i for i in test_ids if N[i]["phase"] >= 2] + ["kubectl-core-green", "three-node-ha"]
+    client = f"""# Client-tool testing
 
 {NAV}
 
@@ -428,12 +671,12 @@ Only test gates, harnesses and milestones are shown here. An arrow means the gat
 - Pin each client to exact release binaries and checksums in the harness. Record missing releases as `pending` and don't skip them.
 - When the homelab K3s moves past v1.37, re-base the apigen pin, the skew window and the conformance ledger together.
 """
-pages["client-tools"] = ("rustkube-build-graph/client-tools", "Client-tool testing", client)
+    pages["client-tools"] = ("rustkube-build-graph/client-tools", "Client-tool testing", client)
 
-# ---- synthesis --------------------------------------------------------------
-props = {m: yaml.safe_load((DOC / f"history/proposals/{m}.yaml").read_text()) for m in ("fable", "neon", "astra")}
-pc = {m: len(p["nodes"]) for m, p in props.items()}
-synth = f"""# How this graph was made
+    # ---- synthesis --------------------------------------------------------------
+    props = {m: yaml.safe_load((DOC / f"history/proposals/{m}.yaml").read_text()) for m in ("fable", "neon", "astra")}
+    pc = {m: len(p["nodes"]) for m, p in props.items()}
+    synth = f"""# How this graph was made
 
 {NAV}
 
@@ -501,7 +744,7 @@ Nodes from Neon ({pc['neon']}) and Astra ({pc['astra']}) were folded in, and eve
 - **One contributor:** the node-plane and control-plane chains add up rather than overlap. The K3s detour only pays off if it surfaces bugs sooner than it costs.
 - **The homelab K3s upgrades past v1.37:** re-base the apigen pin, the skew matrix and the ledger together.
 """
-pages["synthesis"] = ("rustkube-build-graph/synthesis", "How this graph was made", synth)
+    pages["synthesis"] = ("rustkube-build-graph/synthesis", "How this graph was made", synth)
 
 (G / "pages").mkdir(exist_ok=True)
 manifest = {}
@@ -540,5 +783,5 @@ data = {"nodes": [{**{k: N[i][k] for k in ("id", "kind", "title", "phase", "trac
 tmpl = (HERE / "graph_template.html").read_text()
 (G / "graph.html").write_text(tmpl.replace("/*__DATA__*/null", json.dumps(data, separators=(",", ":"))))
 
-print("pages:", {k: len(v[2].encode()) for k, v in pages.items()})
-print("layers:", L, "max rows:", H, "ready_now:", len(ready_now), "cp first pod days:", cp_days, "nodes:", len(cp_path))
+print(f"graph={GRAPH_NAME} pages:", {k: len(v[2].encode()) for k, v in pages.items()})
+print("layers:", L, "max rows:", H, "ready_now:", len(ready_now), "cp days:", cp_days, "nodes:", len(cp_path))

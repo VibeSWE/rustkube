@@ -1,0 +1,7 @@
+{
+  "build_path": "kustomize/07-negative-cycle/input",
+  "case": "07-negative-cycle",
+  "exit_code": 1,
+  "stderr": "error: accumulating resources: accumulation err='accumulating resources from 'a': '<GOLDEN_ROOT>/kustomize/07-negative-cycle/input/a' must resolve to a file': recursed accumulation of path '<GOLDEN_ROOT>/kustomize/07-negative-cycle/input/a': accumulating resources: accumulation err='accumulating resources from '../b': '<GOLDEN_ROOT>/kustomize/07-negative-cycle/input/b' must resolve to a file': recursed accumulation of path '<GOLDEN_ROOT>/kustomize/07-negative-cycle/input/b': accumulating resources: accumulation err='accumulating resources from '../a': '<GOLDEN_ROOT>/kustomize/07-negative-cycle/input/a' must resolve to a file': cycle detected: candidate root '<GOLDEN_ROOT>/kustomize/07-negative-cycle/input/a' contains visited root '<GOLDEN_ROOT>/kustomize/07-negative-cycle/input/a'\n",
+  "stdout": ""
+}

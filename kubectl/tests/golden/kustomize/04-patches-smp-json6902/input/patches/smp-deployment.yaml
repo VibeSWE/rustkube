@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  annotations:
+    golden.example.io/smp-file: applied
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        image: registry.golden.invalid/api:2.0.0
+        resources:
+          requests:
+            cpu: 100m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+      - name: sidecar
+        $patch: delete

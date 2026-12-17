@@ -1,0 +1,45 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- deployment.yaml
+- service.yaml
+components:
+- components/telemetry
+replacements:
+- source:
+    kind: ConfigMap
+    name: telemetry-config
+    fieldPath: data.metrics_endpoint
+  targets:
+  - select:
+      kind: Deployment
+      name: frontend
+    fieldPaths:
+    - spec.template.spec.containers.[name=frontend].env.[name=METRICS_ENDPOINT].value
+  - select:
+      kind: Deployment
+      name: frontend
+    fieldPaths:
+    - spec.template.spec.containers.[name=frontend].args.3
+- source:
+    kind: Service
+    name: frontend
+    fieldPath: spec.clusterIP
+  targets:
+  - select:
+      kind: Deployment
+      name: frontend
+    fieldPaths:
+    - spec.template.spec.containers.[name=frontend].env.[name=SERVICE_HOST].value
+- source:
+    kind: Service
+    name: frontend
+    fieldPath: metadata.name
+  targets:
+  - select:
+      kind: Deployment
+      name: frontend
+    fieldPaths:
+    - metadata.annotations.backend-service-name
+    options:
+      create: true

@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "source": "upstream kubectl v1.37.2+k3s1 (k8s.io/client-go/util/jsonpath and text/template output semantics)",
+  "fixtures": {
+    "pods": {
+      "apiVersion": "v1",
+      "kind": "List",
+      "metadata": {
+        "resourceVersion": "1"
+      },
+      "items": [
+        {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "pod-b",
+            "namespace": "default",
+            "creationTimestamp": "2026-01-01T00:00:02Z",
+            "labels": {
+              "app": "api",
+              "tier": "backend"
+            },
+            "annotations": {
+              "app.kubernetes.io/name": "api-backend",
+              "golden.example.io/owner": "kctl"
+            }
+          },
+          "spec": {
+            "nodeName": "node-b",
+            "containers": [
+              {
+                "name": "api",
+                "image": "registry.golden.invalid/api:1.2.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Pending",
+            "podIP": "203.0.113.12"
+          }
+        },
+        {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "pod-c",
+            "namespace": "default",
+            "creationTimestamp": "2026-01-01T00:00:03Z",
+            "labels": {
+              "app": "batch",
+              "tier": "job"
+            },
+            "annotations": {
+              "app.kubernetes.io/name": "batch-worker",
+              "golden.example.io/owner": "kctl"
+            }
+          },
+          "spec": {
+            "nodeName": "node-a",
+            "containers": [
+              {
+                "name": "job",
+                "image": "registry.golden.invalid/job:3.0.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Succeeded",
+            "podIP": "203.0.113.13"
+          }
+        },
+        {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "pod-a",
+            "namespace": "default",
+            "creationTimestamp": "2026-01-01T00:00:01Z",
+            "labels": {
+              "app": "web",
+              "tier": "frontend"
+            },
+            "annotations": {
+              "app.kubernetes.io/name": "web-frontend",
+              "golden.example.io/owner": "kctl"
+            }
+          },
+          "spec": {
+            "nodeName": "node-a",
+            "containers": [
+              {
+                "name": "web",
+                "image": "registry.golden.invalid/web:1.0.0"
+              },
+              {
+                "name": "sidecar",
+                "image": "registry.golden.invalid/sidecar:2.0.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Running",
+            "podIP": "203.0.113.11"
+          }
+        }
+      ]
+    },
+    "pod": {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "pod-a",
+        "namespace": "default",
+        "creationTimestamp": "2026-01-01T00:00:01Z",
+        "labels": {
+          "app": "web",
+          "tier": "frontend"
+        },
+        "annotations": {
+          "app.kubernetes.io/name": "web-frontend",
+          "golden.example.io/owner": "kctl"
+        }
+      },
+      "spec": {
+        "nodeName": "node-a",
+        "containers": [
+          {
+            "name": "web",
+            "image": "registry.golden.invalid/web:1.0.0"
+          },
+          {
+            "name": "sidecar",
+            "image": "registry.golden.invalid/sidecar:2.0.0"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "podIP": "203.0.113.11"
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "jsonpath-list-all-names",
+      "fixture": "pods",
+      "mode": "jsonpath",
+      "expression": "{.items[*].metadata.name}",
+      "expected": "pod-b pod-c pod-a"
+    },
+    {
+      "name": "jsonpath-range-name-phase-table",
+      "fixture": "pods",
+      "mode": "jsonpath",
+      "expression": "{range .items[*]}{.metadata.name}{\"\\t\"}{.status.phase}{\"\\n\"}{end}",
+      "expected": "pod-b\tPending\npod-c\tSucceeded\npod-a\tRunning\n"
+    },
+    {
+      "name": "jsonpath-escaped-dot-annotation",
+      "fixture": "pod",
+      "mode": "jsonpath",
+      "expression": "{.metadata.annotations.app\\.kubernetes\\.io/name}",
+      "expected": "web-frontend"
+    },
+    {
+      "name": "jsonpath-filter-node-a",
+      "fixture": "pods",
+      "mode": "jsonpath",
+      "expression": "{.items[?(@.spec.nodeName==\"node-a\")].metadata.name}",
+      "expected": "pod-c pod-a"
+    },
+    {
+      "name": "jsonpath-recursive-descent-images",
+      "fixture": "pods",
+      "mode": "jsonpath",
+      "expression": "{..image}",
+      "expected": "registry.golden.invalid/api:1.2.0 registry.golden.invalid/job:3.0.0 registry.golden.invalid/web:1.0.0 registry.golden.invalid/sidecar:2.0.0"
+    },
+    {
+      "name": "jsonpath-list-label-values",
+      "fixture": "pods",
+      "mode": "jsonpath",
+      "expression": "{.items[*].metadata.labels.app}",
+      "expected": "api batch web"
+    },
+    {
+      "name": "custom-columns-pod-table",
+      "fixture": "pods",
+      "mode": "custom-columns",
+      "columns": "NAME:.metadata.name,NODE:.spec.nodeName,PHASE:.status.phase",
+      "no_headers": false,
+      "expected": "NAME    NODE     PHASE\npod-b   node-b   Pending\npod-c   node-a   Succeeded\npod-a   node-a   Running\n"
+    },
+    {
+      "name": "custom-columns-no-headers",
+      "fixture": "pods",
+      "mode": "custom-columns",
+      "columns": "NAME:.metadata.name,IP:.status.podIP",
+      "no_headers": true,
+      "expected": "pod-b   203.0.113.12\npod-c   203.0.113.13\npod-a   203.0.113.11\n"
+    },
+    {
+      "name": "sort-by-name-jsonpath",
+      "fixture": "pods",
+      "mode": "jsonpath",
+      "sort_by": ".metadata.name",
+      "expression": "{range .items[*]}{.metadata.name}{\"\\n\"}{end}",
+      "expected": "pod-a\npod-b\npod-c\n"
+    },
+    {
+      "name": "sort-by-status-phase-jsonpath",
+      "fixture": "pods",
+      "mode": "jsonpath",
+      "sort_by": ".status.phase",
+      "expression": "{range .items[*]}{.metadata.name}{\"\\n\"}{end}",
+      "expected": "pod-b\npod-a\npod-c\n"
+    },
+    {
+      "name": "go-template-range-indexed-names",
+      "fixture": "pods",
+      "mode": "go-template",
+      "template": "{{range $i, $pod := .items}}{{if $i}} {{end}}{{$pod.metadata.name}}{{end}}",
+      "expected": "pod-b pod-c pod-a"
+    },
+    {
+      "name": "go-template-len-items",
+      "fixture": "pods",
+      "mode": "go-template",
+      "template": "{{len .items}}",
+      "expected": "3"
+    },
+    {
+      "name": "go-template-printf-name-phase",
+      "fixture": "pods",
+      "mode": "go-template",
+      "template": "{{range .items}}{{printf \"%s=%s\\n\" .metadata.name .status.phase}}{{end}}",
+      "expected": "pod-b=Pending\npod-c=Succeeded\npod-a=Running\n"
+    },
+    {
+      "name": "go-template-index-dotted-annotation",
+      "fixture": "pod",
+      "mode": "go-template",
+      "template": "{{index .metadata.annotations \"app.kubernetes.io/name\"}}",
+      "expected": "web-frontend"
+    }
+  ]
+}

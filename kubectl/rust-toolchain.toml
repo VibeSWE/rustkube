@@ -1,0 +1,6 @@
+# Match RustKube's pinned Forge v0.2.2 toolchain so local builds and CI share
+# the exact Forge codegen backend and build store.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

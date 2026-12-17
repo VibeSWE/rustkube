@@ -1,0 +1,68 @@
+{
+  "benchmarks": {
+    "cold_complete": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "__complete",
+        "get"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 66.196,
+      "p50_ms": 81.847,
+      "p95_ms": 95.132,
+      "peak_rss_kib": 145580,
+      "supported": true
+    },
+    "cold_help": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "--help"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 62.597,
+      "p50_ms": 85.065,
+      "p95_ms": 92.681,
+      "peak_rss_kib": 145192,
+      "supported": true
+    },
+    "cold_version_client": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "version",
+        "--client"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 60.757,
+      "p50_ms": 78.461,
+      "p95_ms": 96.095,
+      "peak_rss_kib": 144756,
+      "supported": true
+    },
+    "kustomize_build": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "kustomize",
+        "<builtin-synthetic-fixture>"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 134.56,
+      "p50_ms": 156.284,
+      "p95_ms": 173.727,
+      "peak_rss_kib": 181256,
+      "supported": true
+    }
+  },
+  "binary": {
+    "bin_path": "/usr/local/bin/kubectl",
+    "binary_size_bytes": 81678498,
+    "resolved_realpath": "/usr/local/bin/k3s",
+    "version_stdout": "Client Version: v1.37.2+k3s1\nKustomize Version: v5.8.1"
+  },
+  "host": "ajs-mini-pc-02",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-17T13:15:50Z"
+}

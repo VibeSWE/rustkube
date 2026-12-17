@@ -88,6 +88,7 @@
 #     crates/rk-wal-spike     NOCOW recycled-segment WAL, epoch frames, group commit, sync-mode probe
 [workspace]
 resolver = "3"
+exclude = ["kubectl"]
 members = [
     "crates/rk-metrics",
     "crates/rk-store-api",

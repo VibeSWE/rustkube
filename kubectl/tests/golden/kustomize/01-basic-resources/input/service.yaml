@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: basic-web
+  labels:
+    app.kubernetes.io/name: basic-web
+    app.kubernetes.io/component: web
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: basic-web
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080

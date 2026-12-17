@@ -1,0 +1,115 @@
+{
+  "file_count": 49,
+  "files": {
+    ".gitignore": "57afb7cb28b5a19db7139d023a4dddb45b82721c37c4712dad0d6aa49a9d7d05",
+    "kubeconfig/a.yaml": "75a2628aac9e9d09c920aa058ef8c0ee02217c5acfd1fd7e0ff6c4379f0eb687",
+    "kubeconfig/b.yaml": "19c10696703db41706a59df737ed61c66bb185754003db184b161c124b578ccf",
+    "kubeconfig/expected_merged.json": "279e91e105859c86fcd933586de590518b919f0bd1ea61cf84cb97ec1a2ad0ad",
+    "kustomize/01-basic-resources/expected.yaml": "603ed1dba9a757326f0300df31ddd0e6a83381e2a7f81d9a9d8606668629274a",
+    "kustomize/01-basic-resources/input/configmap.yaml": "6026448b72eb04526e15ffbf367c2ad9019bf83febcc7fbaddaa25d2076b01af",
+    "kustomize/01-basic-resources/input/deployment.yaml": "c93cf242ea4d3b6b5b849aedd89f18cda04bc74895d474952fd0ad9578a877b8",
+    "kustomize/01-basic-resources/input/kustomization.yaml": "5695f9b16edb2a5919238dde6524333947fc6ec431df06ce5fbe35d2a5eb228d",
+    "kustomize/01-basic-resources/input/service.yaml": "00cf7e3ade2130ffa5af31f7e35b0af11ab09d2fda1d5fe3e9bf170378055c5c",
+    "kustomize/02-overlays-transform/expected.yaml": "d6c86004f13643b011c8391330056b335ac8822515b80819de437becdedbe0e6",
+    "kustomize/02-overlays-transform/input/base/deployment.yaml": "d614f4e019f001394f1cfc4c2f39f0b26932d203df8406ab52afe826126d70e4",
+    "kustomize/02-overlays-transform/input/base/kustomization.yaml": "2237ec3375f88871a58160c1761c69c227a02db72dd0c00b23cf6e9ba318bb38",
+    "kustomize/02-overlays-transform/input/base/service.yaml": "bad56b5a17ad026a589268407318825f3171f2c44106b627cbfcba8065931fe6",
+    "kustomize/02-overlays-transform/input/overlays/prod/kustomization.yaml": "7b898fc4c0697d86ecb8a239a5ae10266763dba2ae5c544eeaac095bdc41cfc3",
+    "kustomize/03-generators-hash/expected.yaml": "8cbd167ad779411357d23226b29b1289e6be19a8dd60d2aa667a6b6c3afbcea6",
+    "kustomize/03-generators-hash/input/base/app.env": "d8aa25fb00a5bfce48980c426dc262d137c6aa32d73177bbe6b6157fb42f95af",
+    "kustomize/03-generators-hash/input/base/deployment.yaml": "65c5a7e4ce3f39a8effe62da68c9e5d29d1ef4a82985682d4b3a7deb2518b757",
+    "kustomize/03-generators-hash/input/base/files/app.properties": "dc02a5869aee1abbd6f3a65994fc5f7babba3c6c86adcc0ca3ea479a7860ea82",
+    "kustomize/03-generators-hash/input/base/files/secret.txt": "bdc86a310cbb73f70eb25f8b61f68f974d5922f6606c50d5ea8509dca691623d",
+    "kustomize/03-generators-hash/input/base/kustomization.yaml": "2d0fc11504f9e4202a748856c7dd94294ca6868e427b3d4a5ddb6b73937818b2",
+    "kustomize/03-generators-hash/input/base/secret.env": "9a2dc83ead9e8248c157e6772db641df67384f576ecb2daf1072d29c69219a65",
+    "kustomize/03-generators-hash/input/overlays/prod/kustomization.yaml": "162ebceaca316c1c38b21fefc04fc2f8b2ea96eb93648c1b8fb08d6935ae4340",
+    "kustomize/04-patches-smp-json6902/expected.yaml": "304572823906db3fafdf2c9d1c1b946f2fe8ede95ecc89e38e2bc741d635b26f",
+    "kustomize/04-patches-smp-json6902/input/deployment.yaml": "50fbccab960d1ae2b6df783ef096571ae7709a3135663c765f1409a908430091",
+    "kustomize/04-patches-smp-json6902/input/kustomization.yaml": "5c4b4c1707859fa8c30b083e439123779cc273c0b48af17351f1b34c008581d8",
+    "kustomize/04-patches-smp-json6902/input/legacy-config.yaml": "570cfa58965eb49829d69bacc180f592ae6ec67e5cdd265f2ff52b11d4761e3b",
+    "kustomize/04-patches-smp-json6902/input/patches/delete-legacy.yaml": "c557e2b0367403c7ffeb6659f54aa7fe45eb6532af27f0e932c1beb14ec19aae",
+    "kustomize/04-patches-smp-json6902/input/patches/json6902-deployment.yaml": "333c399388973366e149f1bbc55639c2149ef8ff953dd6e08019b2bf0e77f0ef",
+    "kustomize/04-patches-smp-json6902/input/patches/smp-deployment.yaml": "7f4ba958e91c31a11e7183ecd150e3e2ae427e667ea735fcd15c23e30c091379",
+    "kustomize/04-patches-smp-json6902/input/service.yaml": "0df26ded2e70de4b381d03939813f7149d979db30e414b01ee987d773c526e92",
+    "kustomize/05-components-replacements/expected.yaml": "1ec1c85c48c9fae8830c391456d3df23f2b7d2abb85531e4074ab51756c285b3",
+    "kustomize/05-components-replacements/input/components/telemetry/configmap.yaml": "dbfa798d302b64bb310be75de0c7a1587c38b13a06a3a6f5ca2fab962bcc2018",
+    "kustomize/05-components-replacements/input/components/telemetry/deployment-patch.yaml": "c1df29020f816b63ff290575409d5c115e8b101bd85c5a72210e2987c534dd73",
+    "kustomize/05-components-replacements/input/components/telemetry/kustomization.yaml": "2eefac4461e93ef2381a9aec434dde9b53e00120177407b1cc6802964cb18aee",
+    "kustomize/05-components-replacements/input/deployment.yaml": "72bec367af5bc7893fe5a4de7f79621f5295fda90165267a91ce76303b75924b",
+    "kustomize/05-components-replacements/input/kustomization.yaml": "43ff15a86b08d32d34ff1122b3ed3875b34d65c762932c92f1ab97feda952165",
+    "kustomize/05-components-replacements/input/service.yaml": "bc778f9476414e1e69bd4b5a12a70bfd2bd0762eeb2cca6cec3a44c618e74783",
+    "kustomize/06-negative-traversal/expected_error.json": "60597cc45444a89b896d044cd3d60d960d1ac2ef31370273aad943533146783b",
+    "kustomize/06-negative-traversal/input/kustomization.yaml": "cfac419b684f9bd22f4eeeb4636a239e3594bf7a4b968c1212b07a7e42224476",
+    "kustomize/06-negative-traversal/outside.yaml": "aa7635a267e098ff82d62082bc15c1153c82795e724b156fe46ff8f82e2dfa2d",
+    "kustomize/07-negative-cycle/expected_error.json": "f67195f72f81af96563dfab7073726e1699f611ddee4aa99c1ee4d5fa1f4c05e",
+    "kustomize/07-negative-cycle/input/a/kustomization.yaml": "807965c9f573ff0957836316442ef07856b3cdef888066a3ecce91453ad1db41",
+    "kustomize/07-negative-cycle/input/b/kustomization.yaml": "39d5b016e35acc24c3ea43452382c3e745a5ad3a17e6bbb32d42c339f6b6b5bc",
+    "kustomize/07-negative-cycle/input/kustomization.yaml": "f1e4153ada073328f0ccb3c6e997d0aa180d7109638f4083c0bbd43d01528086",
+    "patch/cases.json": "07236dee2b1b50684ee4abb0c1454cb771c5805b35573fbbb16c72461a4ab568",
+    "query/cases.json": "25d77f3023a03de9a6028a77a6bb2fe0cbfb48ccb5205249f8364ee07b6a6b16",
+    "record.py": "8b3d21987f85778ca6ba70b8e93224352bc4c772a203643afaa69b826bbbcca7",
+    "verify_corpus.py": "7fad80d16407e79a6a7a910cf1172e71804347d0d5c8c207451060c94c10c68a",
+    "yaml/cases.json": "c9bc18218154739425b5a54db42c4599cc071ebd8a8d24a57aa99b72b1462ca5"
+  },
+  "generated_by": "kubectl/tests/golden/record.py",
+  "kustomize_cases": [
+    {
+      "build_path": "kustomize/01-basic-resources/input",
+      "expect_success": true,
+      "expected_file": "kustomize/01-basic-resources/expected.yaml",
+      "name": "01-basic-resources",
+      "sha256": "603ed1dba9a757326f0300df31ddd0e6a83381e2a7f81d9a9d8606668629274a"
+    },
+    {
+      "build_path": "kustomize/02-overlays-transform/input/overlays/prod",
+      "expect_success": true,
+      "expected_file": "kustomize/02-overlays-transform/expected.yaml",
+      "name": "02-overlays-transform",
+      "sha256": "d6c86004f13643b011c8391330056b335ac8822515b80819de437becdedbe0e6"
+    },
+    {
+      "build_path": "kustomize/03-generators-hash/input/overlays/prod",
+      "expect_success": true,
+      "expected_file": "kustomize/03-generators-hash/expected.yaml",
+      "name": "03-generators-hash",
+      "sha256": "8cbd167ad779411357d23226b29b1289e6be19a8dd60d2aa667a6b6c3afbcea6"
+    },
+    {
+      "build_path": "kustomize/04-patches-smp-json6902/input",
+      "expect_success": true,
+      "expected_file": "kustomize/04-patches-smp-json6902/expected.yaml",
+      "name": "04-patches-smp-json6902",
+      "sha256": "304572823906db3fafdf2c9d1c1b946f2fe8ede95ecc89e38e2bc741d635b26f"
+    },
+    {
+      "build_path": "kustomize/05-components-replacements/input",
+      "expect_success": true,
+      "expected_file": "kustomize/05-components-replacements/expected.yaml",
+      "name": "05-components-replacements",
+      "sha256": "1ec1c85c48c9fae8830c391456d3df23f2b7d2abb85531e4074ab51756c285b3"
+    },
+    {
+      "build_path": "kustomize/06-negative-traversal/input",
+      "expect_success": false,
+      "expected_file": "kustomize/06-negative-traversal/expected_error.json",
+      "name": "06-negative-traversal",
+      "sha256": "60597cc45444a89b896d044cd3d60d960d1ac2ef31370273aad943533146783b"
+    },
+    {
+      "build_path": "kustomize/07-negative-cycle/input",
+      "expect_success": false,
+      "expected_file": "kustomize/07-negative-cycle/expected_error.json",
+      "name": "07-negative-cycle",
+      "sha256": "f67195f72f81af96563dfab7073726e1699f611ddee4aa99c1ee4d5fa1f4c05e"
+    }
+  ],
+  "schema_version": 1,
+  "upstream": {
+    "kubectl_binary": "/usr/local/bin/kubectl",
+    "kubectl_git_commit": "f6973cb850e9b245585363d15bde80904ac862fd",
+    "kubectl_go_version": "go1.26.10",
+    "kubectl_platform": "linux/amd64",
+    "kubectl_version": "v1.37.2+k3s1",
+    "kustomize_version": "v5.8.1"
+  }
+}

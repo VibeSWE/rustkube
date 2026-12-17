@@ -1,0 +1,16 @@
+msrv = "1.87.0"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+future-size-threshold = 4096
+array-size-threshold = 16384
+enum-variant-size-threshold = 200
+too-many-lines-threshold = 120
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 7
+disallowed-methods = [
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "unbounded channels risk OOM under slow consumers; use bounded tokio::sync::mpsc::channel with explicit backpressure" },
+    { path = "std::sync::mpsc::channel", reason = "unbounded std::sync::mpsc::channel risks unbounded memory growth; use bounded std::sync::mpsc::sync_channel with explicit backpressure" },
+]

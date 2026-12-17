@@ -1,0 +1,592 @@
+- id: kctl-workspace
+  kind: tooling
+  title: Independent kubectl Cargo workspace, Forge-first ./dev & kctl-xtask guardrails
+  phase: 0
+  track: '00'
+  status: done
+  owner: neon-4
+  depends_on: []
+  soft_after: []
+  deliverable: Standalone Cargo workspace under `kubectl/` (excluded from root `Cargo.toml`, zero `rk-*`/`rustkube*` dependencies) with Forge v0.2.2 `./dev` wrapper, `kubectl/scripts/ci-tier1.sh`, `kubectl/scripts/verify-crate.sh`, `rust-toolchain.toml` (1.100.1), `clippy.toml`, `rustfmt.toml`, `opt-level = "z"` cold / `opt-level = 3` hot profile matrix, and `kctl-xtask` (`dep-lint`, `perf-lint`, `doc-lint`, `ci-fast`).
+  exit_criteria:
+  - '`kubectl/dev setup` and `kubectl/dev xtask ci-fast` pass using Forge (`--print-dev-tool` prints `forge`)'
+  - '`kubectl/dev clippy --locked --workspace --all-targets -- -D warnings` and `kubectl/dev test --fast --locked --workspace` pass'
+  - '`kctl-xtask dep-lint` enforces the 4-tier DAG, hot opt-level=3 purity, and zero `rk-*`/`rustkube*` dependency boundary'
+  - 'root `./dev xtask doc-lint` and `./dev xtask dep-lint` remain completely green with `kubectl/` present'
+  effort: S
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Forge is the default everywhere (dev, clippy, xtask, tests, local PGO benchmarks). Cargo/LLVM is reserved strictly for CI/CD release artifact pipelines (`KCTL_RELEASE_PIPELINE=1`), MSRV 1.87.0 checks, and explicit `KCTL_DEV_TOOL=cargo` controls.
+  evidence:
+  - '2026-12-17: kubectl/dev --print-dev-tool -> forge; CI_CHECK_FMT=1 CI_CHECK_SIZE=1 kubectl/scripts/ci-tier1.sh PASS (kctl-xtask ci-fast 0ms, clippy 0.12s, 5/5 tests incl. CountingAlloc 0.004s, release binary 343,704 B <= 12 MiB)'
+  - '2026-12-17: root ./dev xtask ci-fast 7/7 gates PASS (doc-lint 0 violations, dep-lint 97 crates OK, perf-lint 0 errors)'
+- id: kctl-baseline-bench
+  kind: tooling
+  title: Re-runnable Go kubectl vs kctl differential & performance benchmark harness
+  phase: 0
+  track: test
+  status: done
+  owner: deepseek-1214-bench
+  depends_on: []
+  soft_after: []
+  deliverable: Scripted benchmark harness capturing cold start (`version --client`, `__complete`), offline `kustomize build`, 10k-object list decode/format (`-o wide`, `-o jsonpath`, `--sort-by`), bulk `apply -k`, streaming `logs -f`, peak RSS, allocation counts, and stripped binary size into a diffable JSON report.
+  exit_criteria:
+  - same harness runs unchanged against pinned upstream Go `kubectl` and `kctl`
+  - report records p50/p95 wall time, peak RSS, and binary size in diffable JSON
+  - Go `kubectl` baseline numbers archived for CI regression checks
+  effort: S
+  dogfood: cloud-sandbox
+  proposed_by:
+  - neon
+  notes: Built in Phase 0 so every later phase measures apples-to-apples speedups against pinned upstream Go `kubectl`.
+  evidence:
+  - '2026-12-17: kubectl/tools/bench/bench.py + test_bench.py (14/14 pass) + baseline-go-kubectl.json (v1.37.2+k3s1, 15 iters)'
+  - '2026-12-17: Go baseline vs Phase-0 kctl — cold_version_client 78.46ms->1.62ms (48.6x), cold_help 85.07ms->1.59ms (53.4x), Go kustomize_build 156.28ms / 181 MiB RSS'
+- id: kctl-golden-corpus
+  kind: tooling
+  title: Pinned upstream kubectl & Kustomize golden compatibility corpus
+  phase: 0
+  track: test
+  status: done
+  owner: deepseek-1214-corpus
+  depends_on: []
+  soft_after: []
+  deliverable: Offline fixture set of Kustomize v5 trees (overlays, components, generators, SMP/JSON6902 patches, replacements, load-restriction failure cases), multi-doc Kubernetes YAML/JSON/Protobuf objects, CRDs, `jsonpath`/`go-template` test vectors, and multi-file `KUBECONFIG` merge cases with recorded upstream Go `kubectl` golden outputs.
+  exit_criteria:
+  - Kustomize corpus covers every Day-1 transformer, generator, patch form, and security boundary
+  - golden outputs recorded with exact upstream `kubectl` version and SHA-256 checksums
+  - zero real secrets or cluster credentials committed to git
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Drives offline differential parity from Day 1 so Kustomize and patch engines never drift from upstream semantics.
+  evidence:
+  - '2026-12-17: kubectl/tests/golden/ — 7 Kustomize v5.8.1 cases (5 positive + 2 negative, 7/7 byte-for-byte), 5 YAML, 8 Patch, 14 Query/Template, 3 Kubeconfig fixtures; 49 files hashed in manifest.json; verify_corpus.py OK'
+- id: p0-ready
+  kind: milestone
+  title: Phase 0 complete — Forge workspace, guardrails, baseline & golden corpus ready
+  phase: 0
+  track: ops
+  status: done
+  owner: neon-4
+  depends_on:
+  - kctl-workspace
+  - kctl-baseline-bench
+  - kctl-golden-corpus
+  soft_after: []
+  deliverable: Green Forge-first `kubectl/` workspace with active `dep-lint`/`perf-lint`/`doc-lint` guardrails, archived Go `kubectl` baseline, and pinned golden corpus.
+  exit_criteria:
+  - '`kubectl/scripts/ci-tier1.sh` passes under Forge'
+  - Go `kubectl` baseline report recorded
+  - golden corpus validated and reproducible
+  effort: S
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Hard gate before hot-kernel crate development begins.
+  evidence:
+  - '2026-12-17: all 3 Phase-0 dependencies verified green (CI_CHECK_FMT=1 kubectl/scripts/ci-tier1.sh PASS under Forge v0.2.2, root ./dev xtask doc-lint 0 violations, verify_corpus.py OK)'
+- id: kctl-dyndoc
+  kind: crate
+  title: Tier-0 flat-arena dynamic JSON/YAML DOM (`DynDoc`) & `ScratchBuf`
+  phase: 1
+  track: '01'
+  status: done
+  owner: deepseek-1214-dyndoc
+  depends_on:
+  - p0-ready
+  soft_after: []
+  deliverable: Zero-async, zero-unsafe `opt-level = 3` crate providing flat `Vec<DynNode>` (`size_of::<DynNode>() <= 16`), sorted object slices, contiguous string arena, iterative RFC 8259 JSON parser/canonical encoder, path navigation, and reusable `ScratchBuf` (shrink/drop > 64 KiB).
+  exit_criteria:
+  - compile-time `size_of` guards for `DynNode` (<= 16 B) and `Error` (<= 24 B)
+  - '`tests/alloc.rs` (`CountingAlloc`) proves zero steady-state allocations on warmed parse/encode'
+  - passes `./dev test --fast -p kctl-dyndoc` and `kctl-xtask perf-lint --strict`
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Foundation for zero-reflection YAML, Kustomize, patching, `jsonpath`, and `go-template` without `serde_json::Value` tree churn.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-dyndoc (opt-level=3, 0 external deps) — 26/26 tests pass incl. warmed_parse_and_encode_of_pod_is_zero_alloc (CountingAlloc), CI_CHECK_FMT=1 kubectl/scripts/ci-tier1.sh PASS under Forge v0.2.2'
+- id: kctl-yaml
+  kind: crate
+  title: Tier-0 bounded Kubernetes YAML 1.2 streaming parser & canonical emitter
+  phase: 1
+  track: '01'
+  status: done
+  owner: deepseek-1214-yaml
+  depends_on:
+  - kctl-dyndoc
+  soft_after: []
+  deliverable: Zero-async, zero-unsafe `opt-level = 3` multi-document YAML parser and deterministic canonical Kubernetes YAML emitter operating directly on `kctl-dyndoc` arenas (handling anchors/aliases with amplification bounds, merge keys `<<`, explicit tags, and K8s scalar typing).
+  exit_criteria:
+  - round-trips 100% of YAML fixtures in `kctl-golden-corpus` with canonical output matching upstream `sigs.k8s.io/yaml`
+  - bounded depth/alias/byte limits reject billion-laughs payloads without panic
+  - '`tests/alloc.rs` (`CountingAlloc`) and fuzz/proptest suites pass under `./dev test --fast`'
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Eliminates `serde_yaml` bloat and powers both Day-1 Kustomize and `apply`/`get -o yaml`.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-yaml (opt-level=3, 0 external deps) — 5/5 golden YAML cases + 5/5 Kustomize expected.yaml byte-for-byte round-trips + CountingAlloc zero-alloc encode test (10/10 pass) under Forge'
+- id: kctl-wire
+  kind: crate
+  title: Tier-0 native `k8s\0` Protobuf, JSON, Table & watch wire codecs
+  phase: 1
+  track: '01'
+  status: done
+  owner: deepseek-1214-wire
+  depends_on:
+  - kctl-dyndoc
+  soft_after: []
+  deliverable: Zero-async, zero-unsafe `opt-level = 3` codecs for Kubernetes `k8s\0` Protobuf envelopes, JSON, `meta.k8s.io/v1` `Table` and `PartialObjectMetadata`, `Status` errors, RFC 7231 media-type negotiation, and split-tolerant NDJSON/length-prefixed protobuf watch decoders.
+  exit_criteria:
+  - decodes and encodes all built-in protobuf/JSON/Table fixtures in `kctl-golden-corpus`
+  - '`tests/alloc.rs` (`CountingAlloc`) verifies zero steady-state heap allocations on warmed `ScratchBuf` encode/watch decode'
+  - passes `./dev clippy` and `kctl-xtask perf-lint --strict`
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Keeps wire hot loops vectorizable and free of `prost`/`serde_json`.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-wire (opt-level=3, 0 external deps) — 20/20 tests (3 CountingAlloc zero-alloc steady-state + 17 suite) + 1 doctest pass, clippy -D warnings clean under Forge'
+- id: kctl-patch
+  kind: crate
+  title: Tier-0 RFC 6902, RFC 7386, Strategic Merge Patch, 3-way merge & SSA engine
+  phase: 1
+  track: '01'
+  status: done
+  owner: deepseek-1214-patch
+  depends_on:
+  - kctl-dyndoc
+  soft_after: []
+  deliverable: "Zero-async, zero-unsafe `opt-level = 3` patch engine over `kctl-dyndoc` CoW overlays supporting JSON Patch (RFC 6902), Merge Patch (RFC 7386), descriptor-driven Strategic Merge Patch (`$patch: delete|replace|merge`, `patchMergeKey`), client-side 3-way `last-applied-configuration` merge, and Server-Side Apply field-set helpers."
+  exit_criteria:
+  - matches upstream Go `kubectl` / `apimachinery` strategic merge and 3-way patch semantics across golden vectors
+  - failed patches are atomic (never mutate input arena)
+  - passes `CountingAlloc` reuse test and `kctl-xtask perf-lint --strict`
+  effort: L
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Directly shared by Day-1 Kustomize (`patches`, `patchesStrategicMerge`, `patchesJson6902`) and live `kubectl apply` / `patch`.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-patch (opt-level=3, 0 external deps) — 8/8 golden patch vectors (RFC 6902, RFC 7386, SMP, 3-way), 12/12 tests incl. CountingAlloc pass, clippy -D warnings clean under Forge'
+- id: kctl-openapi
+  kind: crate
+  title: Tier-1 compact OpenAPI v2/v3 schema index, SMP descriptors & validation
+  phase: 1
+  track: '01'
+  status: done
+  owner: deepseek-1214-openapi
+  depends_on:
+  - kctl-dyndoc
+  soft_after: []
+  deliverable: Built-in + live-fetched OpenAPI v2/v3 schema compiler producing compact `patchMergeKey`/`patchStrategy` lookup tables for `kctl-patch`/`kctl-kustomize`, client-side `--validate` / `--dry-run=client` checking, and `kubectl explain` field trees.
+  exit_criteria:
+  - built-in schema tables cover all core/apps/batch/networking/rbac/storage/policy/autoscaling GVRs offline
+  - loads live cluster OpenAPI v3 documents and caches them in compact binary form
+  - passes `./dev test --fast -p kctl-openapi`
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Required by Day-1 Kustomize for accurate Strategic Merge Patch merge-key resolution on built-in kinds (e.g., containers by `name`, env by `name`).
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-openapi (26 built-in GVKs, SMP descriptors, Kustomize NameRefSpec table, OpenAPI v3 ingestion, KOPN binary cache, validate_object, explain) — 11/11 tests pass + clippy -D warnings clean under Forge'
+- id: kctl-kustomize
+  kind: crate
+  title: Tier-1 Day-1 native Kustomize v5 engine over `kctl-dyndoc`
+  phase: 1
+  track: '02'
+  status: done
+  owner: deepseek-1214-kustomize
+  depends_on:
+  - kctl-yaml
+  - kctl-patch
+  - kctl-openapi
+  soft_after: []
+  deliverable: "Zero-async, zero-unsafe `opt-level = 3` native Kustomize engine supporting `kustomization.yaml`/`kustomization.yml`/`Kustomization`, recursive bases/overlays, `components`, `configMapGenerator`/`secretGenerator` (exact upstream SHA-256 content-hash suffixing and `behavior: create|merge|replace`), `patches` (inline/file SMP + JSON6902 + target selectors), `replacements`, `replicas`, `images`, `namespace`, `namePrefix`/`nameSuffix`, `labels`/`commonLabels`/`commonAnnotations`, `configurations`, cross-resource name-reference updates, and `LoadRestrictionsRootOnly`."
+  exit_criteria:
+  - handles all Day-1 Kustomize features in the `kustomize-day1` wiki matrix with deterministic resource ordering
+  - enforces `LoadRestrictionsRootOnly` (blocks path traversal outside kustomization root unless `--load-restrictor=LoadRestrictionsNone`)
+  - exact content-hash parity with upstream `kubectl kustomize` for generated ConfigMaps and Secrets
+  - passes `kctl-xtask perf-lint --strict` and `./dev test --fast -p kctl-kustomize`
+  effort: XL
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Day-1 priority. Runs completely offline on flat `kctl-dyndoc` arenas with zero Go reflection overhead.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-kustomize (opt-level=3, 0 external deps) — 7/7 golden Kustomize v5.8.1 parity (5/5 byte-for-byte YAML + exact hashes app-config-772thmfk8t / app-secret-mtbbb5ct57, 2/2 fail-closed traversal/cycle), CountingAlloc zero-alloc test, 8/8 tests + clippy clean under Forge'
+- id: gate-kustomize
+  kind: test-gate
+  title: Day-1 Kustomize golden differential & performance gate
+  phase: 1
+  track: test
+  status: done
+  owner: neon-4
+  depends_on:
+  - kctl-kustomize
+  - kctl-golden-corpus
+  soft_after:
+  - kctl-baseline-bench
+  deliverable: Automated differential test gate comparing canonical YAML output of `kctl-kustomize` against upstream `kubectl kustomize` across the entire Kustomize golden corpus plus benchmark assertion (`>= 5x` faster CPU and `>= 3x` lower peak RSS than Go).
+  exit_criteria:
+  - 100% canonical YAML parity on all Day-1 golden trees (including hash suffixes and reference updates)
+  - all negative/security-boundary fixtures (traversal, cycles, malformed patches) fail closed
+  - benchmark gate confirms >= 5x speedup over Go `kubectl kustomize`
+  effort: S
+  dogfood: cloud-sandbox
+  proposed_by:
+  - neon
+  notes: Blocks `m-kustomize-day1` and proves Kustomize correctness before wiring network transport.
+  evidence:
+  - '2026-12-17: release binary kubectl/target/forge/release/kctl (918,624 B) passes 7/7 golden cases (5/5 byte-for-byte stdout match, 2/2 fail-closed exit=1)'
+  - '2026-12-17: bench.py diff vs Go kubectl v1.37.2+k3s1 (15 iters) — kustomize_build 156.28ms->4.60ms (33.99x faster), peak RSS 181,256->13,504 KiB (13.42x lower); cold_version_client 44.38x faster; cold_help 50.94x faster'
+- id: m-kustomize-day1
+  kind: milestone
+  title: Kustomize Day-1 complete — offline `kctl kustomize` verified
+  phase: 1
+  track: ops
+  status: done
+  owner: neon-4
+  depends_on:
+  - gate-kustomize
+  soft_after: []
+  deliverable: Standalone offline `kctl kustomize <dir>` passing 100% of Day-1 golden differential and performance gates.
+  exit_criteria:
+  - '`gate-kustomize` passes in CI under Forge'
+  - '`kustomize-day1` wiki matrix updated with verified evidence'
+  effort: S
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: First shippable user-facing milestone; proves the hot-kernel stack end-to-end.
+  evidence:
+  - '2026-12-17: kctl kustomize wired into kubectl/crates/kctl; CI_CHECK_FMT=1 CI_CHECK_SIZE=1 kubectl/scripts/ci-tier1.sh PASS (125/125 tests + 2/2 doctests in 0.586s, 11 crates 0 external deps, 918,624 B binary); Mayfly wiki synced'
+- id: kctl-table
+  kind: crate
+  title: Tier-0 zero-alloc column formatter & streaming tabwriter
+  phase: 2
+  track: '04'
+  status: done
+  owner: deepseek-1214-table
+  depends_on:
+  - kctl-wire
+  soft_after: []
+  deliverable: Zero-async, zero-unsafe `opt-level = 3` renderer for `meta.k8s.io/v1` `Table` responses (`-o table`, `-o wide`, `--no-headers`, `--show-labels`, `--show-kind`), `-o name`, human age/duration and Kubernetes `Quantity` formatting, and streaming column alignment via `ScratchBuf`.
+  exit_criteria:
+  - matches upstream `kubectl get` column spacing, headers, and age formatting across golden snapshots
+  - '`tests/alloc.rs` (`CountingAlloc`) verifies zero steady-state allocations per formatted row'
+  - passes `kctl-xtask perf-lint --strict`
+  effort: S
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Avoids Go `text/tabwriter` buffer copies when printing 10k+ row lists.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-table (opt-level=3, 0 external deps) — 13/13 tests (incl. CountingAlloc zero-alloc format_table/duration/quantity) + 1 doctest pass, clippy -D warnings clean under Forge'
+- id: kctl-query
+  kind: crate
+  title: Tier-0 compiled Kubernetes `jsonpath`, `custom-columns` & `--sort-by` engine
+  phase: 2
+  track: '04'
+  status: done
+  owner: deepseek-1214-query
+  depends_on:
+  - kctl-dyndoc
+  soft_after: []
+  deliverable: Zero-async, zero-unsafe `opt-level = 3` compiler and static-dispatch bytecode evaluator for Kubernetes `jsonpath` (`{range ...}`, filters, escaped dots, recursive descent `..`), `-o custom-columns`/`custom-columns-file`, and `--sort-by` directly over `kctl-dyndoc`.
+  exit_criteria:
+  - passes 100% of upstream Kubernetes `jsonpath` and `custom-columns` test vectors in `kctl-golden-corpus`
+  - zero reflection; linear/arena-backed evaluation >= 4x faster than Go on 10k-object lists
+  - passes `kctl-xtask perf-lint --strict`
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Compiles expressions once per invocation and streams matches straight into `ScratchBuf`.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-query (opt-level=3, 0 external deps) — 10/10 golden query cases (jsonpath, custom-columns, sort-by), 12/12 tests incl. CountingAlloc zero-alloc steady-state, clippy -D warnings clean under Forge'
+- id: kctl-kubeconfig
+  kind: crate
+  title: Tier-1 `KUBECONFIG` loader, multi-file merge, exec auth plugins & proxies
+  phase: 2
+  track: '03'
+  status: done
+  owner: deepseek-1214-kubeconfig
+  depends_on:
+  - kctl-yaml
+  soft_after: []
+  deliverable: Upstream-exact `KUBECONFIG` multi-file precedence merge (`--kubeconfig`, `$KUBECONFIG`, `~/.kube/config`), inline base64 & relative path resolution, context/cluster/user overrides, `client.authentication.k8s.io/v1` & `v1beta1` exec credential plugins (EKS, GKE, OIDC, kubelogin) with token caching, and `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`/SOCKS5 handling.
+  exit_criteria:
+  - matches Go `client-go` kubeconfig merge precedence across all golden fixtures
+  - exec credential plugin protocol tested with mock v1/v1beta1 binaries and expiration refresh
+  - secrets/tokens zeroized in memory (`Zeroizing`) and never leaked in logs or errors
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Lazy-parses only the active context on startup to preserve < 2 ms cold start.
+  evidence:
+  - '2026-12-17: kubectl/crates/kctl-kubeconfig (0 external deps) — 8/8 tests pass (golden multi-file merge exact match, v1/v1beta1 exec auth plugin + expiry cache, NO_PROXY CIDR/IPv6, SecretString redaction + zero-fill Drop), clippy -D warnings clean under Forge'
+- id: kctl-client
+  kind: crate
+  title: Tier-1 pooled HTTP/2 `hyper` + `rustls` (`ring`) Kubernetes remote client
+  phase: 2
+  track: '03'
+  status: todo
+  depends_on:
+  - kctl-wire
+  - kctl-kubeconfig
+  soft_after: []
+  deliverable: Async HTTP/2 + HTTP/1.1 remote client over `hyper` 1.x and `tokio-rustls` (`ring`) speaking `k8s\0` Protobuf (with automatic JSON fallback for CRDs), `Table` Accept headers, streaming watch & KEP-3157 WatchList bookmarks, pagination (`--chunk-size`), impersonation headers, and bounded concurrent pipelining for bulk `apply`/`delete`.
+  exit_criteria:
+  - negotiates `application/vnd.kubernetes.protobuf` for built-ins and falls back seamlessly to JSON for CRDs
+  - bounded channels and response size caps enforced (`clippy::disallowed_methods` clean)
+  - tested against mock HTTPS/H2 server and live K3s/kind API servers
+  effort: M
+  dogfood: k3s-interop
+  proposed_by:
+  - neon
+  notes: Uses pure-Rust `rustls` + `ring` (zero OpenSSL) and shares one pooled HTTP/2 connection across bulk manifest operations.
+- id: kctl-discovery
+  kind: crate
+  title: Tier-1 Aggregated Discovery v2, binary mmap disk cache & RESTMapper
+  phase: 2
+  track: '03'
+  status: todo
+  depends_on:
+  - kctl-client
+  - kctl-openapi
+  soft_after: []
+  deliverable: Aggregated Discovery v2 client (with legacy `/api` + `/apis` fallback), single-file binary/mmap discovery cache (`~/.kube/cache/kctl-discovery.bin`, `< 0.5 ms` load with TTL + ETag refresh), and GVK/GVR/shortname/category (`all`) RESTMapper.
+  exit_criteria:
+  - resolves built-in resources, CRDs, shortnames (`po`, `deploy`, `svc`), and categories identically to Go `kubectl`
+  - warm cache load verified < 0.5 ms with atomic rename writes (safe under concurrent `kubectl` invocations)
+  - transparently falls back to legacy discovery on older clusters
+  effort: M
+  dogfood: k3s-interop
+  proposed_by:
+  - neon
+  notes: Eliminates one of Go `kubectl`'s biggest hidden latencies (re-reading dozens of per-group JSON discovery files on every command).
+- id: kctl-cmd-core
+  kind: crate
+  title: Tier-2 core CRUD commands + Day-1 `apply -k` & `kustomize`
+  phase: 2
+  track: '05'
+  status: todo
+  depends_on:
+  - kctl-discovery
+  - kctl-table
+  - kctl-query
+  - m-kustomize-day1
+  soft_after: []
+  deliverable: Full implementations of `get`, `watch`, `apply` (Server-Side Apply, client-side 3-way merge, `--prune`, `--dry-run=client|server`, and **`-k` Day-1 Kustomize**), `kustomize`, `delete`, `patch`, `create` (file/stdin + core generators), `replace`, `diff`, `wait`, `label`, `annotate`, `config` (`get-contexts`, `use-context`, `set-*`, `view`), `api-resources`, `api-versions`, and `version`.
+  exit_criteria:
+  - every flag and exit code matches upstream `kubectl` for covered commands
+  - '`apply -k <dir>` runs native `kctl-kustomize` in-process and pipelines HTTP/2 mutations in safe dependency order (Namespaces/CRDs first)'
+  - passes `./dev test --fast -p kctl-cmd-core`
+  effort: L
+  dogfood: k3s-interop
+  proposed_by:
+  - neon
+  notes: Compiles at `opt-level = "z"` while delegating all heavy parsing/transform/format work to `opt-level = 3` kernels.
+- id: kctl-cli-bin
+  kind: crate
+  title: Tier-3 static-dispatch `kctl` binary, `__complete` & plugin runner
+  phase: 2
+  track: '05'
+  status: todo
+  depends_on:
+  - kctl-cmd-core
+  soft_after: []
+  deliverable: Shipped `kctl` executable (symlink-compatible as `kubectl`) with zero-alloc static argv dispatch (no eager `clap` tree init), Cobra-compatible `__complete` / `__completeNoDesc` + bash/zsh/fish/powershell completion generators, and `kubectl-<plugin>` PATH discovery (`plugin list`).
+  exit_criteria:
+  - cold startup (`kctl version --client` and `kctl __complete get `) measured <= 3 ms
+  - stripped release binary <= 10 MiB at Phase 2 (`opt-level = "z"` + `lto = "fat"` + `strip = "symbols"`)
+  - discovers and execs external `kubectl-*` plugins on `$PATH` with exact upstream argv/env semantics
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Static argv dispatch avoids Go Cobra's ~30-50 ms eager command-tree allocation on every invocation.
+- id: m-daily-driver
+  kind: milestone
+  title: Daily-driver drop-in — core CRUD, `apply -k`, completions & plugins green
+  phase: 2
+  track: ops
+  status: todo
+  depends_on:
+  - kctl-cli-bin
+  soft_after: []
+  deliverable: Differential CRUD + `apply -k` test suite passing against K3s, kind, and RustKube with `< 3 ms` startup and `< 10 MiB` binary.
+  exit_criteria:
+  - differential test suite compares `kctl` vs Go `kubectl` on `get`, `apply -k`, `delete`, `patch`, `diff`, `wait`, `config`, and `__complete` with 0 regressions
+  - Forge `./dev release` PGO binary and Cargo release build both pass size and startup budgets
+  effort: S
+  dogfood: k3s-interop
+  proposed_by:
+  - neon
+  notes: Covers ~80-85% of daily engineering and CI workflows with full Day-1 Kustomize support.
+- id: kctl-stream
+  kind: crate
+  title: Tier-1 zero-alloc SPDY/3.1, WebSocket `v1-v5`, port-forward & `tar` framing
+  phase: 3
+  track: '06'
+  status: todo
+  depends_on:
+  - kctl-client
+  soft_after: []
+  deliverable: Zero-unsafe `opt-level = 3` protocol framing library for Kubernetes WebSocket `v1-v5.channel.k8s.io` (preferred) with SPDY/3.1 fallback, port-forward multiplexed streams, terminal resize channel frames, and bounded `tar` archive streaming for `cp`.
+  exit_criteria:
+  - negotiates WebSocket v5 first and falls back to SPDY/3.1 on older apiservers
+  - '`tests/alloc.rs` (`CountingAlloc`) verifies zero per-frame allocations on warmed `ScratchBuf` paths'
+  - passes `kctl-xtask perf-lint --strict`
+  effort: M
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: High-throughput streaming path kept in `opt-level = 3` for fast `logs -f`, `cp`, and `port-forward`.
+- id: kctl-cmd-stream
+  kind: crate
+  title: Tier-2 streaming & interactive commands (`logs`, `exec`, `port-forward`, `cp`, `debug`)
+  phase: 3
+  track: '06'
+  status: todo
+  depends_on:
+  - kctl-stream
+  - kctl-cli-bin
+  soft_after: []
+  deliverable: Implementations of `logs` (`-f`, `--previous`, `--since`, `--tail`, `--all-containers`, `--prefix`, label-selector multi-pod follow), `exec` (raw TTY, `SIGWINCH` resize, non-zero container exit code propagation), `attach`, `port-forward` (local TCP listener multiplexing, IPv4/IPv6, random port `:0`), `cp` (safe path traversal rejection + tar streaming), `debug` (ephemeral containers & node debug pods), and `proxy`.
+  exit_criteria:
+  - PTY integration tests verify interactive `exec`/`attach`, resize events, and exact exit codes
+  - '`cp` rejects `..` / symlink escapes identically to upstream CVE fixes'
+  - '`port-forward` handles concurrent connections and saturates loopback at >= 2x Go throughput with lower RSS'
+  effort: L
+  dogfood: k3s-interop
+  proposed_by:
+  - neon
+  notes: Uses `rustix` / minimal terminal raw-mode handling without unsafe in crate code.
+- id: kctl-gotemplate
+  kind: crate
+  title: Tier-1 upstream-compatible `-o go-template` & `go-template-file` evaluator
+  phase: 3
+  track: '04'
+  status: todo
+  depends_on:
+  - kctl-query
+  soft_after: []
+  deliverable: Pure-Rust Go `text/template` parser and evaluator over `kctl-dyndoc` supporting pipelines, variables, `range`/`if`/`with`/`define`/`template`, whitespace trimming (`{{-` / `-}}`), built-in Go template functions, and Kubernetes-specific template helpers (`--allow-missing-template-keys`).
+  exit_criteria:
+  - passes 100% of Go `text/template` and Kubernetes `-o go-template` golden vectors in `kctl-golden-corpus`
+  - bounded recursion/output limits prevent pathological template OOMs
+  - passes `./dev test --fast -p kctl-gotemplate`
+  effort: L
+  dogfood: none
+  proposed_by:
+  - neon
+  notes: Closes one of the largest script-compatibility gaps in production Kubernetes tooling.
+- id: kctl-cmd-workloads
+  kind: crate
+  title: Tier-2 `describe` (~40 printers), `explain`, `rollout`, `drain`, `top`, `auth` & `edit`
+  phase: 3
+  track: '05'
+  status: todo
+  depends_on:
+  - kctl-cmd-core
+  - kctl-gotemplate
+  - kctl-openapi
+  soft_after: []
+  deliverable: Full workload & admin command surface — `describe` (~40 resource-specific printers with secondary Event/Pod/Endpoint queries), `explain` (`--recursive`, `--api-version`), `rollout` (`status`, `history`, `undo`, `restart`, `pause`, `resume`), `scale`, `autoscale`, `set` (`image`, `env`, `resources`, `selector`, `subject`, `serviceaccount`), `expose`, `run`, `top` (`node`, `pod`), `events`, `auth` (`can-i`, `whoami`, `reconcile`), `certificate`, `cordon`/`uncordon`/`drain`, `taint`, `cluster-info`, and `edit` (`$KUBE_EDITOR`/`$EDITOR` + retry loop on validation error).
+  exit_criteria:
+  - '`describe` golden snapshots match upstream section headers and key fields across all built-in resource kinds'
+  - '`drain` respects PodDisruptionBudgets, DaemonSets, local-data flags, and eviction API identically to Go `kubectl`'
+  - passes `./dev test --fast -p kctl-cmd-workloads`
+  effort: XL
+  dogfood: k3s-interop
+  proposed_by:
+  - neon
+  notes: Large breadth but mostly straightforward cold (`opt-level = "z"`) command glue over already-tested Tier-0/1 engines.
+- id: m-feature-complete
+  kind: milestone
+  title: Feature-complete — full `kubectl` command surface implemented
+  phase: 3
+  track: ops
+  status: todo
+  depends_on:
+  - kctl-cmd-stream
+  - kctl-cmd-workloads
+  soft_after: []
+  deliverable: Complete standalone `kctl` binary covering every standard `kubectl` command, output format, streaming subcommand, plugin hook, and Day-1 Kustomize workflow.
+  exit_criteria:
+  - all Phase 1–3 crate suites pass under `kubectl/scripts/ci-tier1.sh` (Forge)
+  - interactive PTY, `cp`, `describe`, and `go-template` differential tests pass
+  effort: S
+  dogfood: cloud-sandbox
+  proposed_by:
+  - neon
+  notes: Unlocks final upstream conformance ratcheting and PGO release qualification.
+- id: gate-upstream-e2e
+  kind: test-gate
+  title: Upstream `kubernetes/test/cmd` & `kubectl` e2e conformance ratchet
+  phase: 4
+  track: test
+  status: todo
+  depends_on:
+  - m-feature-complete
+  soft_after: []
+  deliverable: Monotonic pass-only conformance ratchet running upstream `kubernetes/test/cmd/*.sh` and SIG CLI `kubectl` e2e suites against `kctl` symlinked as `kubectl` on ephemeral cloud sandboxes.
+  exit_criteria:
+  - conformance ledger committed and enforced by `kctl-xtask conformance-check` (0 pass regressions permitted)
+  - tested across Kubernetes skew matrix (N-1, N, N+1) over both Protobuf and JSON
+  effort: L
+  dogfood: cloud-sandbox
+  proposed_by:
+  - neon
+  notes: Runs on ephemeral `gboat` cloud sandboxes; mirrors RustKube's upstream conformance ratchet discipline.
+- id: gate-perf-alloc
+  kind: test-gate
+  title: Strict `perf-lint`, `CountingAlloc`, Forge PGO & binary-size qualification gate
+  phase: 4
+  track: test
+  status: todo
+  depends_on:
+  - m-feature-complete
+  - kctl-baseline-bench
+  soft_after: []
+  deliverable: Final performance qualification comparing PGO-built `kctl` (`kubectl/dev release` Forge PGO + Cargo/LLVM release pipeline control) against archived Phase-0 Go `kubectl` baselines.
+  exit_criteria:
+  - '`kctl-xtask perf-lint --strict` reports 0 errors and 0 unratcheted hot-crate warnings'
+  - cold start <= 3 ms, `kustomize build` >= 5x faster, 10k-pod list >= 4x faster, peak RSS >= 3x lower
+  - stripped release binary <= 12 MiB and MSRV 1.87.0 compiles cleanly
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - neon
+  notes: Enforces both Forge PGO local/VM parity and Cargo/LLVM official release artifact quality.
+- id: m-ga
+  kind: milestone
+  title: GA release — independent drop-in Rust `kubectl` (Kustomize Day-1)
+  phase: 4
+  track: ops
+  status: todo
+  depends_on:
+  - gate-upstream-e2e
+  - gate-perf-alloc
+  soft_after: []
+  deliverable: Verified standalone `kctl` / `kubectl` drop-in binary with Day-1 native Kustomize, reproducible release builds, and published Mayfly scorecard evidence.
+  exit_criteria:
+  - '`gate-upstream-e2e` and `gate-perf-alloc` green with archived evidence'
+  - drop-in symlink replacement (`ln -s kctl kubectl`) passes homelab & CI smoke suites
+  - zero dependencies on `rustkube` crates verified by `kctl-xtask dep-lint`
+  effort: S
+  dogfood: k3s-interop
+  proposed_by:
+  - neon
+  notes: Final milestone; `kubectl` is fully independent yet adheres to every RustKube performance and correctness standard.
