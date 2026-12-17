@@ -27,8 +27,16 @@ fn main() -> ExitCode {
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            if err.should_report() && writeln!(stderr, "error: {err}").is_err() {
-                return ExitCode::from(err.exit_code());
+            if err.should_report() {
+                let rendered = err.to_string();
+                let write_res = if rendered.starts_with("Error from server") {
+                    writeln!(stderr, "{rendered}")
+                } else {
+                    writeln!(stderr, "error: {rendered}")
+                };
+                if write_res.is_err() {
+                    return ExitCode::from(err.exit_code());
+                }
             }
             ExitCode::from(err.exit_code())
         }

@@ -654,7 +654,7 @@ pub async fn run_certificate(
         write_line(
             out,
             &format!(
-                "certificatesigningrequest/{csr_name}{} {verb}",
+                "certificatesigningrequest/{csr_name} {verb}{}",
                 args.dry_run.status_suffix()
             ),
         )?;

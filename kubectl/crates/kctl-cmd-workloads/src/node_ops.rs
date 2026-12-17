@@ -382,19 +382,9 @@ pub async fn run_drain(
         accept: Some(MIME_JSON.to_owned()),
         ..ListOptions::default()
     };
-    let mut pods = if args.dry_run == DryRunMode::Client {
-        Vec::new()
-    } else {
-        client
-            .list_all_pages(&pods_resource.gvr(), None, &options)
-            .await?
-    };
-    if args.dry_run == DryRunMode::Client {
-        // Client-side dry-run still inspects pods to report what would happen.
-        pods = client
-            .list_all_pages(&pods_resource.gvr(), None, &options)
-            .await?;
-    }
+    let pods = client
+        .list_all_pages(&pods_resource.gvr(), None, &options)
+        .await?;
     for pod in &pods {
         let name = doc_name(pod).unwrap_or("").to_owned();
         if name.is_empty() {

@@ -130,6 +130,8 @@ impl fmt::Display for CmdError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.detail.is_empty() {
             formatter.write_str(self.0.kind.message())
+        } else if self.0.detail.starts_with("Error from server") {
+            formatter.write_str(&self.0.detail)
         } else {
             write!(formatter, "{}: {}", self.0.kind, self.0.detail)
         }
@@ -158,6 +160,29 @@ pub(crate) fn diff_found_error() -> CmdError {
     }))
 }
 
+fn server_reason_label(error: &ClientError) -> Option<&str> {
+    if let Some(reason) = error.reason().filter(|value| !value.is_empty()) {
+        return Some(reason);
+    }
+    use kctl_client::ClientErrorKind;
+    match error.kind() {
+        ClientErrorKind::BadRequest => Some("BadRequest"),
+        ClientErrorKind::Unauthorized => Some("Unauthorized"),
+        ClientErrorKind::Forbidden => Some("Forbidden"),
+        ClientErrorKind::NotFound => Some("NotFound"),
+        ClientErrorKind::MethodNotAllowed => Some("MethodNotAllowed"),
+        ClientErrorKind::NotAcceptable => Some("NotAcceptable"),
+        ClientErrorKind::Conflict => Some("Conflict"),
+        ClientErrorKind::Gone => Some("Gone"),
+        ClientErrorKind::PreconditionFailed => Some("PreconditionFailed"),
+        ClientErrorKind::Invalid => Some("Invalid"),
+        ClientErrorKind::TooManyRequests => Some("TooManyRequests"),
+        ClientErrorKind::Timeout => Some("Timeout"),
+        ClientErrorKind::Server => Some("InternalError"),
+        _ => None,
+    }
+}
+
 impl From<ClientError> for CmdError {
     fn from(error: ClientError) -> Self {
         let kind = match error.kind() {
@@ -167,6 +192,18 @@ impl From<ClientError> for CmdError {
             _ if error.status_code().is_some() => CmdErrorKind::Api,
             _ => CmdErrorKind::Other,
         };
+        if error.status_code().is_some() {
+            let message = error
+                .status()
+                .map(|status| status.message.as_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| error.detail());
+            let detail = match server_reason_label(&error) {
+                Some(reason) => format!("Error from server ({reason}): {message}"),
+                None => format!("Error from server: {message}"),
+            };
+            return err_cold(kind, detail);
+        }
         err_cold(kind, error.to_string())
     }
 }

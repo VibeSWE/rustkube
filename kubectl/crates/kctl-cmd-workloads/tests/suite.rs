@@ -2169,7 +2169,7 @@ async fn auth_can_i_whoami_certificate_and_cluster_info() {
     .expect("certificate client dry run");
     let text = String::from_utf8(out).unwrap();
     assert!(
-        text.contains("certificatesigningrequest/csr-dry (dry run) approved"),
+        text.contains("certificatesigningrequest/csr-dry approved (dry run)"),
         "{text}"
     );
     let requests = server.requests();
