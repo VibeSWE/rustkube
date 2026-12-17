@@ -50,7 +50,9 @@ use crate::error::ServerError;
 use crate::log;
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::ControlPlaneStore;
-use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
+use crate::volume_controllers::{
+    StorageSnapshotSlot, VolumeControllersHandle, start_volume_controllers,
+};
 
 #[cfg(target_os = "linux")]
 use crate::config::RuntimeMode;
@@ -110,6 +112,7 @@ where
     controller_mgr: Option<Box<ManagerHandle>>,
     storage_protection: Option<Box<StorageProtectionHandle<S::RuntimeClient>>>,
     volume_controllers: Option<Box<VolumeControllersHandle<S::RuntimeClient>>>,
+    storage_snapshot: StorageSnapshotSlot,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
     #[cfg(target_os = "linux")]
@@ -153,6 +156,7 @@ where
             controller_mgr: None,
             storage_protection: None,
             volume_controllers: None,
+            storage_snapshot: StorageSnapshotSlot::new(),
             #[cfg(target_os = "linux")]
             proxy: None,
             #[cfg(target_os = "linux")]
@@ -160,6 +164,13 @@ where
             #[cfg(target_os = "linux")]
             lb_speaker: None,
         }
+    }
+
+    /// Attaches the shared storage snapshot slot used by the controller-manager
+    /// metrics listener.
+    pub(crate) fn with_storage_snapshot(mut self, slot: StorageSnapshotSlot) -> Self {
+        self.storage_snapshot = slot;
+        self
     }
 
     /// Whether an `rk-proxy` run is held (and so owns the table on stop).
@@ -245,10 +256,11 @@ where
         loopback: &AuditingLoopback<S>,
         root_ca_pem: &str,
         hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
+        storage_snapshot: StorageSnapshotSlot,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
     ) -> Result<Self, ServerError> {
-        let mut addons = Self::none();
+        let mut addons = Self::none().with_storage_snapshot(storage_snapshot);
         let runtime_client = S::wrap_runtime_client(loopback.clone());
         log::info("lb", "config", crate::lb::summary(&config.lb));
         if config.enable_controllers {
@@ -289,7 +301,10 @@ where
                 }
             }
             match start_volume_controllers(&runtime_client) {
-                Ok(h) => addons.volume_controllers = Some(Box::new(h)),
+                Ok(h) => {
+                    addons.storage_snapshot.set(h.metric_source());
+                    addons.volume_controllers = Some(Box::new(h));
+                }
                 Err(e) => {
                     let _teardown =
                         Box::pin(addons.stop_failed_start(config.tears_down_pods_on_stop())).await;
@@ -429,6 +444,7 @@ where
     /// never deleted through a fresh applier).
     pub(crate) async fn stop(mut self, on_stop: ProxyTableOnStop) -> Result<(), ServerError> {
         if let Some(vc) = self.volume_controllers.take() {
+            self.storage_snapshot.clear();
             Box::pin(vc.shutdown()).await;
         }
         if let Some(sp) = self.storage_protection.take() {

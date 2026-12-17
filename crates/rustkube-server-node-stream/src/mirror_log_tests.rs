@@ -173,3 +173,98 @@ async fn mirror_pod_log_streaming_translates_mirror_uid_to_static_uid_and_reject
     assert!(fb_text.contains("CONFIG_1=value1"), "got {fb_text:?}");
     assert!(fb_text.contains("CONFIG_2=value2"), "got {fb_text:?}");
 }
+
+fn synthetic_control_plane_pod(name: &str, component: &str) -> v1::Pod {
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("component".to_owned(), component.to_owned());
+    let annotations = std::collections::BTreeMap::from([(
+        rk_kubelet::mirror_pod::CONTROL_PLANE_METRICS_ANNOTATION_KEY.to_owned(),
+        "true".to_owned(),
+    )]);
+    v1::Pod {
+        metadata: rk_api_meta::ObjectMeta {
+            namespace: "kube-system".to_owned(),
+            name: name.to_owned(),
+            uid: "cp-uid-1".to_owned(),
+            labels: Some(labels),
+            annotations: Some(annotations),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: v1::PodSpec {
+            host_network: true,
+            node_name: "node-a".to_owned(),
+            containers: Some(vec![v1::Container {
+                name: component.to_owned(),
+                image: "control-plane".to_owned(),
+                ..v1::Container::default()
+            }]),
+            ..v1::PodSpec::default()
+        },
+        status: v1::PodStatus {
+            phase: "Running".to_owned(),
+            conditions: vec![v1::PodCondition {
+                type_: "Ready".to_owned(),
+                status: "True".to_owned(),
+                ..v1::PodCondition::default()
+            }],
+            ..v1::PodStatus::default()
+        },
+        ..v1::Pod::default()
+    }
+}
+
+#[tokio::test]
+async fn synthetic_control_plane_pod_serves_empty_logs_and_dials_loopback_metrics() {
+    let td = tempfile::tempdir().unwrap();
+    let pod =
+        synthetic_control_plane_pod("kube-controller-manager-node-a", "kube-controller-manager");
+    let pods = KubeletPodLookup::from_pods(vec![pod]);
+    let fake = Arc::new(FakeRuntime::new(Arc::new(SystemClock)));
+    let backend = Arc::new(NodeStreamingBackend::with_pods(
+        NodeRuntime::Fake(fake),
+        pods,
+        td.path().join("logs"),
+    ));
+    let target_pod = PodRef {
+        namespace: "kube-system".to_owned(),
+        name: "kube-controller-manager-node-a".to_owned(),
+        uid: Some("cp-uid-1".to_owned()),
+    };
+    let text = read_all_logs(
+        Arc::clone(&backend) as Arc<dyn StreamingBackend>,
+        ContainerRef {
+            pod: target_pod.clone(),
+            container: "kube-controller-manager".to_owned(),
+        },
+    )
+    .await
+    .expect("synthetic pod logs");
+    assert_eq!(text, "");
+
+    // Port-forward dials 127.0.0.1:<port> rather than looking for a sandbox.
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut conn, b"metrics-ok")
+            .await
+            .unwrap();
+    });
+    let target = backend
+        .resolve_port_forward_target(&target_pod)
+        .await
+        .expect("synthetic portforward target resolves without a sandbox");
+    let fd = rk_kubelet_streaming::StreamingBackend::dial_target(&*backend, &target, port)
+        .await
+        .expect("synthetic loopback dial");
+    use tokio::io::AsyncReadExt as _;
+    let std = std::net::TcpStream::from(fd);
+    std.set_nonblocking(true).unwrap();
+    let mut f = tokio::net::TcpStream::from_std(std).unwrap();
+    let mut got = Vec::new();
+    f.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"metrics-ok");
+    server.await.unwrap();
+}

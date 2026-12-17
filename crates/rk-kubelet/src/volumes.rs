@@ -907,6 +907,8 @@ pub struct VolumeSources {
     pub token_lifetimes: BTreeMap<(String, i64), TokenLifetime>,
     /// `persistentVolumeClaim` resolutions by claim name.
     pub claims: BTreeMap<String, ClaimSource>,
+    /// Resolved PV / PVC capacity in bytes by claim name (for volume stats).
+    pub claim_capacity: BTreeMap<String, u64>,
     /// Inline `csi` ephemeral volume resolutions by volume name.
     pub inline_csi: BTreeMap<String, InlineCsiSource>,
     /// Monotonic refresh generation incremented on each refresh fetch so
@@ -981,6 +983,7 @@ impl core::fmt::Debug for VolumeSources {
             .field("tokens_len", &self.tokens.len())
             .field("token_lifetimes", &self.token_lifetimes)
             .field("claims", &self.claims)
+            .field("claim_capacity", &self.claim_capacity)
             .field("inline_csi", &self.inline_csi)
             .field("csi_republish_generation", &self.csi_republish_generation)
             .field(
@@ -1621,6 +1624,7 @@ async fn resolve_claim<C: RkClient>(
     if let Some(why) = binding_mismatch(&pvc, &pv_name, &pv) {
         return Ok(ClaimSource::Pending(why));
     }
+    crate::volume_metrics::record_claim_capacity(&mut out.claim_capacity, claim, &pv, &pvc);
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,

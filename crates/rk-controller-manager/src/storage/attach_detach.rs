@@ -1092,7 +1092,11 @@ where
         force: bool,
     ) -> Result<bool, ControllerError> {
         let current = live.as_ref().and_then(Option::as_ref);
-        if let (Some(n), Some(id)) = (current, self.identity(va, current)) {
+        let identity = self.identity(va, current);
+        let driver = identity
+            .as_ref()
+            .map_or_else(|| va.spec.attacher.clone(), |id| id.driver.clone());
+        if let (Some(n), Some(id)) = (current, identity) {
             let unique = id.unique();
             if n.status.volumes_attached.iter().any(|v| v.name == unique) {
                 let keep: Vec<AttachedVolume> = n
@@ -1116,7 +1120,19 @@ where
                 return Ok(false);
             }
         }
-        Box::pin(self.delete_attachment(va)).await?;
+        let op_started = self.ctx.clock.now_monotonic();
+        let res = Box::pin(self.delete_attachment(va)).await;
+        let plugin = super::qualified_plugin_name("kubernetes.io/csi", Some(&driver));
+        super::observe_storage_operation(
+            &plugin,
+            "volume_detach",
+            res.is_ok(),
+            self.ctx
+                .clock
+                .now_monotonic()
+                .saturating_duration_since(op_started),
+        );
+        res?;
         Ok(true)
     }
 
@@ -1501,11 +1517,26 @@ where
                 },
                 ..Default::default()
             };
+            let op_started = self.ctx.clock.now_monotonic();
             let res = self
                 .ctx
                 .sink
                 .create_typed(&self.ctx.request, &Kube::new(va), &CreateOptions::default())
                 .await;
+            let attach_success = match &res {
+                Ok(_) => true,
+                Err(e) => is_already_exists(e),
+            };
+            let plugin = super::qualified_plugin_name("kubernetes.io/csi", Some(&d.id.driver));
+            super::observe_storage_operation(
+                &plugin,
+                "volume_attach",
+                attach_success,
+                self.ctx
+                    .clock
+                    .now_monotonic()
+                    .saturating_duration_since(op_started),
+            );
             let outcome = match &res {
                 Err(e) if !is_already_exists(e) => create_outcome(e),
                 _ => CreateOutcome::Committed,

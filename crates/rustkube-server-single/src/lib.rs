@@ -44,8 +44,10 @@ pub mod authz;
 pub mod bootstrap;
 mod cadvisor_collect;
 pub mod cli;
+mod component_metrics;
 pub mod config;
 pub mod config_file;
+pub mod control_plane_pods;
 pub mod control_plane_rbac;
 pub mod controllers;
 mod coredns;
@@ -72,6 +74,7 @@ pub mod kubelet_configz;
 pub mod kubelet_env;
 mod kubelet_healthz;
 mod kubelet_readonly;
+pub mod kubelet_volume_metrics;
 pub mod lb;
 mod lease_fence;
 pub use rustkube_server_base::log;
@@ -79,6 +82,7 @@ pub use rustkube_server_base::log;
 // `crate::managed_rt::…` paths stay valid.
 #[cfg(unix)]
 pub use rustkube_server_managed_rt as managed_rt;
+mod mvcc_compactor;
 pub mod mvcc_stats;
 #[cfg(target_os = "linux")]
 pub mod netpol_addon;

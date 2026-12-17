@@ -47,6 +47,7 @@ use crate::portforward::{self, BackendDialer, NetnsDialer};
 use crate::route::{self, Query, Route};
 use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
 use crate::summary::{self, CollectCtx, Summary, SummaryError, SummaryOptions, SummarySource};
+use crate::volume_metrics::{VolumeMetricsSource, encode_volume_metrics};
 
 /// Maximum HTTP/1.1 header + request-line buffer size on the kubelet streaming
 /// server (1 MiB query/header budget matching upstream Go
@@ -365,6 +366,7 @@ struct SharedState {
     stats: Arc<dyn ResourceStatsSource>,
     cadvisor: Option<Arc<dyn CadvisorStatsSource>>,
     summary: Option<Arc<dyn SummarySource>>,
+    volume_metrics: Option<Arc<dyn VolumeMetricsSource>>,
     configz: Option<Bytes>,
     summary_permits: Arc<Semaphore>,
     limits: ServerLimits,
@@ -386,6 +388,7 @@ pub struct KubeletServer {
     stats: Arc<dyn ResourceStatsSource>,
     cadvisor: Option<Arc<dyn CadvisorStatsSource>>,
     summary: Option<Arc<dyn SummarySource>>,
+    volume_metrics: Option<Arc<dyn VolumeMetricsSource>>,
     configz: Option<Bytes>,
     limits: ServerLimits,
     websockets_enabled: bool,
@@ -424,6 +427,7 @@ impl KubeletServer {
             stats: Arc::new(StaticStatsSource::default()),
             cadvisor: None,
             summary: None,
+            volume_metrics: None,
             configz: None,
             limits: ServerLimits::default(),
             websockets_enabled: true,
@@ -461,6 +465,14 @@ impl KubeletServer {
     #[must_use]
     pub fn with_summary(mut self, summary: Arc<dyn SummarySource>) -> Self {
         self.summary = Some(summary);
+        self
+    }
+
+    /// Supply the [`VolumeMetricsSource`] backing `volume_manager_total_volumes`
+    /// and `kubelet_volume_stats_*` on `/metrics`.
+    #[must_use]
+    pub fn with_volume_metrics(mut self, source: Arc<dyn VolumeMetricsSource>) -> Self {
+        self.volume_metrics = Some(source);
         self
     }
 
@@ -539,6 +551,7 @@ impl KubeletServer {
             stats: self.stats,
             cadvisor: self.cadvisor,
             summary: self.summary,
+            volume_metrics: self.volume_metrics,
             configz: self.configz,
             summary_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_SUMMARY)),
             limits: self.limits,
@@ -810,7 +823,7 @@ async fn dispatch_route(
             Some(doc) => body::bytes_with_type(StatusCode::OK, CONFIGZ_CONTENT_TYPE, doc.clone()),
             None => body::from_route_error(&route::RouteError::NotFound),
         },
-        Route::Metrics => handle_metrics(),
+        Route::Metrics => handle_metrics(&state),
         Route::MetricsCadvisor => {
             handle_metrics_endpoint(
                 state,
@@ -914,10 +927,20 @@ async fn dispatch_route(
 }
 
 /// Render the process-wide kubelet metrics family for `/metrics`.
-fn handle_metrics() -> Response<ResBody> {
+fn handle_metrics(state: &SharedState) -> Response<ResBody> {
     let mut body = Vec::new();
     let mut encoder = rk_metrics::MetricsEncoder::new();
-    let result = encoder.encode_custom_to_io(&mut body, |w| rk_metrics::global().encode_kubelet(w));
+    let volume_snapshot = state
+        .volume_metrics
+        .as_ref()
+        .map(|source| source.snapshot());
+    let result = encoder.encode_custom_to_io(&mut body, |w| {
+        rk_metrics::global().encode_kubelet(w)?;
+        if let Some(snapshot) = &volume_snapshot {
+            encode_volume_metrics(w, snapshot)?;
+        }
+        Ok(())
+    });
     match result {
         Ok(_) => body::bytes_with_type(StatusCode::OK, PROMETHEUS_CONTENT_TYPE, body),
         Err(e) => body::text(

@@ -129,6 +129,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// duplicate `PodSource::Api` runtime worker).
 fn dispatch<E: KubeletEnv>(sh: &Arc<Shared<E>>, ev: &InformerEvent<PodObj>) {
     let handle_one = |p: &Arc<PodObj>, removed: bool| {
+        // Synthetic control-plane metrics pods (`kube-controller-manager-*` /
+        // `kube-scheduler-*`) exist only for discovery/port-forward/log probes:
+        // never spawn a pod worker (runtime, eviction or volumes) for them.
+        if crate::mirror_pod::is_synthetic_control_plane_pod(&p.0) {
+            return;
+        }
         if sh.mirrors.is_managed_mirror_pod(
             &p.0,
             sh.config.static_pod_path.is_some(),
@@ -655,6 +661,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             runtime_class_cache: RuntimeClassCache::new(shutdown_rx),
             pleg_active: AtomicBool::new(false),
             mirrors,
+            volume_metrics: Arc::new(crate::volume_metrics::VolumeMetricsState::new()),
             mirror_events: Mutex::new(None),
             deps,
             health: Arc::clone(&health),
@@ -900,6 +907,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             self.shared.status.observed_cache(),
         )
         .with_mirrors(Arc::clone(&self.shared.mirrors))
+        .with_volume_metrics(Arc::clone(&self.shared.volume_metrics))
     }
 
     fn spawn(&self, fut: impl core::future::Future<Output = ()> + Send + 'static) {
