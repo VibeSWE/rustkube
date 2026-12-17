@@ -126,6 +126,20 @@ pub enum UnpackPrivilegeMode {
     StrictPrivileged,
 }
 
+/// Policy for tar member paths starting with `/` (e.g. `/usr/local/bin`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum AbsoluteTarPathPolicy {
+    /// Reject every tar member path starting with `/` (strict default).
+    #[default]
+    Reject,
+    /// Opt in to stripping leading `/` from entry paths of regular files
+    /// (`0`/`\0`) and directories (`5`) only, immediately before
+    /// [`normalize_tar_path`]. Symlinks, hardlinks (and hardlink targets),
+    /// devices, FIFOs, whiteouts (`.wh.*`), root `/`, NUL bytes, `..`,
+    /// confinement, and raw-stream `diff_id` checks remain strictly enforced.
+    StripLeadingSlashes,
+}
+
 /// Configuration for [`unpack_layer_file`].
 #[derive(Clone, Debug)]
 pub struct UnpackOptions {
@@ -137,6 +151,8 @@ pub struct UnpackOptions {
     pub max_deferred_dirs: usize,
     /// Privilege enforcement policy.
     pub privilege_mode: UnpackPrivilegeMode,
+    /// Policy for tar member paths starting with `/` (strictly rejected by default).
+    pub absolute_path_policy: AbsoluteTarPathPolicy,
 }
 
 impl Default for UnpackOptions {
@@ -146,6 +162,7 @@ impl Default for UnpackOptions {
             max_total_unpacked_bytes: DEFAULT_MAX_IMAGE_UNPACKED_BYTES,
             max_deferred_dirs: DEFAULT_MAX_DEFERRED_DIRS,
             privilege_mode: UnpackPrivilegeMode::Auto,
+            absolute_path_policy: AbsoluteTarPathPolicy::Reject,
         }
     }
 }
@@ -347,6 +364,46 @@ pub fn normalize_tar_path(raw: &str, allow_root: bool) -> Result<NormalizedTarPa
     }
 
     Ok(NormalizedTarPath::Relative(components))
+}
+
+/// Normalizes a tar entry path under `policy`. When
+/// [`AbsoluteTarPathPolicy::StripLeadingSlashes`] is opted in, leading `/`
+/// is stripped only for regular files and directories (rejecting NUL, root `/`,
+/// and `.wh.*` whiteout segments) before delegating to [`normalize_tar_path`].
+fn normalize_tar_entry_path(
+    raw: &str,
+    typeflag: u8,
+    policy: AbsoluteTarPathPolicy,
+) -> Result<NormalizedTarPath> {
+    if !raw.starts_with('/') || policy != AbsoluteTarPathPolicy::StripLeadingSlashes {
+        return normalize_tar_path(raw, true);
+    }
+    if !matches!(typeflag, b'0' | b'\0' | b'5') {
+        return Err(Error::unsafe_tar_entry(
+            raw,
+            "leading `/` absolute path is only permitted for regular files and directories when opted in",
+        ));
+    }
+    if raw.as_bytes().contains(&0) {
+        return Err(Error::unsafe_tar_entry(
+            raw,
+            "tar path contains embedded NUL byte",
+        ));
+    }
+    let stripped = raw.trim_start_matches('/');
+    if stripped.is_empty() {
+        return Err(Error::unsafe_tar_entry(
+            raw,
+            "absolute root path `/` is forbidden in OCI layers",
+        ));
+    }
+    if stripped.split('/').any(|p| p.starts_with(WHITEOUT_PREFIX)) {
+        return Err(Error::unsafe_tar_entry(
+            raw,
+            "leading `/` absolute whiteout path is forbidden in OCI layers",
+        ));
+    }
+    normalize_tar_path(stripped, false)
 }
 
 /// Classification of extended attributes coming from untrusted OCI tar entries.
@@ -1107,6 +1164,7 @@ struct TarEntryMeta {
 struct LayerUnpackState {
     caps: UnpackCapabilities,
     strict_priv: bool,
+    absolute_path_policy: AbsoluteTarPathPolicy,
     file_sync: FileSyncPolicy,
     max_deferred_dirs: usize,
     deferred_dirs: Vec<DeferredDirMeta>,
@@ -1138,6 +1196,7 @@ fn unpack_tar_core(
     let mut state = LayerUnpackState {
         caps,
         strict_priv,
+        absolute_path_policy: options.absolute_path_policy,
         file_sync,
         max_deferred_dirs: options.max_deferred_dirs,
         deferred_dirs: Vec::new(),
@@ -1248,7 +1307,8 @@ fn extract_tar_entry(
     copy_buf: &mut [u8],
     state: &mut LayerUnpackState,
 ) -> Result<()> {
-    let normalized = normalize_tar_path(&entry.path, true)?;
+    let normalized =
+        normalize_tar_entry_path(&entry.path, entry.typeflag, state.absolute_path_policy)?;
     let components = match normalized {
         NormalizedTarPath::Root => {
             skip_entry_data_and_padding(reader, entry.size, copy_buf)?;

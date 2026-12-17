@@ -32,6 +32,8 @@ pub(super) struct BackupInput<'a> {
     pub(super) source: Option<&'a Path>,
     pub(super) data_dir: Option<&'a Path>,
     pub(super) k3s_storage_root: Option<&'a Path>,
+    pub(super) node_name: Option<&'a str>,
+    pub(super) node_local_pv_backups: bool,
     pub(super) inv: Option<&'a SnapshotInventory>,
     pub(super) backup_snapshots: &'a [PathBuf],
     pub(super) pv_backups: &'a BTreeMap<String, PathBuf>,
@@ -261,12 +263,22 @@ fn eval_pv_backups(input: &BackupInput<'_>) -> Check {
         );
     };
 
-    let data_pvs: Vec<(&str, &str)> = inv
+    let data_pvs: Vec<(&str, &str, Option<&str>)> = inv
         .pvs
         .iter()
         .filter(|pv| pv.holds_data)
-        .map(|pv| (pv.name.as_str(), pv.path.as_str()))
+        .map(|pv| {
+            (
+                pv.name.as_str(),
+                pv.path.as_str(),
+                pv.node_affinity.as_deref().ok(),
+            )
+        })
         .collect();
+    let scoped_node = input
+        .node_local_pv_backups
+        .then_some(input.node_name)
+        .flatten();
 
     if data_pvs.is_empty() && input.pv_backups.is_empty() {
         return Check::new(
@@ -275,11 +287,15 @@ fn eval_pv_backups(input: &BackupInput<'_>) -> Check {
             "backup",
             "no PersistentVolumes in snapshot require separate PV data backups",
             "",
-            json!({ "pv_count": 0, "restore_verified": false }),
+            json!({
+                "scope": if scoped_node.is_some() { "node_local" } else { "cluster" },
+                "pv_count": 0,
+                "restore_verified": false,
+            }),
         );
     }
 
-    let pv_names: BTreeSet<&str> = data_pvs.iter().map(|(n, _)| *n).collect();
+    let pv_names: BTreeSet<&str> = data_pvs.iter().map(|(n, _, _)| *n).collect();
     let unknown: Vec<&str> = input
         .pv_backups
         .keys()
@@ -289,11 +305,28 @@ fn eval_pv_backups(input: &BackupInput<'_>) -> Check {
 
     let mut covered = Vec::new();
     let mut uncovered = Vec::new();
+    let mut remote_unverified = Vec::new();
     let mut failures = Vec::new();
+    let mut in_scope_count = 0usize;
 
-    for (pv_name, pv_path) in &data_pvs {
+    for (pv_name, pv_path, pinned_node) in &data_pvs {
+        let is_remote = match (scoped_node, *pinned_node) {
+            (Some(local), Some(pinned)) => pinned != local,
+            _ => false,
+        };
+        if !is_remote {
+            in_scope_count += 1;
+        }
         let Some(backup_path) = input.pv_backups.get(*pv_name) else {
-            uncovered.push(*pv_name);
+            if is_remote {
+                remote_unverified.push(json!({
+                    "pv": pv_name,
+                    "node": pinned_node.unwrap_or("<unknown>"),
+                    "reason": "pinned to a different node; excluded by --node-local-pv-backups",
+                }));
+            } else {
+                uncovered.push(*pv_name);
+            }
             continue;
         };
         let b_str = backup_path.display().to_string();
@@ -323,9 +356,13 @@ fn eval_pv_backups(input: &BackupInput<'_>) -> Check {
     }
 
     let details = json!({
+        "scope": if scoped_node.is_some() { "node_local" } else { "cluster" },
+        "node_name": scoped_node,
         "pv_count": data_pvs.len(),
+        "in_scope_pv_count": in_scope_count,
         "covered": covered,
         "uncovered": uncovered,
+        "remote_unverified": remote_unverified,
         "unknown_pv_backups": unknown,
         "failures": failures,
         "restore_verified": false,
@@ -361,16 +398,41 @@ fn eval_pv_backups(input: &BackupInput<'_>) -> Check {
                 details,
             );
         }
+        let scope_label = match scoped_node {
+            Some(node) => format!("{in_scope_count} in-scope PV(s) for node `{node}`"),
+            None => format!("{} PV(s)", data_pvs.len()),
+        };
         return Check::block(
             "backup.pv_data",
             "backup",
             format!(
-                "incomplete PV data backup coverage: {} of {} PV(s) have no --pv-backup entry: {}",
+                "incomplete PV data backup coverage: {} of {scope_label} have no --pv-backup entry: {}",
                 uncovered.len(),
-                data_pvs.len(),
                 uncovered.join(", ")
             ),
             "pass --pv-backup PV_NAME=PATH for every remaining PersistentVolume",
+            details,
+        );
+    }
+
+    if !remote_unverified.is_empty() {
+        let node = scoped_node.unwrap_or("<unknown>");
+        let remote_names: Vec<&str> = remote_unverified
+            .iter()
+            .filter_map(|v| v["pv"].as_str())
+            .collect();
+        return Check::unverified(
+            "backup.pv_data",
+            "backup",
+            format!(
+                "all {in_scope_count} in-scope PV(s) for node `{node}` have separate non-empty \
+                 backup artifacts (NOT restore-tested); {} remote PV(s) pinned to other node(s) \
+                 were not verified in this node-scoped run: {}",
+                remote_unverified.len(),
+                remote_names.join(", ")
+            ),
+            "run preflight with --node-local-pv-backups on each remaining node, or run without \
+             --node-local-pv-backups supplying --pv-backup for every snapshot PV",
             details,
         );
     }
@@ -548,4 +610,111 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
         return path_within(&ca, &cb) || path_within(&cb, &ca);
     }
     path_within(a, b) || path_within(b, a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrate::preflight::storage::PvInfo;
+
+    fn mk_pv(name: &str, node: Option<&str>) -> PvInfo {
+        PvInfo {
+            name: name.to_owned(),
+            storage_class: "local-path".to_owned(),
+            provisioned_by: "rancher.io/local-path".to_owned(),
+            reclaim_policy: "Retain".to_owned(),
+            source_form: "hostPath",
+            path: format!("/var/lib/rancher/k3s/storage/{name}"),
+            host_path_type: "DirectoryOrCreate".to_owned(),
+            is_local_path: true,
+            is_adopted_csi: false,
+            node_affinity: node
+                .map(str::to_owned)
+                .ok_or_else(|| "no node affinity".to_owned()),
+            identity_err: None,
+            claim: format!("default/{name}"),
+            ownership_handoff: false,
+            holds_data: true,
+        }
+    }
+
+    #[test]
+    fn node_local_pv_backups_opt_in_preserves_default_strict_gate_and_marks_remote_unverified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b1 = tmp.path().join("pv-1.tar");
+        std::fs::write(&b1, b"synthetic-backup-1").unwrap();
+        let inv = SnapshotInventory {
+            pvs: vec![mk_pv("pv-1", Some("node-1")), mk_pv("pv-2", Some("node-2"))],
+            ..SnapshotInventory::default()
+        };
+        let mut backups = BTreeMap::new();
+        backups.insert("pv-1".to_owned(), b1.clone());
+
+        let base = BackupInput {
+            source: None,
+            data_dir: None,
+            k3s_storage_root: None,
+            node_name: Some("node-1"),
+            node_local_pv_backups: false,
+            inv: Some(&inv),
+            backup_snapshots: &[],
+            pv_backups: &backups,
+            k3s_token_file: None,
+            k3s_tls_backup: None,
+            k3s_encryption_config: None,
+            has_target_kms: false,
+        };
+        // Default (strict): blocks on missing pv-2 even when --node-name node-1 is set.
+        let strict = eval_pv_backups(&base);
+        assert_eq!(strict.status, Status::Block, "{strict:?}");
+        assert_eq!(strict.details["scope"], "cluster");
+
+        // Opt-in (--node-local-pv-backups): pv-1 is covered, pv-2 is unverified remote (not blocked, not pass).
+        let scoped = eval_pv_backups(&BackupInput {
+            node_local_pv_backups: true,
+            ..base
+        });
+        assert_eq!(scoped.status, Status::Unverified, "{scoped:?}");
+        assert_eq!(scoped.details["scope"], "node_local");
+        assert_eq!(scoped.details["in_scope_pv_count"], 1);
+        assert_eq!(scoped.details["uncovered"].as_array().unwrap().len(), 0);
+        let remote = scoped.details["remote_unverified"].as_array().unwrap();
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[0]["pv"], "pv-2");
+        assert_eq!(remote[0]["node"], "node-2");
+
+        // Opt-in still blocks when an in-scope (same-node) PV is missing.
+        let inv_partial = SnapshotInventory {
+            pvs: vec![
+                mk_pv("pv-1", Some("node-1")),
+                mk_pv("pv-1b", Some("node-1")),
+                mk_pv("pv-2", Some("node-2")),
+            ],
+            ..SnapshotInventory::default()
+        };
+        let partial = eval_pv_backups(&BackupInput {
+            node_local_pv_backups: true,
+            inv: Some(&inv_partial),
+            ..base
+        });
+        assert_eq!(partial.status, Status::Block, "{partial:?}");
+        assert_eq!(partial.details["uncovered"], json!(["pv-1b"]));
+
+        // Opt-in keeps unpinned PVs in scope (fail safe: still blocks when omitted).
+        let inv_unpinned = SnapshotInventory {
+            pvs: vec![mk_pv("pv-1", Some("node-1")), mk_pv("pv-shared", None)],
+            ..SnapshotInventory::default()
+        };
+        let unpinned = eval_pv_backups(&BackupInput {
+            node_local_pv_backups: true,
+            inv: Some(&inv_unpinned),
+            ..base
+        });
+        assert_eq!(unpinned.status, Status::Block, "{unpinned:?}");
+        assert_eq!(unpinned.details["uncovered"], json!(["pv-shared"]));
+
+        // CLI flag requires --node-name.
+        let args = vec!["--node-local-pv-backups".to_owned()];
+        assert!(crate::migrate::preflight::parse_args(&args).is_err());
+    }
 }

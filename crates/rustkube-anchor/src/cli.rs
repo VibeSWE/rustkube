@@ -11,7 +11,11 @@ use std::time::Duration;
 
 use crate::anchor::{AnchorConfig, run};
 
-fn parse(args: impl IntoIterator<Item = OsString>) -> Result<AnchorConfig, String> {
+/// Parses `rustkube-anchor` CLI arguments (without the program name).
+///
+/// # Errors
+/// Returns a human-readable usage error when flags are missing or invalid.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<AnchorConfig, String> {
     let mut it = args.into_iter();
     let mut cfg = AnchorConfig {
         socket_name: String::new(),

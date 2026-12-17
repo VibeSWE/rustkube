@@ -334,7 +334,7 @@ pub fn read_k3s_bootstrap_keys(etcd_snap_path: &Path) -> Result<Vec<SourceKv>, E
 }
 
 fn export_static_skip(key: &str) -> Option<&'static str> {
-    const PREFIXES: [(&str, &str); 4] = [
+    const PREFIXES: [(&str, &str); 5] = [
         (
             "/registry/rustkube.internal/",
             "RustKube server-private marker (not exported to K3s)",
@@ -346,6 +346,10 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
         (
             "/registry/masterleases/",
             "apiserver endpoint lease (re-created by K3s)",
+        ),
+        (
+            "/registry/masterleases-vtep-peers/",
+            "RustKube server-private VXLAN routed-peer record (not exported to K3s)",
         ),
         (
             "/registry/events.k8s.io/",

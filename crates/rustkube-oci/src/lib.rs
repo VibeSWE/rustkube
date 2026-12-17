@@ -104,8 +104,9 @@ pub use store::{
     TempFileGuard, VerifiedLayerDescriptor, XFS_SUPER_MAGIC, classify_layer_durability,
 };
 pub use unpack::{
-    DEFAULT_MAX_DEFERRED_DIRS, DEFAULT_MAX_IMAGE_UNPACKED_BYTES, DEFAULT_MAX_UNPACKED_BYTES,
-    NormalizedTarPath, OVERLAY_OPAQUE_XATTR, PAX_XATTR_PREFIX, PaxOverrides, UnpackOptions,
-    UnpackPrivilegeMode, UnpackStats, WHITEOUT_OPAQUE_MARKER, WHITEOUT_PREFIX, normalize_tar_path,
-    parse_pax_records, read_xattr, unpack_layer_file, unpack_layer_file_staged, unpack_tar_reader,
+    AbsoluteTarPathPolicy, DEFAULT_MAX_DEFERRED_DIRS, DEFAULT_MAX_IMAGE_UNPACKED_BYTES,
+    DEFAULT_MAX_UNPACKED_BYTES, NormalizedTarPath, OVERLAY_OPAQUE_XATTR, PAX_XATTR_PREFIX,
+    PaxOverrides, UnpackOptions, UnpackPrivilegeMode, UnpackStats, WHITEOUT_OPAQUE_MARKER,
+    WHITEOUT_PREFIX, normalize_tar_path, parse_pax_records, read_xattr, unpack_layer_file,
+    unpack_layer_file_staged, unpack_tar_reader,
 };

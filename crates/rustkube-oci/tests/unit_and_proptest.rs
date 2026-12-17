@@ -17,18 +17,19 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use proptest::prelude::*;
 use rustkube_oci::{
-    AuthChallenge, AuthStore, BTRFS_SUPER_MAGIC, DOCKER_HUB_REGISTRY, Digest, EXT4_SUPER_MAGIC,
-    ErrorKind, ImageReference, ImageStore, LayerCommitOp, LayerCompression, LayerDurability,
-    LayerMeta, LayerSyncCounts, MANIFEST_RECORD_VERSION, MAX_MANIFEST_LAYERS, MAX_TOKEN_TTL,
-    MEDIA_TYPE_DOCKER_MANIFEST_LIST_V2, MEDIA_TYPE_DOCKER_MANIFEST_V2, MEDIA_TYPE_OCI_INDEX_V1,
-    MEDIA_TYPE_OCI_MANIFEST_V1, ManifestDocument, NormalizedTarPath, OVERLAY_OPAQUE_XATTR,
-    OVERLAYFS_SUPER_MAGIC, Platform, RegistryCredentials, SYNCFS_FS_MAGIC_ALLOWLIST,
-    StoredManifestRecord, TMPFS_MAGIC, TempDirGuard, TokenCache, TokenResponse, UnpackOptions,
-    VerifiedLayerDescriptor, WHITEOUT_OPAQUE_MARKER, XFS_SUPER_MAGIC, build_overlay_options,
-    classify_layer_durability, normalize_auth_registry_key, normalize_auth_scope_key,
-    normalize_tar_path, parse_image_config, parse_manifest_document, parse_pax_records,
-    parse_www_authenticate, platform_record_key, read_xattr, select_www_authenticate_challenge,
-    unpack_layer_file, unpack_layer_file_staged, unpack_tar_reader, validate_overlay_path,
+    AbsoluteTarPathPolicy, AuthChallenge, AuthStore, BTRFS_SUPER_MAGIC, DOCKER_HUB_REGISTRY,
+    Digest, EXT4_SUPER_MAGIC, ErrorKind, ImageReference, ImageStore, LayerCommitOp,
+    LayerCompression, LayerDurability, LayerMeta, LayerSyncCounts, MANIFEST_RECORD_VERSION,
+    MAX_MANIFEST_LAYERS, MAX_TOKEN_TTL, MEDIA_TYPE_DOCKER_MANIFEST_LIST_V2,
+    MEDIA_TYPE_DOCKER_MANIFEST_V2, MEDIA_TYPE_OCI_INDEX_V1, MEDIA_TYPE_OCI_MANIFEST_V1,
+    ManifestDocument, NormalizedTarPath, OVERLAY_OPAQUE_XATTR, OVERLAYFS_SUPER_MAGIC, Platform,
+    RegistryCredentials, SYNCFS_FS_MAGIC_ALLOWLIST, StoredManifestRecord, TMPFS_MAGIC,
+    TempDirGuard, TokenCache, TokenResponse, UnpackOptions, VerifiedLayerDescriptor,
+    WHITEOUT_OPAQUE_MARKER, XFS_SUPER_MAGIC, build_overlay_options, classify_layer_durability,
+    normalize_auth_registry_key, normalize_auth_scope_key, normalize_tar_path, parse_image_config,
+    parse_manifest_document, parse_pax_records, parse_www_authenticate, platform_record_key,
+    read_xattr, select_www_authenticate_challenge, unpack_layer_file, unpack_layer_file_staged,
+    unpack_tar_reader, validate_overlay_path,
 };
 
 // ============================================================================
@@ -825,6 +826,166 @@ fn unpack_rejects_escapes_and_confines_absolute_symlinks_inside_root() {
 
     drop(std::fs::set_permissions(
         out_dir.join("rodir"),
+        std::fs::Permissions::from_mode(0o755),
+    ));
+    drop(std::fs::remove_dir_all(&work));
+}
+
+#[test]
+fn unpack_tailscale_style_absolute_paths_requires_opt_in_and_preserves_safety() {
+    // Synthetic Tailscale 1.104.7-style final layer: 0555 dir + 0555 regular files.
+    let mut tb = TarBuilder::new();
+    tb.add_dir("/usr/local/bin", 0o555);
+    tb.add_file("/usr/local/bin/operator", 0o555, b"synthetic-operator-bin");
+    tb.add_file("/usr/local/bin/tailscale", 0o555, b"synthetic-tailscale");
+    tb.add_file("/usr/local/bin/tailscaled", 0o555, b"synthetic-tailscaled");
+    tb.add_file(
+        "/usr/local/bin/containerboot",
+        0o555,
+        b"synthetic-containerboot",
+    );
+    let raw_tar = tb.finish();
+    let diff_id = Digest::sha256(&raw_tar);
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&raw_tar).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+
+    let work = make_temp_dir("tailscale-abs");
+    let blob = work.join("layer.tar.gz");
+    std::fs::write(&blob, &gz_bytes).unwrap();
+
+    // 1. Default strict policy MUST reject absolute tar member paths.
+    let strict_dst = work.join("strict");
+    std::fs::create_dir_all(&strict_dst).unwrap();
+    let err = unpack_layer_file(
+        &blob,
+        LayerCompression::Gzip,
+        Some(diff_id),
+        &strict_dst,
+        &UnpackOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
+
+    // 2. Direct normalize_tar_path helper remains strictly relative.
+    assert!(normalize_tar_path("/usr/local/bin/operator", false).is_err());
+
+    // 3. Explicit opt-in unpacks cleanly, preserves 0555 modes, and verifies original diff_id.
+    let opt_in = UnpackOptions {
+        absolute_path_policy: AbsoluteTarPathPolicy::StripLeadingSlashes,
+        ..UnpackOptions::default()
+    };
+    let ok_dst = work.join("opt-in");
+    std::fs::create_dir_all(&ok_dst).unwrap();
+    let stats = unpack_layer_file(
+        &blob,
+        LayerCompression::Gzip,
+        Some(diff_id),
+        &ok_dst,
+        &opt_in,
+    )
+    .unwrap();
+    assert_eq!(stats.dirs_extracted, 1);
+    assert_eq!(stats.files_extracted, 4);
+    assert_eq!(
+        std::fs::read(ok_dst.join("usr/local/bin/operator")).unwrap(),
+        b"synthetic-operator-bin"
+    );
+    assert_eq!(
+        std::fs::metadata(ok_dst.join("usr/local/bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+    assert_eq!(
+        std::fs::metadata(ok_dst.join("usr/local/bin/operator"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+
+    // 4. Tampered diff_id MUST still fail with opt-in enabled.
+    let bad_digest_dst = work.join("bad-digest");
+    std::fs::create_dir_all(&bad_digest_dst).unwrap();
+    let err = unpack_layer_file(
+        &blob,
+        LayerCompression::Gzip,
+        Some(Digest::sha256(b"tampered")),
+        &bad_digest_dst,
+        &opt_in,
+    )
+    .unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::DigestMismatch { .. }));
+
+    // 5. Even with opt-in, unsafe absolute paths remain rejected.
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    for (label, bad_path) in [
+        ("parent-escape", "/../etc/passwd"),
+        ("nested-escape", "/usr/local/bin/../../etc/passwd"),
+        ("root-slash", "/"),
+        ("root-slashes", "///"),
+        ("root-dot", "/."),
+        ("whiteout", "/usr/local/bin/.wh.foo"),
+        ("opaque-whiteout", "/usr/local/bin/.wh..wh..opq"),
+    ] {
+        let mut t = TarBuilder::new();
+        t.add_file(bad_path, 0o644, b"x");
+        cases.push((label, t.finish()));
+    }
+    {
+        let mut t = TarBuilder::new();
+        t.add_symlink("/usr/local/bin/link", "/etc/passwd");
+        cases.push(("abs-symlink-member", t.finish()));
+    }
+    {
+        let mut t = TarBuilder::new();
+        t.add_file("usr/local/bin/target", 0o644, b"t");
+        t.add_hardlink("/usr/local/bin/hl", "usr/local/bin/target");
+        cases.push(("abs-hardlink-member", t.finish()));
+    }
+    {
+        let mut t = TarBuilder::new();
+        t.add_file("/usr/local/bin/target", 0o644, b"t");
+        t.add_hardlink("usr/local/bin/hl", "/usr/local/bin/target");
+        cases.push(("abs-hardlink-target", t.finish()));
+    }
+    {
+        let mut t = TarBuilder::new();
+        t.add_symlink("esc", "/../../outside");
+        t.add_file("/esc/pwned", 0o644, b"nope");
+        cases.push(("symlink-escape-with-abs-entry", t.finish()));
+    }
+    for (label, tar) in cases {
+        let d = work.join(format!("bad-{label}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let err = unpack_tar_reader(&tar[..], None, &d, &opt_in)
+            .expect_err(&format!("{label} must be rejected even with opt-in"));
+        assert!(
+            matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }),
+            "{label}: unexpected {err:?}"
+        );
+    }
+
+    // 6. Confined symlink stays strictly inside root_fd with an absolute entry path.
+    let mut t = TarBuilder::new();
+    t.add_dir("var", 0o755);
+    t.add_symlink("var/run", "/run");
+    t.add_file("/var/run/app.pid", 0o644, b"99");
+    let confined_dst = work.join("confined");
+    std::fs::create_dir_all(&confined_dst).unwrap();
+    unpack_tar_reader(&t.finish()[..], None, &confined_dst, &opt_in).unwrap();
+    assert_eq!(
+        std::fs::read(confined_dst.join("run/app.pid")).unwrap(),
+        b"99"
+    );
+
+    drop(std::fs::set_permissions(
+        ok_dst.join("usr/local/bin"),
         std::fs::Permissions::from_mode(0o755),
     ));
     drop(std::fs::remove_dir_all(&work));

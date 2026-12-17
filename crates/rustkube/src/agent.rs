@@ -154,6 +154,9 @@ pub mod kubelet_webhook;
 pub mod node_ip;
 pub mod overlay_identity;
 pub mod server_lb;
+mod token_file;
+
+use token_file::{read_bootstrap_token_file, read_private_file};
 
 use kubelet_endpoint::EndpointState;
 
@@ -169,8 +172,11 @@ options:
                                   fails over to the CA-verified ones and the published ones
   --ca-cert <PATH>                cluster CA certificate (PEM)
   --bootstrap-token <ID.SECRET>   kubelet TLS bootstrap token
+  --bootstrap-token-file <PATH>   read kubelet TLS bootstrap token from a private (0600,
+                                  non-symlink) file when bootstrapping (keeps token off argv;
+                                  an already-joined node restarts without reading it)
   --bootstrap-kubeconfig <PATH>   kubeconfig with server, CA and bootstrap token
-                                  (instead of --server/--ca-cert/--bootstrap-token)
+                                  (instead of --server/--ca-cert/--bootstrap-token[-file])
   --kubeconfig <PATH>             node kubeconfig with server, CA and a pre-minted
                                   system:node:<NAME> client certificate (no TLS
                                   bootstrap, no rotation; e.g. K3s / kubeadm)
@@ -199,6 +205,9 @@ options:
   --insecure-registry <HOST:PORT> use HTTP for this loopback registry only (localhost,
                                   127.0.0.0/8 or [::1], explicit port, repeatable).
                                   Image pulls use HTTPS by default.
+  --allow-absolute-oci-tar-paths  opt in to stripping leading `/` from regular-file and
+                                  directory OCI tar member paths before strict relative
+                                  unpacking (default: off)
   --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock);
                                   run that rustkube-rt with --volume-root <data-dir>/kubelet/pods
                                   (hostPath volumes are passed as pinned SCM_RIGHTS fds)
@@ -485,6 +494,16 @@ pub enum BootstrapSource {
         /// `<id>.<secret>`.
         token: Zeroizing<String>,
     },
+    /// Explicit server URL + CA file + private (`0600`) file holding `<id>.<secret>`.
+    /// Read only when the node has no usable client certificate yet.
+    TokenFile {
+        /// API server URL.
+        server: String,
+        /// Cluster CA certificate (PEM file).
+        ca_cert: PathBuf,
+        /// Path to the `0600` non-symlink file containing `<id>.<secret>`.
+        token_file: PathBuf,
+    },
     /// A bootstrap kubeconfig (server, CA and token inside).
     Kubeconfig(PathBuf),
     /// A ready node kubeconfig (`--kubeconfig`): server, CA and a
@@ -503,6 +522,16 @@ impl core::fmt::Debug for BootstrapSource {
                 .field("server", server)
                 .field("ca_cert", ca_cert)
                 .field("token", &"[REDACTED]")
+                .finish(),
+            Self::TokenFile {
+                server,
+                ca_cert,
+                token_file,
+            } => f
+                .debug_struct("TokenFile")
+                .field("server", server)
+                .field("ca_cert", ca_cert)
+                .field("token_file", token_file)
                 .finish(),
             Self::Kubeconfig(p) => f.debug_tuple("Kubeconfig").field(p).finish(),
             Self::NodeKubeconfig(p) => f.debug_tuple("NodeKubeconfig").field(p).finish(),
@@ -548,6 +577,10 @@ pub struct AgentConfig {
     pub runtime: AgentRuntime,
     /// Exact loopback registry authorities explicitly configured for HTTP.
     pub insecure_registries: Vec<String>,
+    /// Explicitly opt in to stripping leading `/` from regular-file and
+    /// directory tar member paths during OCI layer unpack (strictly rejected
+    /// by default).
+    pub allow_absolute_oci_tar_paths: bool,
     /// Use the default pod network when the CNI conf dir has no config
     /// ([`default_network`]; cleared by `--cni-conf-dir` / `--no-default-cni`).
     pub default_cni: bool,
@@ -653,6 +686,7 @@ impl AgentConfig {
             pod_overlay: PodNetworkSettings::default(),
             pod_overlay_given: cluster_settings::OverlayGiven::default(),
             insecure_registries: Vec::new(),
+            allow_absolute_oci_tar_paths: false,
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             cluster_domain_explicit: false,
@@ -696,6 +730,17 @@ impl AgentConfig {
         RegistryConfig::for_loopback_http(&self.insecure_registries)
             .map(RegistryConfig::with_loopback_http_by_default)
             .map_err(|e| agent_err(e.to_string()))
+    }
+
+    fn oci_unpack_options(&self) -> rustkube_oci::UnpackOptions {
+        rustkube_oci::UnpackOptions {
+            absolute_path_policy: if self.allow_absolute_oci_tar_paths {
+                rustkube_oci::AbsoluteTarPathPolicy::StripLeadingSlashes
+            } else {
+                rustkube_oci::AbsoluteTarPathPolicy::Reject
+            },
+            ..rustkube_oci::UnpackOptions::default()
+        }
     }
 
     /// Validates the configuration.
@@ -771,12 +816,16 @@ impl AgentConfig {
         {
             return Err(agent_err("--cert-expiration-secs must be >= 600"));
         }
-        if let BootstrapSource::Token { server, .. } = &self.bootstrap {
+        if let BootstrapSource::Token { server, .. } | BootstrapSource::TokenFile { server, .. } =
+            &self.bootstrap
+        {
             for s in core::iter::once(server).chain(&self.fallback_servers) {
                 server_lb::split_url(s)?;
             }
         } else if !self.fallback_servers.is_empty() {
-            return Err(agent_err("several --server URLs need --bootstrap-token"));
+            return Err(agent_err(
+                "several --server URLs need --bootstrap-token or --bootstrap-token-file",
+            ));
         }
         for t in &self.taints {
             validate_taint(t).map_err(agent_err)?;
@@ -819,6 +868,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut servers: Vec<String> = Vec::new();
     let mut ca_cert = None;
     let mut token = None;
+    let mut token_file = None;
     let mut kubeconfig = None;
     let mut node_kubeconfig = None;
     let mut taints = Vec::new();
@@ -843,6 +893,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cni_conf = None;
     let mut cni_bin = None;
     let mut insecure_registries = Vec::new();
+    let mut allow_absolute_oci_tar_paths = false;
     let mut fraction = None;
     let mut expiration = None;
     let mut cluster_dns = Vec::new();
@@ -889,6 +940,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 i += 1;
                 continue;
             }
+            "--allow-absolute-oci-tar-paths" => {
+                allow_absolute_oci_tar_paths = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
             "--enable-proxy" | "--disable-proxy" => {
                 let on = flag == "--enable-proxy";
                 if proxy.is_some_and(|p| p != on) {
@@ -931,6 +987,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
             "--bootstrap-token" => token = Some(Zeroizing::new(value)),
+            "--bootstrap-token-file" => token_file = Some(PathBuf::from(value)),
             "--bootstrap-kubeconfig" => kubeconfig = Some(PathBuf::from(value)),
             "--kubeconfig" => node_kubeconfig = Some(PathBuf::from(value)),
             "--register-with-taints" => taints.extend(parse_taints(&value)?),
@@ -1061,9 +1118,14 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     )
     .map_err(|e| format!("invalid --shutdown-grace-period* flags: {e}"))?;
     if let Some(k) = node_kubeconfig {
-        if kubeconfig.is_some() || !servers.is_empty() || ca_cert.is_some() || token.is_some() {
+        if kubeconfig.is_some()
+            || !servers.is_empty()
+            || ca_cert.is_some()
+            || token.is_some()
+            || token_file.is_some()
+        {
             return Err(
-                "--kubeconfig excludes --bootstrap-kubeconfig/--server/--ca-cert/--bootstrap-token"
+                "--kubeconfig excludes --bootstrap-kubeconfig/--server/--ca-cert/--bootstrap-token/--bootstrap-token-file"
                     .to_owned(),
             );
         }
@@ -1081,6 +1143,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         cfg.device_plugin_dir = device_plugin_dir;
         cfg.local_csi = local_csi;
         cfg.adopt_k3s_local_path = adopt_k3s_local_path;
+        cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
         apply_common(
             &mut cfg,
             CommonFlags {
@@ -1115,24 +1178,31 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         return Ok(AgentCommand::Run(Box::new(cfg)));
     }
     let mut servers = servers.into_iter();
-    let bootstrap = match (kubeconfig, servers.next(), ca_cert, token) {
-        (Some(k), None, None, None) => BootstrapSource::Kubeconfig(k),
-        (None, Some(server), Some(ca_cert), Some(token)) => BootstrapSource::Token {
+    let bootstrap = match (kubeconfig, servers.next(), ca_cert, token, token_file) {
+        (Some(k), None, None, None, None) => BootstrapSource::Kubeconfig(k),
+        (None, Some(server), Some(ca_cert), Some(token), None) => BootstrapSource::Token {
             server,
             ca_cert,
             token,
         },
+        (None, Some(server), Some(ca_cert), None, Some(token_file)) => BootstrapSource::TokenFile {
+            server,
+            ca_cert,
+            token_file,
+        },
         (Some(_), ..) => {
             return Err(
-                "--bootstrap-kubeconfig excludes --server/--ca-cert/--bootstrap-token".to_owned(),
-            );
-        }
-        _ => {
-            return Err(
-                "need --server, --ca-cert and --bootstrap-token (or --bootstrap-kubeconfig, \
-                 or --kubeconfig)"
+                "--bootstrap-kubeconfig excludes --server/--ca-cert/--bootstrap-token/--bootstrap-token-file"
                     .to_owned(),
             );
+        }
+        (None, _, _, Some(_), Some(_)) => {
+            return Err("--bootstrap-token excludes --bootstrap-token-file".to_owned());
+        }
+        _ => {
+            return Err("need --server, --ca-cert and --bootstrap-token[-file] (or \
+                 --bootstrap-kubeconfig, or --kubeconfig)"
+                .to_owned());
         }
     };
     let node_name = node_name.ok_or("missing --node-name")?;
@@ -1143,6 +1213,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     cfg.device_plugin_dir = device_plugin_dir;
     cfg.local_csi = local_csi;
     cfg.adopt_k3s_local_path = adopt_k3s_local_path;
+    cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -2169,6 +2240,17 @@ fn bootstrap_client(
             .map_err(|e| agent_err(format!("--server: {e}")))?
             .with_ca_file(ca_cert.clone())
             .with_bearer_token(token.as_str()),
+        BootstrapSource::TokenFile {
+            server,
+            ca_cert,
+            token_file,
+        } => {
+            let token = read_bootstrap_token_file(token_file)?;
+            RemoteClientConfig::new(server.clone())
+                .map_err(|e| agent_err(format!("--server: {e}")))?
+                .with_ca_file(ca_cert.clone())
+                .with_bearer_token(token.as_str())
+        }
         BootstrapSource::Kubeconfig(path) => RemoteClientConfig::from_kubeconfig_file(path)
             .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))?,
         BootstrapSource::NodeKubeconfig(_) => return Err(static_credential_has_no_bootstrap()),
@@ -2188,6 +2270,9 @@ fn mtls_client(
 ) -> Result<RemoteClient, AgentError> {
     let base = match src {
         BootstrapSource::Token {
+            server, ca_cert, ..
+        }
+        | BootstrapSource::TokenFile {
             server, ca_cert, ..
         } => RemoteClientConfig::new(server.clone())
             .map_err(|e| agent_err(format!("--server: {e}")))?
@@ -2800,6 +2885,7 @@ impl AgentKubelet {
                     .map(rk_kubelet::devices::DevicePluginsHandle::serve_dir);
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), cfg.registry_config()?)
+                        .map(|s| s.with_unpack_options(cfg.oci_unpack_options()))
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
                 let (volumes, csi_driver) =
@@ -3422,54 +3508,6 @@ fn open_pki_dir(data_dir: &Path) -> Result<(rustix::fd::OwnedFd, PathBuf), Agent
     rustix::fs::fchmod(&dir, Mode::RWXU)
         .map_err(|e| agent_err(format!("chmod {}: {e}", pki_dir.display())))?;
     Ok((dir, pki_dir))
-}
-
-/// Reads `<pki>/<name>` (`None` when absent). It must be a regular,
-/// non-symlink (`O_NOFOLLOW`) file of at most [`MAX_CERT_FILE_BYTES`]
-/// without group/other permissions; anything else is refused rather than
-/// trusted. Returns the content and the file's mtime.
-fn read_private_file(
-    dir: &rustix::fd::OwnedFd,
-    pki_dir: &Path,
-    name: &str,
-) -> Result<Option<(Zeroizing<String>, i64)>, AgentError> {
-    use rustix::fs::{Mode, OFlags};
-    use std::io::Read as _;
-    use std::os::unix::fs::MetadataExt as _;
-
-    let fd = match rustix::fs::openat(
-        dir,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(e) => {
-            return Err(agent_err(format!(
-                "open {}/{name} (must not be a symlink): {e}",
-                pki_dir.display()
-            )));
-        }
-    };
-    let file = std::fs::File::from(fd);
-    let st = file
-        .metadata()
-        .map_err(|e| agent_err(format!("stat {}/{name}: {e}", pki_dir.display())))?;
-    if !st.file_type().is_file() || st.len() > MAX_CERT_FILE_BYTES || st.mode() & 0o077 != 0 {
-        return Err(agent_err(format!(
-            "refusing {}/{name}: must be a regular file of at most {MAX_CERT_FILE_BYTES} bytes \
-             with mode 0600 (got mode {:o}, {} bytes)",
-            pki_dir.display(),
-            st.mode() & 0o7777,
-            st.len(),
-        )));
-    }
-    let mut text = Zeroizing::new(String::new());
-    file.take(MAX_CERT_FILE_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| agent_err(format!("read {}/{name}: {e}", pki_dir.display())))?;
-    Ok(Some((text, st.mtime())))
 }
 
 /// Atomically replaces `<pki>/<name>` with `data`: a fresh temporary file
@@ -4360,7 +4398,9 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             let (client, info) = Box::pin(node_kubeconfig_client(path, &cfg.node_name)).await?;
             (client, info, path.clone(), None)
         }
-        BootstrapSource::Token { .. } | BootstrapSource::Kubeconfig(_) => {
+        BootstrapSource::Token { .. }
+        | BootstrapSource::TokenFile { .. }
+        | BootstrapSource::Kubeconfig(_) => {
             let (client, info, renew_now) = Box::pin(enrolled_client(&cfg, route.as_ref())).await?;
             (client, info, cfg.client_cert_path(), Some(renew_now))
         }
@@ -4499,9 +4539,11 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
 async fn start_api_route(cfg: &AgentConfig) -> Result<Option<server_lb::ApiRoute>, AgentError> {
     let servers = match &cfg.bootstrap {
         BootstrapSource::NodeKubeconfig(_) => return Ok(None),
-        BootstrapSource::Token { server, .. } => core::iter::once(server.clone())
-            .chain(cfg.fallback_servers.iter().cloned())
-            .collect::<Vec<_>>(),
+        BootstrapSource::Token { server, .. } | BootstrapSource::TokenFile { server, .. } => {
+            core::iter::once(server.clone())
+                .chain(cfg.fallback_servers.iter().cloned())
+                .collect::<Vec<_>>()
+        }
         BootstrapSource::Kubeconfig(path) => {
             let path = path.clone();
             let url = blocking(move || {

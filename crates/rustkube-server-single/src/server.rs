@@ -5365,6 +5365,7 @@ where
     let registry = config.registry_config()?;
     let images = Arc::new(
         OciImageService::new(config.data_dir.join("images"), registry)
+            .map(|s| s.with_unpack_options(config.oci_unpack_options()))
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
     );
     // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
@@ -5819,6 +5820,7 @@ where
             let registry = config.registry_config()?;
             let images = Arc::new(
                 OciImageService::new(config.data_dir.join("images"), registry)
+                    .map(|s| s.with_unpack_options(config.oci_unpack_options()))
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
             let volumes = Arc::new(build_rt_volume_manager_synced(

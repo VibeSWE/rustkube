@@ -110,6 +110,9 @@ usage: rustkube migrate preflight [SOURCE] [flags]
   Backups & restore prerequisites (presence/checksums only; NEVER claims restored):
       --backup-snapshot PATH      control-plane backup snapshot (repeatable)
       --pv-backup PV=PATH         separate PV data backup file/dir (repeatable)
+      --node-local-pv-backups     scope partial PV backup blocking to --node-name (and
+                                  unpinned PVs); other nodes' unprovided PVs are reported
+                                  as unverified remote volumes instead of blocking
       --k3s-token-file PATH       K3s server token backup (existence only; unread)
       --k3s-tls-backup PATH       K3s server TLS/PKI backup (existence only; unread)
       --k3s-encryption-config P   K3s encryption config backup (existence only; unread)
@@ -416,6 +419,9 @@ pub struct Options {
     pub backup_snapshots: Vec<PathBuf>,
     /// Separate PV data backup paths keyed by PV name.
     pub pv_backups: BTreeMap<String, PathBuf>,
+    /// Scope partial PV backup coverage blocking to `node_name` (and unpinned PVs),
+    /// reporting unsupplied PVs pinned to other nodes as `unverified`.
+    pub node_local_pv_backups: bool,
     /// Optional K3s token file backup path.
     pub k3s_token_file: Option<PathBuf>,
     /// Optional K3s TLS/PKI backup path.
@@ -513,6 +519,8 @@ pub fn evaluate(opts: &Options) -> Report {
         source: opts.source.as_deref(),
         data_dir: opts.data_dir.as_deref(),
         k3s_storage_root: opts.k3s_storage_root.as_deref(),
+        node_name: opts.node_name.as_deref(),
+        node_local_pv_backups: opts.node_local_pv_backups,
         inv: inv_ref,
         backup_snapshots: &opts.backup_snapshots,
         pv_backups: &opts.pv_backups,
@@ -1224,6 +1232,10 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 reject_inline(flag)?;
                 opts.check_local_host = true;
             }
+            "--node-local-pv-backups" => {
+                reject_inline(flag)?;
+                opts.node_local_pv_backups = true;
+            }
             "--cni-bin-dir" => opts
                 .cni_bin_dirs
                 .push(PathBuf::from(non_empty(flag, take_val(flag)?)?)),
@@ -1285,6 +1297,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         }
     }
     apply_single_flags(&singles, &mut opts)?;
+    if opts.node_local_pv_backups && opts.node_name.is_none() {
+        return Err("--node-local-pv-backups requires --node-name NODE".to_owned());
+    }
     opts.cni_bin_dirs.sort();
     opts.cni_bin_dirs.dedup();
     opts.local_path_roots.sort();

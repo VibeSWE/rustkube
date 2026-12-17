@@ -229,6 +229,7 @@ Options:
   --insecure-registry <HOST:PORT>
                                HTTP only for this loopback registry (localhost, 127.0.0.0/8
                                or [::1], explicit port, repeatable). Defaults to HTTPS.
+  --allow-absolute-oci-tar-paths[=BOOL]  Strip leading `/` on regular/dir OCI tar paths (default: false).
   --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
                                runtime can create device nodes (default:
                                /var/lib/kubelet/device-plugins; empty: no device plugins)
@@ -1148,6 +1149,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--enable-metrics-api" => |c, on| c.enable_metrics_api = on,
         "--no-metrics-api" => |c, on| c.enable_metrics_api = !on,
         "--no-aggregation" => |c, on| c.enable_aggregation = !on,
+        "--allow-absolute-oci-tar-paths" => |c, on| c.allow_absolute_oci_tar_paths = on,
         "--allow-volatile-wal" => |c, on| c.wal.allow_volatile = on,
         "--anonymous-auth" => |c, on| c.anonymous_auth = on,
         "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,

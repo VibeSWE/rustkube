@@ -1914,3 +1914,41 @@ fn repair_retry_after_failed_barrier_syncs_again() {
     verify_export_files(&out, &man).unwrap();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn export_static_skip_handles_vtep_peers_without_skipping_unknown_keys() {
+    for key in [
+        "/registry/masterleases-vtep-peers/192.0.2.1",
+        "/registry/masterleases-vtep-peers/192.0.2.2",
+        "/registry/masterleases-vtep-peers/192.0.2.3",
+    ] {
+        let reason = export_static_skip(key).expect("vtep-peers record must be skipped");
+        assert!(
+            reason.contains("server-private") && reason.contains("VXLAN"),
+            "{key}: {reason}"
+        );
+        let plan_reason =
+            super::super::plan::static_skip(key).expect("plan must skip vtep-peers record");
+        assert!(
+            plan_reason.contains("server-private") && plan_reason.contains("VXLAN"),
+            "{key}: {plan_reason}"
+        );
+    }
+    for key in [
+        "/registry/masterleases-vtep-peers",
+        "/registry/masterleases-vtep-peers-extra/192.0.2.1",
+        "/registry/masterleases-other/192.0.2.1",
+        "/registry/unknown.example.io/items/default/x",
+    ] {
+        assert_eq!(
+            export_static_skip(key),
+            None,
+            "must not skip unknown key {key}"
+        );
+        assert_eq!(
+            super::super::plan::static_skip(key),
+            None,
+            "plan must not skip unknown key {key}"
+        );
+    }
+}

@@ -15,7 +15,7 @@ use rk_cni::{
 };
 use rustkube_oci::{
     AuthStore, ImagePuller, ImageReference, ImageStore, Platform, PullAuthOutcome, PulledImage,
-    RegistryClient, RegistryConfig,
+    RegistryClient, RegistryConfig, UnpackOptions,
 };
 
 use crate::error::{ErrorKind, Result, err};
@@ -1382,6 +1382,14 @@ impl OciImageService {
             store_root,
             pulled: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Configures [`UnpackOptions`] for every layer unpack (including per-pod
+    /// authenticated pulls).
+    #[must_use]
+    pub fn with_unpack_options(mut self, options: UnpackOptions) -> Self {
+        self.puller = self.puller.with_unpack_options(options);
+        self
     }
 
     /// The provenance journal.

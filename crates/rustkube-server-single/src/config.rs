@@ -510,6 +510,11 @@ pub struct ServerConfig {
     /// Loopback registry `host:port` entries pulled over plaintext HTTP
     /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
     pub insecure_registries: Vec<String>,
+    /// Explicitly opt in to stripping leading `/` from regular-file and
+    /// directory tar member paths during OCI layer unpack (strictly rejected
+    /// by default). All traversal, NUL, whiteout, link, confinement, and
+    /// `diff_id` checks remain enforced.
+    pub allow_absolute_oci_tar_paths: bool,
     /// Device-plugin directory (`--device-plugin-dir`; `None`: no device
     /// plugins). The built-in runtime's kubelet serves `kubelet.sock` there
     /// while the runtime can create device nodes (F-300).
@@ -1026,6 +1031,17 @@ impl ServerConfig {
             .map_err(|e| err_config(e.to_string()))
     }
 
+    pub(crate) fn oci_unpack_options(&self) -> rustkube_oci::UnpackOptions {
+        rustkube_oci::UnpackOptions {
+            absolute_path_policy: if self.allow_absolute_oci_tar_paths {
+                rustkube_oci::AbsoluteTarPathPolicy::StripLeadingSlashes
+            } else {
+                rustkube_oci::AbsoluteTarPathPolicy::Reject
+            },
+            ..rustkube_oci::UnpackOptions::default()
+        }
+    }
+
     /// The Node IPAM policy: [`Self::pod_cidr`] in
     /// [`Self::node_cidr_mask_size`] blocks.
     ///
@@ -1178,6 +1194,7 @@ impl ServerConfig {
             cni: CniSettings::default(),
             pod_overlay: Box::default(),
             insecure_registries: Vec::new(),
+            allow_absolute_oci_tar_paths: false,
             device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
             eviction: rk_kubelet::eviction::EvictionConfig::default(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),

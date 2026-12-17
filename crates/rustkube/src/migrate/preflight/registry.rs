@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustkube_oci::{ImageReference, RegistryConfig};
 use rustkube_server_single::redact::{redact_text, redact_value};
@@ -435,27 +435,65 @@ fn probe_loopback_http(authority: &str) -> ProbeResult {
             };
         }
     };
-    let Some(addr) = addrs.into_iter().find(|a| a.ip().is_loopback()) else {
+    probe_loopback_addrs(authority, &addrs, PROBE_TIMEOUT)
+}
+
+fn probe_loopback_addrs(authority: &str, addrs: &[SocketAddr], timeout: Duration) -> ProbeResult {
+    let mut loopback_addrs: Vec<SocketAddr> = Vec::new();
+    for &addr in addrs {
+        if addr.ip().is_loopback() && !loopback_addrs.contains(&addr) {
+            loopback_addrs.push(addr);
+        }
+    }
+    if loopback_addrs.is_empty() {
         return ProbeResult {
             reachable: false,
             http_status: None,
             auth_required: false,
             error: Some("resolved address is not loopback; probe refused".to_owned()),
         };
-    };
-    let mut stream = match TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) {
-        Ok(s) => s,
-        Err(e) => {
-            return ProbeResult {
-                reachable: false,
-                http_status: None,
-                auth_required: false,
-                error: Some(format!("connect failed: {}", redact_text(&e.to_string()))),
-            };
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_err: Option<String> = None;
+    let mut stream = None;
+    for addr in loopback_addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_err.get_or_insert_with(|| "connect failed: timed out".to_owned());
+            break;
         }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(format!(
+                    "connect failed ({addr}): {}",
+                    redact_text(&e.to_string())
+                ));
+            }
+        }
+    }
+    let Some(mut stream) = stream else {
+        return ProbeResult {
+            reachable: false,
+            http_status: None,
+            auth_required: false,
+            error: last_err.or_else(|| Some("connect failed: timed out".to_owned())),
+        };
     };
-    drop(stream.set_read_timeout(Some(PROBE_TIMEOUT)));
-    drop(stream.set_write_timeout(Some(PROBE_TIMEOUT)));
+    let io_remaining = deadline.saturating_duration_since(Instant::now());
+    if io_remaining.is_zero() {
+        return ProbeResult {
+            reachable: false,
+            http_status: None,
+            auth_required: false,
+            error: Some("connect failed: timed out".to_owned()),
+        };
+    }
+    drop(stream.set_read_timeout(Some(io_remaining)));
+    drop(stream.set_write_timeout(Some(io_remaining)));
     let req = format!(
         "GET /v2/ HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nUser-Agent: rustkube-preflight\r\n\r\n"
     );
@@ -787,4 +825,87 @@ fn unquote_yaml(s: &str) -> &str {
         .and_then(|r| r.strip_suffix('"'))
         .or_else(|| s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
         .unwrap_or(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+
+    fn spawn_once_http(status_line: &'static str) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let resp = format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = sock.write_all(resp.as_bytes());
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn probe_loopback_addrs_falls_back_from_refused_ipv6_or_ipv4_to_200_ok() {
+        let (ok_addr, handle) = spawn_once_http("HTTP/1.1 200 OK");
+        // Prefer an unused [::1] port so the exact ::1-refused -> 127.0.0.1-200 path is exercised
+        // when IPv6 loopback is available; fall back to an unused 127.0.0.1 port otherwise.
+        let refused_addr = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+            .or_else(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        // Also include a non-loopback TEST-NET-1 address to prove it is strictly skipped.
+        let non_loopback = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 99), ok_addr.port()));
+        let addrs = [non_loopback, refused_addr, ok_addr];
+
+        let res = probe_loopback_addrs(
+            &format!("localhost:{}", ok_addr.port()),
+            &addrs,
+            Duration::from_secs(2),
+        );
+        assert!(res.reachable, "{res:?}");
+        assert_eq!(res.http_status, Some(200));
+        assert!(!res.auth_required);
+        assert!(res.error.is_none());
+
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("GET /v2/ HTTP/1.1\r\n"), "{req:?}");
+        assert!(
+            !req.to_ascii_lowercase().contains("authorization:"),
+            "probe must never send credentials: {req:?}"
+        );
+    }
+
+    #[test]
+    fn probe_loopback_addrs_refuses_only_non_loopback_and_does_not_follow_redirects() {
+        let only_remote = [SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 5000))];
+        let res = probe_loopback_addrs("localhost:5000", &only_remote, Duration::from_secs(1));
+        assert!(!res.reachable);
+        assert!(
+            res.error.as_deref().unwrap_or("").contains("not loopback"),
+            "{res:?}"
+        );
+
+        let (redir_addr, handle) = spawn_once_http("HTTP/1.1 302 Found");
+        let res = probe_loopback_addrs(
+            &format!("127.0.0.1:{}", redir_addr.port()),
+            &[redir_addr],
+            Duration::from_secs(1),
+        );
+        let _ = handle.join();
+        assert!(!res.reachable);
+        assert_eq!(res.http_status, Some(302));
+    }
+
+    #[test]
+    fn probe_loopback_http_succeeds_against_ipv4_localhost_server() {
+        let (ok_addr, handle) = spawn_once_http("HTTP/1.1 200 OK");
+        let authority = format!("localhost:{}", ok_addr.port());
+        let res = probe_loopback_http(&authority);
+        let _ = handle.join();
+        assert!(res.reachable, "{authority}: {res:?}");
+        assert_eq!(res.http_status, Some(200));
+    }
 }
