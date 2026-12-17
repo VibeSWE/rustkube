@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rk_store_api::Revision;
+use rk_mvcc_cacher::{CommittedBatchOp, CommittedEntry, CommittedPut};
+use rk_store_api::{Revision, TxnReturnFlags};
 
 use crate::checkpoint::Checkpoint;
 use crate::codec::{BatchMutation, EntryKind};
@@ -32,6 +33,144 @@ struct KeyLease {
     mod_rev: Revision,
     ttl_secs: u32,
     deadline_ms: u64,
+}
+
+/// Compact TTL side-effect extracted when moving an [`EntryKind`] into a
+/// `CommittedEntry`, so non-TTL writes move `Bytes` keys and values without
+/// cloning or retaining the value buffer.
+#[derive(Debug)]
+pub(crate) enum TtlUpdate {
+    /// No TTL mutation required (empty index and no positive lease TTL).
+    None,
+    /// Single `Put` updating or detaching a TTL on `key`.
+    Put {
+        key: Bytes,
+        mod_rev: Revision,
+        ttl_secs: Option<u32>,
+    },
+    /// Single `Delete` detaching any TTL on `key`.
+    Delete(Bytes),
+    /// Multi-key batch TTL updates.
+    Batch(Vec<TtlBatchOp>),
+}
+
+/// One TTL side-effect inside [`TtlUpdate::Batch`].
+#[derive(Debug)]
+pub(crate) enum TtlBatchOp {
+    Put {
+        key: Bytes,
+        mod_rev: Revision,
+        ttl_secs: Option<u32>,
+    },
+    Delete(Bytes),
+}
+
+/// Moves a store mutation [`EntryKind`] into a [`CommittedEntry`] plus its
+/// minimal [`TtlUpdate`] side-effect without cloning `Bytes` values (and
+/// without cloning `Bytes` keys when `!track_ttl` and the entry sets no TTL).
+/// Returns `Err(kind)` unchanged for `Noop` and `Compact`.
+pub(crate) fn into_committed_entry(
+    kind: EntryKind,
+    flags: TxnReturnFlags,
+    track_ttl: bool,
+) -> core::result::Result<(CommittedEntry, TtlUpdate, bool), EntryKind> {
+    match kind {
+        EntryKind::Put(p) => {
+            let sets_ttl = p.lease_ttl_secs.is_some_and(|t| t > 0);
+            let ttl_upd = if track_ttl || sets_ttl {
+                TtlUpdate::Put {
+                    key: p.key.clone(),
+                    mod_rev: p.mod_rev,
+                    ttl_secs: p.lease_ttl_secs,
+                }
+            } else {
+                TtlUpdate::None
+            };
+            Ok((
+                CommittedEntry::Put {
+                    put: CommittedPut {
+                        key: p.key,
+                        value: p.value,
+                        create_rev: p.create_rev,
+                        mod_rev: p.mod_rev,
+                        version: p.version,
+                    },
+                    flags,
+                },
+                ttl_upd,
+                sets_ttl,
+            ))
+        }
+        EntryKind::Delete { key, mod_rev } => {
+            let ttl_upd = if track_ttl {
+                TtlUpdate::Delete(key.clone())
+            } else {
+                TtlUpdate::None
+            };
+            Ok((
+                CommittedEntry::Delete {
+                    key,
+                    mod_rev,
+                    flags,
+                },
+                ttl_upd,
+                false,
+            ))
+        }
+        EntryKind::Batch { rev, ops } => {
+            let any_ttl = ops.iter().any(
+                |op| matches!(op, BatchMutation::Put(p) if p.lease_ttl_secs.is_some_and(|t| t > 0)),
+            );
+            let need_ttl = track_ttl || any_ttl;
+            let mut ttl_ops = if need_ttl {
+                Vec::with_capacity(ops.len())
+            } else {
+                Vec::new()
+            };
+            let mut committed_ops = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op {
+                    BatchMutation::Put(p) => {
+                        if need_ttl {
+                            ttl_ops.push(TtlBatchOp::Put {
+                                key: p.key.clone(),
+                                mod_rev: p.mod_rev,
+                                ttl_secs: p.lease_ttl_secs,
+                            });
+                        }
+                        committed_ops.push(CommittedBatchOp::Put(CommittedPut {
+                            key: p.key,
+                            value: p.value,
+                            create_rev: p.create_rev,
+                            mod_rev: p.mod_rev,
+                            version: p.version,
+                        }));
+                    }
+                    BatchMutation::Delete { key } => {
+                        if need_ttl {
+                            ttl_ops.push(TtlBatchOp::Delete(key.clone()));
+                        }
+                        committed_ops.push(CommittedBatchOp::Delete { key });
+                    }
+                }
+            }
+            let ttl_upd = if need_ttl {
+                TtlUpdate::Batch(ttl_ops)
+            } else {
+                TtlUpdate::None
+            };
+            Ok((
+                CommittedEntry::Batch {
+                    rev,
+                    ops: committed_ops,
+                    flags,
+                },
+                ttl_upd,
+                any_ttl,
+            ))
+        }
+        other @ (EntryKind::Noop | EntryKind::Compact { .. }) => Err(other),
+    }
 }
 
 /// Deadline-ordered index of live keys carrying a storage TTL.
@@ -52,6 +191,13 @@ impl TtlIndex {
     pub(crate) fn clear(&mut self) {
         self.by_key.clear();
         self.by_deadline.clear();
+    }
+
+    /// `true` when no live keys currently carry a TTL.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
     }
 
     /// Number of live keys currently carrying a TTL.
@@ -93,6 +239,31 @@ impl TtlIndex {
     pub(crate) fn on_delete(&mut self, key: &[u8]) {
         if let Some((k, old)) = self.by_key.remove_entry(key) {
             self.by_deadline.remove(&(old.deadline_ms, k));
+        }
+    }
+
+    /// Applies a pre-extracted [`TtlUpdate`] at `now_ms`.
+    pub(crate) fn apply_update(&mut self, update: TtlUpdate, now_ms: u64) {
+        match update {
+            TtlUpdate::None => {}
+            TtlUpdate::Put {
+                key,
+                mod_rev,
+                ttl_secs,
+            } => self.on_put(&key, mod_rev, ttl_secs, now_ms),
+            TtlUpdate::Delete(key) => self.on_delete(key.as_ref()),
+            TtlUpdate::Batch(ops) => {
+                for op in ops {
+                    match op {
+                        TtlBatchOp::Put {
+                            key,
+                            mod_rev,
+                            ttl_secs,
+                        } => self.on_put(&key, mod_rev, ttl_secs, now_ms),
+                        TtlBatchOp::Delete(key) => self.on_delete(key.as_ref()),
+                    }
+                }
+            }
         }
     }
 

@@ -548,16 +548,25 @@ impl ValueVisitor for PbSizer {
         self.len = outer + bytes_field_len(self.tag, inner);
     }
     fn map<T: Value + Default>(&mut self, v: &BTreeMap<String, T>) {
+        let tag = self.tag;
+        let desc = self.desc;
+        let mut total = self.len;
+        let mut err = self.err.take();
         for (k, item) in v {
-            let tag = self.tag;
-            let outer = self.len;
-            self.len = bytes_field_len(1, k.len());
-            self.tag = 2;
-            item.accept(self);
-            let inner = self.len;
-            self.tag = tag;
-            self.len = outer + bytes_field_len(tag, inner);
+            let mut entry = PbSizer {
+                len: bytes_field_len(1, k.len()),
+                tag: 2,
+                desc,
+                err: None,
+            };
+            item.accept(&mut entry);
+            if err.is_none() {
+                err = entry.err;
+            }
+            total += bytes_field_len(tag, entry.len);
         }
+        self.len = total;
+        self.err = err;
     }
 }
 

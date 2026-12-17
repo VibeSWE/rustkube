@@ -116,7 +116,17 @@ impl DeviceManager {
             }
             let resp = ContainerAllocateResponse::decode(&e.resp)
                 .map_err(|why| format!("checkpointed allocation of {res}: {why}"))?;
-            self.add_response(&res, resp, &mut out)?;
+            let warn_cdi =
+                !resp.cdi_devices.is_empty() && self.lock().cdi_warned.insert(res.clone());
+            // Offload blocking `std::fs::metadata` and `std::fs::canonicalize`
+            // calls inside `merge_allocate_response` off Tokio worker threads.
+            let res_name = res.clone();
+            out = tokio::task::spawn_blocking(move || {
+                merge_allocate_response(&res_name, resp, warn_cdi, &mut out)?;
+                Ok::<_, String>(out)
+            })
+            .await
+            .map_err(|e| format!("device plugin options task failed for {res}: {e}"))??;
         }
         if out.devices.len() > MAX_DEVICES_PER_CONTAINER {
             return Err(format!(
@@ -128,85 +138,97 @@ impl DeviceManager {
         Ok(out)
     }
 
+    #[cfg(test)]
     fn add_response(
         &self,
         res: &str,
         resp: ContainerAllocateResponse,
         out: &mut DeviceRunOptions,
     ) -> std::result::Result<(), String> {
-        let bad = |what: &str, why: &str| format!("device plugin for {res}: {what}: {why}");
-        if resp.devices.is_empty() && !resp.cdi_devices.is_empty() {
+        let warn_cdi =
+            !resp.cdi_devices.is_empty() && self.lock().cdi_warned.insert(res.to_owned());
+        merge_allocate_response(res, resp, warn_cdi, out)
+    }
+}
+
+fn merge_allocate_response(
+    res: &str,
+    resp: ContainerAllocateResponse,
+    warn_cdi: bool,
+    out: &mut DeviceRunOptions,
+) -> std::result::Result<(), String> {
+    let bad = |what: &str, why: &str| format!("device plugin for {res}: {what}: {why}");
+    if resp.devices.is_empty() && !resp.cdi_devices.is_empty() {
+        return Err(bad(
+            "CDI-only response",
+            "CDI devices are not supported, the plugin must return DeviceSpecs",
+        ));
+    }
+    if warn_cdi {
+        let names: Vec<&str> = resp.cdi_devices.iter().map(|d| d.name.as_str()).collect();
+        out.warnings.push(format!(
+            "device plugin for {res}: CDI devices ({}) ignored, using its DeviceSpecs",
+            names.join(", ")
+        ));
+    }
+    let mut nodes: Vec<u64> = Vec::new();
+    for d in resp.devices {
+        check_container_path(&d.container_path).map_err(|w| bad(&d.container_path, w))?;
+        check_host_path(&d.host_path).map_err(|w| bad(&d.host_path, w))?;
+        if d.permissions.is_empty() || !d.permissions.chars().all(|c| "rwm".contains(c)) {
             return Err(bad(
-                "CDI-only response",
-                "CDI devices are not supported, the plugin must return DeviceSpecs",
+                &d.permissions,
+                "permissions must be a non-empty subset of rwm",
             ));
         }
-        if !resp.cdi_devices.is_empty() && self.lock().cdi_warned.insert(res.to_owned()) {
-            let names: Vec<&str> = resp.cdi_devices.iter().map(|d| d.name.as_str()).collect();
-            out.warnings.push(format!(
-                "device plugin for {res}: CDI devices ({}) ignored, using its DeviceSpecs",
-                names.join(", ")
-            ));
+        if let Some(rdev) = device_node(&d.host_path) {
+            nodes.push(rdev);
         }
-        let mut nodes: Vec<u64> = Vec::new();
-        for d in resp.devices {
-            check_container_path(&d.container_path).map_err(|w| bad(&d.container_path, w))?;
-            check_host_path(&d.host_path).map_err(|w| bad(&d.host_path, w))?;
-            if d.permissions.is_empty() || !d.permissions.chars().all(|c| "rwm".contains(c)) {
-                return Err(bad(
-                    &d.permissions,
-                    "permissions must be a non-empty subset of rwm",
-                ));
-            }
-            if let Some(rdev) = device_node(&d.host_path) {
-                nodes.push(rdev);
-            }
-            push_device(
+        push_device(
+            &mut out.devices,
+            DeviceMapping {
+                host_path: d.host_path,
+                container_path: d.container_path,
+                permissions: d.permissions,
+            },
+        )
+        .map_err(|w| bad("devices", &w))?;
+    }
+    for m in resp.mounts {
+        check_container_path(&m.container_path).map_err(|w| bad(&m.container_path, w))?;
+        check_host_path(&m.host_path).map_err(|w| bad(&m.host_path, w))?;
+        let resolved = std::fs::canonicalize(&m.host_path).ok();
+        let own_node = resolved
+            .as_ref()
+            .and_then(|p| device_node(&p.to_string_lossy()))
+            .is_some_and(|rdev| nodes.contains(&rdev));
+        match resolved {
+            Some(p) if own_node => push_device(
                 &mut out.devices,
                 DeviceMapping {
-                    host_path: d.host_path,
-                    container_path: d.container_path,
-                    permissions: d.permissions,
+                    host_path: p.to_string_lossy().into_owned(),
+                    container_path: m.container_path,
+                    permissions: "r".to_owned(),
                 },
             )
-            .map_err(|w| bad("devices", &w))?;
+            .map_err(|w| bad("mounts", &w))?,
+            _ => out.mounts.push(PluginMount {
+                host_path: m.host_path,
+                container_path: m.container_path,
+                read_only: m.read_only,
+            }),
         }
-        for m in resp.mounts {
-            check_container_path(&m.container_path).map_err(|w| bad(&m.container_path, w))?;
-            check_host_path(&m.host_path).map_err(|w| bad(&m.host_path, w))?;
-            let resolved = std::fs::canonicalize(&m.host_path).ok();
-            let own_node = resolved
-                .as_ref()
-                .and_then(|p| device_node(&p.to_string_lossy()))
-                .is_some_and(|rdev| nodes.contains(&rdev));
-            match resolved {
-                Some(p) if own_node => push_device(
-                    &mut out.devices,
-                    DeviceMapping {
-                        host_path: p.to_string_lossy().into_owned(),
-                        container_path: m.container_path,
-                        permissions: "r".to_owned(),
-                    },
-                )
-                .map_err(|w| bad("mounts", &w))?,
-                _ => out.mounts.push(PluginMount {
-                    host_path: m.host_path,
-                    container_path: m.container_path,
-                    read_only: m.read_only,
-                }),
-            }
-        }
-        for (k, v) in &resp.envs {
-            if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
-                return Err(bad(
-                    k,
-                    "env names must be non-empty without '=' or NUL, values without NUL",
-                ));
-            }
-        }
-        out.envs.extend(resp.envs);
-        Ok(())
     }
+    for (k, v) in &resp.envs {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            return Err(bad(
+                k,
+                "env names must be non-empty without '=' or NUL, values without NUL",
+            ));
+        }
+    }
+    out.envs.extend(resp.envs);
+    Ok(())
 }
 
 /// Upstream env order: the device plugins' envs first, the container's
@@ -278,6 +300,23 @@ pub fn with_plugin_mounts(plugin: &[PluginMount], volumes: Vec<Mount>) -> Result
         .collect::<Result<_>>()?;
     out.extend(volumes);
     Ok(out)
+}
+
+/// Async wrapper over [`with_plugin_mounts`] that offloads blocking `open(O_PATH)`
+/// calls via [`tokio::task::spawn_blocking`] (fast-pathing when `plugin` is empty).
+///
+/// # Errors
+/// As [`with_plugin_mounts`].
+pub async fn with_plugin_mounts_async(
+    plugin: Vec<PluginMount>,
+    volumes: Vec<Mount>,
+) -> Result<Vec<Mount>> {
+    if plugin.is_empty() {
+        return Ok(volumes);
+    }
+    tokio::task::spawn_blocking(move || with_plugin_mounts(&plugin, volumes))
+        .await
+        .map_err(|e| err(ErrorKind::Config, format!("device plugin mount task: {e}")))?
 }
 
 /// `rdev` of the char / block node at `path` (symlinks followed).

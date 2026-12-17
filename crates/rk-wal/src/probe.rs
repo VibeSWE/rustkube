@@ -213,6 +213,7 @@ fn probe_one(
         return ProbeOutcome::WriteRejected(-1);
     }
     let mut samples = Vec::with_capacity(usize::try_from(cfg.iterations).unwrap_or(0));
+    // PERF-ALLOW(durable-write-in-loop): startup sync-mode latency probe intentionally times individual durable writes.
     for i in 0..total {
         let seq = u64::from(i) + 1;
         let Some(n) = encode_frame(buf.as_mut_slice(), epoch, seq, 1, 1, batch.as_bytes()) else {
