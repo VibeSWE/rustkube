@@ -357,8 +357,12 @@ mod tests {
         let run = |seed| {
             let d = dev(seed, FaultPlan::none().rate(Fault::TornWrite, 1, 1));
             for i in 0..8 {
-                d.write(i % 2, (i * 512) % 3072, &[i as u8 + 1; 700])
-                    .unwrap();
+                d.write(
+                    i % 2,
+                    (i * 512) % 3072,
+                    &[u8::try_from(i).unwrap_or(0) + 1; 700],
+                )
+                .unwrap();
             }
             d.crash();
             d.digest()

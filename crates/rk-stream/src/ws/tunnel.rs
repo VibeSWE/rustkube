@@ -272,7 +272,10 @@ mod tests {
         let mut peer = WsCodec::new(Role::Client, 1024);
         let mut flood = BytesMut::new();
         for i in 0..2_000u32 {
-            peer.encode(&Message::Ping(Bytes::from(vec![i as u8; 100])), &mut flood);
+            peer.encode(
+                &Message::Ping(Bytes::from(vec![u8::try_from(i & 0xff).unwrap_or(0); 100])),
+                &mut flood,
+            );
         }
         peer.encode(&Message::Binary(Bytes::from_static(b"data")), &mut flood);
         let writer = tokio::spawn(async move {

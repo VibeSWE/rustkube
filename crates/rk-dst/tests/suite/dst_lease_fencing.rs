@@ -23,6 +23,7 @@
 //! leadership changes, gate step-downs, stale-write fencing, ambiguous-write
 //! resolution and dangerous NTP jumps all actually happened.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::panic, clippy::too_many_lines)]
 
 use std::cell::{Cell, RefCell};

@@ -5,6 +5,7 @@
 //! under arbitrary chunk splits, field-validation diagnostics, and
 //! Table / PartialObjectMetadata projections.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

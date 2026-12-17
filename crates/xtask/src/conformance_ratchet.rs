@@ -1046,6 +1046,7 @@ impl JunitXmlState {
             .map_or(0, |secs| {
                 #[allow(
                     clippy::cast_sign_loss,
+                    clippy::cast_possible_truncation,
                     reason = "filtered finite and >= 0.0 immediately above"
                 )]
                 let ms = (secs * 1000.0).round() as u64;
@@ -3010,8 +3011,8 @@ fn split_utc_components(unix_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let mut y = i64::try_from(yoe).unwrap_or(0) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
     if m <= 2 {
         y += 1;
     }

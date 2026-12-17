@@ -1,0 +1,50 @@
+# Supply-chain policy for `cargo deny check licenses bans sources`
+# (wired in `.github/workflows/supply-chain.yml`; advisories are scanned by `cargo-audit`).
+# Keep this file aligned with `Cargo.toml` (`[workspace.package] license = "Apache-2.0"`).
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = false
+no-default-features = false
+# Keep dev-dependencies in the graph so license and source checks cover the full lockfile.
+exclude-dev = false
+
+[licenses]
+# Default in cargo-deny v0.16+: any license expression not satisfied by `allow` is denied.
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0", # webpki-roots
+    "ISC",                 # ring, rustls-webpki, untrusted
+    "MIT",
+    "Unicode-3.0",         # unicode-ident
+    "Unlicense",
+    "Zlib",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+# Shipped `rustkube` + `rustkube-server-single` normal deps have only `syn` (2/3, proc-macro)
+# duplicated on Linux; the remaining ~16 workspace duplicates come from quarantined spikes
+# (`rk-raft-spike`, `rk-apigen-spike`), `rk-etcd-shim`, `rustkube-cri-client`, and dev-deps.
+# Warn until those are excluded or skipped so CI still surfaces regressions visibly.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

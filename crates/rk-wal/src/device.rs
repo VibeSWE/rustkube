@@ -657,6 +657,7 @@ fn rename_noreplace(dir: BorrowedFd<'_>, slot: u32) -> Result<()> {
                 Err(Errno::NOENT)
             ) =>
         {
+            // PERF-ALLOW(unfsynced-dir-rename): create_segments_atomically batches renames; the caller fsyncs the directory once after the batch.
             rustix::fs::renameat(dir, tmp.as_cstr(), dir, name.as_cstr())?;
             Ok(())
         }

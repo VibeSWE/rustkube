@@ -355,9 +355,9 @@ fn foreign_well_known(kind: Kind) -> WireError {
 trait DynJsonMsg {
     fn msg_id(&self) -> MsgId;
     fn msg_schema(&self) -> Option<Schema>;
-    fn field_count(&self) -> u8;
     fn visit_read(&self, idx: u8, op: &mut JsonReadOp<'_, '_>);
     fn visit_all_read(&self, op: &mut JsonReadOp<'_, '_>);
+    fn is_zero(&self) -> bool;
     fn visit_write(&mut self, idx: u8, op: &mut JsonWriteOp<'_, '_, '_>);
     fn decode_union_top(
         &mut self,
@@ -372,7 +372,6 @@ enum JsonReadOp<'w, 'o> {
     Field(FieldWriter<'w, 'o>),
     Direct(&'w mut JsonWriter<'o>),
     UnionPresent(&'w mut bool),
-    Zero(&'w mut bool),
 }
 
 impl FieldVisitor for JsonReadOp<'_, '_> {
@@ -384,13 +383,6 @@ impl FieldVisitor for JsonReadOp<'_, '_> {
                 let mut probe = UnionFieldPresent(**present);
                 value.accept(&mut probe);
                 **present = probe.0;
-            }
-            Self::Zero(zero) => {
-                if **zero {
-                    let mut z = ZeroCheck { zero: true };
-                    value.accept(&mut z);
-                    **zero = z.zero;
-                }
             }
         }
     }
@@ -426,17 +418,25 @@ impl<M: Message> DynJsonMsg for M {
         M::schema()
     }
 
-    #[inline]
-    fn field_count(&self) -> u8 {
-        M::FIELD_COUNT
-    }
-
     fn visit_read(&self, idx: u8, op: &mut JsonReadOp<'_, '_>) {
         self.visit_field(idx, op);
     }
 
     fn visit_all_read(&self, op: &mut JsonReadOp<'_, '_>) {
         self.visit_fields(op);
+    }
+
+    fn is_zero(&self) -> bool {
+        let mut check = ZeroCheck { zero: true };
+        let mut idx = 0;
+        while idx < M::FIELD_COUNT {
+            self.visit_field(idx, &mut check);
+            if !check.zero {
+                return false;
+            }
+            idx += 1;
+        }
+        true
     }
 
     fn visit_write(&mut self, idx: u8, op: &mut JsonWriteOp<'_, '_, '_>) {
@@ -723,15 +723,15 @@ impl ValueVisitor for Emptiness {
 
 /// Go `reflect.Value.IsZero` over a message.
 fn is_zero_dyn(m: &dyn DynJsonMsg) -> bool {
-    let mut zero = true;
-    let count = m.field_count();
-    for idx in 0..count {
-        m.visit_read(idx, &mut JsonReadOp::Zero(&mut zero));
-        if !zero {
-            break;
+    m.is_zero()
+}
+
+impl FieldVisitor for ZeroCheck {
+    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
+        if self.zero {
+            value.accept(self);
         }
     }
-    zero
 }
 
 struct ZeroCheck {

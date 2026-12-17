@@ -647,7 +647,10 @@ fn duration_from_tokens(limit: f64, tokens: f64) -> i64 {
     if nanos > i64::MAX as f64 {
         i64::MAX
     } else {
-        nanos as i64
+        #[allow(clippy::cast_possible_truncation)] // `nanos <= i64::MAX as f64` checked above.
+        {
+            nanos as i64
+        }
     }
 }
 

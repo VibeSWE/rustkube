@@ -39,7 +39,7 @@ impl DstRng {
 
     /// Uniform index in `0..len` (`len > 0`).
     pub fn gen_index(&mut self, len: usize) -> usize {
-        self.gen_range(0..len as u64) as usize
+        usize::try_from(self.gen_range(0..len as u64)).unwrap_or(0)
     }
 
     /// Fair coin.

@@ -657,12 +657,16 @@ pub const fn build_runtime_default_seccomp_bpf() -> [SockFilter; RUNTIME_DEFAULT
         // `N + 1 <= u8::MAX` (const-asserted), so `N - i` always fits in `u8`.
         #[allow(clippy::cast_possible_truncation)]
         let jt = (N - i) as u8;
-        prog[H + i] = SockFilter {
-            code: BPF_JMP_JEQ_K,
-            jt,
-            jf: 0,
-            k: RUNTIME_DEFAULT_DENIED_SYSCALLS[i],
-        };
+        // BCE: `const` seccomp builder; `i < N` and `prog.len() == H + N + 2`, so OOB is a compile error.
+        #[allow(clippy::indexing_slicing)]
+        {
+            prog[H + i] = SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt,
+                jf: 0,
+                k: RUNTIME_DEFAULT_DENIED_SYSCALLS[i],
+            };
+        }
         i += 1;
     }
     // [H + N]: default allow

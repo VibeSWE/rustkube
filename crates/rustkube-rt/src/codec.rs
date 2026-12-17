@@ -304,7 +304,11 @@ pub fn crc32(data: &[u8]) -> u32 {
                 };
                 k += 1;
             }
-            t[i] = c;
+            // BCE: `const` table builder with `i < 256 == t.len()`; OOB is a compile error.
+            #[allow(clippy::indexing_slicing)]
+            {
+                t[i] = c;
+            }
             i += 1;
         }
         t

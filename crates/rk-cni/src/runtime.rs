@@ -1082,7 +1082,14 @@ impl CniRuntime {
         let mut first_err: Option<CniError> = None;
 
         // Strict reverse order: max_idx down to 0!
-        for (idx, plugin) in config.plugins[..=max_idx].iter().enumerate().rev() {
+        for (idx, plugin) in config
+            .plugins
+            .get(..=max_idx)
+            .unwrap_or(&config.plugins)
+            .iter()
+            .enumerate()
+            .rev()
+        {
             if can_skip_portmap_del(idx, plugin, attachment, skipped_plugins) {
                 if failpoint == FailPoint::AfterPluginDel(idx) {
                     return Err(CniError::new(CniErrorKind::SimulatedCrash {

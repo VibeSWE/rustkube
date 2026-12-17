@@ -1,6 +1,7 @@
 //! Exit criterion 3: every unrecognized or damaged value, and every KMS failure,
 //! fails closed with a typed error — never ciphertext as plaintext, never identity.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -22,6 +22,7 @@
 //! value holding its zero value (`Some(Time::ZERO)`) decodes as `None` from
 //! JSON (`null`).
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(dead_code, unreachable_pub)]
 
 use std::collections::BTreeMap;

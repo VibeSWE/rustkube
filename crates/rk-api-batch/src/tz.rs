@@ -613,7 +613,10 @@ mod tests {
         };
         // Empty 32-bit body, then the 64-bit one.
         let mut out = head(0, 0);
-        out.extend(head(transitions.len() as u32, types.len() as u32));
+        out.extend(head(
+            u32::try_from(transitions.len()).unwrap(),
+            u32::try_from(types.len()).unwrap(),
+        ));
         for (when, _) in transitions {
             out.extend_from_slice(&when.to_be_bytes());
         }

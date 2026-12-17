@@ -86,6 +86,7 @@
 //! | unprivileged suite / E2E suite | 529 ms / 4082 ms |
 
 #![warn(missing_docs)]
+#![deny(clippy::indexing_slicing)]
 // Every non-test integer cast must be lossless or explicitly justified (`TryFrom`,
 // checked math, or a targeted `#[allow]` stating the invariant).
 #![cfg_attr(

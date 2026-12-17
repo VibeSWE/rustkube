@@ -7,6 +7,7 @@
 //! `RK_REQUIRE_BTRFS_QUOTA=1` likewise for qgroups), so gated runs can never
 //! be vacuous.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;

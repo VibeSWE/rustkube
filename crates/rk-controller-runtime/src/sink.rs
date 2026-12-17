@@ -683,6 +683,7 @@ pub struct RecordedWrite {
     /// Caller identity from [`RequestContext`].
     pub identity: Identity,
     /// Active [`FencingToken`] if the sink was gated by a [`LeaseTerm`].
+    // PERF-ALLOW(secret-derive-debug): FencingToken holds lease holder/UID/epoch metadata, not credential material.
     pub fencing_token: Option<FencingToken>,
     /// Recorded mutation details.
     pub op: DryRunOp,

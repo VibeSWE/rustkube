@@ -25,6 +25,7 @@
 //! `hyper` 1.x and the messages use the hand-rolled [`proto`] codec.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 #![cfg_attr(
     not(test),

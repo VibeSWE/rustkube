@@ -11,6 +11,7 @@
 //! concurrently running test) cannot pollute measurements. `rk-wal` has no background worker
 //! thread, so measuring allocations on the calling thread covers the full API.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

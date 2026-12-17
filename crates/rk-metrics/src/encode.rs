@@ -29,7 +29,8 @@ const MIN_BUFFER_CAPACITY: usize = 64;
 ///
 /// Lets the integer formatter consume two decimal digits per divide/remainder.
 // BCE: `const` table init with `value < 100` and fixed `[u8; 200]` bounds.
-#[allow(clippy::indexing_slicing)]
+// BCE: compile-time table init (`value < 100`, so `value * 2 + 1 < 200 == pairs.len()`).
+#[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
 const DIGIT_PAIRS: [u8; 200] = {
     let mut pairs = [0u8; 200];
     let mut value = 0usize;
@@ -749,10 +750,10 @@ fn fmt_u64(mut v: u64, digits: &mut [u8; 20]) -> usize {
     if v < 10 {
         pos -= 1;
         if let Some(slot) = digits.get_mut(pos) {
-            *slot = b'0' + (v as u8);
+            *slot = b'0' + u8::try_from(v).unwrap_or(0);
         }
     } else {
-        let pair = v as usize * 2;
+        let pair = usize::try_from(v).unwrap_or(0) * 2;
         pos -= 2;
         if let (Some(dst), Some(src)) = (
             digits.get_mut(pos..pos + 2),

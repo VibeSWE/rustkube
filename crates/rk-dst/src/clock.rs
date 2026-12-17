@@ -44,7 +44,8 @@ impl SimClock {
         self.state.mono_ns.fetch_add(ns, Ordering::SeqCst);
         let drift = self.state.drift_ppm.load(Ordering::SeqCst);
         if drift != 0 {
-            let extra = (i128::from(ns) * i128::from(drift) / 1_000_000) as i64;
+            let raw = i128::from(ns) * i128::from(drift) / 1_000_000;
+            let extra = i64::try_from(raw).unwrap_or(if raw < 0 { i64::MIN } else { i64::MAX });
             self.state.wall_offset_ns.fetch_add(extra, Ordering::SeqCst);
         }
     }

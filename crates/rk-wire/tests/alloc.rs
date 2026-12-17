@@ -13,6 +13,7 @@
 //!    incremental decoders consuming a warmed stream.
 //! 5. Streaming `PartialObjectMetadata(List)` projections.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

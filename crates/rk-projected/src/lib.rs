@@ -20,6 +20,7 @@
 //! this crate is `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 #![cfg_attr(
     not(test),

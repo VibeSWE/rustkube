@@ -422,6 +422,7 @@ pub fn legacy_last_used_due(last_used: &str, now: std::time::SystemTime) -> Opti
 #[derive(Clone, Debug, Default)]
 pub struct BoundObjects {
     records: Vec<(BoundObjectKind, String, String, BoundObjectRecord)>,
+    // PERF-ALLOW(secret-derive-debug): LegacySecretUse stores only Secret namespace/name/UID/label, not secret data.
     legacy_secret: Option<LegacySecretUse>,
 }
 

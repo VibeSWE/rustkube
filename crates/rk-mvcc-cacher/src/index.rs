@@ -185,7 +185,7 @@ impl SecondaryIndex {
         if name.is_empty() || name.contains('/') {
             return None;
         }
-        Some((gvk as u16, ns, name))
+        Some((u16::try_from(gvk).ok()?, ns, name))
     }
 
     pub(crate) fn rows(&self) -> usize {
@@ -319,8 +319,13 @@ impl SecondaryIndex {
             .enumerate()
             .find(|(_, s)| s.prefix.as_ref() == resource_prefix)?;
         let mut rows = Vec::new();
-        self.table
-            .select_into(&self.syms, Some(gvk as u16), namespace, sel, &mut rows);
+        self.table.select_into(
+            &self.syms,
+            u16::try_from(gvk).ok(),
+            namespace,
+            sel,
+            &mut rows,
+        );
         let mut out = Vec::with_capacity(rows.len());
         let mut key = Vec::new();
         let all_rows = self.table.rows();

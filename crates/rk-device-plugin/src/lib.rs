@@ -18,6 +18,7 @@
 //! build on this crate in later F-300 slices.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
 pub mod api;

@@ -48,6 +48,7 @@
 //! numbers are recorded there next to the E2E that measures them.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 // Every non-test integer cast must be lossless or explicitly justified (`TryFrom`,
 // checked math, or a targeted `#[allow]` stating the invariant).
 #![cfg_attr(

@@ -136,20 +136,22 @@ const fn fs_group_file_mask(opts: &FsGroupOptions) -> u32 {
 #[must_use]
 pub fn is_generation_name(name: &str) -> bool {
     let b = name.as_bytes();
-    if b.len() < 23 || b.len() > 32 || !b.starts_with(b"..") || b[21] != b'.' {
+    if b.len() < 23 || b.len() > 32 || !b.starts_with(b"..") || b.get(21) != Some(&b'.') {
         return false;
     }
-    let digits = |r: core::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    let digits =
+        |r: core::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    let is_sep = |i: usize| b.get(i) == Some(&b'_');
     digits(2..6)
-        && b[6] == b'_'
+        && is_sep(6)
         && digits(7..9)
-        && b[9] == b'_'
+        && is_sep(9)
         && digits(10..12)
-        && b[12] == b'_'
+        && is_sep(12)
         && digits(13..15)
-        && b[15] == b'_'
+        && is_sep(15)
         && digits(16..18)
-        && b[18] == b'_'
+        && is_sep(18)
         && digits(19..21)
         && digits(22..b.len())
 }

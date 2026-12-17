@@ -27,6 +27,7 @@
 //!   generic netlink), byte-for-byte the requests `iproute2` sends.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 #![cfg_attr(
     not(test),

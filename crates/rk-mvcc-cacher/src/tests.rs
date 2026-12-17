@@ -1,5 +1,6 @@
 //! Unit tests: MVCC semantics, historical reads, pagination, watch hub, overflow.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll, Wake};

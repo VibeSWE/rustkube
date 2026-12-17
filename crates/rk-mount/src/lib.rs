@@ -20,6 +20,7 @@
 //! failure is fail-closed: there is no fallback to string-path syscalls.
 
 #![deny(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 #![cfg_attr(
     not(test),

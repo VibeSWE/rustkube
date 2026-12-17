@@ -120,7 +120,7 @@ impl Inner {
         if self.max_latency == 0 {
             0
         } else {
-            self.rng.gen_range(0..u64::from(self.max_latency) + 1) as u32
+            u32::try_from(self.rng.gen_range(0..u64::from(self.max_latency) + 1)).unwrap_or(0)
         }
     }
 }

@@ -1024,6 +1024,8 @@ const CAP_MASKS: &[u64] = &[
     CAP_DEVICE_MAPPINGS,
     CAP_SANDBOX_UNKNOWN,
 ];
+// BCE: `const` assertion loop bounded by `CAP_MASKS.len()`; OOB is a compile error.
+#[allow(clippy::indexing_slicing)]
 const _: () = {
     let mut i = 0;
     while i < CAP_MASKS.len() {

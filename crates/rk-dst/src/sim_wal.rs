@@ -33,6 +33,7 @@ const CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
     while i < 256 {
+        #[allow(clippy::cast_possible_truncation)] // `i < 256` (`TryFrom` is not `const`).
         let mut c = i as u32;
         let mut k = 0;
         while k < 8 {
@@ -302,7 +303,8 @@ impl SimWalDevice {
                     let off = g.cur_off;
                     let seg = &mut g.segs[si];
                     if pad_to <= g.cfg.segment_size {
-                        let pad_payload_len = (pad_to - off - FRAME_HEADER) as u32;
+                        let pad_payload_len =
+                            u32::try_from(pad_to - off - FRAME_HEADER).unwrap_or(u32::MAX);
                         let crc =
                             frame_crc(PAD_LEN_MARKER, u64::from(pad_payload_len), g.epoch, &[]);
                         seg.data[off..off + 4].copy_from_slice(&PAD_LEN_MARKER.to_le_bytes());
@@ -325,7 +327,7 @@ impl SimWalDevice {
                 }
             }
             let targets: Vec<usize> = g.segs.iter().map(|s| s.written).collect();
-            let mut stall = g.rng.gen_range(0..3) as u32;
+            let mut stall = u32::try_from(g.rng.gen_range(0..3)).unwrap_or(0);
             if let Some(Fault::FsyncStall { ticks }) =
                 g.faults.take(FaultPoint::Fsync, None, &mut g.rng)
             {
@@ -369,7 +371,7 @@ impl SimWalDevice {
                 continue;
             }
             report.unsynced_bytes += unsynced;
-            let keep = g.rng.gen_range(0..unsynced as u64 + 1) as usize;
+            let keep = usize::try_from(g.rng.gen_range(0..unsynced as u64 + 1)).unwrap_or(0);
             report.survived_bytes += keep;
             if torn && keep > 0 {
                 let flips = 1 + g.rng.gen_index(3);
@@ -437,7 +439,7 @@ impl SimWalDevice {
 
                 // Alignment pad frame.
                 if len_raw == PAD_LEN_MARKER {
-                    let pad_len = seq as usize;
+                    let pad_len = usize::try_from(seq).unwrap_or(usize::MAX);
                     let valid_pad = epoch >= min_epoch
                         && off + FRAME_HEADER + pad_len <= size
                         && frame_crc(PAD_LEN_MARKER, seq, epoch, &[]) == crc;
@@ -640,7 +642,7 @@ mod tests {
             let mut g = dev.lock();
             let off = g.cur_off;
             let payload = b"ghost-from-epoch1";
-            let len_u32 = payload.len() as u32;
+            let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
             let crc = frame_crc(len_u32, 3, 1, payload);
             let seg = &mut g.segs[0];
             seg.data[off..off + 4].copy_from_slice(&len_u32.to_le_bytes());

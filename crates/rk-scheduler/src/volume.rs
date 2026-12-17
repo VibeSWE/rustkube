@@ -595,8 +595,8 @@ fn write_json_str(s: &str, out: &mut Vec<u8>) {
             0x00..=0x1f => {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
                 out.extend_from_slice(br"\u00");
-                out.push(HEX[usize::from(b >> 4)]);
-                out.push(HEX[usize::from(b & 0x0f)]);
+                out.push(HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'));
+                out.push(HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0'));
             }
             _ => out.push(b),
         }

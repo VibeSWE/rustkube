@@ -27,16 +27,16 @@ fn bad(detail: &'static str) -> KmsError {
 fn put_int(out: &mut Vec<u8>, prefix_bits: u32, flags: u8, mut v: usize) {
     let max = (1usize << prefix_bits) - 1;
     if v < max {
-        out.push(flags | v as u8);
+        out.push(flags | u8::try_from(v).unwrap_or(0));
         return;
     }
-    out.push(flags | max as u8);
+    out.push(flags | u8::try_from(max).unwrap_or(0));
     v -= max;
     while v >= 0x80 {
-        out.push((v & 0x7f) as u8 | 0x80);
+        out.push(u8::try_from(v & 0x7f).unwrap_or(0) | 0x80);
         v >>= 7;
     }
-    out.push(v as u8);
+    out.push(u8::try_from(v).unwrap_or(0));
 }
 
 fn put_str(out: &mut Vec<u8>, s: &[u8]) {

@@ -1,6 +1,7 @@
 //! RC16FA-03/04: every incomplete, ambiguous or corrupt source is refused with nothing
 //! written and the source media untouched.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::fs;
 use std::path::Path;
 

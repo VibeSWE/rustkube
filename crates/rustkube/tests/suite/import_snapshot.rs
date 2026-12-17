@@ -4,6 +4,7 @@
 //! overflow chains) plus a `-wal` holding committed and uncommitted frames, and a
 //! JSON bundle. The imported data dir is opened exactly like the server opens it.
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

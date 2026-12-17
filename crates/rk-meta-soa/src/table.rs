@@ -163,6 +163,7 @@ pub const fn pack_ref(offset: u32, len: u32) -> u64 {
 
 /// Unpack an arena reference into `(offset, len)`.
 #[inline]
+#[allow(clippy::cast_possible_truncation)] // Intentional split of packed (u32, u32) inside u64.
 pub const fn unpack_ref(r: u64) -> (u32, u32) {
     ((r >> 32) as u32, r as u32)
 }
@@ -804,7 +805,8 @@ impl HotMetaTable {
                 ns: moved.ns,
                 name: moved.name,
             };
-            self.index.insert(mk, idx as u32);
+            self.index
+                .insert(mk, u32::try_from(idx).unwrap_or(u32::MAX));
         }
         Some(removed)
     }
@@ -844,7 +846,7 @@ impl HotMetaTable {
             trimmed_sets = true;
         }
         if trimmed_sets {
-            let limit = self.label_sets.len() as u32;
+            let limit = u32::try_from(self.label_sets.len()).unwrap_or(u32::MAX);
             self.free_label_sets.retain(|&id| id < limit);
         }
         shrink_vec_slack(&mut self.label_sets);
@@ -928,7 +930,7 @@ impl HotMetaTable {
                 continue;
             }
             let (off, len) = unpack_ref(set.labels_ref);
-            let new_off = fresh.len() as u32;
+            let new_off = u32::try_from(fresh.len()).unwrap_or(u32::MAX);
             if let Some(slice) = self.labels.get(off as usize..(off + len) as usize) {
                 fresh.extend_from_slice(slice);
             }

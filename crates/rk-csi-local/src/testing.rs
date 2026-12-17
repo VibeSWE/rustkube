@@ -32,6 +32,7 @@ fn resolve(p: &Path) -> PathBuf {
     if !p.starts_with("/proc") {
         return p.to_path_buf();
     }
+    // PERF-ALLOW(unpinned-fs-confinement): in-process fake CLI resolves kernel-pinned /proc/<pid>/fd paths, not a path-confinement check.
     std::fs::canonicalize(p).unwrap_or_else(|_| {
         match (p.parent().map(std::fs::canonicalize), p.file_name()) {
             (Some(Ok(parent)), Some(name)) => parent.join(name),

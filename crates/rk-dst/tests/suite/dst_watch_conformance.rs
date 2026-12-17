@@ -15,6 +15,7 @@
 //! resumes (checked against the store's full commit log), `prev` consistency, exact
 //! selector-transition semantics, and final cache convergence to the store.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::panic, clippy::unreachable)]
 
 use std::cell::Cell;

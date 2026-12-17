@@ -481,6 +481,7 @@ fn store_inner(dir: BorrowedFd<'_>, id: &StorageIdentity, pick: &CachedPick) -> 
     f.sync_all()?;
     drop(f);
     rustix::fs::renameat(dir, CACHE_TMP_NAME, dir, CACHE_FILE_NAME)?;
+    rustix::fs::fsync(dir)?;
     Ok(())
 }
 

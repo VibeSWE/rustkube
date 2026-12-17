@@ -261,8 +261,11 @@ fn encode_hex_into(bytes: &[u8; SHA256_BYTES], out: &mut String) {
 fn encode_hex_array(bytes: &[u8; SHA256_BYTES], out: &mut [u8]) {
     for (&b, pair) in bytes.iter().zip(out.chunks_exact_mut(2)) {
         if let [hi_slot, lo_slot] = pair {
-            *hi_slot = HEX_CHARS[usize::from(b >> 4)];
-            *lo_slot = HEX_CHARS[usize::from(b & 0x0f)];
+            *hi_slot = HEX_CHARS.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
+            *lo_slot = HEX_CHARS
+                .get(usize::from(b & 0x0f))
+                .copied()
+                .unwrap_or(b'0');
         }
     }
 }

@@ -1508,7 +1508,7 @@ mod tests {
         // >128 KiB to exercise multi-block raw-frame splitting.
         let mut raw_payload = vec![0u8; 196 * 1024 + 17];
         for (i, b) in raw_payload.iter_mut().enumerate() {
-            *b = ((i * 31 + 7) & 0xFF) as u8;
+            *b = u8::try_from((i * 31 + 7) & 0xFF).unwrap_or(0);
         }
         let b = b"second compressed frame payload after raw snapshot chunk";
 

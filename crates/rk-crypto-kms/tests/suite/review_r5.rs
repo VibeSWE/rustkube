@@ -8,6 +8,7 @@
 //! and witness revocation bookkeeping (`transformer.rs`, P1-3 / P1-2), and the
 //! read-vs-write annotation budgets (`envelope.rs`, `kmsv2.rs`, P2-6).
 
+#![allow(clippy::cast_possible_truncation)]
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

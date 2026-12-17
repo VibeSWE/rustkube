@@ -430,15 +430,15 @@ impl Conn {
         out.extend_from_slice(PREFACE);
         let mut settings = Vec::with_capacity(18);
         for (id, value) in [
-            (0x2u16, 0u32),                // ENABLE_PUSH
-            (0x4, RECV_WINDOW),            // INITIAL_WINDOW_SIZE
-            (0x6, MAX_HEADER_LIST as u32), // MAX_HEADER_LIST_SIZE
+            (0x2u16, 0u32),                                            // ENABLE_PUSH
+            (0x4, RECV_WINDOW),                                        // INITIAL_WINDOW_SIZE
+            (0x6, u32::try_from(MAX_HEADER_LIST).unwrap_or(u32::MAX)), // MAX_HEADER_LIST_SIZE
         ] {
             settings.extend_from_slice(&id.to_be_bytes());
             settings.extend_from_slice(&value.to_be_bytes());
         }
         push_frame(&mut out, T_SETTINGS, 0, 0, &settings);
-        let increment = RECV_WINDOW - DEFAULT_WINDOW as u32;
+        let increment = RECV_WINDOW.saturating_sub(u32::try_from(DEFAULT_WINDOW).unwrap_or(0));
         push_frame(&mut out, T_WINDOW_UPDATE, 0, 0, &increment.to_be_bytes());
         let block = request_headers(method.grpc_path(), authority, remaining(self.deadline)?);
         push_frame(&mut out, T_HEADERS, F_END_HEADERS, STREAM, &block);

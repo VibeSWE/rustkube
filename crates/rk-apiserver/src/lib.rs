@@ -39,6 +39,7 @@
 //!   yielding to a user `v1beta1.metrics.k8s.io` `APIService`.
 
 #![recursion_limit = "256"]
+#![deny(clippy::indexing_slicing)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(

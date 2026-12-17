@@ -6,6 +6,7 @@
 //!   `RK_STREAM_REQUIRE_GO=1`, in which case they fail (CI / gboat sandboxes set it).
 //! * `go` must be able to fetch `github.com/moby/spdystream` (or have it in the module cache).
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

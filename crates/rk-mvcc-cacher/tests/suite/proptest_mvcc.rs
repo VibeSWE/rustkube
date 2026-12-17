@@ -28,6 +28,7 @@
 //! Deterministic (fixed seed unless `PROPTEST_RNG_SEED` is set, no regression files);
 //! `PROPTEST_CASES` scales the suite.
 
+#![allow(clippy::cast_possible_truncation)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

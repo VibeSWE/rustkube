@@ -2213,19 +2213,20 @@ mod tests {
         let doc = json!({"spec": {"ports": ports(u64::MAX)}});
         let cfg = json!({"spec": {"ports": ports(u64::MAX - n)}});
         let used = work_used(&doc, &cfg);
-        assert!(used <= 32 * n as usize, "list map: {used} steps");
+        let n_usize = usize::try_from(n).unwrap();
+        assert!(used <= 32 * n_usize, "list map: {used} steps");
         let mut merged = doc;
         merge_apply(&mut merged, &cfg).unwrap();
         assert_eq!(
             merged["spec"]["ports"].as_array().unwrap().len(),
-            2 * n as usize
+            2 * n_usize
         );
         let set = |top: u64| Value::Array((0..n).map(|i| json!(top - i)).collect());
         let used = work_used(
             &json!({"metadata": {"finalizers": set(u64::MAX)}}),
             &json!({"metadata": {"finalizers": set(u64::MAX - n)}}),
         );
-        assert!(used <= 16 * n as usize, "set: {used} steps");
+        assert!(used <= 16 * n_usize, "set: {used} steps");
     }
 
     /// R6 P1-4: every container, separator and list-map item a merge
