@@ -110,6 +110,29 @@ impl ContentEncoding {
     }
 }
 
+/// Parses a single `Content-Encoding` request header (`identity`, `gzip`,
+/// `x-gzip`, or `zstd`). Returns the unsupported coding token on error.
+pub fn parse_request_content_encoding(raw: &str) -> Result<ContentEncoding, &str> {
+    let mut coding: Option<ContentEncoding> = None;
+    for part in raw.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() || tok.eq_ignore_ascii_case("identity") {
+            continue;
+        }
+        if coding.is_some() {
+            return Err(raw);
+        }
+        if tok.eq_ignore_ascii_case("zstd") {
+            coding = Some(ContentEncoding::Zstd);
+        } else if tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip") {
+            coding = Some(ContentEncoding::Gzip);
+        } else {
+            return Err(tok);
+        }
+    }
+    Ok(coding.unwrap_or(ContentEncoding::Identity))
+}
+
 /// RFC 9110 §12.5.3 effective content-coding quality values parsed from
 /// `Accept-Encoding`.
 #[derive(Clone, Copy, Debug, PartialEq)]

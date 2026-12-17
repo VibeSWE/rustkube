@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 use crate::backend::{
     ConfinedLogDir, ConfinedLogTarget, ContainerLogStatus, ContainerRef, LeafStat,
@@ -3181,6 +3181,15 @@ async fn open_bound_to_attempt(
     }
 }
 
+/// Only send a complete first batch through the one-shot response path if
+/// it is already small. Stop counting as soon as the limit is crossed.
+fn small_batch(done: bool, chunks: &[Bytes]) -> bool {
+    done && chunks
+        .iter()
+        .try_fold(8192usize, |left, chunk| left.checked_sub(chunk.len()))
+        .is_some()
+}
+
 /// Prepare a bounded log stream and its driver future (for tracked server spawning).
 ///
 /// The confined target lookup and initial `openat(O_NOFOLLOW)` happen *before* returning
@@ -3198,6 +3207,7 @@ pub(crate) async fn prepare_log_stream(
 ) -> Result<
     (
         mpsc::Receiver<io::Result<Bytes>>,
+        oneshot::Receiver<bool>,
         Pin<Box<dyn Future<Output = ()> + Send>>,
     ),
     BackendError,
@@ -3206,9 +3216,18 @@ pub(crate) async fn prepare_log_stream(
     let (follower, initial_chunks) =
         open_bound_to_attempt(&backend, &target, &opts, now, max_tail_bytes).await?;
 
+    // Publish EOF knowledge before sending the first line. The compressor can
+    // keep a known-complete batch without waiting for another filesystem poll.
+    let (first, complete) = oneshot::channel();
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
     let driver: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
         let _permit = permit;
+        let mut first = if initial_chunks.is_empty() && !follower.done {
+            Some(first)
+        } else {
+            let _sent = first.send(small_batch(follower.done, &initial_chunks));
+            None
+        };
         if !send_chunks(&tx, initial_chunks).await {
             return;
         }
@@ -3245,6 +3264,9 @@ pub(crate) async fn prepare_log_stream(
                     break;
                 }
             };
+            if let Some(first) = first.take() {
+                let _sent = first.send(small_batch(batch.done, &batch.chunks));
+            }
             if !send_chunks(&tx, batch.chunks).await || batch.done {
                 break;
             }
@@ -3276,7 +3298,7 @@ pub(crate) async fn prepare_log_stream(
             }
         }
     });
-    Ok((rx, driver))
+    Ok((rx, complete, driver))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3368,7 +3390,7 @@ pub async fn stream_logs(
     shutdown: watch::Receiver<bool>,
     permit: Option<OwnedSemaphorePermit>,
 ) -> Result<mpsc::Receiver<io::Result<Bytes>>, BackendError> {
-    let (rx, driver) = prepare_log_stream(
+    let (rx, _complete, driver) = prepare_log_stream(
         backend,
         target,
         opts,

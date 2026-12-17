@@ -901,7 +901,14 @@ async fn dispatch_route(
             Some(doc) => body::bytes_with_type(StatusCode::OK, CONFIGZ_CONTENT_TYPE, doc.clone()),
             None => body::from_route_error(&route::RouteError::NotFound),
         },
-        Route::Metrics => handle_metrics(&state),
+        Route::Metrics => {
+            handle_metrics_endpoint(
+                state,
+                compress::negotiate(req.headers()),
+                MetricsEndpoint::Kubelet,
+            )
+            .await
+        }
         Route::MetricsCadvisor => {
             handle_metrics_endpoint(
                 state,
@@ -1005,31 +1012,26 @@ async fn dispatch_route(
 }
 
 /// Render the process-wide kubelet metrics family for `/metrics`.
-fn handle_metrics(state: &SharedState) -> Response<ResBody> {
+fn encode_metrics(state: &SharedState) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     let mut encoder = rk_metrics::MetricsEncoder::new();
     let volume_snapshot = state
         .volume_metrics
         .as_ref()
         .map(|source| source.snapshot());
-    let result = encoder.encode_custom_to_io(&mut body, |w| {
+    encoder.encode_custom_to_io(&mut body, |w| {
         rk_metrics::global().encode_kubelet(w)?;
         if let Some(snapshot) = &volume_snapshot {
             encode_volume_metrics(w, snapshot)?;
         }
         Ok(())
-    });
-    match result {
-        Ok(_) => body::bytes_with_type(StatusCode::OK, PROMETHEUS_CONTENT_TYPE, body),
-        Err(e) => body::text(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encoding kubelet metrics failed: {e}\n"),
-        ),
-    }
+    })?;
+    Ok(body)
 }
 
 #[derive(Clone, Copy)]
 enum MetricsEndpoint {
+    Kubelet,
     Cadvisor,
     Probes,
     Resource,
@@ -1043,17 +1045,18 @@ async fn handle_metrics_endpoint(
     if negotiation == compress::Negotiation::NotAcceptable {
         return body::not_acceptable();
     }
-    let stats = Arc::clone(&state.stats);
-    let cadvisor = state.cadvisor.clone();
     let encoded = tokio::task::spawn_blocking(move || {
         let mut out = String::new();
         match endpoint {
+            MetricsEndpoint::Kubelet => {
+                return compress::encode_payload(encode_metrics(&state)?, negotiation);
+            }
             MetricsEndpoint::Cadvisor => {
-                if let Some(src) = cadvisor {
+                if let Some(src) = &state.cadvisor {
                     let snap = src.cadvisor_snapshot();
                     cadvisor::encode(&snap, &mut out);
                 } else {
-                    let snap = stats.snapshot();
+                    let snap = state.stats.snapshot();
                     stats::encode_cadvisor(&snap, &mut out);
                 }
             }
@@ -1061,7 +1064,7 @@ async fn handle_metrics_endpoint(
                 stats::encode_probe_metrics(&mut out);
             }
             MetricsEndpoint::Resource => {
-                let snap = stats.snapshot();
+                let snap = state.stats.snapshot();
                 stats::encode(&snap, &mut out);
             }
         }
@@ -1078,7 +1081,7 @@ async fn handle_metrics_endpoint(
         ),
         Ok(Err(e)) => body::text(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("compressing metrics response failed: {e}\n"),
+            format!("encoding metrics response failed: {e}\n"),
         ),
         Err(e) => body::text(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1272,11 +1275,11 @@ async fn handle_container_logs(
     )
     .await
     {
-        Ok((rx, driver)) => {
+        Ok((rx, complete, driver)) => {
             tasks.spawn(driver);
             if !follow {
                 if let compress::Negotiation::Compress { encoding, force } = negotiation {
-                    return serve_compressed_logs(rx, encoding, force, &state).await;
+                    return serve_compressed_logs(rx, complete, encoding, force, &state).await;
                 }
             }
             body::stream_with_encoding(
@@ -1293,15 +1296,16 @@ async fn handle_container_logs(
 
 async fn serve_compressed_logs(
     mut rx: tokio::sync::mpsc::Receiver<io::Result<bytes::Bytes>>,
+    mut complete: tokio::sync::oneshot::Receiver<bool>,
     encoding: compress::ContentEncoding,
     force: bool,
     state: &Arc<SharedState>,
 ) -> Response<ResBody> {
     let mut probe = Vec::new();
-    let mut reached_eof = false;
+    let mut first = true;
     let mut shutdown = state.shutdown.clone();
 
-    while probe.len() < compress::LOG_PROBE_BYTES {
+    let initial = loop {
         let next = tokio::select! {
             biased;
             _ = shutdown.changed() => {
@@ -1310,21 +1314,37 @@ async fn serve_compressed_logs(
             item = rx.recv() => item,
         };
         match next {
-            Some(Ok(chunk)) => probe.extend_from_slice(&chunk),
+            Some(Ok(chunk)) => {
+                if first && !matches!(complete.try_recv(), Ok(true)) {
+                    break Some(chunk);
+                }
+                first = false;
+                probe.extend_from_slice(&chunk);
+            }
             Some(Err(err)) => {
                 return body::text(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     format!("reading container logs failed: {err}\n"),
                 );
             }
-            None => {
-                reached_eof = true;
-                break;
-            }
+            None => break None,
         }
-    }
+    };
 
-    if reached_eof {
+    if let Some(initial) = initial {
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+        let stop = state.shutdown.clone();
+        state.tasks.spawn(async move {
+            compress::pump_compressed_stream(initial, rx, out_tx, encoding, stop).await;
+        });
+        body::stream_with_encoding(
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            out_rx,
+            Some(encoding),
+            true,
+        )
+    } else {
         let negotiation = compress::Negotiation::Compress { encoding, force };
         match tokio::task::spawn_blocking(move || compress::encode_payload(probe, negotiation))
             .await
@@ -1345,19 +1365,6 @@ async fn serve_compressed_logs(
                 format!("log compression task failed: {err}\n"),
             ),
         }
-    } else {
-        let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
-        let stop = state.shutdown.clone();
-        state.tasks.spawn(async move {
-            compress::pump_compressed_stream(probe, rx, out_tx, encoding, stop).await;
-        });
-        body::stream_with_encoding(
-            StatusCode::OK,
-            "text/plain; charset=utf-8",
-            out_rx,
-            Some(encoding),
-            true,
-        )
     }
 }
 

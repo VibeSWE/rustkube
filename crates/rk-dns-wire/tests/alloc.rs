@@ -479,8 +479,11 @@ fn zero_alloc_scratch_buf_steady_state_reuse_and_cap() {
 #[test]
 fn zero_alloc_udp_forward_slot_pool_and_saturation_servfail() {
     let pool = UdpForwardPool::new(UDP_FORWARD_SLOTS);
-    assert_eq!(pool.slot_count(), 32);
-    assert_eq!(pool.buffer_bytes(), 32 * MAX_EDNS_UDP_PAYLOAD);
+    assert_eq!(pool.slot_count(), 128);
+    assert_eq!(
+        pool.buffer_bytes(),
+        UDP_FORWARD_SLOTS * MAX_EDNS_UDP_PAYLOAD
+    );
 
     let stats = ServerStats::default();
     let peer = SocketAddr::from(([127, 0, 0, 1], 53000));
@@ -490,7 +493,7 @@ fn zero_alloc_udp_forward_slot_pool_and_saturation_servfail() {
     assert_zero_allocs(
         "UdpForwardPool enqueue + pop/return + saturation SERVFAIL",
         || {
-            // Fill all 32 pre-allocated slots with 0 heap allocations.
+            // Fill all pre-allocated slots with 0 heap allocations.
             for _ in 0..UDP_FORWARD_SLOTS {
                 let fallback = pool.enqueue_or_servfail(
                     Some(peer),
@@ -505,7 +508,7 @@ fn zero_alloc_udp_forward_slot_pool_and_saturation_servfail() {
                 );
             }
 
-            // 33rd enqueue hits saturation -> immediate SERVFAIL with 0 heap allocations!
+            // Next enqueue hits saturation -> immediate SERVFAIL with 0 heap allocations!
             let servfail_len = pool
                 .enqueue_or_servfail(
                     Some(peer),
@@ -519,7 +522,7 @@ fn zero_alloc_udp_forward_slot_pool_and_saturation_servfail() {
             assert!(hdr.is_response());
             assert_eq!(hdr.rcode_low4(), Rcode::SERVFAIL);
 
-            // Drain all 32 slots via RAII leases, returning every slot to the free list.
+            // Drain all slots via RAII leases, returning every slot to the free list.
             for _ in 0..UDP_FORWARD_SLOTS {
                 let lease = pool.try_pop().expect("queued slot must be available");
                 assert_eq!(lease.peer(), peer);

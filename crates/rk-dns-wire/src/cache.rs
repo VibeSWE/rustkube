@@ -14,7 +14,7 @@
 //!   non-`NXDOMAIN` errors (`SERVFAIL`/`REFUSED`/`FORMERR`/`BADVERS`), `CD=1`
 //!   (Checking Disabled), `DO=1` (DNSSEC OK), `RD=0`, `ANY`, non-`IN` classes,
 //!   `TSIG`-signed packets, or EDNS0 queries carrying option TLVs (e.g. ECS/cookies).
-//! * Keys on `(lowercased QNAME, QTYPE, QCLASS, edns_present)` so EDNS0 and legacy
+//! * Keys on `(lowercased QNAME, QTYPE, QCLASS, EDNS, AD, transport)` so EDNS0 and legacy
 //!   512-byte responses never cross-contaminate, and checks the caller's effective
 //!   UDP budget before serving a hit.
 //! * On cache hit, rewrites the 2-byte transaction ID, echoes the client's exact
@@ -30,6 +30,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::catalog::OUTCOME_FLAG_NODATA;
+use crate::wire::Transport;
 use crate::wire::{
     DNS_HEADER_LEN, DnsClass, DnsHeader, MAX_COMPRESSION_JUMPS, MAX_LABEL_LEN, MAX_NAME_WIRE_LEN,
     ParsedQuery, Rcode, RecordType, read_u16_be, read_u32_be, write_u16_be, write_u32_be,
@@ -271,9 +272,52 @@ impl UpstreamCache {
         }
 
         let mut key_buf = [0u8; MAX_CACHE_KEY_LEN];
-        let key_len = encode_cache_key(parsed_q, &mut key_buf)?;
+        let key_len = encode_cache_key(parsed_q, Transport::Udp, &mut key_buf)?;
         let key_slice = key_buf.get(..key_len)?;
 
+        self.lookup_key(key_slice, parsed_q, effective_budget, out, now)
+    }
+
+    /// TCP retries must never reuse a UDP-limited answer. Both namespaces
+    /// share one eviction budget. Size the scratch outside the lock and
+    /// revalidate on copy in case the entry changed in the meantime.
+    #[cfg(unix)]
+    pub(crate) fn lookup_tcp(
+        &self,
+        packet: &[u8],
+        query: &ParsedQuery,
+        out: &mut crate::scratch::ScratchBuf,
+        now: Instant,
+    ) -> Option<CacheHit> {
+        if !self.is_enabled() || !query_is_cacheable(packet, query) {
+            return None;
+        }
+        let mut buf = [0; MAX_CACHE_KEY_LEN];
+        let len = encode_cache_key(query, Transport::Tcp, &mut buf)?;
+        let key = buf.get(..len)?;
+        let size = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard.entries.get(key)?;
+            if now >= entry.expires_at {
+                return None;
+            }
+            entry.wire.len()
+        };
+        out.resize_zeroed(size);
+        self.lookup_key(key, query, size, out.as_mut_slice(), now)
+    }
+
+    fn lookup_key(
+        &self,
+        key_slice: &[u8],
+        parsed_q: &ParsedQuery,
+        effective_budget: usize,
+        out: &mut [u8],
+        now: Instant,
+    ) -> Option<CacheHit> {
         // Hold shared read lock only long enough to validate TTL and copy wire bytes.
         let (wire_len, rcode, outcome_flags, qname_wire_len, elapsed_secs) = {
             let guard = self
@@ -340,6 +384,20 @@ impl UpstreamCache {
         reply: &[u8],
         now: Instant,
     ) -> bool {
+        self.insert_for(Transport::Udp, query_packet, parsed_q, reply, now)
+    }
+
+    pub(crate) fn insert_for(
+        &self,
+        transport: Transport,
+        query_packet: &[u8],
+        parsed_q: &ParsedQuery,
+        reply: &[u8],
+        now: Instant,
+    ) -> bool {
+        if reply.len() > crate::wire::MAX_TCP_MESSAGE_LEN {
+            return false;
+        }
         if !self.config.is_enabled() {
             return false;
         }
@@ -352,7 +410,7 @@ impl UpstreamCache {
         };
 
         let mut key_buf = [0u8; MAX_CACHE_KEY_LEN];
-        let Some(key_len) = encode_cache_key(parsed_q, &mut key_buf) else {
+        let Some(key_len) = encode_cache_key(parsed_q, transport, &mut key_buf) else {
             return false;
         };
         let Some(key_slice) = key_buf.get(..key_len) else {
@@ -489,60 +547,44 @@ impl UpstreamCache {
 /// * Queries containing Answer/Authority records or non-OPT Additional records (e.g. TSIG)
 /// * EDNS0 queries carrying option TLVs (e.g. EDNS Client Subnet, DNS Cookies)
 pub(crate) fn query_is_cacheable(query_packet: &[u8], parsed_q: &ParsedQuery) -> bool {
-    if !parsed_q.header.rd() || parsed_q.header.cd() {
-        return false;
-    }
-    if parsed_q.header.ancount != 0 || parsed_q.header.nscount != 0 {
-        return false;
-    }
-    if parsed_q.qclass != DnsClass::IN
-        || parsed_q.qtype == RecordType::ANY
-        || parsed_q.qtype == RecordType::TSIG
+    parsed_q.header.rd()
+        && !parsed_q.header.cd()
+        && !parsed_q.edns.dnssec_ok()
+        && query_is_shareable(query_packet, parsed_q)
+}
+
+/// Only a bare question or one empty OPT can share upstream work. The
+/// validated first name is uncompressed, so its decoded length gives the
+/// question boundary without another name walk. The flight also matches all
+/// header and EDNS flags, including RD/CD/DO, before accepting a waiter.
+pub(crate) fn query_is_shareable(packet: &[u8], q: &ParsedQuery) -> bool {
+    if q.header.ancount != 0
+        || q.header.nscount != 0
+        || q.header.arcount != u16::from(q.edns_present)
+        || q.qclass != DnsClass::IN
+        || q.qtype == RecordType::ANY
+        || q.qtype == RecordType::TSIG
     {
         return false;
     }
-    let expected_arcount = u16::from(parsed_q.edns_present);
-    if parsed_q.header.arcount != expected_arcount {
-        return false;
+    let end = DNS_HEADER_LEN + q.qname.wire_bytes().len() + 4;
+    if !q.has_edns() {
+        return packet.len() == end;
     }
-    if parsed_q.has_edns() {
-        if parsed_q.edns.dnssec_ok() || parsed_q.edns.version != 0 {
-            return false;
-        }
-        // Reject EDNS0 queries carrying option TLVs (e.g. ECS / cookies / padding).
-        if !query_opt_has_empty_rdata(query_packet) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Verifies that the single OPT pseudo-RR in a validated query has `RDLEN == 0`.
-fn query_opt_has_empty_rdata(packet: &[u8]) -> bool {
-    let Some(after_qname) = skip_name_unchecked_targets(packet, DNS_HEADER_LEN) else {
-        return false;
-    };
-    let opt_start = after_qname + 4;
-    // Root owner name (0x00) + TYPE(2) + CLASS(2) + TTL(4) + RDLEN(2)
-    let Some(&root) = packet.get(opt_start) else {
-        return false;
-    };
-    if root != 0 {
-        return false;
-    }
-    let Some(rtype) = read_u16_be(packet, opt_start + 1) else {
-        return false;
-    };
-    let Some(rdlen) = read_u16_be(packet, opt_start + 9) else {
-        return false;
-    };
-    rtype == RecordType::OPT.code() && rdlen == 0
+    q.edns.version == 0
+        && packet.len() == end + crate::wire::EDNS_OPT_RR_LEN
+        && packet.get(end) == Some(&0)
+        && read_u16_be(packet, end + 9) == Some(0)
 }
 
 /// Encodes `(lowercased QNAME wire bytes, QTYPE, QCLASS, flags)` into `dst`,
 /// where `flags` separates EDNS0 vs legacy (`bit 0`) and `AD=0` vs `AD=1`
-/// (`bit 1`, RFC 6840 §§5.7–5.8).
-fn encode_cache_key(parsed_q: &ParsedQuery, dst: &mut [u8; MAX_CACHE_KEY_LEN]) -> Option<usize> {
+/// (`bit 1`, RFC 6840 §§5.7–5.8), and TCP (`bit 2`).
+fn encode_cache_key(
+    parsed_q: &ParsedQuery,
+    transport: Transport,
+    dst: &mut [u8; MAX_CACHE_KEY_LEN],
+) -> Option<usize> {
     let qname = parsed_q.qname.wire_bytes();
     let total = qname.len().checked_add(5)?;
     if total > dst.len() {
@@ -554,7 +596,9 @@ fn encode_cache_key(parsed_q: &ParsedQuery, dst: &mut [u8; MAX_CACHE_KEY_LEN]) -
     }
     let [qt0, qt1] = parsed_q.qtype.code().to_be_bytes();
     let [qc0, qc1] = parsed_q.qclass.code().to_be_bytes();
-    let key_flags = (parsed_q.edns_present & 1) | (u8::from(parsed_q.header.ad()) << 1);
+    let key_flags = (parsed_q.edns_present & 1)
+        | (u8::from(parsed_q.header.ad()) << 1)
+        | (u8::from(transport == Transport::Tcp) << 2);
     let tail = dst.get_mut(qname.len()..total)?;
     tail.copy_from_slice(&[qt0, qt1, qc0, qc1, key_flags]);
     Some(total)
@@ -1274,5 +1318,34 @@ mod tests {
         }
         opt_reply.extend_from_slice(&[0x00, 0x0a, 0x00, 0x00]);
         assert!(!cache.insert(&q_ad0, &pq_ad0, &opt_reply, t0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tcp_cache_separates_transports_bounds_negative_ttl_and_checks_bytes() {
+        let now = Instant::now();
+        let (raw, q) = make_query(88, "missing.example.org", RecordType::A, Some(1232));
+        let negative = make_nxdomain_reply(&q, 60, 20, true);
+        let mut out = crate::ScratchBuf::new();
+        let cache = UpstreamCache::new(UpstreamCacheConfig::default());
+        assert!(cache.insert(&raw, &q, &negative, now));
+        assert!(cache.lookup_tcp(&raw, &q, &mut out, now).is_none());
+        assert!(cache.insert_for(Transport::Tcp, &raw, &q, &negative, now));
+        let hit = cache
+            .lookup_tcp(&raw, &q, &mut out, now + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(hit.rcode, Rcode::NXDOMAIN);
+        assert_eq!(read_first_rr_ttl(out.as_slice()), 15);
+        assert!(
+            cache
+                .lookup_tcp(&raw, &q, &mut out, now + Duration::from_secs(20))
+                .is_none()
+        );
+        let tiny = UpstreamCache::new(UpstreamCacheConfig {
+            max_bytes: u32::try_from(negative.len()).unwrap(),
+            ..UpstreamCacheConfig::default()
+        });
+        assert!(!tiny.insert_for(Transport::Tcp, &raw, &q, &negative, now));
+        assert_eq!(tiny.stats_for_test(), (0, 0));
     }
 }

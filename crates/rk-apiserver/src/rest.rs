@@ -243,6 +243,9 @@ impl core::fmt::Debug for WatchResponse {
     }
 }
 
+/// Streaming HTTP response returned for large `LIST` replies on HTTP ingress.
+pub use crate::list_stream::StreamResponse;
+
 /// REST layer output.
 #[derive(Debug)]
 pub enum RestReply {
@@ -252,14 +255,16 @@ pub enum RestReply {
     List(RawList),
     /// Watch stream.
     Watch(WatchResponse),
+    /// Chunked HTTP response body (e.g. streamed large `LIST`).
+    Stream(StreamResponse),
 }
 
 impl RestReply {
-    /// The complete response (watch / raw list → `None`).
+    /// The complete response (watch / raw list / stream → `None`).
     pub fn into_response(self) -> Option<RestResponse> {
         match self {
             Self::Response(r) => Some(r),
-            Self::List(_) | Self::Watch(_) => None,
+            Self::List(_) | Self::Watch(_) | Self::Stream(_) => None,
         }
     }
 }
@@ -2512,7 +2517,13 @@ pub(crate) struct Call<'r, 'a> {
     /// Linearizable `Revision` already established by the listener for this
     /// read-only request (e.g. HA `RbacFreshness` barrier), when eligible.
     pub(crate) confirmed_read_index: Option<Revision>,
+    /// Whether the caller supports chunked [`RestReply::Stream`] responses.
+    pub(crate) stream_body: bool,
 }
+
+const DISPATCH_UNCHECKED_PRE_AUTH: u8 = 1 << 0;
+const DISPATCH_PRE_AUTHORIZED: u8 = 1 << 0;
+const DISPATCH_STREAM_BODY: u8 = 1 << 1;
 
 impl Call<'_, '_> {
     pub(crate) fn q(&self) -> &QueryOptions<'_> {
@@ -2801,8 +2812,16 @@ where
             {
                 Err(e) => Err(e),
                 Ok(bound) => {
-                    self.serve_routed(info, query_err, raw_method, req, (None, false), bound)
-                        .await
+                    self.serve_routed(
+                        info,
+                        query_err,
+                        raw_method,
+                        req,
+                        None,
+                        DISPATCH_STREAM_BODY,
+                        bound,
+                    )
+                    .await
                 }
             },
             Err(e) => Err(ApiError::wire(e)),
@@ -2833,15 +2852,10 @@ where
                 {
                     Err(e) => Err(e),
                     Ok(bound) => {
-                        self.serve_routed(
-                            &info,
-                            query_err,
-                            raw_method,
-                            req,
-                            (pre_auth, unchecked_pre_auth),
-                            bound,
-                        )
-                        .await
+                        let flags = (u8::from(unchecked_pre_auth) * DISPATCH_UNCHECKED_PRE_AUTH)
+                            | (u8::from(zero_copy_body) * DISPATCH_STREAM_BODY);
+                        self.serve_routed(&info, query_err, raw_method, req, pre_auth, flags, bound)
+                            .await
                     }
                 }
             }
@@ -2852,13 +2866,15 @@ where
 
     /// A parsed request, served under its request deadline (`bound`,
     /// [`crate::request_deadline`]).
+    #[allow(clippy::too_many_arguments)]
     async fn serve_routed(
         &self,
         info: &RequestInfo<'_>,
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
-        authorization: (Option<&PreAuthToken>, bool),
+        pre_auth: Option<&PreAuthToken>,
+        flags: u8,
         bound: crate::request_deadline::Started,
     ) -> ApiResult<RestReply> {
         // A write admitted by the built-in chain may warn too
@@ -2867,7 +2883,7 @@ where
         let writes = !matches!(req.method, Method::Get | Method::Head);
         if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
             let routed = bound
-                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, authorization));
+                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, pre_auth, flags));
             let (r, warnings) = Box::pin(crate::webhook::collect_warnings(routed)).await;
             match r {
                 Ok(reply) => with_warnings(Ok(reply), warnings),
@@ -2882,7 +2898,7 @@ where
             // Inline, as before the deadline: a warm read boxes no
             // dispatch future (`tests/alloc.rs`).
             bound
-                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, authorization))
+                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, pre_auth, flags))
                 .await
         }
     }
@@ -2897,7 +2913,8 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
-        authorization: (Option<&PreAuthToken>, bool),
+        pre_auth: Option<&PreAuthToken>,
+        flags: u8,
     ) -> ApiResult<RestReply> {
         if let Some(st) = &self.crds {
             // Three atomic loads on the hot path; the (boxed) reload
@@ -2909,15 +2926,8 @@ where
                 Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
             }
         }
-        self.dispatch(
-            info,
-            query_err,
-            raw_method,
-            req,
-            authorization.0,
-            authorization.1,
-        )
-        .await
+        self.dispatch(info, query_err, raw_method, req, pre_auth, flags)
+            .await
     }
 
     /// The served catalog exactly as a discovery request answered now would
@@ -2959,10 +2969,10 @@ where
         raw_method: &str,
         req: &RestRequest<'_>,
         pre_auth: Option<&PreAuthToken>,
-        unchecked_pre_auth: bool,
+        flags: u8,
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
-        let pre_authorized = unchecked_pre_auth
+        let pre_authorized = (flags & DISPATCH_UNCHECKED_PRE_AUTH) != 0
             || pre_auth.is_some_and(|tok| {
                 tok.raw_method == raw_method
                     && tok.target == req.target
@@ -3029,12 +3039,14 @@ where
                     } else {
                         None
                     };
+                let rflags = (u8::from(pre_authorized) * DISPATCH_PRE_AUTHORIZED)
+                    | (flags & DISPATCH_STREAM_BODY);
                 self.resource(
                     info,
                     query_err,
                     raw_method,
                     req,
-                    pre_authorized,
+                    rflags,
                     confirmed_read_index,
                 )
                 .await
@@ -3393,7 +3405,7 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
-        pre_authorized: bool,
+        flags: u8,
         confirmed_read_index: Option<Revision>,
     ) -> ApiResult<RestReply> {
         if matches!(
@@ -3411,7 +3423,10 @@ where
             && matches!(info.resource, "bindings" | "componentstatuses")
         {
             // Cold: the two storage-less legacy core resources.
-            if let Some(reply) = Box::pin(self.try_legacy_core(info, req, pre_authorized)).await? {
+            if let Some(reply) =
+                Box::pin(self.try_legacy_core(info, req, (flags & DISPATCH_PRE_AUTHORIZED) != 0))
+                    .await?
+            {
                 return Ok(reply);
             }
         }
@@ -3427,7 +3442,13 @@ where
             {
                 // Cold: opt-in built-in `metrics.k8s.io/v1beta1` `nodes` /
                 // `pods` (other resources of the group-version are CRDs).
-                return Box::pin(self.metrics_resource(info, query_err, req, pre_authorized)).await;
+                return Box::pin(self.metrics_resource(
+                    info,
+                    query_err,
+                    req,
+                    (flags & DISPATCH_PRE_AUTHORIZED) != 0,
+                ))
+                .await;
             }
             if self.crds.is_some() {
                 // Cold: only requests no built-in serves reach the CRD path.
@@ -3435,7 +3456,7 @@ where
                     info,
                     query_err,
                     req,
-                    pre_authorized,
+                    (flags & DISPATCH_PRE_AUTHORIZED) != 0,
                     confirmed_read_index,
                 ))
                 .await;
@@ -3461,7 +3482,7 @@ where
             verb,
             raw_method,
             req,
-            pre_authorized && query_err.is_none(),
+            (flags & DISPATCH_PRE_AUTHORIZED) != 0 && query_err.is_none(),
         )?;
         if is_method_not_allowed(def, verb, info) {
             return Err(ApiError::method_not_allowed());
@@ -3495,6 +3516,9 @@ where
             verb,
             manager,
             confirmed_read_index,
+            stream_body: (flags & DISPATCH_STREAM_BODY) != 0
+                && matches!(req.method, Method::Get | Method::Head)
+                && (raw_method.eq_ignore_ascii_case("GET") || raw_method == "HEAD"),
         };
         let is_api_service_write = def.id == ResourceId::ApiServices
             && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
@@ -3907,7 +3931,7 @@ where
 
     fn items_reply_erased(
         &self,
-        ops: &KindOps,
+        ops: &'static KindOps,
         c: &Call<'_, '_>,
         n: Negotiated,
         meta: ListMeta,
@@ -3922,6 +3946,22 @@ where
             }));
         }
         let pretty = c.pretty(n);
+        let (meta, items) = if c.stream_body && !pretty {
+            match crate::list_stream::try_stream_items(
+                ops,
+                meta,
+                items,
+                n,
+                c.req.accept_encoding,
+                c.req.accept,
+                c.req.method == Method::Head,
+            )? {
+                crate::list_stream::StreamOrFallback::Reply(r) => return Ok(r),
+                crate::list_stream::StreamOrFallback::Fallback(v) => v,
+            }
+        } else {
+            (meta, items)
+        };
         let large_enc = crate::httpcache::negotiate_encoding(
             c.req.accept_encoding,
             crate::httpcache::GZIP_MIN_BYTES,
@@ -4009,6 +4049,21 @@ where
         metas: Vec<rk_api_meta::ObjectMeta>,
     ) -> ApiResult<RestReply> {
         let pretty = c.pretty(n);
+        let (meta, metas) = if c.stream_body && !pretty {
+            match crate::list_stream::try_stream_partial_metas(
+                meta,
+                metas,
+                n,
+                c.req.accept_encoding,
+                c.req.accept,
+                c.req.method == Method::Head,
+            )? {
+                crate::list_stream::StreamOrFallback::Reply(r) => return Ok(r),
+                crate::list_stream::StreamOrFallback::Fallback(v) => v,
+            }
+        } else {
+            (meta, metas)
+        };
         let large_enc = crate::httpcache::negotiate_encoding(
             c.req.accept_encoding,
             crate::httpcache::GZIP_MIN_BYTES,
@@ -4548,7 +4603,7 @@ fn ensure_vary_accept_encoding(resp: &mut RestResponse) {
 
 #[cold]
 #[inline(never)]
-fn not_acceptable_encoding(accept: &str) -> RestResponse {
+pub(crate) fn not_acceptable_encoding(accept: &str) -> RestResponse {
     let mut r = error_response(
         accept,
         &ApiError::from_status(Status::failure(
@@ -5210,6 +5265,7 @@ pub(crate) fn with_warnings(
     match &mut r {
         RestReply::Response(resp) => resp.warnings.extend(warnings),
         RestReply::Watch(w) => w.warnings.extend(warnings),
+        RestReply::Stream(s) => s.warnings.extend(warnings),
         RestReply::List(_) => {}
     }
     Ok(r)

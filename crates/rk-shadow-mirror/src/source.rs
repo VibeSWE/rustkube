@@ -258,6 +258,19 @@ impl ReadOnlySource {
         assert_read_only_method(method)
     }
 
+    pub(crate) async fn aggregated_root(
+        &self,
+        path: &str,
+    ) -> Result<rk_client_remote::ConditionalResponse, MirrorError> {
+        validate_discovery_path(path)?;
+        self.guard_get(ReadOnlyOp::Discovery)?;
+        self.pace().await;
+        self.client
+            .get_aggregated_discovery(&self.ctx, path, None)
+            .await
+            .map_err(|e| MirrorError::source_api(&format!("GET {path}"), e))
+    }
+
     /// Issues a strict `GET` against a Kubernetes discovery endpoint
     /// (`/api`, `/api/<v>`, `/apis`, or `/apis/<group>/<version>`).
     pub async fn get_discovery_json(&self, path: &str) -> Result<Value, MirrorError> {

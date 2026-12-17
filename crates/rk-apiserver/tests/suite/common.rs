@@ -172,7 +172,7 @@ pub fn json_of(reply: RestReply) -> (u16, Value) {
             serde_json::from_slice(&r.body).unwrap_or(Value::Null),
         ),
         RestReply::List(_) => (0, Value::Null),
-        RestReply::Watch(_) => (200, Value::Null),
+        RestReply::Watch(_) | RestReply::Stream(_) => (200, Value::Null),
     }
 }
 

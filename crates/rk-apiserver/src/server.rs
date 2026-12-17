@@ -238,6 +238,8 @@ pub enum ResBody {
     Full(Option<Bytes>),
     /// Streamed watch frames.
     Stream(mpsc::Receiver<Bytes>),
+    /// Streamed chunked response (e.g. large `LIST`) with mid-stream error propagation.
+    FallibleStream(crate::list_stream::StreamBody),
     /// Streamed kubelet / backend body (`pods/log`, `*/proxy`).
     Proxied(crate::node_proxy::ProxyBody),
     /// No body, and no exact size hint: hyper neither sends DATA nor
@@ -256,6 +258,9 @@ impl Body for ResBody {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::FallibleStream(rx) => rx
+                .poll_recv(cx)
+                .map(|o| o.map(|r| r.map(Frame::data).map_err(BodyError::from))),
             Self::Proxied(b) => {
                 let frame = Pin::new(&mut *b).poll_frame(cx);
                 if b.delivery_expired(cx) {
@@ -282,7 +287,7 @@ impl Body for ResBody {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
             Self::Proxied(b) => b.size_hint(),
-            Self::Stream(_) | Self::Empty => SizeHint::default(),
+            Self::Stream(_) | Self::FallibleStream(_) | Self::Empty => SizeHint::default(),
         }
     }
 }
@@ -793,20 +798,7 @@ fn header_list_cow<'a>(
 
 /// `Warning: 299 - "<text>"` value.
 fn warning_value(msg: &str) -> Option<HeaderValue> {
-    let mut v = String::with_capacity(msg.len() + 10);
-    v.push_str("299 - \"");
-    for c in msg.chars() {
-        match c {
-            '"' | '\\' => {
-                v.push('\\');
-                v.push(c);
-            }
-            c if c.is_control() => v.push(' '),
-            c => v.push(c),
-        }
-    }
-    v.push('"');
-    HeaderValue::from_str(&v).ok()
+    crate::list_stream::warning_header_value(msg)
 }
 
 /// Adds request-scope warnings (recorded outside dispatch, e.g. by
@@ -853,50 +845,23 @@ fn build(mut r: RestResponse, head: bool) -> Response<ResBody> {
         ResBody::Full(Some(r.take_bytes()))
     };
     let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let h = resp.headers_mut();
     if head && !not_modified && r.code != 204 {
-        h.insert(CONTENT_LENGTH, HeaderValue::from(len));
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
     }
-    if !r.content_type.is_empty() {
-        h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
-    }
-    for (name, value) in &r.headers {
-        if let (Ok(n), Ok(v)) = (
-            http::header::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            h.append(n, v);
-        }
-    }
-    // At most as many `Warning` headers as the decoders retain diagnostics.
-    for w in r.warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
-        if let Some(v) = warning_value(w) {
-            h.append(http::header::WARNING, v);
-        }
-    }
+    crate::list_stream::apply_response_headers(
+        &mut resp,
+        r.code,
+        r.content_type,
+        &r.headers,
+        &r.warnings,
+        true,
+    );
     resp
 }
 
 fn parse_request_content_encoding(raw: &str) -> Result<ContentEncoding, ApiError> {
-    let mut coding: Option<ContentEncoding> = None;
-    for part in raw.split(',') {
-        let tok = part.trim();
-        if tok.is_empty() || tok.eq_ignore_ascii_case("identity") {
-            continue;
-        }
-        if coding.is_some() {
-            return Err(unsupported_content_encoding(raw));
-        }
-        if tok.eq_ignore_ascii_case("zstd") {
-            coding = Some(ContentEncoding::Zstd);
-        } else if tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip") {
-            coding = Some(ContentEncoding::Gzip);
-        } else {
-            return Err(unsupported_content_encoding(tok));
-        }
-    }
-    Ok(coding.unwrap_or(ContentEncoding::Identity))
+    crate::httpcache::parse_request_content_encoding(raw).map_err(unsupported_content_encoding)
 }
 
 fn decompress_request_body(
@@ -954,23 +919,39 @@ async fn read_body(
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    let raw =
-        match tokio::time::timeout(timeout, Limited::new(body, MAX_BODY_BYTES).collect()).await {
-            Ok(Ok(c)) => c.to_bytes(),
-            Ok(Err(e))
-                if e.downcast_ref::<http_body_util::LengthLimitError>()
-                    .is_some() =>
-            {
-                return Err(too_large());
-            }
-            Ok(Err(e)) => {
-                return Err(ApiError::bad_request(format!(
-                    "error reading request body: {e}"
-                )));
-            }
-            Err(_elapsed) => return Err(body_timeout()),
-        };
-    decompress_request_body(raw, encoding, MAX_BODY_BYTES)
+    let deadline = tokio::time::Instant::now() + timeout;
+    let raw = match tokio::time::timeout_at(deadline, Limited::new(body, MAX_BODY_BYTES).collect())
+        .await
+    {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(e))
+            if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some() =>
+        {
+            return Err(too_large());
+        }
+        Ok(Err(e)) => {
+            return Err(ApiError::bad_request(format!(
+                "error reading request body: {e}"
+            )));
+        }
+        Err(_elapsed) => return Err(body_timeout()),
+    };
+    if encoding == ContentEncoding::Identity || raw.is_empty() {
+        return Ok(raw);
+    }
+    match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || decompress_request_body(raw, encoding, MAX_BODY_BYTES)),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(ApiError::internal(format!(
+            "request decompression failed: {e}"
+        ))),
+        Err(_elapsed) => Err(body_timeout()),
+    }
 }
 
 #[cold]
@@ -1049,7 +1030,7 @@ fn strip_head_body(
     };
     let (len, dropped_stream) = match core::mem::replace(resp.body_mut(), empty_body) {
         ResBody::Full(body) => (body.map(|b| b.len()), false),
-        ResBody::Stream(_) | ResBody::Proxied(_) => (None, true),
+        ResBody::Stream(_) | ResBody::FallibleStream(_) | ResBody::Proxied(_) => (None, true),
         ResBody::Empty => (None, false),
     };
     if dropped_stream {
@@ -1523,6 +1504,23 @@ where
         RestReply::Response(r) => {
             let mut resp = build(r, head);
             permit.write_http_headers(resp.headers_mut());
+            resp
+        }
+        RestReply::Stream(mut s) => {
+            let mut resp = Response::new(ResBody::Empty);
+            crate::list_stream::apply_response_headers(
+                &mut resp,
+                s.code,
+                s.content_type,
+                &s.headers,
+                &s.warnings,
+                true,
+            );
+            permit.write_http_headers(resp.headers_mut());
+            if !head {
+                s.body.attach_guard(permit);
+                *resp.body_mut() = ResBody::FallibleStream(s.body);
+            }
             resp
         }
         RestReply::List(_) => {

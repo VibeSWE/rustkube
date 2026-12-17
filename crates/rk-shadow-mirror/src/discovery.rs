@@ -2,6 +2,9 @@
 //! `/apis/<group>/<version>`), preferred-version deduplication, and GVR
 //! filtering.
 
+mod aggregated;
+pub(crate) mod fetch;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_client_api::{ClientError, GroupVersionResource};
@@ -1008,110 +1011,53 @@ pub(crate) async fn resolve_filter_against_clusters_with_crds(
         return Ok(());
     }
     let mut catalog = GroupCatalog::new();
-    collect_catalog_from_source(source, &groups, &mut catalog).await?;
-    collect_catalog_from_target(target, &groups, &mut catalog).await?;
+    let source = Box::pin(collect_catalog(
+        fetch::Client::Source(source.clone()),
+        &groups,
+    ))
+    .await?;
+    let target = Box::pin(collect_catalog(
+        fetch::Client::Target(target.clone()),
+        &groups,
+    ))
+    .await?;
+    for (group, (versions, resources)) in source.into_iter().chain(target) {
+        let entry = catalog.entry(group).or_default();
+        entry.0.extend(versions);
+        entry.1.extend(resources);
+    }
     for crd in extra_crds {
         ingest_catalog_crd(crd, &groups, &mut catalog);
     }
     filter.resolve_with_catalog(&catalog)
 }
 
-async fn collect_catalog_from_source(
-    source: &ReadOnlySource,
+async fn collect_catalog(
+    client: fetch::Client,
     groups: &BTreeSet<String>,
-    catalog: &mut GroupCatalog,
-) -> Result<(), MirrorError> {
-    let apis = source.get_discovery_json("/apis").await?;
-    let mut serves_apiextensions = false;
-    if let Some(arr) = apis.get("groups").and_then(Value::as_array) {
-        for g in arr {
-            let Some(name) = g.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if name == rk_crd::GROUP {
-                serves_apiextensions = true;
-            }
-            if !groups.contains(name) {
-                continue;
-            }
-            let versions = ordered_group_versions(g);
-            for ver in versions {
-                catalog
-                    .entry(name.to_owned())
-                    .or_default()
-                    .0
-                    .insert(ver.clone());
-                let doc = source
-                    .get_discovery_json(&format!("/apis/{name}/{ver}"))
-                    .await?;
-                ingest_catalog_resources(name, &doc, catalog);
-            }
-        }
+) -> Result<GroupCatalog, MirrorError> {
+    let batch = client.load(Some(groups)).await?;
+    let mut catalog = GroupCatalog::new();
+    for (name, version, result) in batch.docs {
+        catalog.entry(name.clone()).or_default().0.insert(version);
+        ingest_catalog_resources(&name, &result?, &mut catalog);
     }
-    match source.list_all_json(&crd_gvr(), 500, 10_000).await {
+    let crds = match client {
+        fetch::Client::Source(source) => source.list_all_json(&crd_gvr(), 500, 10_000).await,
+        fetch::Client::Target(target) => target.list_all_json(&crd_gvr(), 500, 10_000).await,
+    };
+    match crds {
         Ok(listed) => {
             for crd in &listed.items {
-                ingest_catalog_crd(crd, groups, catalog);
+                ingest_catalog_crd(crd, groups, &mut catalog);
             }
-            Ok(())
         }
         Err(err)
-            if !serves_apiextensions
-                && err.client_error().is_some_and(ClientError::is_not_found) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(err),
+            if !batch.serves_apiextensions
+                && err.client_error().is_some_and(ClientError::is_not_found) => {}
+        Err(err) => return Err(err),
     }
-}
-
-async fn collect_catalog_from_target(
-    target: &TargetClient,
-    groups: &BTreeSet<String>,
-    catalog: &mut GroupCatalog,
-) -> Result<(), MirrorError> {
-    let apis = target.get_discovery_json("/apis").await?;
-    let mut serves_apiextensions = false;
-    if let Some(arr) = apis.get("groups").and_then(Value::as_array) {
-        for g in arr {
-            let Some(name) = g.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if name == rk_crd::GROUP {
-                serves_apiextensions = true;
-            }
-            if !groups.contains(name) {
-                continue;
-            }
-            let versions = ordered_group_versions(g);
-            for ver in versions {
-                catalog
-                    .entry(name.to_owned())
-                    .or_default()
-                    .0
-                    .insert(ver.clone());
-                let doc = target
-                    .get_discovery_json(&format!("/apis/{name}/{ver}"))
-                    .await?;
-                ingest_catalog_resources(name, &doc, catalog);
-            }
-        }
-    }
-    match target.list_all_json(&crd_gvr(), 500, 10_000).await {
-        Ok(listed) => {
-            for crd in &listed.items {
-                ingest_catalog_crd(crd, groups, catalog);
-            }
-            Ok(())
-        }
-        Err(err)
-            if !serves_apiextensions
-                && err.client_error().is_some_and(ClientError::is_not_found) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
+    Ok(catalog)
 }
 
 fn ingest_catalog_resources(group: &str, doc: &Value, catalog: &mut GroupCatalog) {
@@ -1159,8 +1105,7 @@ fn normalize_pattern(raw: &str) -> String {
     raw.trim().trim_matches('/').to_owned()
 }
 
-/// Discovers all mirrorable GVRs from a [`ReadOnlySource`] by walking `/api`,
-/// `/api/<v>`, `/apis`, and `/apis/<group>/<version>`.
+/// Discovers mirrorable GVRs via aggregated roots or bounded legacy reads.
 pub async fn discover_source(
     source: &ReadOnlySource,
     filter: &DiscoveryFilter,
@@ -1168,54 +1113,20 @@ pub async fn discover_source(
     let mut snapshot = DiscoverySnapshot::default();
     let mut seen_gr: BTreeSet<(String, String)> = BTreeSet::new();
 
-    // 1. Core group (`/api` -> `/api/<version>`).
-    let api_root = source.get_discovery_json("/api").await?;
-    let core_versions = extract_string_array(&api_root, "versions");
-    for version in core_versions {
-        let path = format!("/api/{version}");
-        let doc = source.get_discovery_json(&path).await?;
-        ingest_resource_list("", &version, &doc, filter, &mut seen_gr, &mut snapshot);
-    }
-
-    // 2. Named groups (`/apis` -> `/apis/<group>/<version>`), visiting
-    // `preferredVersion` first for every group so multi-version groups and CRDs
-    // are mirrored once at their preferred version while resources present only
-    // in a non-preferred version are still discovered.
-    let apis_root = source.get_discovery_json("/apis").await?;
-    if let Some(groups) = apis_root.get("groups").and_then(Value::as_array) {
-        for group_val in groups {
-            let Some(group_name) = group_val.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if group_name.is_empty() {
-                continue;
+    let batch = fetch::Client::Source(source.clone()).load(None).await?;
+    for (group, version, result) in batch.docs {
+        match result {
+            Ok(doc) => {
+                ingest_resource_list(&group, &version, &doc, filter, &mut seen_gr, &mut snapshot);
             }
-            let ordered_versions = ordered_group_versions(group_val);
-            for version in ordered_versions {
-                let path = format!("/apis/{group_name}/{version}");
-                let doc = match source.get_discovery_json(&path).await {
-                    Ok(doc) => doc,
-                    Err(err) => {
-                        // An unavailable group must not abort cluster discovery,
-                        // but it is RECORDED (never silently dropped) unless the
-                        // group/version is deliberately excluded.
-                        if !filter.excludes_group_version(group_name, &version) {
-                            snapshot.failures.push(DiscoveryFailure {
-                                group_version: format!("{group_name}/{version}"),
-                                reason: err.to_string(),
-                            });
-                        }
-                        continue;
-                    }
-                };
-                ingest_resource_list(
-                    group_name,
-                    &version,
-                    &doc,
-                    filter,
-                    &mut seen_gr,
-                    &mut snapshot,
-                );
+            Err(err) if group.is_empty() => return Err(err),
+            Err(err) => {
+                if !filter.excludes_group_version(&group, &version) {
+                    snapshot.failures.push(DiscoveryFailure {
+                        group_version: format!("{group}/{version}"),
+                        reason: err.to_string(),
+                    });
+                }
             }
         }
     }
@@ -1887,3 +1798,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fetch_tests;

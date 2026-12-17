@@ -230,6 +230,15 @@ impl TargetGate {
 
     // -- reads (never gated) ------------------------------------------------
 
+    pub(crate) async fn aggregated_root(
+        &self,
+        path: &str,
+    ) -> Result<rk_client_remote::ConditionalResponse, ClientError> {
+        self.client
+            .get_aggregated_discovery(&self.ctx, path, None)
+            .await
+    }
+
     pub(crate) async fn get_path(&self, path: &str) -> Result<(ContentFormat, Bytes), ClientError> {
         self.client.get_path(&self.ctx, path).await
     }

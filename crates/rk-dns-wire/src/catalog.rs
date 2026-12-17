@@ -1146,7 +1146,24 @@ impl DnsCatalog {
         recursion_available: bool,
         out: &mut [u8],
     ) -> ResolveOutcome {
-        match parse_query(packet) {
+        self.resolve_parsed(
+            &parse_query(packet),
+            transport,
+            server_edns_cap,
+            recursion_available,
+            out,
+        )
+    }
+
+    pub(crate) fn resolve_parsed(
+        &self,
+        parsed: &ParseOutcome,
+        transport: Transport,
+        server_edns_cap: u16,
+        recursion_available: bool,
+        out: &mut [u8],
+    ) -> ResolveOutcome {
+        match *parsed {
             ParseOutcome::Drop => ResolveOutcome::Drop,
             ParseOutcome::QueryError { query, rcode } => {
                 if let Some(mut rb) = ResponseBuilder::new(

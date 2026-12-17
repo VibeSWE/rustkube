@@ -1369,7 +1369,7 @@ fn hash_reply(h: u64, r: RestReply) -> u64 {
             }
             fnv1a(h, &[0xfd])
         }
-        RestReply::Watch(_) => panic!("unexpected watch reply"),
+        RestReply::Watch(_) | RestReply::Stream(_) => panic!("unexpected watch/stream reply"),
     }
 }
 

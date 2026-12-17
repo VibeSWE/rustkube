@@ -1,8 +1,8 @@
 //! Genuine gRPC-over-HTTP/2 KMS v2 transport on a Unix socket (the transport
 //! kube-apiserver uses for `unix://` KMS v2 plugins), with zero async runtime.
 //!
-//! One connection per call (prior-knowledge cleartext HTTP/2, `h2c`): client preface,
-//! `SETTINGS`, one `POST /v2.KeyManagementService/{Status,Encrypt,Decrypt}` stream
+//! Persistent prior-knowledge cleartext HTTP/2 (`h2c`): one client preface,
+//! `SETTINGS`, then one odd-numbered `POST /v2.KeyManagementService/{Status,Encrypt,Decrypt}` stream
 //! (`content-type: application/grpc`, `te: trailers`, `grpc-timeout`) carrying one
 //! length-prefixed protobuf message, then response headers, one message and the
 //! `grpc-status` trailers (or a trailers-only response). HPACK is decoded in full
@@ -13,7 +13,7 @@
 //! **One absolute deadline** (`timeout` from the start of the call) bounds everything:
 //! `connect(2)` (`SO_SNDTIMEO` is set *before* connecting, which bounds a Linux
 //! `AF_UNIX` connect to a listener with a full / never-accepted backlog), and each
-//! `write(2)` / `read(2)` gets only the time *remaining* until that deadline, so
+//! `write(2)` / `read(2)` checks the remaining time (at millisecond resolution), so
 //! neither a stalled connect, a partial write nor a slow-dripping plugin can stretch a
 //! call past it.
 //!
@@ -24,9 +24,14 @@
 //! secret inside), and the request body is written straight from the caller's
 //! zeroizing buffer without an intermediate copy.
 
-use std::io::{self, Read, Write};
+#[cfg(test)]
+mod reuse;
+mod socket;
+
+use std::io::{self, IoSlice};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, SockAddr, Socket, Type};
@@ -50,9 +55,11 @@ const RECV_WINDOW: u32 = 1 << 20;
 const DEFAULT_WINDOW: i64 = 65_535;
 const MAX_HEADER_LIST: usize = 16 * 1024;
 const GRPC_PREFIX_LEN: usize = 5;
-const STREAM: u32 = 1;
+const IDLE_TTL: Duration = Duration::from_secs(30);
+const LAST_STREAM: u32 = 0x7fff_ffff;
 
 /// HTTP/2 `CANCEL` error code (RFC 9113 §7).
+const RST_REFUSED_STREAM: u32 = 0x7;
 const RST_CANCEL: u32 = 0x8;
 /// How close to our deadline a server-side `CANCEL` still counts as the propagated
 /// `grpc-timeout` expiring (the plugin's timer starts after ours and the kernel's
@@ -89,11 +96,27 @@ impl KmsV2UnixSocketProvider {
 }
 
 /// gRPC-over-HTTP/2 client transport for a KMS v2 plugin's Unix socket.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct UnixSocketTransport {
     path: PathBuf,
     max_message: usize,
     authority: String,
+    idle: Arc<Mutex<Option<CachedConn>>>,
+}
+
+struct CachedConn {
+    conn: Conn,
+    since: Instant,
+}
+
+impl std::fmt::Debug for UnixSocketTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnixSocketTransport")
+            .field("path", &self.path)
+            .field("max_message", &self.max_message)
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnixSocketTransport {
@@ -104,6 +127,7 @@ impl UnixSocketTransport {
             path: path.into(),
             max_message: DEFAULT_MAX_KMS_MESSAGE,
             authority: "localhost".to_owned(),
+            idle: Arc::default(),
         }
     }
 
@@ -138,13 +162,59 @@ impl KmsTransport for UnixSocketTransport {
                 "kms request exceeds the message cap",
             ));
         }
-        let mut conn = Conn::new(connect(&self.path, deadline)?, deadline, self.max_message);
-        conn.start(method, &self.authority)?;
-        conn.send_body(request)?;
-        while !conn.resp.done {
-            conn.process_one()?;
+        // Take exclusive ownership, never hold the cache lock over I/O or
+        // allocation. Concurrent callers may dial independently.
+        let cached = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut cached =
+            cached.filter(|c| c.since.elapsed() < IDLE_TTL && c.conn.stream < LAST_STREAM);
+        loop {
+            let reused = cached.is_some();
+            let mut conn = if let Some(mut entry) = cached.take() {
+                entry.conn.stream += 2;
+                entry.conn.stream_consumed = 0;
+                entry.conn.stream_window = entry.conn.peer_initial_window;
+                entry.conn.stale = false;
+                entry.conn.refused = false;
+                entry.conn.request_sent = false;
+                entry.conn.deadline = deadline;
+                entry.conn.max_message = self.max_message;
+                entry.conn
+            } else {
+                Conn::new(connect(&self.path, deadline)?, deadline, self.max_message)
+            };
+            match conn.rpc(method, &self.authority, request) {
+                Ok(message) => {
+                    if !conn.goaway {
+                        conn.resp = Response::default();
+                        let entry = CachedConn {
+                            conn,
+                            since: Instant::now(),
+                        };
+                        let old = self
+                            .idle
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .replace(entry);
+                        drop(old);
+                    }
+                    return Ok(message);
+                }
+                Err(e)
+                    if reused
+                        && conn.stale
+                        && !conn.resp.got_headers
+                        && e.kind() == KmsErrorKind::ProviderUnavailable
+                        && (method != KmsMethod::Encrypt || !conn.request_sent || conn.refused) =>
+                {
+                    remaining(deadline)?;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        conn.into_message()
     }
 }
 
@@ -308,9 +378,16 @@ struct Response {
     block: Vec<u8>,
 }
 
-/// One HTTP/2 client connection carrying exactly one gRPC call on stream 1.
+/// One HTTP/2 session. HPACK, peer settings and connection windows span calls.
 struct Conn {
-    s: UnixStream,
+    s: socket::BufferedSocket,
+    stream: u32,
+    consumed: u32,
+    goaway: bool,
+    stale: bool,
+    refused: bool,
+    request_sent: bool,
+    stream_consumed: u32,
     deadline: Instant,
     max_message: usize,
     hpack: hpack::Decoder,
@@ -327,7 +404,14 @@ struct Conn {
 impl Conn {
     fn new(s: UnixStream, deadline: Instant, max_message: usize) -> Self {
         Self {
-            s,
+            s: socket::BufferedSocket::new(s),
+            stream: 1,
+            consumed: 0,
+            goaway: false,
+            stale: false,
+            refused: false,
+            request_sent: false,
+            stream_consumed: 0,
             deadline,
             max_message,
             hpack: hpack::Decoder::new(),
@@ -340,30 +424,32 @@ impl Conn {
         }
     }
 
-    fn write_all(&mut self, mut buf: &[u8]) -> Result<(), KmsError> {
+    fn rpc(
+        &mut self,
+        method: KmsMethod,
+        authority: &str,
+        request: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, KmsError> {
+        self.start(method, authority)?;
+        self.send_body(request)?;
+        self.request_sent = true;
+        while !self.resp.done {
+            self.process_one()?;
+        }
+        self.message()
+    }
+
+    fn write_parts(&mut self, parts: &mut [IoSlice<'_>]) -> Result<(), KmsError> {
         if self.draining {
             return Ok(());
         }
-        while !buf.is_empty() {
-            self.s
-                .set_write_timeout(Some(remaining(self.deadline)?))
-                .map_err(|e| io_err(&e))?;
-            match self.s.write(buf) {
-                Ok(0) => return Err(proto_err("kms plugin stopped reading")),
-                Ok(n) => buf = buf.get(n..).unwrap_or_default(),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    return Err(self.classify_early_close(io_err(&e)));
-                }
-                Err(e) => return Err(io_err(&e)),
+        match self.s.write(parts, self.deadline) {
+            Err(e) if e.kind() == KmsErrorKind::ProviderUnavailable => {
+                self.stale = true;
+                Err(self.classify_early_close(e))
             }
+            result => result,
         }
-        Ok(())
     }
 
     /// F-193: a write found the plugin gone (`EPIPE` / `ECONNRESET`). What the
@@ -393,24 +479,14 @@ impl Conn {
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), KmsError> {
-        let mut filled = 0;
-        while let Some(dst) = buf.get_mut(filled..).filter(|d| !d.is_empty()) {
-            self.s
-                .set_read_timeout(Some(remaining(self.deadline)?))
-                .map_err(|e| io_err(&e))?;
-            match self.s.read(dst) {
-                Ok(0) => {
-                    return Err(err(
-                        KmsErrorKind::ProviderUnavailable,
-                        "kms plugin closed the connection",
-                    ));
-                }
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(io_err(&e)),
-            }
+        let result = self.s.read_exact(buf, self.deadline);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == KmsErrorKind::ProviderUnavailable)
+        {
+            self.stale = true;
         }
-        Ok(())
+        result
     }
 
     fn write_frame(
@@ -420,29 +496,43 @@ impl Conn {
         stream: u32,
         payload: &[u8],
     ) -> Result<(), KmsError> {
-        self.write_all(&frame_header(payload.len(), ty, flags, stream))?;
-        self.write_all(payload)
+        let header = frame_header(payload.len(), ty, flags, stream);
+        self.write_parts(&mut [IoSlice::new(&header), IoSlice::new(payload)])
     }
 
     /// Preface, our SETTINGS, a connection WINDOW_UPDATE and the request HEADERS.
     fn start(&mut self, method: KmsMethod, authority: &str) -> Result<(), KmsError> {
         let mut out = Vec::with_capacity(320);
-        out.extend_from_slice(PREFACE);
-        let mut settings = Vec::with_capacity(18);
-        for (id, value) in [
-            (0x2u16, 0u32),                                            // ENABLE_PUSH
-            (0x4, RECV_WINDOW),                                        // INITIAL_WINDOW_SIZE
-            (0x6, u32::try_from(MAX_HEADER_LIST).unwrap_or(u32::MAX)), // MAX_HEADER_LIST_SIZE
-        ] {
-            settings.extend_from_slice(&id.to_be_bytes());
-            settings.extend_from_slice(&value.to_be_bytes());
+        if self.stream == 1 {
+            out.extend_from_slice(PREFACE);
+            let mut settings = Vec::with_capacity(18);
+            for (id, value) in [
+                (0x2u16, 0u32),                                            // ENABLE_PUSH
+                (0x4, RECV_WINDOW),                                        // INITIAL_WINDOW_SIZE
+                (0x6, u32::try_from(MAX_HEADER_LIST).unwrap_or(u32::MAX)), // MAX_HEADER_LIST_SIZE
+            ] {
+                settings.extend_from_slice(&id.to_be_bytes());
+                settings.extend_from_slice(&value.to_be_bytes());
+            }
+            push_frame(&mut out, T_SETTINGS, 0, 0, &settings);
+            let increment = RECV_WINDOW.saturating_sub(u32::try_from(DEFAULT_WINDOW).unwrap_or(0));
+            push_frame(&mut out, T_WINDOW_UPDATE, 0, 0, &increment.to_be_bytes());
         }
-        push_frame(&mut out, T_SETTINGS, 0, 0, &settings);
-        let increment = RECV_WINDOW.saturating_sub(u32::try_from(DEFAULT_WINDOW).unwrap_or(0));
-        push_frame(&mut out, T_WINDOW_UPDATE, 0, 0, &increment.to_be_bytes());
+        // Replenish all connection-level credit (including DATA padding)
+        // with the next request so even a maximum-size reply always fits.
+        if self.consumed != 0 {
+            push_frame(
+                &mut out,
+                T_WINDOW_UPDATE,
+                0,
+                0,
+                &self.consumed.to_be_bytes(),
+            );
+            self.consumed = 0;
+        }
         let block = request_headers(method.grpc_path(), authority, remaining(self.deadline)?);
-        push_frame(&mut out, T_HEADERS, F_END_HEADERS, STREAM, &block);
-        self.write_all(&out)
+        push_frame(&mut out, T_HEADERS, F_END_HEADERS, self.stream, &block);
+        self.write_parts(&mut [IoSlice::new(&out)])
     }
 
     /// Sends `prefix(5) || request` as DATA frames within the peer's flow-control
@@ -464,20 +554,15 @@ impl Conn {
             };
             let n = window.min(total - sent);
             let flags = if sent + n == total { F_END_STREAM } else { 0 };
-            self.write_all(&frame_header(n, T_DATA, flags, STREAM))?;
+            let header = frame_header(n, T_DATA, flags, self.stream);
             let to = sent + n;
-            if sent < GRPC_PREFIX_LEN {
-                let p = prefix
-                    .get(sent..to.min(GRPC_PREFIX_LEN))
-                    .unwrap_or_default();
-                self.write_all(p)?;
-            }
-            if to > GRPC_PREFIX_LEN {
-                let r = request
-                    .get(sent.saturating_sub(GRPC_PREFIX_LEN)..to - GRPC_PREFIX_LEN)
-                    .unwrap_or_default();
-                self.write_all(r)?;
-            }
+            let p = prefix
+                .get(sent..to.min(GRPC_PREFIX_LEN))
+                .unwrap_or_default();
+            let r = request
+                .get(sent.saturating_sub(GRPC_PREFIX_LEN)..to.saturating_sub(GRPC_PREFIX_LEN))
+                .unwrap_or_default();
+            self.write_parts(&mut [IoSlice::new(&header), IoSlice::new(p), IoSlice::new(r)])?;
             let n64 = i64::try_from(n).unwrap_or(i64::MAX);
             self.conn_window -= n64;
             self.stream_window -= n64;
@@ -523,7 +608,7 @@ impl Conn {
             T_SETTINGS => self.on_settings(flags, stream, &payload),
             T_PING => self.on_ping(flags, &payload),
             T_WINDOW_UPDATE => self.on_window_update(stream, &payload),
-            T_RST_STREAM if stream == STREAM => Err(self.on_rst_stream(&payload)),
+            T_RST_STREAM if stream == self.stream => Err(self.on_rst_stream(&payload)),
             T_GOAWAY => self.on_goaway(&payload),
             T_PUSH_PROMISE => Err(proto_err("unexpected PUSH_PROMISE")),
             // PRIORITY, RST_STREAM of other streams and unknown extension frames.
@@ -536,8 +621,13 @@ impl Conn {
     /// client, a `CANCEL` at or past our deadline is reported as a timeout.
     #[cold]
     #[inline(never)]
-    fn on_rst_stream(&self, payload: &[u8]) -> KmsError {
-        let cancelled = be_u32(payload).is_ok_and(|code| code == RST_CANCEL);
+    fn on_rst_stream(&mut self, payload: &[u8]) -> KmsError {
+        let code = be_u32(payload).ok();
+        if code == Some(RST_REFUSED_STREAM) {
+            self.stale = true;
+            self.refused = true;
+        }
+        let cancelled = code == Some(RST_CANCEL);
         let near_deadline =
             self.deadline.saturating_duration_since(Instant::now()) <= DEADLINE_RACE_SLACK;
         if cancelled && near_deadline {
@@ -551,9 +641,20 @@ impl Conn {
     }
 
     fn on_data(&mut self, flags: u8, stream: u32, payload: &[u8]) -> Result<(), KmsError> {
-        if stream != STREAM || !self.resp.got_headers || self.resp.done {
+        if stream != self.stream || !self.resp.got_headers || self.resp.done {
             return Err(proto_err("unexpected DATA frame"));
         }
+        let frame_len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        self.consumed = self
+            .consumed
+            .checked_add(frame_len)
+            .filter(|&n| n <= RECV_WINDOW)
+            .ok_or_else(|| proto_err("kms plugin exceeded receive window"))?;
+        self.stream_consumed = self
+            .stream_consumed
+            .checked_add(frame_len)
+            .filter(|&n| n <= RECV_WINDOW)
+            .ok_or_else(|| proto_err("kms plugin exceeded stream receive window"))?;
         let data = unpad(flags, payload)?;
         let needed = self.resp.body.len() + data.len();
         if needed > self.max_message + GRPC_PREFIX_LEN {
@@ -563,12 +664,23 @@ impl Conn {
         self.resp.body.extend_from_slice(data);
         if flags & F_END_STREAM != 0 {
             self.resp.done = true;
+        } else {
+            // Replenish connection and stream windows incrementally so padded
+            // maximum-size responses never stall waiting for the next RPC.
+            if self.consumed >= RECV_WINDOW / 2 {
+                let inc = core::mem::take(&mut self.consumed);
+                self.write_frame(T_WINDOW_UPDATE, 0, 0, &inc.to_be_bytes())?;
+            }
+            if self.stream_consumed >= RECV_WINDOW / 2 {
+                let inc = core::mem::take(&mut self.stream_consumed);
+                self.write_frame(T_WINDOW_UPDATE, 0, self.stream, &inc.to_be_bytes())?;
+            }
         }
         Ok(())
     }
 
     fn on_headers(&mut self, flags: u8, stream: u32, payload: &[u8]) -> Result<(), KmsError> {
-        if stream != STREAM || self.resp.done {
+        if stream != self.stream || self.resp.done {
             return Err(proto_err("unexpected HEADERS frame"));
         }
         let mut frag = unpad(flags, payload)?;
@@ -589,7 +701,7 @@ impl Conn {
     }
 
     fn on_continuation(&mut self, flags: u8, stream: u32, payload: &[u8]) -> Result<(), KmsError> {
-        if !self.resp.in_block || stream != STREAM {
+        if !self.resp.in_block || stream != self.stream {
             return Err(proto_err("unexpected CONTINUATION frame"));
         }
         if self.resp.block.len() + payload.len() > 2 * MAX_HEADER_LIST {
@@ -695,21 +807,33 @@ impl Conn {
         if inc == 0 {
             return Err(proto_err("zero WINDOW_UPDATE"));
         }
-        if stream == 0 {
-            self.conn_window += inc;
-        } else if stream == STREAM {
-            self.stream_window += inc;
+        let window = if stream == 0 {
+            &mut self.conn_window
+        } else if stream == self.stream {
+            &mut self.stream_window
+        } else {
+            return Ok(());
+        };
+        if *window > i64::from(0x7fff_ffff_u32) - inc {
+            return Err(proto_err("http/2 send window overflow"));
         }
+        *window += inc;
         Ok(())
     }
 
     fn on_goaway(&mut self, payload: &[u8]) -> Result<(), KmsError> {
+        if payload.len() < 8 {
+            return Err(proto_err("malformed GOAWAY"));
+        }
         let last = be_u32(
             payload
                 .get(..4)
                 .ok_or_else(|| proto_err("malformed GOAWAY"))?,
         )?;
-        if last & 0x7fff_ffff < STREAM && !self.resp.done {
+        self.goaway = true;
+        if last & LAST_STREAM < self.stream && !self.resp.done {
+            self.stale = true;
+            self.refused = true;
             return Err(err(
                 KmsErrorKind::ProviderUnavailable,
                 "kms plugin refused the stream (GOAWAY)",
@@ -720,7 +844,7 @@ impl Conn {
 
     /// Interprets the finished call: `grpc-status`, then exactly one uncompressed
     /// message.
-    fn into_message(self) -> Result<Zeroizing<Vec<u8>>, KmsError> {
+    fn message(&self) -> Result<Zeroizing<Vec<u8>>, KmsError> {
         let status = self
             .resp
             .grpc_status
@@ -728,7 +852,7 @@ impl Conn {
         if status != 0 {
             return Err(grpc_error(status));
         }
-        let body = self.resp.body;
+        let body = &self.resp.body;
         let (hdr, msg) = body
             .split_first_chunk::<GRPC_PREFIX_LEN>()
             .ok_or_else(|| proto_err("kms response carries no grpc message"))?;
@@ -752,6 +876,7 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     #[test]
     fn grpc_errors_never_carry_remote_text_and_padding_is_checked() {
@@ -765,7 +890,7 @@ mod tests {
         assert!(unpad(F_PADDED, &[4, 9, 0, 0]).is_err());
         assert!(unpad(F_PADDED, &[]).is_err());
         assert_eq!(unpad(0, &[1, 2]).unwrap(), &[1, 2]);
-        let h = frame_header(16_384, T_DATA, F_END_STREAM, STREAM);
+        let h = frame_header(16_384, T_DATA, F_END_STREAM, 1);
         assert_eq!(h, [0, 0x40, 0, 0, 1, 0, 0, 0, 1]);
     }
 

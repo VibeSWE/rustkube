@@ -6553,8 +6553,23 @@ async fn http_compression_and_keep_alive_across_endpoints() {
         100.0 * (1.0 - (gzip_summary.len() as f64) / (raw_summary.len() as f64)),
     );
 
+    for coding in ["gzip", "zstd"] {
+        let (status, headers, wire) = send(
+            &mut sender,
+            Method::GET,
+            "/metrics",
+            Some(&format!("{coding}, identity;q=0")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_ENCODING).unwrap(), coding);
+        assert_eq!(headers.get(VARY).unwrap(), "Accept-Encoding");
+        assert!(!decode(coding, &wire).is_empty());
+    }
+
     // 3. RFC 9110 `q=0` rejections -> 406 Not Acceptable + Vary: Accept-Encoding.
     for path in [
+        "/metrics",
         "/metrics/resource",
         "/stats/summary",
         "/containerLogs/default/tiny/app",

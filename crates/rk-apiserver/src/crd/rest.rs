@@ -1297,6 +1297,7 @@ where
             verb,
             manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
             confirmed_read_index,
+            stream_body: false,
         };
         let out = Box::pin(self.cr_dispatch(&call, &c)).await;
         let mutating = matches!(

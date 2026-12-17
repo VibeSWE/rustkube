@@ -34,6 +34,8 @@ use tokio::task::JoinHandle;
 
 use crate::runtime::PodRuntime;
 
+mod chunked;
+
 /// Probe kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ProbeKind {
@@ -430,10 +432,14 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
         let mut content_length_invalid = false;
         for l in lines.take_while(|l| !l.is_empty()) {
             let Some((k, v)) = l.split_once(':') else {
+                conn_close = true;
                 continue;
             };
+            if k != k.trim() || v.contains(['\r', '\n']) {
+                conn_close = true;
+            }
             let k = k.trim();
-            let v = v.trim();
+            let v = v.trim_matches([' ', '\t']);
             if k.eq_ignore_ascii_case("location") && location.is_none() {
                 location = Some(v.to_owned());
             } else if k.eq_ignore_ascii_case("connection") {
@@ -441,10 +447,8 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
                     conn_close = true;
                 }
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                is_chunked = !has_transfer_encoding && v.eq_ignore_ascii_case("chunked");
                 has_transfer_encoding = true;
-                if v.eq_ignore_ascii_case("chunked") {
-                    is_chunked = true;
-                }
             } else if k.eq_ignore_ascii_case("content-length") {
                 // RFC 9112 §6.3: reject invalid or conflicting Content-Length
                 // values for connection reuse.
@@ -506,12 +510,13 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let mut reusable = false;
-    if allow_keep_alive
-        && proto == "HTTP/1.1"
-        && !conn_close
-        && !has_transfer_encoding
-        && !(100..200).contains(&code)
-    {
+    let persistent =
+        allow_keep_alive && proto == "HTTP/1.1" && !conn_close && !(100..200).contains(&code);
+    if persistent && is_chunked && content_length.is_none() && code != 204 {
+        if let Some(end) = head_end {
+            reusable = chunked::drain(s, buf, end, &mut chunk).await.is_some();
+        }
+    } else if persistent && !has_transfer_encoding {
         let body_len = if matches!(code, 204 | 304) {
             Some(0)
         } else {
@@ -704,6 +709,19 @@ impl HttpProbeConn {
         Ok(Self::Tls(Box::new(tls)))
     }
 
+    /// Returns `true` only when the idle connection has neither EOF nor
+    /// unsolicited pending bytes (including TLS-buffered plaintext/records).
+    fn is_clean_idle(&mut self) -> bool {
+        let mut byte = [0u8; 1];
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let mut read_buf = tokio::io::ReadBuf::new(&mut byte);
+        let poll = match self {
+            Self::Plain(s) => core::pin::Pin::new(s).poll_read(&mut cx, &mut read_buf),
+            Self::Tls(s) => core::pin::Pin::new(&mut **s).poll_read(&mut cx, &mut read_buf),
+        };
+        matches!(poll, core::task::Poll::Pending)
+    }
+
     async fn exchange(
         &mut self,
         req_bytes: &[u8],
@@ -824,7 +842,10 @@ async fn http_get_cached_following(
 ) -> Result<HttpResponse, String> {
     // First hop: reuse cached keep-alive connection when available, retrying
     // cleanly once on a fresh dial if the idle socket was closed by the server.
-    let first = if let Some(mut conn) = cached_conn.take() {
+    let first = if let Some(mut conn) = cached_conn
+        .take()
+        .and_then(|mut c| c.is_clean_idle().then_some(c))
+    {
         match conn.exchange(req_bytes, allow_keep_alive, buf).await {
             Ok((r, reusable)) => {
                 if reusable {

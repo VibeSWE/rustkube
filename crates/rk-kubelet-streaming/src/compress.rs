@@ -1,5 +1,5 @@
 //! RFC 9110 §12.5.3 `Accept-Encoding` negotiation and bounded `zstd` / `gzip`
-//! response compression for kubelet HTTP/1.1 endpoints (`/metrics/resource`,
+//! response compression for kubelet HTTP/1.1 endpoints (`/metrics`, `/metrics/resource`,
 //! `/stats/summary`, and non-follow `/containerLogs`).
 
 use std::io::{self, Write as _};
@@ -12,11 +12,6 @@ use tokio::sync::{mpsc, watch};
 /// acceptable. Smaller bodies stay uncompressed unless the client rejects
 /// `identity` (`identity;q=0`).
 pub(crate) const COMPRESS_MIN_BYTES: usize = 512;
-
-/// Non-follow `/containerLogs` responses up to this size are buffered and
-/// compressed in one shot with an exact `Content-Length`; larger responses
-/// switch to bounded streaming compression so memory stays O(1).
-pub(crate) const LOG_PROBE_BYTES: usize = 64 * 1024;
 
 /// Chunk threshold at which the streaming log compressor flushes compressed
 /// bytes downstream.
@@ -209,16 +204,18 @@ impl StreamEncoder {
         }
     }
 
-    fn take_ready(&mut self, min_bytes: usize) -> Option<Bytes> {
+    fn flush_chunk(&mut self) -> io::Result<Bytes> {
         let buf = match self {
-            Self::Zstd(enc) => enc.get_mut(),
-            Self::Gzip(enc) => enc.get_mut(),
+            Self::Zstd(enc) => {
+                enc.flush()?;
+                enc.get_mut()
+            }
+            Self::Gzip(enc) => {
+                enc.flush()?;
+                enc.get_mut()
+            }
         };
-        if buf.len() >= min_bytes {
-            Some(Bytes::from(core::mem::take(buf)))
-        } else {
-            None
-        }
+        Ok(Bytes::from(core::mem::take(buf)))
     }
 
     fn finish(self) -> io::Result<Bytes> {
@@ -230,74 +227,115 @@ impl StreamEncoder {
     }
 }
 
-/// Bounded streaming compressor task for large (`> LOG_PROBE_BYTES`) non-follow
-/// `/containerLogs` responses.
+/// Keep channel waits asynchronous and offload individual codec steps onto the
+/// blocking pool so slow clients or long-lived follow streams never pin blocking
+/// worker threads while waiting for log reads or downstream backpressure.
 pub(crate) async fn pump_compressed_stream(
-    initial: Vec<u8>,
+    initial: Bytes,
     mut rx: mpsc::Receiver<io::Result<Bytes>>,
     out_tx: mpsc::Sender<io::Result<Bytes>>,
     encoding: ContentEncoding,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut enc = match StreamEncoder::new(encoding) {
-        Ok(enc) => Box::new(enc),
-        Err(err) => {
-            drop(out_tx.send(Err(err)).await);
+        Ok(enc) => enc,
+        Err(error) => {
+            drop(out_tx.send(Err(error)).await);
             return;
         }
     };
-
-    if let Err(err) = enc.write_all(&initial) {
-        drop(out_tx.send(Err(err)).await);
-        return;
-    }
-    drop(initial);
-    if let Some(chunk) = enc.take_ready(STREAM_FLUSH_BYTES) {
-        if out_tx.send(Ok(chunk)).await.is_err() {
-            return;
-        }
-    }
-
+    let mut first = true;
+    let mut pending = 0usize;
+    let mut next = Some(Ok(initial));
     loop {
-        if out_tx.is_closed() || *shutdown.borrow() {
+        if out_tx.is_closed() {
             return;
         }
-        let next = tokio::select! {
-            biased;
-            () = out_tx.closed() => return,
-            _ = shutdown.changed() => return,
-            item = rx.recv() => item,
-        };
-        match next {
-            Some(Ok(chunk)) => {
-                if let Err(err) = enc.write_all(&chunk) {
-                    drop(out_tx.send(Err(err)).await);
-                    return;
-                }
-                if let Some(ready) = enc.take_ready(STREAM_FLUSH_BYTES) {
-                    if out_tx.send(Ok(ready)).await.is_err() {
+        if *shutdown.borrow() {
+            drop(
+                out_tx
+                    .send(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "stream interrupted by shutdown",
+                    )))
+                    .await,
+            );
+            return;
+        }
+        let item = match next.take() {
+            Some(item) => Some(item),
+            None => tokio::select! {
+                biased;
+                () = out_tx.closed() => return,
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        drop(
+                            out_tx
+                                .send(Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "stream interrupted by shutdown",
+                                )))
+                                .await,
+                        );
                         return;
                     }
+                    continue;
                 }
+                item = rx.recv() => item,
+            },
+        };
+        let Some(chunk) = item else {
+            match tokio::task::spawn_blocking(move || enc.finish()).await {
+                Ok(Ok(tail)) if !tail.is_empty() => drop(out_tx.send(Ok(tail)).await),
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => drop(out_tx.send(Err(error)).await),
+                Err(error) => drop(out_tx.send(Err(io::Error::other(error))).await),
             }
-            Some(Err(err)) => {
-                // Propagate the upstream read error without finalizing the compressed frame
-                // so the HTTP/1.1 chunked response aborts cleanly rather than truncating silently.
-                drop(out_tx.send(Err(err)).await);
+            return;
+        };
+        // Do not finalize a frame after an upstream read error.
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                drop(out_tx.send(Err(error)).await);
                 return;
             }
-            None => match enc.finish() {
-                Ok(tail) => {
-                    if !tail.is_empty() {
-                        drop(out_tx.send(Ok(tail)).await);
+        };
+        let step = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for part in chunk.chunks(STREAM_FLUSH_BYTES) {
+                enc.write_all(part)?;
+                pending += part.len();
+                if first || pending >= STREAM_FLUSH_BYTES {
+                    first = false;
+                    let flushed = enc.flush_chunk()?;
+                    if !flushed.is_empty() {
+                        out.push(flushed);
                     }
-                    return;
+                    pending = 0;
                 }
-                Err(err) => {
-                    drop(out_tx.send(Err(err)).await);
-                    return;
-                }
-            },
+            }
+            Ok::<_, io::Error>((enc, first, pending, out))
+        })
+        .await;
+        let (next_enc, next_first, next_pending, out) = match step {
+            Ok(Ok(state)) => state,
+            Ok(Err(error)) => {
+                drop(out_tx.send(Err(error)).await);
+                return;
+            }
+            Err(error) => {
+                drop(out_tx.send(Err(io::Error::other(error))).await);
+                return;
+            }
+        };
+        enc = next_enc;
+        first = next_first;
+        pending = next_pending;
+        for buf in out {
+            if out_tx.send(Ok(buf)).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -310,6 +348,32 @@ mod tests {
     use http::header::HeaderValue;
 
     use super::*;
+
+    #[tokio::test]
+    async fn first_flush_precedes_eof_and_read_errors_abort_the_frame() {
+        for encoding in [ContentEncoding::Zstd, ContentEncoding::Gzip] {
+            let (tx, rx) = mpsc::channel(1);
+            let (out, mut wire) = mpsc::channel(1);
+            let (_stop, shutdown) = watch::channel(false);
+            let pump = tokio::spawn(pump_compressed_stream(
+                Bytes::from_static(b"first line"),
+                rx,
+                out,
+                encoding,
+                shutdown,
+            ));
+            let first = tokio::time::timeout(std::time::Duration::from_secs(2), wire.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!first.is_empty());
+            tx.send(Err(io::Error::other("read failed"))).await.unwrap();
+            assert!(wire.recv().await.unwrap().is_err());
+            pump.await.unwrap();
+            assert!(wire.recv().await.is_none());
+        }
+    }
 
     fn headers(values: &[&str]) -> HeaderMap {
         let mut map = HeaderMap::new();
