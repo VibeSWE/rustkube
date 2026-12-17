@@ -40,8 +40,8 @@ use rk_apiserver::node_proxy::ProxyRoute;
 use rk_apiserver::rest::{WatchResponse, error_response, error_response_for_request};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, BodyError, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT,
-    MAX_BODY_BYTES, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, WatchCompressor,
-    encode_watch_batch, flush_watch_trailer, next_bookmark_time, watch_deadline,
+    MAX_BODY_BYTES, MAX_CONNECTIONS, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT,
+    WatchCompressor, encode_watch_batch, flush_watch_trailer, next_bookmark_time, watch_deadline,
 };
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ConnPeer, Decision,
@@ -55,7 +55,7 @@ use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -423,6 +423,7 @@ where
         shared,
         shutdown_rx,
         stop_tx,
+        MAX_CONNECTIONS,
     ));
     Ok(HttpsHandle {
         addr: local_addr,
@@ -437,10 +438,12 @@ async fn accept_loop<S>(
     shared: Arc<Shared<S>>,
     mut shutdown: oneshot::Receiver<()>,
     stop_tx: watch::Sender<Option<Instant>>,
+    max_connections: usize,
 ) where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
+    let conn_permits = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut conns: Vec<JoinHandle<()>> = Vec::new();
     loop {
         tokio::select! {
@@ -452,15 +455,20 @@ async fn accept_loop<S>(
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 };
-                drop(stream.set_nodelay(true));
                 conns.retain(|h| !h.is_finished());
                 if conns.capacity() > 64 && conns.len() * 4 < conns.capacity() {
                     conns.shrink_to(conns.len().max(16));
                 }
+                let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                drop(stream.set_nodelay(true));
                 let shared = Arc::clone(&shared);
                 let acceptor = acceptor.clone();
-                // PERF-ALLOW(spawn-in-loop): one task per accepted connection
+                // PERF-ALLOW(spawn-in-loop): one task per accepted connection (bounded by conn_permits)
                 conns.push(tokio::spawn(async move {
+                    let _permit = permit;
                     let Ok(Ok(mut tls)) =
                         tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
                     else {

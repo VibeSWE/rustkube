@@ -188,6 +188,30 @@ fn live_batch_fanout_does_not_allocate_once_warm() {
     }
 }
 
+#[test]
+fn decode_continue_steady_state_alloc_gate() {
+    use rk_mvcc_cacher::{decode_continue, encode_continue};
+    use rk_store_api::Revision;
+    let empty_tok = encode_continue(Revision(Revision::INITIAL.get() + 42), b"").unwrap();
+    for _ in 0..16 {
+        let (n, res) = allocs_of(|| decode_continue(&empty_tok));
+        let (rev, key) = res.unwrap();
+        assert_eq!(rev, Revision(Revision::INITIAL.get() + 42));
+        assert!(key.is_empty());
+        assert_eq!(n, 0, "empty-key decode_continue must not allocate");
+    }
+    let key_tok =
+        encode_continue(Revision(Revision::INITIAL.get() + 99), b"/pods/default/a").unwrap();
+    let (n, res) = allocs_of(|| decode_continue(&key_tok));
+    let (rev, key) = res.unwrap();
+    assert_eq!(rev, Revision(Revision::INITIAL.get() + 99));
+    assert_eq!(key.as_ref(), b"/pods/default/a");
+    assert!(
+        n <= 1,
+        "decode_continue allocated {n} times (expected <= 1)"
+    );
+}
+
 /// Run explicitly in an optimized build with `--ignored --nocapture`.
 /// Time only the writer. Drain and validate every subscriber between commits.
 #[test]

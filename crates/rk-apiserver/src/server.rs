@@ -64,7 +64,7 @@ use rk_wire::{EventType, Method, WireFormat};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -81,6 +81,10 @@ use crate::rest::{
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum simultaneous TCP connections accepted by [`ApiServer`] and the
+/// single-binary HTTPS listeners (matching the bounded-accept pattern of
+/// `rk-kubelet-streaming` and `rk-csi-node`).
+pub const MAX_CONNECTIONS: usize = 4096;
 /// Upstream's default `minRequestTimeout` (30 m). Built-in and custom
 /// resource watches with `timeoutSeconds` unset or `0` live a random
 /// `[30m, 60m)` derived from it (`rest::watch_timeout`); a stream
@@ -369,6 +373,7 @@ pub struct ApiServer<S: KvStore> {
     observer: Option<RequestObserver>,
     body_read_timeout: Duration,
     compaction: Option<CompactionConfig>,
+    max_connections: usize,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
@@ -447,6 +452,7 @@ where
             observer: None,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             compaction: None,
+            max_connections: MAX_CONNECTIONS,
         }
     }
 
@@ -520,6 +526,14 @@ where
         self
     }
 
+    /// Maximum simultaneous TCP connections accepted (clamped to `>= 1`;
+    /// defaults to [`MAX_CONNECTIONS`]).
+    #[must_use]
+    pub const fn with_max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max;
+        self
+    }
+
     /// Binds `addr` and serves. With the aggregation layer, the stored
     /// `APIService` routes are published before the listener accepts (a
     /// failure is retried before the first request is routed).
@@ -577,6 +591,7 @@ where
             shared,
             shutdown_rx,
             stop_tx,
+            self.max_connections.max(1),
         ));
         Ok(ServerHandle {
             addr,
@@ -593,10 +608,12 @@ async fn accept_loop<S>(
     shared: Arc<Shared<S>>,
     mut shutdown: oneshot::Receiver<()>,
     stop_tx: watch::Sender<Option<Instant>>,
+    max_connections: usize,
 ) where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
+    let conn_permits = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut conns: Vec<JoinHandle<()>> = Vec::new();
     loop {
         tokio::select! {
@@ -608,12 +625,20 @@ async fn accept_loop<S>(
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 };
-                drop(stream.set_nodelay(true));
                 conns.retain(|h| !h.is_finished());
+                if conns.capacity() > 64 && conns.len() * 4 < conns.capacity() {
+                    conns.shrink_to(conns.len().max(16));
+                }
+                let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                drop(stream.set_nodelay(true));
                 let shared = Arc::clone(&shared);
                 let acceptor = acceptor.clone();
-                // PERF-ALLOW(spawn-in-loop): one task per accepted connection
+                // PERF-ALLOW(spawn-in-loop): one task per accepted connection (bounded by conn_permits)
                 conns.push(tokio::spawn(async move {
+                    let _permit = permit;
                     match acceptor {
                         None => {
                             Box::pin(serve_conn(
@@ -2222,5 +2247,69 @@ mod bookmark_schedule_tests {
             };
             assert_eq!(decoded, raw_expected);
         }
+    }
+
+    #[tokio::test]
+    async fn accept_loop_enforces_max_connections_cap() {
+        use super::{ApiPipeline, ApiServer, Arc, Duration};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpStream;
+
+        let pipe = Arc::new(ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new()));
+        let srv = ApiServer::new(pipe)
+            .with_max_connections(2)
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        // Hold both permits with two live TCP connections.
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        // Send partial HTTP request headers so both connections are accepted and active.
+        c1.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        c2.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Third connection exceeds max_connections=2 and must be closed immediately.
+        let mut c3 = TcpStream::connect(addr).await.unwrap();
+        drop(
+            c3.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await,
+        );
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), c3.read(&mut buf))
+            .await
+            .expect("capped connection must close promptly");
+        match n {
+            Ok(0) | Err(_) => {}
+            Ok(k) => panic!(
+                "expected capped 3rd connection to be rejected, got {:?}",
+                String::from_utf8_lossy(&buf[..k])
+            ),
+        }
+
+        // Dropping one held connection releases its permit; a new request succeeds.
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut c4 = TcpStream::connect(addr).await.unwrap();
+        c4.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c4.read_to_end(&mut resp))
+            .await
+            .expect("permitted request must complete")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200"), "unexpected reply: {text}");
+
+        drop(c2);
+        srv.shutdown().await;
     }
 }

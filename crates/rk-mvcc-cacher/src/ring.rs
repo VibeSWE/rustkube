@@ -34,11 +34,15 @@
 //! value/key (the live `cur` buffer is shared with the tree and charged when it is
 //! itself superseded) plus a fixed per-delta overhead.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use rk_store_api::{KvEntry, Revision, StoreError, WatchEvent};
+
+use crate::err_compacted;
+use crate::fxhash::FxHashMap;
 
 /// Fixed bookkeeping cost charged per retained delta (Arc + slot + headers).
 pub const DELTA_OVERHEAD_BYTES: usize = 96;
@@ -287,7 +291,7 @@ pub struct DeltaRing {
     /// Retained revisions touching each key (ascending, deduplicated) with the
     /// key's first delta offset in that revision. Exactly the keys of the retained
     /// deltas: bounded by [`Self::len`].
-    key_revs: HashMap<Bytes, KeyRevs>,
+    key_revs: FxHashMap<Bytes, KeyRevs>,
     floor: u64,
     events: usize,
     charged: usize,
@@ -332,7 +336,7 @@ impl DeltaRing {
         DeltaRing {
             deltas: VecDeque::new(),
             times: VecDeque::new(),
-            key_revs: HashMap::new(),
+            key_revs: FxHashMap::default(),
             floor,
             events: 0,
             charged: 0,
@@ -457,6 +461,7 @@ impl DeltaRing {
         // past the hard budget always, past the soft budget only while the oldest
         // entry is at least `min_age_ns` old.
         let mut evicted = false;
+        let mut forced_inc = 0u64;
         loop {
             let events = self.events.saturating_add(len);
             let bytes = self.charged.saturating_add(charge);
@@ -469,10 +474,11 @@ impl DeltaRing {
             if young && !over_hard {
                 break;
             }
-            self.forced = self.forced.saturating_add(u64::from(young));
+            forced_inc = forced_inc.saturating_add(u64::from(young));
             self.evict_front();
             evicted = true;
         }
+        self.forced = self.forced.saturating_add(forced_inc);
         if evicted {
             self.shrink_after_evict();
         }
@@ -484,11 +490,11 @@ impl DeltaRing {
             };
             // A key written several times in one batch is indexed once, at its
             // first offset (whose `prev` is the pre-batch value).
-            let key = d.key();
-            if let Some(revs) = self.key_revs.get_mut(key.as_ref()) {
-                revs.push_if_new_rev(d.rev, off);
-            } else {
-                self.key_revs.insert(key.clone(), KeyRevs::One(d.rev, off));
+            match self.key_revs.entry(d.key().clone()) {
+                Entry::Occupied(mut occ) => occ.get_mut().push_if_new_rev(d.rev, off),
+                Entry::Vacant(vac) => {
+                    vac.insert(KeyRevs::One(d.rev, off));
+                }
             }
         }
         #[cfg(test)]
@@ -520,7 +526,7 @@ impl DeltaRing {
         self.deltas.shrink_to(64);
         self.times.clear();
         self.times.shrink_to(64);
-        self.key_revs = HashMap::new();
+        self.key_revs = FxHashMap::default();
         self.events = 0;
         self.charged = 0;
         self.floor = rev;
@@ -552,9 +558,7 @@ impl DeltaRing {
         }
         let (len, cap) = (self.key_revs.len(), self.key_revs.capacity());
         if len == 0 {
-            if cap > 0 {
-                self.key_revs = HashMap::new();
-            }
+            self.key_revs = FxHashMap::default();
         } else if cap > KEY_INDEX_SHRINK_MIN_CAP && cap > len.saturating_mul(4) {
             self.key_revs.shrink_to_fit();
         }
@@ -569,10 +573,9 @@ impl DeltaRing {
             self.events -= entry.len();
             let rev = entry.rev();
             for d in entry.as_slice() {
-                let key: &[u8] = d.key();
-                if let Some(revs) = self.key_revs.get_mut(key) {
-                    if revs.pop_front_if_rev(rev) {
-                        self.key_revs.remove(key);
+                if let Entry::Occupied(mut occ) = self.key_revs.entry(d.key().clone()) {
+                    if occ.get_mut().pop_front_if_rev(rev) {
+                        occ.remove();
                     }
                 }
             }
@@ -664,10 +667,7 @@ impl DeltaRing {
     /// Fail with `410 Gone` if `rev` is below the floor.
     pub fn check(&self, rev: u64) -> Result<(), StoreError> {
         if rev < self.floor {
-            Err(StoreError::Compacted {
-                requested: Revision(rev),
-                compacted: Revision(self.floor),
-            })
+            Err(err_compacted(rev, self.floor))
         } else {
             Ok(())
         }

@@ -583,6 +583,21 @@ impl ServerHandle {
     }
 }
 
+/// Initial backoff on transient `listener.accept()` errors (`EMFILE`/`ENFILE`).
+const ACCEPT_ERR_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
+/// Upper bound on `listener.accept()` error backoff so recovery stays prompt
+/// while eliminating 100% CPU busy-spin under fd exhaustion.
+const ACCEPT_ERR_BACKOFF_MAX: Duration = Duration::from_millis(200);
+
+const fn next_accept_err_backoff(current: Duration) -> Duration {
+    let doubled = current.saturating_mul(2);
+    if doubled.as_nanos() > ACCEPT_ERR_BACKOFF_MAX.as_nanos() {
+        ACCEPT_ERR_BACKOFF_MAX
+    } else {
+        doubled
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     acceptor: TlsAcceptor,
@@ -591,6 +606,7 @@ async fn accept_loop(
 ) {
     let conn_permits = Arc::new(Semaphore::new(state.limits.max_connections.max(1)));
     let mut conns = JoinSet::new();
+    let mut err_backoff = ACCEPT_ERR_BACKOFF_INITIAL;
 
     loop {
         while conns.try_join_next().is_some() {}
@@ -598,8 +614,20 @@ async fn accept_loop(
             biased;
             _ = stop.changed() => break,
             res = listener.accept() => match res {
-                Ok((stream, _peer)) => stream,
-                Err(_) => continue,
+                Ok((stream, _peer)) => {
+                    err_backoff = ACCEPT_ERR_BACKOFF_INITIAL;
+                    stream
+                }
+                Err(_) => {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => break,
+                        // PERF-ALLOW(fast-polling-timer): bounded accept error backoff (EMFILE/ENFILE)
+                        () = tokio::time::sleep(err_backoff) => {}
+                    }
+                    err_backoff = next_accept_err_backoff(err_backoff);
+                    continue;
+                }
             },
         };
         let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
@@ -1703,5 +1731,23 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), tracker.wait())
             .await
             .expect("TaskTracker::wait hung after aborting an unpolled task");
+    }
+
+    #[test]
+    fn accept_err_backoff_grows_bounded_and_caps_at_max() {
+        let mut cur = ACCEPT_ERR_BACKOFF_INITIAL;
+        let expected = [
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+            Duration::from_millis(160),
+            ACCEPT_ERR_BACKOFF_MAX,
+            ACCEPT_ERR_BACKOFF_MAX,
+        ];
+        for want in expected {
+            cur = next_accept_err_backoff(cur);
+            assert_eq!(cur, want);
+        }
     }
 }

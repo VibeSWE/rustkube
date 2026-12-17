@@ -4208,3 +4208,109 @@ fn f165b_cursor_reserving_inside_multi_key_live_admission_never_exceeds_the_budg
     drop(other);
     assert_eq!(s.stats().watch_buffer_bytes, 0);
 }
+
+#[test]
+fn retained_ledger_release_accounts_bytes_and_shrink_boundary() {
+    // Partial release subtracts exact released bytes and keeps remaining entries
+    // even when backing capacity exceeds the shrink threshold (64).
+    let mut ledger = RetainedLedger {
+        entries: VecDeque::with_capacity(128),
+        bytes: 350,
+        ..RetainedLedger::default()
+    };
+    ledger.entries.push_back((10, 100));
+    ledger.entries.push_back((20, 250));
+    ledger.release(Some(15));
+    assert_eq!(ledger.bytes, 250);
+    assert_eq!(ledger.entries.len(), 1);
+    assert!(ledger.entries.capacity() >= 128);
+
+    // Exact boundary (`capacity == 64`): kept when emptied.
+    let mut at_limit = RetainedLedger {
+        entries: VecDeque::with_capacity(64),
+        bytes: 50,
+        ..RetainedLedger::default()
+    };
+    assert_eq!(at_limit.entries.capacity(), 64);
+    at_limit.entries.push_back((10, 50));
+    at_limit.release(None);
+    assert!(at_limit.entries.is_empty());
+    assert_eq!(at_limit.bytes, 0);
+    assert_eq!(at_limit.entries.capacity(), 64);
+
+    // Below boundary (`capacity < 64`): kept when emptied.
+    let mut small = RetainedLedger {
+        entries: VecDeque::with_capacity(16),
+        bytes: 50,
+        ..RetainedLedger::default()
+    };
+    let small_cap = small.entries.capacity();
+    assert!(small_cap > 0 && small_cap < 64);
+    small.entries.push_back((10, 50));
+    small.release(None);
+    assert!(small.entries.is_empty());
+    assert_eq!(small.entries.capacity(), small_cap);
+
+    // Above boundary (`capacity > 64`): freed when emptied.
+    let mut large = RetainedLedger {
+        entries: VecDeque::with_capacity(65),
+        bytes: 50,
+        ..RetainedLedger::default()
+    };
+    assert!(large.entries.capacity() > 64);
+    large.entries.push_back((10, 50));
+    large.release(None);
+    assert!(large.entries.is_empty());
+    assert_eq!(large.entries.capacity(), 0);
+}
+
+#[test]
+fn apply_committed_batch_staged_revs_scratch_retention_boundary() {
+    assert!(STAGED_REVS_KEEP * size_of::<StagedRev>() <= 64 * 1024);
+    let s = MvccCacher::new();
+    let mut rev = s.current_revision().get();
+    let mut next_put = |k: &'static [u8]| {
+        rev += 1;
+        let r = Revision(rev);
+        CommittedEntry::Put {
+            put: CommittedPut {
+                key: Bytes::from_static(k),
+                value: Bytes::from_static(b"v"),
+                create_rev: r,
+                mod_rev: r,
+                version: 1,
+            },
+            flags: TxnReturnFlags {
+                return_prev: false,
+                return_current: false,
+            },
+        }
+    };
+
+    // Capacity below `STAGED_REVS_KEEP` is retained across rounds.
+    lock(&s.core.writer).staged_revs = Vec::with_capacity(16);
+    let mut entries = vec![next_put(b"/k/a")];
+    let mut outcomes = Vec::new();
+    s.apply_committed_batch_into(&mut entries, &mut outcomes)
+        .unwrap();
+    assert_eq!(lock(&s.core.writer).staged_revs.capacity(), 16);
+
+    // Exact boundary `STAGED_REVS_KEEP` is retained.
+    lock(&s.core.writer).staged_revs = Vec::with_capacity(STAGED_REVS_KEEP);
+    entries.push(next_put(b"/k/b"));
+    outcomes.clear();
+    s.apply_committed_batch_into(&mut entries, &mut outcomes)
+        .unwrap();
+    assert_eq!(
+        lock(&s.core.writer).staged_revs.capacity(),
+        STAGED_REVS_KEEP
+    );
+
+    // Above `STAGED_REVS_KEEP` is dropped instead of pinned.
+    lock(&s.core.writer).staged_revs = Vec::with_capacity(STAGED_REVS_KEEP + 1);
+    entries.push(next_put(b"/k/c"));
+    outcomes.clear();
+    s.apply_committed_batch_into(&mut entries, &mut outcomes)
+        .unwrap();
+    assert_eq!(lock(&s.core.writer).staged_revs.capacity(), 0);
+}

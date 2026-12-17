@@ -315,30 +315,40 @@ impl SymbolTable {
     /// prevents `SymId` ABA recycling while concurrent snapshots remain pinned.
     pub fn sweep_before(&mut self, watermark_epoch: u64) -> usize {
         let mut freed = 0;
-        let mask = self.table.len() - 1;
-        for (idx, slot) in self.slots.iter_mut().enumerate().skip(1) {
+        let Self {
+            slots,
+            arena,
+            table,
+            tombstones,
+            live_count,
+            dead_bytes,
+            free,
+            ..
+        } = self;
+        let mask = table.len() - 1;
+        for (idx, slot) in slots.iter_mut().enumerate().skip(1) {
             if slot.is_live() && slot.epoch < watermark_epoch {
                 // Remove from open-addressed table using arena bytes before marking dead.
                 let start = slot.off as usize;
                 let end = start + slot.len as usize;
-                let h = hash_bytes(self.arena.get(start..end).unwrap_or(&[]));
+                let h = hash_bytes(arena.get(start..end).unwrap_or(&[]));
                 let mut pos = (h as usize) & mask;
-                while let Some(bucket) = self.table.get_mut(pos) {
+                while let Some(bucket) = table.get_mut(pos) {
                     let entry = *bucket;
                     if entry == BUCKET_EMPTY {
                         break;
                     }
                     if entry == idx as u32 {
                         *bucket = BUCKET_TOMBSTONE;
-                        self.tombstones += 1;
+                        *tombstones += 1;
                         break;
                     }
                     pos = (pos + 1) & mask;
                 }
                 slot.epoch = SLOT_DEAD_EPOCH;
-                self.live_count -= 1;
-                self.dead_bytes += slot.len as usize;
-                self.free.push(idx as u32);
+                *live_count -= 1;
+                *dead_bytes += slot.len as usize;
+                free.push(idx as u32);
                 freed += 1;
             }
         }

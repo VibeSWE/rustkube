@@ -135,22 +135,123 @@ pub(crate) fn subvol_info_error(e: &io::Error) -> Status {
     error::status(code, format!("BTRFS_IOC_GET_SUBVOL_INFO: {e}"))
 }
 
-/// [`CommandRunner`] over `std::process::Command` with `LC_ALL=C`.
+/// Default upper bound on `btrfs` CLI execution so a wedged subvolume or quota
+/// command cannot pin blocking workers indefinitely.
+pub const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`CommandRunner`] over `std::process::Command` with `LC_ALL=C` and a
+/// bounded execution timeout ([`DEFAULT_COMMAND_TIMEOUT`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemRunner;
 
-impl CommandRunner for SystemRunner {
-    fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
-        let out = std::process::Command::new(program)
+impl SystemRunner {
+    /// Runs `program` with `args` and `LC_ALL=C`, killing and reaping it if it
+    /// does not exit within `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::TimedOut`] if `timeout` elapses before exit, or
+    /// any underlying spawn/wait I/O error.
+    pub fn run_with_timeout(
+        program: &str,
+        args: &[String],
+        timeout: std::time::Duration,
+    ) -> io::Result<CmdOutput> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut child = std::process::Command::new(program)
             .args(args)
             .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .output()?;
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = match std::thread::Builder::new()
+            .name("btrfs-stdout".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut r) = stdout_pipe {
+                    drop(r.read_to_end(&mut buf));
+                }
+                buf
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(e);
+            }
+        };
+        let stderr_reader = match std::thread::Builder::new()
+            .name("btrfs-stderr".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut r) = stderr_pipe {
+                    drop(r.read_to_end(&mut buf));
+                }
+                buf
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                drop(stdout_reader.join());
+                return Err(e);
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        let mut poll_delay = Duration::from_millis(1);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        drop(child.kill());
+                        drop(child.wait());
+                        // Do not block on pipe reader joins: a grandchild may still hold
+                        // inherited stdout/stderr descriptors open past the timeout.
+                        drop(stdout_reader);
+                        drop(stderr_reader);
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("{program} timed out after {}ms", timeout.as_millis()),
+                        ));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(poll_delay.min(remaining));
+                    poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    drop(stdout_reader.join());
+                    drop(stderr_reader.join());
+                    return Err(e);
+                }
+            }
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
         Ok(CmdOutput {
-            status: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
+    }
+}
+
+impl CommandRunner for SystemRunner {
+    fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
+        Self::run_with_timeout(program, args, DEFAULT_COMMAND_TIMEOUT)
     }
 }
 
@@ -508,5 +609,23 @@ mod tests {
             Code::ResourceExhausted
         );
         assert_eq!(classify_failure("boom"), Code::Internal);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_runner_timeout_kills_hung_subprocess() {
+        let start = std::time::Instant::now();
+        let err = SystemRunner::run_with_timeout(
+            "/bin/sh",
+            &["-c".to_owned(), "sleep 10".to_owned()],
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("hung btrfs subprocess must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must kill hung child promptly, took {:?}",
+            start.elapsed()
+        );
     }
 }

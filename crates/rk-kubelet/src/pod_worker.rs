@@ -1495,15 +1495,17 @@ impl<E: KubeletEnv> Worker<E> {
     /// Resource fit, then upstream `appArmorAdmitHandler` (F-286). A pod
     /// that fits but fails `AppArmor` admission never counts against other
     /// pods: its allocation is deactivated here.
-    fn admit_fit_and_apparmor(&self) -> std::result::Result<PodAlloc, AdmitError> {
+    async fn admit_fit_and_apparmor(&self) -> std::result::Result<PodAlloc, AdmitError> {
+        let pod = Arc::clone(&self.api_pod);
         let alloc = self
             .sh
-            .alloc
-            .add_pod_with_devices(&self.api_pod, self.sh.devices.as_ref())?;
+            .blocking(move |sh| sh.alloc.add_pod_with_devices(&pod, sh.devices.as_ref()))
+            .await?;
         match crate::apparmor::admit(&self.api_pod, self.sh.apparmor_host) {
             Ok(()) => Ok(alloc),
             Err((reason, message)) => {
-                self.sh.alloc.deactivate(&self.uid);
+                let uid = self.uid.clone();
+                self.sh.blocking(move |sh| sh.alloc.deactivate(&uid)).await;
                 Err(AdmitError::Rejected(crate::allocation::Rejection {
                     reason,
                     message,
@@ -1517,10 +1519,10 @@ impl<E: KubeletEnv> Worker<E> {
     /// pods. The allocation is checkpointed before this returns `Ok`.
     async fn admit_resources(&self) -> std::result::Result<PodAlloc, AdmitError> {
         let Some(dm) = &self.sh.devices else {
-            return self.admit_fit_and_apparmor();
+            return self.admit_fit_and_apparmor().await;
         };
         let admission = dm.begin_admission(&self.api_pod).await;
-        let alloc = self.admit_fit_and_apparmor()?;
+        let alloc = self.admit_fit_and_apparmor().await?;
         let unknown = dm.unknown_requests(&self.api_pod);
         if !unknown.is_empty() {
             let node = Box::pin(self.sh.deps.client.get_typed::<crate::api::NodeObj>(
@@ -1539,7 +1541,8 @@ impl<E: KubeletEnv> Worker<E> {
                     .and_then(|m| m.get(*name))
                     .is_some_and(|q| q.as_milli_i64() == Some(0))
             }) {
-                self.sh.alloc.deactivate(&self.uid);
+                let uid = self.uid.clone();
+                self.sh.blocking(move |sh| sh.alloc.deactivate(&uid)).await;
                 return Err(AdmitError::Rejected(crate::allocation::Rejection {
                     reason: crate::devices::REASON_UNEXPECTED_ADMISSION.to_owned(),
                     message: format!("node reports no allocatable {name}"),
@@ -1549,7 +1552,8 @@ impl<E: KubeletEnv> Worker<E> {
         match Box::pin(admission.allocate()).await {
             Ok(()) => Ok(alloc),
             Err(crate::devices::DeviceAdmitError::Rejected(reason, message)) => {
-                self.sh.alloc.deactivate(&self.uid);
+                let uid = self.uid.clone();
+                self.sh.blocking(move |sh| sh.alloc.deactivate(&uid)).await;
                 Err(AdmitError::Rejected(crate::allocation::Rejection {
                     reason,
                     message,
@@ -1642,7 +1646,12 @@ impl<E: KubeletEnv> Worker<E> {
         let Some(req) = self.sh.eviction.peek_request(&self.uid) else {
             return;
         };
-        if let Err(e) = self.sh.eviction_ckpt.record(&req) {
+        let req_clone = req.clone();
+        if let Err(e) = self
+            .sh
+            .blocking(move |sh| sh.eviction_ckpt.record(&req_clone))
+            .await
+        {
             self.record(
                 "",
                 EventType::Warning,
@@ -2492,7 +2501,7 @@ impl<E: KubeletEnv> Worker<E> {
         let mut groups = self.observe(true).await?;
         self.st.containers_mutated = false;
         Box::pin(self.adopt_and_verify(&groups)).await?;
-        self.confirm_lost_starts(&groups);
+        self.confirm_lost_starts(&groups).await;
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
             Box::pin(self.write_status_with_groups(false, Some(&groups)))
@@ -2905,6 +2914,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// (`Some(false)`) or unknown (`None`) one always gets the idempotent
     /// `DEL`, even for a `hostNetwork` pod (e.g. a mismatched leftover that
     /// was CNI-attached), so CNI IPs never leak.
+    #[allow(clippy::cognitive_complexity)]
     async fn release_stale_sandbox(
         &mut self,
         mode: KillMode,
@@ -2928,7 +2938,7 @@ impl<E: KubeletEnv> Worker<E> {
         // nothing is removed (retried).
         let captured = match Box::pin(self.ensure_journal()).await {
             Ok(()) => match self.observe_list().await {
-                Ok(pre) => self.journal_before_stop(&pre).map(|()| pre),
+                Ok(pre) => self.journal_before_stop(&pre).await.map(|()| pre),
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
@@ -2957,11 +2967,11 @@ impl<E: KubeletEnv> Worker<E> {
         }
         // The real exits after the stop: merged and durable before any
         // record is removed ([`Self::observe_list`]).
-        match self.observe_list().await.and_then(|list| {
-            // Include records that first appeared during the stop.
-            self.save_created(&list)?;
-            Ok(list)
-        }) {
+        let after_stop = match self.observe_list().await {
+            Ok(list) => self.save_created(&list).await.map(|()| list),
+            Err(e) => Err(e),
+        };
+        match after_stop {
             Ok(list) => {
                 for c in &list {
                     self.sh.probes.stop(&c.id);
@@ -4128,7 +4138,10 @@ impl<E: KubeletEnv> Worker<E> {
             .runtime
             .supports_user_namespaces_for_handler(runtime_handler)
         {
-            self.sh.userns.get_or_create(&self.uid)
+            let uid = self.uid.clone();
+            self.sh
+                .blocking(move |sh| sh.userns.get_or_create(&uid))
+                .await
         } else {
             Err(err(
                 ErrorKind::Runtime,
@@ -4319,7 +4332,12 @@ impl<E: KubeletEnv> Worker<E> {
             // resize sync re-applies pod-level limits and gates container
             // startup on that update, even when the desired allocation equals
             // the previously actuated one.
-            if let Err(e) = self.sh.alloc.reset_pod_level_actuation(&self.uid) {
+            let uid = self.uid.clone();
+            if let Err(e) = self
+                .sh
+                .blocking(move |sh| sh.alloc.reset_pod_level_actuation(&uid))
+                .await
+            {
                 let msg = format!(
                     "Failed to create pod sandbox: reset pod-level cgroup checkpoint: {}",
                     e.detail()
@@ -4798,7 +4816,7 @@ impl<E: KubeletEnv> Worker<E> {
             self.journal_merge(&list);
             let (groups, _garbage) = group_containers(list.clone());
             self.reconcile_entries(&groups);
-            self.persist_journal()?;
+            self.persist_journal().await?;
         }
         Ok(list)
     }
@@ -5211,7 +5229,7 @@ impl<E: KubeletEnv> Worker<E> {
             // kubelet crash after it never reads a clean exit on SIGTERM as
             // completion); without that write it is not stopped (retried,
             // the decision kept).
-            if !self.persist_replacement(cur, forced) {
+            if !self.persist_replacement(cur, forced).await {
                 continue;
             }
             // Stop only liveness/startup for this exact container incarnation so
@@ -5314,7 +5332,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// publishes `PodResizeInProgress` and `allocatedResources` before any
     /// runtime RPC).
     async fn allocate_resize(&mut self, supported: bool) -> bool {
-        match self.sh.alloc.resize(&self.api_pod, supported) {
+        let api_pod = Arc::clone(&self.api_pod);
+        match self
+            .sh
+            .blocking(move |sh| sh.alloc.resize(&api_pod, supported))
+            .await
+        {
             ResizeDecision::Unchanged => {
                 if self.refresh_allocation() {
                     self.mark_resize_accepted().await;
@@ -5408,7 +5431,9 @@ impl<E: KubeletEnv> Worker<E> {
                 .as_ref()
                 .is_some_and(|d| pod_dirty || pod_actuated.as_ref().is_none_or(|a| !d.same(a)));
 
-        let ctrs_to_actuate = self.collect_resize_containers(&pod, groups, supported);
+        let ctrs_to_actuate = self
+            .collect_resize_containers(&pod, groups, supported)
+            .await;
 
         let is_initial_pod_cgroup = pod_needs_actuation
             && !accepted
@@ -5476,7 +5501,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    fn collect_resize_containers(
+    async fn collect_resize_containers(
         &self,
         pod: &PodObj,
         groups: &HashMap<String, Incarnations>,
@@ -5495,7 +5520,13 @@ impl<E: KubeletEnv> Worker<E> {
                     .and_then(|g| g.current.as_ref())
                     .is_some_and(|cur| cur.id != old_id && cur.started_ns > 0)
                 {
-                    self.sh.alloc.clear_resize_restart(&self.uid, &c.name).ok();
+                    let uid = self.uid.clone();
+                    let cname = c.name.clone();
+                    drop(
+                        self.sh
+                            .blocking(move |sh| sh.alloc.clear_resize_restart(&uid, &cname))
+                            .await,
+                    );
                 }
             }
             if !supported {
@@ -5561,7 +5592,13 @@ impl<E: KubeletEnv> Worker<E> {
         match rt.update_pod_resources(&self.uid, &pre).await {
             Ok(()) => {
                 if pre == target {
-                    if let Err(e) = self.sh.alloc.set_pod_level_actuated(&self.uid, pd.clone()) {
+                    let uid = self.uid.clone();
+                    let pd_owned = pd.clone();
+                    if let Err(e) = self
+                        .sh
+                        .blocking(move |sh| sh.alloc.set_pod_level_actuated(&uid, pd_owned))
+                        .await
+                    {
                         return (Some(e.detail().to_owned()), Some(target), Some(pre));
                     }
                 }
@@ -5569,7 +5606,12 @@ impl<E: KubeletEnv> Worker<E> {
             }
             Err(e) => {
                 let clear = e.kind() != ErrorKind::Invalid;
-                self.sh.alloc.invalidate_pod_actuated(&self.uid, clear).ok();
+                let uid = self.uid.clone();
+                drop(
+                    self.sh
+                        .blocking(move |sh| sh.alloc.invalidate_pod_actuated(&uid, clear))
+                        .await,
+                );
                 (Some(e.detail().to_owned()), Some(target), None)
             }
         }
@@ -5599,10 +5641,13 @@ impl<E: KubeletEnv> Worker<E> {
                     || (!desired.same_memory(act) && restart("memory"))
             });
             if needs_restart {
+                let uid = self.uid.clone();
+                let cname = c.name.clone();
+                let old_id = cur.id.clone();
                 if let Err(e) = self
                     .sh
-                    .alloc
-                    .record_resize_restart(&self.uid, &c.name, &cur.id)
+                    .blocking(move |sh| sh.alloc.record_resize_restart(&uid, &cname, &old_id))
+                    .await
                 {
                     error = Some(e.detail().to_owned());
                     continue;
@@ -5610,7 +5655,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.spec_changed.insert(cur.id.clone());
                 // F340-R3-5: the replacement is in the journal before the
                 // stop; until it is, nothing is stopped (retried next sync).
-                if !self.persist_replacement(cur, true) {
+                if !self.persist_replacement(cur, true).await {
                     continue;
                 }
                 self.sh.probes.stop(&cur.id);
@@ -5633,20 +5678,26 @@ impl<E: KubeletEnv> Worker<E> {
             };
             match rt.update_container_resources(&cur.id, &limits).await {
                 Ok(()) => {
+                    let uid = self.uid.clone();
+                    let cname = c.name.clone();
+                    let desired_owned = desired.clone();
                     if let Err(e) = self
                         .sh
-                        .alloc
-                        .set_actuated(&self.uid, &c.name, desired.clone())
+                        .blocking(move |sh| sh.alloc.set_actuated(&uid, &cname, desired_owned))
+                        .await
                     {
                         error = Some(e.detail().to_owned());
                     }
                 }
                 Err(e) => {
                     let clear = e.kind() != ErrorKind::Invalid;
-                    self.sh
-                        .alloc
-                        .invalidate_actuated(&self.uid, &c.name, clear)
-                        .ok();
+                    let uid = self.uid.clone();
+                    let cname = c.name.clone();
+                    drop(
+                        self.sh
+                            .blocking(move |sh| sh.alloc.invalidate_actuated(&uid, &cname, clear))
+                            .await,
+                    );
                     error = Some(e.detail().to_owned());
                 }
             }
@@ -5668,15 +5719,23 @@ impl<E: KubeletEnv> Worker<E> {
             return None;
         }
         match rt.update_pod_resources(&self.uid, &target).await {
-            Ok(()) => self
-                .sh
-                .alloc
-                .set_pod_level_actuated(&self.uid, pd.clone())
-                .err()
-                .map(|e| e.detail().to_owned()),
+            Ok(()) => {
+                let uid = self.uid.clone();
+                let pd_owned = pd.clone();
+                self.sh
+                    .blocking(move |sh| sh.alloc.set_pod_level_actuated(&uid, pd_owned))
+                    .await
+                    .err()
+                    .map(|e| e.detail().to_owned())
+            }
             Err(e) => {
                 let clear = e.kind() != ErrorKind::Invalid;
-                self.sh.alloc.invalidate_pod_actuated(&self.uid, clear).ok();
+                let uid = self.uid.clone();
+                drop(
+                    self.sh
+                        .blocking(move |sh| sh.alloc.invalidate_pod_actuated(&uid, clear))
+                        .await,
+                );
                 Some(e.detail().to_owned())
             }
         }
@@ -6426,7 +6485,7 @@ impl<E: KubeletEnv> Worker<E> {
         // F340-R5-6: a decision, persisted as one (never an exit code a
         // restart rule could match).
         e.decided = true;
-        if self.persist_journal().is_err() {
+        if self.persist_journal().await.is_err() {
             self.set_wake(UNKNOWN_STATE_RESYNC);
             return;
         }
@@ -6485,7 +6544,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// first. `false` if it is not durable (no live journal entry for this
     /// attempt yet, or the write failed): nothing may be stopped, and the
     /// caller keeps its decision and retries.
-    fn persist_replacement(&mut self, cur: &ContainerInfo, forced: bool) -> bool {
+    async fn persist_replacement(&mut self, cur: &ContainerInfo, forced: bool) -> bool {
         let Some(e) = self
             .st
             .journal
@@ -6497,7 +6556,7 @@ impl<E: KubeletEnv> Worker<E> {
         let _advanced = e.observe(&Observed::of(cur));
         let live = matches!(e.current.phase, Phase::Running | Phase::Unknown);
         let _changed = e.mark_replace(forced);
-        live && self.persist_journal().is_ok()
+        live && self.persist_journal().await.is_ok()
     }
 
     /// `name` restarts whatever it exits with (a sidecar, or an app
@@ -6538,13 +6597,16 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.journal.get(name).is_some_and(|e| e.held) && !self.always_restarts(name)
     }
 
-    /// F-340: durably writes the journal (nothing when unchanged).
-    fn persist_journal(&self) -> Result<()> {
+    /// F-340: durably writes the journal on Tokio's blocking pool (nothing when unchanged).
+    async fn persist_journal(&self) -> Result<()> {
         if !self.st.journal_ready {
             return Err(err(ErrorKind::Runtime, "container journal not loaded yet"));
         }
         let entries: Vec<Entry> = self.st.journal.values().cloned().collect();
-        self.sh.prior_ckpt.record_journal(&self.uid, &entries)
+        let uid = self.uid.clone();
+        self.sh
+            .blocking(move |sh| sh.prior_ckpt.record_journal(&uid, &entries))
+            .await
     }
 
     /// F340-R4-2 / R4-4 (after the journal is seeded and durable,
@@ -6741,7 +6803,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.journal = journal;
         self.reconcile_entries(&groups);
         self.st.journal_ready = true;
-        if let Err(e) = self.persist_journal() {
+        if let Err(e) = self.persist_journal().await {
             self.st.journal_ready = false;
             self.st.journal_loaded = true;
             return Err(e);
@@ -6751,7 +6813,12 @@ impl<E: KubeletEnv> Worker<E> {
             // the lost history. A failed marker write keeps it uncertain
             // (the pod is seeded again after a restart only while it has
             // no journal).
-            let _kept = self.sh.prior_ckpt.resolve_uncertain(&self.uid).is_err();
+            let uid = self.uid.clone();
+            let _kept = self
+                .sh
+                .blocking(move |sh| sh.prior_ckpt.resolve_uncertain(&uid))
+                .await
+                .is_err();
         }
         self.report_uncertain_restarts(&restarting).await;
         self.report_total_loss(&rerun).await;
@@ -7125,7 +7192,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// every listed container is in the journal and each running one needs
     /// a replacement (unless `Never`); durably written. Err: nothing is
     /// stopped.
-    fn journal_before_stop(&mut self, list: &[ContainerInfo]) -> Result<()> {
+    async fn journal_before_stop(&mut self, list: &[ContainerInfo]) -> Result<()> {
         for x in list {
             if !matches!(
                 x.state,
@@ -7142,13 +7209,13 @@ impl<E: KubeletEnv> Worker<E> {
                 e.mark_replace(false);
             }
         }
-        self.save_created(list)
+        self.save_created(list).await
     }
 
     /// F340-R6-2: removing an observed Created record must not turn it
     /// into a lost run. Only the matching intent qualifies, never an older
     /// orphan or an attempt already observed running or exited.
-    fn save_created(&mut self, list: &[ContainerInfo]) -> Result<()> {
+    async fn save_created(&mut self, list: &[ContainerInfo]) -> Result<()> {
         for x in list
             .iter()
             .filter(|x| x.state == ContainerRunState::Created)
@@ -7161,14 +7228,14 @@ impl<E: KubeletEnv> Worker<E> {
                 e.unstarted = true;
             }
         }
-        self.persist_journal()
+        self.persist_journal().await
     }
 
     /// F-340: durably records that `attempt` of container `name` (as `id`)
     /// is about to be started, before anything is created; the attempt
     /// never goes back. Returns the entry before it, for
     /// [`Self::journal_rollback`].
-    fn journal_intend(
+    async fn journal_intend(
         &mut self,
         c: &v1::Container,
         attempt: u32,
@@ -7212,7 +7279,7 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(entry) = self.st.journal.get_mut(name) {
             entry.image = Some(c.image.clone());
         }
-        if let Err(e) = self.persist_journal() {
+        if let Err(e) = self.persist_journal().await {
             self.journal_restore(name, before);
             return Err(e);
         }
@@ -7234,9 +7301,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// or the never-started record was removed. An error from the runtime
     /// cannot establish that. A failed rollback leaves the durable intent,
     /// including any checkpointed proof of nonexecution.
-    fn journal_rollback(&mut self, name: &str, before: Option<Entry>) {
+    async fn journal_rollback(&mut self, name: &str, before: Option<Entry>) {
         self.journal_restore(name, before);
-        let _kept = self.persist_journal().is_err();
+        let _kept = self.persist_journal().await.is_err();
     }
 
     /// F-330 r3 (R2-7): the attempt to start a container the runtime has no
@@ -7289,7 +7356,7 @@ impl<E: KubeletEnv> Worker<E> {
             Some(_) => true,
             None => false,
         };
-        if !self.persist_replacement(x, forced) {
+        if !self.persist_replacement(x, forced).await {
             self.set_wake(UNKNOWN_STATE_RESYNC);
             return;
         }
@@ -7648,16 +7715,18 @@ impl<E: KubeletEnv> Worker<E> {
         let devices = Box::pin(self.device_options(c)).await?;
         let termination_log = Box::pin(self.termination_log(c, attempt)).await?;
         let own = termination_log.as_ref().map(|(_, h)| h.clone());
-        let mut cfg = self.build_config(
-            c,
-            attempt,
-            image,
-            pull_auth,
-            sources,
-            &service,
-            termination_log,
-            devices,
-        )?;
+        let mut cfg = self
+            .build_config(
+                c,
+                attempt,
+                image,
+                pull_auth,
+                sources,
+                &service,
+                termination_log,
+                devices,
+            )
+            .await?;
         // Upstream `makeMounts`: resolve every `subPath` while building the
         // container config, so an escaping symlink, an out-of-volume target
         // or a missing read-only subPath fails as `CreateContainerConfigError`
@@ -7867,7 +7936,7 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_config(
+    async fn build_config(
         &self,
         c: &v1::Container,
         attempt: u32,
@@ -7917,7 +7986,7 @@ impl<E: KubeletEnv> Worker<E> {
         )?;
         let mut all_devices = devices.devices;
         all_devices.extend(crate::volumes::container_volume_devices(c, vols, &ro_vols)?);
-        let mut mounts = crate::devices::with_plugin_mounts(&devices.mounts, volumes)?;
+        let mut mounts = crate::devices::with_plugin_mounts_async(devices.mounts, volumes).await?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
                 .iter()
@@ -8117,7 +8186,7 @@ impl<E: KubeletEnv> Worker<E> {
             // The retry came from a newer, unlisted intent.
             return Ok(());
         }
-        self.save_created(core::slice::from_ref(cur))?;
+        self.save_created(core::slice::from_ref(cur)).await?;
         self.st.containers_mutated = true;
         if let Some(old) = listed.previous.as_ref().filter(|_| ephemeral) {
             self.sh.deps.runtime.remove_container(&old.id).await?;
@@ -8130,7 +8199,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// one durable write immediately before StartContainer. After issuance
     /// the payload may have run even if no subsequent listing survives.
     /// Only confirmed nonexecution can then restore the previous entry.
-    fn consume_retry(&mut self, name: &str, id: &str) -> Result<()> {
+    async fn consume_retry(&mut self, name: &str, id: &str) -> Result<()> {
         let Some(before) = self
             .st
             .journal
@@ -8139,7 +8208,7 @@ impl<E: KubeletEnv> Worker<E> {
         else {
             return Ok(());
         };
-        if let Err(e) = self.persist_journal() {
+        if let Err(e) = self.persist_journal().await {
             self.journal_restore(name, Some(before));
             return Err(e);
         }
@@ -8159,6 +8228,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// Pull → create → start → postStart → probes. `Ok(true)` if running.
     /// The orphan inventory belongs to this sync only. A failed setup
     /// never leaves removal work cached for a later, different attempt.
+    #[allow(clippy::too_many_lines)]
     async fn start(
         &mut self,
         c: &v1::Container,
@@ -8218,7 +8288,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         // F-340 (R2-7): the attempt is durably recorded before anything is
         // created, so a crash after the start never runs it twice.
-        let before = match self.journal_intend(c, attempt, &cfg.id) {
+        let before = match self.journal_intend(c, attempt, &cfg.id).await {
             Ok(before) => before,
             Err(e) => {
                 self.history_not_written(c, &fp, &e).await;
@@ -8230,7 +8300,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.containers_mutated = true;
         if let Some(e) = self.localhost_apparmor_refusal(c, &cfg).await {
             self.create_refused(c, &cfg, &fp, &e).await;
-            self.journal_rollback(&c.name, before);
+            self.journal_rollback(&c.name, before).await;
             return Ok(false);
         }
         if let Err(e) = rt.create_container(&cfg).await {
@@ -8250,7 +8320,7 @@ impl<E: KubeletEnv> Worker<E> {
         .await;
         if self.aborted() {
             if rt.remove_container(&cfg.id).await.is_ok() {
-                self.journal_rollback(&c.name, before);
+                self.journal_rollback(&c.name, before).await;
             }
             return Ok(false);
         }
@@ -8259,7 +8329,7 @@ impl<E: KubeletEnv> Worker<E> {
         // symlink once the container ID is known and before `StartContainer`.
         // Survives container exit and pod completion until pod/log GC.
         self.create_legacy_log_symlink(&cfg).await;
-        if let Err(e) = self.consume_retry(&c.name, &cfg.id) {
+        if let Err(e) = self.consume_retry(&c.name, &cfg.id).await {
             self.history_not_written(c, &fp, &e).await;
             // The Created record and the durable unissued intent stay
             // available for retry. Gate removal and re-creation as well:
@@ -8279,11 +8349,15 @@ impl<E: KubeletEnv> Worker<E> {
         if !is_ephemeral {
             // Clear any persisted `RestartContainer` resize obligation now that
             // the replacement container has started, and record its actuated resources.
-            self.sh.alloc.clear_resize_restart(&self.uid, &c.name).ok();
+            let uid = self.uid.clone();
+            let cname = c.name.clone();
+            let alloc = ContainerAlloc::of(&c.resources);
             self.sh
-                .alloc
-                .set_actuated(&self.uid, &c.name, ContainerAlloc::of(&c.resources))
-                .ok();
+                .blocking(move |sh| {
+                    drop(sh.alloc.clear_resize_restart(&uid, &cname));
+                    drop(sh.alloc.set_actuated(&uid, &cname, alloc));
+                })
+                .await;
         }
         self.record(
             &fp,
@@ -8356,11 +8430,11 @@ impl<E: KubeletEnv> Worker<E> {
             StartSeen::Created(x) => {
                 // The launch failed before execution. Save that evidence
                 // before removing it, including when rollback later fails.
-                if self.save_created(core::slice::from_ref(&*x)).is_ok()
+                if self.save_created(core::slice::from_ref(&*x)).await.is_ok()
                     && rt.remove_container(&cfg.id).await.is_ok()
                 {
                     self.remove_unstarted_legacy_log_symlink(cfg).await;
-                    self.journal_rollback(&c.name, before);
+                    self.journal_rollback(&c.name, before).await;
                 }
             }
             StartSeen::Exited => {
@@ -8445,7 +8519,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// is cleared and the replaced incarnation's kill markers are dropped.
     /// Nothing is created, started or removed. Records of incarnations that
     /// are no longer `Created` (exited, replaced, gone) are dropped.
-    fn confirm_lost_starts(&mut self, groups: &HashMap<String, Incarnations>) {
+    async fn confirm_lost_starts(&mut self, groups: &HashMap<String, Incarnations>) {
         if self.st.unconfirmed_starts.is_empty() {
             return;
         }
@@ -8473,11 +8547,14 @@ impl<E: KubeletEnv> Worker<E> {
             }
             self.st.started_image.insert(cur.id.clone(), lost.image);
             if let Some(alloc) = lost.alloc {
+                let uid = self.uid.clone();
+                let cname = cur.name.clone();
                 self.sh
-                    .alloc
-                    .clear_resize_restart(&self.uid, &cur.name)
-                    .ok();
-                self.sh.alloc.set_actuated(&self.uid, &cur.name, alloc).ok();
+                    .blocking(move |sh| {
+                        drop(sh.alloc.clear_resize_restart(&uid, &cname));
+                        drop(sh.alloc.set_actuated(&uid, &cname, alloc));
+                    })
+                    .await;
             }
             if let Some(prev) = inc.previous.as_ref() {
                 // As `restart` does once the replacement started.
@@ -9296,20 +9373,27 @@ impl<E: KubeletEnv> Worker<E> {
                 // gone, so its requests no longer count against node allocatable
                 // and its ID range may be reused. Retry transient checkpoint write
                 // failures before marking `Terminated` so neither resource leaks.
-                let alloc_ok = self.sh.release_devices(&self.uid)
-                    && self.sh.alloc.remove_pod(&self.uid).is_ok();
-                let userns_ok = self.sh.userns.release(&self.uid).is_ok();
-                // F-330 r3: the eviction decision and the container
-                // history stay checkpointed until the terminal status
-                // recording them is delivered — a restart before that must
-                // still know the pod was evicted and how its containers
-                // ended ([`Self::finish`] releases them then).
-                let ckpt_ok = if self.status_delivered() {
-                    self.release_pod_checkpoints()
-                } else {
+                let uid = self.uid.clone();
+                let release_ckpts = self.status_delivered();
+                let (alloc_ok, userns_ok, ckpt_ok) = self
+                    .sh
+                    .blocking(move |sh| {
+                        let alloc_ok =
+                            sh.release_devices(&uid) && sh.alloc.remove_pod(&uid).is_ok();
+                        let userns_ok = sh.userns.release(&uid).is_ok();
+                        let ckpt_ok = if release_ckpts {
+                            let ev_ckpt_ok = sh.eviction_ckpt.release(&uid).is_ok();
+                            let prior_ok = sh.prior_ckpt.release(&uid).is_ok();
+                            ev_ckpt_ok && prior_ok
+                        } else {
+                            true
+                        };
+                        (alloc_ok, userns_ok, ckpt_ok)
+                    })
+                    .await;
+                if !release_ckpts {
                     self.st.eviction_ckpt_deferred = true;
-                    true
-                };
+                }
                 if alloc_ok && userns_ok && ckpt_ok {
                     break;
                 }
@@ -9390,11 +9474,16 @@ impl<E: KubeletEnv> Worker<E> {
         // scheduler, which stops counting it once its terminal phase is
         // published (below, or already by the sync that saw its containers
         // exit). Its allocation is released by `remove_pod` after cleanup.
-        if let Some(d) = &self.sh.devices {
-            d.deactivate(&self.uid);
-        }
-        // Only clear the restart deferral once stopped devices are free.
-        self.sh.alloc.deactivate(&self.uid);
+        let uid = self.uid.clone();
+        self.sh
+            .blocking(move |sh| {
+                if let Some(d) = &sh.devices {
+                    d.deactivate(&uid);
+                }
+                // Only clear the restart deferral once stopped devices are free.
+                sh.alloc.deactivate(&uid);
+            })
+            .await;
         // Upstream `probeManager.RemovePod` once the containers are stopped
         // (`kubelet.go:2387`): by pod identity, so a container the runtime
         // no longer lists never keeps a probe worker.
@@ -9431,7 +9520,7 @@ impl<E: KubeletEnv> Worker<E> {
         let defer = net_released
             && messages_final
             && !self.status_delivered()
-            && !self.record_final_outcome();
+            && !self.record_final_outcome().await;
         if !net_released {
             ok = false;
         } else if defer {
@@ -9738,12 +9827,17 @@ impl<E: KubeletEnv> Worker<E> {
         ok
     }
 
-    /// Releases the pod's eviction and container-history checkpoints;
-    /// `false` if either is still recorded.
-    fn release_pod_checkpoints(&self) -> bool {
-        let ev_ckpt_ok = self.sh.eviction_ckpt.release(&self.uid).is_ok();
-        let prior_ok = self.sh.prior_ckpt.release(&self.uid).is_ok();
-        ev_ckpt_ok && prior_ok
+    /// Releases the pod's eviction and container-history checkpoints on Tokio's
+    /// blocking pool; `false` if either is still recorded.
+    async fn release_pod_checkpoints(&self) -> bool {
+        let uid = self.uid.clone();
+        self.sh
+            .blocking(move |sh| {
+                let ev_ckpt_ok = sh.eviction_ckpt.release(&uid).is_ok();
+                let prior_ok = sh.prior_ckpt.release(&uid).is_ok();
+                ev_ckpt_ok && prior_ok
+            })
+            .await
     }
 
     /// The removal [`Self::cleanup`] deferred, in its order: a deleting
@@ -9770,7 +9864,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// [`crate::prior_checkpoint::MAX_SECTION`] bytes — e.g. many
     /// containers with maximal messages): the caller then keeps every
     /// input until the status is delivered (r3 behaviour, never lossy).
-    fn record_final_outcome(&mut self) -> bool {
+    async fn record_final_outcome(&mut self) -> bool {
         if self.st.final_recorded {
             return true;
         }
@@ -9789,10 +9883,11 @@ impl<E: KubeletEnv> Worker<E> {
             "{owns}\t{}",
             crate::eviction_checkpoint::escape_field(&json)
         );
+        let uid = self.uid.clone();
         if self
             .sh
-            .prior_ckpt
-            .record_section(&self.uid, FINAL_OUTCOME, &[line])
+            .blocking(move |sh| sh.prior_ckpt.record_section(&uid, FINAL_OUTCOME, &[line]))
+            .await
             .is_err()
         {
             return false;
@@ -9846,7 +9941,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// status still awaits delivery. Keep the checkpoint until delivery.
     async fn finish_cleanup(&mut self) -> FinishStep {
         if self.st.removal_deferred {
-            if !(self.status_delivered() || self.record_final_outcome()) {
+            if !(self.status_delivered() || self.record_final_outcome().await) {
                 return FinishStep::Poll;
             }
             if !Box::pin(self.deferred_removal()).await {
@@ -9856,7 +9951,7 @@ impl<E: KubeletEnv> Worker<E> {
             self.mark_cleanup_stage();
         }
         if self.is_deleting() && (!self.st.sandbox_removed || !self.st.logs_removed) {
-            if !(self.status_delivered() || self.record_final_outcome()) {
+            if !(self.status_delivered() || self.record_final_outcome().await) {
                 return FinishStep::Poll;
             }
             if !Box::pin(self.remove_sandbox_and_logs()).await {
@@ -9868,7 +9963,7 @@ impl<E: KubeletEnv> Worker<E> {
             return FinishStep::Poll;
         }
         if self.st.eviction_ckpt_deferred {
-            if !self.release_pod_checkpoints() {
+            if !self.release_pod_checkpoints().await {
                 return FinishStep::Backoff;
             }
             self.st.eviction_ckpt_deferred = false;

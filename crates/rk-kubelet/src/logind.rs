@@ -122,7 +122,8 @@ pub fn dropin_contents(delay: Duration) -> String {
     )
 }
 
-/// Writes the drop-in (atomically); `false` when it was already current.
+/// Writes the drop-in durably (temp file + `fsync` + atomic rename + dir
+/// `fsync`); `false` when it was already current.
 fn write_dropin(dir: &Path, delay: Duration) -> io::Result<bool> {
     let path = dir.join(DROPIN_NAME);
     let want = dropin_contents(delay);
@@ -131,8 +132,20 @@ fn write_dropin(dir: &Path, delay: Duration) -> io::Result<bool> {
     }
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{DROPIN_NAME}.tmp"));
-    std::fs::write(&tmp, want.as_bytes())?;
-    std::fs::rename(&tmp, &path)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, want.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        drop(std::fs::remove_file(&tmp));
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        drop(std::fs::remove_file(&tmp));
+        return Err(e);
+    }
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(true)
 }
 
