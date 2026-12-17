@@ -1808,6 +1808,7 @@ impl ProbeManager {
                 startup_ready: startup_ready.clone(),
                 revoked: Arc::clone(&revoked),
             };
+            // PERF-ALLOW(spawn-in-loop): statically bounded 3-element probe list (startup, readiness, liveness).
             handles.push((kind, tokio::spawn(w.run())));
         }
         workers.insert(

@@ -551,11 +551,21 @@ async fn run_prober(shared: Arc<Shared>) {
 }
 
 async fn run_acceptor(listener: TcpListener, shared: Arc<Shared>) {
+    const MAX_RELAY_CONNS: usize = 1024;
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_RELAY_CONNS));
     loop {
         match listener.accept().await {
             Ok((inbound, _peer)) => {
-                // PERF-ALLOW(spawn-in-loop): TCP accept loop, one relay task per agent client connection.
-                tokio::spawn(relay(inbound, Arc::clone(&shared)));
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    drop(inbound);
+                    continue;
+                };
+                let shared = Arc::clone(&shared);
+                // PERF-ALLOW(spawn-in-loop): TCP accept loop bounded by MAX_RELAY_CONNS Semaphore.
+                tokio::spawn(async move {
+                    relay(inbound, shared).await;
+                    drop(permit);
+                });
             }
             Err(e) => {
                 rustkube_server_single::log::warn("api-lb", "accept", e.to_string());

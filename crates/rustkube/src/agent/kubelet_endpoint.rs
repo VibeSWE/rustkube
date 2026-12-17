@@ -882,6 +882,7 @@ pub(super) async fn refuse_while_pending(listener: &TcpListener) -> core::conver
         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
             continue;
         };
+        // PERF-ALLOW(spawn-in-loop): TCP accept loop bounded by PENDING_REFUSALS_MAX Semaphore above.
         tokio::spawn(async move {
             refuse_one(conn).await;
             drop(slot);
