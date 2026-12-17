@@ -27,6 +27,7 @@
 #![deny(clippy::redundant_clone)]
 
 mod btree;
+mod fxhash;
 mod index;
 mod ring;
 mod watch;
@@ -513,9 +514,14 @@ impl PinTable {
             expires_ns,
             overlay: None,
         });
-        while self.pins.len() > cap {
-            if let Some(evicted) = self.pins.pop_front() {
-                self.capacity_evictions = self.capacity_evictions.saturating_add(1);
+        let Self {
+            pins,
+            capacity_evictions,
+            ..
+        } = self;
+        while pins.len() > cap {
+            if let Some(evicted) = pins.pop_front() {
+                *capacity_evictions = capacity_evictions.saturating_add(1);
                 report_overflow(Overflow::LeaseCapacity {
                     rev: Revision(evicted.rev),
                     capacity: cap,
@@ -642,15 +648,16 @@ impl RetainedLedger {
     /// Drop the entries no pin can hold any more (`oldest`: the oldest pinned
     /// revision, `None` = no pin).
     fn release(&mut self, oldest: Option<u64>) {
-        while let Some(&(floor, bytes)) = self.entries.front() {
+        let Self { entries, bytes, .. } = self;
+        while let Some(&(floor, b)) = entries.front() {
             if oldest.is_some_and(|o| o < floor) {
                 break;
             }
-            self.entries.pop_front();
-            self.bytes -= bytes;
+            entries.pop_front();
+            *bytes -= b;
         }
-        if self.entries.is_empty() && self.entries.capacity() > 64 {
-            self.entries = VecDeque::new();
+        if entries.is_empty() && entries.capacity() > 64 {
+            *entries = VecDeque::new();
         }
     }
 }
@@ -668,6 +675,8 @@ struct WriterState {
     label_flat: Vec<(String, String)>,
     /// Per-delta slice ranges into `label_flat` (`None` when unindexed or delete).
     label_ranges: Vec<Option<(usize, usize)>>,
+    /// Reusable per-round staged revisions for [`MvccCacher::apply_committed_batch_into`].
+    staged_revs: Vec<StagedRev>,
 }
 
 impl WriterState {
@@ -1028,6 +1037,7 @@ pub enum CommittedOutcome {
     Batch(BatchTxnResponse),
 }
 
+#[derive(Debug)]
 enum StagedRev {
     Single(Arc<Delta>),
     Batch(Vec<Arc<Delta>>),
@@ -1394,23 +1404,39 @@ impl MvccCacher {
     /// All-or-nothing: if any entry diverges from the current tree state (or a
     /// [`LabelExtractor`] panics), no shared store state is modified and an error is
     /// returned.
-    #[allow(clippy::too_many_lines)]
     pub fn apply_committed_batch(
         &self,
-        entries: Vec<CommittedEntry>,
+        mut entries: Vec<CommittedEntry>,
     ) -> Result<Vec<CommittedOutcome>, StoreError> {
+        let mut outcomes = Vec::with_capacity(entries.len());
+        self.apply_committed_batch_into(&mut entries, &mut outcomes)?;
+        Ok(outcomes)
+    }
+
+    /// Like [`Self::apply_committed_batch`], draining `entries` and appending
+    /// outcomes into a caller-reused `outcomes` buffer to avoid per-round `Vec`
+    /// allocations.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_committed_batch_into(
+        &self,
+        entries: &mut Vec<CommittedEntry>,
+        outcomes: &mut Vec<CommittedOutcome>,
+    ) -> Result<(), StoreError> {
+        outcomes.clear();
         if entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let core = &*self.core;
         let mut w = lock(&core.writer);
         let snap = read(&core.current).clone();
         let mut rev_u64 = snap.rev;
         let mut tree = snap.tree.clone();
-        let mut staged: Vec<StagedRev> = Vec::with_capacity(entries.len());
-        let mut outcomes: Vec<CommittedOutcome> = Vec::with_capacity(entries.len());
+        let mut staged = std::mem::take(&mut w.staged_revs);
+        staged.clear();
+        staged.reserve(entries.len());
+        outcomes.reserve(entries.len());
 
-        for entry in entries {
+        for entry in entries.drain(..) {
             if rev_u64 >= MAX_REVISION {
                 return Err(StoreError::Transient("revision space exhausted"));
             }
@@ -1673,9 +1699,13 @@ impl MvccCacher {
             core.overflows.fetch_add(overflowed, Ordering::Relaxed);
         }
         core.rev.store(rev_u64, Ordering::Release);
+        staged.clear();
+        if staged.capacity() * size_of::<StagedRev>() <= 64 * 1024 {
+            w.staged_revs = staged;
+        }
         drop(w);
         self.wake(wakers);
-        Ok(outcomes)
+        Ok(())
     }
 
     /// Wake outside the writer lock; recycle the buffer if the lock is free.
@@ -1770,10 +1800,7 @@ impl MvccCacher {
         };
         let floor = self.core.floor.load(Ordering::Acquire);
         if at < floor {
-            return Err(StoreError::Compacted {
-                requested: Revision(at),
-                compacted: Revision(floor),
-            });
+            return Err(err_compacted(at, floor));
         }
         if at > snap.rev {
             return Err(StoreError::Transient("requested revision is in the future"));
@@ -1965,10 +1992,7 @@ impl MvccCacher {
             // exceeds the head), unlike `at + 1` which is `head + 1` (a `503`) for
             // a lease on the head revision.
             let floor = self.core.floor.load(Ordering::Acquire);
-            return Err(StoreError::Compacted {
-                requested: Revision(at),
-                compacted: Revision(floor.max(head.rev)),
-            });
+            return Err(err_compacted(at, floor.max(head.rev)));
         }
         let (generation, pinned, cached) = match leased {
             Some(l) => (Some(l.generation), l.snap, l.overlay),
@@ -2411,6 +2435,15 @@ fn count_after(
         }
     }
     n.max(0) as usize
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn err_compacted(requested: u64, compacted: u64) -> StoreError {
+    StoreError::Compacted {
+        requested: Revision(requested),
+        compacted: Revision(compacted),
+    }
 }
 
 /// Encode a `continue` token: 13-digit fixed-width snapshot RV followed by the last key.

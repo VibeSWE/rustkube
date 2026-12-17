@@ -61,6 +61,7 @@ use std::task::{Context, Poll, Waker};
 use bytes::Bytes;
 use rk_store_api::{KvEntry, Revision, StoreError, WatchCursor, WatchEvent};
 
+use crate::fxhash::FxHashMap;
 use crate::ring::Delta;
 use crate::{Core, Snapshot, lock, read};
 
@@ -287,6 +288,68 @@ pub(crate) fn try_reserve(meter: &AtomicUsize, budget: usize, charge: usize) -> 
     }
 }
 
+/// Reserve up to `max_count` units of `unit` bytes from `meter` in one atomic
+/// step (bounded by `budget`, `0` = unbounded). Returns the total bytes
+/// reserved (always an exact multiple of `unit`, or `0` if even one unit does
+/// not fit).
+fn try_reserve_up_to(meter: &AtomicUsize, budget: usize, unit: usize, max_count: usize) -> usize {
+    if unit == 0 || max_count == 0 {
+        return 0;
+    }
+    let count = max_count.min(usize::MAX / unit);
+    let want = count * unit;
+    if budget == 0 {
+        meter.fetch_add(want, Ordering::Relaxed);
+        return want;
+    }
+    let mut cur = meter.load(Ordering::Relaxed);
+    loop {
+        let avail = budget.saturating_sub(cur);
+        let take = if avail >= want {
+            want
+        } else {
+            let n = avail / unit;
+            if n == 0 {
+                return 0;
+            }
+            n * unit
+        };
+        let Some(next) = cur.checked_add(take) else {
+            return 0;
+        };
+        match meter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return take,
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
+/// Cold overflow path shared by [`Registry::fanout`] and [`Registry::fanout_batch`].
+#[cold]
+#[inline(never)]
+fn overflow_slot(
+    evict: &mut Vec<(u64, Arc<Slot>)>,
+    meter: &AtomicUsize,
+    id: u64,
+    slot: &Arc<Slot>,
+    st: &mut SlotState,
+    rev: u64,
+    full: bool,
+) {
+    if full {
+        observe(&slot.prefixes, WatchActivity::QueueFull);
+    }
+    // Deterministic overflow close: free unexposed queued items now (preserving
+    // any remainder of an already-exposed atomic revision), report on next poll
+    // after that revision ends.
+    // F-106: the store-wide byte budget overflows the watcher the same way
+    // (retryable), never the writer.
+    st.overflow = Some(rev);
+    st.discard_unexposed_on_overflow(meter);
+    slot.overflowed.store(true, Ordering::Release);
+    evict.push((id, Arc::clone(slot)));
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only (F-165b), one-shot: run by a live fan-out once it admitted a
@@ -376,7 +439,14 @@ impl SlotState {
     /// Queue `item` whose [`Item::queued_charge`] the caller already reserved
     /// in the shared meter with [`try_reserve`] (F-165b: never charged twice).
     fn push_reserved(&mut self, item: Item) {
-        self.bytes = self.bytes.saturating_add(item.queued_charge());
+        let charge = item.queued_charge();
+        self.push_reserved_charged(item, charge);
+    }
+
+    /// Like [`Self::push_reserved`] with a precomputed `charge`.
+    #[inline]
+    fn push_reserved_charged(&mut self, item: Item, charge: usize) {
+        self.bytes = self.bytes.saturating_add(charge);
         self.queue.push_back(item);
     }
 
@@ -506,14 +576,18 @@ impl WatchProbe {
 }
 
 /// One subscription to a prefix that matched this revision. All subscribers
-/// to that prefix share a range of hits in the batch scratch.
-#[derive(Debug)]
+/// to that prefix share a range of hits in the batch scratch; `slot_idx`
+/// indexes into that prefix's bucket without cloning `Arc<Slot>`.
+#[derive(Copy, Clone, Debug)]
 struct BatchMatch {
     id: u64,
-    slot: Arc<Slot>,
-    range: std::ops::Range<usize>,
+    slot_idx: usize,
+    range: usize,
+    len: usize,
     charge: usize,
 }
+
+const _: () = assert!(core::mem::size_of::<BatchMatch>() <= 40);
 
 /// Cleared between revisions. Retain at most 64 KiB total and no references.
 #[derive(Debug, Default)]
@@ -545,9 +619,9 @@ pub(crate) struct Registry {
     pub(crate) meter: Arc<AtomicUsize>,
     /// [`crate::MvccConfig::watch_buffer_max_bytes`] (`0` = unbounded).
     budget: usize,
-    buckets: BTreeMap<Bytes, Vec<(u64, Arc<Slot>)>>,
-    /// Distinct registered prefix lengths -> number of buckets with that length.
-    lens: BTreeMap<usize, usize>,
+    buckets: FxHashMap<Bytes, Vec<(u64, Arc<Slot>)>>,
+    /// Sorted `(prefix_len, bucket_count)` for L1-contiguous prefix-length scans.
+    lens: Vec<(usize, usize)>,
     next_id: u64,
     watchers: usize,
     /// Reusable scratch for overflowed watchers found during fan-out.
@@ -592,13 +666,6 @@ impl Registry {
         self.watchers
     }
 
-    /// Reserve `charge` bytes for a live revision about to be queued
-    /// ([`try_reserve`], F-165b). `false` (nothing reserved) = over budget: the
-    /// watcher overflows instead (retryable, like a full queue).
-    fn reserve(&self, charge: usize) -> bool {
-        try_reserve(&self.meter, self.budget, charge)
-    }
-
     /// Register `slot` under each of its (normalized) prefixes with one id.
     fn register(&mut self, slot: &Arc<Slot>) -> u64 {
         let Self {
@@ -613,7 +680,15 @@ impl Registry {
         for prefix in &slot.prefixes {
             let bucket = buckets.entry(prefix.clone()).or_default();
             if bucket.is_empty() {
-                *lens.entry(prefix.len()).or_default() += 1;
+                let len = prefix.len();
+                match lens.binary_search_by_key(&len, |&(l, _)| l) {
+                    Ok(idx) => {
+                        if let Some(entry) = lens.get_mut(idx) {
+                            entry.1 += 1;
+                        }
+                    }
+                    Err(idx) => lens.insert(idx, (len, 1)),
+                }
             }
             bucket.push((id, slot.clone()));
         }
@@ -641,10 +716,16 @@ impl Registry {
             found = true;
             if bucket.is_empty() {
                 buckets.remove(prefix);
-                if let Some(n) = lens.get_mut(&prefix.len()) {
-                    *n -= 1;
-                    if *n == 0 {
-                        lens.remove(&prefix.len());
+                let len = prefix.len();
+                if let Ok(idx) = lens.binary_search_by_key(&len, |&(l, _)| l) {
+                    let remove = if let Some(entry) = lens.get_mut(idx) {
+                        entry.1 -= 1;
+                        entry.1 == 0
+                    } else {
+                        false
+                    };
+                    if remove {
+                        lens.remove(idx);
                     }
                 }
             }
@@ -669,16 +750,29 @@ impl Registry {
         if self.watchers == 0 {
             return 0;
         }
+        let Self {
+            meter,
+            budget,
+            buckets,
+            lens,
+            evict,
+            ..
+        } = self;
+        let budget = *budget;
         let key = delta.key().as_ref();
-        let mut overflowed = 0;
-        for &len in self.lens.keys() {
+        let charge = delta.queued_charge();
+        let mut overflowed = 0u64;
+        let mut credit = 0usize;
+        for &(len, _) in lens.iter() {
             let Some(prefix) = key.get(..len) else {
                 break;
             };
-            let Some(bucket) = self.buckets.get(prefix) else {
+            let Some(bucket) = buckets.get(prefix) else {
                 continue;
             };
+            let mut remaining = bucket.len();
             for (id, slot) in bucket {
+                remaining -= 1;
                 if delta.rev <= slot.skip_through || slot.overflowed.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -687,40 +781,53 @@ impl Registry {
                     continue;
                 }
                 slot.last_matched.store(delta.rev, Ordering::Release);
-                // F-165b: the capacity check first, then one bounded
-                // reservation that is also the charge (no check-then-add).
+                // F-165b: the capacity check first, then a bounded reservation
+                // (batched per matching bucket to avoid single-atomic CAS churn
+                // under high watcher counts; any unused credit is returned
+                // before fanout returns).
                 let full = st.queue.len() >= st.cap;
-                if full || !self.reserve(delta.queued_charge()) {
-                    if full {
-                        observe(&slot.prefixes, WatchActivity::QueueFull);
+                let admitted = if full {
+                    false
+                } else if charge == 0 {
+                    true
+                } else if credit >= charge {
+                    credit -= charge;
+                    true
+                } else {
+                    credit += try_reserve_up_to(meter, budget, charge, remaining + 1);
+                    if credit >= charge {
+                        credit -= charge;
+                        true
+                    } else {
+                        false
                     }
-                    // Deterministic overflow close: free unexposed queued items
-                    // now (preserving any remainder of an already-exposed atomic
-                    // revision), report on next poll after that revision ends.
-                    // F-106: the store-wide byte budget overflows the watcher the
-                    // same way (retryable), never the writer.
-                    st.overflow = Some(delta.rev);
-                    st.discard_unexposed_on_overflow(&self.meter);
-                    slot.overflowed.store(true, Ordering::Release);
+                };
+                if !admitted {
+                    overflow_slot(evict, meter, *id, slot, &mut st, delta.rev, full);
                     overflowed += 1;
-                    self.evict.push((*id, slot.clone()));
                 } else {
                     #[cfg(test)]
                     live_admit_hook();
-                    st.push_reserved(Item::Delta(delta.clone()));
+                    st.push_reserved_charged(Item::Delta(delta.clone()), charge);
                 }
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
                 }
             }
         }
-        self.evict_overflowed();
+        if credit > 0 {
+            meter.fetch_sub(credit, Ordering::Relaxed);
+        }
+        if !evict.is_empty() {
+            self.evict_overflowed();
+        }
         overflowed
     }
 
     /// Push all deltas of one atomic single-revision batch to matching watchers,
     /// enqueuing all matching deltas of a watcher under a single `slot.state` lock
     /// so live consumers never observe a half-enqueued revision.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn fanout_batch(&mut self, deltas: &[Arc<Delta>], wakers: &mut Vec<Waker>) -> u64 {
         let Some(first_delta) = deltas.first() else {
             return 0;
@@ -734,27 +841,41 @@ impl Registry {
         let rev = first_delta.rev;
         // Group by exact prefix first. Even interleaved keys now cost one
         // hit per matching bucket, not one per (watcher, delta) pair.
-        let mut batch = std::mem::take(&mut self.batch);
+        let Self {
+            meter,
+            budget,
+            buckets,
+            lens,
+            evict,
+            batch,
+            ..
+        } = self;
+        let budget = *budget;
+        batch.hits.clear();
+        batch.matches.clear();
         for (i, delta) in deltas.iter().enumerate() {
-            for &len in self.lens.keys() {
-                let Some(prefix) = delta.key().get(..len) else {
+            let key = delta.key();
+            for &(len, _) in lens.iter() {
+                let Some(prefix) = key.get(..len) else {
                     break;
                 };
-                if self.buckets.contains_key(prefix) {
+                if buckets.contains_key(prefix) {
                     batch.hits.push((len, i));
                 }
             }
         }
-        let prefix = |&(len, i): &(usize, usize)| deltas.get(i)?.key().get(..len);
-        batch.hits.sort_unstable_by_key(|hit| (prefix(hit), hit.1));
+        let prefix_of = |&(len, i): &(usize, usize)| deltas.get(i)?.key().get(..len);
+        batch
+            .hits
+            .sort_unstable_by_key(|hit| (prefix_of(hit), hit.1));
         let mut end = 0;
-        for hits in batch.hits.chunk_by(|a, b| prefix(a) == prefix(b)) {
+        for hits in batch.hits.chunk_by(|a, b| prefix_of(a) == prefix_of(b)) {
             let start = end;
             end += hits.len();
             let Some(bucket) = hits
                 .first()
-                .and_then(prefix)
-                .and_then(|p| self.buckets.get(p))
+                .and_then(prefix_of)
+                .and_then(|p| buckets.get(p))
             else {
                 continue;
             };
@@ -764,12 +885,13 @@ impl Registry {
                 .iter()
                 .filter_map(|&(_, i)| deltas.get(i))
                 .fold(0usize, |sum, d| sum.saturating_add(d.queued_charge()));
-            for (id, slot) in bucket {
+            for (slot_idx, (id, slot)) in bucket.iter().enumerate() {
                 if rev > slot.skip_through && !slot.overflowed.load(Ordering::Relaxed) {
                     batch.matches.push(BatchMatch {
                         id: *id,
-                        slot: Arc::clone(slot),
-                        range: start..end,
+                        slot_idx,
+                        range: start,
+                        len: end - start,
                         charge,
                     });
                 }
@@ -778,16 +900,26 @@ impl Registry {
 
         // Admission order matters under a shared byte budget.
         batch.matches.sort_unstable_by_key(|m| m.id);
-        let mut overflowed = 0;
+        let mut overflowed = 0u64;
+        let mut unbounded_total = 0usize;
         for group in batch.matches.chunk_by(|a, b| a.id == b.id) {
             let Some(first) = group.first() else {
                 continue;
             };
-            let slot = &first.slot;
+            let Some(slot) = batch
+                .hits
+                .get(first.range)
+                .and_then(prefix_of)
+                .and_then(|p| buckets.get(p))
+                .and_then(|b| b.get(first.slot_idx))
+                .map(|(_, s)| s)
+            else {
+                continue;
+            };
             // Single-prefix subscriptions can consume the original slice.
             // Only unions need their disjoint runs merged into commit order.
             let (hits, charge) = if group.len() == 1 {
-                let Some(hits) = batch.hits.get(first.range.clone()) else {
+                let Some(hits) = batch.hits.get(first.range..first.range + first.len) else {
                     continue;
                 };
                 (hits, first.charge)
@@ -795,7 +927,7 @@ impl Registry {
                 batch.merged.clear();
                 let mut charge = 0usize;
                 for m in group {
-                    if let Some(hits) = batch.hits.get(m.range.clone()) {
+                    if let Some(hits) = batch.hits.get(m.range..m.range + m.len) {
                         batch.merged.extend_from_slice(hits);
                         charge = charge.saturating_add(m.charge);
                     }
@@ -811,20 +943,22 @@ impl Registry {
             // F-165b: the whole revision is reserved for this watcher in one
             // bounded step before its first delta is queued.
             let full = st.queue.len().saturating_add(hits.len()) > st.cap;
-            if full || !self.reserve(charge) {
-                if full {
-                    observe(&slot.prefixes, WatchActivity::QueueFull);
-                }
-                st.overflow = Some(rev);
-                st.discard_unexposed_on_overflow(&self.meter);
-                slot.overflowed.store(true, Ordering::Release);
+            let admitted = if full {
+                false
+            } else if budget == 0 {
+                unbounded_total = unbounded_total.saturating_add(charge);
+                true
+            } else {
+                try_reserve(meter, budget, charge)
+            };
+            if !admitted {
+                overflow_slot(evict, meter, first.id, slot, &mut st, rev, full);
                 overflowed += 1;
-                self.evict.push((first.id, Arc::clone(slot)));
             } else {
                 #[cfg(test)]
                 live_admit_hook();
-                // `self.reserve(charge)` already charged `self.meter`; record
-                // the matching slot byte total before releasing `slot.state`.
+                // `meter` already accounts for `charge` (or will via `unbounded_total`);
+                // record the matching slot byte total before releasing `slot.state`.
                 st.bytes = st.bytes.saturating_add(charge);
                 st.queue.extend(
                     hits.iter()
@@ -837,9 +971,13 @@ impl Registry {
                 wakers.push(w);
             }
         }
+        if unbounded_total > 0 {
+            meter.fetch_add(unbounded_total, Ordering::Relaxed);
+        }
         batch.reset();
-        self.batch = batch;
-        self.evict_overflowed();
+        if !evict.is_empty() {
+            self.evict_overflowed();
+        }
         overflowed
     }
 
@@ -1448,49 +1586,65 @@ impl WatchCursor for MvccWatch {
 
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         loop {
-            // Close is terminal; overflow is deferred only while the remainder
-            // of an already-exposed atomic revision (`MORE_IN_REV`) is still
-            // being delivered so a client never resumes past undelivered events
-            // of that revision (upstream `watch_cache_history.go:177,240`).
-            self.check_closed();
-            if self.flags & MORE_IN_REV == 0 {
-                self.check_overflow();
+            if let Some(poll) = self.poll_event_step(cx) {
+                return poll;
             }
-            if let Some(item) = self.buf.pop_front() {
-                let more_same_rev = matches!(
-                    (&item, self.buf.front()),
-                    (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
-                );
-                if self.buf.is_empty() {
-                    // The batch is delivered (F-165): give its charge back.
-                    self.release_buf();
-                    if matches!(self.phase, Phase::Live)
-                        && self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP
-                    {
-                        self.buf = VecDeque::new();
-                    }
+        }
+    }
+}
+
+impl MvccWatch {
+    fn poll_event_step(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Option<Poll<Result<WatchEvent, StoreError>>> {
+        // Close is terminal; overflow is deferred only while the remainder
+        // of an already-exposed atomic revision (`MORE_IN_REV`) is still
+        // being delivered so a client never resumes past undelivered events
+        // of that revision (upstream `watch_cache_history.go:177,240`).
+        self.check_closed();
+        if self.flags & MORE_IN_REV == 0 {
+            self.check_overflow();
+        }
+        if let Some(item) = self.buf.pop_front() {
+            let more_same_rev = matches!(
+                (&item, self.buf.front()),
+                (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
+            );
+            if self.buf.is_empty() {
+                // The batch is delivered (F-165): give its charge back.
+                self.release_buf();
+                if matches!(self.phase, Phase::Live) && self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP
+                {
+                    self.buf = VecDeque::new();
                 }
-                return self.deliver(item, !more_same_rev);
             }
-            match &self.phase {
-                Phase::Failed(e) => return Poll::Ready(Err(e.clone())),
-                Phase::Initial { .. } => self.fill_initial(),
-                &Phase::CatchUp { scanned, until } => self.fill_catch_up(scanned, until),
-                Phase::Live => {
-                    if self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP {
-                        self.buf = VecDeque::new();
-                    }
-                    return match self.poll_live(cx) {
-                        Some((item, advance_pos)) => self.deliver(item, advance_pos),
-                        None => {
-                            // An overflow / close racing the empty-queue check must
-                            // not be missed: re-check after registering the waker.
-                            if self.check_closed() || self.check_overflow() {
-                                continue;
-                            }
-                            Poll::Pending
+            return Some(self.deliver(item, !more_same_rev));
+        }
+        match &self.phase {
+            Phase::Failed(e) => Some(Poll::Ready(Err(e.clone()))),
+            Phase::Initial { .. } => {
+                self.fill_initial();
+                None
+            }
+            &Phase::CatchUp { scanned, until } => {
+                self.fill_catch_up(scanned, until);
+                None
+            }
+            Phase::Live => {
+                if self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP {
+                    self.buf = VecDeque::new();
+                }
+                match self.poll_live(cx) {
+                    Some((item, advance_pos)) => Some(self.deliver(item, advance_pos)),
+                    None => {
+                        // An overflow / close racing the empty-queue check must
+                        // not be missed: re-check after registering the waker.
+                        if self.check_closed() || self.check_overflow() {
+                            return None;
                         }
-                    };
+                        Some(Poll::Pending)
+                    }
                 }
             }
         }

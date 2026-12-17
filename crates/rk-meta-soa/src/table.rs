@@ -252,6 +252,10 @@ impl ReqValues {
     }
 }
 
+/// Inline stack capacity for compiled selector requirements (covers 0..=4
+/// requirement K8s selectors with zero heap allocations).
+const INLINE_REQS: usize = 4;
+
 /// A selector requirement compiled to symbol ids.
 #[derive(Clone, Debug)]
 struct CompiledReq {
@@ -262,13 +266,25 @@ struct CompiledReq {
     threshold: i64,
 }
 
+impl CompiledReq {
+    const EMPTY: Self = Self {
+        key: None,
+        op: Op::Exists,
+        values: ReqValues::None,
+        threshold: 0,
+    };
+}
+
 /// Result of compiling a selector against the current [`SymbolTable`].
 enum CompiledSelector {
     /// Proven unsatisfiable (e.g., `Eq`/`In`/`Exists` on an uninterned key/value).
     Unsatisfiable,
-    /// Exactly one non-tautological requirement, stored inline (no heap allocation).
-    One(CompiledReq),
-    /// Zero or more non-tautological requirements.
+    /// Up to [`INLINE_REQS`] non-tautological requirements stored inline (no heap allocation).
+    Inline {
+        reqs: [CompiledReq; INLINE_REQS],
+        len: u8,
+    },
+    /// Five or more non-tautological requirements.
     Active(Vec<CompiledReq>),
 }
 
@@ -278,28 +294,45 @@ impl CompiledSelector {
     fn reqs(&self) -> Option<&[CompiledReq]> {
         match self {
             Self::Unsatisfiable => None,
-            Self::One(req) => Some(core::slice::from_ref(req)),
+            Self::Inline { reqs, len } => reqs.get(..usize::from(*len)),
             Self::Active(reqs) => Some(reqs),
         }
     }
 }
 
-/// Accumulates compiled requirements while keeping a lone requirement inline.
-#[derive(Default)]
+/// Accumulates compiled requirements inline up to [`INLINE_REQS`] before spilling to heap.
 struct ReqBuilder {
-    single: Option<CompiledReq>,
+    inline: [CompiledReq; INLINE_REQS],
+    len: u8,
     many: Vec<CompiledReq>,
+}
+
+impl Default for ReqBuilder {
+    fn default() -> Self {
+        Self {
+            inline: [const { CompiledReq::EMPTY }; INLINE_REQS],
+            len: 0,
+            many: Vec::new(),
+        }
+    }
 }
 
 impl ReqBuilder {
     fn push(&mut self, req: CompiledReq) {
-        if let Some(first) = self.single.take() {
-            self.many.reserve(2);
-            self.many.push(first);
+        if !self.many.is_empty() {
             self.many.push(req);
-        } else if self.many.is_empty() {
-            self.single = Some(req);
+            return;
+        }
+        let idx = usize::from(self.len);
+        if let Some(slot) = self.inline.get_mut(idx) {
+            *slot = req;
+            self.len += 1;
         } else {
+            self.many.reserve(INLINE_REQS + 1);
+            for slot in &mut self.inline {
+                self.many.push(core::mem::replace(slot, CompiledReq::EMPTY));
+            }
+            self.len = 0;
             self.many.push(req);
         }
     }
@@ -307,10 +340,11 @@ impl ReqBuilder {
     fn finish(self) -> CompiledSelector {
         if !self.many.is_empty() {
             CompiledSelector::Active(self.many)
-        } else if let Some(req) = self.single {
-            CompiledSelector::One(req)
         } else {
-            CompiledSelector::Active(Vec::new())
+            CompiledSelector::Inline {
+                reqs: self.inline,
+                len: self.len,
+            }
         }
     }
 }
@@ -999,7 +1033,6 @@ impl HotMetaTable {
         out.finish()
     }
 
-    #[inline]
     fn eval_row(&self, syms: &SymbolTable, reqs: &[CompiledReq], row: &HotMetaRow) -> bool {
         if reqs.is_empty() {
             return true;

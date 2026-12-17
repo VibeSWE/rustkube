@@ -23,7 +23,10 @@ use std::cell::Cell;
 use std::ops::ControlFlow;
 
 use rk_wal::device::{SegmentName, parse_segment_name};
-use rk_wal::frame::{Expect, Records, decode_frame, encode_frame, split_frame_payload};
+use rk_wal::frame::{
+    Expect, Records, SegmentHeader, decode_frame, decode_segment_header, decode_successor,
+    encode_frame, encode_segment_header, split_frame_payload,
+};
 use rk_wal::{
     BLOCK, BatchBuf, EngineOptions, Geometry, MemStore, Wal, WalEngine, WalErrorKind,
     WalRecordKind, crc32c, crc32c_append,
@@ -261,9 +264,24 @@ fn codec_and_engine_steady_state() {
                 index: 10,
             };
             let (h, payload) = decode_frame(&frame[..len], exp).unwrap();
+            let succ = decode_successor(&frame[..len], 3, round + 1).unwrap();
+            assert_eq!(succ.seq, h.seq);
             for r in Records::new(payload, h.first_index) {
                 total += r.data.len() as u64 + r.index;
             }
+        }
+        let mut seg_block = [0u8; BLOCK];
+        let seg_hdr = SegmentHeader {
+            epoch: 3,
+            slot: 1,
+            base_seq: 1,
+            base_index: 10,
+            segment_len: 64 * 1024,
+        };
+        encode_segment_header(&mut seg_block, &seg_hdr);
+        for _ in 0..32 {
+            let decoded = decode_segment_header(&seg_block).unwrap();
+            total += decoded.base_index;
         }
         total
     });

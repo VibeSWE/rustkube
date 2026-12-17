@@ -447,6 +447,7 @@ fn build_candidate(
     let mut sum_victim_priorities = 0i64;
 
     // PERF-ALLOW(hot-loop-alloc): cold preemption victim output materialization (runs only on unschedulable pods).
+    // PERF-ALLOW(arc-clone-in-loop): cold preemption output materialization (`VictimPod::key` is public `Arc<str>`).
     for &(p, violates) in chosen {
         if violates {
             num_pdb_violations = num_pdb_violations.saturating_add(1);
