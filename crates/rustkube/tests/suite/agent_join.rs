@@ -5473,3 +5473,112 @@ async fn imported_existing_node_operator_csr_preserves_identity_and_rotates() {
     assert!(agent.shutdown().await.is_none());
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_service_emitted_agent_flags_join_with_ca_and_restart_without_token_file() {
+    use rustkube::service::{DEFAULT_BIN, Mode, render};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = test_dir("install-svc-join");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let tok_file = dir.join("join-token");
+    std::fs::write(&tok_file, format!("{TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let node = "svc-worker-1";
+
+    let units = render(
+        &Mode::Agent {
+            join: url.clone(),
+            ca_cert: ca.clone(),
+            token_file: tok_file.clone(),
+            node_name: Some(node.to_owned()),
+        },
+        Path::new(DEFAULT_BIN),
+        false,
+    )
+    .unwrap();
+    let agent_unit = &units[1].1;
+    assert!(!agent_unit.contains(TOKEN), "token leaked into unit file");
+    let exec_line = agent_unit
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .unwrap();
+    let mut tokens: Vec<String> = exec_line
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(tokens.pop().as_deref(), Some("$RUSTKUBE_AGENT_ARGS"));
+    tokens.push("--fake-runtime".to_owned());
+    let rustkube::agent::AgentCommand::Run(mut cfg) =
+        rustkube::agent::parse_args(&tokens[2..]).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    cfg.data_dir = dir.join("agent-data");
+    cfg.proxy = AgentProxy::Off;
+    cfg.network_policy = rustkube::agent::AgentNetpol::Off;
+    cfg.pod_cidr = Some("10.244.42.0/24".to_owned());
+    cfg.kubelet_port = Some(0);
+
+    // 1. Fresh join using the real emitted flags + 0600 token file succeeds.
+    let agent = Box::pin(start_agent(*cfg.clone())).await.unwrap();
+    eventually("svc-worker-1 Ready", WAIT, || node_ready(&admin, node)).await;
+    assert!(agent.shutdown().await.is_none());
+
+    // 2. Restart after removing the bootstrap token file succeeds using the enrolled cert.
+    std::fs::remove_file(&tok_file).unwrap();
+    let restarted = Box::pin(start_agent(*cfg)).await.unwrap();
+    eventually("svc-worker-1 Ready after restart", WAIT, || {
+        node_ready(&admin, node)
+    })
+    .await;
+    assert!(restarted.shutdown().await.is_none());
+
+    // 3. Fresh join with a missing CA cert fails closed (no trust of unauthenticated server).
+    let bad_ca = dir.join("missing-ca.crt");
+    std::fs::write(&tok_file, format!("{TOKEN}\n")).unwrap();
+    std::fs::set_permissions(&tok_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let bad_units = render(
+        &Mode::Agent {
+            join: url,
+            ca_cert: bad_ca,
+            token_file: tok_file,
+            node_name: Some("svc-worker-bad-ca".to_owned()),
+        },
+        Path::new(DEFAULT_BIN),
+        false,
+    )
+    .unwrap();
+    let bad_exec = bad_units[1]
+        .1
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStart="))
+        .unwrap();
+    let mut bad_tokens: Vec<String> = bad_exec
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
+    bad_tokens.pop();
+    let rustkube::agent::AgentCommand::Run(mut bad_cfg) =
+        rustkube::agent::parse_args(&bad_tokens[2..]).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    bad_cfg.data_dir = dir.join("agent-bad-ca");
+    bad_cfg.runtime = AgentRuntime::Fake;
+    assert!(
+        Box::pin(start_agent(*bad_cfg)).await.is_err(),
+        "agent must fail closed when CA cert is missing"
+    );
+
+    server.shutdown().await.unwrap();
+}

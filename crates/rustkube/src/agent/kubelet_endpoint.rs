@@ -516,10 +516,12 @@ pub fn endpoint_plan(
     kubelet_port: Option<u16>,
 ) -> Result<(PathBuf, u16), &'static str> {
     match src {
-        BootstrapSource::Token { ca_cert, .. } => Ok((
-            client_ca_file.unwrap_or(ca_cert.as_path()).to_path_buf(),
-            kubelet_port.unwrap_or(DEFAULT_KUBELET_PORT),
-        )),
+        BootstrapSource::Token { ca_cert, .. } | BootstrapSource::TokenFile { ca_cert, .. } => {
+            Ok((
+                client_ca_file.unwrap_or(ca_cert.as_path()).to_path_buf(),
+                kubelet_port.unwrap_or(DEFAULT_KUBELET_PORT),
+            ))
+        }
         BootstrapSource::Kubeconfig(_) | BootstrapSource::NodeKubeconfig(_) => {
             match (client_ca_file, kubelet_port) {
                 (None, _) => Err(NO_CLIENT_CA),
@@ -565,7 +567,9 @@ pub(super) fn serving_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, Age
 /// An unreadable, oversized or invalid CA: never a silent fallback.
 pub(super) fn pinned_ca_ders(src: &BootstrapSource) -> Result<Option<Vec<Vec<u8>>>, AgentError> {
     let trust = match src {
-        BootstrapSource::Token { ca_cert, .. } => CaTrust::File(ca_cert.clone()),
+        BootstrapSource::Token { ca_cert, .. } | BootstrapSource::TokenFile { ca_cert, .. } => {
+            CaTrust::File(ca_cert.clone())
+        }
         BootstrapSource::Kubeconfig(p) | BootstrapSource::NodeKubeconfig(p) => {
             RemoteClientConfig::from_kubeconfig_file(p)
                 .map_err(|e| agent_err(format!("kubeconfig {}: {e}", p.display())))?

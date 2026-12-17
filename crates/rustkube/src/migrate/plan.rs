@@ -363,11 +363,9 @@ pub(super) fn invalid_registration(a: &APIService) -> Option<String> {
 pub(super) const APIREGISTRATION_PREFIX: &[u8] = b"/registry/apiregistration.k8s.io/";
 
 /// Why `key` is not portable, if it is not.
-fn static_skip(key: &str) -> Option<&'static str> {
-    // RC16FA-06: `/registry/apiregistration.k8s.io/` is NOT skipped wholesale:
-    // only server-managed local registrations are (see `Planner::api_service`); a
-    // remote APIService (spec.service, caBundle) is user data.
-    const RULES: [(&str, &str); 5] = [
+pub(super) fn static_skip(key: &str) -> Option<&'static str> {
+    // Only server-managed local APIServices are skipped (`Planner::api_service`).
+    const RULES: [(&str, &str); 6] = [
         (
             "/registry/rustkube.internal/",
             "server-private RustKube state (re-seeded on import)",
@@ -375,6 +373,10 @@ fn static_skip(key: &str) -> Option<&'static str> {
         (
             "/registry/masterleases/",
             "apiserver endpoint lease (re-created by the server)",
+        ),
+        (
+            "/registry/masterleases-vtep-peers/",
+            "RustKube server-private VXLAN routed-peer record (re-created by the server)",
         ),
         (
             "/registry/ranges/",

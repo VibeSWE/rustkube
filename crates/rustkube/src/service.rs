@@ -7,9 +7,10 @@
 //!   runtime itself.
 //! * **Agent** (`--agent --join URL`): `rustkube-agent-rt.service` runs the
 //!   node runtime (`rustkube __anchor … -- rustkube __rt …`, the agent does
-//!   not spawn one) and `rustkube-agent.service` runs `rustkube agent --join
-//!   URL --token-file` [`JOIN_TOKEN_FILE`] (the token never appears on a
-//!   command line; a node that already joined restarts without it).
+//!   not spawn one) and `rustkube-agent.service` runs `rustkube agent --server
+//!   URL --ca-cert` [`CA_CERT_FILE`] `--bootstrap-token-file`
+//!   [`JOIN_TOKEN_FILE`] `--node-name …` (the token never appears on a command
+//!   line; a node that already joined restarts without it).
 //!
 //! Every unit: `Type=simple` (the server has no `sd_notify`, see
 //! `rustkube features`), `Restart=always`, `Delegate=yes` (cgroup v2),
@@ -37,6 +38,8 @@ pub const ETC_DIR: &str = "/etc/rustkube";
 pub const CONFIG_FILE: &str = "/etc/rustkube/config.yaml";
 /// Optional environment for every unit (`KEY=VALUE` lines, e.g. proxies).
 pub const ENV_FILE: &str = "/etc/rustkube/rustkube.env";
+/// Cluster CA certificate (PEM) verified by the agent.
+pub const CA_CERT_FILE: &str = "/etc/rustkube/ca.crt";
 /// The agent's join token (`0600`).
 pub const JOIN_TOKEN_FILE: &str = "/etc/rustkube/join-token";
 /// Agent state root (`rustkube agent` default).
@@ -66,19 +69,23 @@ pub const EXIT_REFUSED: u8 = 4;
 
 /// Usage of `rustkube install-service`.
 pub const USAGE: &str = "\
-usage: rustkube install-service [--agent --join URL [--token-file PATH]] [--bin PATH]
-                                [--unit-dir DIR] [--no-start] [--print]
+usage: rustkube install-service [--agent --join URL [--ca-cert PATH] [--token-file PATH]
+                                 [--node-name NAME]] [--bin PATH] [--unit-dir DIR]
+                                [--no-start] [--print]
 
 Writes the systemd unit(s) for this binary, then enables and (re)starts them
 (run as root). Server mode (default) runs `rustkube server` with flags from
-/etc/rustkube/config.yaml; --agent runs a worker that joins URL with the token
-in --token-file (default /etc/rustkube/join-token, written from
+/etc/rustkube/config.yaml; --agent runs a worker that joins URL (verified
+against --ca-cert, default /etc/rustkube/ca.crt) with the token in
+--token-file (default /etc/rustkube/join-token, written from
 $RUSTKUBE_JOIN_TOKEN when that is set). KillMode follows `rustkube features`.
 
 options:
   --agent             install the agent units instead of the server unit
   --join URL          control-plane URL for --agent (from `rustkube token create`)
+  --ca-cert PATH      cluster CA certificate PEM (default: /etc/rustkube/ca.crt)
   --token-file PATH   join token file (default: /etc/rustkube/join-token)
+  --node-name NAME    Node name for --agent (default: systemd `%H` hostname)
   --bin PATH          binary the units run (default: this executable)
   --unit-dir DIR      unit directory (default: /etc/systemd/system)
   --no-start          enable only; do not (re)start
@@ -90,12 +97,16 @@ options:
 pub enum Mode {
     /// `rustkube server` (control plane + node).
     Server,
-    /// `rustkube agent --join URL` + its node runtime.
+    /// `rustkube agent --server URL --ca-cert PEM --bootstrap-token-file PATH` + its node runtime.
     Agent {
         /// Control-plane URL.
         join: String,
+        /// Cluster CA certificate PEM file.
+        ca_cert: PathBuf,
         /// Join token file.
         token_file: PathBuf,
+        /// Explicit Node name (`None` emits systemd's `%H` hostname specifier).
+        node_name: Option<String>,
     },
 }
 
@@ -205,12 +216,38 @@ pub fn render(
                 service_common(kill, detach_adopt)
             ),
         )]),
-        Mode::Agent { join, token_file } => {
+        Mode::Agent {
+            join,
+            ca_cert,
+            token_file,
+            node_name,
+        } => {
             check_join_url(join)?;
+            let ca = ca_cert
+                .to_str()
+                .filter(|s| unit_safe(s) && ca_cert.is_absolute())
+                .ok_or("--ca-cert must be an absolute plain path")?;
             let tf = token_file
                 .to_str()
                 .filter(|s| unit_safe(s) && token_file.is_absolute())
                 .ok_or("--token-file must be an absolute plain path")?;
+            let node = match node_name.as_deref() {
+                Some(n) => {
+                    if n.is_empty()
+                        || !unit_safe(n)
+                        || !n.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'
+                        })
+                        || rk_client_api::Identity::node(n).is_err()
+                    {
+                        return Err(format!(
+                            "--node-name {n:?} is not a lowercase RFC 1123 subdomain"
+                        ));
+                    }
+                    n
+                }
+                None => "%H",
+            };
             let rt = format!(
                 "{}\
                  [Unit]\n\
@@ -240,7 +277,7 @@ pub fn render(
                  Type=simple\n\
                  EnvironmentFile=-{ENV_FILE}\n\
                  # Extra `rustkube agent` flags: RUSTKUBE_AGENT_ARGS in {ENV_FILE}.\n\
-                 ExecStart={b} agent --join {join} --token-file {tf} --data-dir {AGENT_DATA_DIR} $RUSTKUBE_AGENT_ARGS\n\
+                 ExecStart={b} agent --server {join} --ca-cert {ca} --bootstrap-token-file {tf} --node-name {node} --data-dir {AGENT_DATA_DIR} $RUSTKUBE_AGENT_ARGS\n\
                  {}",
                 header(AGENT_UNIT),
                 service_common(kill, detach_adopt)
@@ -254,7 +291,9 @@ pub fn render(
 struct Args {
     agent: bool,
     join: Option<String>,
+    ca_cert: Option<PathBuf>,
     token_file: Option<PathBuf>,
+    node_name: Option<String>,
     bin: Option<PathBuf>,
     unit_dir: Option<PathBuf>,
     no_start: bool,
@@ -279,7 +318,9 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "-h" | "--help" => return Ok(None),
             "--agent" => a.agent = true,
             "--join" => a.join = Some(value()?),
+            "--ca-cert" => a.ca_cert = Some(PathBuf::from(value()?)),
             "--token-file" => a.token_file = Some(PathBuf::from(value()?)),
+            "--node-name" => a.node_name = Some(value()?),
             "--bin" => a.bin = Some(PathBuf::from(value()?)),
             "--unit-dir" => a.unit_dir = Some(PathBuf::from(value()?)),
             "--no-start" => a.no_start = true,
@@ -292,8 +333,14 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
         (false, Some(_)) => return Err("--join needs --agent".to_owned()),
         _ => {}
     }
+    if a.ca_cert.is_some() && !a.agent {
+        return Err("--ca-cert needs --agent".to_owned());
+    }
     if a.token_file.is_some() && !a.agent {
         return Err("--token-file needs --agent".to_owned());
+    }
+    if a.node_name.is_some() && !a.agent {
+        return Err("--node-name needs --agent".to_owned());
     }
     Ok(Some(a))
 }
@@ -320,10 +367,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let mode = match &a.join {
         Some(join) => Mode::Agent {
             join: join.clone(),
+            ca_cert: a
+                .ca_cert
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(CA_CERT_FILE)),
             token_file: a
                 .token_file
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(JOIN_TOKEN_FILE)),
+            node_name: a.node_name.clone(),
         },
         None => Mode::Server,
     };
@@ -391,7 +443,20 @@ fn install(
     if !bin.is_file() {
         return Err(format!("{} does not exist", bin.display()));
     }
-    if let Mode::Agent { token_file, .. } = mode {
+    if let Mode::Agent {
+        ca_cert,
+        token_file,
+        ..
+    } = mode
+    {
+        if !ca_cert.is_file() {
+            drop(writeln!(
+                err,
+                "warning: no cluster CA certificate in {} (pass --ca-cert PATH or place the \
+                 cluster CA there): the agent will refuse to connect without CA verification",
+                ca_cert.display()
+            ));
+        }
         write_token(token_file)?;
         if !token_file.exists() {
             drop(writeln!(
@@ -714,11 +779,21 @@ mod tests {
         assert!(lines(&real[0].1).contains(&want.as_str()));
     }
 
+    fn exec_start_tokens(unit: &str) -> Vec<String> {
+        let line = lines(unit)
+            .into_iter()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .expect("missing ExecStart=");
+        line.split_ascii_whitespace().map(str::to_owned).collect()
+    }
+
     #[test]
-    fn agent_units_keep_the_token_off_argv() {
+    fn agent_units_keep_the_token_off_argv_and_parse_real_flags() {
         let mode = Mode::Agent {
-            join: "https://10.0.0.5:6443".to_owned(),
+            join: "https://192.0.2.5:6443".to_owned(),
+            ca_cert: PathBuf::from(CA_CERT_FILE),
             token_file: PathBuf::from(JOIN_TOKEN_FILE),
+            node_name: None,
         };
         let u = render(&mode, Path::new(DEFAULT_BIN), false).unwrap();
         let names: Vec<&str> = u.iter().map(|(n, _)| *n).collect();
@@ -728,34 +803,125 @@ mod tests {
         assert!(
             lines(rt).contains(
                 &"ExecStart=/usr/local/bin/rustkube __anchor --socket rustkube-agent-rt -- \
-              /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir /run/rustkube \
-              --launch /usr/local/bin/rustkube --log-root /var/lib/rustkube-agent/logs \
-              --volume-root /var/lib/rustkube-agent/kubelet/pods --cgroup-parent \
-              /sys/fs/cgroup/rustkube"
+                  /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir /run/rustkube \
+                  --launch /usr/local/bin/rustkube --log-root /var/lib/rustkube-agent/logs \
+                  --volume-root /var/lib/rustkube-agent/kubelet/pods --cgroup-parent \
+                  /sys/fs/cgroup/rustkube"
             ),
             "{rt}"
         );
         assert!(
             lines(agent).contains(
-                &"ExecStart=/usr/local/bin/rustkube agent --join https://10.0.0.5:6443 \
-              --token-file /etc/rustkube/join-token --data-dir /var/lib/rustkube-agent \
-              $RUSTKUBE_AGENT_ARGS"
+                &"ExecStart=/usr/local/bin/rustkube agent --server https://192.0.2.5:6443 \
+                  --ca-cert /etc/rustkube/ca.crt --bootstrap-token-file /etc/rustkube/join-token \
+                  --node-name %H --data-dir /var/lib/rustkube-agent $RUSTKUBE_AGENT_ARGS"
             ),
             "{agent}"
         );
         assert!(lines(agent).contains(&"After=network-online.target rustkube-agent-rt.service"));
         assert!(!agent.contains("--token "), "{agent}");
+        assert!(!agent.contains("--bootstrap-token "), "{agent}");
+        assert!(!agent.contains("--join "), "{agent}");
+        assert!(!agent.contains("--token-file "), "{agent}");
+        assert!(!agent.contains("insecure"), "{agent}");
         for unit in [rt, agent] {
             assert!(lines(unit).contains(&"KillMode=control-group"), "{unit}");
             assert!(lines(unit).contains(&"Delegate=yes"), "{unit}");
         }
+
+        // Parse the REAL emitted runtime unit ExecStart (anchor + rt).
+        let rt_tokens: Vec<std::ffi::OsString> = exec_start_tokens(rt)
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        let (role, skip) = crate::multicall::role(&rt_tokens).unwrap();
+        assert_eq!(role, crate::multicall::Role::Anchor);
+        let anchor_cfg = rustkube_anchor::cli::parse(rt_tokens[skip..].iter().cloned()).unwrap();
+        assert_eq!(anchor_cfg.socket_name, AGENT_ANCHOR);
+        let (inner_role, inner_skip) = crate::multicall::role(&anchor_cfg.rt_argv).unwrap();
+        assert_eq!(inner_role, crate::multicall::Role::Rt);
+        let rt_cfg =
+            rustkube_rt::rt::RtConfig::parse(anchor_cfg.rt_argv[inner_skip..].to_vec(), 1).unwrap();
+        assert_eq!(rt_cfg.anchor, AGENT_ANCHOR);
+        assert_eq!(rt_cfg.run_dir, Path::new(RUN_DIR));
+        assert_eq!(rt_cfg.cgroup_parent, Path::new(AGENT_CGROUP_PARENT));
+
+        // Parse the REAL emitted agent unit ExecStart (expanding systemd `%H` and dropping unset `$RUSTKUBE_AGENT_ARGS`).
+        let mut agent_tokens = exec_start_tokens(agent);
+        assert_eq!(agent_tokens.pop().as_deref(), Some("$RUSTKUBE_AGENT_ARGS"));
+        assert_eq!(agent_tokens[0], DEFAULT_BIN);
+        assert_eq!(agent_tokens[1], "agent");
+        for tok in &mut agent_tokens {
+            if tok == "%H" {
+                *tok = "worker-1".to_owned();
+            }
+        }
+        let crate::agent::AgentCommand::Run(cfg) =
+            crate::agent::parse_args(&agent_tokens[2..]).unwrap()
+        else {
+            panic!("expected AgentCommand::Run");
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.node_name, "worker-1");
+        assert_eq!(cfg.data_dir, Path::new(AGENT_DATA_DIR));
+        match &cfg.bootstrap {
+            crate::agent::BootstrapSource::TokenFile {
+                server,
+                ca_cert,
+                token_file,
+            } => {
+                assert_eq!(server, "https://192.0.2.5:6443");
+                assert_eq!(ca_cert, Path::new(CA_CERT_FILE));
+                assert_eq!(token_file, Path::new(JOIN_TOKEN_FILE));
+            }
+            other => panic!("expected BootstrapSource::TokenFile, got {other:?}"),
+        }
+        // Verify runtime socket and cgroup parent match between agent and agent-rt units.
+        match &cfg.runtime {
+            crate::agent::AgentRuntime::Rt {
+                socket,
+                cgroup_parent,
+                ..
+            } => {
+                assert_eq!(socket, &rt_cfg.socket_path());
+                assert_eq!(cgroup_parent, &rt_cfg.cgroup_parent);
+            }
+            other => panic!("expected AgentRuntime::Rt, got {other:?}"),
+        }
+
+        // Explicit --node-name parses without any specifier substitution.
+        let explicit = render(
+            &Mode::Agent {
+                join: "https://192.0.2.5:6443".to_owned(),
+                ca_cert: PathBuf::from("/etc/rustkube/custom-ca.crt"),
+                token_file: PathBuf::from("/etc/rustkube/custom-token"),
+                node_name: Some("worker-2.example".to_owned()),
+            },
+            Path::new(DEFAULT_BIN),
+            false,
+        )
+        .unwrap();
+        let mut explicit_tokens = exec_start_tokens(&explicit[1].1);
+        assert_eq!(
+            explicit_tokens.pop().as_deref(),
+            Some("$RUSTKUBE_AGENT_ARGS")
+        );
+        let crate::agent::AgentCommand::Run(cfg2) =
+            crate::agent::parse_args(&explicit_tokens[2..]).unwrap()
+        else {
+            panic!("expected AgentCommand::Run");
+        };
+        cfg2.validate().unwrap();
+        assert_eq!(cfg2.node_name, "worker-2.example");
     }
 
     #[test]
     fn unsafe_paths_and_urls_are_rejected() {
         let agent = |join: &str| Mode::Agent {
             join: join.to_owned(),
+            ca_cert: PathBuf::from(CA_CERT_FILE),
             token_file: PathBuf::from(JOIN_TOKEN_FILE),
+            node_name: None,
         };
         assert!(render(&Mode::Server, Path::new("rel/rustkube"), false).is_err());
         assert!(render(&Mode::Server, Path::new("/opt/my bin/rustkube"), false).is_err());
@@ -764,6 +930,45 @@ mod tests {
         assert!(render(&agent("https://cp:6443;rm"), Path::new(DEFAULT_BIN), false).is_err());
         assert!(render(&agent("https://$HOST:6443"), Path::new(DEFAULT_BIN), false).is_err());
         assert!(render(&agent("https://"), Path::new(DEFAULT_BIN), false).is_err());
+        assert!(
+            render(
+                &Mode::Agent {
+                    join: "https://cp.example:6443".to_owned(),
+                    ca_cert: PathBuf::from("rel/ca.crt"),
+                    token_file: PathBuf::from(JOIN_TOKEN_FILE),
+                    node_name: None,
+                },
+                Path::new(DEFAULT_BIN),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            render(
+                &Mode::Agent {
+                    join: "https://cp.example:6443".to_owned(),
+                    ca_cert: PathBuf::from(CA_CERT_FILE),
+                    token_file: PathBuf::from(JOIN_TOKEN_FILE),
+                    node_name: Some("UPPER".to_owned()),
+                },
+                Path::new(DEFAULT_BIN),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            render(
+                &Mode::Agent {
+                    join: "https://cp.example:6443".to_owned(),
+                    ca_cert: PathBuf::from(CA_CERT_FILE),
+                    token_file: PathBuf::from(JOIN_TOKEN_FILE),
+                    node_name: Some("%H".to_owned()),
+                },
+                Path::new(DEFAULT_BIN),
+                false,
+            )
+            .is_err()
+        );
         assert!(
             render(
                 &agent("https://[fd00::1]:6443"),
@@ -788,6 +993,8 @@ mod tests {
         assert!(parse(&s(&["--agent"])).is_err());
         assert!(parse(&s(&["--join", "https://x:6443"])).is_err());
         assert!(parse(&s(&["--token-file", "/t"])).is_err());
+        assert!(parse(&s(&["--ca-cert", "/c"])).is_err());
+        assert!(parse(&s(&["--node-name", "w1"])).is_err());
         assert!(parse(&s(&["--bin"])).is_err());
         assert!(parse(&s(&["--what"])).is_err());
         let a = parse(&s(&[

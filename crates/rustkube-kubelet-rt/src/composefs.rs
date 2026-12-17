@@ -2043,18 +2043,18 @@ fn prepare_upper_work(
     let work = container_dir.join("work");
     std::fs::create_dir_all(&upper)?;
     std::fs::create_dir_all(&work)?;
-    if let Some(host_start) = userns_host_start {
-        let ufd = rustix::fs::open(
-            &upper,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
+    let ufd = rustix::fs::open(
+        &upper,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("open upperdir {}: {e}", upper.display()),
         )
-        .map_err(|e| {
-            io::Error::new(
-                io::Error::from(e).kind(),
-                format!("open upperdir {}: {e}", upper.display()),
-            )
-        })?;
+    })?;
+    if let Some(host_start) = userns_host_start {
         rustix::fs::fchown(
             &ufd,
             Some(rustix::fs::Uid::from_raw(host_start)),
@@ -2069,13 +2069,17 @@ fn prepare_upper_work(
                 ),
             )
         })?;
-        rustix::fs::fchmod(&ufd, Mode::from_raw_mode(0o755)).map_err(|e| {
-            io::Error::new(
-                io::Error::from(e).kind(),
-                format!("fchmod upperdir {} 0755: {e}", upper.display()),
-            )
-        })?;
     }
+    // Always set `upper` to 0755 (not only when idmapped) so a restrictive
+    // inherited parent umask (e.g. 077) cannot leave the overlayfs container
+    // root `/` at 0700 and deny non-root container processes traversal/exec,
+    // while keeping enclosing `container_dir` and `work` modes untouched.
+    rustix::fs::fchmod(&ufd, Mode::from_raw_mode(0o755)).map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("fchmod upperdir {} 0755: {e}", upper.display()),
+        )
+    })?;
     Ok((upper, work))
 }
 
@@ -2815,6 +2819,42 @@ mod tests {
         assert!(upper.is_dir());
         assert!(work.is_dir());
         assert!(!cdir.join("rw").exists());
+        assert_eq!(
+            std::fs::metadata(&upper).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prepare_upper_work_sets_upper_0755_without_widening_enclosing_dirs() {
+        let root = scratch("upper-work-umask");
+        let cdir = root.join("ctr-0");
+        let upper_pre = cdir.join("upper");
+        let work_pre = cdir.join("work");
+        std::fs::create_dir_all(&upper_pre).unwrap();
+        std::fs::create_dir_all(&work_pre).unwrap();
+        // Simulate restrictive parent umask (077) creating 0700 directories.
+        std::fs::set_permissions(&cdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&upper_pre, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&work_pre, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (upper, work) = prepare_upper_work(&cdir, None).expect("prepare upper/work");
+        assert_eq!(
+            std::fs::metadata(&upper).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "upper (container root `/`) must be 0755 for non-root workloads"
+        );
+        assert_eq!(
+            std::fs::metadata(&cdir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "enclosing container_dir must stay private"
+        );
+        assert_eq!(
+            std::fs::metadata(&work).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "overlay work dir must stay private"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

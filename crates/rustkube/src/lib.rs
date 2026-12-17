@@ -20,7 +20,7 @@
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
 //! rustkube scheduler --kubeconfig PATH [--scheduler-name rustkube] [--shadow-default-scheduler] [OPTIONS]
 //! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
-//! rustkube install-service [--agent --join URL [--token-file PATH]] [--print] [--no-start]
+//! rustkube install-service [--agent --join URL [--ca-cert PATH] [--token-file PATH] [--node-name NAME]] [--print] [--no-start]
 //! rustkube uninstall [--dry-run] [--keep-data] [--bin PATH] [-o json]
 //! rustkube features [-o json]
 //! ```
