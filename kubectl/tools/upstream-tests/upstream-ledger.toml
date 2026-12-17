@@ -320,19 +320,19 @@ suite = "discovery"
 
 [[tests]]
 id = "upstream-cmd/discovery/run_assert_short_name_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "discovery"
 
 [[tests]]
 id = "upstream-cmd/discovery/run_assert_singular_name_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "discovery"
 
 [[tests]]
 id = "upstream-cmd/discovery/run_crd_deletion_recreation_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "discovery"
 

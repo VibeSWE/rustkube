@@ -4370,6 +4370,22 @@ async fn wait_prints_status_lines_create_delete_and_filtered_jsonpath() {
     .expect("wait condition");
     assert_eq!(text_of(&condition_out), "pod/web condition met\n");
 
+    let mut folded_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod/web".to_owned()],
+            condition: "condition=ready=true".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut folded_out,
+    )
+    .await
+    .expect("wait condition case-insensitive");
+    assert_eq!(text_of(&folded_out), "pod/web condition met\n");
+
     let mut jsonpath_out = Vec::new();
     run_wait(
         &env.ctx,

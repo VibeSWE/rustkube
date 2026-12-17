@@ -615,6 +615,7 @@ fn subcommand_plugin_fallback(
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Command<'a>, KctlError> {
+    let raw_args = args;
     let expanded = expand_short_bool_clusters(args);
     let args = expanded.as_slice();
     if let Some((marker_index, no_desc)) = find_complete_marker(args) {
@@ -711,12 +712,38 @@ pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Comman
         }
     };
     match kind_result {
-        Ok(kind) => Ok(Command::Invoke(Invocation::new(kind))),
+        Ok(mut kind) => {
+            attach_record_command(&mut kind, bin, raw_args);
+            Ok(Command::Invoke(Invocation::new(kind)))
+        }
         Err(error) => match subcommand_plugin_fallback(command, &rest, cmd_rest) {
             Some(kind) => Ok(Command::Invoke(Invocation::new(kind))),
             None => Err(error),
         },
     }
+}
+
+fn attach_record_command(kind: &mut InvocationKind, bin: &str, raw_args: &[&str]) {
+    let slot = match kind {
+        InvocationKind::Apply { args, .. } if args.record => &mut args.record_command,
+        InvocationKind::Patch { args, .. } if args.record => &mut args.record_command,
+        InvocationKind::Create { args, .. } if args.record => &mut args.record_command,
+        InvocationKind::Replace { args, .. } if args.record => &mut args.record_command,
+        _ => return,
+    };
+    *slot = Some(format_record_command(bin, raw_args));
+}
+
+fn format_record_command(bin: &str, raw_args: &[&str]) -> String {
+    if raw_args.is_empty() {
+        return bin.to_owned();
+    }
+    let mut out = String::from(bin);
+    for &arg in raw_args {
+        out.push(' ');
+        out.push_str(arg);
+    }
+    out
 }
 
 fn parse_completion_command<'a>(rest: &[&str], bin: &'a str) -> Result<Command<'a>, KctlError> {
@@ -3894,5 +3921,55 @@ mod tests {
         };
         assert_eq!(args.name, "demo");
         assert_eq!(args.image, "nginx");
+    }
+
+    #[test]
+    fn populates_record_command_only_when_record_enabled() {
+        let apply = parse_full(
+            "kubectl",
+            &["apply", "-f", "rollingupdate-daemonset.yaml", "--record"],
+        )
+        .expect("apply parse");
+        let Command::Invoke(invocation) = apply else {
+            panic!("expected invocation");
+        };
+        let InvocationKind::Apply { args, .. } = invocation.kind() else {
+            panic!("expected apply");
+        };
+        assert_eq!(
+            args.record_command.as_deref(),
+            Some("kubectl apply -f rollingupdate-daemonset.yaml --record")
+        );
+
+        let no_record =
+            parse_full("kubectl", &["apply", "-f", "demo.yaml", "--record=false"]).expect("parse");
+        let Command::Invoke(invocation) = no_record else {
+            panic!("expected invocation");
+        };
+        let InvocationKind::Apply { args, .. } = invocation.kind() else {
+            panic!("expected apply");
+        };
+        assert!(args.record_command.is_none());
+
+        for argv in [
+            &["create", "-f", "demo.yaml", "--record"][..],
+            &["replace", "-f", "demo.yaml", "--record"][..],
+            &["patch", "cm/demo", "-p", "{}", "--record"][..],
+        ] {
+            let parsed = parse_full("kubectl", argv).expect("parse");
+            let Command::Invoke(invocation) = parsed else {
+                panic!("expected invocation");
+            };
+            let recorded = match invocation.kind() {
+                InvocationKind::Create { args, .. } => args.record_command.as_deref(),
+                InvocationKind::Replace { args, .. } => args.record_command.as_deref(),
+                InvocationKind::Patch { args, .. } => args.record_command.as_deref(),
+                other => panic!("unexpected kind: {other:?}"),
+            };
+            assert_eq!(
+                recorded,
+                Some(format!("kubectl {}", argv.join(" "))).as_deref()
+            );
+        }
     }
 }

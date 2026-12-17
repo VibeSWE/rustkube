@@ -479,11 +479,11 @@ fn condition_matches(doc: &DynDoc, name: &str, expected: &str) -> bool {
     };
     for &item in items {
         let condition_type = doc.get_field(item, "type").and_then(|id| doc.as_str(id));
-        if condition_type != Some(name) {
+        if !condition_type.is_some_and(|value| value.eq_ignore_ascii_case(name)) {
             continue;
         }
         let status_value = doc.get_field(item, "status").and_then(|id| doc.as_str(id));
-        return status_value == Some(expected);
+        return status_value.is_some_and(|value| value.eq_ignore_ascii_case(expected));
     }
     false
 }
