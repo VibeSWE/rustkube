@@ -481,7 +481,7 @@ fn umount_tree(dir: &Path) {
                 "uts",
                 rustkube_rt::userns::USERNS_PIN_NAME,
             ] {
-                let _ = rustix::mount::unmount(
+                let _ignored = rustix::mount::unmount(
                     pod.path().join(ns),
                     rustix::mount::UnmountFlags::DETACH,
                 );
@@ -661,7 +661,7 @@ pub fn remove_tree_unless_mounted_with(
     if !live.is_empty() {
         return Err(live);
     }
-    let _ = fs::remove_dir_all(&canon);
+    drop(fs::remove_dir_all(&canon));
     Ok(())
 }
 
@@ -684,13 +684,13 @@ fn rm_cgroup_tree(p: &Path) {
 impl Drop for Stack {
     fn drop(&mut self) {
         for fd in &self.kill_list {
-            let _ = rustix::process::pidfd_send_signal(fd, Signal::KILL);
+            let _ignored = rustix::process::pidfd_send_signal(fd, Signal::KILL);
         }
         if let Some(cg) = &self.cgroup {
-            let _ = fs::write(cg.join("cgroup.kill"), "1");
+            drop(fs::write(cg.join("cgroup.kill"), "1"));
         }
-        let _ = self.anchor.kill();
-        let _ = self.anchor.wait();
+        drop(self.anchor.kill());
+        drop(self.anchor.wait());
         umount_tree(&self.run_dir.join("sandboxes"));
         if let Some(cg) = &self.cgroup {
             rm_cgroup_tree(cg);

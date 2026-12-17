@@ -16,6 +16,7 @@
 //!   (`10^12`) so every `resourceVersion` is exactly 13 ASCII digits and can be
 //!   patched in place inside an encoded buffer without changing its length.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::redundant_clone)]

@@ -249,7 +249,7 @@ pub fn write_sandbox_map_file(dir: &Path, m: UserNsMapping) -> io::Result<()> {
     std::fs::write(&tmp, format_id_map(m))
         .map_err(|e| io::Error::new(e.kind(), format!("write {}: {e}", tmp.display())))?;
     std::fs::rename(&tmp, &dst).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+        drop(std::fs::remove_file(&tmp));
         io::Error::new(
             e.kind(),
             format!("rename {} -> {}: {e}", tmp.display(), dst.display()),
@@ -345,7 +345,7 @@ mod tests {
     fn f340_userns_check_tells_a_mismatch_from_a_failed_look() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = std::env::temp_dir().join(format!("rk-rt-userns-check-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         let m = UserNsMapping {
             host_start: 65_536,
@@ -368,7 +368,7 @@ mod tests {
             assert!(!verify_sandbox_userns_pin(&dir, m), "launch stays closed");
         }
         std::fs::set_permissions(&map, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -483,7 +483,7 @@ mod tests {
         // Plain regular file at `<dir>/user` is NOT an nsfs bind mount: must fail closed.
         std::fs::write(dir.join(USERNS_PIN_NAME), b"").unwrap();
         assert!(!verify_sandbox_userns_pin(&dir, m));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// R3 blocker 1 regression: userns setup-time identity checks read the
@@ -540,6 +540,6 @@ mod tests {
                 .any(|l| l.strip_prefix("Pid:").is_some_and(|v| v.trim() == tid)),
             "trusted handle must describe the calling thread"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

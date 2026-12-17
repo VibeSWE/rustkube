@@ -786,6 +786,7 @@ impl UdpForwardPool {
     pub fn new(slot_count: usize) -> Self {
         let mut free = VecDeque::with_capacity(slot_count);
         let placeholder_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        // PERF-ALLOW(hot-loop-alloc): one-time startup pre-allocation of fixed UDP forward pool slots
         for _ in 0..slot_count {
             free.push_back(UdpForwardSlot {
                 peer: placeholder_peer,

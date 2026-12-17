@@ -219,10 +219,10 @@ fn dst_wal_block_aligned_and_streaming_recovery() {
         for cycle in 0..3 {
             model.in_flight_syncs.set(0);
             let mut sched = ctx.scheduler();
-            for wid in 0..2 {
+            for wid in 0u64..2 {
                 sched.spawn(
                     format!("a{cycle}w{wid}"),
-                    writer(dev.clone(), ctx.fork_rng(200 + wid as u64), 4, &model),
+                    writer(dev.clone(), ctx.fork_rng(200 + wid), 4, &model),
                 );
             }
             sched.run_for(ctx.rng.gen_range(2..24));

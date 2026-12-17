@@ -2132,6 +2132,7 @@ async fn https_keep_alive_reuses_single_tls_handshake_and_decompresses() {
                         ae_log.lock().unwrap().push(ae);
                         let raw = sample_exposition(seq);
                         let (encoding, payload) = if (seq & 1) == 0 {
+                            #[allow(clippy::disallowed_methods, reason = "test fixture")]
                             ("zstd", zstd::bulk::compress(raw.as_bytes(), 3).unwrap())
                         } else {
                             let mut enc = flate2::write::GzEncoder::new(
@@ -2230,6 +2231,7 @@ async fn https_reconnects_automatically_when_server_closes_idle_connection() {
                 let conn_num = hs.fetch_add(1, Ordering::SeqCst) + 1;
                 let svc = service_fn(move |_req: Request<Incoming>| async move {
                     let raw = sample_exposition(conn_num);
+                    #[allow(clippy::disallowed_methods, reason = "test fixture")]
                     let wire = zstd::bulk::compress(raw.as_bytes(), 3).unwrap();
                     let mut b = Response::builder()
                         .status(StatusCode::OK)
@@ -2314,6 +2316,7 @@ async fn https_enforces_zip_bomb_decompression_cap() {
     // A 256 KiB highly-compressible payload that shrinks to < 1 KiB on the wire.
     let bomb_plain = b"node_cpu_usage_seconds_total 1\n".repeat(8_500);
     assert!(bomb_plain.len() > 256 * 1024);
+    #[allow(clippy::disallowed_methods, reason = "test fixture")]
     let zstd_bomb = Bytes::from(zstd::bulk::compress(&bomb_plain, 3).unwrap());
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&bomb_plain).unwrap();

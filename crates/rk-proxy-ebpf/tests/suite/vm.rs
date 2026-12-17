@@ -91,23 +91,29 @@ fn width(size: Size) -> usize {
 impl Machine<'_> {
     fn stack_idx(off: i64, len: usize) -> Result<usize, String> {
         let start = i64::try_from(STACK).unwrap() + off;
-        if start < 0 || start as usize + len > STACK {
+        let Ok(start_u) = usize::try_from(start) else {
+            return Err(format!("stack access out of frame: off {off} len {len}"));
+        };
+        if start_u + len > STACK {
             return Err(format!("stack access out of frame: off {off} len {len}"));
         }
         if (off.rem_euclid(i64::try_from(len).unwrap())) != 0 {
             return Err(format!("misaligned stack access: off {off} len {len}"));
         }
-        Ok(start as usize)
+        Ok(start_u)
     }
 
     fn read_stack(&self, off: i64, len: usize) -> Result<Vec<u8>, String> {
         let i = Self::stack_idx(off, len.clamp(1, 8)).or_else(|_| {
             // Indirect (helper) reads need not be naturally aligned.
             let start = i64::try_from(STACK).unwrap() + off;
-            if start < 0 || start as usize + len > STACK {
+            let Ok(start_u) = usize::try_from(start) else {
+                return Err(format!("stack read out of frame: off {off} len {len}"));
+            };
+            if start_u + len > STACK {
                 Err(format!("stack read out of frame: off {off} len {len}"))
             } else {
-                Ok(start as usize)
+                Ok(start_u)
             }
         })?;
         if self.init[i..i + len].iter().any(|b| !b) {
@@ -131,7 +137,10 @@ impl Machine<'_> {
                 if n != 4 || at % 4 != 0 || !(0..=36).contains(&at) {
                     return Err(format!("invalid ctx read at {at} size {n}"));
                 }
-                self.ctx[at as usize..at as usize + 4].to_vec()
+                let Ok(at_u) = usize::try_from(at) else {
+                    return Err(format!("invalid ctx read at {at} size {n}"));
+                };
+                self.ctx[at_u..at_u + 4].to_vec()
             }
             Val::Stack(b) => {
                 let at = b + off;
@@ -185,7 +194,10 @@ impl Machine<'_> {
                 if n != 4 || at % 4 != 0 || !writable {
                     return Err(format!("invalid ctx write at {at} size {n}"));
                 }
-                self.ctx[at as usize..at as usize + 4].copy_from_slice(&bytes);
+                let Ok(at_u) = usize::try_from(at) else {
+                    return Err(format!("invalid ctx write at {at} size {n}"));
+                };
+                self.ctx[at_u..at_u + 4].copy_from_slice(&bytes);
                 Ok(())
             }
             Val::Stack(b) => {
@@ -399,7 +411,7 @@ pub(crate) fn run(
             c if c == class::ST || c == class::STX => {
                 let size = Size::from_code(i.code);
                 let v = if c == class::ST {
-                    i64::from(i.imm) as u64
+                    i64::from(i.imm).cast_unsigned()
                 } else {
                     m.scalar(i.src)?
                 };
@@ -412,7 +424,7 @@ pub(crate) fn run(
                 let operand = if use_reg {
                     m.regs[src].clone()
                 } else {
-                    Val::Scalar(i64::from(i.imm) as u64)
+                    Val::Scalar(i64::from(i.imm).cast_unsigned())
                 };
                 let cur = m.regs[dst].clone();
                 let out = match (op, cur, operand) {
@@ -420,8 +432,8 @@ pub(crate) fn run(
                         Val::Scalar(x) if c == class::ALU => Val::Scalar(x & 0xffff_ffff),
                         v => v,
                     },
-                    (0x00, Val::Stack(p), Val::Scalar(x)) => Val::Stack(p + x as i64),
-                    (0x00, Val::Ctx(p), Val::Scalar(x)) => Val::Ctx(p + x as i64),
+                    (0x00, Val::Stack(p), Val::Scalar(x)) => Val::Stack(p + x.cast_signed()),
+                    (0x00, Val::Ctx(p), Val::Scalar(x)) => Val::Ctx(p + x.cast_signed()),
                     (op, Val::Scalar(a), Val::Scalar(b)) => {
                         let (a, b) = if c == class::ALU {
                             (a & 0xffff_ffff, b & 0xffff_ffff)
@@ -462,7 +474,7 @@ pub(crate) fn run(
                         let rhs = if i.code & 0x08 != 0 {
                             m.regs[src].clone()
                         } else {
-                            Val::Scalar(i64::from(i.imm) as u64)
+                            Val::Scalar(i64::from(i.imm).cast_unsigned())
                         };
                         let taken = match (lhs, rhs) {
                             (Val::Scalar(a), Val::Scalar(b)) => match op {

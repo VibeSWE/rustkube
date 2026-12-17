@@ -291,7 +291,7 @@ fn keyvalue(key: &[u8], c: u64, m: u64, ver: u64, value: &[u8], lease: i64) -> V
     }
     if lease != 0 {
         o.push(0x30);
-        pb_varint(lease as u64, &mut o);
+        pb_varint(lease.cast_unsigned(), &mut o);
     }
     o
 }
@@ -523,7 +523,7 @@ impl Pager {
             if k <= x { k } else { m }
         };
         let mut c = sq_varint(total as u64);
-        c.extend(sq_varint(rowid as u64));
+        c.extend(sq_varint(rowid.cast_unsigned()));
         c.extend_from_slice(&payload[..local]);
         if local < total {
             let chunks: Vec<&[u8]> = payload[local..].chunks(u - 4).collect();
@@ -584,15 +584,26 @@ fn kine_rows(h: &[Ev]) -> Vec<(i64, Vec<u8>)> {
     };
     let mut rows = vec![(
         1,
-        row("compact_rev_key", 0, 0, 0, COMPACTED as i64, 0, &[], &[]),
+        row(
+            "compact_rev_key",
+            0,
+            0,
+            0,
+            COMPACTED.cast_signed(),
+            0,
+            &[],
+            &[],
+        ),
     )];
     replay(h, |e, prev| {
-        let (c, p, old) = prev.map_or((0, 0, &[][..]), |(c, m, _, v)| (c as i64, m as i64, v));
+        let (c, p, old) = prev.map_or((0, 0, &[][..]), |(c, m, _, v)| {
+            (c.cast_signed(), m.cast_signed(), v)
+        });
         let r = match &e.op {
             Op::Put(v) => row(&e.key, i64::from(prev.is_none()), 0, c, p, e.lease, v, old),
             Op::Del => row(&e.key, 0, 1, c, p, 0, old, old),
         };
-        rows.push((e.rev as i64, r));
+        rows.push((e.rev.cast_signed(), r));
     });
     rows
 }
@@ -613,7 +624,7 @@ fn sqlite_db(rows: &[(i64, Vec<u8>)]) -> Vec<u8> {
         .iter()
         .map(|(id, max)| {
             let mut c = id.to_be_bytes().to_vec();
-            c.extend(sq_varint(*max as u64));
+            c.extend(sq_varint(max.cast_unsigned()));
             c
         })
         .collect();

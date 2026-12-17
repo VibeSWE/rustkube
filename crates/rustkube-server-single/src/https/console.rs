@@ -11,7 +11,8 @@ use super::ResBody;
 static INDEX: &[u8] = include_bytes!("../../../../console/dist/index.html");
 static ETAG: LazyLock<(String, HeaderValue)> = LazyLock::new(|| {
     let hash = httpcache::sha512_hex(INDEX);
-    let quoted = HeaderValue::from_str(&httpcache::quoted(&hash)).expect("quoted hex is ASCII");
+    let quoted = HeaderValue::from_str(&httpcache::quoted(&hash))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"\""));
     (hash, quoted)
 });
 

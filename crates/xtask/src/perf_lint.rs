@@ -175,6 +175,18 @@ pub enum PerfRuleId {
     LlvmLinesBloat,
     /// Optional `--type-sizes` check finding padding, cache-line overhang, or oversized hot errors.
     TypeSizeAudit,
+    /// `// PERF-ALLOW(<id>):` referencing an unknown or misspelled rule ID.
+    UnknownPerfAllowId,
+    /// `.into_body().collect()` buffering an HTTP body without `Limited::new`.
+    UnboundedBodyCollect,
+    /// `listener.accept().await` loop lacking a `Semaphore`/connection cap or accept-error backoff.
+    UnboundedAcceptLoop,
+    /// Blocking `Command::output()` / `wait_with_output()` in a shipped node/server crate without a timeout guard.
+    UnboundedSubprocess,
+    /// `#[derive(..., Debug, ...)]` on a struct with a secret-bearing field name.
+    SecretDeriveDebug,
+    /// `std::fs::canonicalize` paired with `.starts_with(...)` in the same function (symlink TOCTOU).
+    UnpinnedFsConfinement,
 }
 
 impl PerfRuleId {
@@ -222,7 +234,67 @@ impl PerfRuleId {
             Self::AsmBoundsCheck => "asm-bounds-check",
             Self::LlvmLinesBloat => "llvm-lines-bloat",
             Self::TypeSizeAudit => "type-size-audit",
+            Self::UnknownPerfAllowId => "unknown-perf-allow-id",
+            Self::UnboundedBodyCollect => "unbounded-body-collect",
+            Self::UnboundedAcceptLoop => "unbounded-accept-loop",
+            Self::UnboundedSubprocess => "unbounded-subprocess",
+            Self::SecretDeriveDebug => "secret-derive-debug",
+            Self::UnpinnedFsConfinement => "unpinned-fs-confinement",
         }
+    }
+
+    /// Parses a kebab-case rule ID string used in `// PERF-ALLOW(<id>): <reason>`.
+    #[must_use]
+    pub fn from_str_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "unjustified-indexing-allow" => Self::UnjustifiedIndexingAllow,
+            "unhoisted-multi-index-loop" => Self::UnhoistedMultiIndexLoop,
+            "inline-cold-error-format" => Self::InlineColdErrorFormat,
+            "dyn-in-hot-loop" => Self::DynInHotLoop,
+            "large-generic-fn" => Self::LargeGenericFn,
+            "siphash-internal-key" => Self::SiphashInternalKey,
+            "hot-loop-alloc" => Self::HotLoopAlloc,
+            "unbounded-tls-scratch" => Self::UnboundedTlsScratch,
+            "self-field-aliasing-loop" => Self::SelfFieldAliasingLoop,
+            "repr-c-field-order" => Self::ReprCFieldOrder,
+            "missed-int-niche" => Self::MissedIntNiche,
+            "unpacked-bool-fields" => Self::UnpackedBoolFields,
+            "large-enum-allow-without-size-assert" => Self::LargeEnumAllowWithoutSizeAssert,
+            "ignored-durable-write" => Self::IgnoredDurableWrite,
+            "eager-default-alloc" => Self::EagerDefaultAlloc,
+            "missing-size-assert" => Self::MissingSizeAssert,
+            "tokio-sync-lock" => Self::TokioSyncLock,
+            "arc-clone-in-loop" => Self::ArcCloneInLoop,
+            "alloc-under-lock" => Self::AllocUnderLock,
+            "inline-misuse" => Self::InlineMisuse,
+            "hot-crate-missing-alloc-test" => Self::HotCrateMissingAllocTest,
+            "hot-crate-missing-size-guard" => Self::HotCrateMissingSizeGuard,
+            "agents-md-line-budget" => Self::AgentsMdLineBudget,
+            "tokio-builder-uncapped" => Self::TokioBuilderUncapped,
+            "blocking-io-in-async" => Self::BlockingIoInAsync,
+            "vec-front-shift" => Self::VecFrontShift,
+            "fast-polling-timer" => Self::FastPollingTimer,
+            "spawn-in-loop" => Self::SpawnInLoop,
+            "durable-write-in-loop" => Self::DurableWriteInLoop,
+            "timeout-in-loop" => Self::TimeoutInLoop,
+            "notify-waiters-without-enable" => Self::NotifyWaitersWithoutEnable,
+            "unfsynced-dir-rename" => Self::UnfsyncedDirRename,
+            "integration-test-binary-budget" => Self::IntegrationTestBinaryBudget,
+            "source-file-line-budget" => Self::SourceFileLineBudget,
+            "unbounded-os-thread-stack" => Self::UnboundedOsThreadStack,
+            "bytes-slice-retention" => Self::BytesSliceRetention,
+            "macro-and-log-bloat" => Self::MacroAndLogBloat,
+            "asm-bounds-check" => Self::AsmBoundsCheck,
+            "llvm-lines-bloat" => Self::LlvmLinesBloat,
+            "type-size-audit" => Self::TypeSizeAudit,
+            "unknown-perf-allow-id" => Self::UnknownPerfAllowId,
+            "unbounded-body-collect" => Self::UnboundedBodyCollect,
+            "unbounded-accept-loop" => Self::UnboundedAcceptLoop,
+            "unbounded-subprocess" => Self::UnboundedSubprocess,
+            "secret-derive-debug" => Self::SecretDeriveDebug,
+            "unpinned-fs-confinement" => Self::UnpinnedFsConfinement,
+            _ => return None,
+        })
     }
 
     /// Default severity of this rule.
@@ -237,7 +309,8 @@ impl PerfRuleId {
             | Self::TokioBuilderUncapped
             | Self::BlockingIoInAsync
             | Self::VecFrontShift
-            | Self::NotifyWaitersWithoutEnable => Severity::Error,
+            | Self::NotifyWaitersWithoutEnable
+            | Self::UnknownPerfAllowId => Severity::Error,
             Self::InlineColdErrorFormat
             | Self::DynInHotLoop
             | Self::LargeGenericFn
@@ -268,7 +341,12 @@ impl PerfRuleId {
             | Self::MacroAndLogBloat
             | Self::AsmBoundsCheck
             | Self::LlvmLinesBloat
-            | Self::TypeSizeAudit => Severity::Warn,
+            | Self::TypeSizeAudit
+            | Self::UnboundedBodyCollect
+            | Self::UnboundedAcceptLoop
+            | Self::UnboundedSubprocess
+            | Self::SecretDeriveDebug
+            | Self::UnpinnedFsConfinement => Severity::Warn,
         }
     }
 }
@@ -627,6 +705,44 @@ pub(crate) fn find_non_test_unsafe_allow_lines(source: &str) -> Vec<usize> {
     lines
 }
 
+/// Inspects non-test inner attributes (`#![...]`) in a crate root source file
+/// (ignoring comments and strings) and returns `(has_forbid_unsafe_code, has_deny_indexing_slicing)`.
+pub(crate) fn find_inner_lint_attrs(source: &str) -> (bool, bool) {
+    let lexed = lex_rust(source);
+    let tokens = &lexed.tokens;
+    let matching = &lexed.matching;
+    let mut has_forbid_unsafe = false;
+    let mut has_deny_indexing = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_inner_attr_start(tokens, i) {
+            if let Some(close) = matching.get(i + 2).copied().flatten() {
+                let inner = &tokens[i + 3..close];
+                if inner
+                    .first()
+                    .is_some_and(|t| t.kind == TokKind::Ident && t.text == "forbid")
+                    && inner
+                        .iter()
+                        .any(|t| t.kind == TokKind::Ident && t.text == "unsafe_code")
+                {
+                    has_forbid_unsafe = true;
+                }
+                if inner.first().is_some_and(|t| {
+                    t.kind == TokKind::Ident && matches!(t.text.as_str(), "deny" | "forbid")
+                }) && inner.windows(3).any(|w| {
+                    w[0].text == "clippy" && w[1].text == "::" && w[2].text == "indexing_slicing"
+                }) {
+                    has_deny_indexing = true;
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (has_forbid_unsafe, has_deny_indexing)
+}
+
 fn parse_workspace_members(cargo_toml: &str) -> Vec<String> {
     let mut in_workspace = false;
     let mut collecting = false;
@@ -791,7 +907,7 @@ fn is_shipped_crate(name: &str) -> bool {
 // ============================================================================
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum TokKind {
+pub(crate) enum TokKind {
     Ident,
     Lifetime,
     Number,
@@ -807,24 +923,24 @@ enum TokKind {
 }
 
 #[derive(Clone, Debug)]
-struct Token {
-    kind: TokKind,
-    text: String,
-    line: usize,
+pub(crate) struct Token {
+    pub(crate) kind: TokKind,
+    pub(crate) text: String,
+    pub(crate) line: usize,
 }
 
-struct LexedFile {
-    tokens: Vec<Token>,
+pub(crate) struct LexedFile {
+    pub(crate) tokens: Vec<Token>,
     /// Matching closing index for `{`, `(`, `[` (and opening index for `}`, `)`, `]`).
-    matching: Vec<Option<usize>>,
+    pub(crate) matching: Vec<Option<usize>>,
     /// 1-based line number -> line comments (`//...`) and block comments on that line.
-    comments_by_line: BTreeMap<usize, Vec<String>>,
+    pub(crate) comments_by_line: BTreeMap<usize, Vec<String>>,
     /// Raw source lines (0-indexed: line `L` is `lines[L - 1]`).
-    lines: Vec<String>,
+    pub(crate) lines: Vec<String>,
     /// True for tokens inside `#[cfg(test)]` / `#[test]` items or `#![cfg(test)]` files.
-    in_test: Vec<bool>,
+    pub(crate) in_test: Vec<bool>,
     /// External module names declared under `#[cfg(test)] mod <name>;`.
-    cfg_test_mod_decls: BTreeSet<String>,
+    pub(crate) cfg_test_mod_decls: BTreeSet<String>,
 }
 
 fn lex_rust(source: &str) -> LexedFile {
@@ -1251,18 +1367,35 @@ fn compute_test_mask(
         if is_outer_attr_start(tokens, i) {
             if let Some(close) = matching[i + 1] {
                 if attr_is_cfg_test(&tokens[i + 2..close]) || attr_is_test(&tokens[i + 2..close]) {
-                    // Advance past any chained outer attributes to the attached item.
+                    // Advance past any chained outer attributes to the attached item,
+                    // recording any `#[path = "..."]` override for `#[cfg(test)] mod ...;`.
+                    let mut path_override: Option<String> = None;
                     let mut cur = close + 1;
                     while is_outer_attr_start(tokens, cur) {
                         if let Some(c) = matching[cur + 1] {
+                            let inner = &tokens[cur + 2..c];
+                            if inner.len() == 3
+                                && inner[0].text == "path"
+                                && inner[1].text == "="
+                                && inner[2].kind == TokKind::Str
+                            {
+                                let unquoted = inner[2].text.trim_matches('"').to_owned();
+                                if !unquoted.is_empty() {
+                                    path_override = Some(unquoted);
+                                }
+                            }
                             cur = c + 1;
                         } else {
                             break;
                         }
                     }
-                    // Detect `#[cfg(test)] [pub(...)] mod <name>;`
+                    // Detect `#[cfg(test)] [#[path = "..."]] [pub(...)] mod <name>;`
                     if let Some(mod_name) = detect_external_mod_decl(tokens, matching, cur) {
-                        cfg_test_mods.insert(mod_name);
+                        if let Some(explicit) = path_override {
+                            cfg_test_mods.insert(explicit);
+                        } else {
+                            cfg_test_mods.insert(mod_name);
+                        }
                     }
                     let end = find_item_or_stmt_end(tokens, matching, cur);
                     for slot in &mut in_test[i..=end.min(tokens.len().saturating_sub(1))] {
@@ -1279,7 +1412,7 @@ fn compute_test_mask(
     (in_test, cfg_test_mods)
 }
 
-fn is_outer_attr_start(tokens: &[Token], i: usize) -> bool {
+pub(crate) fn is_outer_attr_start(tokens: &[Token], i: usize) -> bool {
     tokens.get(i).is_some_and(|t| t.text == "#")
         && tokens
             .get(i + 1)
@@ -1502,6 +1635,37 @@ fn comment_has_bce_reason(comment: &str) -> bool {
 // High-Level Entry Points
 // ============================================================================
 
+fn record_cfg_test_mod_paths(
+    path: &Path,
+    cfg_test_mod_decls: &BTreeSet<String>,
+    skipped_test_files: &mut BTreeSet<PathBuf>,
+) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    let is_mod_root = matches!(stem, Some("lib" | "main" | "mod"));
+    for mod_name in cfg_test_mod_decls {
+        if mod_name.ends_with(".rs") {
+            skipped_test_files.insert(parent.join(mod_name));
+            if !is_mod_root {
+                if let Some(stem) = stem {
+                    skipped_test_files.insert(parent.join(stem).join(mod_name));
+                }
+            }
+        } else {
+            skipped_test_files.insert(parent.join(format!("{mod_name}.rs")));
+            skipped_test_files.insert(parent.join(mod_name).join("mod.rs"));
+            if !is_mod_root {
+                if let Some(stem) = stem {
+                    skipped_test_files.insert(parent.join(stem).join(format!("{mod_name}.rs")));
+                    skipped_test_files.insert(parent.join(stem).join(mod_name).join("mod.rs"));
+                }
+            }
+        }
+    }
+}
+
 /// Runs `perf-lint` across a workspace root according to `opts`.
 pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
     let (crates, hot_crates) = discover_workspace(&opts.root)?;
@@ -1531,12 +1695,7 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             let raw = fs::read_to_string(path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
             let lexed = lex_rust(&raw);
-            if let Some(parent) = path.parent() {
-                for mod_name in &lexed.cfg_test_mod_decls {
-                    skipped_test_files.insert(parent.join(format!("{mod_name}.rs")));
-                    skipped_test_files.insert(parent.join(mod_name).join("mod.rs"));
-                }
-            }
+            record_cfg_test_mod_paths(path, &lexed.cfg_test_mod_decls, &mut skipped_test_files);
             lexed_map.insert(path.clone(), lexed);
         }
 
@@ -1606,6 +1765,14 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             &report.hot_crates,
             crate::perf_lint_baseline::HOT_WARN_BASELINE,
         );
+        let (cv, cn) = crate::perf_lint_security::apply_cold_warn_ratchet(
+            &report.findings,
+            &report.crates,
+            &report.hot_crates,
+            crate::perf_lint_baseline::COLD_WARN_BASELINE,
+        );
+        violations.extend(cv);
+        notes.extend(cn);
         let (tv, tn) = apply_integration_test_binary_ratchet(
             &report.findings,
             crate::perf_lint_baseline::INTEGRATION_TEST_BINARY_BASELINE,
@@ -1687,7 +1854,7 @@ pub const HOT_WARN_BASELINE_PATH: &str = "crates/xtask/src/perf_lint_baseline.rs
 /// and structural workspace ratchets.
 #[must_use]
 pub fn render_hot_warn_baseline(counts: &BTreeMap<(String, &'static str), usize>) -> String {
-    render_full_baseline(counts, &BTreeMap::new(), &BTreeMap::new())
+    render_full_baseline(counts, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new())
 }
 
 /// Counts top-level integration-test binaries per crate exceeding [`MAX_INTEGRATION_TEST_BINARIES`].
@@ -1786,20 +1953,23 @@ pub fn apply_source_file_line_ratchet(
     (violations, notes)
 }
 
-/// Renders the full `perf_lint_baseline.rs` module (hot-crate WARNs + structural ratchets).
+/// Renders the full `perf_lint_baseline.rs` module (hot-crate WARNs + critical
+/// cold-crate WARNs + structural ratchets).
 #[must_use]
 pub fn render_full_baseline(
     hot_counts: &BTreeMap<(String, &'static str), usize>,
+    cold_counts: &BTreeMap<(String, &'static str), usize>,
     test_binaries: &BTreeMap<String, usize>,
     file_ceilings: &BTreeMap<String, usize>,
 ) -> String {
     let mut out = String::from(
-        "//! `perf-lint` ratchet baselines (hot-crate WARNs + structural budgets).\n\
+        "//! `perf-lint` ratchet baselines (hot-crate WARNs, critical cold-crate WARNs, + structural budgets).\n\
          //!\n\
          //! GENERATED by `cargo xtask perf-lint --write-baseline`; do not hand-edit\n\
          //! except to LOWER a count. `perf-lint` fails when a hot `opt-level = 3`\n\
-         //! crate exceeds its WARN count, a crate adds > 2 `tests/*.rs` binaries,\n\
-         //! or a non-generated production file exceeds its line ceiling.\n\
+         //! crate exceeds its WARN count, a shipped crate exceeds a critical\n\
+         //! durability/availability/security WARN count, a crate adds > 2 `tests/*.rs`\n\
+         //! binaries, or a non-generated production file exceeds its line ceiling.\n\
          \n\
          /// `(hot crate, perf-lint rule id, max allowed WARN findings)`.\n\
          #[rustfmt::skip]\n\
@@ -1809,6 +1979,15 @@ pub fn render_full_baseline(
     #[allow(clippy::let_underscore_must_use)]
     {
         for ((krate, rule), n) in hot_counts {
+            let _ = writeln!(out, "    (\"{krate}\", \"{rule}\", {n}),");
+        }
+        out.push_str(
+            "];\n\n\
+             /// `(shipped non-hot crate, critical perf-lint rule id, max allowed WARN findings)`.\n\
+             #[rustfmt::skip]\n\
+             pub const COLD_WARN_BASELINE: &[(&str, &str, usize)] = &[\n",
+        );
+        for ((krate, rule), n) in cold_counts {
             let _ = writeln!(out, "    (\"{krate}\", \"{rule}\", {n}),");
         }
         out.push_str(
@@ -1834,7 +2013,7 @@ pub fn render_full_baseline(
     out
 }
 
-fn is_generated_source_path(rel: &Path) -> bool {
+pub(crate) fn is_generated_source_path(rel: &Path) -> bool {
     rel.components().any(|c| {
         c.as_os_str()
             .to_str()
@@ -2297,15 +2476,21 @@ fn is_skipped_path(path: &Path) -> bool {
 // Per-File Analysis Dispatcher (All 17 Static Rules)
 // ============================================================================
 
-struct FileCtx<'a> {
-    lexed: &'a LexedFile,
-    krate: &'a CrateMeta,
-    rel_path: &'a Path,
-    findings: &'a mut Vec<Finding>,
+pub(crate) struct FileCtx<'a> {
+    pub(crate) lexed: &'a LexedFile,
+    pub(crate) krate: &'a CrateMeta,
+    pub(crate) rel_path: &'a Path,
+    pub(crate) findings: &'a mut Vec<Finding>,
 }
 
 impl FileCtx<'_> {
-    fn emit(&mut self, rule: PerfRuleId, line: usize, item_line: Option<usize>, message: String) {
+    pub(crate) fn emit(
+        &mut self,
+        rule: PerfRuleId,
+        line: usize,
+        item_line: Option<usize>,
+        message: String,
+    ) {
         if self.lexed.is_suppressed(line, rule, item_line) {
             return;
         }
@@ -2334,14 +2519,14 @@ fn analyze_lexed_file(
     };
 
     check_clippy_exemptions(&mut ctx);
-    check_discarded_sync(&mut ctx);
+    crate::perf_lint_security::check_discarded_sync_hardened(&mut ctx);
     check_notify_waiters_without_enable(&mut ctx);
-    check_unfsynced_dir_rename(&mut ctx);
+    crate::perf_lint_security::check_unfsynced_dir_rename_hardened(&mut ctx);
     if krate.name.starts_with("rk-api-") {
         check_eager_default_alloc(&mut ctx);
     }
     check_siphash_internal_key(&mut ctx);
-    check_unbounded_tls_scratch(&mut ctx);
+    crate::perf_lint_security::check_unbounded_tls_scratch_hardened(&mut ctx);
     check_tokio_sync_lock(&mut ctx);
     check_tokio_builder_uncapped(&mut ctx);
     check_blocking_io_in_async(&mut ctx);
@@ -2354,6 +2539,7 @@ fn analyze_lexed_file(
     check_structs(&mut ctx);
     check_loops(&mut ctx);
     check_alloc_under_lock(&mut ctx);
+    crate::perf_lint_security::analyze_security_and_suppressions(&mut ctx);
 }
 
 // ============================================================================
@@ -2441,60 +2627,6 @@ fn attributed_enum_name<'a>(
         return None;
     }
     Some(&tokens.get(i + 1)?.text)
-}
-
-// Only direct discards. A sync nested in an expression may already have had
-// its error propagated or logged before the outer result is discarded.
-fn check_discarded_sync(ctx: &mut FileCtx<'_>) {
-    let tokens = &ctx.lexed.tokens;
-    for (i, tok) in tokens.iter().enumerate() {
-        if ctx.lexed.in_test[i] || !matches!(tok.text.as_str(), "drop" | "let") {
-            continue;
-        }
-        let (mut expr, terminator) = match &tokens[i..] {
-            [drop, open, rest @ ..] if drop.text == "drop" && open.text == "(" => (rest, ")"),
-            [_, discard, eq, rest @ ..]
-                if tok.text == "let" && discard.text == "_" && eq.text == "=" =>
-            {
-                (rest, ";")
-            }
-            _ => continue,
-        };
-        // Follow plain field access such as self.segment.file, but no calls.
-        while let [base, dot, field, next, ..] = expr {
-            if base.kind != TokKind::Ident
-                || dot.text != "."
-                || field.kind != TokKind::Ident
-                || next.text != "."
-            {
-                break;
-            }
-            expr = &expr[2..];
-        }
-        let [receiver, dot, method, open, close, rest @ ..] = expr else {
-            continue;
-        };
-        if receiver.kind != TokKind::Ident
-            || dot.text != "."
-            || !matches!(method.text.as_str(), "sync_all" | "sync_data")
-            || open.text != "("
-            || close.text != ")"
-        {
-            continue;
-        }
-        let rest = match rest {
-            [dot, kw, tail @ ..] if dot.text == "." && kw.text == "await" => tail,
-            _ => rest,
-        };
-        if rest.first().is_some_and(|t| t.text == terminator) {
-            ctx.emit(
-                PerfRuleId::IgnoredDurableWrite,
-                tok.line,
-                None,
-                format!("discarded {} result, handle the error or document why this sync is best effort", method.text),
-            );
-        }
-    }
 }
 
 /// Flags `let <var> = <notify>.notified();` followed by a state check and later
@@ -2643,91 +2775,6 @@ fn is_notified_enable_call(tokens: &[Token], k: usize) -> bool {
             .get(k + 7)
             .is_some_and(|t| t.kind == TokKind::OpenParen);
     direct_enable || pinned_enable
-}
-
-fn is_durability_crate(name: &str) -> bool {
-    matches!(
-        name,
-        "rk-wal"
-            | "rk-raft-store"
-            | "rk-raft-store-snapshot"
-            | "rk-volume-manager"
-            | "rk-mvcc-cacher"
-            | "rk-kubelet"
-            | "rk-csi-local"
-            | "rk-csi-node"
-            | "rustkube-oci"
-            | "xtask"
-    )
-}
-
-/// Flags `fs::rename(...)` in storage/durability crates when the enclosing
-/// function body does not also invoke a directory/file sync helper.
-fn check_unfsynced_dir_rename(ctx: &mut FileCtx<'_>) {
-    if !is_durability_crate(&ctx.krate.name) {
-        return;
-    }
-    let tokens = &ctx.lexed.tokens;
-    let matching = &ctx.lexed.matching;
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if ctx.lexed.in_test[i] || tokens[i].text != "fn" {
-            i += 1;
-            continue;
-        }
-        let Some((open, close)) = find_fn_body_braces(tokens, matching, i) else {
-            i += 1;
-            continue;
-        };
-        let fn_line = tokens[i].line;
-        let body = &tokens[open + 1..close];
-        let mut rename_lines = Vec::new();
-        for (off, tok) in body.iter().enumerate() {
-            if ctx.lexed.in_test[open + 1 + off] {
-                continue;
-            }
-            if tok.kind == TokKind::Ident
-                && tok.text == "fs"
-                && body.get(off + 1).is_some_and(|t| t.text == "::")
-                && body.get(off + 2).is_some_and(|t| t.text == "rename")
-                && body
-                    .get(off + 3)
-                    .is_some_and(|t| t.kind == TokKind::OpenParen)
-            {
-                rename_lines.push(tok.line);
-            }
-        }
-        if !rename_lines.is_empty() {
-            let has_sync = body.iter().any(|t| {
-                t.kind == TokKind::Ident
-                    && matches!(
-                        t.text.as_str(),
-                        "sync_all"
-                            | "sync_data"
-                            | "sync_dir"
-                            | "sync_parent"
-                            | "sync_chain"
-                            | "sync_directory"
-                            | "fsync"
-                            | "fdatasync"
-                            | "fsync_dir"
-                            | "fsync_parent"
-                            | "DurableDirs"
-                    )
-            });
-            if !has_sync {
-                for line in rename_lines {
-                    ctx.emit(
-                        PerfRuleId::UnfsyncedDirRename,
-                        line,
-                        Some(fn_line),
-                        "`fs::rename(...)` in a durability crate without a parent-directory sync in this function can lose the renamed entry on power loss; fsync the parent directory or justify with `// PERF-ALLOW(unfsynced-dir-rename): <reason>`".to_owned(),
-                    );
-                }
-            }
-        }
-        i = close + 1;
-    }
 }
 
 fn check_eager_default_alloc(ctx: &mut FileCtx<'_>) {
@@ -2962,106 +3009,6 @@ fn is_trusted_internal_key(key_tokens: &[Token]) -> bool {
         return false;
     };
     last.kind == TokKind::Ident && TRUSTED_INTERNAL_KEYS.contains(&last.text.as_str())
-}
-
-// ============================================================================
-// Rule 4c: unbounded-tls-scratch (ERROR)
-// ============================================================================
-
-fn check_unbounded_tls_scratch(ctx: &mut FileCtx<'_>) {
-    let tokens = &ctx.lexed.tokens;
-    let matching = &ctx.lexed.matching;
-    let has_cap_guard = file_has_scratch_cap_guard(tokens);
-
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if ctx.lexed.in_test[i] {
-            i += 1;
-            continue;
-        }
-        if tokens[i].kind == TokKind::Ident
-            && tokens[i].text == "thread_local"
-            && tokens.get(i + 1).is_some_and(|t| t.text == "!")
-            && tokens
-                .get(i + 2)
-                .is_some_and(|t| t.kind == TokKind::OpenBrace)
-        {
-            if let Some(close) = matching[i + 2] {
-                let tls_line = tokens[i].line;
-                if let Some(refcell_line) = find_refcell_vec_in_slice(&tokens[i + 3..close]) {
-                    if !has_cap_guard {
-                        ctx.emit(
-                            PerfRuleId::UnboundedTlsScratch,
-                            refcell_line,
-                            Some(tls_line),
-                            "`thread_local!` `RefCell<Vec<...>>` scratch buffer lacks a capacity-cap/shrink guard (`shrink_to` / `64 * 1024` / `MAX_SCRATCH`)".to_owned(),
-                        );
-                    }
-                }
-                i = close + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
-fn find_refcell_vec_in_slice(slice: &[Token]) -> Option<usize> {
-    for i in 0..slice.len() {
-        if slice[i].kind == TokKind::Ident && slice[i].text == "RefCell" {
-            let mut j = i + 1;
-            if slice.get(j).is_some_and(|t| t.text == "<") {
-                j += 1;
-                // Walk path prefix like `std::vec::Vec`
-                while slice.get(j + 1).is_some_and(|t| t.text == "::") {
-                    j += 2;
-                }
-                if slice.get(j).is_some_and(|t| t.text == "Vec")
-                    && slice.get(j + 1).is_some_and(|t| t.text == "<")
-                {
-                    return Some(slice[i].line);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn file_has_scratch_cap_guard(tokens: &[Token]) -> bool {
-    for (i, tok) in tokens.iter().enumerate() {
-        if tok.kind == TokKind::Ident
-            && (tok.text == "shrink_to"
-                || tok.text == "shrink_to_fit"
-                || tok.text.contains("MAX_SCRATCH"))
-        {
-            return true;
-        }
-        if tok.kind == TokKind::Number && matches!(tok.text.as_str(), "65536" | "65_536") {
-            return true;
-        }
-        if tok.kind == TokKind::Number
-            && tok.text == "64"
-            && tokens.get(i + 1).is_some_and(|t| t.text == "*")
-            && tokens.get(i + 2).is_some_and(|t| t.text == "1024")
-        {
-            return true;
-        }
-        if tok.kind == TokKind::Ident
-            && tok.text == "capacity"
-            && tokens
-                .get(i + 1)
-                .is_some_and(|t| t.kind == TokKind::OpenParen)
-            && tokens
-                .get(i + 2)
-                .is_some_and(|t| t.kind == TokKind::CloseParen)
-            && tokens
-                .get(i + 3)
-                .is_some_and(|t| matches!(t.text.as_str(), ">" | ">="))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 // ============================================================================
@@ -3579,7 +3526,10 @@ fn check_structs(ctx: &mut FileCtx<'_>) {
 
             let is_unit = tokens.get(body_idx).is_some_and(|t| t.text == ";");
 
-            if ctx.krate.is_hot && !is_unit && !file_has_size_assert(tokens, name) {
+            if ctx.krate.is_hot
+                && !is_unit
+                && !file_has_compile_time_size_guard(ctx.lexed, Some(name))
+            {
                 ctx.emit(
                     PerfRuleId::MissingSizeAssert,
                     struct_line,
@@ -4161,7 +4111,7 @@ fn match_tokio_spawn_call(tokens: &[Token], i: usize) -> Option<usize> {
     }
 }
 
-fn is_impl_or_hrtb_for(tokens: &[Token], idx: usize) -> bool {
+pub(crate) fn is_impl_or_hrtb_for(tokens: &[Token], idx: usize) -> bool {
     if tokens.get(idx + 1).is_some_and(|t| t.text == "<") {
         return true;
     }
@@ -4182,7 +4132,7 @@ fn is_impl_or_hrtb_for(tokens: &[Token], idx: usize) -> bool {
     false
 }
 
-fn find_loop_body_open(
+pub(crate) fn find_loop_body_open(
     tokens: &[Token],
     matching: &[Option<usize>],
     kw_idx: usize,
@@ -4381,14 +4331,20 @@ fn check_hot_loop_body(
 
         // Rule 4b: `hot-loop-alloc`
         if let Some(alloc_kind) = match_hot_loop_alloc(tokens, i) {
-            ctx.emit(
-                PerfRuleId::HotLoopAlloc,
-                tokens[i].line,
-                Some(loop_line),
-                format!(
-                    "heap allocation `{alloc_kind}` inside hot-crate loop; hoist/reuse a scratch buffer outside the loop"
-                ),
-            );
+            let stmt_line = find_stmt_start_line(tokens, i);
+            if !ctx
+                .lexed
+                .is_suppressed(stmt_line, PerfRuleId::HotLoopAlloc, Some(loop_line))
+            {
+                ctx.emit(
+                    PerfRuleId::HotLoopAlloc,
+                    tokens[i].line,
+                    Some(loop_line),
+                    format!(
+                        "heap allocation `{alloc_kind}` inside hot-crate loop; hoist/reuse a scratch buffer outside the loop"
+                    ),
+                );
+            }
         }
 
         // Rule 6b: `arc-clone-in-loop`
@@ -4486,6 +4442,15 @@ fn match_hot_loop_alloc(tokens: &[Token], i: usize) -> Option<&'static str> {
                 _ => None,
             };
         }
+        // `.collect::<Vec<...>>()` or `.collect::<Vec<_>>()`
+        if method.kind == TokKind::Ident
+            && method.text == "collect"
+            && tokens.get(i + 2).is_some_and(|t| t.text == "::")
+            && tokens.get(i + 3).is_some_and(|t| t.text == "<")
+            && tokens.get(i + 4).is_some_and(|t| t.text == "Vec")
+        {
+            return Some(".collect::<Vec<...>>()");
+        }
     }
     if tokens[i].kind == TokKind::Ident
         && tokens[i].text == "format"
@@ -4496,12 +4461,27 @@ fn match_hot_loop_alloc(tokens: &[Token], i: usize) -> Option<&'static str> {
     {
         return Some("format!(...)");
     }
+    if tokens[i].kind == TokKind::Ident
+        && tokens[i].text == "vec"
+        && tokens.get(i + 1).is_some_and(|t| t.text == "!")
+        && tokens
+            .get(i + 2)
+            .is_some_and(|t| matches!(t.kind, TokKind::OpenBracket | TokKind::OpenParen))
+    {
+        return Some("vec![...]");
+    }
+    if tokens[i].kind == TokKind::Ident
+        && tokens[i].text == "Box"
+        && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+        && tokens.get(i + 2).is_some_and(|t| t.text == "new")
+        && tokens
+            .get(i + 3)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return Some("Box::new(...)");
+    }
     if tokens[i].kind == TokKind::Ident && matches!(tokens[i].text.as_str(), "Vec" | "String") {
-        let label = if tokens[i].text == "Vec" {
-            "Vec::new()"
-        } else {
-            "String::new()"
-        };
+        let is_vec = tokens[i].text == "Vec";
         let mut j = i + 1;
         if tokens.get(j).is_some_and(|t| t.text == "::") {
             j += 1;
@@ -4513,12 +4493,22 @@ fn match_hot_loop_alloc(tokens: &[Token], i: usize) -> Option<&'static str> {
                     }
                 }
             }
-            if tokens.get(j).is_some_and(|t| t.text == "new")
-                && tokens
-                    .get(j + 1)
-                    .is_some_and(|t| t.kind == TokKind::OpenParen)
+            if tokens
+                .get(j + 1)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
             {
-                return Some(label);
+                match tokens.get(j).map(|t| t.text.as_str()) {
+                    Some("new") => {
+                        return Some(if is_vec {
+                            "Vec::new()"
+                        } else {
+                            "String::new()"
+                        });
+                    }
+                    Some("with_capacity") if is_vec => return Some("Vec::with_capacity(...)"),
+                    Some("from") if !is_vec => return Some("String::from(...)"),
+                    _ => {}
+                }
             }
         }
     }
@@ -4976,6 +4966,8 @@ fn check_blocking_io_in_async(ctx: &mut FileCtx<'_>) {
     let matching = &ctx.lexed.matching;
     let (imports_std_fs, imports_std_thread) =
         detect_std_module_imports(tokens, &ctx.lexed.in_test);
+    let extra =
+        crate::perf_lint_security::detect_extra_blocking_imports(tokens, &ctx.lexed.in_test);
     let mut i = 0usize;
 
     while i < tokens.len() {
@@ -5006,6 +4998,7 @@ fn check_blocking_io_in_async(ctx: &mut FileCtx<'_>) {
                         anchor,
                         imports_std_fs,
                         imports_std_thread,
+                        extra,
                     );
                     i = body_close + 1;
                     continue;
@@ -5034,6 +5027,7 @@ fn check_blocking_io_in_async(ctx: &mut FileCtx<'_>) {
                         anchor,
                         imports_std_fs,
                         imports_std_thread,
+                        extra,
                     );
                     i = body_close + 1;
                     continue;
@@ -5051,6 +5045,7 @@ fn scan_blocking_io_in_async_body(
     anchor: usize,
     imports_std_fs: bool,
     imports_std_thread: bool,
+    extra: crate::perf_lint_security::ExtraBlockingImports,
 ) {
     let tokens = &ctx.lexed.tokens;
     let matching = &ctx.lexed.matching;
@@ -5087,6 +5082,7 @@ fn scan_blocking_io_in_async_body(
         }
         if let Some((label, line, step)) =
             match_blocking_io_op(tokens, k, imports_std_fs, imports_std_thread)
+                .or_else(|| crate::perf_lint_security::match_extra_blocking_io_op(tokens, k, extra))
         {
             ctx.emit(
                 PerfRuleId::BlockingIoInAsync,
@@ -5303,7 +5299,7 @@ fn is_fn_preceded_by_async(tokens: &[Token], fn_idx: usize) -> bool {
     false
 }
 
-fn find_fn_body_braces(
+pub(crate) fn find_fn_body_braces(
     tokens: &[Token],
     matching: &[Option<usize>],
     fn_idx: usize,
@@ -5641,7 +5637,7 @@ fn check_bytes_slice_retention(ctx: &mut FileCtx<'_>) {
     }
 }
 
-fn collect_fn_body_ranges(
+pub(crate) fn collect_fn_body_ranges(
     tokens: &[Token],
     matching: &[Option<usize>],
     in_test: &[bool],
@@ -5663,7 +5659,7 @@ fn collect_fn_body_ranges(
     ranges
 }
 
-fn enclosing_fn_body(ranges: &[(usize, usize)], idx: usize) -> Option<(usize, usize)> {
+pub(crate) fn enclosing_fn_body(ranges: &[(usize, usize)], idx: usize) -> Option<(usize, usize)> {
     // Pick the innermost enclosing function body containing `idx`.
     ranges
         .iter()
@@ -6343,7 +6339,7 @@ fn find_matching_angle(tokens: &[Token], start: usize) -> Option<usize> {
     None
 }
 
-fn split_top_level_commas(slice: &[Token]) -> Vec<&[Token]> {
+pub(crate) fn split_top_level_commas(slice: &[Token]) -> Vec<&[Token]> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut angle = 0usize;
@@ -6380,7 +6376,7 @@ fn split_top_level_commas(slice: &[Token]) -> Vec<&[Token]> {
     parts
 }
 
-fn find_semi(tokens: &[Token], start: usize) -> usize {
+pub(crate) fn find_semi(tokens: &[Token], start: usize) -> usize {
     for (i, tok) in tokens.iter().enumerate().skip(start) {
         if tok.text == ";" {
             return i;
@@ -6397,7 +6393,7 @@ fn join_tokens(tokens: &[Token]) -> String {
     out
 }
 
-fn skip_optional_turbofish(tokens: &[Token], mut idx: usize) -> usize {
+pub(crate) fn skip_optional_turbofish(tokens: &[Token], mut idx: usize) -> usize {
     if tokens.get(idx).is_some_and(|t| t.text == "::")
         && tokens.get(idx + 1).is_some_and(|t| t.text == "<")
     {
@@ -6408,7 +6404,7 @@ fn skip_optional_turbofish(tokens: &[Token], mut idx: usize) -> usize {
     idx
 }
 
-fn find_stmt_start_line(tokens: &[Token], idx: usize) -> usize {
+pub(crate) fn find_stmt_start_line(tokens: &[Token], idx: usize) -> usize {
     let mut j = idx;
     while j > 0 {
         let prev = &tokens[j - 1];

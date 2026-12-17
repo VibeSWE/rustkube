@@ -2353,6 +2353,7 @@ mod tests {
         let body = raw_v3.len() - 4;
         let ccrc = rk_wal::crc32c(&raw_v3[..body]);
         raw_v3[body..].copy_from_slice(&ccrc.to_le_bytes());
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let z = zstd::bulk::compress(&raw_v3, 1).unwrap();
         let rkhs_inner_v3 = envelope(&lmeta(10), u64::try_from(raw_v3.len()).unwrap(), &z);
 

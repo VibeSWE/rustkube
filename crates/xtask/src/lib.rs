@@ -31,9 +31,11 @@
 pub mod apigen;
 pub mod conformance_ratchet;
 pub mod dep_lint;
+pub(crate) mod dep_lint_attrs;
 pub mod doc_lint;
 pub mod ledger;
 pub mod migration_ledger;
 pub mod perf_lint;
 pub mod perf_lint_baseline;
+pub mod perf_lint_security;
 pub mod served_surface;

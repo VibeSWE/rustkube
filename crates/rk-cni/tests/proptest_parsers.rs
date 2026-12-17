@@ -515,11 +515,10 @@ fn link_oracle(body: &[u8]) -> Option<KernelLinkInfo> {
         .filter(|(k, p)| k & NLA_TYPE_MASK == IFLA_MTU && p.len() >= 4)
         .map(|(_, p)| u32::from_ne_bytes([p[0], p[1], p[2], p[3]]))
         .next_back();
-    (index > 0).then_some(KernelLinkInfo {
-        index: index as u32,
-        flags,
-        mtu,
-    })
+    u32::try_from(index)
+        .ok()
+        .filter(|&idx| idx > 0)
+        .map(|index| KernelLinkInfo { index, flags, mtu })
 }
 
 fn getlink_oracle(frames: &Frames) -> Result<LinkLookup, ()> {

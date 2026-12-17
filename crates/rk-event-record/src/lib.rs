@@ -25,6 +25,7 @@
 //! spam filter's clock are injectable ([`CorrelatorOptions`], [`PassiveClock`]). Pure
 //! data: no I/O, no async runtime, no `serde_json`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use core::borrow::Borrow;

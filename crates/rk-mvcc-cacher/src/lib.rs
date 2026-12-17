@@ -1480,7 +1480,9 @@ impl MvccCacher {
                     if rev != next_rev || ops.is_empty() {
                         return Err(StoreError::Transient("committed batch revision diverged"));
                     }
+                    // PERF-ALLOW(hot-loop-alloc): per-batch committed event deltas/results transferred to caller outcomes
                     let mut deltas = Vec::with_capacity(ops.len());
+                    // PERF-ALLOW(hot-loop-alloc): per-batch committed results transferred to caller outcomes
                     let mut results = Vec::with_capacity(ops.len());
                     for op in ops {
                         match op {
@@ -2396,7 +2398,8 @@ fn count_after(
     let lo = last.unwrap_or(prefix);
     let hi = tree.rank_prefix_end(prefix);
     let lo_rank = tree.rank(lo, last.is_some());
-    let mut n = hi.saturating_sub(lo_rank) as isize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
     if let Some(ov) = overlay {
         let lo_b = if last.is_some() {
             Bound::Excluded(lo)
@@ -2407,10 +2410,17 @@ fn count_after(
             if !k.starts_with(prefix) {
                 break;
             }
-            n += isize::from(v.is_some()) - isize::from(tree.get(k).is_some());
+            if v.is_some() {
+                added += 1;
+            }
+            if tree.get(k).is_some() {
+                removed += 1;
+            }
         }
     }
-    n.max(0) as usize
+    hi.saturating_sub(lo_rank)
+        .saturating_add(added)
+        .saturating_sub(removed)
 }
 
 /// Encode a `continue` token: 13-digit fixed-width snapshot RV followed by the last key.

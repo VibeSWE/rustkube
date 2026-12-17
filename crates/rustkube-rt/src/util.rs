@@ -68,7 +68,7 @@ pub fn wait_writable<Fd: AsFd>(fd: Fd, timeout: Duration) -> bool {
 
 /// Blocks the (single) thread for `d` via `poll(2)` with no fds.
 pub fn pause(d: Duration) {
-    let _ = rustix::event::poll(&mut [], Some(&timespec(d)));
+    let _ignored = rustix::event::poll(&mut [], Some(&timespec(d)));
 }
 
 /// Per-process memory, KiB (from `/proc/<pid>/status` and `/proc/<pid>/smaps_rollup`).

@@ -444,7 +444,8 @@ fn scenario(ctx: &mut DstCtx) -> Result<(), String> {
         // NTP steps of up to ±2 lease durations on a random node.
         if chaos.chance(1, 25) {
             let node = chaos.gen_index(NODES);
-            let mag = chaos.gen_range(10..2 * LEASE_TICKS) as i64 * TICK_NS as i64;
+            let mag = i64::try_from(chaos.gen_range(10..2 * LEASE_TICKS)).unwrap()
+                * i64::try_from(TICK_NS).unwrap();
             let signed = if chaos.gen_bool() { mag } else { -mag };
             w.clocks[node].jump_wall(signed);
             w.trace.count("ntp_jumps");

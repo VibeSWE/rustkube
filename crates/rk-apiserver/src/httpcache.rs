@@ -311,6 +311,10 @@ pub fn negotiate_watch_encoding(header: &str) -> Option<ContentEncoding> {
 
 /// zstd (level [`ZSTD_LEVEL`]) of `data`.
 #[must_use]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "pre-existing one-shot zstd helper pending Domain 2 streaming/reusable CCtx replacement"
+)]
 pub fn zstd_compress(data: &[u8]) -> Vec<u8> {
     zstd::bulk::compress(data, ZSTD_LEVEL).unwrap_or_default()
 }
@@ -1014,6 +1018,7 @@ mod tests {
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut d, &mut out).unwrap();
         assert_eq!(out, a.body().as_ref());
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zout = zstd::bulk::decompress(a.zstd_compressed(), 64).unwrap();
         assert_eq!(zout, a.body().as_ref());
 
@@ -1026,6 +1031,7 @@ mod tests {
         assert_eq!(ca.body().as_ref(), big.as_slice());
         assert_eq!(ca.body_bytes().as_ref(), big.as_slice());
         assert_eq!(gunzip(&ca.gzipped_bytes(), big.len()), big);
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         assert_eq!(
             zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap(),
             big
@@ -1126,6 +1132,7 @@ mod tests {
             .1
             .clone();
         assert!(zetag.ends_with("-zstd\""), "{zetag}");
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         assert_eq!(
             zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap(),
             art.body().as_ref()

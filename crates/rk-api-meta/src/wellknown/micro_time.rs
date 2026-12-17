@@ -272,7 +272,7 @@ mod tests {
         // Crafted nanos are truncated then normalised like `time.Unix`.
         let mut c = Vec::new();
         c.extend_from_slice(&[0x08, 0x0a, 0x10]);
-        pb::put_varint(&mut c, (-1_500i64) as u64);
+        pb::put_varint(&mut c, (-1_500i64).cast_unsigned());
         back.read_proto(&c).unwrap();
         assert_eq!((back.unix_seconds(), back.nanos()), (9, 999_999_000));
         back.read_proto(&[]).unwrap();

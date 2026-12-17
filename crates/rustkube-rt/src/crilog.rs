@@ -136,14 +136,14 @@ fn push_rfc3339_nanos_wide(out: &mut Vec<u8>, t: SystemTime) {
     let secs = d.as_secs();
     let (y, m, day) = civil_from_days(secs / 86_400);
     let sod = secs % 86_400;
-    let _ = write!(
+    drop(write!(
         out,
         "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{:09}Z",
         sod / 3600,
         (sod / 60) % 60,
         sod % 60,
         d.subsec_nanos()
-    );
+    ));
 }
 
 /// A record timestamp formatted once and shared by every record of one batch.
@@ -484,7 +484,7 @@ impl CriLog {
         }
         let rel = path
             .strip_prefix(root)
-            .map_err(|_| escape("log path must be strictly below --log-root"))?;
+            .map_err(|_err| escape("log path must be strictly below --log-root"))?;
         let mut comps: Vec<&OsStr> = Vec::new();
         for c in rel.components() {
             match c {
@@ -625,7 +625,7 @@ impl CriLog {
             }
             Err(e) => {
                 // Keep logging to the old one.
-                let _ = rustix::fs::renameat(&self.dir, &rotated.1, &self.dir, &self.name);
+                let _ignored = rustix::fs::renameat(&self.dir, &rotated.1, &self.dir, &self.name);
                 return Err(e);
             }
         }
@@ -755,7 +755,7 @@ mod tests {
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rk-crilog-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
         d
     }
 
@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(seen, expect);
         let dmeta = std::fs::metadata(live.parent().unwrap()).unwrap();
         assert_eq!(dmeta.permissions().mode() & 0o777, LOG_DIR_MODE);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// The wall clock may step back (NTP, a restored VM) or stand still between
@@ -940,7 +940,7 @@ mod tests {
             ["record-08", "record-09", "record-10", "record-11"],
             "retained generations, read in name order: {rotated:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// One oversized batch is split between records across rotations (same `now`).
@@ -981,7 +981,7 @@ mod tests {
             all.extend(data);
         }
         assert_eq!(all, batch);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -1006,7 +1006,7 @@ mod tests {
             std::fs::metadata(&wide).unwrap().permissions().mode() & 0o777,
             LOG_FILE_MODE
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Restart permission preservation (`test-crash-powerloss`): an existing directory
@@ -1052,8 +1052,11 @@ mod tests {
         assert_eq!(mode(&root.join("new")), LOG_DIR_MODE);
         assert_eq!(mode(&fresh), LOG_DIR_MODE);
         assert_eq!(mode(&fresh.join("0.log")), LOG_FILE_MODE);
-        let _ = std::fs::set_permissions(root.join("none"), std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::remove_dir_all(&root);
+        drop(std::fs::set_permissions(
+            root.join("none"),
+            std::fs::Permissions::from_mode(0o700),
+        ));
+        drop(std::fs::remove_dir_all(&root));
     }
 
     /// Same tighten-only rule for the log file: an existing `0600` log stays `0600`,
@@ -1106,7 +1109,7 @@ mod tests {
         log.append(&rec, UNIX_EPOCH + Duration::new(2, 0)).unwrap();
         assert!(log.rotations >= 1);
         assert_eq!(mode(&rot), LOG_FILE_MODE);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// `log_path` must be strictly below `--log-root`; a symlinked directory component
@@ -1164,7 +1167,7 @@ mod tests {
         let e = CriLog::open(&root, &fifo, policy).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert!(t0.elapsed() < Duration::from_secs(1));
-        let _ = std::fs::remove_dir_all(&base);
+        drop(std::fs::remove_dir_all(&base));
     }
 
     /// Pruning removes only exact-format rotations; unrelated siblings survive.
@@ -1208,7 +1211,7 @@ mod tests {
         assert!(is_rotation_suffix(b"20261203-120000.000000005"));
         assert!(!is_rotation_suffix(b"20261203-120000.00000000"));
         assert!(!is_rotation_suffix(b"2026120a-120000.000000005"));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     fn fnv1a64(h: u64, bytes: &[u8]) -> u64 {
@@ -1330,7 +1333,7 @@ mod tests {
             written.push(b'|');
         }
         let h = fnv1a64(0xcbf2_9ce4_8422_2325, &written);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
         assert_eq!(
             h,
             GOLDEN,

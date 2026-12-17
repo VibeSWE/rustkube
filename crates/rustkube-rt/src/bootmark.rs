@@ -154,7 +154,7 @@ pub fn record(dir: BorrowedFd<'_>, boot: &str) -> io::Result<()> {
     if !valid_boot_id(boot) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a boot id"));
     }
-    let _ = rustix::fs::unlinkat(dir, BOOT_TMP, AtFlags::empty());
+    let _ignored = rustix::fs::unlinkat(dir, BOOT_TMP, AtFlags::empty());
     let fd = rustix::fs::openat(
         dir,
         BOOT_TMP,
@@ -169,7 +169,7 @@ pub fn record(dir: BorrowedFd<'_>, boot: &str) -> io::Result<()> {
             rustix::fs::renameat(dir, BOOT_TMP, dir, BOOT_FILE).map_err(io::Error::from)
         });
     if let Err(e) = res {
-        let _ = rustix::fs::unlinkat(dir, BOOT_TMP, AtFlags::empty());
+        let _ignored = rustix::fs::unlinkat(dir, BOOT_TMP, AtFlags::empty());
         return Err(e);
     }
     rustix::fs::fsync(dir)?;

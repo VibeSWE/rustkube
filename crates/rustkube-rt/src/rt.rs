@@ -194,7 +194,7 @@ impl RtConfig {
 
     fn flag(&mut self, k: &str, v: OsString) -> io::Result<()> {
         let s = v.to_str().unwrap_or("").to_owned();
-        let n = |what: &str| s.parse::<u64>().map_err(|_| bad(what));
+        let n = |what: &str| s.parse::<u64>().map_err(|_err| bad(what));
         match k {
             "--anchor" => self.anchor = s,
             "--run-dir" => self.run_dir = PathBuf::from(v),
@@ -243,16 +243,16 @@ impl RtConfig {
             }
             "--allow-uid" => self
                 .allow_uids
-                .push(u32::try_from(n("bad --allow-uid")?).map_err(|_| bad("uid"))?),
+                .push(u32::try_from(n("bad --allow-uid")?).map_err(|_err| bad("uid"))?),
             "--max-log-size" => self.rotation.max_size = n("bad --max-log-size")?,
             "--max-log-files" => {
                 self.rotation.max_files =
-                    u32::try_from(n("bad --max-log-files")?).map_err(|_| bad("files"))?;
+                    u32::try_from(n("bad --max-log-files")?).map_err(|_err| bad("files"))?;
             }
             "--journal-max-bytes" => self.journal.max_bytes = n("bad --journal-max-bytes")?,
             "--ring-events" => {
                 self.journal.ring_events =
-                    usize::try_from(n("bad --ring-events")?).map_err(|_| bad("ring"))?;
+                    usize::try_from(n("bad --ring-events")?).map_err(|_err| bad("ring"))?;
             }
             "--exit-info" => {
                 self.force_fallback = match s.as_str() {
@@ -765,7 +765,7 @@ impl Rt {
                     if left.is_zero() {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "anchor timeout"));
                     }
-                    let _ = crate::util::wait_readable(&self.anchor, left);
+                    let _ignored = crate::util::wait_readable(&self.anchor, left);
                 }
                 Err(e) => return Err(e),
             }
@@ -867,7 +867,7 @@ impl Rt {
                 Reconcile::RollbackUncommitted
                 | Reconcile::KillUntracked
                 | Reconcile::KillUnreadable => {
-                    let _ =
+                    let _ignored =
                         rustix::process::pidfd_send_signal(&fds3[0], rustix::process::Signal::KILL);
                 }
             }
@@ -899,7 +899,7 @@ impl Rt {
                 Reconcile::RollbackUncommitted => {
                     uncommitted += 1;
                     if let Some(leaf) = self.live(&msg.id).and_then(|l| l.leaf.clone()) {
-                        let _ = crate::cgroup::kill_all(&leaf);
+                        drop(crate::cgroup::kill_all(&leaf));
                     }
                     let exit = pleg::classify_exit(
                         exitinfo::WaitStatus::Exited(crate::supervise::START_FAILED_EXIT),
@@ -1146,7 +1146,7 @@ impl Rt {
         let alt = self.other_leaf_candidate(pod, id, leaf.as_deref());
         let r = match leaf {
             Some(leaf) => {
-                let _ = crate::cgroup::kill_all(&leaf);
+                drop(crate::cgroup::kill_all(&leaf));
                 self.remove_leaf(*id, leaf)
             }
             None => "none",
@@ -1194,7 +1194,7 @@ impl Rt {
                 Ok(pod_fd) => crate::launch::unpin_sandbox_at(pod_fd.as_fd()),
                 Err(_) => continue,
             };
-            let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
+            let _ignored = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
             // An orphaned shared-PID reaper keeps its leaf (and the pod
             // cgroup) populated: kill it (verified) so the pod cgroup can go.
             let reaper = self.teardown_pidns_init(&pod);
@@ -1255,11 +1255,13 @@ impl Rt {
     pub(crate) fn remove_pod_cgroup(&mut self, pod: PodUid, path: PathBuf) -> &'static str {
         // Astra R1 P1-3: a shared-PID reaper still alive in its leaf is
         // `cgroup.kill`ed first on every attempt (also every busy retry).
-        let _ = crate::cgroup::kill_all(&path.join(crate::ids::PIDNS_INIT_LEAF));
+        drop(crate::cgroup::kill_all(
+            &path.join(crate::ids::PIDNS_INIT_LEAF),
+        ));
         if let Ok(rd) = std::fs::read_dir(&path) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    let _ = std::fs::remove_dir(e.path());
+                    drop(std::fs::remove_dir(e.path()));
                 }
             }
         }
@@ -1453,7 +1455,7 @@ impl Rt {
                     "anchor send timeout",
                 ));
             }
-            let _ = crate::util::wait_writable(&self.anchor, left);
+            let _ignored = crate::util::wait_writable(&self.anchor, left);
         }
     }
 
@@ -1693,7 +1695,7 @@ impl Rt {
 
     pub(crate) fn drop_conn(&mut self, i: usize) {
         if let Some(c) = self.conns.take(i) {
-            let _ = epoll::delete(&self.epoll, &c.fd);
+            let _ignored = epoll::delete(&self.epoll, &c.fd);
         }
         if let Some(s) = self.conn_serial.get_mut(i) {
             *s = 0;
@@ -1712,7 +1714,7 @@ impl Rt {
                 if want {
                     f |= epoll::EventFlags::OUT;
                 }
-                let _ = epoll::modify(
+                let _ignored = epoll::modify(
                     &self.epoll,
                     &c.fd,
                     epoll::EventData::new_u64(tag(K_CONN, i, 0)),
@@ -1910,7 +1912,7 @@ impl Rt {
                     _ => false,
                 };
                 if same {
-                    let _ = rustix::fs::unlinkat(&sb, pod.as_str(), AtFlags::REMOVEDIR);
+                    let _ignored = rustix::fs::unlinkat(&sb, pod.as_str(), AtFlags::REMOVEDIR);
                 }
             }
             self.sandbox_dirs.remove(pod);
@@ -2418,8 +2420,8 @@ mod tests {
             );
         }
         drop(rt);
-        let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&tdir);
+        drop(std::fs::remove_dir_all(&base));
+        drop(std::fs::remove_dir_all(&tdir));
     }
 
     /// R6 P1-5/P1-6: startup `recover()` sweeps orphan sandboxes strictly
@@ -2485,8 +2487,8 @@ mod tests {
         assert_eq!(rt.sweep_orphan_sandboxes(run_fd.as_fd()), 0);
         assert!(decoy_same.is_dir() && decoy_live.is_dir());
         drop(rt);
-        let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&tdir);
+        drop(std::fs::remove_dir_all(&base));
+        drop(std::fs::remove_dir_all(&tdir));
     }
 
     /// F-293: what would be adopted is killed when the record is unreadable.
@@ -2555,6 +2557,6 @@ mod tests {
         assert_eq!(code, crate::api::ErrorCode::FailedPrecondition, "{msg}");
         rt.journal.compact().unwrap();
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

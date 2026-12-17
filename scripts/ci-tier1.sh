@@ -231,6 +231,7 @@ discover_doctest_pkg_flags() {
 
 if want lint; then
     run_step "clippy (--locked --workspace --all-targets -D warnings)" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+    run_step "clippy (--locked -p rustkube-server-single --features console --all-targets -D warnings)" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo clippy --locked -p rustkube-server-single --features console --all-targets -- -D warnings
 fi
 if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     # Time the build separately. Both phases still count towards the same

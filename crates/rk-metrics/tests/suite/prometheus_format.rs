@@ -1411,6 +1411,7 @@ fn reference_secs_bucket<const N: usize>(spec: &BucketSpec<N>, secs: f64) -> Opt
     if ns >= u64::MAX as f64 {
         return Some(N);
     }
+    #[allow(clippy::cast_sign_loss, reason = "secs > 0.0 and finite checked above")]
     Some(bucket_index_linear_reference(&spec.bounds, ns as u64))
 }
 

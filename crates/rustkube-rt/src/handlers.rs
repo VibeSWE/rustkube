@@ -695,7 +695,7 @@ impl Rt {
             Some(Ok(pidfd)) => crate::server::ExecGuard::new(pidfd),
             _ => {
                 if let Some(pidfd) = fds.first() {
-                    let _ =
+                    let _ignored =
                         rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL);
                 }
                 return self.reply_result(
@@ -1602,7 +1602,7 @@ impl Rt {
             // left in its leaf and drain in-line (bounded). Removing the record while
             // the slot drains would let a re-created id race the old incarnation.
             if let Some(leaf) = self.live(id).and_then(|l| l.leaf.clone()) {
-                let _ = crate::cgroup::kill_all(&leaf);
+                drop(crate::cgroup::kill_all(&leaf));
             }
             if !self.drain_blocking(i, REMOVE_DRAIN_BUDGET) {
                 return Err(api_err(
@@ -1716,7 +1716,7 @@ impl Rt {
             // A reaper the launcher left running (journal append failed after
             // a successful pin) dies first: its PID namespace goes with it.
             let reaper = self.teardown_pidns_init(pod);
-            let _ = self.unpin_sandbox_pinned(pod, true);
+            drop(self.unpin_sandbox_pinned(pod, true));
             emit!("RK rt sandbox_create_rollback pod={pod} pidns_init={reaper:?}");
             if let Some(cg) = pod_cg {
                 let r = self.remove_pod_cgroup(pod.clone(), cg);
@@ -1929,7 +1929,7 @@ impl Rt {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let mut p = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
             let ts = crate::util::timespec(left);
-            let _ = rustix::event::poll(&mut p, Some(&ts));
+            let _ignored = rustix::event::poll(&mut p, Some(&ts));
         }
         // Fd-anchored removal: the leaf must still be the pinned directory
         // beneath a `cgroup2` parent.
@@ -1974,7 +1974,7 @@ impl Rt {
             .map_err(|e| journal_err(&e))?;
         // Pins were released (and verified) by `finish_stop_sandbox` above;
         // descriptor-relative removal of the directory (Astra R3 P1-5).
-        let _ = self.unpin_sandbox_pinned(pod, true);
+        drop(self.unpin_sandbox_pinned(pod, true));
         let mut pod_cgroup = "none";
         if self.cfg.isolation == Isolation::Full {
             if let Ok(p) = ids::pod_cgroup(&self.cfg.cgroup_parent, pod) {
@@ -2257,8 +2257,8 @@ mod tests {
             }
         ));
         assert!(kept.try_wait().unwrap().is_none());
-        let _ = kept.kill();
-        let _ = kept.wait();
+        drop(kept.kill());
+        drop(kept.wait());
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -3827,7 +3827,7 @@ mod tests {
         rt.create_container(ctr(ok, &ok_pod), Vec::new(), api::API_VERSION_V3)
             .unwrap();
         assert!(rt.journal.state().containers.contains_key(&ok));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     use std::os::fd::AsFd as _;
@@ -3953,7 +3953,7 @@ mod tests {
         rt.remove_sandbox(&pod).unwrap();
         assert!(!rt.journal.state().sandboxes.contains_key(&pod));
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// F-340 layer (b): the same pin files in the SAME boot (no boot rule,
@@ -4005,7 +4005,7 @@ mod tests {
         assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady);
         let _ = id;
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// F340-5 (audit2): a pin check that fails for another reason than a
@@ -4061,7 +4061,7 @@ mod tests {
         chmod(0o644);
         assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady);
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Sets the mode of `path` (tests inject `EACCES` with `0`); `false`
@@ -4114,7 +4114,7 @@ mod tests {
             "dead pin files"
         );
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// F340-R2-9 (shared PID namespace): a `shareProcessNamespace` sandbox
@@ -4145,7 +4145,7 @@ mod tests {
         f340_chmod(&sb, 0o755);
         assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady, "no reaper");
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// F340-R3-9: a `shareProcessNamespace` sandbox whose retained directory
@@ -4183,7 +4183,7 @@ mod tests {
         assert!(rt.sandbox_dirs.contains_key(&pod), "reopened");
         assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady, "no reaper");
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// F340-R2-10: one sandbox whose state cannot be established never
@@ -4244,7 +4244,7 @@ mod tests {
         assert!(rt.capability_bits() & api::CAP_SANDBOX_UNKNOWN != 0);
         f340_chmod(&sb, 0o755);
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// F-340, default layout (run dir on tmpfs): after a reboot the run dir
@@ -4279,7 +4279,7 @@ mod tests {
             crate::bootmark::BootCheck::Unrecorded
         );
         drop((rt, rt2));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&dir2);
+        drop(std::fs::remove_dir_all(&dir));
+        drop(std::fs::remove_dir_all(&dir2));
     }
 }

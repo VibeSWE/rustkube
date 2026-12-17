@@ -13,4 +13,6 @@ too-many-arguments-threshold = 7
 disallowed-methods = [
     { path = "tokio::sync::mpsc::unbounded_channel", reason = "unbounded channels risk OOM under slow consumers; use bounded tokio::sync::mpsc::channel with explicit backpressure or 410 Gone eviction" },
     { path = "std::sync::mpsc::channel", reason = "unbounded std::sync::mpsc::channel risks unbounded memory growth; use bounded std::sync::mpsc::sync_channel with explicit backpressure" },
+    { path = "zstd::bulk::compress", reason = "zstd::bulk::compress allocates an uncompressed-size output buffer and creates a fresh CCtx per call; use a reusable streaming/bounded zstd encoder" },
+    { path = "zstd::bulk::decompress", reason = "zstd::bulk::decompress trusts caller capacity and allocates up front (decompression-bomb risk); use a streaming decoder with an explicit byte cap" },
 ]

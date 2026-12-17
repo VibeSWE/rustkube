@@ -726,7 +726,7 @@ impl Rt {
     pub(crate) fn mark_exit_done(&mut self, i: usize) {
         let ep = &self.epoll;
         if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
-            let _ = epoll::delete(ep, &l.pidfd);
+            let _ignored = epoll::delete(ep, &l.pidfd);
             l.phase = Phase::Done;
             l.stdin = None;
             let (leftovers, pending) = kill_leaf_leftovers(l.leaf.as_deref());
@@ -748,7 +748,7 @@ impl Rt {
         let ep = &self.epoll;
         if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
             if l.phase == Phase::Running && wait_readable(&l.pidfd, std::time::Duration::ZERO) {
-                let _ = epoll::delete(ep, &l.pidfd);
+                let _ignored = epoll::delete(ep, &l.pidfd);
                 l.phase = Phase::Pending(Instant::now());
             }
         }
@@ -875,7 +875,7 @@ impl Rt {
         if n == 0 {
             sp.finish(&mut self.logbuf, now, stream_kind(k));
             if let Some(fd) = l.streams.get_mut(k).and_then(Option::take) {
-                let _ = epoll::delete(&self.epoll, &fd);
+                let _ignored = epoll::delete(&self.epoll, &fd);
             }
         } else {
             let data = self.buf.get(..n).unwrap_or_default();
@@ -974,7 +974,7 @@ impl Rt {
         }
         l.stop_deadline = None;
         let cg = l.leaf.as_deref().map(cgroup::kill_all);
-        let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::KILL);
+        let _ignored = rustix::process::pidfd_send_signal(&l.pidfd, Signal::KILL);
         emit!(
             "RK rt stop_escalated id={} pid={} cgroup_kill={}",
             l.id,
@@ -1013,7 +1013,7 @@ impl Rt {
                 .stop_signal
                 .and_then(raw_stop_signal)
                 .unwrap_or(Signal::TERM);
-            let _ = rustix::process::pidfd_send_signal(&l.pidfd, sig);
+            let _ignored = rustix::process::pidfd_send_signal(&l.pidfd, sig);
         }
         let d = Instant::now() + std::time::Duration::from_millis(u64::from(grace_ms));
         l.stop_deadline = Some(l.stop_deadline.map_or(d, |old| old.min(d)));
@@ -1200,7 +1200,7 @@ impl Rt {
     /// replacement can have joined it), then `rmdir`.
     pub(crate) fn retry_busy_leaf(&mut self, id: &ContainerId) {
         if let Some(leaf) = self.busy_leaves.get(id).cloned() {
-            let _ = cgroup::kill_all(&leaf);
+            drop(cgroup::kill_all(&leaf));
             let r = self.remove_leaf(*id, leaf);
             emit!("RK rt leaf_retry id={id} result={r}");
         }
@@ -1214,7 +1214,7 @@ impl Rt {
     /// candidate leaf ([`Rt::busy_leaf_alts`]); it stays parked until it is
     /// provably gone (`rmdir` succeeded, or `ENOENT`).
     pub(crate) fn park_alt_leaf(&mut self, id: ContainerId, alt: PathBuf) -> &'static str {
-        let _ = cgroup::kill_all(&alt);
+        drop(cgroup::kill_all(&alt));
         match cgroup::try_remove(&alt) {
             Ok(Removal::Removed) => {
                 self.busy_leaf_alts.remove(&id);
@@ -1293,7 +1293,7 @@ impl Rt {
         let got = if wait_readable(ours, rt::LAUNCH_TIMEOUT) {
             launch::recv_launcher_record(ours.as_fd())
         } else {
-            let _ = child.kill();
+            drop(child.kill());
             Err(io::Error::new(io::ErrorKind::TimedOut, "launcher timeout"))
         };
         launched_or_error(got, id)
@@ -1459,11 +1459,11 @@ impl Rt {
     ) {
         let mut exited = None;
         if let Some(fd) = pidfd {
-            let _ = rustix::process::pidfd_send_signal(fd, Signal::KILL);
+            let _ignored = rustix::process::pidfd_send_signal(fd, Signal::KILL);
             exited = Some(wait_readable(fd, std::time::Duration::from_secs(2)));
         }
         let leaf = leaf.map_or("none", |p| {
-            let _ = cgroup::kill_all(p);
+            drop(cgroup::kill_all(p));
             self.remove_leaf(id, p.clone())
         });
         emit!(
@@ -1982,9 +1982,9 @@ impl Rt {
             // adopted and `ContainerStarted` journaled, so its exit is observed,
             // journaled and the slot drained + released like any other exit).
             if let Some(l) = self.slots.get(i).and_then(Option::as_ref) {
-                let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::KILL);
+                let _ignored = rustix::process::pidfd_send_signal(&l.pidfd, Signal::KILL);
                 if let Some(leaf) = &l.leaf {
-                    let _ = cgroup::kill_all(leaf);
+                    drop(cgroup::kill_all(leaf));
                 }
             }
             self.check_exit(i);
@@ -2147,7 +2147,7 @@ impl Rt {
                 Ok(pair) => Some(pair),
                 Err(e) => {
                     if let Some(pidfd) = fds.first() {
-                        let _ = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
+                        let _ignored = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
                     }
                     Self::abort_launcher(ours, child);
                     return Err(internal(e));
@@ -2162,7 +2162,7 @@ impl Rt {
         if let Err(e) = committed {
             // Uncommitted session: kill it (never handed to the client).
             if let Some(pidfd) = fds.first() {
-                let _ = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
+                let _ignored = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
             }
             return Err(internal(e));
         }
@@ -2560,8 +2560,8 @@ fn reap_launcher(
     let exited = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
         .map_or(true, |fd| wait_readable(&fd, limit));
     if !exited {
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child.kill());
+        drop(child.wait());
         return None;
     }
     child.wait().ok()
@@ -2698,7 +2698,7 @@ mod tests {
             "no record"
         ))));
         assert!(may_release_slot(false, false));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// R4: an *adopted, still running* container whose log cannot be opened is
@@ -3436,7 +3436,7 @@ mod tests {
         std::fs::remove_dir_all(&leaf).unwrap();
         assert_eq!(rt.existing_leaf_for(&pod, &id), None, "ENOENT: absent");
         drop(rt);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Astra R1 P1-1: every path that marks an entrypoint exit `Done`

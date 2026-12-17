@@ -5242,6 +5242,7 @@ fn unary_and_request_body_zstd_gzip_and_zip_bomb_rejection() {
             "data": {"payload": "zstd-data-".repeat(200)},
         });
         let raw_zstd_req = serde_json::to_vec(&cm_zstd).unwrap();
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let compressed_zstd_req = zstd::bulk::compress(&raw_zstd_req, 3).unwrap();
         assert!(compressed_zstd_req.len() < raw_zstd_req.len() / 5);
 
@@ -5334,6 +5335,7 @@ fn unary_and_request_body_zstd_gzip_and_zip_bomb_rejection() {
 
         // 4. Zip-bomb request bodies (> MAX_BODY_BYTES decompressed from tiny wire bytes) -> 413.
         let bomb_plain = vec![b'A'; rk_apiserver::server::MAX_BODY_BYTES + 64 * 1024];
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zstd_bomb = zstd::bulk::compress(&bomb_plain, 3).unwrap();
         assert!(zstd_bomb.len() < 8 * 1024, "zstd bomb should be tiny");
         let (code, _, _) = c
