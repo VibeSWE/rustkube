@@ -13,9 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rk_api_core::{Container, ContainerStatus, Pod};
 use rk_kubelet_streaming::cadvisor::{
-    CadvisorContainerStats, CadvisorContainerTarget, CadvisorSnapshot, CadvisorStatsSource,
+    CadvisorContainerStats, CadvisorContainerTarget, CadvisorFsDeviceStats,
+    CadvisorNetInterfaceStats, CadvisorPodNetworkStats, CadvisorSnapshot, CadvisorStatsSource,
     DEFAULT_CPU_PERIOD_US, collect_container_cgroup, host_page_size, milli_cpu_to_shares,
-    read_node_root_stats, round_down_to_page_size, unix_now_seconds,
+    read_cgroup_first_pid, read_node_fs_stats, read_node_root_stats, read_proc_net_dev,
+    read_proc_pid_net_dev, round_down_to_page_size, unix_now_seconds,
 };
 use rk_kubelet_streaming::summary::bounded_du;
 use rustkube_rt::ids::{ContainerId, PodUid, resolve_existing_leaf};
@@ -71,6 +73,91 @@ impl KubeletCadvisorStats {
             lister,
         }
     }
+    fn collect_cgroup_pod_network(&self, p: &Pod, leaf: &Path) -> Option<CadvisorPodNetworkStats> {
+        let pid = read_cgroup_first_pid(leaf)?;
+        let interfaces = read_proc_pid_net_dev(&self.proc_root, pid);
+        if interfaces.is_empty() {
+            return None;
+        }
+        let pod_rel = leaf.parent().map_or_else(
+            || rel_to(&self.cgroup_root, leaf),
+            |par| rel_to(&self.cgroup_root, par),
+        );
+        let pod_id = {
+            let s = pod_rel.to_string_lossy();
+            let trimmed = s.trim_start_matches('/');
+            if trimmed.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{trimmed}")
+            }
+        };
+        Some(CadvisorPodNetworkStats {
+            id: pod_id,
+            name: format!("pod-{}", p.metadata.uid),
+            image: String::new(),
+            namespace: p.metadata.namespace.clone(),
+            pod: p.metadata.name.clone(),
+            container: "POD".to_owned(),
+            interfaces,
+        })
+    }
+
+    fn collect_node_fs_and_network(
+        &self,
+    ) -> (Vec<CadvisorFsDeviceStats>, Vec<CadvisorNetInterfaceStats>) {
+        match &self.mode {
+            UsageMode::Cgroup { .. } => (
+                read_node_fs_stats(&self.proc_root, Path::new("/"))
+                    .into_iter()
+                    .collect(),
+                read_proc_net_dev(&self.proc_root.join("net/dev"), true),
+            ),
+            UsageMode::Fake => (
+                vec![CadvisorFsDeviceStats {
+                    device: "/dev/sda1".to_owned(),
+                    limit_bytes: 10 << 30,
+                    usage_bytes: 1 << 30,
+                    inodes_total: 655_360,
+                    inodes_free: 600_000,
+                    ..CadvisorFsDeviceStats::default()
+                }],
+                vec![CadvisorNetInterfaceStats {
+                    interface: "eth0".to_owned(),
+                    receive_bytes_total: 1024,
+                    receive_packets_total: 8,
+                    receive_errors_total: 0,
+                    receive_packets_dropped_total: 0,
+                    transmit_bytes_total: 1024,
+                    transmit_packets_total: 8,
+                    transmit_errors_total: 0,
+                    transmit_packets_dropped_total: 0,
+                }],
+            ),
+        }
+    }
+}
+
+fn fake_pod_network(p: &Pod) -> CadvisorPodNetworkStats {
+    CadvisorPodNetworkStats {
+        id: format!("/kubepods/pod-{}", p.metadata.uid),
+        name: format!("pod-{}", p.metadata.uid),
+        image: String::new(),
+        namespace: p.metadata.namespace.clone(),
+        pod: p.metadata.name.clone(),
+        container: "POD".to_owned(),
+        interfaces: vec![CadvisorNetInterfaceStats {
+            interface: "eth0".to_owned(),
+            receive_bytes_total: 256,
+            receive_packets_total: 4,
+            receive_errors_total: 0,
+            receive_packets_dropped_total: 0,
+            transmit_bytes_total: 256,
+            transmit_packets_total: 4,
+            transmit_errors_total: 0,
+            transmit_packets_dropped_total: 0,
+        }],
+    }
 }
 
 impl CadvisorStatsSource for KubeletCadvisorStats {
@@ -89,12 +176,14 @@ impl CadvisorStatsSource for KubeletCadvisorStats {
 
         let mut ctr_map: BTreeMap<(String, String, String), CadvisorContainerStats> =
             BTreeMap::new();
+        let mut pod_net_map: BTreeMap<(String, String), CadvisorPodNetworkStats> = BTreeMap::new();
 
         for p in pods
             .iter()
             .filter(|p| p.spec.node_name == self.node)
             .filter(|p| !matches!(p.status.phase.as_str(), "Succeeded" | "Failed"))
         {
+            let pod_key = (p.metadata.namespace.clone(), p.metadata.name.clone());
             for ctr in running_cadvisor_containers(p) {
                 let stats = match &self.mode {
                     UsageMode::Cgroup { pod_parent } => {
@@ -107,6 +196,11 @@ impl CadvisorStatsSource for KubeletCadvisorStats {
                         let Ok(leaf) = resolve_existing_leaf(pod_parent, &uid, &cid) else {
                             continue;
                         };
+                        if !p.spec.host_network && !pod_net_map.contains_key(&pod_key) {
+                            if let Some(pnet) = self.collect_cgroup_pod_network(p, &leaf) {
+                                pod_net_map.insert(pod_key.clone(), pnet);
+                            }
+                        }
                         let rel = rel_to(&self.cgroup_root, &leaf);
                         let fs_usage_bytes = self
                             .log_root
@@ -128,7 +222,12 @@ impl CadvisorStatsSource for KubeletCadvisorStats {
                         };
                         collect_container_cgroup(&self.cgroup_root, &self.proc_root, &target, now_s)
                     }
-                    UsageMode::Fake => fake_cadvisor_container(p, &ctr, now_s, now_ms),
+                    UsageMode::Fake => {
+                        if !p.spec.host_network && !pod_net_map.contains_key(&pod_key) {
+                            pod_net_map.insert(pod_key.clone(), fake_pod_network(p));
+                        }
+                        fake_cadvisor_container(p, &ctr, now_s, now_ms)
+                    }
                 };
                 ctr_map.insert(
                     (
@@ -141,9 +240,14 @@ impl CadvisorStatsSource for KubeletCadvisorStats {
             }
         }
 
+        let (node_fs, node_network) = self.collect_node_fs_and_network();
+
         CadvisorSnapshot {
             node_cpu_usage_seconds: node_cpu,
             node_memory_working_set_bytes: node_mem,
+            node_fs,
+            node_network,
+            pod_network: pod_net_map.into_values().collect(),
             containers: ctr_map.into_values().collect(),
         }
     }
@@ -452,11 +556,42 @@ mod tests {
         assert!(text.contains("container_spec_cpu_shares{"));
         assert!(text.contains("} 2\n"));
         assert!(text.contains("} 79998976\n"));
+        for required_series in [
+            "container_fs_limit_bytes{",
+            "container_fs_inodes_total{",
+            "container_fs_inodes_free{",
+            "container_fs_reads_merged_total{",
+            "container_fs_writes_merged_total{",
+            "container_fs_sector_reads_total{",
+            "container_fs_sector_writes_total{",
+            "container_fs_read_seconds_total{",
+            "container_fs_write_seconds_total{",
+            "container_fs_io_current{",
+            "container_fs_io_time_seconds_total{",
+            "container_fs_io_time_weighted_seconds_total{",
+            "container_network_receive_bytes_total{",
+            "container_network_transmit_bytes_total{",
+            "container_network_receive_packets_total{",
+            "container_network_transmit_packets_total{",
+            "container_network_receive_errors_total{",
+            "container_network_transmit_errors_total{",
+            "container_network_receive_packets_dropped_total{",
+            "container_network_transmit_packets_dropped_total{",
+        ] {
+            assert!(
+                text.contains(required_series),
+                "missing expected cAdvisor series {required_series}"
+            );
+        }
 
         // Fake runtime mode preserves the same spec invariants for tests.
         let fake_src = KubeletCadvisorStats::new("node-a", cg, UsageMode::Fake, lister, None);
         let fsnap = fake_src.cadvisor_snapshot();
         assert_eq!(fsnap.containers.len(), 1);
+        assert_eq!(fsnap.node_fs.len(), 1);
+        assert_eq!(fsnap.node_network.len(), 1);
+        assert_eq!(fsnap.pod_network.len(), 1);
+        assert_eq!(fsnap.pod_network[0].container, "POD");
         assert_eq!(fsnap.containers[0].spec_cpu_period, 100_000);
         assert_eq!(fsnap.containers[0].spec_cpu_shares, 2);
         assert_eq!(fsnap.containers[0].spec_memory_limit_bytes, 79_998_976);

@@ -205,7 +205,7 @@ fn is_dns1123_subdomain(s: &str) -> bool {
         let (Some(&first), Some(&last)) = (b.first(), b.last()) else {
             return false;
         };
-        if b.len() > 63 || !is_alnum(first) || !is_alnum(last) {
+        if !is_alnum(first) || !is_alnum(last) {
             return false;
         }
         if !b.iter().all(|&c| is_alnum(c) || c == b'-') {

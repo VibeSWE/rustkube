@@ -468,6 +468,9 @@ mod tests {
         let cadvisor = Arc::new(StaticCadvisorSource::new(CadvisorSnapshot {
             node_cpu_usage_seconds: Some(1.25),
             node_memory_working_set_bytes: Some(64 << 20),
+            node_fs: Vec::new(),
+            node_network: Vec::new(),
+            pod_network: Vec::new(),
             containers: vec![CadvisorContainerStats {
                 id: "/rustkube/pod-1/ctr-1".to_owned(),
                 name: "ctr-1".to_owned(),

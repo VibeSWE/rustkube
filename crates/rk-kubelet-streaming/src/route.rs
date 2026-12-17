@@ -151,24 +151,29 @@ impl fmt::Display for RouteError {
 
 impl std::error::Error for RouteError {}
 
-/// DNS-1123 label: `[a-z0-9]([-a-z0-9]*[a-z0-9])?`, at most 63 bytes.
-#[must_use]
-pub fn is_dns1123_label(s: &str) -> bool {
+fn is_dns1123_label_chars(s: &str) -> bool {
     let b = s.as_bytes();
     let (Some(&first), Some(&last)) = (b.first(), b.last()) else {
         return false;
     };
-    b.len() <= 63
-        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
         && (last.is_ascii_lowercase() || last.is_ascii_digit())
         && b.iter()
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-/// DNS-1123 subdomain: dot-separated DNS-1123 labels, at most 253 bytes.
+/// DNS-1123 label: `[a-z0-9]([-a-z0-9]*[a-z0-9])?`, at most 63 bytes.
+#[must_use]
+pub fn is_dns1123_label(s: &str) -> bool {
+    s.len() <= 63 && is_dns1123_label_chars(s)
+}
+
+/// DNS-1123 subdomain (`apimachinery/pkg/util/validation.IsDNS1123Subdomain`):
+/// dot-separated `[a-z0-9]([-a-z0-9]*[a-z0-9])?` segments, total at most 253 bytes
+/// (individual dot-separated segments are not capped at 63 bytes).
 #[must_use]
 pub fn is_dns1123_subdomain(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 253 && s.split('.').all(is_dns1123_label)
+    !s.is_empty() && s.len() <= 253 && s.split('.').all(is_dns1123_label_chars)
 }
 
 /// Pod UID path segment: hex digits and dashes, at most 64 bytes.
@@ -476,6 +481,17 @@ mod tests {
         let r = parse_route("/containerLogs/default/web-0/nginx").unwrap();
         assert!(matches!(&r, Route::ContainerLogs(c) if c.container == "nginx"));
         assert_eq!(r.methods(), AllowedMethods::Get);
+        // Mirror pod names exceed 63 bytes without dots (e.g. static-pod-envfiles-<uuid>-<node>).
+        let long_mirror = "static-pod-envfiles-135500b2-0c05-42ba-80b1-5ba9310b6d4b-ip-10-0-139-48";
+        let r = parse_route(&format!(
+            "/containerLogs/mirror-pod-envfiles-8058/{long_mirror}/use-envfile"
+        ))
+        .unwrap();
+        assert!(matches!(
+            &r,
+            Route::ContainerLogs(c) if c.pod.name == long_mirror && c.container == "use-envfile"
+        ));
+        assert!(parse_route(&format!("/containerLogs/ns/{}/c", "a".repeat(254))).is_err());
         let r = parse_route("/exec/kube-system/coredns-1.a/0f-ab/c1").unwrap();
         assert!(matches!(&r, Route::Exec(c) if c.pod.uid.as_deref() == Some("0f-ab")));
         assert!(matches!(

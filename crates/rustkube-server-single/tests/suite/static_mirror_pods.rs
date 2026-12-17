@@ -144,3 +144,85 @@ spec:
 
     handle.shutdown().await.unwrap();
 }
+
+/// Regression test for upstream `[sig-node] MirrorPod with EnvFiles`:
+/// mirror pod names like `static-pod-envfiles-<uuid>-<node>` exceed 63 bytes
+/// without dots (valid DNS-1123 subdomain <= 253 bytes) and must resolve
+/// `GET /api/v1/namespaces/<ns>/pods/<mirror>/log?container=<c>` cleanly.
+#[tokio::test]
+async fn long_mirror_pod_name_over_63_bytes_streams_logs_over_https() {
+    let dir = TempDir::new().unwrap();
+    let manifest_dir = dir.path().join("manifests");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+
+    let node_name = "ip-10-0-139-48";
+    let mut cfg = ServerConfig::for_tests(dir.path().join("data"));
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = node_name.to_owned();
+    cfg.pod_manifest_path = Some(manifest_dir.clone());
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    let static_name = "static-pod-envfiles-135500b2-0c05-42ba-80b1-5ba9310b6d4b";
+    let mirror_name = format!("{static_name}-{node_name}");
+    assert!(
+        mirror_name.len() > 63 && !mirror_name.contains('.'),
+        "mirror pod name must exceed 63 bytes without dots: {mirror_name}"
+    );
+    let yaml = format!(
+        "\
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {static_name}
+  namespace: default
+spec:
+  containers:
+  - name: use-envfile
+    image: registry.local/busybox:1
+  restartPolicy: Always
+"
+    );
+    let manifest_file = manifest_dir.join("default-long-mirror.yaml");
+    std::fs::write(&manifest_file, yaml).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(p) = remote
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                &mirror_name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            if p.0.status.phase == "Running" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for long mirror pod {mirror_name} to be Running"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let log_path =
+        format!("/api/v1/namespaces/default/pods/{mirror_name}/log?container=use-envfile");
+    let (log_code, log_body) = raw_https_get(addr, &log_path, &ca, Some(admin)).await;
+    assert_eq!(
+        log_code, 200,
+        "GET {log_path} must succeed for 70-char mirror pod name: {log_body}"
+    );
+    assert!(!log_body.is_empty(), "expected non-empty log output");
+
+    std::fs::remove_file(&manifest_file).unwrap();
+    handle.shutdown().await.unwrap();
+}
