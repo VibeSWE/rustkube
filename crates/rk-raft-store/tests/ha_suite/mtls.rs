@@ -1423,3 +1423,173 @@ fn mtls_zstd_rejects_corrupt_truncated_oversized_and_zipbomb_streams_and_recover
     dialer.shutdown();
     acceptor.shutdown();
 }
+
+#[test]
+fn ha_capture_linearizable_from_follower_and_serializable_on_quorum_loss() {
+    use rk_raft_store::ha::ReadConsistency;
+
+    let root = test_dir("capture3");
+    let pki = Pki::new();
+    let mut listeners: BTreeMap<u64, TcpListener> = (1..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").unwrap()))
+        .collect();
+    let peers: BTreeMap<u64, SocketAddr> = listeners
+        .iter()
+        .map(|(id, l)| (*id, l.local_addr().unwrap()))
+        .collect();
+    let mut stores: BTreeMap<u64, HaRaftStore> = BTreeMap::new();
+    for id in 1..=3 {
+        let l = listeners.remove(&id).unwrap();
+        stores.insert(id, open_node(&root, id, &[1, 2, 3], &pki, l, &peers));
+    }
+    let leader = wait_leader(&stores);
+    let follower = (1..=3).find(|&id| id != leader).unwrap();
+    let rev = write(&stores[&leader], "/registry/capture/k1", "v1");
+    let rev2 = write(&stores[&leader], "/registry/capture/k2", "v2");
+    assert!(rev2 > rev);
+
+    // Linearizable capture from the follower MUST include `rev2`.
+    let cap = wait_for(
+        "linearizable follower capture",
+        Duration::from_secs(10),
+        || match block_on(stores[&follower].capture_with(ReadConsistency::Linearizable)) {
+            Ok(c) => Some(c),
+            Err(StoreError::Transient(_)) => None,
+            Err(e) => panic!("follower capture: {e:?}"),
+        },
+    );
+    assert!(cap.linearizable);
+    assert_eq!(cap.node_id, follower);
+    assert_eq!(cap.cluster_id, CLUSTER);
+    assert_ne!(cap.lineage_id, 0);
+    assert!(cap.term >= 1);
+    assert!(cap.applied_index >= 2);
+    assert_eq!(cap.membership.voters(), &[1, 2, 3]);
+    assert!(cap.capture.snapshot.revision().get() >= rev2);
+    assert_eq!(
+        cap.capture
+            .snapshot
+            .get(b"/registry/capture/k2")
+            .unwrap()
+            .value
+            .as_ref(),
+        b"v2"
+    );
+
+    // Leader capture is also linearizable and monotonic.
+    let lcap = wait_for(
+        "linearizable leader capture",
+        Duration::from_secs(10),
+        || match block_on(stores[&leader].capture_with(ReadConsistency::Linearizable)) {
+            Ok(c) => Some(c),
+            Err(StoreError::Transient(_)) => None,
+            Err(e) => panic!("leader capture: {e:?}"),
+        },
+    );
+    assert!(lcap.linearizable);
+    assert!(lcap.capture.snapshot.revision() >= cap.capture.snapshot.revision());
+
+    // Shut down 2 of 3 voters -> follower loses quorum.
+    for id in 1..=3 {
+        if id != follower {
+            stores.remove(&id).unwrap().shutdown();
+        }
+    }
+
+    // Serializable break-glass capture still succeeds on the surviving minority voter.
+    let scap = block_on(stores[&follower].capture_with(ReadConsistency::Serializable)).unwrap();
+    assert!(!scap.linearizable);
+    assert!(scap.capture.snapshot.revision().get() >= rev2);
+    assert_eq!(
+        scap.capture
+            .snapshot
+            .get(b"/registry/capture/k1")
+            .unwrap()
+            .value
+            .as_ref(),
+        b"v1"
+    );
+
+    // Linearizable capture must fail once quorum is lost (does not silently return stale state).
+    let survivor = std::sync::Arc::new(stores.remove(&follower).unwrap());
+    let probe = std::sync::Arc::clone(&survivor);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let t = std::thread::spawn(move || {
+        let _sent = tx.send(block_on(probe.capture_with(ReadConsistency::Linearizable)).is_ok());
+    });
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(true) => panic!("linearizable capture must not succeed without quorum"),
+        Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+    }
+    survivor.shutdown();
+    drop(t.join());
+}
+
+#[test]
+#[ignore = "release benchmark: run with --release -- --ignored --nocapture"]
+fn bench_ha_capture_latency() {
+    use rk_raft_store::ha::ReadConsistency;
+
+    let root = test_dir("bench-capture");
+    let pki = Pki::new();
+    let mut listeners: BTreeMap<u64, TcpListener> = (1..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").unwrap()))
+        .collect();
+    let peers: BTreeMap<u64, SocketAddr> = listeners
+        .iter()
+        .map(|(id, l)| (*id, l.local_addr().unwrap()))
+        .collect();
+    let mut stores: BTreeMap<u64, HaRaftStore> = BTreeMap::new();
+    for id in 1..=3 {
+        let l = listeners.remove(&id).unwrap();
+        stores.insert(id, open_node(&root, id, &[1, 2, 3], &pki, l, &peers));
+    }
+    let leader = wait_leader(&stores);
+    let follower = (1..=3).find(|&id| id != leader).unwrap();
+    for i in 0..200 {
+        write(
+            &stores[&leader],
+            &format!("/registry/bench/{i:04}"),
+            "payload-value",
+        );
+    }
+
+    for (label, node, consistency) in [
+        (
+            "leader   linearizable",
+            leader,
+            ReadConsistency::Linearizable,
+        ),
+        (
+            "follower linearizable",
+            follower,
+            ReadConsistency::Linearizable,
+        ),
+        (
+            "follower serializable",
+            follower,
+            ReadConsistency::Serializable,
+        ),
+    ] {
+        // Warmup
+        for _ in 0..5 {
+            drop(block_on(stores[&node].capture_with(consistency)));
+        }
+        let mut us = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            block_on(stores[&node].capture_with(consistency)).unwrap();
+            us.push(t0.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+        us.sort_by(f64::total_cmp);
+        let p50 = us[us.len() / 2];
+        let p95 = us[(us.len() * 95) / 100];
+        let p99 = us[(us.len() * 99) / 100];
+        eprintln!("BENCH capture {label}: p50={p50:>7.1} us  p95={p95:>7.1} us  p99={p99:>7.1} us");
+    }
+
+    for (_, s) in stores {
+        s.shutdown();
+    }
+}

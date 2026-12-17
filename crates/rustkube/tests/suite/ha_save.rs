@@ -84,7 +84,6 @@ fn the_real_binary_saves_stopped_ha_voters_at_the_fence_and_refuses_otherwise() 
         .unwrap();
     assert_eq!(st.status.code(), Some(2), "{st:?}");
 }
-
 fn voter_id(dir: &Path, node: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rustkube"))
         .args(["ctl", "snapshot", "voter-id", s(dir)])
@@ -133,4 +132,175 @@ fn the_real_binary_records_a_legacy_voters_identity_once_offline() {
         .gated_output()
         .unwrap();
     assert_eq!(st.status.code(), Some(2), "{st:?}");
+}
+
+#[test]
+fn the_real_binary_saves_online_snapshot_via_kubeconfig_and_enforces_fences() {
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let root = test_dir("online-save-cli");
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let bind = format!("127.0.0.1:{port}");
+    let mut srv = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args([
+            "server",
+            "--fake-runtime",
+            "--data-dir",
+            s(&data_dir),
+            "--bind-addr",
+            &bind,
+            "--no-metrics",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let kc = data_dir.join("admin.kubeconfig");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !kc.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "server did not write admin.kubeconfig"
+        );
+        if let Some(st) = srv.try_wait().unwrap() {
+            panic!("server exited early: {st}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Retry briefly until the HTTPS listener finishes bootstrap and serves POST /raft/snapshot.
+    let out_file = root.join("live.rksnap");
+    let mut last_out = None;
+    while Instant::now() < deadline {
+        let res = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+            .args([
+                "ctl",
+                "snapshot",
+                "save",
+                s(&out_file),
+                "--kubeconfig",
+                s(&kc),
+                "--endpoint",
+                &format!("https://{bind}"),
+                "-o",
+                "json",
+            ])
+            .gated_output()
+            .unwrap();
+        if res.status.code() == Some(0) {
+            last_out = Some(res);
+            break;
+        }
+        last_out = Some(res);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let res = last_out.unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "online save failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&out_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["header"]["source"], "live");
+    let head_rev = parsed["header"]["head_rev"].as_u64().unwrap();
+    assert!(head_rev >= 1);
+    load_verified(&out_file).unwrap();
+
+    // Without --force, existing file is refused (exit 4).
+    let dup = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&out_file),
+            "--kubeconfig",
+            s(&kc),
+        ])
+        .gated_output()
+        .unwrap();
+    assert_eq!(dup.status.code(), Some(4), "{dup:?}");
+
+    // With --force, overwrite succeeds.
+    let over = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&out_file),
+            "--kubeconfig",
+            s(&kc),
+            "--force",
+        ])
+        .gated_output()
+        .unwrap();
+    assert_eq!(over.status.code(), Some(0), "{over:?}");
+
+    // Fence above head revision is refused (exit 4) and leaves destination absent.
+    let fenced = root.join("fenced.rksnap");
+    let st = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&fenced),
+            "--kubeconfig",
+            s(&kc),
+            "--fence-rev",
+            &(head_rev + 100_000).to_string(),
+        ])
+        .gated_output()
+        .unwrap();
+    assert_eq!(st.status.code(), Some(4), "{st:?}");
+    assert!(!fenced.exists());
+
+    // Usage errors (exit 2).
+    let bad_mix = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&fenced),
+            "--kubeconfig",
+            s(&kc),
+            "--data-dir",
+            s(&data_dir),
+        ])
+        .gated_output()
+        .unwrap();
+    assert_eq!(bad_mix.status.code(), Some(2), "{bad_mix:?}");
+
+    let bad_cons = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&fenced),
+            "--kubeconfig",
+            s(&kc),
+            "--consistency",
+            "bogus",
+        ])
+        .gated_output()
+        .unwrap();
+    assert_eq!(bad_cons.status.code(), Some(2), "{bad_cons:?}");
+
+    drop(srv.kill());
+    drop(srv.wait());
 }

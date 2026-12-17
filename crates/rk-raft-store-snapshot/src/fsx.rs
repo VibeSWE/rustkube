@@ -28,7 +28,7 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -809,6 +809,77 @@ impl OutputFile {
         let out = res?;
         sync_fd(self.dir.as_fd(), &self.dir_path)?;
         Ok(out)
+    }
+
+    /// Streams raw bytes into a staged `0600` temp file, runs `verify` over the flushed
+    /// file from byte 0, `fsync`s it, and only then atomically publishes `dest` (leaving
+    /// `dest` untouched and unlinking the temp file on any write or verification error).
+    pub(crate) fn write_verified<T>(
+        &self,
+        fill: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
+        verify: &mut dyn FnMut(&mut dyn Read) -> Result<T>,
+    ) -> Result<T> {
+        self.check_dest()?;
+        let tmp = format!(".{}.tmp-{}", self.name, unique_suffix());
+        let res = self.write_tmp_verify_then_publish(&tmp, fill, verify);
+        rustix::fs::unlinkat(&self.dir, tmp.as_str(), AtFlags::empty()).ok();
+        let out = res?;
+        sync_fd(self.dir.as_fd(), &self.dir_path)?;
+        Ok(out)
+    }
+
+    fn write_tmp_verify_then_publish<T>(
+        &self,
+        tmp: &str,
+        fill: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
+        verify: &mut dyn FnMut(&mut dyn Read) -> Result<T>,
+    ) -> Result<T> {
+        let tmp_path = self.dir_path.join(tmp);
+        let f = rustix::fs::openat(
+            &self.dir,
+            tmp,
+            OFlags::RDWR
+                .union(OFlags::CREATE)
+                .union(OFlags::EXCL)
+                .union(OFlags::NOFOLLOW)
+                .union(OFlags::CLOEXEC),
+            Mode::from_raw_mode(0o600),
+        )
+        .map(File::from)
+        .map_err(|e| io_err("create file", &tmp_path, e.into()))?;
+        let mut w = BufWriter::with_capacity(256 * 1024, f);
+        fill(&mut w)?;
+        let mut f = w
+            .into_inner()
+            .map_err(|e| io_err("flush", &tmp_path, e.into_error()))?;
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| io_err("rewind", &tmp_path, e))?;
+        let out = {
+            let mut r = BufReader::with_capacity(256 * 1024, &f);
+            verify(&mut r)?
+        };
+        f.sync_all().map_err(|e| io_err("fsync", &tmp_path, e))?;
+        drop(f);
+        self.publish_tmp(tmp)?;
+        Ok(out)
+    }
+
+    fn publish_tmp(&self, tmp: &str) -> Result<()> {
+        let name = self.name.as_str();
+        if self.overwrite {
+            rustix::fs::renameat(&self.dir, tmp, &self.dir, name)
+                .map_err(|e| io_err("rename into place", &self.dest, e.into()))?;
+        } else {
+            // `linkat(2)` never replaces: `EEXIST` if anyone published `dest` meanwhile.
+            match rustix::fs::linkat(&self.dir, tmp, &self.dir, name, AtFlags::empty()) {
+                Ok(()) => {}
+                Err(Errno::EXIST) => return Err(exists_refusal(&self.dest)),
+                Err(e) => return Err(io_err("link into place", &self.dest, e.into())),
+            }
+        }
+        rustix::fs::fsync(&self.dir)
+            .map_err(|e| io_err("fsync parent dir", &self.dest, e.into()))?;
+        Ok(())
     }
 
     fn write_tmp_then_publish<T>(

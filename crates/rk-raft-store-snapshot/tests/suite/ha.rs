@@ -185,3 +185,233 @@ fn ha_save_never_counts_copies_of_one_voter_as_a_majority() {
     )
     .unwrap();
 }
+
+#[test]
+fn save_verified_stream_roundtrip_and_durability_refusals() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use rk_raft_store_snapshot::{
+        CaptureMeta, HaSeedOptions, HaSeedTarget, SourceIdentity, save_verified_stream, seed_ha,
+        write_mvcc_snapshot,
+    };
+
+    let root = test_dir("stream-verify");
+    let (store, _) = crate::common::open(&root.join("src"));
+    crate::common::populate(&store);
+    let (_, _, expected_entries) = crate::common::dump(&store);
+    let cap = store.capture_blocking().unwrap();
+    store.shutdown();
+
+    let head = cap.snapshot.revision();
+    let meta = CaptureMeta {
+        head_rev: head,
+        compacted_rev: cap.compacted_rev.min(head),
+        term: 7,
+        applied_index: 42,
+        source: SourceKind::Live,
+    };
+    let identity = SourceIdentity {
+        cluster_id: "0123456789abcdef".to_owned(),
+        node_id: "2".to_owned(),
+        voters: vec!["1".to_owned(), "2".to_owned(), "3".to_owned()],
+    };
+    let mut raw = Vec::new();
+    write_mvcc_snapshot(&mut raw, &cap, &meta, &identity, 1_700_000_000).unwrap();
+
+    // 1. Valid stream publishes atomically with mode 0600 and no leftover temp files.
+    let dest = root.join("live.rksnap");
+    let rep = save_verified_stream(&dest, false, Some(head), &mut |w| {
+        for chunk in raw.chunks(137) {
+            w.write_all(chunk).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rep.header.source, SourceKind::Live);
+    assert_eq!(rep.header.head_rev, head);
+    assert_eq!(rep.header.source_term, 7);
+    assert_eq!(rep.header.source_applied_index, 42);
+    assert_eq!(rep.header.identity, identity);
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let loaded = load_verified(&dest).unwrap();
+    assert_eq!(loaded.entries, expected_entries);
+    let leftover: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+
+    // 2. seed_ha accepts the SourceKind::Live archive and produces seeded voter dirs.
+    let seed_root = root.join("seed");
+    std::fs::create_dir_all(&seed_root).unwrap();
+    let targets: Vec<_> = [1u64, 2, 3]
+        .into_iter()
+        .map(|id| HaSeedTarget {
+            voter: id,
+            data_dir: seed_root.join(format!("n{id}")),
+        })
+        .collect();
+    let sopts = HaSeedOptions {
+        cluster_id: 0xfedc_ba98_7654_3210,
+        voters: vec![1, 2, 3],
+        max_checkpoint_bytes: 64 << 20,
+        allow_volatile: true,
+        expect_sha256: Some(rep.sha256),
+    };
+    seed_ha(&dest, &targets, &sopts).unwrap();
+
+    // 3. Existing dest refused without overwrite.
+    let err = save_verified_stream(&dest, false, None, &mut |w| {
+        w.write_all(&raw).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+
+    // 4. Truncated stream rejected with Corrupt; dest not created and no tmp left behind.
+    let trunc = root.join("trunc.rksnap");
+    let err = save_verified_stream(&trunc, false, None, &mut |w| {
+        w.write_all(&raw[..raw.len() - 10]).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+    assert!(!trunc.exists());
+
+    // 5. Corrupted stream with overwrite=true leaves existing dest untouched!
+    let mut bad = raw.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0xFF;
+    let orig_bytes = std::fs::read(&dest).unwrap();
+    let err = save_verified_stream(&dest, true, None, &mut |w| {
+        w.write_all(&bad).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+    assert_eq!(std::fs::read(&dest).unwrap(), orig_bytes);
+
+    // 6. Fence revision above head refused without creating dest.
+    let fenced = root.join("fenced.rksnap");
+    let err = save_verified_stream(&fenced, false, Some(Revision(head.get() + 1)), &mut |w| {
+        w.write_all(&raw).unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+    assert!(!fenced.exists());
+}
+
+#[test]
+#[ignore = "release benchmark: run with --release -- --ignored --nocapture"]
+fn bench_online_snapshot_stream() {
+    use std::time::Instant;
+
+    use bytes::Bytes;
+    use rk_mvcc_cacher::{CommittedEntry, CommittedPut, MvccCacher};
+    use rk_raft_store::StoreCapture;
+    use rk_raft_store_snapshot::{
+        CaptureMeta, SourceIdentity, save_verified_stream, write_mvcc_snapshot,
+    };
+    use rk_store_api::TxnReturnFlags;
+
+    struct CountSink(u64);
+    impl std::io::Write for CountSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = test_dir("bench-stream");
+    let val = Bytes::from(vec![b'x'; 2048]);
+    let identity = SourceIdentity {
+        cluster_id: "0123456789abcdef".to_owned(),
+        node_id: "2".to_owned(),
+        voters: vec!["1".to_owned(), "2".to_owned(), "3".to_owned()],
+    };
+
+    for &n_keys in &[1_000usize, 10_000, 25_000] {
+        let mvcc = MvccCacher::new();
+        for chunk_start in (0..n_keys).step_by(250) {
+            let base = mvcc.snapshot().revision().get();
+            let chunk_end = (chunk_start + 250).min(n_keys);
+            let ops: Vec<CommittedEntry> = (chunk_start..chunk_end)
+                .enumerate()
+                .map(|(off, i)| {
+                    let r = Revision(base + off as u64 + 1);
+                    CommittedEntry::Put {
+                        put: CommittedPut {
+                            key: Bytes::from(format!("/registry/configmaps/default/cm-{i:06}")),
+                            value: val.clone(),
+                            create_rev: r,
+                            mod_rev: r,
+                            version: 1,
+                        },
+                        flags: TxnReturnFlags::default(),
+                    }
+                })
+                .collect();
+            mvcc.apply_committed_batch(ops).unwrap();
+        }
+        let t_cap = Instant::now();
+        let snap = mvcc.snapshot();
+        let cap_us = t_cap.elapsed().as_nanos() as f64 / 1_000.0;
+        let head = snap.revision();
+        let capture = StoreCapture {
+            snapshot: snap,
+            compacted_rev: Revision(0),
+            ttls: None,
+        };
+        let meta = CaptureMeta {
+            head_rev: head,
+            compacted_rev: Revision(0),
+            term: 3,
+            applied_index: n_keys as u64,
+            source: SourceKind::Live,
+        };
+
+        // Measure pure streaming encode into memory sink (5 rounds, take median).
+        let mut enc_ms = Vec::new();
+        let mut wire_bytes = 0u64;
+        for _ in 0..5 {
+            let mut sink = CountSink(0);
+            let t0 = Instant::now();
+            write_mvcc_snapshot(&mut sink, &capture, &meta, &identity, 1_700_000_000).unwrap();
+            enc_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+            wire_bytes = sink.0;
+        }
+        enc_ms.sort_by(f64::total_cmp);
+        let med_enc = enc_ms[enc_ms.len() / 2];
+        let enc_mbs = (wire_bytes as f64 / (1024.0 * 1024.0)) / (med_enc / 1_000.0);
+
+        // Measure full client-side staged write + CRC32C/SHA-256 verify + fsync + publish.
+        let mut full_ms = Vec::new();
+        let dest = root.join(format!("snap-{n_keys}.rksnap"));
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            save_verified_stream(&dest, true, Some(head), &mut |w| {
+                write_mvcc_snapshot(w, &capture, &meta, &identity, 1_700_000_000)?;
+                Ok(())
+            })
+            .unwrap();
+            full_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        full_ms.sort_by(f64::total_cmp);
+        let med_full = full_ms[full_ms.len() / 2];
+        let full_mbs = (wire_bytes as f64 / (1024.0 * 1024.0)) / (med_full / 1_000.0);
+        eprintln!(
+            "BENCH keys={n_keys:>5} bytes={:>8} ({:>5.1} MiB) | snap_clone={cap_us:>6.2} us | encode={med_enc:>6.2} ms ({enc_mbs:>6.1} MiB/s) | save+verify+fsync={med_full:>6.2} ms ({full_mbs:>6.1} MiB/s)",
+            wire_bytes,
+            wire_bytes as f64 / (1024.0 * 1024.0),
+        );
+        drop(std::fs::remove_file(&dest));
+    }
+}

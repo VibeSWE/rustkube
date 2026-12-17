@@ -19,6 +19,7 @@ use rk_store_api::Revision;
 use crate::json::{self, Obj};
 use crate::{help, usage_or_json, wants_json};
 
+mod online;
 mod seed;
 
 /// `rustkube ctl snapshot --help`.
@@ -26,6 +27,16 @@ pub const USAGE: &str = "\
 usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
        rustkube ctl snapshot voter-id <DATA_DIR> --voter-id N --cluster-token T
 
+  save <FILE> --kubeconfig FILE [--endpoint URL] [--consistency MODE] [--fence-rev R]
+        Online save: streams a live, point-in-time RKSNAP archive from POST /raft/snapshot
+        on a running single-node or HA server (no outage; works against a follower via
+        Raft ReadIndex), verifies header/record CRC32C, SHA-256, EOF and optional --fence-rev
+        in a staged temp file, fsyncs it, and only then atomically publishes FILE.
+      --kubeconfig FILE            admin kubeconfig for TLS/auth (or set KUBECONFIG with --endpoint)
+      --endpoint URL               override the kubeconfig server URL (e.g. target a follower voter)
+      --consistency MODE           linearizable (default, quorum ReadIndex) | serializable
+                                   (local applied state; break-glass rescue during quorum loss)
+      --timeout SECS               capture and stream idle timeout in seconds (default 300)
   save <FILE> --data-dir DIR
         Cold save: opens DIR (`store/wal/` + `store/checkpoints/`, or rk-etcd-shim's
         `rk-wal/` + `rk-checkpoints/`) exclusively, recovers it like a restart and writes
@@ -122,6 +133,10 @@ const SAVE: Spec = &[
     ("--ha-data-dirs", &[], true),
     ("--fence-rev", &[], true),
     ("--ha-voter-count", &[], true),
+    ("--kubeconfig", &[], true),
+    ("--endpoint", &[], true),
+    ("--consistency", &[], true),
+    ("--timeout", &[], true),
 ];
 const VOTER_ID: Spec = &[
     ("--voter-id", &[], true),
@@ -399,10 +414,33 @@ fn save_ha(p: &Parsed, dirs: &str, file: &Path, opts: &SaveOptions) -> Result<Sa
 }
 
 fn cmd_save(p: &Parsed, file: &Path) -> Result<Done, Failure> {
+    let is_online = p.has("--kubeconfig") || p.has("--endpoint");
     let data_dir = p.get("--data-dir").map(PathBuf::from);
+    if is_online {
+        if data_dir.is_some()
+            || p.has("--ha-data-dirs")
+            || p.has("--from-checkpoint")
+            || p.has("--wal-sync")
+            || p.has("--ha-voter-count")
+            || p.has("--max-checkpoint-bytes")
+            || p.has("--unsafe-allow-volatile")
+            || p.has("--cluster-id")
+            || p.has("--node-id")
+            || p.has("--voters")
+            || p.has("--created-unix-secs")
+        {
+            return Err(Failure::Usage(
+                "--kubeconfig / --endpoint cannot be combined with local data-dir flags".to_owned(),
+            ));
+        }
+        return Ok(Done::Save(online::save_online(p, file)?));
+    }
+    if let Some(f) = online::ONLINE_ONLY.into_iter().find(|f| p.has(f)) {
+        return Err(Failure::Usage(format!("{f} requires --kubeconfig")));
+    }
     if data_dir.is_none() && !p.has("--ha-data-dirs") {
         return Err(Failure::Usage(
-            "save needs --data-dir (or --ha-data-dirs)".to_owned(),
+            "save needs --kubeconfig, --data-dir, or --ha-data-dirs".to_owned(),
         ));
     }
     let data_dir = data_dir.unwrap_or_default();

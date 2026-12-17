@@ -39,14 +39,14 @@ use crate::error::{ErrorKind, Result, err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::driver::{HaDriver, MonotonicClock, RaftTransport};
 use crate::ha::msg::Message;
-use crate::ha::node::{PersistJob, Role};
+use crate::ha::node::PersistJob;
 use crate::ha::observe::{
     FOREIGN_PEER_REPORT_MS, ForeignMismatch, READ_FAILURE_REPORT_MS, RaftObservation, RaftObserver,
     SLOW_PERSIST_MS, TransitionLog, millis,
 };
 use crate::ha::persist::{PersistDone, PersistFailure, WalWriter, superseded_jobs};
 use crate::ha::replica::{
-    HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response, SnapshotInstallResult,
+    HaConfig, MvccSlot, Replica, ReqId, Request, Response, SnapshotInstallResult,
     SnapshotInstallTask, SnapshotLoadResult, SnapshotLoadTask,
 };
 use crate::ha::snapshot::{RunOutcome, SnapshotRun, SnapshotTask};
@@ -118,33 +118,7 @@ impl HaStoreConfig {
     }
 }
 
-/// A point-in-time view of the replica.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HaStatus {
-    /// This replica.
-    pub id: NodeId,
-    /// Role.
-    pub role: Role,
-    /// Current term.
-    pub term: u64,
-    /// Known leader (`0`: none).
-    pub leader: NodeId,
-    /// Commit index.
-    pub commit: u64,
-    /// Applied index.
-    pub applied: u64,
-    /// Membership in effect.
-    pub membership: Membership,
-    /// Stopped after a fatal error.
-    pub poisoned: bool,
-    /// Why it stopped (`None` while it runs).
-    pub poison_reason: Option<String>,
-    /// Configured members that have not advertised WAL v3 support: log entries over
-    /// [`crate::ha::replica::LEGACY_WAL_ENTRY_BYTES`] are refused while non-empty (F-022).
-    pub wal_v3_missing: Vec<NodeId>,
-    /// Counters.
-    pub stats: ReplicaStats,
-}
+pub use super::capture::HaStatus;
 
 type Shot = Arc<OneShot<Response>>;
 
@@ -156,6 +130,7 @@ enum Cmd {
     SnapLoaded(SnapshotLoadResult),
     SnapInstalled(SnapshotInstallResult),
     Status(Arc<OneShot<Option<HaStatus>>>),
+    Capture(Arc<OneShot<Option<core::result::Result<super::capture::HaCapture, StoreError>>>>),
     Snapshot,
     SetPeer(NodeId, Option<SocketAddr>),
 }
@@ -961,6 +936,25 @@ impl HaRaftStore {
         self.submit(Request::Read, map_read)
     }
 
+    /// Atomically captures applied state and Raft provenance (`ReadIndex` or local).
+    pub async fn capture_with(
+        &self,
+        c: ReadConsistency,
+    ) -> core::result::Result<super::capture::HaCapture, StoreError> {
+        super::capture::capture_store(self, c).await
+    }
+    pub(crate) async fn capture_local_async(
+        &self,
+    ) -> core::result::Result<super::capture::HaCapture, StoreError> {
+        let shot = OneShot::new();
+        if !self.shared.offer(Cmd::Capture(Arc::clone(&shot))) {
+            return Err(if self.is_closed() { SHUT_DOWN } else { BUSY });
+        }
+        core::future::poll_fn(|cx| shot.poll(cx))
+            .await
+            .ok_or(SHUT_DOWN)?
+    }
+
     /// Configured default [`ReadConsistency`] for [`KvStore`] reads on this handle.
     #[must_use]
     pub fn read_consistency(&self) -> ReadConsistency {
@@ -1449,6 +1443,7 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
                 _ => Response::Read(Err(SHUT_DOWN)),
             }),
             Cmd::Status(s) => s.set(None),
+            Cmd::Capture(s) => s.set(None),
             _ => {}
         }
     }
@@ -1601,6 +1596,7 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             }
             Cmd::Msg(m) => self.driver.on_message(m),
             Cmd::Status(s) => s.set(Some(self.status())),
+            Cmd::Capture(s) => s.set(Some(self.driver.replica().capture_applied())),
             Cmd::Snapshot => self.driver.replica_mut().request_snapshot(),
             Cmd::SetPeer(id, addr) => match addr {
                 Some(a) => self.driver.transport().set_peer(id, a),

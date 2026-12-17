@@ -82,6 +82,15 @@ jobs:
           chmod +x "$RUNNER_TEMP/kubectl"
           python3 tools/quickstart-gate/recovery.py --rustkube "$BIN_DIR/rustkube" --kubectl "$RUNNER_TEMP/kubectl"
 
+      - name: Run online snapshot benchmarks
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          ./dev test --locked --release -p rk-raft-store-snapshot --test suite bench_online_snapshot_stream -- --ignored --nocapture 2>&1 | tee snapshot-bench.raw.txt
+          ./dev test --locked --release -p rk-raft-store --test ha_suite bench_ha_capture_latency -- --ignored --nocapture 2>&1 | tee -a snapshot-bench.raw.txt
+          grep '^BENCH ' snapshot-bench.raw.txt > snapshot-bench.txt
+          cat snapshot-bench.txt
+
       - name: Job summary
         if: always()
         run: |
@@ -90,6 +99,12 @@ jobs:
             echo '```json'
             cat load-report.json 2>/dev/null || cat load-report.txt 2>/dev/null || echo "no report"
             echo '```'
+            if [ -s snapshot-bench.txt ]; then
+              echo "### Online snapshot benchmark (release, Cargo/LLVM)"
+              echo '```text'
+              cat snapshot-bench.txt
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report
@@ -100,5 +115,6 @@ jobs:
           path: |
             load-report.json
             load-report.txt
+            snapshot-bench.txt
           if-no-files-found: ignore
           retention-days: 14

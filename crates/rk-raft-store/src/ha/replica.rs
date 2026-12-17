@@ -1882,6 +1882,13 @@ impl Replica {
         self.compacted_rev
     }
 
+    /// Atomic single-turn capture of the local applied state and Raft provenance.
+    pub(crate) fn capture_applied(
+        &self,
+    ) -> core::result::Result<super::capture::HaCapture, StoreError> {
+        super::capture::capture_replica(self, self.cfg.node.cluster_id, self.ttls.snapshot_ttls())
+    }
+
     /// Lightweight metadata of the newest snapshot (published or installed). The
     /// compressed bytes are not retained in RAM when no peer is actively receiving a
     /// snapshot; call [`Self::load_latest_wire_snapshot`] when wire bytes are needed.

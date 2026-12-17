@@ -10,7 +10,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use http::header::{CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH};
 use http::{HeaderMap, Method, Request, StatusCode, Uri};
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client as HyperLegacyClient;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
@@ -41,7 +41,8 @@ use crate::tls::{
 };
 use crate::url::{
     build_create_uri, build_delete_collection_uri, build_delete_uri, build_get_uri, build_list_uri,
-    build_patch_uri, build_raw_path_uri, build_update_uri, build_watch_uri,
+    build_patch_uri, build_raw_path_query_uri, build_raw_path_uri, build_update_uri,
+    build_watch_uri,
 };
 use crate::watch::RemoteWatch;
 
@@ -130,6 +131,50 @@ impl fmt::Debug for RemoteClient {
             .field("has_mtls_file_watch", &self.inner.cert_files.is_some())
             .field("timeouts", &self.inner.timeouts)
             .finish()
+    }
+}
+
+/// Raw streaming HTTP response body returned by [`RemoteClient::post_path_stream`].
+#[derive(Debug)]
+pub struct RawByteStream {
+    incoming: Incoming,
+    headers: HeaderMap,
+    idle_timeout: Duration,
+}
+
+impl RawByteStream {
+    /// Returns a response header value when present and valid ASCII/UTF-8.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// Reads the next data chunk from the stream, returning `Ok(None)` on clean EOF.
+    ///
+    /// Trailers are ignored. Transport errors and idle timeouts return [`ClientError`].
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, ClientError> {
+        loop {
+            let next = tokio::time::timeout(self.idle_timeout, self.incoming.frame())
+                .await
+                .map_err(|_elapsed| {
+                    ClientError::timeout("timed out waiting for next snapshot stream chunk")
+                })?;
+            match next {
+                None => return Ok(None),
+                Some(Err(e)) => {
+                    return Err(ClientError::transport(format!(
+                        "snapshot stream read failed: {e}"
+                    )));
+                }
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if !data.is_empty() {
+                            return Ok(Some(data));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -290,6 +335,54 @@ impl RemoteClient {
         let uri = build_raw_path_uri(&self.inner.base_url, api_path)?;
         self.send_unary(Method::GET, uri, None, Bytes::new(), ctx)
             .await
+    }
+
+    /// Issues a strict HTTP `POST` request with optional query pairs against a validated
+    /// raw server path (such as `/raft/snapshot`) and returns the raw response body as a
+    /// [`RawByteStream`] without buffering the full payload in memory.
+    pub async fn post_path_stream(
+        &self,
+        ctx: &RequestContext,
+        api_path: &str,
+        query: &[(&str, &str)],
+        accept_override: Option<&'static str>,
+    ) -> Result<RawByteStream, ClientError> {
+        let uri = build_raw_path_query_uri(&self.inner.base_url, api_path, query)?;
+        let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
+        let deadline = Instant::now() + total_timeout;
+        let (status, headers, incoming) = self
+            .send_raw(
+                Method::POST,
+                uri,
+                None,
+                accept_override,
+                Bytes::new(),
+                ctx,
+                deadline,
+                total_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            let err_remaining = remaining_budget(deadline, total_timeout, "stream error body")?;
+            let err_bytes = tokio::time::timeout(
+                err_remaining,
+                read_body_bounded_decoded(incoming, &headers, self.inner.max_response_bytes),
+            )
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout("timed out reading stream error response body")
+            })??;
+            return Err(decode_error_response(status, &headers, &err_bytes));
+        }
+        Ok(RawByteStream {
+            incoming,
+            headers,
+            idle_timeout: self
+                .inner
+                .timeouts
+                .watch_idle_timeout
+                .unwrap_or(self.inner.timeouts.request_timeout),
+        })
     }
 
     /// Issues a conditional HTTP `GET` against a validated server path,
@@ -1145,7 +1238,6 @@ impl RkClient for RemoteClient {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 mod tests {
-    use http_body_util::BodyExt as _;
     use rk_client_api::{GroupVersionResource, PatchType, TraceContext};
 
     use super::*;

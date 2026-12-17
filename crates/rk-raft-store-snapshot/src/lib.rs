@@ -168,7 +168,7 @@ pub use crate::save::{
     CHECKPOINT_DIR_NAME, CHECKPOINT_SUBDIR, CaptureMeta, DataDirOptions, HA_SUBDIR,
     LEGACY_CHECKPOINT_SUBDIR, LEGACY_WAL_SUBDIR, STORE_SUBDIR, SaveOptions, SaveReport,
     WAL_DIR_NAME, WAL_SUBDIR, infer_wal_geometry, save_checkpoint_only, save_data_dir, save_live,
-    save_mvcc_snapshot, write_archive,
+    save_mvcc_snapshot, save_verified_stream, write_archive, write_mvcc_snapshot,
 };
 /// Re-exported so CLI callers configure a cold save without depending on `rk-wal`.
 pub use rk_wal::{SyncChoice, SyncMode};
