@@ -172,6 +172,9 @@ pub struct VolData {
         skip_serializing_if = "Option::is_none"
     )]
     pub stage_generation: Option<StageGeneration>,
+    /// Raw block (`volumeMode: Block`) stage / publication journal.
+    #[serde(rename = "rkBlock", default, skip_serializing_if = "is_false")]
+    pub block: bool,
 }
 
 /// The current `vol_data.json` format (`rkFormat`), stamped by every write;

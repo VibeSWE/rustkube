@@ -29,6 +29,8 @@ enum RootKind {
     /// A plain directory created by an external CSI driver whose
     /// `NodePublishVolume` does not mount a filesystem (e.g. CSI mock driver).
     Directory,
+    /// A raw block device node (`volumeMode: Block`) published at the path.
+    Block,
 }
 
 /// What a target / staging path opened to when its last setup completed.
@@ -107,10 +109,48 @@ pub(crate) fn open_path(path: &Path) -> io::Result<OwnedFd> {
     rfs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).map_err(io::Error::from)
 }
 
+/// Whether `path` itself is a block device node (`O_PATH | O_NOFOLLOW`,
+/// never following a symlink).
+pub(crate) fn is_block_path(path: &Path) -> bool {
+    let Ok(fd) = rfs::open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    rfs::fstat(fd.as_fd())
+        .is_ok_and(|st| rfs::FileType::from_raw_mode(st.st_mode) == rfs::FileType::BlockDevice)
+}
+
+/// Opens `path` `O_PATH | O_NOFOLLOW` and requires the exact inode to be a
+/// block device node (no symlink follow, no directory, no regular file).
+fn open_block(path: &Path) -> io::Result<OwnedFd> {
+    let fd = rfs::open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let st = rfs::fstat(fd.as_fd()).map_err(io::Error::from)?;
+    if rfs::FileType::from_raw_mode(st.st_mode) != rfs::FileType::BlockDevice {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a block device node",
+        ));
+    }
+    Ok(fd)
+}
+
 impl Root {
     /// Whether the root is the driver's symlink (no mount point of its own).
     pub(crate) const fn is_link(&self) -> bool {
         matches!(self.kind, RootKind::Link(_))
+    }
+
+    /// Whether the root is a raw block device node.
+    pub(crate) const fn is_block(&self) -> bool {
+        matches!(self.kind, RootKind::Block)
     }
 
     /// Whether observing this root requires `path` to appear as a mount point.
@@ -121,7 +161,7 @@ impl Root {
     fn link(&self) -> Option<&Path> {
         match &self.kind {
             RootKind::Link(p) => Some(p.as_path()),
-            RootKind::Mount | RootKind::Directory => None,
+            RootKind::Mount | RootKind::Directory | RootKind::Block => None,
         }
     }
 
@@ -134,6 +174,41 @@ impl Root {
             mnt_id: self.mnt_id,
         }
     }
+}
+
+/// Records a raw block device root at `path` (non-directory `O_PATH |
+/// O_NOFOLLOW`, requiring `S_ISBLK`; rejects dirs, symlinks, regular files).
+///
+/// # Errors
+/// The open, type or metadata failure.
+pub(crate) fn capture_block(path: &Path) -> io::Result<Root> {
+    let fd = open_block(path)?;
+    let (dev, ino, mnt_id) = identity(fd.as_fd())?;
+    Ok(Root {
+        dev,
+        ino,
+        mnt_id,
+        kind: RootKind::Block,
+    })
+}
+
+/// Records a raw block publication root right after `NodePublishVolume`,
+/// returning the `O_PATH | O_NOFOLLOW` descriptor verified.
+///
+/// # Errors
+/// Why `path` is not a verifiable block device publication.
+pub(crate) fn capture_publication_block(path: &Path) -> Result<(Root, OwnedFd), String> {
+    let fd = open_block(path).map_err(|e| format!("open raw block target: {e}"))?;
+    let (dev, ino, mnt_id) = identity(fd.as_fd()).map_err(|e| format!("statx: {e}"))?;
+    Ok((
+        Root {
+            dev,
+            ino,
+            mnt_id,
+            kind: RootKind::Block,
+        },
+        fd,
+    ))
 }
 
 /// Records the root `path` opens to now (right after a successful setup).
@@ -267,6 +342,26 @@ pub(crate) fn pin(
             Ok(None) => return Err(Observed::Lost("no longer the driver's symlink".to_owned())),
             Err(e) => return Err(classify("readlink", e)),
         }
+    }
+    if expected.is_block() {
+        let fd = open_block(path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Observed::Lost("nothing is there".to_owned())
+            } else if e.kind() == io::ErrorKind::InvalidInput {
+                Observed::Lost("not a block device node".to_owned())
+            } else {
+                Observed::Unknown(format!("open: {e}"))
+            }
+        })?;
+        let (dev, ino, mnt_id) =
+            identity(fd.as_fd()).map_err(|e| Observed::Unknown(format!("statx: {e}")))?;
+        return if (dev, ino, mnt_id) == (expected.dev, expected.ino, expected.mnt_id) {
+            Ok(fd)
+        } else {
+            Err(Observed::Lost(
+                "another block device or mount is there now".to_owned(),
+            ))
+        };
     }
     let fd = open_dir(path, expected.is_link()).map_err(|e| classify("open", e))?;
     let (dev, ino, mnt_id) =
@@ -438,5 +533,53 @@ mod tests {
         let linked = crate::mountinfo::MountTable::default().with_link_points([target.clone()]);
         assert!(linked.is_mount_point(&target), "membership kept");
         assert_eq!(linked.mount_id_at(&target), None, "a link point certified");
+    }
+    #[test]
+    fn a_block_root_requires_s_isblk_and_pins_identity() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"x").expect("file");
+        assert!(capture_block(&dir).is_err());
+        assert!(capture_block(&file).is_err());
+        assert!(capture_publication_block(&file).is_err());
+        let Some(dev) = [
+            "/dev/zram0",
+            "/dev/dm-0",
+            "/dev/nvme0n1",
+            "/dev/sda",
+            "/dev/vda",
+        ]
+        .into_iter()
+        .find(|p| open_block(Path::new(p)).is_ok()) else {
+            return;
+        };
+        let dir_root = capture_block(Path::new(dev)).expect("block device root");
+        assert!(dir_root.is_block() && !dir_root.is_link());
+        assert_eq!(
+            observe(Path::new(dev), Some(&dir_root), Ok(false)),
+            Observed::Intact
+        );
+        let (pub_root, fd) = capture_publication_block(Path::new(dev)).expect("block publication");
+        assert_eq!(pub_root, dir_root);
+        assert!(is_block_path(Path::new(dev)));
+        let pinned = pin(Path::new(dev), Some(&dir_root), Ok(false)).expect("pin block");
+        assert_eq!(
+            identity(pinned.as_fd()).expect("identity"),
+            identity(fd.as_fd()).expect("identity")
+        );
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(dev, &link).expect("symlink");
+        assert!(capture_block(&link).is_err(), "symlink is never followed");
+        assert!(capture_publication_block(&link).is_err());
+        assert!(matches!(
+            observe(&file, Some(&dir_root), Ok(true)),
+            Observed::Lost(_)
+        ));
+        assert!(matches!(
+            observe(&dir, Some(&dir_root), Ok(true)),
+            Observed::Lost(_)
+        ));
     }
 }

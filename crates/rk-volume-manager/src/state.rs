@@ -407,6 +407,8 @@ pub struct ActualVolume {
     pub plugin: VolumePlugin,
     /// CSI identity (CSI volumes only).
     pub csi: Option<CsiIdentity>,
+    /// Raw block (`volumeMode: Block`) CSI volume.
+    pub(crate) block: bool,
     /// Global stage state.
     pub global: GlobalMountState,
     /// Cached `STAGE_UNSTAGE_VOLUME` (`None` until known; reconstruction
@@ -516,6 +518,7 @@ impl ActualVolume {
         Self {
             plugin,
             csi,
+            block: false,
             global: GlobalMountState::NotStaged,
             stage_required: None,
             mount_group: None,

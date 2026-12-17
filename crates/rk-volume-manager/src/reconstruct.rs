@@ -235,7 +235,7 @@ fn conflicting_pod_record(j: &VolData, pod: &PodUid, name: &str, ephemeral: bool
 }
 
 fn capture_root(path: &Path, report: &mut ReconstructionReport) -> Option<crate::observe::Root> {
-    crate::observe::capture(path)
+    crate::csi_block::capture_any(path)
         .map_err(|e| {
             report
                 .errors
@@ -424,7 +424,8 @@ impl Ctx<'_> {
 
     fn scan_global(&mut self, driver: &str, hash: &str, dir: PathBuf) {
         let staging = dir.join(CSI_GLOBAL_MOUNT_DIR);
-        let mounted = self.mounts.is_mount_point(&staging);
+        let mounted =
+            self.mounts.is_mount_point(&staging) || crate::observe::is_block_path(&staging);
         let loaded = match VolData::load_for_reconstruct(&dir) {
             Ok(Ok(j)) => j,
             Ok(Err(corrupt)) => return self.report.errors.push(corrupt),
@@ -517,6 +518,7 @@ impl Ctx<'_> {
         } else {
             self.report.uncertain_stages += 1;
         }
+        let block = j.block;
         let v = self.asw.entry(
             &key,
             VolumePlugin::Csi,
@@ -526,6 +528,7 @@ impl Ctx<'_> {
                 ephemeral: false,
             }),
         );
+        v.block = block;
         v.global = global;
         v.stage_required = Some(true);
         v.reconstructed = true;
@@ -581,6 +584,7 @@ impl Ctx<'_> {
                 ephemeral: false,
             }),
         );
+        v.block = j.block;
         v.global = if mounted {
             GlobalMountState::Staged
         } else {
@@ -620,6 +624,7 @@ impl Ctx<'_> {
                 ephemeral: j.volume_lifecycle_mode == "Ephemeral",
             }),
         );
+        v.block = j.block;
         if v.global == GlobalMountState::NotStaged && !j.staging_path.is_empty() {
             v.global = GlobalMountState::Staging;
             v.stage_required = Some(true);
@@ -742,7 +747,7 @@ impl Ctx<'_> {
     fn scan_pod_csi(&mut self, pod: &PodUid, name: &str) {
         let dir = self.paths.pod_volume_dir(pod, VolumePlugin::Csi, name);
         let target = self.paths.csi_publish_target(pod, name);
-        let mounted = self.mounts.is_mount_point(&target);
+        let mounted = self.mounts.is_mount_point(&target) || crate::observe::is_block_path(&target);
         // Any mount at the volume directory itself or anywhere beneath it
         // (not only at its `mount` target): without a readable journal such
         // a directory is an unattributed live mount, never an orphan.
@@ -872,6 +877,7 @@ impl Ctx<'_> {
                 ephemeral,
             }),
         );
+        v.block = j.block;
         if v.stage_required.is_none() {
             v.stage_required = Some(!j.staging_path.is_empty());
         }
