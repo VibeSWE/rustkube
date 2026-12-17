@@ -1,0 +1,129 @@
+---
+import { Icon } from '@astrojs/starlight/components'
+import Search from '@astrojs/starlight/components/Search.astro'
+import ThemeSelect from '@astrojs/starlight/components/ThemeSelect.astro'
+
+const base = import.meta.env.BASE_URL
+const section = Astro.url.pathname.slice(base.length).split('/')[0]
+const links = [
+  { path: 'docs/', label: 'Docs' },
+  { path: '', label: 'CI dashboard' },
+  { path: 'bench/', label: 'Benchmarks' },
+]
+---
+
+<div class="topbar">
+  <a class="brand" href={base + 'docs/'} translate="no">
+    <img src={base + 'favicon.svg'} width="28" height="28" alt="" />
+    RustKube
+  </a>
+  <nav aria-label="Project" class="print:hidden">
+    {links.map(({ path, label }) => (
+      <a href={base + path} aria-current={section === path.split('/')[0] ? 'location' : undefined}>
+        {label}
+      </a>
+    ))}
+  </nav>
+  <div class="controls print:hidden">
+    <Search />
+    <a id="repo-link" href="https://github.com/VibeSWE/rustkube" aria-label="RustKube on GitHub">
+      <Icon name="github" size="1.25rem" />
+    </a>
+    <ThemeSelect />
+  </div>
+</div>
+
+<script>
+  // Include the platform-specific shortcut shown on the search button in its name.
+  const trigger = document.querySelector<HTMLButtonElement>('site-search [data-open-modal]')
+  const shortcut = trigger?.querySelector('kbd')
+  if (trigger && shortcut) {
+    shortcut.before(' ')
+    shortcut.firstElementChild?.after(' ')
+    trigger.ariaLabel = trigger.textContent.trim()
+  }
+</script>
+
+<style>
+  .topbar, .brand, nav, .controls, a {
+    display: flex;
+    align-items: center;
+  }
+  .topbar {
+    height: 100%;
+    gap: clamp(1rem, 3vw, 3.5rem);
+    font-size: var(--text-base);
+  }
+  a {
+    color: var(--text-secondary);
+    text-decoration: none;
+  }
+  a:hover, a[aria-current] {
+    color: var(--accent-text);
+  }
+  .brand {
+    gap: var(--sp-2);
+    color: var(--text-primary);
+    font-size: var(--text-lg);
+    font-weight: 700;
+    letter-spacing: -0.035em;
+  }
+  nav {
+    gap: clamp(1rem, 2vw, 2rem);
+    font-weight: 550;
+    height: var(--sl-nav-height);
+    white-space: nowrap;
+  }
+  nav a {
+    height: 100%;
+    padding-top: 2px;
+    border-bottom: 2px solid transparent;
+  }
+  nav a[aria-current] {
+    border-color: var(--accent-solid);
+  }
+  .controls {
+    margin-inline-start: auto;
+    gap: var(--sp-4);
+    min-width: 0;
+  }
+  #repo-link {
+    padding: var(--sp-2);
+    margin: calc(-1 * var(--sp-2));
+  }
+  @media (min-width: 50rem) {
+    .controls {
+      width: min(37vw, 30rem);
+    }
+    .controls :global([data-open-modal]) {
+      background: var(--bg-canvas);
+      height: 2.125rem;
+      border-color: var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+    .controls :global([data-open-modal]:hover) {
+      border-color: var(--border-strong);
+    }
+  }
+  @media (max-width: 49.999rem) {
+    .topbar {
+      height: 3rem;
+    }
+    nav {
+      position: absolute;
+      inset: auto 0 0;
+      height: 2.5rem;
+      justify-content: center;
+      gap: clamp(1rem, 6vw, 2.5rem);
+      font-size: var(--text-sm);
+    }
+    :global([data-has-sidebar]) .controls :global(starlight-theme-select) {
+      display: none;
+    }
+  }
+  @media (max-width: 22rem) {
+    .topbar, .controls {
+      gap: var(--sp-2);
+    }
+  }
+</style>

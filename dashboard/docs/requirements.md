@@ -1,4 +1,7 @@
-# Requirements
+---
+title: Requirements
+description: Check Linux, cgroup, network port, CNI and build requirements for RustKube.
+---
 
 Use a dedicated Linux host for a real node. You can also try the API as a regular user with the fake runtime.
 
@@ -22,13 +25,13 @@ Optional:
 
 ## Ports
 
-| Service | Default | Override |
-|---|---|---|
-| HTTPS API with a real runtime | `0.0.0.0:6443` | `--bind-addr` |
-| HTTPS API with a fake runtime or control plane only | `127.0.0.1:6443` | `--bind-addr` |
-| Dedicated HTTPS metrics | `127.0.0.1:10260` | `--metrics-bind-addr` or `--no-metrics` |
-| Kubelet streaming endpoint | Ephemeral port on the node IP | `--kubelet-port` |
-| HA peer transport | This voter's entry in `--initial-cluster` | `--raft-bind-addr` |
+| Service and flags | Default listener |
+|---|---|
+| HTTPS API (real runtime)<br>`--bind-addr` | `0.0.0.0:6443` |
+| HTTPS API (fake runtime or control plane only)<br>`--bind-addr` | `127.0.0.1:6443` |
+| Dedicated HTTPS metrics<br>`--metrics-bind-addr` or `--no-metrics` | `127.0.0.1:10260` |
+| Kubelet streaming endpoint<br>`--kubelet-port` | Ephemeral port on the node IP |
+| HA peer transport<br>`--raft-bind-addr` | This voter's entry in `--initial-cluster` |
 
 Check port availability and network exposure before startup. Set `--advertise-host` to the address clients should use in the generated kubeconfig. Disabling the dedicated metrics listener leaves the authorized API `/metrics` route available.
 

@@ -1,4 +1,7 @@
-# Operations and upgrades
+---
+title: Operations and upgrades
+description: Check cluster health, troubleshoot requests, measure performance and upgrade a single node or HA cluster.
+---
 
 Run these checks with the admin kubeconfig for the intended cluster. Confirm the API address before changing anything.
 
@@ -45,16 +48,44 @@ The request SLI excludes dry runs, admission webhook time and API Priority and F
 * **Storage.** `apiserver_resource_objects` counts live keys for built-in resources. `apiserver_resource_size_estimate_bytes` estimates their stored value bytes from up to 32 samples per storage prefix. For 32 or fewer values it is exact. Keys, history, indexes and WAL space are excluded. Use disk usage to size the data volume.
 * **Scheduling.** `scheduler_scheduling_algorithm_duration_seconds` times node selection. `scheduler_framework_extension_point_duration_seconds` measures the Bind call. `scheduler_pod_scheduling_sli_duration_seconds` spans the first enqueue through confirmed binding, including retry backoff. Compare its `attempts="1"` series with higher counts. The last bucket groups 15 or more attempts under `15+`.
 
-### Troubleshooting
+## Troubleshooting
 
-| Symptom | First check | Next action |
-|---|---|---|
-| Connection refused | Compare the kubeconfig server with `--bind-addr` and the startup log | Use the generated `admin.kubeconfig` for this data directory. Check `--advertise-host` for remote clients. |
-| Startup stops before Ready | Read the reported `code`, `cause` and `fix` | Reproduce with `--error-format json`. Check ports, directory ownership, free disk space and CNI installation. |
-| Liveness succeeds but readiness returns 503 | Read `/readyz?verbose` and server logs | On HA inspect `kubectl get --raw=/raft/status` on each voter. Wait for leader election and replication to catch up before restarting another voter. During a mixed-version upgrade across an RBAC migration bump, `[+]raft-ha ok` with `waiting for leader (node <id>) to apply pending RBAC migrations` is expected until an upgraded voter leads (see [Maintain HA quorum](#maintain-ha-quorum)). |
-| Metrics returns 403 | Run `kubectl auth can-i get /metrics` | Use a client authorized to read the non-resource path. |
-| Pod remains Pending | Run `kubectl describe pod NAME -n NS` | Inspect scheduling events, node capacity and pending volume claims. |
-| A snapshot operation exits 4 | Read the refusal and check the data and destination paths | Stop the correct writer for a full save or use a fresh restore directory. See [Backup and recovery](../recovery/). |
+### Connection refused
+
+Compare the server in your kubeconfig with `--bind-addr` and the startup log.
+Use the generated `admin.kubeconfig` for this data directory. Check
+`--advertise-host` for remote clients.
+
+### Startup stops before Ready
+
+Read the reported `code`, `cause` and `fix`. Reproduce with `--error-format json`.
+Check ports, directory ownership, free disk space and the CNI installation.
+
+### Liveness succeeds but readiness returns 503
+
+Check `/readyz?verbose` and the server logs. On HA, inspect
+`kubectl get --raw=/raft/status` on each voter. Wait for leader election and
+replication to catch up before restarting another voter.
+
+During a mixed-version upgrade across an RBAC migration bump, `[+]raft-ha ok`
+with `waiting for leader (node <id>) to apply pending RBAC migrations` is
+expected until an upgraded voter leads. See [Maintain HA quorum](#maintain-ha-quorum).
+
+### Metrics returns 403
+
+Run `kubectl auth can-i get /metrics`. Use a client authorized to read the
+non-resource path.
+
+### Pod remains Pending
+
+Run `kubectl describe pod NAME -n NS`. Inspect scheduling events, node capacity
+and pending volume claims.
+
+### A snapshot operation exits 4
+
+Read the refusal and check the data and destination paths. Stop the correct
+writer for a full save or use a fresh restore directory.
+See [Snapshot exit codes](../recovery/#snapshot-exit-codes).
 
 ## Reproduce a performance result
 

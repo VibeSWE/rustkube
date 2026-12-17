@@ -1,19 +1,16 @@
-# Dashboard: publish a static status page to GitHub Pages.
-#
-# tools/dashboard/collect.py snapshots the latest runs of every tracked
-# workflow (authenticated with GITHUB_TOKEN, so no browser rate limits) and
-# the conformance-status branch's status.json; dashboard/index.html renders it.
-# tools/dashboard/render_docs.py turns dashboard/docs/*.md into static HTML
-# before the artifact is uploaded (GitHub Pages does not render Markdown).
-#
-# Triggers: when a tracked workflow completes (workflow_run), every 30 min as a
-# fallback, on dashboard changes, or manually.
-#
-# One-time repository setting: Settings -> Pages -> Build and deployment ->
-# Source: GitHub Actions.
+# Astro publishes one Pages artifact containing the CI dashboard, Starlight docs
+# and the latest Cargo vs Forge report. Pull requests build without live data.
+# Repository Settings -> Pages -> Build and deployment -> Source: GitHub Actions.
 name: Dashboard
 
 on:
+  pull_request:
+    branches: [main, t3/wave5-batch]
+    paths:
+      - "dashboard/**"
+      - "console/src/styles/tokens.css"
+      - "tools/dashboard/**"
+      - ".github/workflows/dashboard.yml"
   workflow_run:
     workflows:
       - CI
@@ -36,53 +33,82 @@ on:
     branches: [main]
     paths:
       - "dashboard/**"
+      - "console/src/styles/tokens.css"
       - "tools/dashboard/**"
       - ".github/workflows/dashboard.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
   actions: read
 
 concurrency:
-  group: github-pages
-  cancel-in-progress: false
+  group: github-pages-${{ github.event.pull_request.number || 'deploy' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  deploy:
-    name: Collect and deploy
+  build:
+    name: Build and check Pages
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install locked dependencies
+        working-directory: dashboard
+        run: bun install --frozen-lockfile
+
+      - name: Check guide sources and collectors
+        run: python3 -m unittest discover -s tools/dashboard
+
+      - name: Collect latest runs and benchmark report
+        if: github.event_name != 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/dashboard/collect.py --repo "$GITHUB_REPOSITORY"
+          python3 tools/dashboard/fetch_bench_report.py --repo "$GITHUB_REPOSITORY"
+          test -s dashboard/public/data.json
+          test -s dashboard/public/bench/meta.json
+
+      - name: Check, build and test the site
+        working-directory: dashboard
+        run: |
+          bun run check
+          bun run build
+          bun test
+
+      - name: Upload Pages site
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dashboard/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Collect latest runs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 tools/dashboard/collect.py --repo "$GITHUB_REPOSITORY" --out dashboard/data.json
-
-      - name: Publish latest Cargo vs Forge benchmark report
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 tools/dashboard/fetch_bench_report.py --repo "$GITHUB_REPOSITORY" --out-dir dashboard/bench
-
-      - name: Render docs
-        run: python3 tools/dashboard/render_docs.py --root dashboard/docs
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload dashboard
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: dashboard
-
-      - name: Deploy to GitHub Pages
-        id: deployment
+      - uses: actions/configure-pages@v5
+      - id: deployment
         uses: actions/deploy-pages@v4

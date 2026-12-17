@@ -2,7 +2,7 @@
 
 // Static dashboard: data.json is baked by tools/dashboard/collect.py in the
 // Pages deployment, so this page never calls the GitHub API itself.
-const DATA_URL = "data.json";
+const DATA_URL = import.meta.env.BASE_URL + "data.json";
 const REFRESH_MS = 5 * 60 * 1000;
 
 const STATUS = {
@@ -20,6 +20,8 @@ const STATUS = {
   waiting: ["run", "Waiting"],
   requested: ["run", "Requested"],
   pending: ["run", "Pending"],
+  incomplete: ["warn", "Incomplete"],
+  stopped: ["warn", "Stopped"],
 };
 
 function el(tag, props, ...children) {
@@ -42,6 +44,7 @@ function el(tag, props, ...children) {
 
 function statusOf(run) {
   if (!run) return ["neutral", "No runs"];
+  if (run.status === "complete") return [run.pass === run.total ? "pass" : "warn", "Complete"];
   const key = run.status === "completed" ? run.conclusion || "neutral" : run.status || "queued";
   return STATUS[key] || ["neutral", key];
 }
@@ -83,7 +86,7 @@ function shortSha(sha) {
 }
 
 function runTitle(run) {
-  const [tone, label] = statusOf(run);
+  const [, label] = statusOf(run);
   const when = parseDate(run.created_at);
   return `#${run.run_number} ${label}${when ? ` · ${when.toISOString().slice(0, 16).replace("T", " ")} UTC` : ""}`;
 }
@@ -99,9 +102,10 @@ function workflowCard(w) {
     meta.append(
       el("a", { href: latest.html_url, text: `#${latest.run_number}` }),
       ` · ${latest.head_branch || "?"} @ ${shortSha(latest.head_sha)} · ${relative(latest.created_at)} · ${duration(latest)}`,
-      w.file === "bench-cargo-vs-forge.yml" ? " · " : null,
-      w.file === "bench-cargo-vs-forge.yml" ? el("a", { href: "bench/", text: "HTML report" }) : null,
     );
+    if (w.file === "bench-cargo-vs-forge.yml") {
+      meta.append(" · ", el("a", { href: "bench/", text: "HTML report" }));
+    }
   } else if (w.error) {
     meta.textContent = w.error;
   } else {
@@ -115,7 +119,7 @@ function workflowCard(w) {
       class: `dot ${tone}`,
       href: run.html_url,
       title: runTitle(run),
-      "aria-label": runTitle(run),
+      "aria-label": `${w.name} ${runTitle(run)}`,
     }));
   }
   return el("article", { class: "panel card" }, head, meta, history);
@@ -139,6 +143,9 @@ function conformancePanel(c) {
     return;
   }
   const counts = shown.counts || {};
+  const runLabel = c.last_complete ? "Last complete run" : "Latest run";
+  const newerRun = c.last_complete && c.latest && c.latest.status !== "complete";
+  const when = newerRun ? shown.date : relative(c.updated || shown.date);
   const countNodes = Object.entries(counts)
     .filter(([, n]) => n)
     .map(([name, n]) => el("span", {}, `${name} `, el("b", { text: String(n) })));
@@ -148,19 +155,29 @@ function conformancePanel(c) {
     el("div", { class: "score" },
       el("span", { class: "big", text: String(shown.pass ?? "?") }),
       el("span", { class: "of", text: `of ${shown.total ?? "?"} specs passed` }),
-      pill(c.latest),
+      pill(shown),
     ),
     el("div", { class: "counts" }, ...countNodes),
     el("p", { class: "meta" },
-      `${c.last_complete ? "Last complete" : "Latest"} run · commit ${shortSha(shown.sha)} · ${relative(c.updated || (shown.date ? `${shown.date}T00:00:00Z` : null))}` +
-        (c.latest && c.latest.regressions ? ` · ${c.latest.regressions} regression(s) in the latest run` : ""),
-      shown.run_url ? el("a", { href: shown.run_url, text: " · run" }) : null,
+      shown.run_url ? el("a", { href: shown.run_url, text: runLabel }) : runLabel,
+      ` · commit ${shortSha(shown.sha)} · ${when}`,
+      shown.regressions ? ` · ${shown.regressions} regression(s)` : null,
     ),
   );
+  if (newerRun) {
+    section.append(el("p", { class: "meta" },
+      c.latest.run_url ? el("a", { href: c.latest.run_url, text: "Latest run" }) : "Latest run",
+      ` · commit ${shortSha(c.latest.sha)} · ${relative(c.updated)} · `,
+      pill(c.latest),
+    ));
+  }
 }
 
 function showError(message) {
   const box = document.getElementById("error");
+  if (!document.getElementById("workflows").childElementCount) {
+    document.getElementById("subtitle").textContent = "No workflow snapshot available.";
+  }
   box.hidden = false;
   box.replaceChildren(el("strong", { text: "Cannot load dashboard data. " }), message);
 }
@@ -179,18 +196,25 @@ function render(data) {
   grid.replaceChildren(...(data.workflows || []).map(workflowCard));
 }
 
+const refresh = document.getElementById("refresh");
 async function load() {
+  if (refresh.disabled) return;
+  refresh.disabled = true;
   try {
     const resp = await fetch(`${DATA_URL}?t=${Date.now()}`, { cache: "no-store" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${DATA_URL}`);
     render(await resp.json());
   } catch (err) {
     showError(String(err && err.message ? err.message : err));
+  } finally {
+    refresh.disabled = false;
   }
 }
 
-document.getElementById("refresh").addEventListener("click", load);
-setInterval(() => {
-  if (document.visibilityState === "visible") load();
-}, REFRESH_MS);
-load();
+if (refresh) {
+  refresh.addEventListener("click", load);
+  setInterval(() => {
+    if (document.visibilityState === "visible") load();
+  }, REFRESH_MS);
+  load();
+}

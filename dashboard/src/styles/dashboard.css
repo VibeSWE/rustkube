@@ -1,0 +1,142 @@
+/* Dashboard cards are populated from the deploy-time snapshot by dashboard.js. */
+html:has(.dashboard) {
+  --sl-color-bg: var(--bg-canvas);
+}
+main:has(.dashboard) {
+  --sl-content-width: 84rem;
+}
+.dashboard {
+  font-size: var(--text-base);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.dashboard-tools, .card-head, .score, .counts, .history, .pill, #refresh {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.dashboard-tools, .card-head {
+  justify-content: space-between;
+}
+.dashboard-tools, .dashboard .meta, .dashboard .empty, .counts {
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+#refresh {
+  flex: none;
+  white-space: nowrap;
+  padding: 0.4rem 0.75rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font: inherit;
+  font-weight: 550;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+#refresh:hover { background: var(--bg-hover); }
+#refresh:disabled { opacity: 0.7; cursor: progress; }
+.dashboard .panel {
+  background: var(--bg-surface);
+  padding: var(--sp-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+}
+.dashboard .error {
+  color: var(--status-err-text);
+  border-color: var(--status-err-border);
+  margin-top: var(--sp-4);
+}
+#workflows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: var(--sp-3);
+  margin-block: var(--sp-4);
+}
+.dashboard .card {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.dashboard h2 {
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  font-weight: 620;
+  letter-spacing: -0.015em;
+}
+.dashboard a { color: var(--accent-text); }
+.dashboard > .meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-4);
+}
+.pill {
+  display: inline-flex;
+  flex: none;
+  gap: 0.4rem;
+  padding: 0.15rem 0.55rem;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+  color: var(--tone);
+  background: var(--tint);
+}
+.pill::before {
+  content: '';
+  width: 0.45rem;
+  height: 0.45rem;
+  background: currentColor;
+  border-radius: 50%;
+}
+.dashboard .pass { --tone: var(--status-ok-text); --tint: var(--status-ok-bg); --dot: var(--status-ok-solid); }
+.dashboard .fail { --tone: var(--status-err-text); --tint: var(--status-err-bg); --dot: var(--status-err-solid); }
+.dashboard .run { --tone: var(--status-info-text); --tint: var(--status-info-bg); --dot: var(--status-info-solid); }
+.dashboard .warn { --tone: var(--status-warn-text); --tint: var(--status-warn-bg); --dot: var(--status-warn-solid); }
+.dashboard .neutral { --tone: var(--status-neutral-text); --tint: var(--status-neutral-bg); --dot: var(--status-neutral-border); }
+.history {
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: var(--sp-1);
+  gap: 0;
+}
+.history .dot {
+  flex: 0 0 1.5rem;
+  padding: 0.25rem 0.125rem;
+}
+@container (width < 18rem) {
+  .history {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+  }
+}
+.dot::before {
+  content: '';
+  display: block;
+  height: 1rem;
+  border-radius: 3px;
+  background: var(--dot);
+}
+.dot:hover::before {
+  outline: 1px solid var(--text-primary);
+  outline-offset: 1px;
+}
+#conformance {
+  margin-top: var(--sp-3);
+}
+.score, .counts {
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+}
+.score .big {
+  font-weight: 700;
+  color: var(--text-primary);
+  font-size: 2.125rem;
+  letter-spacing: -0.03em;
+}
+.score .of { font-size: var(--text-md); }
+.counts b { color: var(--text-primary); }
+.conformance .meta { margin-top: var(--sp-2); }

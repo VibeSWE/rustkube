@@ -36,11 +36,9 @@ secrets/
 __pycache__/
 *.py[cod]
 
-# Generated dashboard data (baked at Pages deploy time)
-dashboard/data.json
-
-# Rendered docs HTML (built from dashboard/docs/*.md at Pages deploy time)
-/dashboard/docs/**/index.html
-
-# Published Cargo vs Forge benchmark HTML report (fetched at Pages deploy time)
-/dashboard/bench/
+# GitHub Pages dependencies, builds and generated report inputs
+/dashboard/node_modules/
+/dashboard/.astro/
+/dashboard/dist/
+/dashboard/public/data.json
+/dashboard/public/bench/
