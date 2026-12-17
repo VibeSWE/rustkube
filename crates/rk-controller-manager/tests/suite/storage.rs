@@ -22,9 +22,9 @@ use rk_controller_runtime::{ManualRuntimeClock, RuntimeClock};
 use rk_informer::ShutdownController;
 use rk_scheduler::{Scheduler, SchedulerOptions, VolumeBindingOptions};
 use rk_volume_binding::{
-    ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, ANN_STORAGE_PROVISIONER,
-    PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER, TAINT_OUT_OF_SERVICE,
-    csi_unique_volume_name, has_annotation, volume_attachment_name,
+    ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER, ANN_PRE_RESIZE_CAPACITY, ANN_SELECTED_NODE,
+    ANN_STORAGE_PROVISIONER, PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER,
+    TAINT_OUT_OF_SERVICE, csi_unique_volume_name, has_annotation, volume_attachment_name,
 };
 
 use super::fake::{CreateFault, DeleteFault, FAKE_NODE, FakeServer};
@@ -1296,6 +1296,59 @@ async fn binder_resolves_uncached_classes_live_and_keeps_bound_claim_status() {
         },
     )
     .await;
+    stop(h).await;
+}
+
+/// Offline volume expansion after PVC deletion/rebind: binding a new PVC to
+/// a retained, already-grown PV initializes `status.capacity` from
+/// `volume.alpha.kubernetes.io/pre-resize-capacity` when present and valid,
+/// and falls back to `spec.capacity` when absent or unparseable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebound_pv_initializes_claim_capacity_from_pre_resize_annotation() {
+    let server = FakeServer::new();
+    make_ns(&server, "rebind").await;
+    // Dedicated classes so each claim deterministically matches its PV.
+    for name in ["valid", "invalid", "plain"] {
+        server.create_now(class(name, "Immediate", "kubernetes.io/no-provisioner"));
+        let mut volume = pv(&format!("pv-{name}"), "6Gi", name, None);
+        match name {
+            "valid" => {
+                volume.metadata.annotations = Some(BTreeMap::from([(
+                    ANN_PRE_RESIZE_CAPACITY.to_owned(),
+                    "1Gi".to_owned(),
+                )]));
+            }
+            "invalid" => {
+                volume.metadata.annotations = Some(BTreeMap::from([(
+                    ANN_PRE_RESIZE_CAPACITY.to_owned(),
+                    "not-a-quantity".to_owned(),
+                )]));
+            }
+            _ => {}
+        }
+        server.create_now(volume);
+        server.create_now(pvc("rebind", name, "6Gi", name));
+    }
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    eventually(&server, "rebind", "all claims bound", || {
+        ["valid", "invalid", "plain"].iter().all(|name| {
+            pvc_of(&server, "rebind", name)
+                .is_some_and(|c| c.status.phase == "Bound" && !c.spec.volume_name.is_empty())
+        })
+    })
+    .await;
+    let capacity = |name: &str| {
+        pvc_of(&server, "rebind", name)
+            .and_then(|c| c.status.capacity)
+            .and_then(|m| m.get("storage").cloned())
+    };
+    assert_eq!(capacity("valid"), Some(q("1Gi")));
+    assert_eq!(capacity("invalid"), Some(q("6Gi")));
+    assert_eq!(capacity("plain"), Some(q("6Gi")));
     stop(h).await;
 }
 

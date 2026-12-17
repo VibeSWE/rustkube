@@ -38,6 +38,8 @@ use std::cmp::Ordering;
 use rk_api_core::PersistentVolumeClaimCondition;
 use rk_csi_local::proto::{ControllerExpandVolumeRequest, ControllerExpandVolumeResponse};
 use rk_csi_node::Code;
+pub use rk_volume_binding::ANN_PRE_RESIZE_CAPACITY;
+use rk_volume_binding::{remove_annotation, set_annotation};
 
 use super::{
     BTreeMap, CapacityRange, ClientError, DRIVER_NAME, Format, GetOptions, Kube, NamespaceScope,
@@ -144,26 +146,44 @@ pub fn decide_resize(
     })
 }
 
-/// Replaces every resize condition of `pvc` by `conds` (keeping the
-/// transition time of one whose type and status are unchanged).
+/// Upstream `MergeResizeConditionsOfPVC`: non-resize conditions are always
+/// kept; a resize condition named in `conds` replaces the old one (keeping
+/// its transition time when the status is unchanged); other resize
+/// conditions survive only with `keep_old`.
 fn set_resize_conditions(
     pvc: &mut PersistentVolumeClaim,
-    conds: Vec<PersistentVolumeClaimCondition>,
+    conds: &[PersistentVolumeClaimCondition],
+    keep_old: bool,
 ) {
     let old = std::mem::take(&mut pvc.status.conditions);
-    let (resize, mut kept): (Vec<_>, Vec<_>) = old
-        .into_iter()
-        .partition(|c| RESIZE_CONDITIONS.contains(&c.type_.as_str()));
-    for mut c in conds {
-        if let Some(prev) = resize
-            .iter()
-            .find(|p| p.type_ == c.type_ && p.status == c.status)
-        {
-            c.last_transition_time = prev.last_transition_time;
+    let mut used = vec![false; conds.len()];
+    let mut out = Vec::with_capacity(old.len() + conds.len());
+    for c in old {
+        if !RESIZE_CONDITIONS.contains(&c.type_.as_str()) {
+            out.push(c);
+            continue;
         }
-        kept.push(c);
+        if let Some((new, slot)) = conds
+            .iter()
+            .zip(used.iter_mut())
+            .find(|(n, _)| n.type_ == c.type_)
+        {
+            *slot = true;
+            let mut merged = new.clone();
+            if merged.status == c.status {
+                merged.last_transition_time = c.last_transition_time;
+            }
+            out.push(merged);
+        } else if keep_old {
+            out.push(c);
+        }
     }
-    pvc.status.conditions = kept;
+    for (new, used) in conds.iter().zip(used) {
+        if !used {
+            out.push(new.clone());
+        }
+    }
+    pvc.status.conditions = out;
 }
 
 fn condition(type_: &str, message: String, t: &Time) -> PersistentVolumeClaimCondition {
@@ -208,7 +228,11 @@ pub fn mark_in_progress(
         .get_or_insert_with(BTreeMap::new)
         .insert(STORAGE.to_owned(), plan.target.clone());
     set_resize_status(&mut next, Some(CONTROLLER_RESIZE_IN_PROGRESS));
-    set_resize_conditions(&mut next, vec![condition(COND_RESIZING, String::new(), t)]);
+    set_resize_conditions(
+        &mut next,
+        &[condition(COND_RESIZING, String::new(), t)],
+        false,
+    );
     next
 }
 
@@ -226,12 +250,13 @@ pub fn mark_finished(
         set_resize_status(&mut next, Some(NODE_RESIZE_PENDING));
         set_resize_conditions(
             &mut next,
-            vec![condition(
+            &[condition(
                 COND_FS_RESIZE_PENDING,
                 "Waiting for user to (re-)start a pod to finish file system resize of volume on node."
                     .to_owned(),
                 t,
             )],
+            true,
         );
     } else {
         next.status
@@ -239,7 +264,7 @@ pub fn mark_finished(
             .get_or_insert_with(BTreeMap::new)
             .insert(STORAGE.to_owned(), size.clone());
         set_resize_status(&mut next, None);
-        set_resize_conditions(&mut next, Vec::new());
+        set_resize_conditions(&mut next, &[], false);
     }
     next
 }
@@ -261,7 +286,7 @@ pub fn mark_failed(
     }
     set_resize_conditions(
         &mut next,
-        vec![condition(
+        &[condition(
             COND_CONTROLLER_RESIZE_ERROR,
             format!(
                 "resize volume {:?} by resizer {DRIVER_NAME:?} failed: {message}",
@@ -269,8 +294,96 @@ pub fn mark_failed(
             ),
             t,
         )],
+        false,
     );
     next
+}
+
+/// Whether no node filesystem resize remains due: the claim records at
+/// least both its request and the PV capacity.
+#[must_use]
+pub fn is_node_expand_complete(pvc: &PersistentVolumeClaim, pv: &PersistentVolume) -> bool {
+    let (Some(cap), Some(req), Some(pv_cap)) = (
+        storage_of(pvc.status.capacity.as_ref()),
+        storage_of(pvc.spec.resources.requests.as_ref()),
+        storage_of(pv.spec.capacity.as_ref()),
+    ) else {
+        return false;
+    };
+    cap.cmp(req) != Ordering::Less && cap.cmp(pv_cap) != Ordering::Less
+}
+
+/// The PV update for a resize: raises `spec.capacity.storage` to `size` as
+/// needed and, when `node_expansion_required`, records `old_size` in
+/// [`ANN_PRE_RESIZE_CAPACITY`] if the PV does not carry it yet (upstream
+/// external-resizer `updatePVCapacity`). `None` when nothing changes.
+#[must_use]
+pub fn pv_growth_update(
+    pv: &PersistentVolume,
+    size: &Quantity,
+    old_size: &Quantity,
+    node_expansion_required: bool,
+) -> Option<PersistentVolume> {
+    let pv_size = storage_of(pv.spec.capacity.as_ref());
+    let needs_grow = pv_size.is_none_or(|c| c.cmp(size) == Ordering::Less);
+    let needs_annotation =
+        node_expansion_required && annotation(&pv.metadata, ANN_PRE_RESIZE_CAPACITY).is_none();
+    if !needs_grow && !needs_annotation {
+        return None;
+    }
+    let mut next = pv.clone();
+    if needs_grow {
+        next.spec
+            .capacity
+            .get_or_insert_with(BTreeMap::new)
+            .insert(STORAGE.to_owned(), size.clone());
+    }
+    if needs_annotation {
+        set_annotation(
+            &mut next.metadata,
+            ANN_PRE_RESIZE_CAPACITY,
+            old_size.as_str(),
+        );
+    }
+    Some(next)
+}
+
+/// `pv` with [`ANN_PRE_RESIZE_CAPACITY`] removed (`None` when absent).
+#[must_use]
+pub fn without_pre_resize_capacity(pv: &PersistentVolume) -> Option<PersistentVolume> {
+    annotation(&pv.metadata, ANN_PRE_RESIZE_CAPACITY)?;
+    let mut next = pv.clone();
+    remove_annotation(&mut next.metadata, ANN_PRE_RESIZE_CAPACITY);
+    Some(next)
+}
+
+/// Whether the resizer must remove [`ANN_PRE_RESIZE_CAPACITY`] from the PV:
+/// this node's bound volume, the claim's node expansion complete, and the
+/// annotation still present (upstream csi-resizer `syncHandler`).
+#[must_use]
+pub fn pre_resize_cleanup_needed(
+    pvc: &PersistentVolumeClaim,
+    pv: &PersistentVolume,
+    node: &str,
+) -> bool {
+    if pvc.status.phase != "Bound" || pvc.spec.volume_name != pv.metadata.name {
+        return false;
+    }
+    let Some(csi) = pv.spec.persistent_volume_source.csi.as_deref() else {
+        return false;
+    };
+    if csi.driver != DRIVER_NAME || csi.volume_handle != pv.metadata.name {
+        return false;
+    }
+    let bound = pv.spec.claim_ref.as_deref().is_some_and(|r| {
+        r.uid == pvc.metadata.uid
+            && r.namespace == pvc.metadata.namespace
+            && r.name == pvc.metadata.name
+    });
+    if !bound || pv_node_ownership(pv, node) != NodeOwnership::ExclusiveLocal {
+        return false;
+    }
+    annotation(&pv.metadata, ANN_PRE_RESIZE_CAPACITY).is_some() && is_node_expand_complete(pvc, pv)
 }
 
 /// The `VolumeResizeSuccessful` message: says whether the new size is an
@@ -349,9 +462,13 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             format!("External resizer is resizing volume {}", pv.metadata.name),
         )
         .await;
+        let old_size = storage_of(live.status.capacity.as_ref())
+            .cloned()
+            .unwrap_or_default();
         let resp = self.expand_on_driver(&live, &pv, &plan).await?;
         let size = Quantity::new(resp.capacity_bytes.max(plan.bytes), Format::BinarySI);
-        self.grow_pv(&pv, &size).await?;
+        self.grow_pv(&pv, &size, &old_size, resp.node_expansion_required)
+            .await?;
         let finished = mark_finished(&live, &size, resp.node_expansion_required, &now());
         self.write_claim_status(finished).await.map_err(|e| {
             let what = format!("finish resize of PersistentVolumeClaim {ns}/{name}");
@@ -445,18 +562,18 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
     }
 
     /// Raises the PV's `spec.capacity` to `size` unless it already holds at
-    /// least that much.
-    async fn grow_pv(&self, pv: &PersistentVolume, size: &Quantity) -> Result<(), String> {
-        let pv_size = storage_of(pv.spec.capacity.as_ref());
-        if pv_size.is_some_and(|c| c.cmp(size) != Ordering::Less) {
+    /// least that much, and records `old_size` in
+    /// [`ANN_PRE_RESIZE_CAPACITY`] when `node_expansion_required`.
+    async fn grow_pv(
+        &self,
+        pv: &PersistentVolume,
+        size: &Quantity,
+        old_size: &Quantity,
+        node_expansion_required: bool,
+    ) -> Result<(), String> {
+        let Some(grown) = pv_growth_update(pv, size, old_size, node_expansion_required) else {
             return Ok(());
-        }
-        let mut grown = pv.clone();
-        grown
-            .spec
-            .capacity
-            .get_or_insert_with(BTreeMap::new)
-            .insert(STORAGE.to_owned(), size.clone());
+        };
         self.client
             .update_typed(&self.ctx, &Kube::new(grown), &UpdateOptions::default())
             .await
@@ -464,6 +581,43 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             .map_err(|e| {
                 client_msg(
                     &format!("update PersistentVolume {} capacity", pv.metadata.name),
+                    &e,
+                )
+            })
+    }
+
+    /// Removes [`ANN_PRE_RESIZE_CAPACITY`] from a bound PV once node
+    /// expansion is complete (upstream csi-resizer `syncHandler`).
+    pub(super) async fn cleanup_pre_resize(&mut self, pvc: &PersistentVolumeClaim, key: &str) {
+        match self.try_cleanup_pre_resize(pvc).await {
+            Ok(()) => self.retries.succeeded(key),
+            Err(msg) => {
+                self.warn(key, claim_ref(pvc), "VolumeResizeFailed", msg)
+                    .await;
+            }
+        }
+    }
+
+    async fn try_cleanup_pre_resize(&self, pvc: &PersistentVolumeClaim) -> Result<(), String> {
+        let Some((live, pv)) = self.load(pvc).await? else {
+            return Ok(());
+        };
+        if !pre_resize_cleanup_needed(&live, &pv, &self.node) {
+            return Ok(());
+        }
+        let Some(next) = without_pre_resize_capacity(&pv) else {
+            return Ok(());
+        };
+        self.client
+            .update_typed(&self.ctx, &Kube::new(next), &UpdateOptions::default())
+            .await
+            .map(drop)
+            .map_err(|e| {
+                client_msg(
+                    &format!(
+                        "remove {ANN_PRE_RESIZE_CAPACITY} from PersistentVolume {}",
+                        pv.metadata.name
+                    ),
                     &e,
                 )
             })
@@ -632,7 +786,19 @@ mod tests {
         let node = mark_finished(&marked, &q("2Gi"), true, &t);
         assert_eq!(resize_status(&node), Some(NODE_RESIZE_PENDING));
         assert_eq!(storage_of(node.status.capacity.as_ref()), Some(&q("1Gi")));
-        assert_eq!(node.status.conditions[0].type_, COND_FS_RESIZE_PENDING);
+        assert!(
+            node.status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == COND_FS_RESIZE_PENDING)
+        );
+        assert!(
+            node.status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == COND_RESIZING),
+            "upstream keeps existing resize conditions when marking node expansion pending"
+        );
         let failed = mark_failed(&marked, Code::OutOfRange, "pool full", &t);
         assert_eq!(resize_status(&failed), Some(CONTROLLER_RESIZE_INFEASIBLE));
         assert_eq!(
@@ -641,6 +807,71 @@ mod tests {
         );
         let retry = mark_failed(&marked, Code::Unavailable, "busy", &t);
         assert_eq!(resize_status(&retry), Some(CONTROLLER_RESIZE_IN_PROGRESS));
+
+        // Non-target conditions survive both completion branches.
+        let mut with_custom = c;
+        with_custom.status.conditions = vec![
+            condition(COND_RESIZING, String::new(), &t),
+            condition("Custom", "keep".to_owned(), &t),
+        ];
+        let finished = mark_finished(&with_custom, &q("2Gi"), false, &t);
+        assert_eq!(finished.status.conditions.len(), 1);
+        assert_eq!(finished.status.conditions[0].type_, "Custom");
+        let pending = mark_finished(&with_custom, &q("2Gi"), true, &t);
+        assert!(
+            pending
+                .status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "Custom")
+        );
+    }
+
+    #[test]
+    fn pre_resize_capacity_is_recorded_and_cleaned_up() {
+        let (c, pv) = pair("2Gi", "1Gi");
+        let grown = pv_growth_update(&pv, &q("2Gi"), &q("1Gi"), true).expect("grow");
+        assert_eq!(storage_of(grown.spec.capacity.as_ref()), Some(&q("2Gi")));
+        assert_eq!(
+            annotation(&grown.metadata, ANN_PRE_RESIZE_CAPACITY),
+            Some("1Gi")
+        );
+        // Existing pre-resize capacity is never overwritten.
+        let kept = pv_growth_update(&grown, &q("3Gi"), &q("2Gi"), true).expect("grow again");
+        assert_eq!(storage_of(kept.spec.capacity.as_ref()), Some(&q("3Gi")));
+        assert_eq!(
+            annotation(&kept.metadata, ANN_PRE_RESIZE_CAPACITY),
+            Some("1Gi")
+        );
+        // No annotation without a node step.
+        let inline = pv_growth_update(&pv, &q("2Gi"), &q("1Gi"), false).expect("grow");
+        assert_eq!(annotation(&inline.metadata, ANN_PRE_RESIZE_CAPACITY), None);
+        assert!(pv_growth_update(&pv, &q("1Gi"), &q("1Gi"), false).is_none());
+
+        let cleaned = without_pre_resize_capacity(&grown).expect("removed");
+        assert_eq!(annotation(&cleaned.metadata, ANN_PRE_RESIZE_CAPACITY), None);
+        assert!(without_pre_resize_capacity(&pv).is_none());
+
+        let mut complete = c;
+        complete.status.capacity = sized("2Gi");
+        complete.spec.resources.requests = sized("2Gi");
+        let mut complete_pv = grown;
+        complete_pv.spec.capacity = sized("2Gi");
+        assert!(is_node_expand_complete(&complete, &complete_pv));
+        assert!(pre_resize_cleanup_needed(&complete, &complete_pv, NODE));
+        assert!(!pre_resize_cleanup_needed(&complete, &complete_pv, "n2"));
+        let mut short = complete.clone();
+        short.status.capacity = sized("1Gi");
+        assert!(!is_node_expand_complete(&short, &complete_pv));
+        assert!(!pre_resize_cleanup_needed(&short, &complete_pv, NODE));
+        let mut no_ann = complete_pv.clone();
+        no_ann.metadata.annotations = None;
+        assert!(!pre_resize_cleanup_needed(&complete, &no_ann, NODE));
+        let mut wrong_uid = complete_pv;
+        if let Some(r) = wrong_uid.spec.claim_ref.as_mut() {
+            r.uid = "other-uid".to_owned();
+        }
+        assert!(!pre_resize_cleanup_needed(&complete, &wrong_uid, NODE));
     }
 
     #[test]

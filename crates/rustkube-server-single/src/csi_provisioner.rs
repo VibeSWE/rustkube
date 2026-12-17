@@ -1301,13 +1301,22 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             let Some(pv) = pv_by_name.get(pvc.spec.volume_name.as_str()) else {
                 continue;
             };
-            if resize::decide_resize(pvc, pv, &self.node).is_none() {
-                continue;
+            if resize::decide_resize(pvc, pv, &self.node).is_some() {
+                let key = format!("resize/{}/{}", pvc.metadata.namespace, pvc.metadata.name);
+                active_keys.insert(key.clone());
+                if self.retries.ready(&key) {
+                    Box::pin(self.resize(pvc, &key)).await;
+                }
             }
-            let key = format!("resize/{}/{}", pvc.metadata.namespace, pvc.metadata.name);
-            active_keys.insert(key.clone());
-            if self.retries.ready(&key) {
-                Box::pin(self.resize(pvc, &key)).await;
+            if resize::pre_resize_cleanup_needed(pvc, pv, &self.node) {
+                let key = format!(
+                    "resize-cleanup/{}/{}",
+                    pvc.metadata.namespace, pvc.metadata.name
+                );
+                active_keys.insert(key.clone());
+                if self.retries.ready(&key) {
+                    Box::pin(self.cleanup_pre_resize(pvc, &key)).await;
+                }
             }
         }
         for pv in pvs {

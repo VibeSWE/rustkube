@@ -24,6 +24,11 @@ pub const ANN_BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-clas
 pub const ANN_DEFAULT_STORAGE_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
 /// Beta twin of [`ANN_DEFAULT_STORAGE_CLASS`].
 pub const ANN_BETA_DEFAULT_STORAGE_CLASS: &str = "storageclass.beta.kubernetes.io/is-default-class";
+/// `volume.alpha.kubernetes.io/pre-resize-capacity`: status capacity of the
+/// PVC before an expansion that still requires a node filesystem resize
+/// (set by the external resizer, read when a PVC binds a retained PV, and
+/// removed once node expansion completes).
+pub const ANN_PRE_RESIZE_CAPACITY: &str = "volume.alpha.kubernetes.io/pre-resize-capacity";
 
 /// Built-in node-local CSI driver name.
 pub const LOCAL_CSI_DRIVER: &str = "local.csi.rustkube.io";

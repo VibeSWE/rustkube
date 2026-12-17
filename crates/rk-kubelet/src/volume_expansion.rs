@@ -1,9 +1,11 @@
-//! CSI node volume expansion: `NodeExpandVolume` on a published
+//! Node volume expansion: CSI `NodeExpandVolume` (or in-tree `local` PV
+//! filesystem expansion via [`crate::local_volume_resize`]) on a published
 //! `persistentVolumeClaim` volume, then `pvc/status` capacity
 //! reconciliation (upstream kubelet
 //! `operationGenerator.expandVolumeDuringMount` / `nodeExpandVolume`,
 //! `NodeExpander.expandOnPlugin`, `legacyCallNodeExpandOnPlugin`,
-//! `csiPlugin.NodeExpand` and `pkg/volume/util/resize_util.go`).
+//! `csiPlugin.NodeExpand`, `localVolumePlugin.NodeExpand` and
+//! `pkg/volume/util/resize_util.go`).
 //!
 //! * **When.** The pod worker runs [`expand_claim_volume`] for every
 //!   CSI-bound claim a container of the pod mounts (`volumeMounts` /
@@ -435,7 +437,21 @@ pub fn mark_node_expansion_failed(
     next
 }
 
-/// One `persistentVolumeClaim` volume of a pod bound to a CSI PV.
+/// Where a published claim volume's node filesystem resize runs.
+#[allow(clippy::large_enum_variant)] // Keep `Csi(CsiVolume)` unboxed (task/API contract).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpansionSource {
+    /// CSI PV (including an adopted `rancher.io/local-path` volume).
+    Csi(CsiVolume),
+    /// In-tree `local` PV (`pv.spec.local.path`, filesystem mode).
+    Local {
+        /// `pv.spec.local.path` captured when the claim was resolved.
+        path: String,
+    },
+}
+
+/// One `persistentVolumeClaim` volume of a pod bound to a CSI or in-tree
+/// `local` PV.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimVolume {
     /// Claim (= pod) namespace.
@@ -448,21 +464,47 @@ pub struct ClaimVolume {
     /// suppresses expansion. Neither a container's `volumeMounts[].readOnly`
     /// nor the PV's `spec.csi.readOnly` does.
     pub read_only: bool,
-    /// The published PV.
-    pub csi: CsiVolume,
+    /// The published PV's expansion source.
+    pub source: ExpansionSource,
 }
 
 /// Key of a published claim volume's [`NodeExpansionMemo`]:
 /// `(pod volume name, PV UID, claim UID)`, so a recreated claim or PV
-/// behind the same volume name starts from a fresh memo.
+/// behind the same volume name starts from a fresh memo. In-tree local
+/// publications use `(pod volume name, "local:<path>", "")`.
 pub type ExpansionKey = (String, String, String);
 
 impl ClaimVolume {
     /// This publication's [`ExpansionKey`].
     #[must_use]
     pub fn expansion_key(&self) -> ExpansionKey {
-        let csi = &self.csi;
-        (self.volume.clone(), csi.pv_uid.clone(), csi.pvc_uid.clone())
+        match &self.source {
+            ExpansionSource::Csi(csi) => {
+                (self.volume.clone(), csi.pv_uid.clone(), csi.pvc_uid.clone())
+            }
+            ExpansionSource::Local { path } => {
+                (self.volume.clone(), format!("local:{path}"), String::new())
+            }
+        }
+    }
+
+    /// The published PV name, when known from the claim source (CSI); local
+    /// publications resolve it from the live claim in `load_bound`.
+    #[must_use]
+    pub fn pv_name(&self) -> Option<&str> {
+        match &self.source {
+            ExpansionSource::Csi(csi) => Some(csi.pv_name.as_str()),
+            ExpansionSource::Local { .. } => None,
+        }
+    }
+
+    /// Volume target for events: the PV name for CSI, the path for local.
+    #[must_use]
+    pub fn target_label(&self) -> &str {
+        match &self.source {
+            ExpansionSource::Csi(csi) => csi.pv_name.as_str(),
+            ExpansionSource::Local { path } => path.as_str(),
+        }
     }
 }
 
@@ -495,8 +537,10 @@ fn used_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
 }
 
 /// The pod's `persistentVolumeClaim` and generic `ephemeral` volumes that
-/// `sources` resolved to a CSI PV and some container uses (expansion
-/// candidates).
+/// `sources` resolved to a CSI PV or a hostPath/local PV and some container
+/// uses (expansion candidates). A plain `hostPath` candidate is rejected in
+/// `load_bound` once the bound PV is read live and is found not to be an
+/// in-tree `local` PV.
 #[must_use]
 pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume> {
     let used = used_volume_names(pod);
@@ -506,15 +550,17 @@ pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume>
         .filter(|v| used.contains(v.name.as_str()))
         .filter_map(|v| {
             let (claim, read_only) = crate::volumes::volume_claim(pod, v)?;
-            let ClaimSource::Csi(csi) = sources.claims.get(&claim)? else {
-                return None;
+            let source = match sources.claims.get(&claim)? {
+                ClaimSource::Csi(csi) => ExpansionSource::Csi((**csi).clone()),
+                ClaimSource::HostPath { path, .. } => ExpansionSource::Local { path: path.clone() },
+                ClaimSource::Pending(_) | ClaimSource::Unsupported(_) => return None,
             };
             Some(ClaimVolume {
                 namespace: pod.metadata.namespace.clone(),
                 volume: v.name.clone(),
                 claim,
                 read_only,
-                csi: (**csi).clone(),
+                source,
             })
         })
         .collect()
@@ -667,13 +713,26 @@ impl<C: RkClient> Job<'_, C> {
                 pvc.metadata.uid, self.pvc_uid
             )));
         }
-        let pv_name = vol.csi.pv_name.as_str();
-        if pvc.spec.volume_name != pv_name {
-            return Ok(Err(format!(
-                "persistentvolumeclaim {ns}/{claim} is bound to {:?}, not the published {pv_name}",
-                pvc.spec.volume_name
-            )));
-        }
+        let pv_name = match &vol.source {
+            ExpansionSource::Csi(csi) => {
+                if pvc.spec.volume_name != csi.pv_name {
+                    return Ok(Err(format!(
+                        "persistentvolumeclaim {ns}/{claim} is bound to {:?}, not the published {}",
+                        pvc.spec.volume_name, csi.pv_name
+                    )));
+                }
+                csi.pv_name.clone()
+            }
+            ExpansionSource::Local { .. } => {
+                if pvc.spec.volume_name.is_empty() {
+                    return Ok(Err(format!(
+                        "persistentvolumeclaim {ns}/{claim} is bound to no volume"
+                    )));
+                }
+                pvc.spec.volume_name.clone()
+            }
+        };
+        let pv_name = pv_name.as_str();
         let pv = match self
             .client
             .get_typed::<PvObj>(
@@ -699,30 +758,76 @@ impl<C: RkClient> Job<'_, C> {
                 pv.metadata.uid, self.pv_uid
             )));
         }
-        if pv.spec.volume_mode.as_deref() == Some("Block") || vol.csi.block {
+        if pv.spec.volume_mode.as_deref() == Some("Block") {
             return Ok(Err(format!(
                 "persistentvolume {pv_name} is a raw block volume: only filesystem \
                  volumes are expanded on this node"
             )));
         }
-        match claim_source(pv_name, &pv) {
-            ClaimSource::Csi(c) if c.block => Ok(Err(format!(
-                "persistentvolume {pv_name} is a raw block volume: only filesystem \
-                 volumes are expanded on this node"
-            ))),
-            ClaimSource::Csi(c)
-                if c.driver == vol.csi.driver && c.volume_handle == vol.csi.volume_handle =>
-            {
-                Ok(Ok((pvc, pv)))
+        match self.check_source(pv_name, &pv) {
+            Ok(()) => Ok(Ok((pvc, pv))),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
+    /// Verifies the live PV still resolves to the published expansion source
+    /// (CSI driver / volume handle, or in-tree `local` path).
+    fn check_source(
+        &self,
+        pv_name: &str,
+        pv: &v1::PersistentVolume,
+    ) -> core::result::Result<(), String> {
+        match &self.vol.source {
+            ExpansionSource::Csi(csi) => {
+                if csi.block {
+                    return Err(format!(
+                        "persistentvolume {pv_name} is a raw block volume: only filesystem \
+                         volumes are expanded on this node"
+                    ));
+                }
+                match claim_source(pv_name, pv) {
+                    ClaimSource::Csi(c) if c.block => Err(format!(
+                        "persistentvolume {pv_name} is a raw block volume: only filesystem \
+                         volumes are expanded on this node"
+                    )),
+                    ClaimSource::Csi(c)
+                        if c.driver == csi.driver && c.volume_handle == csi.volume_handle =>
+                    {
+                        Ok(())
+                    }
+                    ClaimSource::Csi(c) => Err(format!(
+                        "persistentvolume {pv_name} is {}^{}, not the published {}^{}",
+                        c.driver, c.volume_handle, csi.driver, csi.volume_handle
+                    )),
+                    ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Err(why),
+                    ClaimSource::HostPath { .. } => Err(format!(
+                        "persistentvolume {pv_name} is a hostPath / local volume: not expanded on the node"
+                    )),
+                }
             }
-            ClaimSource::Csi(c) => Ok(Err(format!(
-                "persistentvolume {pv_name} is {}^{}, not the published {}^{}",
-                c.driver, c.volume_handle, vol.csi.driver, vol.csi.volume_handle
-            ))),
-            ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Ok(Err(why)),
-            ClaimSource::HostPath { .. } => Ok(Err(format!(
-                "persistentvolume {pv_name} is a hostPath / local volume: not expanded on the node"
-            ))),
+            ExpansionSource::Local { path } => {
+                let Some(local) = pv.spec.persistent_volume_source.local.as_deref() else {
+                    return Err(format!(
+                        "persistentvolume {pv_name} is not an in-tree local volume: not expanded on the node"
+                    ));
+                };
+                if local.path.is_empty() || local.path != *path {
+                    return Err(format!(
+                        "persistentvolume {pv_name} local path {:?} does not match the published path {:?}",
+                        local.path, path
+                    ));
+                }
+                match claim_source(pv_name, pv) {
+                    ClaimSource::HostPath { path: cur, .. } if cur == *path => Ok(()),
+                    ClaimSource::HostPath { path: cur, .. } => Err(format!(
+                        "persistentvolume {pv_name} local path changed from {path:?} to {cur:?}"
+                    )),
+                    ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Err(why),
+                    ClaimSource::Csi(_) => Err(format!(
+                        "persistentvolume {pv_name} is no longer an in-tree local volume"
+                    )),
+                }
+            }
         }
     }
 
@@ -740,7 +845,7 @@ impl<C: RkClient> Job<'_, C> {
         };
         let what = format!(
             "nodeExpandSecretRef {}/{} of persistentvolume {}",
-            r.namespace, r.name, self.vol.csi.pv_name
+            r.namespace, r.name, pv.metadata.name
         );
         if r.name.is_empty() || r.namespace.is_empty() {
             return Err(err(
@@ -901,10 +1006,15 @@ impl<C: RkClient> Job<'_, C> {
                 Ok(Some(ExpansionReport::NotSupported { target_bytes }))
             }
             CsiExpandOutcome::NotSupported => {
-                let message = format!(
-                    "NodeExpand is not supported by the CSI driver {}",
-                    self.vol.csi.driver
-                );
+                let message = match &self.vol.source {
+                    ExpansionSource::Csi(csi) => format!(
+                        "NodeExpand is not supported by the CSI driver {}",
+                        csi.driver
+                    ),
+                    ExpansionSource::Local { path } => {
+                        format!("NodeExpand is not supported for local volume path {path}")
+                    }
+                };
                 let class = FinalExpandError::Other;
                 self.on_final_error(memo, pvc, x, class, message, prior_final_error)
                     .await
@@ -949,13 +1059,17 @@ where
     F: FnMut(i64, BTreeMap<String, String>) -> Fut,
     Fut: Future<Output = Result<CsiExpandOutcome>>,
 {
+    let (pvc_uid, pv_uid) = match &vol.source {
+        ExpansionSource::Csi(csi) => (csi.pvc_uid.clone(), csi.pv_uid.clone()),
+        ExpansionSource::Local { .. } => (String::new(), String::new()),
+    };
     let mut job = Job {
         client,
         ctx,
         vol,
         now,
-        pvc_uid: vol.csi.pvc_uid.clone(),
-        pv_uid: vol.csi.pv_uid.clone(),
+        pvc_uid,
+        pv_uid,
     };
     let mut can_expand = None;
     for _ in 0..MAX_ATTEMPTS {

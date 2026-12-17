@@ -2395,6 +2395,90 @@ fn pvc_spec_is_immutable_except_expansion() {
 }
 
 #[test]
+fn pvc_shrink_with_absent_status_capacity_treats_it_as_zero() {
+    let a = api();
+    let pvcs = "/api/v1/namespaces/ns/persistentvolumeclaims";
+    assert_eq!(req(&a, Method::Post, pvcs, pvc("shrink", "1Gi")).0, 201);
+    let (_, mut o) = req(&a, Method::Get, &format!("{pvcs}/shrink"), Value::Null);
+    o["status"] = json!({"phase": "Bound"});
+    assert_eq!(
+        req(&a, Method::Put, &format!("{pvcs}/shrink/status"), o).0,
+        200,
+        "bound claim with no status capacity"
+    );
+    let (_, mut o) = req(&a, Method::Get, &format!("{pvcs}/shrink"), Value::Null);
+    o["spec"]["resources"]["requests"]["storage"] = json!("500Mi");
+    let (c, body) = req(&a, Method::Put, &format!("{pvcs}/shrink"), o);
+    assert_eq!(c, 200, "{body}");
+    let (_, mut o) = req(&a, Method::Get, &format!("{pvcs}/shrink"), Value::Null);
+    o["spec"]["resources"]["requests"]["storage"] = json!("0");
+    let (c, body) = req(&a, Method::Put, &format!("{pvcs}/shrink"), o);
+    assert_eq!(c, 422, "{body}");
+    assert!(
+        msg(&body).contains("field can not be less than status.capacity"),
+        "{body}"
+    );
+}
+
+#[test]
+fn pvc_status_validates_allocated_resource_statuses_and_keys() {
+    let a = api();
+    let pvcs = "/api/v1/namespaces/ns/persistentvolumeclaims";
+    assert_eq!(req(&a, Method::Post, pvcs, pvc("st", "1Gi")).0, 201);
+    let put_status = |status: Value| {
+        let (_, mut o) = req(&a, Method::Get, &format!("{pvcs}/st"), Value::Null);
+        o["status"] = status;
+        req(&a, Method::Put, &format!("{pvcs}/st/status"), o)
+    };
+
+    for st in [
+        "ControllerResizeInProgress",
+        "ControllerResizeInfeasible",
+        "NodeResizePending",
+        "NodeResizeInProgress",
+        "NodeResizeInfeasible",
+    ] {
+        let (c, body) = put_status(json!({
+            "phase": "Bound",
+            "capacity": {"storage": "1Gi"},
+            "allocatedResources": {"storage": "1Gi"},
+            "allocatedResourceStatuses": {"storage": st},
+        }));
+        assert_eq!(c, 200, "{st}: {body}");
+    }
+    // Extended (fully qualified) resource keys are accepted.
+    let (c, body) = put_status(json!({
+        "phase": "Bound",
+        "allocatedResources": {"storage": "1Gi", "example.com/custom": "2"},
+        "allocatedResourceStatuses": {"storage": "NodeResizePending", "example.com/custom": "NodeResizePending"},
+    }));
+    assert_eq!(c, 200, "{body}");
+
+    for bad in [
+        json!({"phase": "Bound", "allocatedResourceStatuses": {"storage": "Bogus"}}),
+        json!({"phase": "Bound", "allocatedResourceStatuses": {"bogus": "NodeResizePending"}}),
+        json!({"phase": "Bound", "allocatedResourceStatuses": {"kubernetes.io/foo": "NodeResizePending"}}),
+        json!({"phase": "Bound", "allocatedResources": {"cpu": "1"}}),
+        json!({"phase": "Bound", "allocatedResources": {"storage": "-1"}}),
+    ] {
+        let (c, body) = put_status(bad.clone());
+        assert_eq!(c, 422, "{bad}: {body}");
+        assert_eq!(body["reason"], "Invalid", "{bad}: {body}");
+    }
+    let (_, body) = put_status(json!({
+        "phase": "Bound",
+        "allocatedResourceStatuses": {"storage": "Bogus"},
+    }));
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("status.allocatedResourceStatuses")
+                && m.contains("supported values")),
+        "{body}"
+    );
+}
+
+#[test]
 fn deployment_generation_tracks_spec_and_annotations() {
     let a = api();
     assert_eq!(req(&a, Method::Post, DEPS, deployment("d")).0, 201);

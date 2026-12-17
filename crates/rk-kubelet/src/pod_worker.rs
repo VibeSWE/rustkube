@@ -74,15 +74,15 @@ use crate::status::{
 };
 use crate::termination_order::TerminationOrdering;
 use crate::volume_expansion::{
-    ClaimVolume, ExpansionKey, ExpansionReport, NodeExpansionMemo, claim_volumes,
+    ClaimVolume, ExpansionKey, ExpansionReport, ExpansionSource, NodeExpansionMemo, claim_volumes,
     expand_claim_volume,
 };
 use crate::volumes::{
-    ClaimSource, CsiFetchCtx, CsiMaterialization, ImageVolume, InlineCsiSource, PodVolumes,
-    RuntimeUse, SourceKey, VolumeKind, VolumeManager, VolumePlan, VolumeSources, container_mounts,
-    fetch_cached_for_pod, forced_read_only, held_csi_volume_names, plan_independent_volumes,
-    plan_resolved_csi_volumes, plan_volumes, pod_has_downward_api_volumes,
-    pod_has_uncached_dynamic_volumes, volume_claim, waiting_claims,
+    ClaimSource, CsiExpandOutcome, CsiFetchCtx, CsiMaterialization, FinalExpandError, ImageVolume,
+    InlineCsiSource, PodVolumes, RuntimeUse, SourceKey, VolumeKind, VolumeManager, VolumePlan,
+    VolumeSources, container_mounts, fetch_cached_for_pod, forced_read_only, held_csi_volume_names,
+    plan_independent_volumes, plan_resolved_csi_volumes, plan_volumes,
+    pod_has_downward_api_volumes, pod_has_uncached_dynamic_volumes, volume_claim, waiting_claims,
 };
 
 /// Finished pod UIDs remembered to ignore late informer events.
@@ -3796,6 +3796,21 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Whether periodic online expansion must poll the live claim/PV for
+    /// `vol`: CSI volumes always do; an in-tree `local` PV only when its path
+    /// is a block device or a block-device-backed mount point.
+    async fn local_online_poll_due(vol: &ClaimVolume) -> bool {
+        let ExpansionSource::Local { path } = &vol.source else {
+            return true;
+        };
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::local_volume_resize::local_path_has_online_resize(&path)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// CSI node expansion + `pvc/status` reconciliation of every CSI-bound
     /// `persistentVolumeClaim` volume of the pod
     /// ([`crate::volume_expansion::expand_claim_volume`]); `online`: the pod
@@ -3803,6 +3818,7 @@ impl<E: KubeletEnv> Worker<E> {
     ///
     /// # Errors
     /// The first volume's retryable failure (every volume is attempted).
+    #[allow(clippy::too_many_lines)] // CSI + in-tree local closure wiring stays in one place.
     async fn expand_claim_volumes(&mut self, online: bool) -> Result<()> {
         let Some(sources) = self.st.sources.clone() else {
             return Ok(());
@@ -3816,34 +3832,67 @@ impl<E: KubeletEnv> Worker<E> {
             }
             let key = vol.expansion_key();
             let mut memo = memos.remove(&key).unwrap_or_default();
+            if online && !Self::local_online_poll_due(&vol).await {
+                // A plain host directory: upstream `local` expansion is a
+                // no-op, so no live claim/PV poll is needed.
+                self.st.expansion.insert(key, memo);
+                continue;
+            }
             let (vols, uid, name) = (
                 Arc::clone(&self.sh.deps.volumes),
                 self.uid.clone(),
                 vol.volume.clone(),
             );
+            let source = vol.source.clone();
             let supported = {
+                let source = source.clone();
                 let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
                 move || {
-                    let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
+                    let (source, vols, uid, name) =
+                        (source.clone(), Arc::clone(&vols), uid.clone(), name.clone());
                     async move {
-                        tokio::task::spawn_blocking(move || vols.csi_expand_supported(&uid, &name))
+                        match source {
+                            ExpansionSource::Csi(_) => tokio::task::spawn_blocking(move || {
+                                vols.csi_expand_supported(&uid, &name)
+                            })
                             .await
                             .map_err(|e| {
                                 err(ErrorKind::Volume, format!("volume capability task: {e}"))
                             })
-                            .and_then(|r| r)
+                            .and_then(|r| r),
+                            ExpansionSource::Local { .. } => Ok(true),
+                        }
                     }
                 }
             };
             let expand = move |bytes: i64, secrets: BTreeMap<String, String>| {
+                let source = source.clone();
                 let (vols, uid, name) = (Arc::clone(&vols), uid.clone(), name.clone());
                 async move {
-                    tokio::task::spawn_blocking(move || {
-                        vols.expand_csi(&uid, &name, bytes, &secrets)
-                    })
-                    .await
-                    .map_err(|e| err(ErrorKind::Volume, format!("volume expansion task: {e}")))
-                    .and_then(|r| r)
+                    match source {
+                        ExpansionSource::Csi(_) => tokio::task::spawn_blocking(move || {
+                            vols.expand_csi(&uid, &name, bytes, &secrets)
+                        })
+                        .await
+                        .map_err(|e| err(ErrorKind::Volume, format!("volume expansion task: {e}")))
+                        .and_then(|r| r),
+                        ExpansionSource::Local { path } => tokio::task::spawn_blocking(move || {
+                            match crate::local_volume_resize::expand_local_path(&path) {
+                                Ok(_) => CsiExpandOutcome::Expanded,
+                                Err(message) => CsiExpandOutcome::Failed {
+                                    class: FinalExpandError::Other,
+                                    message,
+                                },
+                            }
+                        })
+                        .await
+                        .map_err(|e| {
+                            err(
+                                ErrorKind::Volume,
+                                format!("local volume expansion task: {e}"),
+                            )
+                        }),
+                    }
                 }
             };
             let now = self.sh.deps.clock.now();
@@ -3880,7 +3929,7 @@ impl<E: KubeletEnv> Worker<E> {
                     if online && !repeated {
                         let msg = format!(
                             "NodeExpandVolume.NodeExpandVolume failed for volume {:?}: {}",
-                            vol.csi.pv_name,
+                            vol.target_label(),
                             e.detail()
                         );
                         self.record("", EventType::Warning, reason::VOLUME_RESIZE_FAILED, &msg)
@@ -3899,7 +3948,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// Events for one [`ExpansionReport`] (upstream
     /// `FileSystemResizeSuccessful` / `FileSystemResizeFailed`).
     async fn report_expansion(&mut self, vol: &ClaimVolume, report: &ExpansionReport) {
-        let pv = &vol.csi.pv_name;
+        let pv = vol.target_label();
         let (ty, why, msg) = match report {
             ExpansionReport::Expanded { .. } => (
                 EventType::Normal,

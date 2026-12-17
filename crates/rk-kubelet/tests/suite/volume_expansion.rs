@@ -1,6 +1,6 @@
-//! CSI node expansion → `pvc/status` reconciliation
-//! (`rk_kubelet::volume_expansion`) against the fake API server's real
-//! `resourceVersion` / `409 Conflict` semantics.
+//! Node expansion (CSI and in-tree `local` PVs) → `pvc/status`
+//! reconciliation (`rk_kubelet::volume_expansion`) against the fake API
+//! server's real `resourceVersion` / `409 Conflict` semantics.
 
 use std::collections::BTreeMap;
 use std::future::ready;
@@ -13,9 +13,9 @@ use rk_client_api::{Identity, RequestContext};
 use rk_kubelet::SystemClock;
 use rk_kubelet::fake::{FakeApiServer, FakeVerb};
 use rk_kubelet::volume_expansion::{
-    ANNOTATION_NODE_EXPANSION_NOT_REQUIRED, ClaimVolume, ExpansionReport, MAX_ATTEMPTS,
-    NODE_RESIZE_IN_PROGRESS, NODE_RESIZE_INFEASIBLE, NODE_RESIZE_PENDING, NodeExpansionMemo,
-    claim_volumes, expand_claim_volume, mark_node_expansion_finished,
+    ANNOTATION_NODE_EXPANSION_NOT_REQUIRED, ClaimVolume, ExpansionReport, ExpansionSource,
+    MAX_ATTEMPTS, NODE_RESIZE_IN_PROGRESS, NODE_RESIZE_INFEASIBLE, NODE_RESIZE_PENDING,
+    NodeExpansionMemo, claim_volumes, expand_claim_volume, mark_node_expansion_finished,
 };
 use rk_kubelet::volumes::{
     ClaimSource, CsiExpandOutcome, CsiVolume, FinalExpandError, VolumeSources, claim_source,
@@ -30,6 +30,20 @@ type Outcome = rk_kubelet::Result<CsiExpandOutcome>;
 type Report = rk_kubelet::Result<ExpansionReport>;
 type Secrets = BTreeMap<String, String>;
 type PvcEdit = Box<dyn FnOnce(&mut v1::PersistentVolumeClaim)>;
+
+fn csi_ref(vol: &ClaimVolume) -> Option<&CsiVolume> {
+    match &vol.source {
+        ExpansionSource::Csi(csi) => Some(csi),
+        ExpansionSource::Local { .. } => None,
+    }
+}
+
+fn csi_mut(vol: &mut ClaimVolume) -> Option<&mut CsiVolume> {
+    match &mut vol.source {
+        ExpansionSource::Csi(csi) => Some(csi),
+        ExpansionSource::Local { .. } => None,
+    }
+}
 
 fn ctx() -> RequestContext {
     RequestContext::new(Identity::node("n1").expect("node identity"))
@@ -163,7 +177,7 @@ impl Fixture {
             volume: "swfs".to_owned(),
             claim: "data".to_owned(),
             read_only: false,
-            csi: CsiVolume {
+            source: ExpansionSource::Csi(CsiVolume {
                 pv_name: "pv-1".to_owned(),
                 driver: DRIVER.to_owned(),
                 volume_handle: HANDLE.to_owned(),
@@ -171,7 +185,7 @@ impl Fixture {
                 pvc_uid: pvc.metadata.uid,
                 pv_uid: pv.metadata.uid,
                 ..CsiVolume::default()
-            },
+            }),
         };
         Self {
             api,
@@ -469,7 +483,7 @@ async fn read_only_claim_sources_are_never_expanded() {
     // A read-only PV source alone does not suppress the resize (upstream
     // only honours `persistentVolumeClaim.readOnly`).
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
-    f.vol.csi.read_only = true;
+    csi_mut(&mut f.vol).expect("csi source").read_only = true;
     let (report, calls) = f.run(expanded).await;
     assert!(matches!(report, Ok(ExpansionReport::Expanded { .. })));
     assert_eq!(calls, vec![2 * GI]);
@@ -752,12 +766,12 @@ async fn node_expand_secret_ref_is_resolved_or_fails_closed() {
 #[tokio::test]
 async fn rebound_unbound_or_foreign_volumes_are_skipped() {
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
-    f.vol.csi.volume_handle = "other-handle".to_owned();
+    csi_mut(&mut f.vol).expect("csi source").volume_handle = "other-handle".to_owned();
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
-    f.vol.csi.pv_name = "pv-2".to_owned();
+    csi_mut(&mut f.vol).expect("csi source").pv_name = "pv-2".to_owned();
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 
@@ -865,7 +879,11 @@ fn claim_volumes_lists_used_csi_claims_with_claim_read_only() {
         "unused claims ignored; readOnly only from the claim source"
     );
     assert!(got.iter().all(|c| c.claim == "ca" && c.namespace == PVC_NS));
-    assert!(got.iter().all(|c| c.csi == csi), "PV source kept verbatim");
+    assert!(
+        got.iter()
+            .all(|c| matches!(&c.source, ExpansionSource::Csi(v) if *v == csi)),
+        "PV source kept verbatim"
+    );
 }
 
 #[test]
@@ -983,7 +1001,7 @@ async fn raw_block_volumes_are_skipped() {
 
     // A publication recorded as raw block is skipped as well.
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
-    f.vol.csi.block = true;
+    csi_mut(&mut f.vol).expect("csi source").block = true;
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 
@@ -998,8 +1016,10 @@ async fn raw_block_volumes_are_skipped() {
         pv.spec.volume_mode = Some("Block".to_owned());
     };
     let mut f = Fixture::with("1Gi", "2Gi", |_| {}, adopted_block);
-    f.vol.csi.driver = "local.csi.rustkube.io".to_owned();
-    f.vol.csi.volume_handle = f.vol.csi.pv_name.clone();
+    let pv_name = csi_ref(&f.vol).expect("csi source").pv_name.clone();
+    let c = csi_mut(&mut f.vol).expect("csi source");
+    c.driver = "local.csi.rustkube.io".to_owned();
+    c.volume_handle = pv_name;
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 }
@@ -1007,19 +1027,19 @@ async fn raw_block_volumes_are_skipped() {
 #[tokio::test]
 async fn recreated_claim_or_pv_behind_the_publication_is_skipped() {
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
-    f.vol.csi.pvc_uid = "published-claim-uid".to_owned();
+    csi_mut(&mut f.vol).expect("csi source").pvc_uid = "published-claim-uid".to_owned();
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
-    f.vol.csi.pv_uid = "published-pv-uid".to_owned();
+    csi_mut(&mut f.vol).expect("csi source").pv_uid = "published-pv-uid".to_owned();
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 
     // Unknown publication UIDs are pinned from the first snapshot.
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
-    f.vol.csi.pvc_uid.clear();
-    f.vol.csi.pv_uid.clear();
+    csi_mut(&mut f.vol).expect("csi source").pvc_uid.clear();
+    csi_mut(&mut f.vol).expect("csi source").pv_uid.clear();
     let (report, calls) = f.run(expanded).await;
     assert!(
         matches!(report, Ok(ExpansionReport::Expanded { .. })),
@@ -1127,11 +1147,11 @@ fn expansion_memo_is_keyed_by_publication() {
         volume: "swfs".to_owned(),
         claim: "data".to_owned(),
         read_only: false,
-        csi: CsiVolume {
+        source: ExpansionSource::Csi(CsiVolume {
             pv_uid: pv_uid.to_owned(),
             pvc_uid: pvc_uid.to_owned(),
             ..CsiVolume::default()
-        },
+        }),
     };
     let key = vol("pv-a", "pvc-a").expansion_key();
     assert_eq!(
@@ -1140,4 +1160,350 @@ fn expansion_memo_is_keyed_by_publication() {
     );
     assert_ne!(key, vol("pv-a", "pvc-b").expansion_key(), "recreated claim");
     assert_ne!(key, vol("pv-b", "pvc-a").expansion_key(), "recreated PV");
+    let local = ClaimVolume {
+        namespace: PVC_NS.to_owned(),
+        volume: "swfs".to_owned(),
+        claim: "data".to_owned(),
+        read_only: false,
+        source: ExpansionSource::Local {
+            path: "/data/vol".to_owned(),
+        },
+    };
+    assert_eq!(
+        local.expansion_key(),
+        (
+            "swfs".to_owned(),
+            "local:/data/vol".to_owned(),
+            String::new()
+        )
+    );
+}
+
+fn local_fixture(
+    pvc_cap: &str,
+    pv_cap: &str,
+    path: &str,
+    edit_pvc: impl FnOnce(&mut v1::PersistentVolumeClaim),
+    edit_pv: impl FnOnce(&mut v1::PersistentVolume),
+) -> (FakeApiServer, ClaimVolume) {
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    PVC_NS.clone_into(&mut pvc.metadata.namespace);
+    "data".clone_into(&mut pvc.metadata.name);
+    "pv-local".clone_into(&mut pvc.spec.volume_name);
+    pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pvc.spec.resources.requests = storage(pv_cap);
+    let mut pvc = api.create(&pvc).expect("create pvc");
+    "Bound".clone_into(&mut pvc.status.phase);
+    pvc.status.capacity = storage(pvc_cap);
+    pvc.status.conditions = vec![cond("FileSystemResizePending"), cond("Custom")];
+    edit_pvc(&mut pvc);
+    let status = pvc.status.clone();
+    let mut pvc = api.force_update(&pvc).expect("pvc spec");
+    pvc.status = status;
+    let pvc = api.force_update_status(&pvc).expect("pvc status");
+
+    let mut pv = v1::PersistentVolume::default();
+    "pv-local".clone_into(&mut pv.metadata.name);
+    pv.spec.capacity = storage(pv_cap);
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: PVC_NS.to_owned(),
+        name: "data".to_owned(),
+        uid: pvc.metadata.uid,
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: path.to_owned(),
+        fs_type: None,
+    }));
+    edit_pv(&mut pv);
+    api.create(&pv).expect("create pv");
+
+    let vol = ClaimVolume {
+        namespace: PVC_NS.to_owned(),
+        volume: "localvol".to_owned(),
+        claim: "data".to_owned(),
+        read_only: false,
+        source: ExpansionSource::Local {
+            path: path.to_owned(),
+        },
+    };
+    (api, vol)
+}
+
+#[tokio::test]
+async fn local_pv_node_expansion_updates_status_and_clears_conditions() {
+    let pending = |p: &mut v1::PersistentVolumeClaim| {
+        p.status.allocated_resources = storage("2Gi");
+        p.status.allocated_resource_statuses = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            NODE_RESIZE_PENDING.to_owned(),
+        )]));
+    };
+    let (api, vol) = local_fixture("1Gi", "2Gi", "/data/vol", pending, |_| {});
+    let mut memo = NodeExpansionMemo::default();
+    let calls = Mutex::new(Vec::new());
+    let report = expand_claim_volume(
+        &api,
+        &ctx(),
+        &vol,
+        &mut memo,
+        SystemTime::now(),
+        || ready(Ok(true)),
+        |bytes, _secrets| {
+            calls.lock().expect("calls").push((bytes, 1));
+            ready(Ok(CsiExpandOutcome::Expanded))
+        },
+    )
+    .await
+    .expect("expand local PV");
+    assert_eq!(
+        report,
+        ExpansionReport::Expanded {
+            target_bytes: 2 * GI,
+            status_updated: true,
+        }
+    );
+    assert_eq!(calls.into_inner().expect("calls"), vec![(2 * GI, 1)]);
+    let after: v1::PersistentVolumeClaim = api.get(PVC_NS, "data").expect("pvc");
+    assert_eq!(capacity(&after), Some("2Gi"));
+    assert_eq!(resize_status(&after), None);
+    assert_eq!(types(&after), vec!["Custom"]);
+    assert_eq!(
+        api.count(FakeVerb::UpdateStatus, "persistentvolumeclaims"),
+        2,
+        "NodeResizeInProgress mark + finish"
+    );
+    assert_eq!(memo.applied, Some(qty("2Gi")));
+
+    // A second pass is converged (no more calls, no write).
+    let (report, more) = {
+        let calls = Mutex::new(Vec::new());
+        let report = expand_claim_volume(
+            &api,
+            &ctx(),
+            &vol,
+            &mut memo,
+            SystemTime::now(),
+            || ready(Ok(true)),
+            |bytes, _| {
+                calls.lock().expect("calls").push(bytes);
+                ready(Ok(CsiExpandOutcome::Expanded))
+            },
+        )
+        .await
+        .expect("noop");
+        (report, calls.into_inner().expect("calls"))
+    };
+    assert_eq!(report, ExpansionReport::UpToDate);
+    assert!(more.is_empty());
+    assert_eq!(
+        api.count(FakeVerb::UpdateStatus, "persistentvolumeclaims"),
+        2
+    );
+}
+
+#[tokio::test]
+async fn local_pv_read_only_claim_is_not_expanded() {
+    let pending = |p: &mut v1::PersistentVolumeClaim| {
+        p.status.allocated_resources = storage("2Gi");
+        p.status.allocated_resource_statuses = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            NODE_RESIZE_PENDING.to_owned(),
+        )]));
+    };
+    let (api, mut vol) = local_fixture("1Gi", "2Gi", "/data/vol", pending, |_| {});
+    vol.read_only = true;
+    let mut memo = NodeExpansionMemo::default();
+    let calls = Mutex::new(Vec::new());
+    let report = expand_claim_volume(
+        &api,
+        &ctx(),
+        &vol,
+        &mut memo,
+        SystemTime::now(),
+        || ready(Ok(true)),
+        |bytes, _| {
+            calls.lock().expect("calls").push(bytes);
+            ready(Ok(CsiExpandOutcome::Expanded))
+        },
+    )
+    .await
+    .expect("read only");
+    assert_eq!(
+        report,
+        ExpansionReport::ReadOnly {
+            target_bytes: 2 * GI
+        }
+    );
+    assert!(calls.into_inner().expect("calls").is_empty());
+    assert_eq!(
+        api.count(FakeVerb::UpdateStatus, "persistentvolumeclaims"),
+        0
+    );
+    let after: v1::PersistentVolumeClaim = api.get(PVC_NS, "data").expect("pvc");
+    assert_eq!(capacity(&after), Some("1Gi"));
+    assert_eq!(resize_status(&after), Some(NODE_RESIZE_PENDING));
+    assert_eq!(types(&after), vec!["FileSystemResizePending", "Custom"]);
+}
+
+#[tokio::test]
+async fn local_pv_failures_keep_the_claim_pending() {
+    let pending = |p: &mut v1::PersistentVolumeClaim| {
+        p.status.allocated_resources = storage("2Gi");
+        p.status.allocated_resource_statuses = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            NODE_RESIZE_PENDING.to_owned(),
+        )]));
+    };
+    let (api, vol) = local_fixture("1Gi", "2Gi", "/data/vol", pending, |_| {});
+    let mut memo = NodeExpansionMemo::default();
+    let report = expand_claim_volume(
+        &api,
+        &ctx(),
+        &vol,
+        &mut memo,
+        SystemTime::now(),
+        || ready(Ok(true)),
+        |_, _| {
+            ready(Ok(CsiExpandOutcome::Failed {
+                class: FinalExpandError::Other,
+                message: "resize2fs failed".to_owned(),
+            }))
+        },
+    )
+    .await;
+    assert!(report.is_err(), "{report:?}");
+    let after: v1::PersistentVolumeClaim = api.get(PVC_NS, "data").expect("pvc");
+    assert_eq!(capacity(&after), Some("1Gi"));
+    assert_eq!(resize_status(&after), Some(NODE_RESIZE_IN_PROGRESS));
+    assert!(types(&after).contains(&"NodeResizeError"));
+}
+
+#[tokio::test]
+async fn local_pv_identity_and_source_checks_skip_foreign_volumes() {
+    let pending = |p: &mut v1::PersistentVolumeClaim| {
+        p.status.allocated_resources = storage("2Gi");
+        p.status.allocated_resource_statuses = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            NODE_RESIZE_PENDING.to_owned(),
+        )]));
+    };
+
+    // PV path drifted from the published path.
+    let (api, vol) = local_fixture("1Gi", "2Gi", "/data/vol", pending, |pv| {
+        if let Some(local) = pv.spec.persistent_volume_source.local.as_mut() {
+            local.path = "/other".to_owned();
+        }
+    });
+    let mut memo = NodeExpansionMemo::default();
+    let report = expand_claim_volume(
+        &api,
+        &ctx(),
+        &vol,
+        &mut memo,
+        SystemTime::now(),
+        || ready(Ok(true)),
+        expanded_pair,
+    )
+    .await
+    .expect("skip");
+    assert!(matches!(report, ExpansionReport::Skipped(_)), "{report:?}");
+    assert_eq!(
+        api.count(FakeVerb::UpdateStatus, "persistentvolumeclaims"),
+        0
+    );
+
+    // PV is a plain hostPath volume, not in-tree local.
+    let host_path = |pv: &mut v1::PersistentVolume| {
+        pv.spec.persistent_volume_source.local = None;
+        pv.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+            path: "/data/vol".to_owned(),
+            type_: Some("Directory".to_owned()),
+        }));
+    };
+    let (api, vol) = local_fixture("1Gi", "2Gi", "/data/vol", pending, host_path);
+    let mut memo = NodeExpansionMemo::default();
+    let report = expand_claim_volume(
+        &api,
+        &ctx(),
+        &vol,
+        &mut memo,
+        SystemTime::now(),
+        || ready(Ok(true)),
+        expanded_pair,
+    )
+    .await
+    .expect("skip");
+    assert!(matches!(report, ExpansionReport::Skipped(_)), "{report:?}");
+    assert_eq!(
+        api.count(FakeVerb::UpdateStatus, "persistentvolumeclaims"),
+        0
+    );
+
+    // Raw block local PV is skipped.
+    let block = |pv: &mut v1::PersistentVolume| pv.spec.volume_mode = Some("Block".to_owned());
+    let (api, vol) = local_fixture("1Gi", "2Gi", "/data/vol", pending, block);
+    let mut memo = NodeExpansionMemo::default();
+    let report = expand_claim_volume(
+        &api,
+        &ctx(),
+        &vol,
+        &mut memo,
+        SystemTime::now(),
+        || ready(Ok(true)),
+        expanded_pair,
+    )
+    .await
+    .expect("skip");
+    assert!(matches!(report, ExpansionReport::Skipped(_)), "{report:?}");
+}
+
+fn expanded_pair(
+    _bytes: i64,
+    _secrets: BTreeMap<String, String>,
+) -> impl std::future::Future<Output = Outcome> {
+    ready(Ok(CsiExpandOutcome::Expanded))
+}
+
+#[test]
+fn claim_volumes_includes_host_path_local_candidates() {
+    let mut pod = v1::Pod::default();
+    pod.metadata.namespace = PVC_NS.to_owned();
+    pod.spec.volumes = vec![v1::Volume {
+        name: "localvol".to_owned(),
+        volume_source: v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "loc".to_owned(),
+                read_only: true,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    }];
+    pod.spec.containers = Some(vec![v1::Container {
+        name: "c".to_owned(),
+        volume_mounts: vec![v1::VolumeMount {
+            name: "localvol".to_owned(),
+            ..v1::VolumeMount::default()
+        }],
+        ..v1::Container::default()
+    }]);
+    let mut sources = VolumeSources::default();
+    sources.claims.insert(
+        "loc".to_owned(),
+        ClaimSource::HostPath {
+            path: "/data/vol".to_owned(),
+            type_: "Directory".to_owned(),
+        },
+    );
+    let got = claim_volumes(&pod, &sources);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].read_only);
+    assert_eq!(
+        got[0].source,
+        ExpansionSource::Local {
+            path: "/data/vol".to_owned()
+        }
+    );
 }
