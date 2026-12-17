@@ -11,16 +11,36 @@ git init -q "$tmp/checkout"
 bins="$tmp/checkout/target/debug"
 mkdir -p "$tmp/checkout/scripts" "$bins" \
     "$tmp/checkout/crates/rk-demo/src" "$tmp/checkout/crates/rk-dst/src"
-cp "$here/ci-tier1.sh" "$tmp/checkout/scripts/"
+cp "$here/ci-tier1.sh" "$here/tier1-shard.py" "$tmp/checkout/scripts/"
+mkdir -p "$tmp/checkout/crates/rustkube-server-single/src" "$tmp/checkout/crates/rustkube-rt/src" \
+    "$tmp/checkout/crates/rk-alpha/src" "$tmp/checkout/crates/rk-beta/src"
 printf '[package]\nname = "rk-demo"\n' > "$tmp/checkout/crates/rk-demo/Cargo.toml"
 printf '/// ```\n/// ```\n' > "$tmp/checkout/crates/rk-demo/src/lib.rs"
 printf '[package]\nname = "rk-dst"\n' > "$tmp/checkout/crates/rk-dst/Cargo.toml"
 printf '/// ```\n/// ```\n' > "$tmp/checkout/crates/rk-dst/src/lib.rs"
+printf '[package]\nname = "rustkube-server-single"\n' > "$tmp/checkout/crates/rustkube-server-single/Cargo.toml"
+printf '/// ```\n/// ```\n' > "$tmp/checkout/crates/rustkube-server-single/src/lib.rs"
+printf '[package]\nname = "rustkube-rt"\n' > "$tmp/checkout/crates/rustkube-rt/Cargo.toml"
+printf 'pub fn rt() {}\n' > "$tmp/checkout/crates/rustkube-rt/src/lib.rs"
+printf '[package]\nname = "rk-alpha"\n' > "$tmp/checkout/crates/rk-alpha/Cargo.toml"
+printf 'pub fn a() {}\n' > "$tmp/checkout/crates/rk-alpha/src/lib.rs"
+printf '[package]\nname = "rk-beta"\n' > "$tmp/checkout/crates/rk-beta/Cargo.toml"
+printf 'pub fn b() {}\n' > "$tmp/checkout/crates/rk-beta/src/lib.rs"
 cat > "$tmp/cargo" <<'CARGO'
 #!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 case "$*" in
-  'metadata '*|'--version') exit 0 ;;
+  'metadata '*)
+    python3 - "$PWD" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+pkgs = []
+for name in ("rk-demo", "rk-dst", "rustkube-server-single", "rustkube-rt", "rk-alpha", "rk-beta"):
+    pkgs.append({"name": name, "manifest_path": os.path.join(root, "crates", name, "Cargo.toml")})
+print(json.dumps({"packages": pkgs}))
+PY
+    exit 0 ;;
+  '--version') exit 0 ;;
   *) exit 99 ;;
 esac
 CARGO
@@ -32,7 +52,9 @@ echo "forge $*" >> "$CALLS"
 case "$*" in
   'test --fast --locked -p rk-dst --no-run') exit "${BUILD_RC:-0}" ;;
   'test --fast --locked -p rk-dst'|'test --fast --locked -p rk-dst -j '*) exit "${RUN_RC:-0}" ;;
+  'test --fast --locked -p '*) exit "${RUN_RC:-0}" ;;
   'test --doc --locked '*) exit "${DOC_RC:-0}" ;;
+  'build --locked -p rustkube-anchor -p rustkube-rt --bins') exit "${BUILD_RC:-0}" ;;
   'build --locked --workspace '*--bins) exit "${BUILD_RC:-0}" ;;
   'test --fast --locked --workspace '*) exit "${RUN_RC:-0}" ;;
   'run --locked --package xtask -- ci-fast '*) exit 0 ;;
@@ -44,7 +66,7 @@ esac
 FORGE
 chmod +x "$tmp/forge"
 # Hermetic PATH so a host-installed cargo-nextest does not leak into fallback tests.
-for cmd in bash dirname git date grep sed uname rm mktemp mkdir awk; do
+for cmd in bash dirname git date grep sed uname rm mktemp mkdir awk python3; do
     ln -sf "$(command -v "$cmd")" "$tmp/$cmd"
 done
 check_shard() {
@@ -102,6 +124,33 @@ grep -q -- 'forge run --locked --package xtask -- ci-fast --ledger conformance/l
 grep -q -- 'forge clippy --locked --workspace ' "$tmp/calls"
 grep -q -- 'forge clippy --locked -p rustkube-server-single --features console ' "$tmp/calls"
 grep -q -- 'forge run --locked --package xtask -- harness-check --part lint' "$tmp/calls"
+
+# 4-way sharded test runs:
+# - Shard 0 runs rustkube-server-single (:include via --filter) without doctesting it
+# - Shard 1 runs rustkube-server-single (:exclude via -- --skip) and doctests it once
+# - Only the shard containing rustkube-rt pre-builds `-p rustkube-anchor -p rustkube-rt --bins`
+# - No sharded run compiles `--workspace --bins`
+rt_bin_builds=0
+server_doctests=0
+for s in 0 1 2 3; do
+    check_shard 0 CI_TIER1_PART=test CI_TIER1_SHARD="$s" CI_TIER1_SHARDS=4
+    ! grep -q -- 'build --locked --workspace .*--bins' "$tmp/calls"
+    if grep -q -- 'forge build --locked -p rustkube-anchor -p rustkube-rt --bins' "$tmp/calls"; then
+        rt_bin_builds=$((rt_bin_builds + 1))
+    fi
+    if grep -q -- 'forge test --doc --locked .*-p rustkube-server-single' "$tmp/calls"; then
+        server_doctests=$((server_doctests + 1))
+    fi
+    if (( s == 0 )); then
+        grep -q -- 'forge test --fast --locked -p rustkube-server-single --filter csi_bridge:: --filter ha_server:: --filter terminating_readiness:: --filter rest_controllers::' "$tmp/calls"
+        ! grep -q -- 'forge test --doc --locked .*-p rustkube-server-single' "$tmp/calls"
+    elif (( s == 1 )); then
+        grep -q -- 'forge test --fast --locked -p rustkube-server-single -- --skip csi_bridge:: --skip ha_server:: --skip terminating_readiness:: --skip rest_controllers::' "$tmp/calls"
+        grep -q -- 'forge test --doc --locked .*-p rustkube-server-single' "$tmp/calls"
+    fi
+done
+[[ "$rt_bin_builds" -eq 1 ]] || { echo "expected exactly 1 shard to build runtime fixture bins, got $rt_bin_builds" >&2; exit 1; }
+[[ "$server_doctests" -eq 1 ]] || { echo "expected exactly 1 shard to doctest rustkube-server-single, got $server_doctests" >&2; exit 1; }
 
 # A new checkout makes every input look newer than the cache. Restore only
 # identical files, including fixtures with spaces, and leave symlinks alone.

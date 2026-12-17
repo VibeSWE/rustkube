@@ -28,6 +28,7 @@ on:
       - Load test
       - Coverage
       - Benchmark (Cargo vs Forge)
+    branches: [main]
     types: [completed]
   schedule:
     - cron: "*/30 * * * *"

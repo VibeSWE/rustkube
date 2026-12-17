@@ -12,6 +12,7 @@
 #   RK_HARNESS_PROFILE=debug|release      Cargo profile for `client_go_harness` (default: debug)
 #   RK_APISERVER_HARNESS_BIN=<path>       Use a pre-built harness binary instead of running cargo
 #   RK_CORE_GREEN_GROUP_TIMEOUT_S=<secs>  Per-group execution timeout in seconds (default: 300)
+#   RK_CORE_GREEN_JOBS=<n>                Max concurrent groups / golden batches (default: min(4, nproc))
 #   SKEW_HARNESS_CACHE=<dir>              Pinned binary cache directory
 #   (Note: inherited KUBECTL_SLOTS is ignored; pass `--kubectl 1.36,...` for scoped runs.)
 #

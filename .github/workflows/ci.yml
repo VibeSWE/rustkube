@@ -20,7 +20,9 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs immediately, but let pushes to main finish so the
+  # trusted Forge store and base caches actually save instead of being cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -32,10 +34,56 @@ env:
   FORGE_VERSION: v0.2.2
 
 jobs:
+  # Fast change classifier: lets pure console-only PRs skip heavy Rust/kubectl
+  # jobs without changing any required status check names. Fail-safe: any error,
+  # push, dispatch, or touch outside console/ runs the full suite.
+  changes:
+    name: Detect changed scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Classify changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" || -z "$BASE_SHA" || -z "$HEAD_SHA" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          resp=$(gh api "repos/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}" 2>/dev/null || true)
+          if [[ -z "$resp" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          count=$(printf '%s' "$resp" | jq -r '.files | length' 2>/dev/null || echo 0)
+          # GitHub compare API caps .files at 300; fail safe if empty or truncated.
+          if (( count == 0 || count >= 300 )); then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(printf '%s' "$resp" | jq -r '.files[].filename')
+          # Only skip heavy Rust/kubectl jobs when EVERY changed path lives under console/.
+          if printf '%s\n' "$changed" | grep -qvE '^console/'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "Only console/ files changed; skipping Rust/kubectl CI work."
+          fi
+
   # Tier 1 — PR gate. The budget includes both compilation and test execution.
   tier1-pr-gate:
     # Preserve required status check names, including the historical target.
     name: Tier-1 PR Gate (< 90s) (${{ matrix.part }}${{ matrix.part == 'test' && format('-{0}', matrix.shard) || '' }})
+    needs: changes
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     # PRs shard the test part across 4 runners; main/pushes keep one test job so
     # the Forge store is saved once (cache-budget and R2 cost control). Harness
@@ -51,20 +99,24 @@ jobs:
     # reach the tests. Give the gate real headroom.
     timeout-minutes: 120
     steps:
-      # The clippy + bins + nextest target dir of the wave5 workspace outgrows the
-      # hosted runner's free disk: twice on PR #16 the runner was shut down mid-build
-      # (exit 143). Same cleanup as conformance.yml / e2e-extended.yml.
+      # Conditional disk cleanup + swap: only delete preinstalled SDKs when root
+      # free space is below the headroom needed for swap + target dir (avoiding
+      # 90-170s of needless rm -rf on runners that already have ~80+ GiB free).
       - name: Free runner disk
         if: matrix.part != 'harness'
         env:
           # The API server suite alone can peak above 30 GiB.
           SWAP_SIZE: ${{ matrix.part == 'test' && '40G' || '16G' }}
+          NEED_FREE_GB: ${{ matrix.part == 'test' && '65' || '32' }}
         run: |
-          # Bound every destructive command: a wedged runner must fail the step, not
-          # consume the whole job timeout (PR #16 run 48430717416 sat here for 60 min).
-          timeout 180 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
-          # Disk is not the limit (110 GB free), memory is: with 15 GB RAM + 2 GB swap the
-          # runner was shut down three times on PR #16 while compiling rustkube-server-single.
+          avail_gb() { df -BG --output=avail / | tail -n1 | tr -dc '0-9'; }
+          if (( $(avail_gb) < NEED_FREE_GB )); then
+            for dir in /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/dotnet /opt/ghc /usr/local/.ghcup; do
+              (( $(avail_gb) >= NEED_FREE_GB )) && break
+              [[ -e "$dir" ]] || continue
+              timeout 120 sudo rm -rf "$dir" || true
+            done
+          fi
           # Swap is best-effort: if the runner refuses or wedges swapon, continue with
           # bounded build parallelism rather than hanging the gate.
           if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
@@ -79,13 +131,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ matrix.part == 'harness' && 1 || 0 }}
+          # Only lint needs full git history (xtask doc-lint --base-ref diff).
+          fetch-depth: ${{ matrix.part == 'lint' && 0 || 1 }}
 
       - name: Install Rust toolchain
         id: rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
-          components: rustfmt, clippy
+          components: ${{ matrix.part == 'lint' && 'rustfmt, clippy' || '' }}
 
       - name: Install Forge
         run: |
@@ -97,6 +150,7 @@ jobs:
 
       # `scripts/ci-tier1.sh` auto-detects `clang` + `lld` via `configure_fast_linker`.
       - name: Install fast linker (clang + lld)
+        if: matrix.part != 'harness'
         run: |
           if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
             sudo rm -f /etc/apt/sources.list.d/*microsoft*
@@ -114,6 +168,8 @@ jobs:
       # Dependency-only hits still rebuilt 54-158 workspace targets in
       # run 49110952916. Keep the integration binaries and fingerprints
       # together. Cargo invalidates changed inputs within a manifest key.
+      # Put OS/arch/toolchain BEFORE shard so cold PR shards 1..3 can fall back
+      # to main's test-0 cache instead of missing completely.
       - name: Cache Cargo registry and test builds
         if: matrix.part == 'test'
         id: test-cache
@@ -125,9 +181,9 @@ jobs:
             ~/.cargo/git/db
             target/debug
             ${{ runner.temp }}/tier1-inputs
-          key: tier1-lld-${{ matrix.part }}-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+          key: tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
           restore-keys: |
-            tier1-lld-${{ matrix.part }}-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-
             tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Restore timestamps of identical Cargo inputs
@@ -141,10 +197,11 @@ jobs:
           path: |
             ~/.forge/store
             ~/.forge/native-cache
-          key: forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-            forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-test-
             forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       # Optional remote L2 store (Cloudflare R2 or any S3-compatible endpoint),
@@ -230,6 +287,8 @@ jobs:
   # MSRV — Minimum Supported Rust Version (1.87.0)
   msrv-1-87:
     name: MSRV 1.87.0
+    needs: changes
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -256,6 +315,8 @@ jobs:
   # Tier 2 — Privileged Linux kernel + Go spdystream interop
   tier2-privileged-interop:
     name: Tier-2 Privileged & Interop
+    needs: changes
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -265,6 +326,9 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      # Match Tier-1's linker flags so restored Forge store units actually hit.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -282,15 +346,23 @@ jobs:
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"
 
+      - name: Install fast linker (clang + lld)
+        run: |
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/*microsoft*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+
       - name: Restore the Forge store (read-only from Tier-1)
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.forge/store
             ~/.forge/native-cache
-          key: forge-store-${{ env.FORGE_VERSION }}-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+          key: forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
           restore-keys: |
-            forge-store-${{ env.FORGE_VERSION }}-test-${{ runner.os }}-${{ runner.arch }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-test-
             forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure the remote Forge store (read-only)
@@ -395,6 +467,8 @@ jobs:
   # Phase-1 Milestone — kubectl-core-green (12 groups x kubectl v1.36/v1.37/v1.38 + K3s golden diff)
   kubectl-core-green:
     name: kubectl-core-green
+    needs: changes
+    if: always() && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -403,6 +477,9 @@ jobs:
       FORGE_NO_LLVM_FALLBACK: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      # Match Tier-1's linker flags so restored Forge store units actually hit.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -418,15 +495,23 @@ jobs:
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"
 
+      - name: Install fast linker (clang + lld)
+        run: |
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/*microsoft*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+
       - name: Restore the Forge store (read-only from Tier-1)
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.forge/store
             ~/.forge/native-cache
-          key: forge-store-${{ env.FORGE_VERSION }}-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+          key: forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
           restore-keys: |
-            forge-store-${{ env.FORGE_VERSION }}-test-${{ runner.os }}-${{ runner.arch }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-test-
             forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure the remote Forge store (read-only)

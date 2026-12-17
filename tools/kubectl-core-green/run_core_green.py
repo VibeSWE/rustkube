@@ -36,7 +36,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -56,8 +58,28 @@ BUILD_TERM_GRACE_S = 2.0
 CHILD_TERM_GRACE_S = 10.0
 HARNESS_STARTUP_TIMEOUT_S = 30.0
 DEFAULT_GROUP_TIMEOUT_S = 300.0
+DEFAULT_JOBS = min(4, max(1, os.cpu_count() or 1))
 HARNESS_STDERR_DRAIN_TIMEOUT_S = 1.0
 HARNESS_STDERR_MAX_BYTES = 65536
+
+_PRINT_LOCK = threading.Lock()
+
+# Measured CI durations (seconds) used for LPT scheduling so the slowest groups
+# (`watch`, `exec-attach-cp`) start immediately when running with `--jobs > 1`.
+_GROUP_LPT_WEIGHT_S: dict[str, float] = {
+    "watch": 160.0,
+    "exec-attach-cp": 95.0,
+    "crud": 29.0,
+    "table-and-negotiation": 27.0,
+    "rollout-scale-events": 18.0,
+    "patch-edit": 16.0,
+    "apply-client": 16.0,
+    "apply-ssa": 15.0,
+    "auth": 14.0,
+    "discovery": 12.0,
+    "logs": 11.0,
+    "port-forward-proxy": 11.0,
+}
 
 MILESTONE_REQUIRED_SLOTS: tuple[str, ...] = ("1.36", "1.37", "1.38")
 
@@ -514,6 +536,7 @@ class SubreaperSupervisor:
 
     def __init__(self) -> None:
         self.sig = 0
+        self._sig_event = threading.Event()
         self.subreaper_enabled = False
         self.subreaper_error: str | None = None
         self.r_sig, self.w_sig = os.pipe()
@@ -562,17 +585,13 @@ class SubreaperSupervisor:
     def _on_sig(self, signum: int, _frame: Any) -> None:
         if self.sig == 0:
             self.sig = signum
+        self._sig_event.set()
 
     def pause(self, timeout: float) -> None:
+        if self.sig:
+            return
         if timeout > 0:
-            try:
-                select.select([self.r_sig], [], [], timeout)
-            except InterruptedError:
-                pass
-        try:
-            os.read(self.r_sig, 1024)
-        except OSError:
-            pass
+            self._sig_event.wait(timeout)
 
 
 def _leader_exited_unreaped(pid: int) -> bool:
@@ -1072,7 +1091,8 @@ def run_group_runner(
     env["KUBECTL_SLOTS"] = ",".join(slots)
     env["SKEW_HARNESS_CACHE"] = str(cache_dir)
 
-    print(f"==> [kubectl-core-green] running {group.name} ({group.script_rel})", flush=True)
+    with _PRINT_LOCK:
+        print(f"==> [kubectl-core-green] running {group.name} ({group.script_rel})", flush=True)
     t0 = time.monotonic()
     rc, stdout_text, stderr_text = run_supervised_cmd(
         sup,
@@ -1107,23 +1127,24 @@ def run_group_runner(
     per_slot_passed = summary.per_slot_passed if summary is not None else {}
     status = "PASS" if (rc == 0 and not errors) else "FAIL"
 
-    if status == "PASS":
-        slot_counts = ", ".join(f"{s}:{per_slot_passed.get(s, 0)}" for s in slots)
-        print(
-            f"    [PASS] {group.name:<24} {passed:>4} passed, 0 failed [{slot_counts}] ({elapsed:.2f}s)",
-            flush=True,
-        )
-    else:
-        print(
-            f"    [FAIL] {group.name:<24} rc={rc} passed={passed} failed={failed} ({elapsed:.2f}s): "
-            + "; ".join(errors),
-            file=sys.stderr,
-            flush=True,
-        )
-        if not verbose:
-            tail = "\n".join((stdout_text + "\n" + stderr_text).strip().splitlines()[-25:])
-            if tail:
-                print(tail, file=sys.stderr, flush=True)
+    with _PRINT_LOCK:
+        if status == "PASS":
+            slot_counts = ", ".join(f"{s}:{per_slot_passed.get(s, 0)}" for s in slots)
+            print(
+                f"    [PASS] {group.name:<24} {passed:>4} passed, 0 failed [{slot_counts}] ({elapsed:.2f}s)",
+                flush=True,
+            )
+        else:
+            print(
+                f"    [FAIL] {group.name:<24} rc={rc} passed={passed} failed={failed} ({elapsed:.2f}s): "
+                + "; ".join(errors),
+                file=sys.stderr,
+                flush=True,
+            )
+            if not verbose:
+                tail = "\n".join((stdout_text + "\n" + stderr_text).strip().splitlines()[-25:])
+                if tail:
+                    print(tail, file=sys.stderr, flush=True)
 
     return (
         GroupRunResult(
@@ -2168,6 +2189,31 @@ def _validate_discovery_exit_code(
     return []
 
 
+def _partition_golden_batches(
+    api_groups: list[GroupSpec],
+    ctrl_groups: list[GroupSpec],
+    jobs: int,
+) -> list[tuple[bool, list[GroupSpec]]]:
+    """Partition golden-diff groups into isolated harness batches (LPT-balanced)."""
+    batches: list[tuple[bool, list[GroupSpec]]] = []
+    api_buckets = max(1, min(len(api_groups), jobs - (1 if ctrl_groups and jobs > 1 else 0))) if api_groups else 0
+    if api_buckets == 1:
+        batches.append((False, list(api_groups)))
+    elif api_buckets > 1:
+        loads = [0.0] * api_buckets
+        grouped: list[list[GroupSpec]] = [[] for _ in range(api_buckets)]
+        for g in sorted(api_groups, key=lambda spec: (-_GROUP_LPT_WEIGHT_S.get(spec.name, 15.0), spec.name)):
+            idx = min(range(api_buckets), key=lambda j: (loads[j], j))
+            loads[idx] += _GROUP_LPT_WEIGHT_S.get(g.name, 15.0)
+            grouped[idx].append(g)
+        for bucket in grouped:
+            if bucket:
+                batches.append((False, bucket))
+    if ctrl_groups:
+        batches.append((True, list(ctrl_groups)))
+    return batches
+
+
 def run_k3s_golden_diff(
     sup: SubreaperSupervisor,
     repo_root: Path,
@@ -2180,6 +2226,7 @@ def run_k3s_golden_diff(
     *,
     group_timeout: float = DEFAULT_GROUP_TIMEOUT_S,
     verbose: bool = False,
+    jobs: int = 1,
 ) -> tuple[GoldenDiffReport | None, int | None]:
     t0 = time.monotonic()
     corpus_errors = validate_k3s_golden_corpus(golden_dir, groups, slots, versions)
@@ -2202,34 +2249,41 @@ def run_k3s_golden_diff(
 
     api_groups = [g for g in groups if not g.needs_controllers]
     ctrl_groups = [g for g in groups if g.needs_controllers]
+    effective_jobs = 1 if verbose else max(1, jobs)
+    batches = _partition_golden_batches(api_groups, ctrl_groups, effective_jobs)
     results_by_key: dict[tuple[str, str], GoldenGroupResult] = {}
     errors: list[str] = []
 
     print(
         f"==> [kubectl-core-green] running K3s v1.37.3 normalized golden diff "
-        f"({len(groups)} group(s) x {len(slots)} slot(s))",
+        f"({len(groups)} group(s) x {len(slots)} slot(s), batches={len(batches)})",
         flush=True,
     )
 
     with tempfile.TemporaryDirectory(prefix="rk-core-green-golden-") as td:
         workdir = Path(td)
-        out_dir = workdir / "actual"
-        out_dir.mkdir(parents=True, exist_ok=True)
         run_py = repo_root / "tools" / "kubectl-skew-harness" / "run.py"
 
-        for with_controllers, batch in ((False, api_groups), (True, ctrl_groups)):
-            if not batch:
-                continue
+        def _run_batch(
+            batch_idx: int,
+            with_controllers: bool,
+            batch: list[GroupSpec],
+        ) -> tuple[dict[tuple[str, str], GoldenGroupResult], list[str], int | None]:
+            batch_results: dict[tuple[str, str], GoldenGroupResult] = {}
+            batch_errors: list[str] = []
             if sup.sig:
-                return None, 128 + sup.sig
+                return batch_results, batch_errors, 128 + sup.sig
             profile = "control-plane" if with_controllers else "apiserver"
             ns_prefix = "rkctrl" if with_controllers else "rkapi"
+            batch_workdir = workdir / f"batch-{batch_idx}-{profile}"
+            batch_out_dir = batch_workdir / "actual"
+            batch_out_dir.mkdir(parents=True, exist_ok=True)
             try:
-                with _LiveHarness(harness_bin, workdir, sup, with_controllers=with_controllers) as server:
+                with _LiveHarness(harness_bin, batch_workdir, sup, with_controllers=with_controllers) as server:
                     for g in batch:
                         if sup.sig:
-                            return None, 128 + sup.sig
-                        skew_workdir = workdir / "skew-workdir" / f"{profile}-{g.name}"
+                            return batch_results, batch_errors, 128 + sup.sig
+                        skew_workdir = batch_workdir / "skew-workdir" / f"{profile}-{g.name}"
                         skew_workdir.mkdir(parents=True, exist_ok=True)
                         cmd = [
                             sys.executable,
@@ -2250,9 +2304,9 @@ def run_k3s_golden_diff(
                             "--workdir",
                             str(skew_workdir),
                             "--out",
-                            str(out_dir),
+                            str(batch_out_dir),
                         ]
-                        summary_path = out_dir / "summary.json"
+                        summary_path = batch_out_dir / "summary.json"
                         summary_path.unlink(missing_ok=True)
                         rc, _out, err_text = run_supervised_cmd(
                             sup,
@@ -2263,13 +2317,13 @@ def run_k3s_golden_diff(
                             stream_output=verbose,
                         )
                         if rc is None:
-                            return None, 128 + sup.sig
+                            return batch_results, batch_errors, 128 + sup.sig
 
                         slot_docs: dict[str, dict[str, Any]] = {}
                         slot_results: dict[str, GoldenGroupResult] = {}
                         for slot in slots:
                             exp_path = golden_dir / g.name / f"kubectl-{slot}.json"
-                            act_path = out_dir / g.name / f"kubectl-{slot}.json"
+                            act_path = batch_out_dir / g.name / f"kubectl-{slot}.json"
                             if not act_path.is_file():
                                 res = GoldenGroupResult(
                                     group=g.name,
@@ -2296,11 +2350,11 @@ def run_k3s_golden_diff(
                                     expected_version=versions["kubectl"][slot]["version"],
                                     profile=profile,
                                 )
-                            results_by_key[(g.name, slot)] = res
+                            batch_results[(g.name, slot)] = res
                             slot_results[slot] = res
 
                         if g.name == "discovery":
-                            errors.extend(
+                            batch_errors.extend(
                                 _validate_discovery_exit_code(
                                     rc,
                                     err_text,
@@ -2311,11 +2365,36 @@ def run_k3s_golden_diff(
                                 )
                             )
                         elif rc != 0:
-                            errors.append(
+                            batch_errors.append(
                                 f"skew-harness {g.name} ({profile}) exited {rc}: {err_text.strip()[-300:]}"
                             )
             except InterruptedError:
-                return None, 128 + (sup.sig or signal.SIGINT)
+                return batch_results, batch_errors, 128 + (sup.sig or signal.SIGINT)
+            return batch_results, batch_errors, None
+
+        if len(batches) <= 1 or effective_jobs <= 1:
+            for idx, (with_controllers, batch) in enumerate(batches):
+                b_res, b_errs, sig_rc = _run_batch(idx, with_controllers, batch)
+                if sig_rc is not None or sup.sig:
+                    return None, sig_rc if sig_rc is not None else 128 + sup.sig
+                results_by_key.update(b_res)
+                errors.extend(b_errs)
+        else:
+            batch_outputs: dict[int, tuple[dict[tuple[str, str], GoldenGroupResult], list[str], int | None]] = {}
+            with ThreadPoolExecutor(max_workers=min(effective_jobs, len(batches))) as pool:
+                fut_to_idx = {
+                    pool.submit(_run_batch, idx, with_controllers, batch): idx
+                    for idx, (with_controllers, batch) in enumerate(batches)
+                }
+                for fut in as_completed(fut_to_idx):
+                    idx = fut_to_idx[fut]
+                    batch_outputs[idx] = fut.result()
+            for idx in range(len(batches)):
+                b_res, b_errs, sig_rc = batch_outputs[idx]
+                if sig_rc is not None or sup.sig:
+                    return None, sig_rc if sig_rc is not None else 128 + sup.sig
+                results_by_key.update(b_res)
+                errors.extend(b_errs)
 
     ordered_results = [results_by_key[(g.name, s)] for g in groups for s in slots if (g.name, s) in results_by_key]
     total_compared = sum(r.compared_steps for r in ordered_results)
@@ -2499,6 +2578,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Per-group execution deadline in seconds (default: {DEFAULT_GROUP_TIMEOUT_S:g}s).",
     )
     ap.add_argument(
+        "-j",
+        "--jobs",
+        default=os.environ.get("RK_CORE_GREEN_JOBS", str(DEFAULT_JOBS)),
+        help=f"Max concurrent capability groups / golden batches (default: {DEFAULT_JOBS}; 1 for serial).",
+    )
+    ap.add_argument(
         "--json-report",
         default="",
         help="Optional output path for structured JSON summary report.",
@@ -2523,6 +2608,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if not (math.isfinite(args.group_timeout) and args.group_timeout > 0):
         print(f"ERROR: --group-timeout must be finite and > 0 (got {args.group_timeout})", file=sys.stderr)
+        return 2
+
+    try:
+        jobs = int(str(args.jobs).strip())
+    except ValueError:
+        print(f"ERROR: --jobs must be a positive integer (got {args.jobs!r})", file=sys.stderr)
+        return 2
+    if jobs < 1:
+        print(f"ERROR: --jobs must be a positive integer (got {jobs})", file=sys.stderr)
         return 2
 
     versions = skew_install.load_versions()
@@ -2568,26 +2662,65 @@ def main(argv: list[str] | None = None) -> int:
             return rc if rc != 0 else 1
 
         group_results: list[GroupRunResult] = []
-        for group in selected_groups:
-            if sup.sig:
-                return 128 + sup.sig
-            res, sig_rc = run_group_runner(
-                sup,
-                REPO_ROOT,
-                group,
-                harness_bin,
-                slots,
-                cache_dir,
-                versions,
-                group_timeout=args.group_timeout,
-                verbose=args.verbose,
+        # Keep serial order when --verbose (streaming) or --fail-fast is requested.
+        effective_jobs = 1 if (args.verbose or args.fail_fast or len(selected_groups) <= 1) else jobs
+        if effective_jobs <= 1:
+            for group in selected_groups:
+                if sup.sig:
+                    return 128 + sup.sig
+                res, sig_rc = run_group_runner(
+                    sup,
+                    REPO_ROOT,
+                    group,
+                    harness_bin,
+                    slots,
+                    cache_dir,
+                    versions,
+                    group_timeout=args.group_timeout,
+                    verbose=args.verbose,
+                )
+                if sig_rc is not None or sup.sig:
+                    return sig_rc if sig_rc is not None else 128 + sup.sig
+                if res is not None:
+                    group_results.append(res)
+                    if args.fail_fast and res.status != "PASS":
+                        break
+        else:
+            lpt_groups = sorted(
+                selected_groups,
+                key=lambda g: (-_GROUP_LPT_WEIGHT_S.get(g.name, 15.0), g.name),
             )
-            if sig_rc is not None or sup.sig:
-                return sig_rc if sig_rc is not None else 128 + sup.sig
-            if res is not None:
-                group_results.append(res)
-                if args.fail_fast and res.status != "PASS":
-                    break
+            results_by_group: dict[str, GroupRunResult] = {}
+            sig_abort: int | None = None
+            with ThreadPoolExecutor(max_workers=min(effective_jobs, len(lpt_groups))) as pool:
+                fut_to_group = {
+                    pool.submit(
+                        run_group_runner,
+                        sup,
+                        REPO_ROOT,
+                        group,
+                        harness_bin,
+                        slots,
+                        cache_dir,
+                        versions,
+                        group_timeout=args.group_timeout,
+                        verbose=False,
+                    ): group
+                    for group in lpt_groups
+                }
+                for fut in as_completed(fut_to_group):
+                    group = fut_to_group[fut]
+                    res, sig_rc = fut.result()
+                    if sig_rc is not None or sup.sig:
+                        sig_abort = sig_rc if sig_rc is not None else 128 + sup.sig
+                        for pending in fut_to_group:
+                            pending.cancel()
+                        break
+                    if res is not None:
+                        results_by_group[group.name] = res
+            if sig_abort is not None or sup.sig:
+                return sig_abort if sig_abort is not None else 128 + sup.sig
+            group_results = [results_by_group[g.name] for g in selected_groups if g.name in results_by_group]
 
         golden_report: GoldenDiffReport | None = None
         if not args.skip_golden_diff and (not args.fail_fast or all(r.status == "PASS" for r in group_results)):
@@ -2604,6 +2737,7 @@ def main(argv: list[str] | None = None) -> int:
                 versions,
                 group_timeout=args.group_timeout,
                 verbose=args.verbose,
+                jobs=1 if args.verbose else jobs,
             )
             if sig_rc is not None or sup.sig:
                 return sig_rc if sig_rc is not None else 128 + sup.sig

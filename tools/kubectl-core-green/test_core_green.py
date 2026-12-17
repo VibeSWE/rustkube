@@ -888,7 +888,93 @@ class TestCoreGreenOffline(unittest.TestCase):
         self.assertIn("--groups", cp.stdout)
         self.assertIn("--require-milestone", cp.stdout)
         self.assertIn("--group-timeout", cp.stdout)
+        self.assertIn("--jobs", cp.stdout)
         self.assertIn("--json-report", cp.stdout)
+
+    def test_jobs_validation_and_parallel_canonical_order(self) -> None:
+        for bad in ("0", "-1", "abc"):
+            self.assertEqual(rcg.main([f"--jobs={bad}"]), 2, f"--jobs={bad!r} must fail with exit 2")
+
+        prev_env = os.environ.get("RK_CORE_GREEN_JOBS")
+        try:
+            os.environ["RK_CORE_GREEN_JOBS"] = "0"
+            self.assertEqual(rcg.main([]), 2)
+        finally:
+            if prev_env is None:
+                os.environ.pop("RK_CORE_GREEN_JOBS", None)
+            else:
+                os.environ["RK_CORE_GREEN_JOBS"] = prev_env
+
+        # Golden batch partitioning must cover every group exactly once with isolated profiles.
+        api_groups = [g for g in rcg.CORE_GROUPS if not g.needs_controllers]
+        ctrl_groups = [g for g in rcg.CORE_GROUPS if g.needs_controllers]
+        batches = rcg._partition_golden_batches(api_groups, ctrl_groups, jobs=4)
+        self.assertEqual(len(batches), 4)
+        seen_names = [g.name for _ctrl, b in batches for g in b]
+        self.assertEqual(sorted(seen_names), sorted(g.name for g in rcg.CORE_GROUPS))
+        for with_ctrl, b in batches:
+            self.assertTrue(all(g.needs_controllers is with_ctrl for g in b))
+
+        # Parallel group execution runs concurrently and preserves canonical group order.
+        with tempfile.TemporaryDirectory(prefix="rk-core-green-par-") as td:
+            td_path = Path(td)
+            fake_bin = td_path / "fake_harness"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+            specs = []
+            for name, node in (
+                ("discovery", "test-kubectl-discovery"),
+                ("watch", "test-kubectl-watch"),
+                ("logs", "test-kubectl-logs"),
+            ):
+                script = td_path / f"{name}.sh"
+                script.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "sleep 0.25\n"
+                    'echo "  [PASS] kubectl-1.36 (v1.36.7) c1 [1ms]"\n'
+                    'echo "  [PASS] kubectl-1.37 (v1.37.3) c1 [1ms]"\n'
+                    'echo "  [PASS] kubectl-1.38 (v1.38.0-beta.0) c1 [1ms]"\n'
+                    f'echo "==> [{node}] summary: 3 passed, 0 failed (0.25s) '
+                    '[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0]"\n',
+                    encoding="utf-8",
+                )
+                script.chmod(script.stat().st_mode | stat.S_IXUSR)
+                specs.append(rcg.GroupSpec(name, f"{name}.sh", node, "apiserver"))
+
+            report_path = td_path / "report.json"
+            orig_root = rcg.REPO_ROOT
+            orig_groups = rcg.CORE_GROUPS
+            orig_by_name = rcg.CORE_GROUPS_BY_NAME
+            t0 = time.monotonic()
+            try:
+                rcg.REPO_ROOT = td_path
+                rcg.CORE_GROUPS = tuple(specs)
+                rcg.CORE_GROUPS_BY_NAME = {s.name: s for s in specs}
+                rc = rcg.main(
+                    [
+                        "--groups",
+                        "discovery,watch,logs",
+                        "--jobs",
+                        "3",
+                        "--harness-bin",
+                        str(fake_bin),
+                        "--skip-golden-diff",
+                        "--json-report",
+                        str(report_path),
+                    ]
+                )
+            finally:
+                rcg.REPO_ROOT = orig_root
+                rcg.CORE_GROUPS = orig_groups
+                rcg.CORE_GROUPS_BY_NAME = orig_by_name
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            # 3 x 0.25s in parallel should finish well under serial 0.75s.
+            self.assertLess(elapsed, 0.70, f"expected parallel speedup, took {elapsed:.2f}s")
+            doc = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual([g["group"] for g in doc["groups"]], ["discovery", "watch", "logs"])
 
 
 if __name__ == "__main__":
