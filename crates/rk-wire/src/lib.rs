@@ -39,6 +39,7 @@ pub mod media;
 pub mod partial;
 pub mod protobuf;
 pub mod scratch;
+pub mod splice;
 pub mod table;
 pub mod url;
 pub mod watch;
@@ -63,6 +64,7 @@ pub use protobuf::{
     write_protobuf_len_field_prefix,
 };
 pub use scratch::ScratchBuf;
+pub use splice::{ProtoRvSpan, locate_protobuf_rv, protobuf_envelope_len};
 pub use table::{
     Printer, TableOptions, default_table_for_list, default_table_for_object, table_for_list,
     table_for_object,

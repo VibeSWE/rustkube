@@ -475,6 +475,7 @@ pub(crate) struct KindOps {
     pub supports_alternate_json: bool,
     pub noop_name_generator: bool,
     pub metadata_only_proto_decode: bool,
+    pub raw_proto_passthrough: bool,
 
     pub type_id: fn() -> TypeId,
     pub default_obj: fn() -> ErasedObj,
@@ -556,6 +557,7 @@ pub(crate) const fn kind_ops_of<K: ApiKind>() -> &'static KindOps {
             supports_alternate_json: K::SUPPORTS_ALTERNATE_JSON,
             noop_name_generator: K::NOOP_NAME_GENERATOR,
             metadata_only_proto_decode: K::METADATA_ONLY_PROTO_DECODE,
+            raw_proto_passthrough: K::RAW_PROTO_PASSTHROUGH,
 
             type_id: TypeId::of::<K>,
             default_obj: || ErasedObj::new(K::default()),

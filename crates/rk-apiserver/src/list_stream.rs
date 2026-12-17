@@ -87,7 +87,7 @@ impl StreamBody {
 
     /// Receives the next chunk asynchronously.
     #[cfg(test)]
-    async fn recv(&mut self) -> Option<Result<Bytes, io::Error>> {
+    pub(crate) async fn recv(&mut self) -> Option<Result<Bytes, io::Error>> {
         let item = self.rx.recv().await;
         if matches!(item, None | Some(Err(_))) {
             self.guard = None;
@@ -531,6 +531,64 @@ pub(crate) fn try_stream_partial_metas(
     })))
 }
 
+/// Attempts to stream a large built-in `<Kind>List` directly from validated
+/// raw protobuf `k8s\0` envelopes (splicing `resourceVersion` per item without
+/// deserializing).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_stream_raw_proto(
+    ops: &'static KindOps,
+    meta: ListMeta,
+    meta_len: usize,
+    body_len: usize,
+    items: Vec<crate::raw_proto::RawProtoItem>,
+    n: Negotiated,
+    accept_encoding: &str,
+    accept: &str,
+    is_head: bool,
+) -> ApiResult<StreamOrFallback<(ListMeta, Vec<crate::raw_proto::RawProtoItem>)>> {
+    if items.len() <= STREAM_LIST_MIN_ITEMS {
+        return Ok(StreamOrFallback::Fallback((meta, items)));
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return Ok(StreamOrFallback::Fallback((meta, items)));
+    };
+    let estimated_len = body_len.saturating_add(64);
+    if estimated_len < FIRST_CHUNK_BYTES {
+        return Ok(StreamOrFallback::Fallback((meta, items)));
+    }
+    let Some(enc) = httpcache::negotiate_encoding(accept_encoding, estimated_len, true) else {
+        return Ok(StreamOrFallback::Reply(RestReply::Response(
+            not_acceptable_encoding(accept),
+        )));
+    };
+    if is_head {
+        return Ok(StreamOrFallback::Reply(RestReply::Stream(StreamResponse {
+            code: 200,
+            content_type: n.content_type(),
+            headers: stream_headers(enc),
+            warnings: Vec::new(),
+            body: StreamBody::empty(),
+        })));
+    }
+    let sink = BufCompressSink::new(enc)?;
+    let source = StreamSource::RawProtoItems {
+        ops,
+        meta,
+        meta_len,
+        body_len,
+        items,
+    };
+    let deadline = crate::request_deadline::deadline();
+    let rx = spawn_stream_pump(&handle, source, sink, deadline);
+    Ok(StreamOrFallback::Reply(RestReply::Stream(StreamResponse {
+        code: 200,
+        content_type: n.content_type(),
+        headers: stream_headers(enc),
+        warnings: Vec::new(),
+        body: rx,
+    })))
+}
+
 enum StreamSource {
     JsonItems {
         items: ErasedVec,
@@ -546,6 +604,13 @@ enum StreamSource {
         body_len: usize,
         items: ErasedVec,
         item_lens: Vec<usize>,
+    },
+    RawProtoItems {
+        ops: &'static KindOps,
+        meta: ListMeta,
+        meta_len: usize,
+        body_len: usize,
+        items: Vec<crate::raw_proto::RawProtoItem>,
     },
     ProtoPartialItems {
         meta: ListMeta,
@@ -733,6 +798,13 @@ impl PumpState {
                     meta_len,
                     body_len,
                     ..
+                }
+                | StreamSource::RawProtoItems {
+                    ops,
+                    meta,
+                    meta_len,
+                    body_len,
+                    ..
                 } => {
                     self.staged.clear();
                     rk_wire::write_protobuf_envelope_header(
@@ -791,6 +863,7 @@ impl PumpState {
             StreamSource::JsonItems { items, .. }
             | StreamSource::ProtoItems { items, .. }
             | StreamSource::ProtoPartialItems { items, .. } => items.len(),
+            StreamSource::RawProtoItems { items, .. } => items.len(),
             StreamSource::JsonMetas { metas, .. } | StreamSource::ProtoMetas { metas, .. } => {
                 metas.len()
             }
@@ -874,6 +947,30 @@ impl PumpState {
                     }
                     Ok(())
                 }));
+            }
+            StreamSource::RawProtoItems { items, .. } => {
+                for (offset, item) in items
+                    .get(start_idx..)
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                {
+                    let i = start_idx + offset;
+                    self.staged.clear();
+                    rk_wire::write_protobuf_len_field_prefix(&mut self.staged, 2, item.body_len);
+                    item.span
+                        .write_body_spliced(&item.value, &item.rv, &mut self.staged);
+                    sink.write_all(&self.staged)?;
+                    self.pending_uncompressed =
+                        self.pending_uncompressed.saturating_add(self.staged.len());
+                    next_idx = i + 1;
+                    if sink.buffered_len() >= target
+                        || (self.first_chunk && self.pending_uncompressed >= FIRST_CHUNK_BYTES)
+                        || self.pending_uncompressed >= STREAM_CHUNK_BYTES * 4
+                    {
+                        break;
+                    }
+                }
             }
             StreamSource::ProtoPartialItems {
                 items,
@@ -993,7 +1090,7 @@ impl PumpState {
             match &self.source {
                 StreamSource::JsonItems { suffix, .. } => sink.write_all(suffix)?,
                 StreamSource::JsonMetas { .. } => sink.write_all(b"]}")?,
-                StreamSource::ProtoItems { .. } => {
+                StreamSource::ProtoItems { .. } | StreamSource::RawProtoItems { .. } => {
                     self.staged.clear();
                     rk_wire::write_protobuf_envelope_trailer(&mut self.staged);
                     sink.write_all(&self.staged)?;
