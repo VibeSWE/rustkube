@@ -1813,4 +1813,109 @@ mod tests {
             "JwtAuthenticatorConfig::validate must reject unsupported claim/user rules"
         );
     }
+
+    #[test]
+    fn oidc_claim_validation_rule_key_and_bool_neq_edges() {
+        let mut base = JwtAuthenticatorConfig {
+            issuer: OidcIssuerConfig {
+                url: "https://idp.example.com".to_owned(),
+                audiences: vec!["api".to_owned()],
+                ..OidcIssuerConfig::default()
+            },
+            claim_mappings: ClaimMappings {
+                username: PrefixedClaimOrExpression {
+                    claim: Some("sub".to_owned()),
+                    ..PrefixedClaimOrExpression::default()
+                },
+                ..ClaimMappings::default()
+            },
+            ..JwtAuthenticatorConfig::default()
+        };
+        // Empty claim name, missing both, or specifying both must all fail validate().
+        base.claim_validation_rules = vec![ClaimValidationRule {
+            claim: Some(String::new()),
+            required_value: Some("x".to_owned()),
+            ..ClaimValidationRule::default()
+        }];
+        assert!(
+            base.validate().is_err(),
+            "empty claim name must be rejected"
+        );
+        base.claim_validation_rules = vec![ClaimValidationRule::default()];
+        assert!(
+            base.validate().is_err(),
+            "empty claim rule must be rejected"
+        );
+        base.claim_validation_rules = vec![ClaimValidationRule {
+            claim: Some("tenant".to_owned()),
+            required_value: Some("acme".to_owned()),
+            expression: Some("claims.tenant == 'acme'".to_owned()),
+            message: None,
+        }];
+        assert!(
+            base.validate().is_err(),
+            "rule specifying both claim and expression must be rejected"
+        );
+
+        // is_valid_claim_key rejects BOTH empty key and non-empty invalid-char key.
+        assert!(!is_valid_claim_key(""));
+        assert!(!is_valid_claim_key("bad key"));
+        assert!(!is_valid_claim_key("a&b"));
+        assert!(is_valid_claim_key("email_verified"));
+        assert!(parse_claim_predicate("claims. == 'x'").is_err());
+        assert!(parse_claim_predicate("claims.bad key == 'x'").is_err());
+        assert!(parse_claim_predicate("claims. != 'x'").is_err());
+        assert!(parse_claim_predicate("claims.bad key != 'x'").is_err());
+
+        // `!= true` and `!= false` boolean arms in parse_claim_predicate / eval_simple_claim_predicate.
+        let mut bool_claims = serde_json::Map::new();
+        bool_claims.insert("flag_t".to_owned(), serde_json::json!(true));
+        bool_claims.insert("flag_f".to_owned(), serde_json::json!(false));
+        assert!(eval_simple_claim_predicate(
+            "claims.flag_f != true",
+            &bool_claims
+        ));
+        assert!(!eval_simple_claim_predicate(
+            "claims.flag_t != true",
+            &bool_claims
+        ));
+        assert!(eval_simple_claim_predicate(
+            "claims.flag_t != false",
+            &bool_claims
+        ));
+        assert!(!eval_simple_claim_predicate(
+            "claims.flag_f != false",
+            &bool_claims
+        ));
+        assert!(!eval_simple_claim_predicate(
+            "claims.missing != true",
+            &bool_claims
+        ));
+        assert!(!eval_simple_claim_predicate(
+            "claims.missing != false",
+            &bool_claims
+        ));
+
+        // Positive group startsWith user rule (non-negated and negated on safe user).
+        let safe = Identity {
+            username: "alice".to_owned(),
+            uid: "u-2".to_owned(),
+            groups: vec!["devs".to_owned()],
+            extra: BTreeMap::new(),
+        };
+        let evil = Identity {
+            username: "alice".to_owned(),
+            uid: "u-1".to_owned(),
+            groups: vec!["system:masters".to_owned()],
+            extra: BTreeMap::new(),
+        };
+        assert!(eval_simple_user_predicate(
+            "!user.groups.exists(g, g.startsWith('system:'))",
+            &safe
+        ));
+        assert!(eval_simple_user_predicate(
+            "user.groups.exists(g, g.startsWith('system:'))",
+            &evil
+        ));
+    }
 }
