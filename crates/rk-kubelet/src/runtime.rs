@@ -388,6 +388,11 @@ pub struct Mount {
     /// Read-only bind (always `true` for Secret / ConfigMap / downwardAPI /
     /// projected volumes, whatever `volumeMounts[].readOnly` says).
     pub read_only: bool,
+    /// Opt into non-recursive read-only enforcement (`volumeMounts[].readOnly:
+    /// true` with `recursiveReadOnly: Disabled` or unset on non-forced
+    /// volumes; always `false` for writable mounts, forced-RO / security-derived
+    /// volumes, `Enabled`, and supported `IfPossible`).
+    pub non_recursive_read_only: bool,
     /// The kubelet materialised this volume itself beneath its private pod
     /// directory (`emptyDir`, Secret / ConfigMap / downwardAPI / projected,
     /// the pod's `resolv.conf`): no workload-supplied path is involved, so

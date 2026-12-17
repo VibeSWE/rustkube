@@ -563,6 +563,10 @@ pub struct LaunchMount {
     /// [`MOUNT_SOURCE_HANDOFF`] (`SCM_RIGHTS`); the launcher never opens
     /// `source_root` by pathname.
     pub source_fd: bool,
+    /// Opt into non-recursive read-only enforcement (default `false` =
+    /// recursive read-only across the cloned subtree, F-287). Only valid when
+    /// [`Self::read_only`] is `true`.
+    pub non_recursive_read_only: bool,
 }
 
 /// `--mount` option token of a non-default [`LaunchMount::propagation`].
@@ -575,11 +579,15 @@ const fn propagation_opt(p: rk_mount::MountPropagation) -> Option<&'static str> 
 }
 
 impl LaunchMount {
-    /// `ro`/`rw`, then (in this fixed order) `symlinks-beneath`,
-    /// `host-path`, `source-fd`, the propagation token and `devices`;
-    /// `None` / `false` add nothing, so every released spelling is unchanged.
+    /// `ro`/`rw`, then (in this fixed order) `non-recursive-ro`,
+    /// `symlinks-beneath`, `host-path`, `source-fd`, the propagation token and
+    /// `devices`; `None` / `false` add nothing, so every released spelling is
+    /// unchanged.
     fn opts_arg(&self) -> String {
         let mut o = String::from(if self.read_only { "ro" } else { "rw" });
+        if self.non_recursive_read_only {
+            o.push_str(",non-recursive-ro");
+        }
         if self.subpath_symlinks_beneath {
             o.push_str(",symlinks-beneath");
         }
@@ -609,10 +617,11 @@ impl LaunchMount {
             "rw" => false,
             _ => return None,
         };
-        let (mut symlinks, mut host, mut source_fd, mut prop, mut devices) =
-            (false, false, false, P::None, false);
+        let (mut non_recursive_ro, mut symlinks, mut host, mut source_fd, mut prop, mut devices) =
+            (false, false, false, false, P::None, false);
         for tok in it {
             match tok {
+                "non-recursive-ro" => non_recursive_ro = true,
                 "symlinks-beneath" => symlinks = true,
                 "host-path" => host = true,
                 "source-fd" => source_fd = true,
@@ -622,8 +631,12 @@ impl LaunchMount {
                 _ => return None,
             }
         }
+        if non_recursive_ro && !read_only {
+            return None;
+        }
         let parsed = Self {
             read_only,
+            non_recursive_read_only: non_recursive_ro,
             subpath_symlinks_beneath: symlinks,
             host_path: host,
             propagation: prop,
@@ -4199,6 +4212,7 @@ struct AppliedMount {
     fd: OwnedFd,
     mount_id: u64,
     read_only: bool,
+    non_recursive_read_only: bool,
     /// [`LaunchMount::devices`], authorized by [`check_launch_devices`]: the
     /// post-pivot re-verification then requires `nosuid` only (never
     /// `nodev`).
@@ -4417,6 +4431,14 @@ fn devcg_refused(container_path: &Path) -> io::Error {
 /// # Errors
 /// The first unauthorized bind.
 pub fn check_launch_binds(spec: &LaunchSpec) -> io::Result<()> {
+    for m in &spec.mounts {
+        if m.non_recursive_read_only && !m.read_only {
+            return Err(bad(&format!(
+                "mount {}: non-recursive read-only requires read_only",
+                m.container_path.display()
+            )));
+        }
+    }
     check_launch_propagation(spec)?;
     check_launch_devices(spec)
 }
@@ -5000,6 +5022,7 @@ fn apply_bind_mounts(
         // nested inside this one needs its mount point created first.
         let mode = VolumeMode {
             read_only: false,
+            non_recursive_read_only: false,
             harden_kernel_fs,
             devices: m.devices,
             devcg,
@@ -5012,6 +5035,7 @@ fn apply_bind_mounts(
             fd,
             mount_id,
             read_only: m.read_only,
+            non_recursive_read_only: m.non_recursive_read_only,
             devices: m.devices,
             tree_ids,
         });
@@ -5030,6 +5054,7 @@ fn apply_bind_mounts(
     for a in applied.iter().filter(|a| a.read_only) {
         let mode = VolumeMode {
             read_only: true,
+            non_recursive_read_only: a.non_recursive_read_only,
             harden_kernel_fs,
             devices: a.devices,
             devcg,
@@ -5106,8 +5131,14 @@ pub fn volume_mount_must_be_readonly(
 /// How one attached pod-volume tree is hardened ([`harden_volume_tree`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VolumeMode {
-    /// The volume was requested read-only (every mount of the tree `ro`).
+    /// The volume was requested read-only (every mount of the tree `ro`, unless
+    /// [`Self::non_recursive_read_only`] limits added `MS_RDONLY` to the root).
     pub read_only: bool,
+    /// Opt-in non-recursive read-only: only the mount root receives added
+    /// `MS_RDONLY`; child mounts keep their inherited `ro`/`rw` mode while
+    /// retaining full tree-wide `nosuid`, applicable `nodev`, and kernel
+    /// pseudo-fs `ro,noexec` hardening.
+    pub non_recursive_read_only: bool,
     /// Non-privileged container ([`should_harden_volume_kernel_fs`]): every
     /// kernel pseudo-fs of the tree is forced `ro,noexec`.
     pub harden_kernel_fs: bool,
@@ -5128,6 +5159,19 @@ impl VolumeMode {
     /// of a non-privileged one whose device program is attached.
     const fn keeps_devices(self) -> bool {
         self.devices && (!self.harden_kernel_fs || self.devcg)
+    }
+
+    /// Effective per-mount mode for one mount in the subtree: non-recursive RO
+    /// only requires added `MS_RDONLY` on the root (`is_root`), leaving child
+    /// mounts' inherited `ro`/`rw` mode untouched while keeping `harden_kernel_fs`,
+    /// `nosuid`, and applicable `nodev` across the entire tree.
+    #[must_use]
+    pub const fn for_mount(self, is_root: bool) -> Self {
+        Self {
+            read_only: self.read_only && (!self.non_recursive_read_only || is_root),
+            non_recursive_read_only: false,
+            ..self
+        }
     }
 }
 
@@ -5174,6 +5218,7 @@ pub fn volume_remount_flags_for(
         inherited,
         VolumeMode {
             read_only,
+            non_recursive_read_only: false,
             harden_kernel_fs,
             devices: false,
             devcg: false,
@@ -5241,6 +5286,7 @@ pub fn volume_mount_hardened_for_devices(
         t,
         VolumeMode {
             read_only,
+            non_recursive_read_only: false,
             harden_kernel_fs,
             devices,
             devcg: false,
@@ -5290,10 +5336,14 @@ fn harden_volume_tree(
     use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
     let VolumeMode {
         read_only,
+        non_recursive_read_only,
         harden_kernel_fs,
         devices,
         devcg,
     } = mode;
+    if non_recursive_read_only && !read_only {
+        return Err(bad("non-recursive read-only requires read_only"));
+    }
     if devices && harden_kernel_fs && !devcg {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -5306,6 +5356,7 @@ fn harden_volume_tree(
     let mut covered = Vec::new();
     let mut ids = Vec::new();
     let mut forced_ro_ids = Vec::new();
+    let mut inherited_ro_ids = Vec::new();
     let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
     let mut tree = mounts_under(&info, &canon);
     if let Some(only) = only {
@@ -5337,11 +5388,12 @@ fn harden_volume_tree(
         if is_forced_ro {
             forced_ro_ids.push(t.id);
         }
-        let flags = volume_remount_flags_mode(
-            rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?,
-            mode,
-            &t.fstype,
-        );
+        let inherited = rk_mount::inherited_mount_flags(&fd).map_err(rk_err("fstatvfs"))?;
+        if inherited.contains(MountFlags::RDONLY) {
+            inherited_ro_ids.push(t.id);
+        }
+        let mount_mode = mode.for_mount(t.id == root_id);
+        let flags = volume_remount_flags_mode(inherited, mount_mode, &t.fstype);
         step(
             "remount pod volume nodev,nosuid",
             rustix::mount::mount_remount(proc_fd_path(fd.as_fd()), flags, ""),
@@ -5368,10 +5420,13 @@ fn harden_volume_tree(
         if !ids.contains(&t.id) || covered.contains(&t.id) {
             continue;
         }
-        let must_ro = read_only || forced_ro_ids.contains(&t.id);
+        let mount_mode = mode.for_mount(t.id == root_id);
+        let must_ro = mount_mode.read_only
+            || forced_ro_ids.contains(&t.id)
+            || inherited_ro_ids.contains(&t.id);
         let want = VolumeMode {
             read_only: must_ro,
-            ..mode
+            ..mount_mode
         };
         if !volume_mount_hardened_mode(&t, want) {
             return Err(io::Error::new(
@@ -9531,6 +9586,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         }
     }
 
@@ -9977,6 +10033,7 @@ mod tests {
         );
         let non_priv = VolumeMode {
             read_only: false,
+            non_recursive_read_only: false,
             harden_kernel_fs: true,
             devices: true,
             devcg: false,
@@ -10053,6 +10110,7 @@ mod tests {
         // devtmpfs must be `ro,noexec`; without `devcg` `nodev` is required.
         let np = |devcg| VolumeMode {
             read_only: false,
+            non_recursive_read_only: false,
             harden_kernel_fs: true,
             devices: true,
             devcg,
@@ -10427,7 +10485,7 @@ mod tests {
     }
 
     /// Kills and reaps the process holding a test user namespace.
-    struct Reap(std::process::Child);
+    pub(super) struct Reap(std::process::Child);
     impl Drop for Reap {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -10439,7 +10497,7 @@ mod tests {
     /// idmapped mounts: `unshare -U` (no maps of its own), mapped by us
     /// (root) once it has unshared. Keep the [`Reap`] alive while the fd is
     /// used.
-    fn mapped_userns(host_start: u32) -> (Reap, std::fs::File) {
+    pub(super) fn mapped_userns(host_start: u32) -> (Reap, std::fs::File) {
         use std::os::unix::fs::MetadataExt;
         let holder = Reap(
             std::process::Command::new("unshare")
@@ -11717,6 +11775,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         };
         let e = prepare_bind_mounts(None, std::slice::from_ref(&m), &mut [], None).unwrap_err();
         assert!(e.to_string().contains("--volume-root"), "{e}");
@@ -11758,6 +11817,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: true,
+            non_recursive_read_only: false,
         };
         // Valid passed fd + sub_path succeeds.
         adopt_passed_mount_source(&hm, Some(open_dir_path(&dir)))
@@ -14920,3 +14980,7 @@ mod tests {
         assert_eq!(&buf[..2], b"ok");
     }
 }
+
+#[cfg(test)]
+#[path = "launch_rro_tests.rs"]
+mod rro_tests;

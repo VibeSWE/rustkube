@@ -7732,6 +7732,7 @@ impl<E: KubeletEnv> Worker<E> {
             sub_path: String::new(),
             container_path: "/etc/hosts".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             // Rendered by the kubelet into its pod directory.
             kubelet_managed: true,
@@ -7816,6 +7817,7 @@ impl<E: KubeletEnv> Worker<E> {
             vols,
             &ro_vols,
             pod.spec.host_users == Some(false),
+            supports_rro,
             &|s| expand(s, &lookup),
         )?;
         let mut all_devices = devices.devices;
@@ -7832,6 +7834,7 @@ impl<E: KubeletEnv> Worker<E> {
                     sub_path: String::new(),
                     container_path: "/etc/resolv.conf".to_owned(),
                     read_only: true,
+                    non_recursive_read_only: false,
                     atomic_writer: false,
                     // Rendered by the kubelet into its pod directory.
                     kubelet_managed: true,
@@ -7857,6 +7860,7 @@ impl<E: KubeletEnv> Worker<E> {
                 sub_path: String::new(),
                 container_path: c.termination_message_path.clone(),
                 read_only: false,
+                non_recursive_read_only: false,
                 atomic_writer: false,
                 // Created by the kubelet in its pod directory.
                 kubelet_managed: true,
@@ -8842,6 +8846,7 @@ impl<E: KubeletEnv> Worker<E> {
             pv,
             &forced_read_only(&self.pod),
             self.pod.spec.host_users == Some(false),
+            self.supports_recursive_read_only(),
             &|s| s.to_owned(),
         ) {
             Ok(ms) => match ms.into_iter().next() {

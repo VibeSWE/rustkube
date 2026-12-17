@@ -152,6 +152,9 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             // never covered by a volume (the launcher re-checks after resolution).
             return bad("mount container_path must not cover /sys/fs/cgroup");
         }
+        if m.non_recursive_read_only && !m.read_only {
+            return bad("mount non_recursive_read_only requires read_only");
+        }
         // Any propagating mode (`HostToContainer` or `Bidirectional`, across
         // every volume type: `hostPath`, passed-fd, CSI publish, `emptyDir`,
         // etc.) requires an explicitly privileged container holding every
@@ -2335,6 +2338,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -2397,6 +2401,7 @@ mod tests {
             propagation: p,
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -2487,6 +2492,7 @@ mod tests {
             propagation: rk_mount::MountPropagation::None,
             devices,
             source_fd: false,
+            non_recursive_read_only: false,
         };
         let all = crate::launch::PRIVILEGED_CAPS;
         let mut s = spec();
@@ -2630,6 +2636,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         }];
         let vr = Some(Path::new("/var/lib/rk/kubelet/pods"));
         // Path-based hostPath without a passed fd is ALWAYS rejected (no exemption).

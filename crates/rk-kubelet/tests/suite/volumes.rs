@@ -421,6 +421,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         sub_path: sub.to_owned(),
         container_path: "/etc/app.conf".to_owned(),
         read_only: true,
+        non_recursive_read_only: false,
         atomic_writer: false,
         kubelet_managed: false,
         create_missing_sub_path: false,
@@ -752,6 +753,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         sub_path: sub.to_owned(),
         container_path: "/data".to_owned(),
         read_only: false,
+        non_recursive_read_only: false,
         atomic_writer: false,
         kubelet_managed: false,
         create_missing_sub_path: vols.kubelet_managed.contains("data"),
@@ -963,6 +965,7 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
         &vols,
         &std::collections::BTreeSet::new(),
         false,
+        true,
         &str::to_owned,
     )
     .expect("mounts");
@@ -1086,6 +1089,7 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
         &vols,
         &std::collections::BTreeSet::new(),
         false,
+        true,
         &str::to_owned,
     )
     .expect("mounts");
@@ -1197,6 +1201,7 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
         sub_path: "other".to_owned(),
         container_path: "/h".to_owned(),
         read_only: false,
+        non_recursive_read_only: false,
         atomic_writer: false,
         kubelet_managed: false,
         create_missing_sub_path: false,
@@ -1265,6 +1270,7 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
         sub_path: "a/b/c".to_owned(),
         container_path: "/data".to_owned(),
         read_only: false,
+        non_recursive_read_only: false,
         atomic_writer: false,
         kubelet_managed: true,
         create_missing_sub_path: true,
@@ -1330,6 +1336,7 @@ fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
         sub_path: "file.txt".to_owned(),
         container_path: "/etc/file.txt".to_owned(),
         read_only: true,
+        non_recursive_read_only: false,
         atomic_writer: false,
         kubelet_managed: true,
         create_missing_sub_path: true,
@@ -1357,6 +1364,7 @@ fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
         sub_path: "made/nested".to_owned(),
         container_path: "/work".to_owned(),
         read_only: false,
+        non_recursive_read_only: false,
         atomic_writer: false,
         kubelet_managed: true,
         create_missing_sub_path: true,
@@ -1429,6 +1437,7 @@ fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
         sub_path: "app.conf".to_owned(),
         container_path: "/etc/app.conf".to_owned(),
         read_only: true,
+        non_recursive_read_only: false,
         atomic_writer: true,
         kubelet_managed: true,
         create_missing_sub_path: false,
@@ -1737,8 +1746,15 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
         ..v1::Container::default()
     };
     let none = std::collections::BTreeSet::new();
-    let ok = container_mounts(&mk(Some(true), false), &vols, &none, false, &str::to_owned)
-        .expect("privileged Bidirectional");
+    let ok = container_mounts(
+        &mk(Some(true), false),
+        &vols,
+        &none,
+        false,
+        true,
+        &str::to_owned,
+    )
+    .expect("privileged Bidirectional");
     let by = |p: &str| {
         ok.iter()
             .find(|m| m.container_path == p)
@@ -1775,6 +1791,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
             &vols,
             ro,
             false,
+            true,
             &str::to_owned,
         )
         .expect("HostToContainer allowed outside hostUsers:false");
@@ -1787,6 +1804,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
         &h2c_only(mk(Some(true), false)),
         &vols,
         &none_ro,
+        true,
         true,
         &str::to_owned,
     )
@@ -1808,7 +1826,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
         } else {
             std::collections::BTreeSet::new()
         };
-        let e = container_mounts(&c, &vols, &ro, userns, &str::to_owned).unwrap_err();
+        let e = container_mounts(&c, &vols, &ro, userns, true, &str::to_owned).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Config);
         assert!(e.to_string().contains(why), "{why}: {e}");
     }
@@ -2163,8 +2181,8 @@ fn sonobuoy_systemd_logs_root_host_path_plans_and_pins_slash() {
     assert!(vols.kubelet_managed.contains("results"));
 
     let none = std::collections::BTreeSet::new();
-    let node =
-        container_mounts(&plugin, &vols, &none, false, &str::to_owned).expect("plugin mounts");
+    let node = container_mounts(&plugin, &vols, &none, false, true, &str::to_owned)
+        .expect("plugin mounts");
     let [node] = node.as_slice() else {
         panic!("one /node mount: {node:?}");
     };
@@ -2177,8 +2195,8 @@ fn sonobuoy_systemd_logs_root_host_path_plans_and_pins_slash() {
     assert_eq!(node.pinned_id(), Some((slash.dev(), slash.ino())));
     drop(node.open_source().expect("whole-volume bind source"));
 
-    let results =
-        container_mounts(&worker, &vols, &none, false, &str::to_owned).expect("worker mounts");
+    let results = container_mounts(&worker, &vols, &none, false, true, &str::to_owned)
+        .expect("worker mounts");
     let [results] = results.as_slice() else {
         panic!("one results mount: {results:?}");
     };
@@ -2904,8 +2922,9 @@ fn image_volumes_plan_only_resolved_images_and_are_forced_read_only() {
         mount_at("volume", "/s", "dir"),
     ];
     let none = std::collections::BTreeSet::new();
-    let mounts = rk_kubelet::volumes::container_mounts(&c, &vols, &none, false, &str::to_owned)
-        .expect("mounts");
+    let mounts =
+        rk_kubelet::volumes::container_mounts(&c, &vols, &none, false, true, &str::to_owned)
+            .expect("mounts");
     assert!(
         mounts
             .iter()
@@ -3608,6 +3627,121 @@ async fn container_status_reports_the_resolved_recursive_read_only_mode() {
             m("rro-disabled", true, Some("Disabled")),
             m("ro", true, Some("Disabled")),
             m("rw", false, None),
+        ]
+    );
+    let cids = h.containers_named(&p.metadata.uid, "busybox");
+    assert_eq!(cids.len(), 1);
+    let cfg =
+        h.rt.container_config(&cids[0].id)
+            .expect("container config");
+    let rt_mounts: Vec<(&str, bool, bool)> = cfg
+        .mounts
+        .iter()
+        .filter(|m| m.container_path.starts_with("/mnt-"))
+        .map(|m| {
+            (
+                m.container_path.as_str(),
+                m.read_only,
+                m.non_recursive_read_only,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rt_mounts,
+        [
+            ("/mnt-rro", true, false),
+            ("/mnt-rro-if-possible", true, false),
+            ("/mnt-rro-disabled", true, true),
+            ("/mnt-ro", true, true),
+            ("/mnt-rw", false, false),
+        ]
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// F-287 + PR4: `PodWorker` preserves recursive RO (`non_recursive_read_only = false`)
+/// on forced-RO volumes (`configMap`/`secret`) even when mounted `readOnly: true`
+/// with `recursiveReadOnly: Disabled` or unset, while ordinary `emptyDir`
+/// `IfPossible` falls back to `non_recursive_read_only = true` when the runtime
+/// does not support RRO.
+#[tokio::test(start_paused = true)]
+async fn pod_worker_preserves_forced_ro_recursive_and_falls_back_if_possible() {
+    let h = Harness::start().await;
+    h.api.create(&config_map("cm", &[("k", "v")])).expect("cm");
+    let mut c = container("busybox");
+    c.volume_mounts = vec![
+        v1::VolumeMount {
+            name: "empty".to_owned(),
+            mount_path: "/mnt-ifp".to_owned(),
+            read_only: true,
+            recursive_read_only: Some("IfPossible".to_owned()),
+            ..v1::VolumeMount::default()
+        },
+        v1::VolumeMount {
+            name: "cfg".to_owned(),
+            mount_path: "/mnt-cfg-dis".to_owned(),
+            read_only: true,
+            recursive_read_only: Some("Disabled".to_owned()),
+            ..v1::VolumeMount::default()
+        },
+        v1::VolumeMount {
+            name: "cfg".to_owned(),
+            mount_path: "/mnt-cfg-none".to_owned(),
+            read_only: true,
+            ..v1::VolumeMount::default()
+        },
+    ];
+    let mut p = pod("rro-forced", vec![c]);
+    p.spec.volumes = vec![
+        vol(
+            "empty",
+            v1::VolumeSource {
+                empty_dir: Some(Box::default()),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "cfg",
+            v1::VolumeSource {
+                config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                    local_object_reference: cm_source("cm"),
+                    ..v1::ConfigMapVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+    // Runtime without RRO support (`supports_rro = false`, default on fake).
+    h.create_pod(&p);
+    wait_until("Running", Duration::from_secs(30), || {
+        h.pod("rro-forced")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let p = h.pod("rro-forced").expect("pod");
+    let cids = h.containers_named(&p.metadata.uid, "busybox");
+    assert_eq!(cids.len(), 1);
+    let cfg =
+        h.rt.container_config(&cids[0].id)
+            .expect("container config");
+    let rt_mounts: Vec<(&str, bool, bool)> = cfg
+        .mounts
+        .iter()
+        .filter(|m| m.container_path.starts_with("/mnt-"))
+        .map(|m| {
+            (
+                m.container_path.as_str(),
+                m.read_only,
+                m.non_recursive_read_only,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rt_mounts,
+        [
+            ("/mnt-ifp", true, true),
+            ("/mnt-cfg-dis", true, false),
+            ("/mnt-cfg-none", true, false),
         ]
     );
     h.kubelet.shutdown().await;
