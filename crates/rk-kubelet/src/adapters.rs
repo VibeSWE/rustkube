@@ -1462,9 +1462,10 @@ pub fn oci_registry_auth(
     Some(RegistryAuth {
         username: creds.username.clone(),
         password: creds.password.clone(),
-        identity_token: creds.identity_token.clone().unwrap_or_default(),
+        auth: String::new(),
         server_address: format!("https://{}", reference.registry()),
-        ..RegistryAuth::default()
+        identity_token: creds.identity_token.clone().unwrap_or_default(),
+        registry_token: String::new(),
     })
 }
 

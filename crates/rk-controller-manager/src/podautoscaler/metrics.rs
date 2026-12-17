@@ -101,9 +101,10 @@ pub fn get_resource_utilization_ratio(
     if requests_total == 0 {
         return Err("no metrics returned matched known pods".to_owned());
     }
-    // Go: `int32((metricsTotal * 100) / requestsTotal)` (truncating).
-    #[allow(clippy::cast_possible_truncation)]
-    let current = (metrics_total.saturating_mul(100) / requests_total) as i32;
+    // Go: `int32((metricsTotal * 100) / requestsTotal)` — clamp instead of
+    // wrapping to negative on overflow.
+    let raw_pct = metrics_total.saturating_mul(100) / requests_total;
+    let current = i32::try_from(raw_pct).unwrap_or(if raw_pct < 0 { i32::MIN } else { i32::MAX });
     Ok((
         f64::from(current) / f64::from(target_utilization),
         current,
@@ -774,5 +775,34 @@ impl MetricsClient for RestMetricsClient {
             out.push(parse_json_milli(m.get("value"), "value").map_err(fail)?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod exploit_tests {
+    use super::*;
+
+    #[test]
+    fn exploit_hpa_utilization_overflow_clamps_to_i32_max() {
+        let mut metrics = PodMetricsInfo::new();
+        metrics.insert(
+            "pod-0".to_owned(),
+            PodMetric {
+                timestamp: 1,
+                window: DEFAULT_METRIC_WINDOW,
+                value: 30_000_000, // 30M milli-units against 1 milli-unit request => 3_000_000_000% > i32::MAX
+            },
+        );
+        let mut requests = BTreeMap::new();
+        requests.insert("pod-0".to_owned(), 1);
+        let (ratio, util_pct, _avg) =
+            get_resource_utilization_ratio(&metrics, &requests, 50).unwrap();
+        assert_eq!(
+            util_pct,
+            i32::MAX,
+            "utilization overflow must clamp to i32::MAX, never wrap negative"
+        );
+        assert!(ratio > 0.0, "ratio must stay positive on overflow");
     }
 }

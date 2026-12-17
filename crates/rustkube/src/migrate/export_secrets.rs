@@ -327,8 +327,8 @@ impl K3sSecretTarget {
                 rng.fill(&mut nonce_bytes)
                     .map_err(|_e| "CSPRNG failed generating AES-GCM nonce".to_owned())?;
                 let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-                let mut in_out = plaintext.to_vec();
-                lsk.seal_in_place_append_tag(nonce, Aad::from(storage_key), &mut in_out)
+                let mut in_out = Zeroizing::new(plaintext.to_vec());
+                lsk.seal_in_place_append_tag(nonce, Aad::from(storage_key), &mut *in_out)
                     .map_err(|_e| "AES-GCM seal failed".to_owned())?;
                 let prefix = format!("k8s:enc:aesgcm:v1:{key_name}:");
                 let mut out = Vec::with_capacity(prefix.len() + AESGCM_NONCE + in_out.len());
@@ -388,7 +388,7 @@ impl K3sSecretTarget {
                 let nonce = Nonce::try_assume_unique_for_key(nonce_slice)
                     .map_err(|_e| "AES-GCM nonce length mismatch".to_owned())?;
                 let lsk = aes_gcm_key(key)?;
-                let mut in_out = ct.to_vec();
+                let mut in_out = Zeroizing::new(ct.to_vec());
                 let plain = lsk
                     .open_in_place(nonce, Aad::from(storage_key), &mut in_out)
                     .map_err(|_e| "AES-GCM open failed: authentication error".to_owned())?;

@@ -40,17 +40,64 @@ pub struct KubeletTarget {
     pub addr: SocketAddr,
 }
 
+/// Returns `true` iff `ip` is a global-unicast address eligible for remote
+/// kubelet scraping: rejects loopback, link-local (including cloud metadata
+/// `169.254.169.254`), unspecified, multicast, broadcast, and IPv4-mapped IPv6
+/// addresses to prevent SSRF via forged `Node.status.addresses`.
+#[must_use]
+pub fn is_global_unicast_kubelet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_link_local())
+        }
+        IpAddr::V6(v6) => {
+            if v6.to_ipv4_mapped().is_some() {
+                return false;
+            }
+            let link_local = (v6.segments().first().copied().unwrap_or(0) & 0xffc0) == 0xfe80;
+            !(v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() || link_local)
+        }
+    }
+}
+
+fn is_allowed_kubelet_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    if allow_loopback && ip.is_loopback() {
+        return true;
+    }
+    is_global_unicast_kubelet_ip(ip)
+}
+
 /// The kubelet endpoint of `node`: the first `preferred` address type with
-/// an IP address (a `Hostname`-only node has no target), and the published
-/// kubelet port, else [`DEFAULT_KUBELET_PORT`].
+/// a global-unicast IP address (a `Hostname`-only node or one advertising only
+/// loopback / link-local / multicast / unspecified / IPv4-mapped IPv6 addresses
+/// has no target), and the published kubelet port, else [`DEFAULT_KUBELET_PORT`].
 #[must_use]
 pub fn kubelet_target(node: &Node, preferred: &[&str]) -> Option<KubeletTarget> {
+    kubelet_target_with_loopback(node, preferred, false)
+}
+
+/// Like [`kubelet_target`], with an explicit opt-in (`allow_loopback`) for
+/// co-hosted loopback test harnesses (`127.0.0.0/8`, `::1`). Link-local,
+/// unspecified, multicast, broadcast, and IPv4-mapped IPv6 addresses are
+/// always rejected.
+#[must_use]
+pub fn kubelet_target_with_loopback(
+    node: &Node,
+    preferred: &[&str],
+    allow_loopback: bool,
+) -> Option<KubeletTarget> {
     let addrs = &node.status.addresses;
     let ip = preferred.iter().find_map(|t| {
-        addrs
-            .iter()
-            .filter(|a| a.type_ == *t)
-            .find_map(|a| a.address.parse::<IpAddr>().ok())
+        addrs.iter().filter(|a| a.type_ == *t).find_map(|a| {
+            a.address
+                .parse::<IpAddr>()
+                .ok()
+                .filter(|ip| is_allowed_kubelet_ip(*ip, allow_loopback))
+        })
     })?;
     let port = u16::try_from(node.status.daemon_endpoints.kubelet_endpoint.port)
         .ok()
@@ -69,10 +116,22 @@ pub fn plan_targets<'a>(
     local: Option<&str>,
     preferred: &[&str],
 ) -> Vec<KubeletTarget> {
+    plan_targets_with_loopback(nodes, local, preferred, false)
+}
+
+/// Like [`plan_targets`], forwarding `allow_loopback` to
+/// [`kubelet_target_with_loopback`].
+#[must_use]
+pub fn plan_targets_with_loopback<'a>(
+    nodes: impl IntoIterator<Item = &'a Node>,
+    local: Option<&str>,
+    preferred: &[&str],
+    allow_loopback: bool,
+) -> Vec<KubeletTarget> {
     let mut out: Vec<KubeletTarget> = nodes
         .into_iter()
         .filter(|n| !n.metadata.name.is_empty() && Some(n.metadata.name.as_str()) != local)
-        .filter_map(|n| kubelet_target(n, preferred))
+        .filter_map(|n| kubelet_target_with_loopback(n, preferred, allow_loopback))
         .collect();
     out.sort();
     out.dedup_by(|a, b| a.node == b.node);

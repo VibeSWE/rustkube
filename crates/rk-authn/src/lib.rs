@@ -109,3 +109,4 @@ pub use oidc_auth::{
     VerifiedOidcToken,
 };
 pub use x509::{CaBundle, MemoLookup, X509Authenticator, X509ConnCache};
+pub use zeroize::{Zeroize, Zeroizing};

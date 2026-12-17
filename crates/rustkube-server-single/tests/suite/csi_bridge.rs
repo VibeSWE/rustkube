@@ -180,7 +180,7 @@ async fn install_with_caps(
     name: &str,
     caps: Vec<NodeRpcType>,
 ) -> Plugin {
-    let dir = data.join("plugins").join(name);
+    let dir = reg_dir.parent().unwrap_or(data).join("plugins").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     let endpoint = dir.join("csi.sock");
     let mut cfg = MockCsiConfig::new(name);
@@ -5656,7 +5656,6 @@ impl rk_kubelet::KubeletEnv for R4Env {
 
 struct R4Host {
     node_name: String,
-    data: PathBuf,
     kubelet_root: PathBuf,
     reg_dir: PathBuf,
     mounts: MountMirror,
@@ -5751,7 +5750,6 @@ impl R4Host {
             .expect("create the bridge test service account");
             Self {
                 node_name: node_name.to_owned(),
-                data,
                 kubelet_root,
                 reg_dir,
                 mounts,
@@ -5769,7 +5767,7 @@ impl R4Host {
         caps: Vec<NodeRpcType>,
     ) -> Pin<Box<impl Future<Output = Plugin> + 'a>> {
         Box::pin(async move {
-            let dir = self.data.join("plugins").join(name);
+            let dir = self.kubelet_root.join("plugins").join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let endpoint = dir.join("csi.sock");
             let mut cfg = MockCsiConfig::new(name);

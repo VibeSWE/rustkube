@@ -7,7 +7,7 @@ use rk_metrics_api::{MetricsSource, TextSource};
 
 use super::{
     DEFAULT_KUBELET_PORT, HealthChange, KubeletTarget, ScrapeHealth, SourceSet, kubelet_target,
-    plan_targets,
+    kubelet_target_with_loopback, plan_targets, plan_targets_with_loopback,
 };
 
 const PREFERRED: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
@@ -201,4 +201,77 @@ fn a_failing_node_is_reported_once_per_state_change() {
     // A failing node that was deleted is forgotten without a "recovered".
     assert_eq!(h.observe(&other, all).len(), 1);
     assert!(h.observe(&BTreeMap::new(), |n: &str| n != "w").is_empty());
+}
+
+#[test]
+fn exploit_kubelet_target_rejects_ssrf_non_global_unicast_ips() {
+    for bad_ip in [
+        "127.0.0.1",
+        "127.0.0.53",
+        "::1",
+        "169.254.169.254",
+        "fe80::1",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+        "255.255.255.255",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let n = node("evil", &[("InternalIP", bad_ip)], 10250);
+        assert_eq!(
+            kubelet_target(&n, &PREFERRED),
+            None,
+            "kubelet_target must reject SSRF / non-global-unicast IP {bad_ip}"
+        );
+    }
+}
+
+#[test]
+fn allow_loopback_permits_only_loopback_and_still_blocks_other_ssrf_ips() {
+    let v4_loopback = node("agent-v4", &[("InternalIP", "127.0.0.1")], 10250);
+    let v6_loopback = node("agent-v6", &[("InternalIP", "::1")], 10250);
+    assert_eq!(
+        kubelet_target_with_loopback(&v4_loopback, &PREFERRED, false),
+        None
+    );
+    assert_eq!(
+        kubelet_target_with_loopback(&v6_loopback, &PREFERRED, false),
+        None
+    );
+    assert_eq!(
+        kubelet_target_with_loopback(&v4_loopback, &PREFERRED, true),
+        Some(target("agent-v4", "127.0.0.1:10250"))
+    );
+    assert_eq!(
+        kubelet_target_with_loopback(&v6_loopback, &PREFERRED, true),
+        Some(target("agent-v6", "[::1]:10250"))
+    );
+    assert!(plan_targets(std::slice::from_ref(&v4_loopback), None, &PREFERRED).is_empty());
+    assert_eq!(
+        plan_targets_with_loopback(&[v4_loopback, v6_loopback], None, &PREFERRED, true),
+        vec![
+            target("agent-v4", "127.0.0.1:10250"),
+            target("agent-v6", "[::1]:10250"),
+        ]
+    );
+    for still_blocked in [
+        "169.254.169.254",
+        "fe80::1",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+        "255.255.255.255",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let n = node("evil", &[("InternalIP", still_blocked)], 10250);
+        assert_eq!(
+            kubelet_target_with_loopback(&n, &PREFERRED, true),
+            None,
+            "allow_loopback must still reject non-loopback SSRF IP {still_blocked}"
+        );
+    }
 }

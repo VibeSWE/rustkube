@@ -160,6 +160,7 @@ async fn metrics_api_reports_every_nodes_kubelet_and_omits_unscrapable_ones() {
     let dir = TempDir::new().unwrap();
     let mut cfg = ServerConfig::for_tests(dir.path());
     cfg.storage = StorageMode::Ephemeral;
+    cfg.allow_loopback_kubelet_metrics = true;
     "server-node".clone_into(&mut cfg.node_name);
     let handle = SingleNodeServer::start(cfg).await.unwrap();
     let addr = handle.local_addr();

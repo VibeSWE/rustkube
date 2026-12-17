@@ -71,6 +71,7 @@ impl LocalResizeCommand {
             Self::BtrfsResize { mount_point } => vec![
                 "filesystem".to_owned(),
                 "resize".to_owned(),
+                "--".to_owned(),
                 "max".to_owned(),
                 mount_point.clone(),
             ],
@@ -411,13 +412,21 @@ fn execute(
     Ok(LocalResizeOutcome::Resized { command })
 }
 
+fn resolve_canonical_path(path: &str, runner: &dyn LocalResizeRunner) -> Result<String, String> {
+    let canonical = runner.canonical_path(path)?;
+    if !canonical.starts_with('/') || canonical.contains('\0') {
+        return Err(format!(
+            "local volume canonical path {canonical:?} must be an absolute path starting with '/'"
+        ));
+    }
+    Ok(canonical)
+}
+
 fn expand_directory(
     path: &str,
     runner: &dyn LocalResizeRunner,
 ) -> Result<LocalResizeOutcome, String> {
-    let canonical = runner
-        .canonical_path(path)
-        .unwrap_or_else(|_| path.to_owned());
+    let canonical = resolve_canonical_path(path, runner)?;
     let entries = parse_mountinfo(&runner.read_mountinfo()?);
     let Some(entry) =
         find_mountpoint(&entries, &canonical).or_else(|| find_mountpoint(&entries, path))
@@ -425,6 +434,12 @@ fn expand_directory(
         // Upstream: directory-based local volumes are a no-op.
         return Ok(LocalResizeOutcome::Noop);
     };
+    if !entry.mount_point.starts_with('/') || entry.mount_point.contains('\0') {
+        return Err(format!(
+            "local volume mount point {:?} must start with '/'",
+            entry.mount_point
+        ));
+    }
     let Some(command) = command_for_mounted(entry)? else {
         return Ok(LocalResizeOutcome::Noop);
     };
@@ -435,11 +450,15 @@ fn expand_block_device(
     path: &str,
     runner: &dyn LocalResizeRunner,
 ) -> Result<LocalResizeOutcome, String> {
-    let canonical = runner
-        .canonical_path(path)
-        .unwrap_or_else(|_| path.to_owned());
+    let canonical = resolve_canonical_path(path, runner)?;
     let entries = parse_mountinfo(&runner.read_mountinfo()?);
     if let Some(entry) = find_device(&entries, &canonical).or_else(|| find_device(&entries, path)) {
+        if !entry.mount_point.starts_with('/') || entry.mount_point.contains('\0') {
+            return Err(format!(
+                "local volume mount point {:?} must start with '/'",
+                entry.mount_point
+            ));
+        }
         let command = command_for_fs(&entry.fs_type, &canonical, Some(&entry.mount_point))?;
         return execute(command, runner);
     }
@@ -449,6 +468,7 @@ fn expand_block_device(
         "TYPE".to_owned(),
         "-o".to_owned(),
         "value".to_owned(),
+        "--".to_owned(),
         canonical.clone(),
     ];
     let output = runner.run_command("blkid", &args)?;
@@ -468,11 +488,11 @@ fn expand_block_device(
 pub fn local_path_has_online_resize(path: &str) -> bool {
     let runner = SystemResizeRunner;
     match runner.path_kind(path) {
-        Ok(LocalPathKind::BlockDevice) => true,
+        Ok(LocalPathKind::BlockDevice) => resolve_canonical_path(path, &runner).is_ok(),
         Ok(LocalPathKind::Directory) => {
-            let canonical = runner
-                .canonical_path(path)
-                .unwrap_or_else(|_| path.to_owned());
+            let Ok(canonical) = resolve_canonical_path(path, &runner) else {
+                return false;
+            };
             runner.read_mountinfo().ok().is_some_and(|text| {
                 let entries = parse_mountinfo(&text);
                 find_mountpoint(&entries, &canonical)
@@ -605,7 +625,7 @@ mod tests {
             (
                 "btrfs",
                 "btrfs",
-                vec!["filesystem", "resize", "max", "/data/vol"],
+                vec!["filesystem", "resize", "--", "max", "/data/vol"],
             ),
         ] {
             let runner = FakeRunner::new(
@@ -753,6 +773,56 @@ mod tests {
         assert!(!local_path_has_online_resize(
             "/definitely/missing/local-path"
         ));
+    }
+
+    #[test]
+    fn exploit_local_resize_fails_closed_on_canonicalize_failure_and_uses_end_of_options() {
+        struct BadCanonRunner;
+        impl LocalResizeRunner for BadCanonRunner {
+            fn path_kind(&self, _path: &str) -> Result<LocalPathKind, String> {
+                Ok(LocalPathKind::BlockDevice)
+            }
+            fn canonical_path(&self, _path: &str) -> Result<String, String> {
+                Err("ENOENT".to_owned())
+            }
+            fn read_mountinfo(&self) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn run_command(&self, _program: &str, _args: &[String]) -> Result<String, String> {
+                Ok("ext4\n".to_owned())
+            }
+        }
+        assert!(
+            expand_local_path_with("-f", &BadCanonRunner).is_err(),
+            "canonicalize failure must fail closed instead of falling back to raw path"
+        );
+        let mut rel_runner = FakeRunner::new(LocalPathKind::BlockDevice, "");
+        rel_runner.canonical = "-o-evil".to_owned();
+        rel_runner.blkid = "ext4\n".to_owned();
+        assert!(
+            expand_local_path_with("-o-evil", &rel_runner).is_err(),
+            "canonical path not starting with '/' must fail closed"
+        );
+        // Verify blkid uses `--` end-of-options separator before the device path.
+        let mut ok_runner = FakeRunner::new(LocalPathKind::BlockDevice, "");
+        ok_runner.canonical = "/dev/loop0".to_owned();
+        ok_runner.blkid = "ext4\n".to_owned();
+        let _ = expand_local_path_with("/dev/loop0", &ok_runner).expect("blkid ext4");
+        let calls = ok_runner.calls();
+        assert_eq!(
+            calls.first().map(|c| c.args.as_slice()),
+            Some(
+                &[
+                    "-p".to_owned(),
+                    "-s".to_owned(),
+                    "TYPE".to_owned(),
+                    "-o".to_owned(),
+                    "value".to_owned(),
+                    "--".to_owned(),
+                    "/dev/loop0".to_owned(),
+                ][..]
+            )
+        );
     }
 
     #[cfg(unix)]

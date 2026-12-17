@@ -415,7 +415,7 @@ pub struct ClusterTrustBundleProjection<'a> {
 }
 
 /// A `podCertificate` projection source (issued private key + cert chain).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct PodCertificateProjection<'a> {
     /// Signer name (used in error diagnostics).
     pub signer_name: &'a str,
@@ -431,6 +431,23 @@ pub struct PodCertificateProjection<'a> {
     pub certificate_chain_path: &'a str,
     /// Optional per-source file owner UID override (`podCertificate.user`).
     pub fs_user: Option<u32>,
+}
+
+impl core::fmt::Debug for PodCertificateProjection<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PodCertificateProjection")
+            .field("signer_name", &self.signer_name)
+            .field("key_pem", &"[REDACTED]")
+            .field(
+                "certificate_chain_pem_present",
+                &!self.certificate_chain_pem.is_empty(),
+            )
+            .field("credential_bundle_path", &self.credential_bundle_path)
+            .field("key_path", &self.key_path)
+            .field("certificate_chain_path", &self.certificate_chain_path)
+            .field("fs_user", &self.fs_user)
+            .finish()
+    }
 }
 
 /// Extracts, normalizes, and canonically deduplicates every PEM `CERTIFICATE`
@@ -649,4 +666,27 @@ pub fn projected_payload(
         }
     }
     Ok(merged)
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn pod_certificate_projection_debug_redacts_private_key() {
+        let secret_key =
+            "-----BEGIN PRIVATE KEY-----\nSUPER-SECRET-KEY-BODY\n-----END PRIVATE KEY-----\n";
+        let proj = PodCertificateProjection {
+            signer_name: "example.com/signer",
+            key_pem: secret_key,
+            certificate_chain_pem: "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n",
+            credential_bundle_path: "bundle.pem",
+            key_path: "",
+            certificate_chain_path: "",
+            fs_user: None,
+        };
+        let dbg = format!("{proj:?}");
+        assert!(!dbg.contains("SUPER-SECRET-KEY-BODY"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    }
 }

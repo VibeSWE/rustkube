@@ -9,7 +9,7 @@
 
 use std::ffi::CStr;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 /// `BPF_MAP_CREATE`.
 const BPF_MAP_CREATE: u32 = 0;
@@ -151,6 +151,143 @@ pub(crate) fn btf_load(btf: &[u8]) -> io::Result<OwnedFd> {
     own_fd(sys_bpf(BPF_BTF_LOAD, &mut attr)?)
 }
 
+/// Typed BPF map file descriptor carrying the kernel-authoritative
+/// `(key_size, value_size)` pair verified at creation or via
+/// `BPF_OBJ_GET_INFO_BY_FD`.
+///
+/// Every map operation validates slice lengths against `(key_size, value_size)`
+/// inside this audited `sys` module before issuing `bpf(2)`, so safe callers
+/// can never pass an undersized buffer for the kernel to read or write past.
+#[derive(Debug)]
+pub(crate) struct BpfMapFd {
+    fd: OwnedFd,
+    key_size: usize,
+    value_size: usize,
+}
+
+impl AsFd for BpfMapFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl AsRawFd for BpfMapFd {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+impl BpfMapFd {
+    fn check_key(&self, key: &[u8]) -> io::Result<()> {
+        if key.len() == self.key_size {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
+    }
+
+    fn check_value(&self, value: &[u8]) -> io::Result<()> {
+        if value.len() == self.value_size {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
+    }
+
+    /// Wraps a pinned map fd reopened via [`obj_get`], querying
+    /// `BPF_OBJ_GET_INFO_BY_FD` to bind the kernel's authoritative
+    /// `(key_size, value_size)`.
+    pub(crate) fn from_pinned_fd(fd: OwnedFd) -> io::Result<Self> {
+        // `struct bpf_map_info` layout: type@0, id@4, key_size@8, value_size@12.
+        let mut info = [0u8; 32];
+        let written = obj_info(fd.as_fd(), &mut info)?;
+        if written < 16 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let key_bytes: [u8; 4] = info
+            .get(8..12)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let val_bytes: [u8; 4] = info
+            .get(12..16)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let key_size = usize::try_from(u32::from_ne_bytes(key_bytes))
+            .map_err(|_err| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let value_size = usize::try_from(u32::from_ne_bytes(val_bytes))
+            .map_err(|_err| io::Error::from_raw_os_error(libc::EINVAL))?;
+        if key_size == 0 || value_size == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        Ok(Self {
+            fd,
+            key_size,
+            value_size,
+        })
+    }
+
+    /// `BPF_MAP_UPDATE_ELEM` (`BPF_ANY`) after verifying `key` and `value`
+    /// match this map's exact kernel-enforced sizes.
+    pub(crate) fn update(&self, key: &[u8], value: &[u8]) -> io::Result<()> {
+        self.check_key(key)?;
+        self.check_value(value)?;
+        let mut attr = BpfAttr::new();
+        attr.put_u32(0, fd_u32(self.fd.as_fd()));
+        attr.put_ptr(8, key.as_ptr());
+        attr.put_ptr(16, value.as_ptr());
+        attr.put_u64(24, 0);
+        sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(drop)
+    }
+
+    /// `BPF_MAP_LOOKUP_ELEM` into `value` after verifying `key` and `value`
+    /// match this map's exact kernel-enforced sizes.
+    pub(crate) fn lookup(&self, key: &[u8], value: &mut [u8]) -> io::Result<bool> {
+        self.check_key(key)?;
+        self.check_value(value)?;
+        let mut attr = BpfAttr::new();
+        attr.put_u32(0, fd_u32(self.fd.as_fd()));
+        attr.put_ptr(8, key.as_ptr());
+        attr.put_ptr(16, value.as_mut_ptr());
+        match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `BPF_MAP_DELETE_ELEM`; `Ok(false)` on `ENOENT`. Verifies `key` matches
+    /// this map's exact kernel-enforced key size.
+    pub(crate) fn delete(&self, key: &[u8]) -> io::Result<bool> {
+        self.check_key(key)?;
+        let mut attr = BpfAttr::new();
+        attr.put_u32(0, fd_u32(self.fd.as_fd()));
+        attr.put_ptr(8, key.as_ptr());
+        match sys_bpf(BPF_MAP_DELETE_ELEM, &mut attr) {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `BPF_MAP_GET_NEXT_KEY`; `Ok(false)` at the end of the map. Verifies
+    /// `key` (when `Some`) and `next` match this map's exact key size.
+    pub(crate) fn next_key(&self, key: Option<&[u8]>, next: &mut [u8]) -> io::Result<bool> {
+        if let Some(k) = key {
+            self.check_key(k)?;
+        }
+        self.check_key(next)?;
+        let mut attr = BpfAttr::new();
+        attr.put_u32(0, fd_u32(self.fd.as_fd()));
+        attr.put_ptr(8, key.map_or(core::ptr::null(), <[u8]>::as_ptr));
+        attr.put_ptr(16, next.as_mut_ptr());
+        match sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr) {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// `BPF_MAP_CREATE` with optional BTF metadata (required by `BPF_MAP_TYPE_SK_STORAGE`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn map_create(
@@ -161,7 +298,11 @@ pub(crate) fn map_create(
     flags: u32,
     name: &str,
     btf: Option<(BorrowedFd<'_>, u32, u32)>,
-) -> io::Result<OwnedFd> {
+) -> io::Result<BpfMapFd> {
+    let key_len =
+        usize::try_from(key_size).map_err(|_err| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let val_len =
+        usize::try_from(value_size).map_err(|_err| io::Error::from_raw_os_error(libc::EINVAL))?;
     let mut attr = BpfAttr::new();
     attr.put_u32(0, map_type);
     attr.put_u32(4, key_size);
@@ -175,61 +316,12 @@ pub(crate) fn map_create(
         attr.put_u32(52, key_type_id);
         attr.put_u32(56, value_type_id);
     }
-    own_fd(sys_bpf(BPF_MAP_CREATE, &mut attr)?)
-}
-
-/// `BPF_MAP_UPDATE_ELEM` (`BPF_ANY`). `key` / `value` must be exactly the
-/// map's sizes (checked by the caller against the static map spec).
-pub(crate) fn map_update(fd: BorrowedFd<'_>, key: &[u8], value: &[u8]) -> io::Result<()> {
-    let mut attr = BpfAttr::new();
-    attr.put_u32(0, fd_u32(fd));
-    attr.put_ptr(8, key.as_ptr());
-    attr.put_ptr(16, value.as_ptr());
-    attr.put_u64(24, 0);
-    sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr).map(drop)
-}
-
-/// `BPF_MAP_LOOKUP_ELEM` into `value` (exactly the map's value size).
-pub(crate) fn map_lookup(fd: BorrowedFd<'_>, key: &[u8], value: &mut [u8]) -> io::Result<bool> {
-    let mut attr = BpfAttr::new();
-    attr.put_u32(0, fd_u32(fd));
-    attr.put_ptr(8, key.as_ptr());
-    attr.put_ptr(16, value.as_mut_ptr());
-    match sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) {
-        Ok(_) => Ok(true),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// `BPF_MAP_DELETE_ELEM`; `Ok(false)` on `ENOENT`.
-pub(crate) fn map_delete(fd: BorrowedFd<'_>, key: &[u8]) -> io::Result<bool> {
-    let mut attr = BpfAttr::new();
-    attr.put_u32(0, fd_u32(fd));
-    attr.put_ptr(8, key.as_ptr());
-    match sys_bpf(BPF_MAP_DELETE_ELEM, &mut attr) {
-        Ok(_) => Ok(true),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// `BPF_MAP_GET_NEXT_KEY`; `Ok(false)` at the end of the map. `key` (when
-/// `Some`) and `next` are exactly the map's key size.
-pub(crate) fn map_next_key(
-    fd: BorrowedFd<'_>,
-    key: Option<&[u8]>,
-    next: &mut [u8],
-) -> io::Result<bool> {
-    let mut attr = BpfAttr::new();
-    attr.put_u32(0, fd_u32(fd));
-    attr.put_ptr(8, key.map_or(core::ptr::null(), <[u8]>::as_ptr));
-    attr.put_ptr(16, next.as_mut_ptr());
-    match sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut attr) {
-        Ok(_) => Ok(true),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
-        Err(e) => Err(e),
-    }
+    let fd = own_fd(sys_bpf(BPF_MAP_CREATE, &mut attr)?)?;
+    Ok(BpfMapFd {
+        fd,
+        key_size: key_len,
+        value_size: val_len,
+    })
 }
 
 /// `BPF_PROG_LOAD`. `insns` is the flat 8-byte-per-instruction image;
@@ -311,4 +403,72 @@ pub(crate) fn obj_info(fd: BorrowedFd<'_>, info: &mut [u8]) -> io::Result<usize>
     let mut out = [0u8; 4];
     out.copy_from_slice(attr.0.get(4..8).unwrap_or(&[0; 4]));
     Ok(usize::try_from(u32::from_ne_bytes(out)).unwrap_or(0))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bpf_map_fd_enforces_exact_key_and_value_sizes_before_syscall() {
+        let devnull = std::fs::File::open("/dev/null").unwrap();
+        let handle = BpfMapFd {
+            fd: OwnedFd::from(devnull),
+            key_size: 8,
+            value_size: 16,
+        };
+        let short_key = [0u8; 4];
+        let good_key = [0u8; 8];
+        let mut short_val = [0u8; 8];
+        let mut good_val = [0u8; 16];
+        let mut short_next = [0u8; 4];
+
+        assert_eq!(
+            handle
+                .update(&short_key, &good_val)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            handle
+                .update(&good_key, &short_val)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            handle
+                .lookup(&short_key, &mut good_val)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            handle
+                .lookup(&good_key, &mut short_val)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            handle.delete(&short_key).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            handle
+                .next_key(Some(&short_key), &mut [0u8; 8])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            handle
+                .next_key(None, &mut short_next)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
 }
