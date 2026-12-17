@@ -20,13 +20,13 @@ suite = "apply"
 
 [[tests]]
 id = "upstream-cmd/apps/run_daemonset_history_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "apps"
 
 [[tests]]
 id = "upstream-cmd/apps/run_daemonset_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "apps"
 
@@ -80,7 +80,7 @@ suite = "authentication"
 
 [[tests]]
 id = "upstream-cmd/authorization/run_authorization_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "authorization"
 
@@ -92,13 +92,13 @@ suite = "authorization"
 
 [[tests]]
 id = "upstream-cmd/batch/run_job_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "batch"
 
 [[tests]]
 id = "upstream-cmd/certificate/run_certificates_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "certificate"
 
@@ -110,13 +110,13 @@ suite = "convert"
 
 [[tests]]
 id = "upstream-cmd/core/run_configmap_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "core"
 
 [[tests]]
 id = "upstream-cmd/core/run_create_secret_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "core"
 
@@ -134,7 +134,7 @@ suite = "core"
 
 [[tests]]
 id = "upstream-cmd/core/run_pod_templates_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "core"
 
@@ -152,7 +152,7 @@ suite = "core"
 
 [[tests]]
 id = "upstream-cmd/core/run_service_accounts_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "core"
 
@@ -368,7 +368,7 @@ suite = "events"
 
 [[tests]]
 id = "upstream-cmd/exec/run_kubectl_exec_pod_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "exec"
 
@@ -428,7 +428,7 @@ suite = "get"
 
 [[tests]]
 id = "upstream-cmd/get/run_retrieve_multiple_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "get"
 
@@ -464,7 +464,7 @@ suite = "kubeconfig"
 
 [[tests]]
 id = "upstream-cmd/kubeconfig/run_kubectl_config_set_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "kubeconfig"
 
@@ -494,7 +494,7 @@ suite = "proxy"
 
 [[tests]]
 id = "upstream-cmd/rbac/run_clusterroles_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "rbac"
 
@@ -518,13 +518,13 @@ suite = "results"
 
 [[tests]]
 id = "upstream-cmd/run/run_kubectl_run_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "run"
 
 [[tests]]
 id = "upstream-cmd/save-config/run_save_config_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "save-config"
 
@@ -542,13 +542,13 @@ suite = "storage"
 
 [[tests]]
 id = "upstream-cmd/storage/run_persistent_volumes_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "storage"
 
 [[tests]]
 id = "upstream-cmd/storage/run_storage_class_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "storage"
 
