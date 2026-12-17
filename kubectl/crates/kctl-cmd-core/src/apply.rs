@@ -19,10 +19,11 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, collect_source_docs, doc_annotation, doc_api_version, doc_kind, doc_name,
-    doc_namespace, doc_to_json_bytes, doc_to_json_string, empty_object_doc, is_crd_resource,
-    is_empty_object, namespace_for, require_doc_name, resolve_doc_resource_async, set_annotation,
-    set_metadata_string, singular_name, split_api_version, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_source_docs, doc_annotation, doc_api_version,
+    doc_kind, doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string, empty_object_doc,
+    is_crd_resource, is_empty_object, namespace_for, normalize_field_validation, require_doc_name,
+    resolve_doc_resource_async, set_annotation, set_metadata_string, singular_name,
+    split_api_version, write_status_line,
 };
 
 const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
@@ -74,6 +75,12 @@ pub struct ApplyArgs {
     pub all: bool,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Server-side field validation mode (`--validate`).
+    pub field_validation: Option<String>,
+    /// Record the change cause annotation on applied manifests.
+    pub record: bool,
+    /// Explicit change cause recorded by `--record` (`--record-command`).
+    pub record_command: Option<String>,
 }
 
 struct Prepared {
@@ -172,6 +179,7 @@ pub async fn run_apply(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let selector = args
         .selector
         .as_deref()
@@ -190,11 +198,25 @@ pub async fn run_apply(
         args.load_restrictor.as_deref(),
     )?;
     let mut prepared = prepare_docs(ctx, docs, args.namespace.as_deref()).await?;
+    if args.record {
+        let reason = args.record_command.as_deref().unwrap_or("kubectl");
+        for item in &mut prepared {
+            item.desired = set_annotation(&item.desired, CHANGE_CAUSE_ANNOTATION, reason)?;
+        }
+    }
     prepared.sort_by_key(|item| batch_wave_for_gvr(&item.resource.gvr()));
     if args.server_side {
-        run_server_side_apply(client, &prepared, args, out).await?;
+        run_server_side_apply(client, &prepared, args, field_validation.as_deref(), out).await?;
     } else {
-        run_client_side_apply(ctx, client, &prepared, args, out).await?;
+        run_client_side_apply(
+            ctx,
+            client,
+            &prepared,
+            args,
+            field_validation.as_deref(),
+            out,
+        )
+        .await?;
     }
     if args.dry_run != DryRunMode::Client
         && prepared.iter().any(|item| is_crd_resource(&item.resource))
@@ -211,6 +233,7 @@ async fn run_server_side_apply(
     client: &KubeClient,
     prepared: &[Prepared],
     args: &ApplyArgs,
+    field_validation: Option<&str>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let suffix = args.dry_run.status_suffix();
@@ -232,6 +255,7 @@ async fn run_server_side_apply(
         let patch = PatchOptions {
             patch_type: PatchType::Apply,
             field_manager: Some(field_manager),
+            field_validation: field_validation.map(str::to_owned),
             force: args.force_conflicts,
             dry_run: args.dry_run.api_value().map(str::to_owned),
             accept: Some(MIME_JSON.to_owned()),
@@ -260,6 +284,7 @@ async fn run_client_side_apply(
     client: &KubeClient,
     prepared: &[Prepared],
     args: &ApplyArgs,
+    field_validation: Option<&str>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let suffix = args.dry_run.status_suffix();
@@ -290,6 +315,7 @@ async fn run_client_side_apply(
                 let opts = CreateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     field_manager: Some(field_manager.clone()),
+                    field_validation: field_validation.map(str::to_owned),
                     accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
                 };
@@ -333,6 +359,7 @@ async fn run_client_side_apply(
                     patch_type: PatchType::StrategicMerge,
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     field_manager: Some(field_manager.clone()),
+                    field_validation: field_validation.map(str::to_owned),
                     accept: Some(MIME_JSON.to_owned()),
                     ..PatchOptions::default()
                 };

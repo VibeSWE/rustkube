@@ -102,11 +102,10 @@ fn normalized_token(token: &str) -> String {
     token.replace('_', "-")
 }
 
-/// Finds the longest matching executable plugin for `args[0..n]`.
-///
-/// Returns the plugin path and the unconsumed arguments after the matched command tokens.
-#[must_use]
-pub fn find_command<'a>(args: &'a [&'a str]) -> Option<(PathBuf, &'a [&'a str])> {
+fn find_command_with_min_prefix<'a>(
+    args: &'a [&'a str],
+    min_prefix_len: usize,
+) -> Option<(PathBuf, &'a [&'a str])> {
     if args.is_empty() {
         return None;
     }
@@ -123,7 +122,10 @@ pub fn find_command<'a>(args: &'a [&'a str]) -> Option<(PathBuf, &'a [&'a str])>
         return None;
     }
     let max_prefix = args.len().min(16);
-    for prefix_len in (1..=max_prefix).rev() {
+    if max_prefix < min_prefix_len.max(1) {
+        return None;
+    }
+    for prefix_len in (min_prefix_len.max(1)..=max_prefix).rev() {
         let Some(tokens) = args.get(..prefix_len) else {
             continue;
         };
@@ -140,6 +142,23 @@ pub fn find_command<'a>(args: &'a [&'a str]) -> Option<(PathBuf, &'a [&'a str])>
         }
     }
     None
+}
+
+/// Finds the longest matching executable plugin for `args[0..n]`.
+///
+/// Returns the plugin path and the unconsumed arguments after the matched command tokens.
+#[must_use]
+pub fn find_command<'a>(args: &'a [&'a str]) -> Option<(PathBuf, &'a [&'a str])> {
+    find_command_with_min_prefix(args, 1)
+}
+
+/// Resolves a longest-prefix `kubectl-<parent>-<subcommand>...` plugin for `args`.
+///
+/// Requires at least the parent and subcommand tokens to match so built-in parent commands
+/// cannot be shadowed by a `kubectl-<parent>` plugin.
+#[must_use]
+pub(crate) fn resolve_plugin<'a>(args: &'a [&'a str]) -> Option<(PathBuf, &'a [&'a str])> {
+    find_command_with_min_prefix(args, 2)
 }
 
 fn absolutize_without_symlinks(path: PathBuf) -> PathBuf {
@@ -285,6 +304,97 @@ fn is_builtin_root_command(token: &str) -> bool {
             | "proxy"
             | "help"
     )
+}
+
+/// Returns `true` when `child` is a built-in subcommand of the built-in `parent` command.
+#[must_use]
+pub(crate) fn is_builtin_subcommand(parent: &str, child: &str) -> bool {
+    match parent {
+        "create" => {
+            let lowered = child.to_ascii_lowercase();
+            matches!(
+                lowered.as_str(),
+                "deploy"
+                    | "deployment"
+                    | "deployments"
+                    | "svc"
+                    | "service"
+                    | "services"
+                    | "job"
+                    | "jobs"
+                    | "cj"
+                    | "cronjob"
+                    | "cronjobs"
+                    | "sa"
+                    | "serviceaccount"
+                    | "serviceaccounts"
+                    | "ing"
+                    | "ingress"
+                    | "ingresses"
+                    | "role"
+                    | "roles"
+                    | "clusterrole"
+                    | "clusterroles"
+                    | "rolebinding"
+                    | "rolebindings"
+                    | "clusterrolebinding"
+                    | "clusterrolebindings"
+                    | "namespace"
+                    | "namespaces"
+                    | "ns"
+                    | "configmap"
+                    | "configmaps"
+                    | "cm"
+                    | "secret"
+                    | "service-clusterip"
+                    | "serviceclusterip"
+                    | "clusterip"
+                    | "service-nodeport"
+                    | "servicenodeport"
+                    | "nodeport"
+                    | "service-loadbalancer"
+                    | "serviceloadbalancer"
+                    | "loadbalancer"
+                    | "service-lb"
+                    | "service-externalname"
+                    | "serviceexternalname"
+                    | "externalname"
+            )
+        }
+        "config" => matches!(
+            child,
+            "get-contexts"
+                | "current-context"
+                | "use-context"
+                | "view"
+                | "set-context"
+                | "set-cluster"
+                | "set-credentials"
+                | "delete-context"
+                | "delete-cluster"
+                | "delete-user"
+                | "rename-context"
+                | "set"
+                | "unset"
+        ),
+        "auth" => matches!(child, "can-i" | "whoami" | "reconcile"),
+        "rollout" => matches!(
+            child,
+            "status" | "restart" | "pause" | "resume" | "history" | "undo"
+        ),
+        "set" => matches!(
+            child,
+            "image" | "env" | "resources" | "selector" | "serviceaccount" | "subject"
+        ),
+        "top" => matches!(child, "nodes" | "node" | "pods" | "pod"),
+        "certificate" => matches!(child, "approve" | "deny"),
+        "plugin" => child == "list",
+        "completion" => matches!(
+            child.to_ascii_lowercase().as_str(),
+            "bash" | "zsh" | "fish" | "powershell"
+        ),
+        _ => false,
+    }
 }
 
 fn builtin_subcommand_canonical(parent: &str, child: &str) -> Option<&'static str> {

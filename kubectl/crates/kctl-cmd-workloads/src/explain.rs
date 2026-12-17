@@ -1,13 +1,11 @@
 //! `kctl explain` command backed by the REST mapper and OpenAPI schema registry.
 
-use std::sync::mpsc;
-use std::time::Duration;
-
-use kctl_client::{KubeClient, openapi_v3_api_path, percent_encode_path_segment};
+use kctl_client::{openapi_v3_api_path, percent_encode_path_segment};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
+use kctl_discovery::ApiResource;
 use kctl_dyndoc::ScratchBuf;
-use kctl_openapi::{GvkRef, SchemaRegistry};
+use kctl_openapi::{Gvk, GvkRef, SchemaRegistry};
 use kctl_wire::MIME_JSON;
 
 use crate::util::{usage_error, write_text};
@@ -33,12 +31,53 @@ pub struct ExplainArgs {
 /// # Errors
 /// Returns a command error when the resource token or field path cannot be resolved or output
 /// cannot be written.
+pub async fn run_explain_async(
+    ctx: &CommandContext,
+    args: &ExplainArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let (resource_token, fields) = parse_explain_args(&args.resource)?;
+    let resource = ctx.resolve_resource(resource_token).await?;
+    let gvk = gvk_for(&resource, args.api_version.as_deref());
+    if let Some(client) = ctx.client() {
+        let path = openapi_path(&gvk.group, &gvk.version);
+        if let Ok(response) = client.raw_get(&path, MIME_JSON, None).await {
+            if let Some(registry) = load_live_registry(ctx.schema(), response.body()) {
+                if let Ok(buffer) =
+                    explain_to_buffer(&registry, gvk.as_ref(), &fields, args.recursive)
+                {
+                    return write_text(out, buffer.as_str());
+                }
+            }
+        }
+    }
+    let buffer = explain_to_buffer(ctx.schema(), gvk.as_ref(), &fields, args.recursive)?;
+    write_text(out, buffer.as_str())
+}
+
+/// Executes `explain` synchronously against the built-in offline schema registry.
+///
+/// Kept temporarily for sync compatibility until callers migrate to [`run_explain_async`],
+/// which performs refresh-aware resource resolution and live OpenAPI fetches on the caller's
+/// runtime without spawning a worker thread.
+///
+/// # Errors
+/// Returns a command error when the resource token or field path cannot be resolved or output
+/// cannot be written.
 pub fn run_explain(
     ctx: &CommandContext,
     args: &ExplainArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let raw = args.resource.trim();
+    let (resource_token, fields) = parse_explain_args(&args.resource)?;
+    let resource = ctx.mapper().resolve(resource_token)?.clone();
+    let gvk = gvk_for(&resource, args.api_version.as_deref());
+    let buffer = explain_to_buffer(ctx.schema(), gvk.as_ref(), &fields, args.recursive)?;
+    write_text(out, buffer.as_str())
+}
+
+fn parse_explain_args(raw: &str) -> Result<(&str, Vec<&str>), CmdError> {
+    let raw = raw.trim();
     if raw.is_empty() {
         return Err(usage_error(
             "explain requires a resource and optional field path",
@@ -50,83 +89,37 @@ pub fn run_explain(
     if resource_token.is_empty() {
         return Err(usage_error("explain requires a resource token"));
     }
-    let resource = ctx.mapper().resolve(resource_token)?.clone();
-    let (group, version) = match args
-        .api_version
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    Ok((resource_token, fields))
+}
+
+fn gvk_for(resource: &ApiResource, api_version: Option<&str>) -> Gvk {
+    let (group, version) = match api_version.map(str::trim).filter(|value| !value.is_empty()) {
         Some(api_version) => match api_version.split_once('/') {
             Some((group, version)) => (group, version),
             None => (resource.group.as_str(), api_version),
         },
         None => (resource.group.as_str(), resource.version.as_str()),
     };
-    let gvk = GvkRef::new(group, version, resource.kind.as_str());
-    let live_registry = ctx.client().and_then(|client| {
-        let path = if group.is_empty() {
-            format!("/openapi/v3/api/{}", percent_encode_path_segment(version))
-        } else {
-            openapi_v3_api_path(group, version)
-        };
-        let bytes = fetch_openapi_json(client, &path)?;
-        load_live_registry(ctx.schema(), &bytes)
-    });
-    if let Some(registry) = &live_registry {
-        let mut buffer = ScratchBuf::new();
-        if registry
-            .explain(gvk, &fields, args.recursive, &mut buffer)
-            .is_ok()
-        {
-            return write_text(out, buffer.as_str());
-        }
-    }
-    let mut buffer = ScratchBuf::new();
-    ctx.schema()
-        .explain(gvk, &fields, args.recursive, &mut buffer)?;
-    write_text(out, buffer.as_str())
+    Gvk::new(group, version, resource.kind.as_str())
 }
 
-fn fetch_openapi_json(client: &KubeClient, path: &str) -> Option<Vec<u8>> {
-    let client = client.clone();
-    let path = path.to_owned();
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let current_thread = matches!(
-            handle.runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::CurrentThread
-        );
-        let (sender, receiver) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("kctl-openapi-fetch".to_owned())
-            .spawn(move || {
-                let result = block_on_fetch(client, &path);
-                drop(sender.send(result));
-            })
-            .ok()?;
-        if current_thread {
-            // Avoid permanently blocking a single-threaded runtime whose test server may
-            // share the same executor; fall back to the offline registry on timeout.
-            receiver.recv_timeout(Duration::from_secs(2)).ok().flatten()
-        } else {
-            receiver.recv().ok().flatten()
-        }
+fn openapi_path(group: &str, version: &str) -> String {
+    if group.is_empty() {
+        format!("/openapi/v3/api/{}", percent_encode_path_segment(version))
     } else {
-        block_on_fetch(client, &path)
+        openapi_v3_api_path(group, version)
     }
 }
 
-fn block_on_fetch(client: KubeClient, path: &str) -> Option<Vec<u8>> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    runtime.block_on(fetch_openapi_bytes(client, path.to_owned()))
-}
-
-async fn fetch_openapi_bytes(client: KubeClient, path: String) -> Option<Vec<u8>> {
-    let response = client.raw_get(&path, MIME_JSON, None).await.ok()?;
-    Some(response.body().to_vec())
+fn explain_to_buffer(
+    registry: &SchemaRegistry,
+    gvk: GvkRef<'_>,
+    fields: &[&str],
+    recursive: bool,
+) -> Result<ScratchBuf, CmdError> {
+    let mut buffer = ScratchBuf::new();
+    registry.explain(gvk, fields, recursive, &mut buffer)?;
+    Ok(buffer)
 }
 
 fn load_live_registry(base: &SchemaRegistry, bytes: &[u8]) -> Option<SchemaRegistry> {

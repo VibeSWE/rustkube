@@ -15,6 +15,33 @@ use kctl_yaml::{YamlLimits, encode_yaml, parse_yaml_stream};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 
+/// Annotation recording the command that caused a change (`--record`).
+pub(crate) const CHANGE_CAUSE_ANNOTATION: &str = "kubernetes.io/change-cause";
+
+/// Normalizes a `--validate` value into the API `fieldValidation` query value.
+///
+/// # Errors
+/// Returns a usage error for unrecognized validation modes.
+pub(crate) fn normalize_field_validation(raw: Option<&str>) -> Result<Option<String>, CmdError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let normalized = match value.trim().to_ascii_lowercase().as_str() {
+        "false" | "ignore" => "Ignore",
+        "warn" => "Warn",
+        "true" | "strict" => "Strict",
+        other => {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!(
+                    "invalid field validation `{other}`; expected true, false, strict, warn, or ignore"
+                ),
+            ));
+        }
+    };
+    Ok(Some(normalized.to_owned()))
+}
+
 /// Dry-run execution mode (`--dry-run=none|client|server`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum DryRunMode {

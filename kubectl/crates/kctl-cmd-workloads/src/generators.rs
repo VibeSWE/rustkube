@@ -3,7 +3,7 @@
 use kctl_client::{CreateOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::{DryRunMode, resolve_resource_token};
+use kctl_cmd_core::manifest::DryRunMode;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
@@ -228,7 +228,7 @@ pub async fn run_set(
     let Some(action) = args.action.as_ref() else {
         return Err(usage_error("set requires an action"));
     };
-    let resource = resolve_resource_token(ctx, &args.resource)?;
+    let resource = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
     let gvr = resource.gvr();
     let verb;
@@ -551,7 +551,7 @@ pub async fn run_expose(
             "invalid service type `{service_type}`; expected ClusterIP, NodePort, or LoadBalancer"
         )));
     }
-    let target = resolve_resource_token(ctx, &args.resource)?;
+    let target = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &target, args.namespace.as_deref());
     let live = get_json(client, &target.gvr(), namespace.as_deref(), &args.name).await?;
     let selector = selector_from_target(&live, &target.kind).ok_or_else(|| {
@@ -608,7 +608,7 @@ pub async fn run_expose(
         ),
     ]);
     let body = doc_json_bytes(&j_doc(&service)?)?;
-    let service_resource = resolve_resource_token(ctx, "service")?;
+    let service_resource = ctx.resolve_resource("service").await?;
     client
         .create(
             &service_resource.gvr(),
@@ -740,7 +740,7 @@ pub async fn run_run(
         ),
     ]);
     let body = doc_json_bytes(&j_doc(&pod)?)?;
-    let pods = resolve_resource_token(ctx, "pod")?;
+    let pods = ctx.resolve_resource("pod").await?;
     if args.dry_run != DryRunMode::Client {
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),

@@ -274,13 +274,21 @@ fn run_version_command<W: Write>(
     output: Option<&str>,
     out: &mut W,
 ) -> Result<(), KctlError> {
-    if args.client_only {
-        return write_client_version_text(output, out);
+    if args.client_only && output.is_none() {
+        return write_client_version_text(None, out);
+    }
+    let mut effective = args.clone();
+    if effective.output.is_none() {
+        effective.output = output.map(str::to_owned);
     }
     let runtime = build_runtime()?;
     runtime.block_on(async {
-        let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_core::run_version(&ctx, args, out).await?;
+        let ctx = if effective.client_only {
+            CommandContext::offline(flags.namespace.as_deref().unwrap_or("default"))
+        } else {
+            CommandContext::connect(flags).await?
+        };
+        kctl_cmd_core::run_version(&ctx, &effective, out).await?;
         Ok(())
     })
 }
@@ -304,13 +312,15 @@ fn run_explain<W: Write>(
     out: &mut W,
 ) -> Result<(), KctlError> {
     let runtime = build_runtime()?;
-    let ctx = runtime.block_on(async {
-        match CommandContext::connect(flags).await {
+    runtime.block_on(async {
+        let ctx = match CommandContext::connect(flags).await {
             Ok(connected) => connected,
             Err(_) => CommandContext::offline(flags.namespace.as_deref().unwrap_or("default")),
-        }
-    });
-    kctl_cmd_workloads::run_explain(&ctx, args, out).map_err(KctlError::from)
+        };
+        kctl_cmd_workloads::run_explain_async(&ctx, args, out)
+            .await
+            .map_err(KctlError::from)
+    })
 }
 
 fn run_rollout<W: Write>(

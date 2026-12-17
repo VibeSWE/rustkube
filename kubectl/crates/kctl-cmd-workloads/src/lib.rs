@@ -25,7 +25,7 @@ pub use admin::{
 };
 pub use describe::{DescribeArgs, run_describe};
 pub use edit::{EditArgs, run_edit};
-pub use explain::{ExplainArgs, run_explain};
+pub use explain::{ExplainArgs, run_explain, run_explain_async};
 pub use generators::{ExposeArgs, RunArgs, SetAction, SetArgs, run_expose, run_run, run_set};
 pub use node_ops::{
     CordonArgs, DrainArgs, TaintArgs, UncordonArgs, run_cordon, run_drain, run_taint, run_uncordon,

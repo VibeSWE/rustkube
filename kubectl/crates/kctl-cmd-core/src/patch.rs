@@ -10,7 +10,10 @@ use kctl_yaml::{YamlLimits, parse_yaml};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
-use crate::manifest::{DryRunMode, doc_to_json_bytes, singular_name, write_status_line};
+use crate::manifest::{
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, doc_to_json_bytes, normalize_field_validation,
+    set_annotation, singular_name, write_status_line,
+};
 
 /// Patch serialization dialect requested by `--type`.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -69,6 +72,12 @@ pub struct PatchArgs {
     pub dry_run: DryRunMode,
     /// Explicit namespace override.
     pub namespace: Option<String>,
+    /// Server-side field validation mode (`--validate`).
+    pub field_validation: Option<String>,
+    /// Record the change cause annotation on object patches.
+    pub record: bool,
+    /// Explicit change cause recorded by `--record` (`--record-command`).
+    pub record_command: Option<String>,
 }
 
 fn load_patch_body(args: &PatchArgs) -> Result<(DynDoc, Vec<u8>), CmdError> {
@@ -132,11 +141,24 @@ pub async fn run_patch(
     } else {
         None
     };
-    let (_doc, body) = load_patch_body(args)?;
+    let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
+    let (doc, original_body) = load_patch_body(args)?;
+    let body =
+        if args.record && args.patch_type != PatchKind::Json && doc.object(doc.root()).is_some() {
+            let annotated = set_annotation(
+                &doc,
+                CHANGE_CAUSE_ANNOTATION,
+                args.record_command.as_deref().unwrap_or("kubectl"),
+            )?;
+            doc_to_json_bytes(&annotated)?
+        } else {
+            original_body
+        };
     let options = PatchOptions {
         subresource: args.subresource.clone(),
         patch_type: args.patch_type.as_client_patch_type(),
         dry_run: args.dry_run.api_value().map(str::to_owned),
+        field_validation,
         accept: Some(MIME_JSON.to_owned()),
         ..PatchOptions::default()
     };

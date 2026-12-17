@@ -3,7 +3,6 @@
 use kctl_client::{CreateOptions, Gvr, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::resolve_resource_token;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
@@ -65,7 +64,7 @@ pub async fn run_scale(
     if args.replicas < 0 {
         return Err(usage_error("replica count cannot be negative"));
     }
-    let resource = resolve_resource_token(ctx, &args.resource)?;
+    let resource = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
     let gvr = resource.gvr();
     if args.current_replicas.is_some() || args.resource_version.is_some() {
@@ -133,7 +132,7 @@ pub async fn run_autoscale(
             return Err(usage_error("cpu-percent must be a positive integer"));
         }
     }
-    let target = resolve_resource_token(ctx, &args.resource)?;
+    let target = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &target, args.namespace.as_deref());
     let mut metadata = vec![(
         "name".to_owned(),
@@ -201,10 +200,12 @@ pub async fn run_autoscale(
             },
         )
         .await?;
-    let resource = ctx
-        .mapper()
-        .resolve("horizontalpodautoscaler")
-        .or_else(|_| ctx.mapper().resolve("hpa"));
-    let singular_name = resource.map_or("horizontalpodautoscaler", |value| singular(value));
+    let resource = match ctx.resolve_resource("horizontalpodautoscaler").await {
+        Ok(resource) => Some(resource),
+        Err(_) => ctx.resolve_resource("hpa").await.ok(),
+    };
+    let singular_name = resource
+        .as_ref()
+        .map_or("horizontalpodautoscaler", |value| singular(value));
     write_line(out, &format!("{singular_name}/{hpa_name} autoscaled"))
 }

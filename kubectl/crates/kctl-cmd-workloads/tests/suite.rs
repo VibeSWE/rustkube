@@ -1047,7 +1047,7 @@ async fn describe_pod_deployment_service_secret_node_and_events() {
 async fn explain_deployment_spec_template() {
     let (_server, _mock, ctx) = harness().await;
     let mut out = Vec::new();
-    run_explain(
+    run_explain_async(
         &ctx,
         &ExplainArgs {
             resource: "deployment.spec.template".to_owned(),
@@ -1056,6 +1056,7 @@ async fn explain_deployment_spec_template() {
         },
         &mut out,
     )
+    .await
     .expect("explain");
     let text = String::from_utf8(out).expect("utf8");
     assert!(text.contains("KIND:     Deployment"), "{text}");
@@ -1103,13 +1104,14 @@ const POD_OPENAPI_DOC: &str = r##"{
   }
 }"##;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "current_thread")]
 async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
     let (server, mock, ctx) = harness().await;
     mock.serve_openapi("/openapi/v3/api/v1", POD_OPENAPI_DOC);
 
     let mut out = Vec::new();
-    run_explain(
+    let started = std::time::Instant::now();
+    run_explain_async(
         &ctx,
         &ExplainArgs {
             resource: "pod.status.message".to_owned(),
@@ -1118,7 +1120,13 @@ async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
         },
         &mut out,
     )
+    .await
     .expect("live explain");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "live explain should complete without the 2s current_thread deadlock timeout, took {:?}",
+        started.elapsed()
+    );
     let text = String::from_utf8(out).expect("utf8");
     assert!(text.contains("KIND:     Pod"), "{text}");
     assert!(text.contains("VERSION:  v1"), "{text}");
@@ -1138,7 +1146,7 @@ async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
     // Server has no /openapi/v3/apis/apps/v1 route, so it returns 404 and explain
     // falls back to the built-in offline schema registry.
     let mut out = Vec::new();
-    run_explain(
+    run_explain_async(
         &ctx,
         &ExplainArgs {
             resource: "deployment.spec.template".to_owned(),
@@ -1147,6 +1155,7 @@ async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
         },
         &mut out,
     )
+    .await
     .expect("fallback explain");
     let text = String::from_utf8(out).expect("utf8");
     assert!(text.contains("KIND:     Deployment"), "{text}");

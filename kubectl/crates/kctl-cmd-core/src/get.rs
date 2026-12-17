@@ -1,5 +1,7 @@
 //! `kctl get` command: resource listing, lookup, selectors, sorting, and watch streaming.
 
+use std::path::PathBuf;
+
 use kctl_client::{GetOptions, Gvr, KubeClient, ListOptions, WatchEventType, WatchOptions};
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, ScratchBuf};
@@ -9,7 +11,10 @@ use kctl_wire::{MIME_JSON, Table};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
-use crate::manifest::{doc_name, singular_name, split_list_items, write_status_line};
+use crate::manifest::{
+    collect_source_docs, doc_name, doc_namespace, namespace_for, require_doc_name,
+    resolve_doc_resource_async, singular_name, split_list_items, write_status_line,
+};
 use crate::output::{OutputFormat, OutputOptions, render_output_list};
 
 /// Arguments for the `get` command.
@@ -19,6 +24,14 @@ pub struct GetArgs {
     pub resources: Vec<String>,
     /// Object names to fetch for the requested resource(s).
     pub names: Vec<String>,
+    /// Manifest file, directory, or `-` for stdin (`-f`).
+    pub filename: Option<PathBuf>,
+    /// Recursively traverse directories passed to `filename` (`-R`).
+    pub filename_recursive: bool,
+    /// Kustomize directory to build and fetch objects from (`-k`).
+    pub kustomize: Option<PathBuf>,
+    /// Optional `--load-restrictor` value for `-k`.
+    pub load_restrictor: Option<String>,
     /// Explicit namespace override.
     pub namespace: Option<String>,
     /// When `true`, list across all namespaces.
@@ -156,6 +169,9 @@ pub async fn run_get(
             })?;
         }
         return Ok(());
+    }
+    if args.filename.is_some() || args.kustomize.is_some() {
+        return run_get_from_sources(ctx, client, args, out).await;
     }
     let requests = parse_requests(ctx, args).await?;
     if args.subresource.is_some() && requests.iter().any(|request| request.names.is_empty()) {
@@ -348,6 +364,130 @@ pub async fn run_get(
             )
             .await?;
         }
+        match sink {
+            OutputSink::Direct(_) => {}
+            OutputSink::Buffered(buffer) => {
+                if !buffer.is_empty() {
+                    if printed_table {
+                        out.write_all(b"\n").map_err(|error| {
+                            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+                        })?;
+                    }
+                    out.write_all(&buffer).map_err(|error| {
+                        err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+                    })?;
+                    printed_table = true;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct SourceTarget {
+    name: String,
+    namespace: Option<String>,
+}
+
+struct SourceGroup {
+    resource: ApiResource,
+    targets: Vec<SourceTarget>,
+}
+
+async fn run_get_from_sources(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &GetArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let docs = collect_source_docs(
+        args.filename.as_deref(),
+        args.filename_recursive,
+        args.kustomize.as_deref(),
+        args.load_restrictor.as_deref(),
+    )?;
+    let mut groups: Vec<SourceGroup> = Vec::new();
+    for doc in &docs {
+        let resource = resolve_doc_resource_async(ctx, doc).await?;
+        let name = require_doc_name(doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            args.all_namespaces,
+            ctx.default_namespace(),
+            doc_namespace(doc),
+        );
+        let target = SourceTarget { name, namespace };
+        if let Some(group) = groups.iter_mut().find(|group| {
+            group.resource.group == resource.group
+                && group.resource.version == resource.version
+                && group.resource.resource == resource.resource
+        }) {
+            group.targets.push(target);
+        } else {
+            groups.push(SourceGroup {
+                resource,
+                targets: vec![target],
+            });
+        }
+    }
+    let mut output = args.output.clone();
+    if args.sort_by.is_some() {
+        output.sort_by = args.sort_by.clone();
+    }
+    let multiple = groups.len() > 1;
+    let mut printed_table = false;
+    for group in groups {
+        let gvr = group.resource.gvr();
+        let mut request_output = output.clone();
+        if multiple {
+            request_output.show_kind = true;
+            request_output.kind_prefix = Some(qualified_resource_name(&group.resource));
+        }
+        let buffer_table = multiple && request_output.is_table();
+        let mut sink = if buffer_table {
+            OutputSink::Buffered(Vec::new())
+        } else {
+            OutputSink::Direct(out)
+        };
+        let table_request = request_output.is_table() && args.subresource.is_none();
+        let mut docs: Vec<DynDoc> = Vec::new();
+        let mut table: Option<Table> = None;
+        for target in &group.targets {
+            let opts = GetOptions {
+                subresource: args.subresource.clone(),
+                as_table: table_request,
+                accept: if table_request {
+                    None
+                } else {
+                    Some(MIME_JSON.to_owned())
+                },
+                ..GetOptions::default()
+            };
+            let response = client
+                .get(&gvr, target.namespace.as_deref(), &target.name, &opts)
+                .await?;
+            let doc = response.json_doc()?;
+            if table_request && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
+                let decoded = Table::from_doc(&doc)?;
+                match &mut table {
+                    Some(existing) => existing.rows.extend(decoded.rows),
+                    None => table = Some(decoded),
+                }
+            } else {
+                docs.push(doc);
+            }
+        }
+        let name_resource = singular_name(&group.resource);
+        render_output_list(
+            &docs,
+            table.as_ref(),
+            name_resource,
+            args.all_namespaces,
+            false,
+            &request_output,
+            &mut sink,
+        )?;
         match sink {
             OutputSink::Direct(_) => {}
             OutputSink::Buffered(buffer) => {

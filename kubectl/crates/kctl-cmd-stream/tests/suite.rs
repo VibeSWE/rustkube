@@ -297,6 +297,12 @@ async fn handle_request(
     }
     if method == http::Method::GET && segments.len() == 6 && segments.get(4) == Some(&"pods") {
         let pod = segments[5];
+        if pod == "copy-src" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-src\",\"namespace\":\"default\",\"uid\":\"uid-1\",\"resourceVersion\":\"42\",\"creationTimestamp\":\"2024-01-01T00:00:00Z\",\"managedFields\":[],\"selfLink\":\"/legacy\",\"generation\":3,\"labels\":{\"app\":\"demo\"}},\"spec\":{\"nodeName\":\"node-a\",\"shareProcessNamespace\":false,\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
         let body = format!(
             "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"name\":\"{pod}\"}},\"spec\":{{\"containers\":[{{\"name\":\"app\"}}]}}}}"
         );
@@ -1429,6 +1435,484 @@ async fn debug_ephemeral_container_and_node_pod() {
     assert!(state.requests.iter().any(|(method, target)| {
         method == "POST" && target == "/api/v1/namespaces/default/pods"
     }));
+}
+
+fn first_ephemeral_container(patch: &str) -> DynDoc {
+    let doc: DynDoc = parse_json(patch.as_bytes(), ParseLimits::default()).expect("patch json");
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    let containers = doc
+        .get_field(spec, "ephemeralContainers")
+        .and_then(|id| doc.array(id))
+        .expect("ephemeralContainers");
+    assert_eq!(containers.len(), 1);
+    let container_id = containers[0];
+    let mut container = DynDoc::new_null();
+    let root = {
+        let mut builder = container.builder();
+        let copied = builder.copy_subtree(&doc, container_id);
+        builder.set_root(copied);
+        copied
+    };
+    assert_eq!(container.root(), root);
+    container
+}
+
+fn created_pod_doc(raw: &str) -> DynDoc {
+    parse_json(raw.as_bytes(), ParseLimits::default()).expect("created pod json")
+}
+
+fn created_pod_container(doc: &DynDoc) -> DynDoc {
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    let containers = doc
+        .get_field(spec, "containers")
+        .and_then(|id| doc.array(id))
+        .expect("containers");
+    let container_id = containers[0];
+    let mut container = DynDoc::new_null();
+    {
+        let mut builder = container.builder();
+        let copied = builder.copy_subtree(doc, container_id);
+        builder.set_root(copied);
+    }
+    container
+}
+
+fn first_ephemeral_from_server(server: &MockServer) -> DynDoc {
+    let patch = server
+        .state()
+        .ephemeral_patches
+        .last()
+        .cloned()
+        .expect("ephemeral patch");
+    first_ephemeral_container(&patch)
+}
+
+fn last_created_pod(server: &MockServer) -> DynDoc {
+    let raw = server
+        .state()
+        .created_pods
+        .last()
+        .cloned()
+        .expect("created pod");
+    created_pod_doc(&raw)
+}
+
+#[tokio::test]
+async fn debug_profiles_apply_to_ephemeral_containers() {
+    for profile in [
+        "legacy",
+        "general",
+        "baseline",
+        "netadmin",
+        "restricted",
+        "sysadmin",
+    ] {
+        let (server, url) = MockServer::start().await;
+        let ctx = test_context(&url);
+        let mut out = Vec::new();
+        let args = DebugArgs {
+            target: "pod/demo".to_owned(),
+            target_container: Some("app".to_owned()),
+            profile: Some(profile.to_owned()),
+            stdin: true,
+            tty: true,
+            ..DebugArgs::default()
+        };
+        run_debug(&ctx, &args, &mut out)
+            .await
+            .expect("debug ephemeral profile");
+        let container = first_ephemeral_from_server(&server);
+        assert_eq!(
+            container
+                .get_field(container.root(), "targetContainerName")
+                .and_then(|id| container.as_str(id)),
+            Some("app"),
+            "profile {profile}"
+        );
+        assert_eq!(
+            container
+                .get_field(container.root(), "stdin")
+                .and_then(|id| container.as_bool(id)),
+            Some(true)
+        );
+        assert_eq!(
+            container
+                .get_field(container.root(), "tty")
+                .and_then(|id| container.as_bool(id)),
+            Some(true)
+        );
+        let security = container.get_field(container.root(), "securityContext");
+        match profile {
+            "legacy" => assert!(security.is_none(), "legacy adds no securityContext"),
+            "general" | "baseline" => {
+                let security = security.expect("securityContext");
+                assert!(
+                    !container
+                        .get_field(security, "privileged")
+                        .and_then(|id| container.as_bool(id))
+                        .unwrap_or(false)
+                );
+            }
+            "netadmin" => {
+                let security = security.expect("securityContext");
+                let caps = container
+                    .get_field(security, "capabilities")
+                    .expect("capabilities");
+                let add = container
+                    .get_field(caps, "add")
+                    .and_then(|id| container.array(id))
+                    .expect("add caps");
+                let names: Vec<&str> = add.iter().filter_map(|id| container.as_str(*id)).collect();
+                assert!(names.contains(&"NET_ADMIN"), "netadmin caps {names:?}");
+                assert!(names.contains(&"NET_RAW"), "netadmin caps {names:?}");
+            }
+            "restricted" => {
+                let security = security.expect("securityContext");
+                assert_eq!(
+                    container
+                        .get_field(security, "allowPrivilegeEscalation")
+                        .and_then(|id| container.as_bool(id)),
+                    Some(false)
+                );
+                assert_eq!(
+                    container
+                        .get_field(security, "runAsNonRoot")
+                        .and_then(|id| container.as_bool(id)),
+                    Some(true)
+                );
+                let caps = container
+                    .get_field(security, "capabilities")
+                    .expect("capabilities");
+                let drop = container
+                    .get_field(caps, "drop")
+                    .and_then(|id| container.array(id))
+                    .expect("drop caps");
+                assert!(
+                    drop.iter()
+                        .filter_map(|id| container.as_str(*id))
+                        .any(|name| name == "ALL")
+                );
+                let seccomp = container
+                    .get_field(security, "seccompProfile")
+                    .expect("seccompProfile");
+                assert_eq!(
+                    container
+                        .get_field(seccomp, "type")
+                        .and_then(|id| container.as_str(id)),
+                    Some("RuntimeDefault")
+                );
+            }
+            "sysadmin" => {
+                let security = security.expect("securityContext");
+                assert_eq!(
+                    container
+                        .get_field(security, "privileged")
+                        .and_then(|id| container.as_bool(id)),
+                    Some(true)
+                );
+            }
+            _ => panic!("unexpected profile `{profile}`"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn debug_profiles_apply_to_node_debug_pods() {
+    for profile in [
+        "legacy",
+        "general",
+        "baseline",
+        "netadmin",
+        "restricted",
+        "sysadmin",
+    ] {
+        let (server, url) = MockServer::start().await;
+        let ctx = test_context(&url);
+        let mut out = Vec::new();
+        let args = DebugArgs {
+            target: "node/node-1".to_owned(),
+            profile: Some(profile.to_owned()),
+            ..DebugArgs::default()
+        };
+        run_debug(&ctx, &args, &mut out)
+            .await
+            .expect("debug node profile");
+        let doc = last_created_pod(&server);
+        let spec = doc.get_field(doc.root(), "spec").expect("spec");
+        let bool_field = |field: &str| {
+            doc.get_field(spec, field)
+                .and_then(|id| doc.as_bool(id))
+                .unwrap_or(false)
+        };
+        let has_host_volume = doc.get_field(spec, "volumes").is_some();
+        let container = created_pod_container(&doc);
+        let security = container.get_field(container.root(), "securityContext");
+        match profile {
+            "legacy" => {
+                assert!(bool_field("hostNetwork"));
+                assert!(bool_field("hostPID"));
+                assert!(bool_field("hostIPC"));
+                assert!(has_host_volume);
+                let security = security.expect("legacy node privileged");
+                assert_eq!(
+                    container
+                        .get_field(security, "privileged")
+                        .and_then(|id| container.as_bool(id)),
+                    Some(true)
+                );
+            }
+            "general" => {
+                assert!(bool_field("hostNetwork"));
+                assert!(bool_field("hostPID"));
+                assert!(bool_field("hostIPC"));
+                assert!(has_host_volume);
+                let security = security.expect("general securityContext");
+                assert!(
+                    !container
+                        .get_field(security, "privileged")
+                        .and_then(|id| container.as_bool(id))
+                        .unwrap_or(false)
+                );
+            }
+            "baseline" => {
+                assert!(!bool_field("hostNetwork"));
+                assert!(!bool_field("hostPID"));
+                assert!(!bool_field("hostIPC"));
+                assert!(!has_host_volume);
+                let security = security.expect("baseline securityContext");
+                assert!(
+                    !container
+                        .get_field(security, "privileged")
+                        .and_then(|id| container.as_bool(id))
+                        .unwrap_or(false)
+                );
+            }
+            "netadmin" => {
+                assert!(bool_field("hostNetwork"));
+                assert!(!bool_field("hostPID"));
+                assert!(!bool_field("hostIPC"));
+                assert!(!has_host_volume);
+                let security = security.expect("netadmin securityContext");
+                let caps = container
+                    .get_field(security, "capabilities")
+                    .expect("capabilities");
+                let add = container
+                    .get_field(caps, "add")
+                    .and_then(|id| container.array(id))
+                    .expect("add caps");
+                let names: Vec<&str> = add.iter().filter_map(|id| container.as_str(*id)).collect();
+                assert!(names.contains(&"NET_ADMIN"));
+                assert!(names.contains(&"NET_RAW"));
+            }
+            "restricted" => {
+                assert!(!bool_field("hostNetwork"));
+                assert!(!bool_field("hostPID"));
+                assert!(!bool_field("hostIPC"));
+                assert!(!has_host_volume);
+                let security = security.expect("restricted securityContext");
+                assert_eq!(
+                    container
+                        .get_field(security, "allowPrivilegeEscalation")
+                        .and_then(|id| container.as_bool(id)),
+                    Some(false)
+                );
+                assert_eq!(
+                    container
+                        .get_field(security, "runAsNonRoot")
+                        .and_then(|id| container.as_bool(id)),
+                    Some(true)
+                );
+            }
+            "sysadmin" => {
+                assert!(bool_field("hostNetwork"));
+                assert!(bool_field("hostPID"));
+                assert!(bool_field("hostIPC"));
+                assert!(has_host_volume);
+                let security = security.expect("sysadmin securityContext");
+                assert_eq!(
+                    container
+                        .get_field(security, "privileged")
+                        .and_then(|id| container.as_bool(id)),
+                    Some(true)
+                );
+            }
+            _ => panic!("unexpected profile `{profile}`"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn debug_rejects_invalid_profile() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = DebugArgs {
+        target: "pod/demo".to_owned(),
+        profile: Some("bogus".to_owned()),
+        ..DebugArgs::default()
+    };
+    let mut out = Vec::new();
+    let error = run_debug(&ctx, &args, &mut out)
+        .await
+        .expect_err("invalid profile must fail");
+    assert!(
+        error.detail().contains("invalid debug profile"),
+        "unexpected error: {}",
+        error.detail()
+    );
+    assert!(server.state().ephemeral_patches.is_empty());
+}
+
+#[tokio::test]
+async fn debug_copy_to_clones_pod_with_debug_container() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: "pod/copy-src".to_owned(),
+        copy_to: Some("copied-pod".to_owned()),
+        share_processes: true,
+        profile: Some("restricted".to_owned()),
+        image: Some("nicolaka/netshoot".to_owned()),
+        stdin: true,
+        tty: true,
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug copy-to");
+    let doc = last_created_pod(&server);
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert_eq!(
+        doc.get_field(metadata, "name")
+            .and_then(|id| doc.as_str(id)),
+        Some("copied-pod")
+    );
+    assert_eq!(
+        doc.get_field(metadata, "labels")
+            .and_then(|labels| doc.get_field(labels, "app"))
+            .and_then(|id| doc.as_str(id)),
+        Some("demo")
+    );
+    for transient in [
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+        "managedFields",
+        "selfLink",
+        "generation",
+    ] {
+        assert!(
+            doc.get_field(metadata, transient).is_none(),
+            "transient metadata {transient} must be stripped"
+        );
+    }
+    assert!(doc.get_field(doc.root(), "status").is_none());
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    assert!(doc.get_field(spec, "nodeName").is_none());
+    assert_eq!(
+        doc.get_field(spec, "shareProcessNamespace")
+            .and_then(|id| doc.as_bool(id)),
+        Some(true)
+    );
+    let containers = doc
+        .get_field(spec, "containers")
+        .and_then(|id| doc.array(id))
+        .expect("containers");
+    assert_eq!(containers.len(), 2);
+    let debug_id = containers[1];
+    let mut debug = DynDoc::new_null();
+    {
+        let mut builder = debug.builder();
+        let copied = builder.copy_subtree(&doc, debug_id);
+        builder.set_root(copied);
+    }
+    assert_eq!(
+        debug
+            .get_field(debug.root(), "name")
+            .and_then(|id| debug.as_str(id)),
+        Some("debugger")
+    );
+    assert_eq!(
+        debug
+            .get_field(debug.root(), "image")
+            .and_then(|id| debug.as_str(id)),
+        Some("nicolaka/netshoot")
+    );
+    let security = debug
+        .get_field(debug.root(), "securityContext")
+        .expect("securityContext");
+    assert_eq!(
+        debug
+            .get_field(security, "runAsNonRoot")
+            .and_then(|id| debug.as_bool(id)),
+        Some(true)
+    );
+    assert_eq!(
+        debug
+            .get_field(debug.root(), "stdin")
+            .and_then(|id| debug.as_bool(id)),
+        Some(true)
+    );
+
+    let mut same_node_out = Vec::new();
+    let same_node_args = DebugArgs {
+        target: "pod/copy-src".to_owned(),
+        copy_to: Some("copied-same-node".to_owned()),
+        same_node: true,
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &same_node_args, &mut same_node_out)
+        .await
+        .expect("debug copy-to same-node");
+    let same_doc = last_created_pod(&server);
+    let same_spec = same_doc.get_field(same_doc.root(), "spec").expect("spec");
+    assert_eq!(
+        same_doc
+            .get_field(same_spec, "nodeName")
+            .and_then(|id| same_doc.as_str(id)),
+        Some("node-a")
+    );
+    assert_ne!(
+        same_doc
+            .get_field(same_spec, "shareProcessNamespace")
+            .and_then(|id| same_doc.as_bool(id)),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn debug_custom_profile_merges_container_patch() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let path = temp_path("custom-profile.yaml");
+    fs::write(&path, "securityContext:\n  runAsUser: 0\n").expect("write custom profile");
+    let mut out = Vec::new();
+    let args = DebugArgs {
+        target: "pod/demo".to_owned(),
+        profile: Some("restricted".to_owned()),
+        custom_profile: Some(path.clone()),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &args, &mut out)
+        .await
+        .expect("debug custom profile");
+    let container = first_ephemeral_from_server(&server);
+    let security = container
+        .get_field(container.root(), "securityContext")
+        .expect("securityContext");
+    assert_eq!(
+        container
+            .get_field(security, "runAsUser")
+            .and_then(|id| container.as_i64(id)),
+        Some(0)
+    );
+    assert_eq!(
+        container
+            .get_field(security, "runAsNonRoot")
+            .and_then(|id| container.as_bool(id)),
+        Some(true)
+    );
+    drop(fs::remove_file(&path));
 }
 
 #[tokio::test]

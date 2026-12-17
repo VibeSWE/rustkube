@@ -239,6 +239,54 @@ fn match_short_bool<'a>(arg: &'a str, short: &str) -> Option<Option<&'a str>> {
         .map(Some)
 }
 
+fn short_bool_flag_token(ch: char) -> Option<&'static str> {
+    match ch {
+        'i' => Some("-i"),
+        't' => Some("-t"),
+        'w' => Some("-w"),
+        'A' => Some("-A"),
+        'R' => Some("-R"),
+        'q' => Some("-q"),
+        'h' => Some("-h"),
+        _ => None,
+    }
+}
+
+fn expand_short_bool_clusters<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut expanded = Vec::with_capacity(args.len());
+    let mut after_double_dash = false;
+    for &arg in args {
+        if after_double_dash {
+            expanded.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            expanded.push(arg);
+            continue;
+        }
+        let Some(rest) = arg.strip_prefix('-') else {
+            expanded.push(arg);
+            continue;
+        };
+        if rest.is_empty()
+            || rest.starts_with('-')
+            || rest.len() < 2
+            || rest.contains('=')
+            || !rest.chars().all(|ch| short_bool_flag_token(ch).is_some())
+        {
+            expanded.push(arg);
+            continue;
+        }
+        for ch in rest.chars() {
+            if let Some(token) = short_bool_flag_token(ch) {
+                expanded.push(token);
+            }
+        }
+    }
+    expanded
+}
+
 fn take_value<'a>(
     args: &'a [&'a str],
     idx: &mut usize,
@@ -381,6 +429,8 @@ fn is_global_flag_token(token: &str) -> bool {
             | "--insecure-skip-tls-verify"
             | "--request-timeout"
             | "--cache-dir"
+            | "--as-group"
+            | "--as-uid"
     ) || (token.starts_with("-n")
         && !token.starts_with("--")
         && token.len() > 2
@@ -478,6 +528,16 @@ fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError
             flags.cache_dir = Some(PathBuf::from(value));
             continue;
         }
+        if let Some(inline) = match_long(arg, "--as-group") {
+            let value = take_value(args, &mut idx, inline, "--as-group")?;
+            flags.as_groups.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--as-uid") {
+            let value = take_value(args, &mut idx, inline, "--as-uid")?;
+            flags.as_uid = Some(value.to_owned());
+            continue;
+        }
         rest.push(arg);
         idx += 1;
     }
@@ -501,8 +561,38 @@ fn find_complete_marker(args: &[&str]) -> Option<(usize, bool)> {
     None
 }
 
+fn subcommand_plugin_fallback(
+    parent: &str,
+    rest: &[&str],
+    cmd_rest: &[&str],
+) -> Option<InvocationKind> {
+    if !matches!(
+        parent,
+        "create"
+            | "config"
+            | "auth"
+            | "rollout"
+            | "set"
+            | "top"
+            | "certificate"
+            | "plugin"
+            | "completion"
+    ) {
+        return None;
+    }
+    let token = cmd_rest.first().copied()?;
+    if token.starts_with('-') || crate::plugin::is_builtin_subcommand(parent, token) {
+        return None;
+    }
+    let (program, remaining) = crate::plugin::resolve_plugin(rest)?;
+    let args = remaining.iter().map(|token| (*token).to_owned()).collect();
+    Some(InvocationKind::Plugin { program, args })
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Command<'a>, KctlError> {
+    let expanded = expand_short_bool_clusters(args);
+    let args = expanded.as_slice();
     if let Some((marker_index, no_desc)) = find_complete_marker(args) {
         if let Some(prefix) = args.get(..marker_index) {
             if parse_globals(prefix).is_ok_and(|parsed| parsed.rest.is_empty() && !parsed.help) {
@@ -531,105 +621,57 @@ pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Comman
         return Ok(Command::Help);
     };
     let cmd_rest = rest.get(1..).unwrap_or(&[]);
-    match command {
-        "get" => parse_get(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "apply" => {
-            parse_apply(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
+    let kind_result = match command {
+        "get" => parse_get(cmd_rest, globals),
+        "apply" => parse_apply(cmd_rest, globals),
+        "kustomize" => parse_kustomize_command(cmd_rest),
+        "delete" => parse_delete(cmd_rest, globals),
+        "patch" => parse_patch(cmd_rest, globals),
+        "create" => parse_create(cmd_rest, globals),
+        "replace" => parse_replace(cmd_rest, globals),
+        "diff" => parse_diff(cmd_rest, globals),
+        "wait" => parse_wait(cmd_rest, globals),
+        "label" => parse_meta(cmd_rest, globals, false),
+        "annotate" => parse_meta(cmd_rest, globals, true),
+        "config" => parse_config(cmd_rest, &globals, insecure_set),
+        "api-resources" => parse_api_resources(cmd_rest, globals),
+        "api-versions" => parse_api_versions(cmd_rest, globals),
+        "version" => parse_version(cmd_rest, globals),
+        "describe" => parse_describe(cmd_rest, globals),
+        "explain" => parse_explain(cmd_rest, globals),
+        "rollout" => parse_rollout(cmd_rest, globals),
+        "scale" => parse_scale(cmd_rest, globals),
+        "autoscale" => parse_autoscale(cmd_rest, globals),
+        "set" => parse_set(cmd_rest, globals),
+        "expose" => parse_expose(cmd_rest, globals),
+        "run" => parse_run(cmd_rest, globals),
+        "top" => parse_top(cmd_rest, globals),
+        "events" => parse_events(cmd_rest, globals),
+        "auth" => parse_auth(cmd_rest, globals),
+        "certificate" => parse_certificate(cmd_rest, globals),
+        "cordon" => parse_cordon(cmd_rest, globals),
+        "uncordon" => parse_uncordon(cmd_rest, globals),
+        "drain" => parse_drain(cmd_rest, globals),
+        "taint" => parse_taint(cmd_rest, globals),
+        "cluster-info" => parse_cluster_info(cmd_rest, globals),
+        "edit" => parse_edit(cmd_rest, globals),
+        "logs" => parse_logs(cmd_rest, globals),
+        "exec" => parse_exec(cmd_rest, globals),
+        "attach" => parse_attach(cmd_rest, globals),
+        "port-forward" => parse_port_forward(cmd_rest, globals),
+        "cp" => parse_cp(cmd_rest, globals),
+        "debug" => parse_debug(cmd_rest, globals),
+        "proxy" => parse_proxy(cmd_rest, globals),
+        "plugin" => parse_plugin(cmd_rest),
+        "completion" => {
+            return match parse_completion_command(cmd_rest, bin) {
+                Ok(parsed_command) => Ok(parsed_command),
+                Err(error) => match subcommand_plugin_fallback(command, &rest, cmd_rest) {
+                    Some(kind) => Ok(Command::Invoke(Invocation::new(kind))),
+                    None => Err(error),
+                },
+            };
         }
-        "kustomize" => {
-            parse_kustomize_command(cmd_rest).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "delete" => {
-            parse_delete(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "patch" => {
-            parse_patch(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "create" => {
-            parse_create(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "replace" => {
-            parse_replace(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "diff" => parse_diff(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "wait" => parse_wait(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "label" => {
-            parse_meta(cmd_rest, globals, false).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "annotate" => {
-            parse_meta(cmd_rest, globals, true).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "config" => parse_config(cmd_rest, &globals, insecure_set)
-            .map(|kind| Command::Invoke(Invocation::new(kind))),
-        "api-resources" => parse_api_resources(cmd_rest, globals)
-            .map(|kind| Command::Invoke(Invocation::new(kind))),
-        "api-versions" => {
-            parse_api_versions(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "version" => {
-            parse_version(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "describe" => {
-            parse_describe(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "explain" => {
-            parse_explain(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "rollout" => {
-            parse_rollout(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "scale" => {
-            parse_scale(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "autoscale" => {
-            parse_autoscale(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "set" => parse_set(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "expose" => {
-            parse_expose(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "run" => parse_run(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "top" => parse_top(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "events" => {
-            parse_events(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "auth" => parse_auth(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "certificate" => {
-            parse_certificate(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "cordon" => {
-            parse_cordon(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "uncordon" => {
-            parse_uncordon(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "drain" => {
-            parse_drain(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "taint" => {
-            parse_taint(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "cluster-info" => {
-            parse_cluster_info(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "edit" => parse_edit(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "logs" => parse_logs(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "exec" => parse_exec(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "attach" => {
-            parse_attach(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "port-forward" => {
-            parse_port_forward(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "cp" => parse_cp(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "debug" => {
-            parse_debug(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "proxy" => {
-            parse_proxy(cmd_rest, globals).map(|kind| Command::Invoke(Invocation::new(kind)))
-        }
-        "plugin" => parse_plugin(cmd_rest).map(|kind| Command::Invoke(Invocation::new(kind))),
-        "completion" => parse_completion_command(cmd_rest, bin),
         other => {
             if let Some((program, remaining)) = crate::plugin::find_command(&rest) {
                 let owned_args = remaining.iter().map(|token| (*token).to_owned()).collect();
@@ -638,11 +680,18 @@ pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Comman
                     args: owned_args,
                 })));
             }
-            Err(err_cold(
+            return Err(err_cold(
                 1,
                 format!("unknown command \"{other}\" for \"kctl\""),
-            ))
+            ));
         }
+    };
+    match kind_result {
+        Ok(kind) => Ok(Command::Invoke(Invocation::new(kind))),
+        Err(error) => match subcommand_plugin_fallback(command, &rest, cmd_rest) {
+            Some(kind) => Ok(Command::Invoke(Invocation::new(kind))),
+            None => Err(error),
+        },
     }
 }
 
@@ -868,6 +917,29 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
                 take_bool(&mut idx, inline, "--allow-missing-template-keys")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            args.filename = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--kustomize")?;
+            args.kustomize = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--load-restrictor") {
+            let value = take_value(rest, &mut idx, inline, "--load-restrictor")?;
+            args.load_restrictor = Some(value.to_owned());
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `get`")));
         }
@@ -956,6 +1028,15 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         }
         if arg == "--" {
             idx += 1;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--validate") {
+            let value = take_value(rest, &mut idx, inline, "--validate")?;
+            args.field_validation = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--record") {
+            args.record = take_bool(&mut idx, inline, "--record")?;
             continue;
         }
         return Err(err_cold(2, format!("unknown argument `{arg}` for `apply`")));
@@ -1104,6 +1185,15 @@ fn parse_patch(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
             let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--validate") {
+            let value = take_value(rest, &mut idx, inline, "--validate")?;
+            args.field_validation = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--record") {
+            args.record = take_bool(&mut idx, inline, "--record")?;
             continue;
         }
         if arg.starts_with('-') {
@@ -1317,6 +1407,15 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             let _ = take_value(rest, &mut idx, inline, "--output")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--validate") {
+            let value = take_value(rest, &mut idx, inline, "--validate")?;
+            args.field_validation = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--record") {
+            args.record = take_bool(&mut idx, inline, "--record")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `create`")));
         }
@@ -1326,6 +1425,12 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
     if args.filename.is_none() {
         if let Some(&generator_raw) = positionals.first() {
             let lowered = generator_raw.to_ascii_lowercase();
+            if !crate::plugin::is_builtin_subcommand("create", &lowered) {
+                return Err(err_cold(
+                    2,
+                    format!("unknown create subcommand `{generator_raw}`"),
+                ));
+            }
             let canonical = match lowered.as_str() {
                 "deploy" | "deployment" | "deployments" => "deployment",
                 "svc" | "service" | "services" => "service",
@@ -1420,6 +1525,15 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
             let _ = take_value(rest, &mut idx, inline, "--output")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--validate") {
+            let value = take_value(rest, &mut idx, inline, "--validate")?;
+            args.field_validation = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--record") {
+            args.record = take_bool(&mut idx, inline, "--record")?;
             continue;
         }
         return Err(err_cold(
@@ -2501,6 +2615,14 @@ fn parse_run(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             }
             break;
         }
+        if let Some(inline) = match_long(arg, "--stdin").or_else(|| match_short_bool(arg, "-i")) {
+            let _ = take_bool(&mut idx, inline, "--stdin")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
+            let _ = take_bool(&mut idx, inline, "--tty")?;
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--image") {
             let value = take_value(rest, &mut idx, inline, "--image")?;
             value.clone_into(&mut args.image);
@@ -3563,6 +3685,45 @@ fn parse_debug(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
             }
             continue;
         }
+        if let Some(inline) = match_long(arg, "--profile") {
+            let value = take_value(rest, &mut idx, inline, "--profile")?;
+            args.profile = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--copy-to") {
+            let value = take_value(rest, &mut idx, inline, "--copy-to")?;
+            args.copy_to = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--same-node") {
+            args.same_node = take_bool(&mut idx, inline, "--same-node")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--share-processes") {
+            args.share_processes = take_bool(&mut idx, inline, "--share-processes")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--stdin").or_else(|| match_short_bool(arg, "-i")) {
+            args.stdin = take_bool(&mut idx, inline, "--stdin")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
+            args.tty = take_bool(&mut idx, inline, "--tty")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--attach") {
+            args.attach = take_bool(&mut idx, inline, "--attach")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--quiet").or_else(|| match_short_bool(arg, "-q")) {
+            args.quiet = take_bool(&mut idx, inline, "--quiet")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--custom") {
+            let value = take_value(rest, &mut idx, inline, "--custom")?;
+            args.custom_profile = Some(PathBuf::from(value));
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `debug`")));
         }
@@ -3623,4 +3784,47 @@ fn parse_proxy(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         flags: globals,
         args,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_combined_short_boolean_flags_before_double_dash() {
+        let expanded =
+            expand_short_bool_clusters(&["-it", "-ti", "-iw", "-Rh", "-la", "-nfoo", "--", "-it"]);
+        assert_eq!(
+            expanded,
+            [
+                "-i", "-t", "-t", "-i", "-i", "-w", "-R", "-h", "-la", "-nfoo", "--", "-it"
+            ]
+        );
+
+        let parsed =
+            parse_full("kctl", &["exec", "pod", "-it", "--", "ls", "-la"]).expect("exec parse");
+        let Command::Invoke(invocation) = parsed else {
+            panic!("expected invocation");
+        };
+        let InvocationKind::Exec { args, .. } = invocation.kind() else {
+            panic!("expected exec");
+        };
+        assert!(args.stdin);
+        assert!(args.tty);
+        assert_eq!(args.command.join(" "), "ls -la");
+
+        let parsed = parse_full(
+            "kctl",
+            &["run", "demo", "--image=nginx", "-it", "--dry-run=client"],
+        )
+        .expect("run parse");
+        let Command::Invoke(invocation) = parsed else {
+            panic!("expected invocation");
+        };
+        let InvocationKind::Run { args, .. } = invocation.kind() else {
+            panic!("expected run");
+        };
+        assert_eq!(args.name, "demo");
+        assert_eq!(args.image, "nginx");
+    }
 }

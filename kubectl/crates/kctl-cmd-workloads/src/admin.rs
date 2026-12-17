@@ -111,7 +111,7 @@ pub async fn run_auth_can_i(
     if args.list {
         return auth_list(ctx, args, out).await;
     }
-    let (group, resource, namespace) = resolve_auth_resource(ctx, resource_token, args)?;
+    let (group, resource, namespace) = resolve_auth_resource(ctx, resource_token, args).await?;
     let attributes = {
         let mut pairs = vec![
             ("resource", J::s(resource.as_str())),
@@ -176,19 +176,19 @@ pub async fn run_auth_can_i(
     }
 }
 
-fn resolve_auth_resource(
+async fn resolve_auth_resource(
     ctx: &CommandContext,
     resource_token: &str,
     args: &AuthCanIArgs,
 ) -> Result<(String, String, Option<String>), CmdError> {
-    match ctx.mapper().resolve(resource_token) {
+    match ctx.resolve_resource(resource_token).await {
         Ok(resource) => {
             let namespace = if resource.is_namespaced() {
                 Some(ctx.effective_namespace(args.namespace.as_deref()))
             } else {
                 None
             };
-            Ok((resource.group.clone(), resource.resource.clone(), namespace))
+            Ok((resource.group, resource.resource, namespace))
         }
         Err(_) => Ok((String::new(), resource_token.to_owned(), None)),
     }

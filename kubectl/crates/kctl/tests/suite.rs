@@ -1852,6 +1852,117 @@ fn subcommand_help_exits_zero_without_plugin_fallback() {
     }
 }
 
+#[test]
+fn subcommand_plugin_fallback_and_builtin_precedence() {
+    let temp = TempDir::new("subcommand-plugin");
+    let plugin_dir = temp.path().join("plugins");
+    fs::create_dir_all(&plugin_dir).expect("plugin dir");
+    write_plugin(
+        &plugin_dir.join("kubectl-create-foo"),
+        "#!/bin/sh\necho \"create-foo:$*\"\necho \"KUBECTL_PATH=${KUBECTL_PATH:-<UNSET>}\"\n",
+    );
+    write_plugin(
+        &plugin_dir.join("kubectl-create-cronjob"),
+        "#!/bin/sh\necho plugin-cronjob-invoked\n",
+    );
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{base_path}", plugin_dir.display());
+
+    let foo = run_cli(
+        &["create", "foo", "alpha", "--bar"],
+        temp.path(),
+        Some(&path_env),
+    );
+    assert!(
+        foo.status.success(),
+        "create foo plugin failed: {}",
+        stderr_of(&foo)
+    );
+    let foo_out = stdout_of(&foo);
+    assert!(foo_out.contains("create-foo:alpha --bar"), "{foo_out}");
+    assert!(
+        !foo_out.contains("KUBECTL_PATH=<UNSET>"),
+        "plugin KUBECTL_PATH missing: {foo_out}"
+    );
+
+    let missing = run_cli(&["create", "missing-plugin"], temp.path(), Some(&path_env));
+    assert!(!missing.status.success());
+    assert!(
+        stderr_of(&missing).contains("unknown create subcommand `missing-plugin`"),
+        "{}",
+        stderr_of(&missing)
+    );
+
+    let help = run_cli(
+        &["create", "cronjob", "--help"],
+        temp.path(),
+        Some(&path_env),
+    );
+    assert!(
+        help.status.success(),
+        "built-in create cronjob help failed: {}",
+        stderr_of(&help)
+    );
+    let help_out = stdout_of(&help);
+    assert!(help_out.contains("Usage:"), "{help_out}");
+    assert!(!help_out.contains("plugin-cronjob-invoked"), "{help_out}");
+}
+
+#[test]
+fn combined_short_boolean_flags_for_exec_and_run() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    let temp = TempDir::new("combined-short-flags");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let exec = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "exec",
+            "pod-a",
+            "-it",
+            "--",
+            "ls",
+            "-la",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        exec.status.success(),
+        "exec combined flags failed: {}",
+        stderr_of(&exec)
+    );
+    assert_eq!(stdout_of(&exec), "exec-ok\n");
+
+    let run = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "run",
+            "demo",
+            "--image=nginx",
+            "-it",
+            "--dry-run=client",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        run.status.success(),
+        "run combined flags failed: {}",
+        stderr_of(&run)
+    );
+    assert!(
+        stdout_of(&run).contains("pod/demo created (dry run)"),
+        "{}",
+        stdout_of(&run)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn kubectl_path_env_is_injected_from_invoked_symlink() {

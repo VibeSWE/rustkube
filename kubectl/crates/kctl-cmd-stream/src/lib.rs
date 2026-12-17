@@ -20,7 +20,7 @@ mod util;
 pub mod ws_transport;
 
 pub use cp::{CpArgs, CpSpec, run_cp};
-pub use debug::{DebugArgs, run_debug};
+pub use debug::{DebugArgs, DebugProfile, run_debug};
 pub use exec::{
     AttachArgs, ExecArgs, run_attach, run_attach_with_resize, run_exec, run_exec_with_resize,
 };

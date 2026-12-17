@@ -3691,7 +3691,10 @@ async fn info_api_resources_api_versions_and_version() {
     let mut client_version = Vec::new();
     run_version(
         &env.ctx,
-        &VersionArgs { client_only: true },
+        &VersionArgs {
+            client_only: true,
+            ..VersionArgs::default()
+        },
         &mut client_version,
     )
     .await
@@ -3703,7 +3706,10 @@ async fn info_api_resources_api_versions_and_version() {
     let mut server_version = Vec::new();
     run_version(
         &env.ctx,
-        &VersionArgs { client_only: false },
+        &VersionArgs {
+            client_only: false,
+            ..VersionArgs::default()
+        },
         &mut server_version,
     )
     .await
@@ -3981,5 +3987,685 @@ async fn get_raw_delete_timeout_and_create_save_config() {
     assert_eq!(
         str_at(&replaced_annotation, &["data", "A"]).as_deref(),
         Some("replaced")
+    );
+}
+
+#[tokio::test]
+async fn create_configmap_from_file_splits_text_and_binary_data() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("binary-configmap");
+    let binary_path = tmp.path().join("blob.bin");
+    let binary_bytes = [0xff_u8, 0xfe, 0x00, 0x01, 0x80];
+    fs::write(&binary_path, binary_bytes).unwrap();
+    let text_path = tmp.path().join("note.txt");
+    fs::write(&text_path, "plain text").unwrap();
+
+    let mut binary_only_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-binary-only".to_owned()),
+            from_files: vec![format!("BLOB={}", binary_path.display())],
+            ..CreateArgs::default()
+        },
+        &mut binary_only_out,
+    )
+    .await
+    .expect("create binary-only configmap");
+    assert_eq!(
+        text_of(&binary_only_out),
+        "configmap/cfg-binary-only created\n"
+    );
+    let binary_only = stored_doc(&env.server, "configmaps", "cfg-binary-only");
+    assert!(
+        binary_only.get_field(binary_only.root(), "data").is_none(),
+        "binary-only configmap must omit data"
+    );
+    let binary_data = binary_only
+        .get_field(binary_only.root(), "binaryData")
+        .expect("binaryData field");
+    assert_eq!(
+        data_field(&binary_only, binary_data, "BLOB").as_deref(),
+        Some("//4AAYA=")
+    );
+
+    let mut mixed_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-mixed".to_owned()),
+            literals: vec!["LITERAL=yes".to_owned()],
+            from_files: vec![
+                format!("BLOB={}", binary_path.display()),
+                format!("TEXT={}", text_path.display()),
+            ],
+            ..CreateArgs::default()
+        },
+        &mut mixed_out,
+    )
+    .await
+    .expect("create mixed configmap");
+    let mixed = stored_doc(&env.server, "configmaps", "cfg-mixed");
+    let mixed_data = mixed
+        .get_field(mixed.root(), "data")
+        .expect("mixed data field");
+    assert_eq!(
+        data_field(&mixed, mixed_data, "TEXT").as_deref(),
+        Some("plain text")
+    );
+    assert_eq!(
+        data_field(&mixed, mixed_data, "LITERAL").as_deref(),
+        Some("yes")
+    );
+    assert!(mixed.get_field(mixed_data, "BLOB").is_none());
+    let mixed_binary = mixed
+        .get_field(mixed.root(), "binaryData")
+        .expect("mixed binaryData field");
+    assert_eq!(
+        data_field(&mixed, mixed_binary, "BLOB").as_deref(),
+        Some("//4AAYA=")
+    );
+
+    let mut text_only_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-text-only".to_owned()),
+            from_files: vec![format!("TEXT={}", text_path.display())],
+            ..CreateArgs::default()
+        },
+        &mut text_only_out,
+    )
+    .await
+    .expect("create text-only configmap");
+    let text_only = stored_doc(&env.server, "configmaps", "cfg-text-only");
+    assert!(
+        text_only
+            .get_field(text_only.root(), "binaryData")
+            .is_none()
+    );
+    let text_data = text_only
+        .get_field(text_only.root(), "data")
+        .expect("text-only data field");
+    assert_eq!(
+        data_field(&text_only, text_data, "TEXT").as_deref(),
+        Some("plain text")
+    );
+}
+
+#[tokio::test]
+async fn get_from_manifest_honors_output_formats_and_subresource() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-a",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-a","namespace":"default"},"data":{"A":"a"}}"#,
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-b",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-b","namespace":"default"},"data":{"B":"b"}}"#,
+    );
+    let tmp = TempDir::new("get-from-manifest");
+    let manifest = tmp.path().join("configmaps.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-a\ndata:\n  A: a\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-b\n  namespace: default\ndata:\n  B: b\n",
+    )
+    .unwrap();
+
+    let mut table_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest.clone()),
+            ..GetArgs::default()
+        },
+        &mut table_out,
+    )
+    .await
+    .expect("get -f table");
+    let table_text = text_of(&table_out);
+    assert!(table_text.contains("NAME"));
+    assert!(table_text.contains("cm-a"));
+    assert!(table_text.contains("cm-b"));
+
+    let mut wide_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest.clone()),
+            output: OutputOptions {
+                format: OutputFormat::Wide,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut wide_out,
+    )
+    .await
+    .expect("get -f wide");
+    let wide_text = text_of(&wide_out);
+    assert!(wide_text.contains("cm-a"));
+    assert!(wide_text.contains("cm-b"));
+
+    let mut json_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest.clone()),
+            output: OutputOptions {
+                format: OutputFormat::Json,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut json_out,
+    )
+    .await
+    .expect("get -f json");
+    let json_doc = parse_json(&json_out, ParseLimits::default()).expect("parse get -f json");
+    assert_eq!(str_at(&json_doc, &["kind"]).as_deref(), Some("List"));
+    let items = json_doc
+        .get_field(json_doc.root(), "items")
+        .and_then(|id| json_doc.array(id))
+        .expect("items array");
+    assert_eq!(items.len(), 2);
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(|&item| {
+            json_doc
+                .get_field(item, "metadata")
+                .and_then(|metadata| json_doc.get_field(metadata, "name"))
+                .and_then(|id| json_doc.as_str(id))
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(names, vec!["cm-a".to_owned(), "cm-b".to_owned()]);
+
+    let mut yaml_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest.clone()),
+            output: OutputOptions {
+                format: OutputFormat::Yaml,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut yaml_out,
+    )
+    .await
+    .expect("get -f yaml");
+    let yaml_text = text_of(&yaml_out);
+    assert!(yaml_text.contains("kind: List"));
+    assert!(yaml_text.contains("name: cm-a"));
+    assert!(yaml_text.contains("name: cm-b"));
+
+    let mut jsonpath_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest.clone()),
+            output: OutputOptions {
+                format: OutputFormat::JsonPath("{.items[*].metadata.name}".to_owned()),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut jsonpath_out,
+    )
+    .await
+    .expect("get -f jsonpath");
+    assert_eq!(text_of(&jsonpath_out), "cm-a cm-b");
+
+    let mut template_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest.clone()),
+            output: OutputOptions {
+                format: OutputFormat::GoTemplate(
+                    "{{range .items}}{{.metadata.name}} {{end}}".to_owned(),
+                ),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut template_out,
+    )
+    .await
+    .expect("get -f go-template");
+    assert_eq!(text_of(&template_out), "cm-a cm-b ");
+
+    let mut name_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest.clone()),
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut name_out,
+    )
+    .await
+    .expect("get -f name");
+    assert_eq!(text_of(&name_out), "configmap/cm-a\nconfigmap/cm-b\n");
+
+    env.server.clear_log();
+    let mut subresource_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest),
+            subresource: Some("status".to_owned()),
+            ..GetArgs::default()
+        },
+        &mut subresource_out,
+    )
+    .await
+    .expect("get -f subresource");
+    assert!(text_of(&subresource_out).contains("cm-a"));
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "GET"
+                && target.starts_with("/api/v1/namespaces/default/configmaps/cm-a/status")
+        }),
+        "missing subresource GET for get -f: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn version_structured_output_json_and_yaml() {
+    let env = setup_env().await;
+    let mut json_out = Vec::new();
+    run_version(
+        &env.ctx,
+        &VersionArgs {
+            output: Some("json".to_owned()),
+            ..VersionArgs::default()
+        },
+        &mut json_out,
+    )
+    .await
+    .expect("version -o json");
+    let json_doc = parse_json(&json_out, ParseLimits::default()).expect("parse version json");
+    assert_eq!(
+        str_at(&json_doc, &["clientVersion", "major"]).as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        str_at(&json_doc, &["clientVersion", "minor"]).as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        str_at(&json_doc, &["clientVersion", "gitVersion"]).as_deref(),
+        Some(format!("v{}", env!("CARGO_PKG_VERSION")).as_str())
+    );
+    assert_eq!(
+        str_at(&json_doc, &["clientVersion", "compiler"]).as_deref(),
+        Some("rustc")
+    );
+    assert_eq!(
+        str_at(&json_doc, &["clientVersion", "platform"]).as_deref(),
+        Some(format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH).as_str())
+    );
+    assert_eq!(
+        str_at(&json_doc, &["serverVersion", "gitVersion"]).as_deref(),
+        Some("v1.30.0")
+    );
+    assert_eq!(
+        str_at(&json_doc, &["serverVersion", "major"]).as_deref(),
+        Some("1")
+    );
+
+    let mut client_json_out = Vec::new();
+    run_version(
+        &env.ctx,
+        &VersionArgs {
+            client_only: true,
+            output: Some("json".to_owned()),
+        },
+        &mut client_json_out,
+    )
+    .await
+    .expect("version --client -o json");
+    let client_doc =
+        parse_json(&client_json_out, ParseLimits::default()).expect("parse client version json");
+    assert!(
+        client_doc
+            .get_field(client_doc.root(), "clientVersion")
+            .is_some()
+    );
+    assert!(
+        client_doc
+            .get_field(client_doc.root(), "serverVersion")
+            .is_none(),
+        "--client -o json must omit serverVersion"
+    );
+
+    let mut yaml_out = Vec::new();
+    run_version(
+        &env.ctx,
+        &VersionArgs {
+            output: Some("yaml".to_owned()),
+            ..VersionArgs::default()
+        },
+        &mut yaml_out,
+    )
+    .await
+    .expect("version -o yaml");
+    let yaml_text = text_of(&yaml_out);
+    assert!(yaml_text.contains("clientVersion:"));
+    assert!(yaml_text.contains("serverVersion:"));
+    assert!(yaml_text.contains("v1.30.0"));
+    assert!(yaml_text.ends_with('\n'));
+
+    let mut client_yaml_out = Vec::new();
+    run_version(
+        &env.ctx,
+        &VersionArgs {
+            client_only: true,
+            output: Some("yaml".to_owned()),
+        },
+        &mut client_yaml_out,
+    )
+    .await
+    .expect("version --client -o yaml");
+    let client_yaml = text_of(&client_yaml_out);
+    assert!(client_yaml.contains("clientVersion:"));
+    assert!(!client_yaml.contains("serverVersion:"));
+
+    let invalid = run_version(
+        &env.ctx,
+        &VersionArgs {
+            output: Some("xml".to_owned()),
+            ..VersionArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("invalid version output");
+    assert_eq!(invalid.kind(), CmdErrorKind::Usage);
+}
+
+#[tokio::test]
+async fn field_validation_normalization_and_record_annotations() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("validate-record");
+    let create_manifest = tmp.path().join("cfg-create.yaml");
+    fs::write(
+        &create_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-record\ndata:\n  A: one\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    let mut create_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(create_manifest.clone()),
+            field_validation: Some("strict".to_owned()),
+            record: true,
+            record_command: Some("kubectl create -f manifest".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut create_out,
+    )
+    .await
+    .expect("create with validate and record");
+    assert_eq!(text_of(&create_out), "configmap/cfg-record created\n");
+    let created = stored_doc(&env.server, "configmaps", "cfg-record");
+    assert_eq!(
+        str_at(
+            &created,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        )
+        .as_deref(),
+        Some("kubectl create -f manifest")
+    );
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST" && target.contains("fieldValidation=Strict")
+        }),
+        "missing strict fieldValidation query on create: {log:?}"
+    );
+
+    env.server.clear_log();
+    let mut create_ignore_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-ignore".to_owned()),
+            literals: vec!["A=value".to_owned()],
+            field_validation: Some("false".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut create_ignore_out,
+    )
+    .await
+    .expect("create with --validate=false");
+    assert!(env.server.stored_json("configmaps", "cfg-ignore").is_some());
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST" && target.contains("fieldValidation=Ignore")
+        }),
+        "missing Ignore fieldValidation query on create: {log:?}"
+    );
+
+    env.server.clear_log();
+    let mut create_warn_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-warn".to_owned()),
+            field_validation: Some("Warn".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut create_warn_out,
+    )
+    .await
+    .expect("create with --validate=Warn");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST" && target.contains("fieldValidation=Warn")
+        }),
+        "missing Warn fieldValidation query on create: {log:?}"
+    );
+
+    env.server.clear_log();
+    let invalid_validation = run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-bad-validation".to_owned()),
+            field_validation: Some("bogus".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("invalid --validate");
+    assert_eq!(invalid_validation.kind(), CmdErrorKind::Usage);
+    assert!(
+        env.server
+            .stored_json("configmaps", "cfg-bad-validation")
+            .is_none()
+    );
+
+    let replace_manifest = tmp.path().join("cfg-replace.yaml");
+    fs::write(
+        &replace_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-record\ndata:\n  A: two\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    let mut replace_out = Vec::new();
+    run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            filename: Some(replace_manifest),
+            field_validation: Some("strict".to_owned()),
+            record: true,
+            ..ReplaceArgs::default()
+        },
+        &mut replace_out,
+    )
+    .await
+    .expect("replace with validate and record");
+    assert_eq!(text_of(&replace_out), "configmap/cfg-record replaced\n");
+    let replaced = stored_doc(&env.server, "configmaps", "cfg-record");
+    assert_eq!(
+        str_at(
+            &replaced,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        )
+        .as_deref(),
+        Some("kubectl")
+    );
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PUT" && target.contains("fieldValidation=Strict")
+        }),
+        "missing strict fieldValidation query on replace: {log:?}"
+    );
+
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cfg-patch",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cfg-patch","namespace":"default"},"data":{}}"#,
+    );
+    env.server.clear_log();
+    let mut patch_out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "configmap".to_owned(),
+            name: "cfg-patch".to_owned(),
+            patch_type: PatchKind::Merge,
+            patch: Some(r#"{"data":{"A":"patched"}}"#.to_owned()),
+            field_validation: Some("strict".to_owned()),
+            record: true,
+            record_command: Some("kubectl patch cm/cfg-patch".to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut patch_out,
+    )
+    .await
+    .expect("patch with validate and record");
+    let patched = stored_doc(&env.server, "configmaps", "cfg-patch");
+    assert_eq!(
+        str_at(
+            &patched,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        )
+        .as_deref(),
+        Some("kubectl patch cm/cfg-patch")
+    );
+    assert_eq!(str_at(&patched, &["data", "A"]).as_deref(), Some("patched"));
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PATCH" && target.contains("fieldValidation=Strict")
+        }),
+        "missing strict fieldValidation query on patch: {log:?}"
+    );
+
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cfg-json-patch",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cfg-json-patch","namespace":"default"},"data":{}}"#,
+    );
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "configmap".to_owned(),
+            name: "cfg-json-patch".to_owned(),
+            patch_type: PatchKind::Json,
+            patch: Some(r#"[{"op":"add","path":"/data/A","value":"json"}]"#.to_owned()),
+            record: true,
+            record_command: Some("ignored for json patch".to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("json patch with record skips cleanly");
+    let json_patched = stored_doc(&env.server, "configmaps", "cfg-json-patch");
+    assert_eq!(
+        str_at(&json_patched, &["data", "A"]).as_deref(),
+        Some("json")
+    );
+    assert!(
+        json_patched
+            .get_field(json_patched.root(), "metadata")
+            .and_then(|metadata| json_patched.get_field(metadata, "annotations"))
+            .is_none(),
+        "json patch --record must skip annotation cleanly"
+    );
+
+    let apply_manifest = tmp.path().join("cfg-apply.yaml");
+    fs::write(
+        &apply_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-apply\ndata:\n  A: applied\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    let mut apply_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(apply_manifest),
+            field_validation: Some("true".to_owned()),
+            record: true,
+            record_command: Some("kubectl apply -f manifest".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut apply_out,
+    )
+    .await
+    .expect("apply with validate and record");
+    assert_eq!(text_of(&apply_out), "configmap/cfg-apply created\n");
+    let applied = stored_doc(&env.server, "configmaps", "cfg-apply");
+    assert_eq!(
+        str_at(
+            &applied,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        )
+        .as_deref(),
+        Some("kubectl apply -f manifest")
+    );
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST" && target.contains("fieldValidation=Strict")
+        }),
+        "missing strict fieldValidation query on apply create: {log:?}"
     );
 }

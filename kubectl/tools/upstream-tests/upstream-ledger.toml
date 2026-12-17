@@ -1,6 +1,7 @@
-# Monotonic pass-only conformance ledger for upstream kubernetes/test/cmd/*.sh.
-# Update with: python3 kubectl/tools/conformance/ratchet.py ingest-junit \
-#   --junit upstream.xml --ledger kubectl/tools/upstream-tests/upstream-ledger.toml --promote
+# kctl differential & conformance ratchet ledger (gate-upstream-e2e)
+# Schema v1 monotonic pass-only ratchet: once a test has status = "pass",
+# any failing, skipped, or missing result is a regression (non-zero exit).
+# Update only with: ratchet.py run --promote or ratchet.py ingest-junit --promote
 schema_version = 1
 kubernetes_version = "v1.38.0"
 kustomize_version = "v5.8.3"
@@ -211,7 +212,7 @@ suite = "create"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_baseline_node_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -253,13 +254,13 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_node_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_restricted_node_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -481,7 +482,7 @@ suite = "node-management"
 
 [[tests]]
 id = "upstream-cmd/plugins/run_plugins_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "plugins"
 

@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use kctl_client::version_path;
 use kctl_discovery::ApiResource;
+use kctl_dyndoc::{DynDoc, ScratchBuf, encode_json_pretty};
 use kctl_wire::MIME_JSON;
+use kctl_yaml::encode_yaml;
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
@@ -57,6 +59,8 @@ pub struct ApiResourcesArgs {
 pub struct VersionArgs {
     /// Only print the client version without contacting the API server.
     pub client_only: bool,
+    /// Structured output format (`json` or `yaml`).
+    pub output: Option<String>,
 }
 
 fn write_output(out: &mut impl std::io::Write, text: &str) -> Result<(), CmdError> {
@@ -210,6 +214,50 @@ pub fn run_api_versions(
     write_output(out, &text)
 }
 
+fn build_version_doc(server_version: Option<&DynDoc>) -> Result<DynDoc, CmdError> {
+    let version = env!("CARGO_PKG_VERSION");
+    let mut parts = version.split('.');
+    let major = parts.next().unwrap_or("0");
+    let minor = parts.next().unwrap_or("0");
+    let mut doc = DynDoc::new_null();
+    {
+        let mut builder = doc.builder();
+        let major_id = builder.push_str(major);
+        let minor_id = builder.push_str(minor);
+        let git_id = builder.push_str(&format!("v{version}"));
+        let compiler_id = builder.push_str("rustc");
+        let platform_id = builder.push_str(&format!(
+            "{}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        let client_version = builder.push_object(&[
+            ("major", major_id),
+            ("minor", minor_id),
+            ("gitVersion", git_id),
+            ("compiler", compiler_id),
+            ("platform", platform_id),
+        ])?;
+        let root = if let Some(server) = server_version {
+            let server_id = builder.copy_subtree(server, server.root());
+            builder.push_object(&[
+                ("clientVersion", client_version),
+                ("serverVersion", server_id),
+            ])?
+        } else {
+            builder.push_object(&[("clientVersion", client_version)])?
+        };
+        builder.set_root(root);
+    }
+    Ok(doc)
+}
+
+async fn fetch_server_version_doc(ctx: &CommandContext) -> Result<DynDoc, CmdError> {
+    let client = ctx.require_client()?;
+    let response = client.raw_get(version_path(), MIME_JSON, None).await?;
+    response.json_doc().map_err(CmdError::from)
+}
+
 /// Executes `version` and writes client and (unless `--client`) server version lines to `out`.
 ///
 /// # Errors
@@ -219,11 +267,35 @@ pub async fn run_version(
     args: &VersionArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    if let Some(raw_output) = &args.output {
+        let format = raw_output.trim().to_ascii_lowercase();
+        if format != "json" && format != "yaml" {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid version output format `{raw_output}`; expected json or yaml"),
+            ));
+        }
+        let server_doc = if args.client_only {
+            None
+        } else {
+            Some(fetch_server_version_doc(ctx).await?)
+        };
+        let doc = build_version_doc(server_doc.as_ref())?;
+        let mut buffer = ScratchBuf::new();
+        if format == "json" {
+            encode_json_pretty(&doc, &mut buffer)?;
+            buffer.push_byte(b'\n');
+        } else {
+            encode_yaml(&doc, &mut buffer)?;
+            if !buffer.as_slice().ends_with(b"\n") {
+                buffer.push_byte(b'\n');
+            }
+        }
+        return write_output(out, buffer.as_str());
+    }
     let mut text = format!("Client Version: v{}\n", env!("CARGO_PKG_VERSION"));
     if !args.client_only {
-        let client = ctx.require_client()?;
-        let response = client.raw_get(version_path(), MIME_JSON, None).await?;
-        let doc = response.json_doc()?;
+        let doc = fetch_server_version_doc(ctx).await?;
         let root = doc.root();
         let git_version = doc
             .get_field(root, "gitVersion")

@@ -3,7 +3,6 @@
 use kctl_client::{Gvr, ListOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::resolve_resource_token;
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_wire::MIME_JSON;
 
@@ -61,7 +60,7 @@ pub async fn run_describe(
                 }
                 _ => (token, None),
             };
-            let resource = resolve_resource_token(ctx, resource_token)?;
+            let resource = ctx.resolve_resource(resource_token).await?;
             let names: Vec<String> = match inline_name {
                 Some(name) => vec![name],
                 None => args.names.clone(),

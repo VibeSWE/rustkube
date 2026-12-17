@@ -1,16 +1,71 @@
 //! `kctl debug`: ephemeral container injection and privileged node debug pods.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use http::Method;
 use kctl_client::{CreateOptions, Gvr, percent_encode_path_segment};
 use kctl_cmd_core::{CmdError, CommandContext};
+use kctl_dyndoc::{DocBuilder, DynDoc, DynNode, NodeId, ParseLimits, parse_json};
 use kctl_wire::MIME_JSON;
 
-use crate::util::{cmd_error, push_json_string, write_text};
+use crate::util::{cmd_error, get_json, push_json_string, write_text};
 use crate::ws_transport::{RawHttpRequest, collect_body_limited, send_raw_http};
 
 const MAX_DEBUG_ERROR_BODY: usize = 64 * 1024;
 const DEFAULT_DEBUG_IMAGE: &str = "busybox:latest";
 const DEFAULT_DEBUG_CONTAINER: &str = "debugger";
+
+/// Security profile applied to the generated debug container and debug pod.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum DebugProfile {
+    /// Legacy behavior compatible with historical `kubectl debug`.
+    #[default]
+    Legacy,
+    /// Minimal security context with host namespaces for node debugging.
+    General,
+    /// Pod Security Standards baseline compliant.
+    Baseline,
+    /// Elevated network debugging capabilities.
+    Netadmin,
+    /// Pod Security Standards restricted compliant.
+    Restricted,
+    /// Privileged administration debugging.
+    Sysadmin,
+}
+
+impl DebugProfile {
+    /// Parses a debug profile name.
+    ///
+    /// # Errors
+    /// Returns a usage error when the profile name is not recognized.
+    pub fn parse(raw: &str) -> Result<Self, CmdError> {
+        match raw.trim() {
+            "legacy" => Ok(Self::Legacy),
+            "general" => Ok(Self::General),
+            "baseline" => Ok(Self::Baseline),
+            "netadmin" => Ok(Self::Netadmin),
+            "restricted" => Ok(Self::Restricted),
+            "sysadmin" => Ok(Self::Sysadmin),
+            other => Err(cmd_error(format!(
+                "invalid debug profile `{other}`; expected legacy, general, baseline, netadmin, restricted, or sysadmin"
+            ))),
+        }
+    }
+
+    /// Returns the canonical profile name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::General => "general",
+            Self::Baseline => "baseline",
+            Self::Netadmin => "netadmin",
+            Self::Restricted => "restricted",
+            Self::Sysadmin => "sysadmin",
+        }
+    }
+}
 
 /// Arguments for the `debug` command.
 #[derive(Clone, Debug, Default)]
@@ -29,6 +84,37 @@ pub struct DebugArgs {
     pub env: Vec<String>,
     /// Override command for the debug container (`--command` / args).
     pub command: Vec<String>,
+    /// Debug security profile (`--profile`).
+    pub profile: Option<String>,
+    /// Create a copy of the target pod with this name (`--copy-to`).
+    pub copy_to: Option<String>,
+    /// Schedule a copied pod on the original pod's node (`--same-node`).
+    pub same_node: bool,
+    /// Enable process namespace sharing on a copied pod (`--share-processes`).
+    pub share_processes: bool,
+    /// Allocate a stdin stream on the debug container (`--stdin`).
+    pub stdin: bool,
+    /// Allocate a TTY on the debug container (`--tty`).
+    pub tty: bool,
+    /// Attach to the debug container interactively (`--attach`).
+    pub attach: bool,
+    /// Suppress informational output (`--quiet`).
+    pub quiet: bool,
+    /// Path to a JSON/YAML partial container spec to customize the profile (`--custom`).
+    pub custom_profile: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+struct DebugProfileSpec<'a> {
+    profile: DebugProfile,
+    custom: Option<&'a DynDoc>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DebugContainerKind {
+    Ephemeral,
+    PodCopy,
+    Node,
 }
 
 /// Executes `kctl debug` for a pod ephemeral container or a node debug pod.
@@ -45,18 +131,30 @@ pub async fn run_debug(
     if target.is_empty() {
         return Err(cmd_error("debug target must not be empty"));
     }
+    let profile = match args.profile.as_deref() {
+        Some(raw) => DebugProfile::parse(raw)?,
+        None => DebugProfile::default(),
+    };
+    let custom = match args.custom_profile.as_deref() {
+        Some(path) => Some(load_custom_profile(path)?),
+        None => None,
+    };
+    let spec = DebugProfileSpec {
+        profile,
+        custom: custom.as_ref(),
+    };
     if let Some(node) = target.strip_prefix("node/") {
         let node = node.trim();
         if node.is_empty() {
             return Err(cmd_error("node debug target must include a node name"));
         }
-        return debug_node(ctx, client, args, node, out).await;
+        return debug_node(ctx, client, args, node, &spec, out).await;
     }
     let pod = target.strip_prefix("pod/").unwrap_or(target);
     if pod.is_empty() || pod.contains('/') {
         return Err(cmd_error(format!("invalid debug target `{target}`")));
     }
-    debug_pod_ephemeral(ctx, client, args, pod, out).await
+    debug_pod_ephemeral(ctx, client, args, pod, &spec, out).await
 }
 
 async fn debug_pod_ephemeral(
@@ -64,20 +162,38 @@ async fn debug_pod_ephemeral(
     client: &kctl_client::KubeClient,
     args: &DebugArgs,
     pod: &str,
+    spec: &DebugProfileSpec<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let namespace = ctx.effective_namespace(args.namespace.as_deref());
-    let container_name = args
-        .container
+    let container_name = debug_container_name(args);
+    let image = debug_image(args);
+    if let Some(copy_to) = args
+        .copy_to
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(DEFAULT_DEBUG_CONTAINER);
-    let image = args
-        .image
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return debug_pod_copy(client, args, &namespace, pod, copy_to, spec, out).await;
+    }
+    let mut container = build_container_doc(
+        args,
+        container_name,
+        image,
+        DebugContainerKind::Ephemeral,
+        false,
+        spec,
+    )?;
+    if let Some(target) = args
+        .target_container
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(DEFAULT_DEBUG_IMAGE);
-    let patch = build_ephemeral_patch(args, container_name, image);
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let target_patch = string_field_doc("targetContainerName", target)?;
+        container = merge_docs(&container, &target_patch)?;
+    }
+    let patch = wrap_ephemeral_patch(&container)?;
     let path = format!(
         "/api/v1/namespaces/{}/pods/{}/ephemeralcontainers",
         percent_encode_path_segment(&namespace),
@@ -95,7 +211,7 @@ async fn debug_pod_ephemeral(
                 ),
                 ("accept".to_owned(), MIME_JSON.to_owned()),
             ],
-            body: Some(patch.into_bytes()),
+            body: Some(patch),
         },
     )
     .await?;
@@ -115,46 +231,224 @@ async fn debug_pod_ephemeral(
             });
         return Err(cmd_error(detail));
     }
-    let line = format!(
-        "Ephemeral container {container_name} added to pod/{pod} in namespace {namespace}\n"
-    );
-    write_text(out, &line)
+    if !args.quiet {
+        let line = format!(
+            "Ephemeral container {container_name} added to pod/{pod} in namespace {namespace}\n"
+        );
+        write_text(out, &line)?;
+    }
+    Ok(())
 }
 
-fn build_ephemeral_patch(args: &DebugArgs, container_name: &str, image: &str) -> String {
-    let mut body = String::from("{\"spec\":{\"ephemeralContainers\":[{");
+async fn debug_pod_copy(
+    client: &kctl_client::KubeClient,
+    args: &DebugArgs,
+    namespace: &str,
+    pod: &str,
+    copy_to: &str,
+    spec: &DebugProfileSpec<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let source = get_json(client, &Gvr::core("pods"), namespace, pod).await?;
+    let container_name = debug_container_name(args);
+    let image = debug_image(args);
+    let container = build_container_doc(
+        args,
+        container_name,
+        image,
+        DebugContainerKind::PodCopy,
+        false,
+        spec,
+    )?;
+    let copied = build_copied_pod(
+        &source,
+        copy_to,
+        &container,
+        args.same_node,
+        args.share_processes,
+    )?;
+    let body = kctl_cmd_core::manifest::doc_to_json_bytes(&copied)?;
+    let options = CreateOptions {
+        content_type: Some(MIME_JSON.to_owned()),
+        accept: Some(MIME_JSON.to_owned()),
+        ..CreateOptions::default()
+    };
+    let response = client
+        .create(&Gvr::core("pods"), Some(namespace), &body, &options)
+        .await?;
+    let _status = response.status;
+    if !args.quiet {
+        let line = format!("Created debugging pod {namespace}/{copy_to} from pod/{pod}\n");
+        write_text(out, &line)?;
+    }
+    Ok(())
+}
+
+fn debug_container_name(args: &DebugArgs) -> &str {
+    args.container
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_DEBUG_CONTAINER)
+}
+
+fn debug_image(args: &DebugArgs) -> &str {
+    args.image
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_DEBUG_IMAGE)
+}
+
+fn load_custom_profile(path: &Path) -> Result<DynDoc, CmdError> {
+    let raw = fs::read_to_string(path).map_err(|error| {
+        cmd_error(format!(
+            "failed to read custom profile {}: {error}",
+            path.display()
+        ))
+    })?;
+    if raw.trim().is_empty() {
+        return Err(cmd_error(format!(
+            "custom profile {} must not be empty",
+            path.display()
+        )));
+    }
+    let docs = kctl_cmd_core::manifest::parse_docs_text(&raw).map_err(|error| {
+        cmd_error(format!(
+            "invalid custom profile {}: {}",
+            path.display(),
+            error.detail()
+        ))
+    })?;
+    let Some(doc) = docs.first() else {
+        return Err(cmd_error(format!(
+            "custom profile {} did not contain a document",
+            path.display()
+        )));
+    };
+    extract_container_patch(doc)
+}
+
+fn extract_container_patch(doc: &DynDoc) -> Result<DynDoc, CmdError> {
+    let root = doc.root();
+    if doc.object(root).is_none() {
+        return Err(cmd_error("custom profile must be a JSON/YAML object"));
+    }
+    if let Some(container_id) = doc.get_field(root, "container") {
+        if doc.object(container_id).is_some() {
+            return Ok(copy_node_doc(doc, container_id));
+        }
+    }
+    if let Some(spec_id) = doc.get_field(root, "spec") {
+        if doc.object(spec_id).is_some() {
+            if let Some(containers_id) = doc.get_field(spec_id, "containers") {
+                if let Some(items) = doc.array(containers_id) {
+                    if let Some(&first) = items.first() {
+                        if doc.object(first).is_some() {
+                            return Ok(copy_node_doc(doc, first));
+                        }
+                    }
+                }
+            }
+            if let Some(security_id) = doc.get_field(spec_id, "securityContext") {
+                let mut out = DynDoc::new_null();
+                {
+                    let mut builder = out.builder();
+                    let security = builder.copy_subtree(doc, security_id);
+                    let wrapped = builder.push_object(&[("securityContext", security)])?;
+                    builder.set_root(wrapped);
+                }
+                return Ok(out);
+            }
+        }
+    }
+    Ok(copy_node_doc(doc, root))
+}
+
+fn debug_container_uses_stdin(args: &DebugArgs) -> bool {
+    args.stdin || args.attach
+}
+
+fn debug_container_uses_tty(args: &DebugArgs) -> bool {
+    args.tty || args.attach
+}
+
+fn push_security_context(body: &mut String, profile: DebugProfile, kind: DebugContainerKind) {
+    match profile {
+        DebugProfile::Legacy => {
+            if matches!(kind, DebugContainerKind::Node) {
+                body.push_str(",\"securityContext\":{\"privileged\":true}");
+            }
+        }
+        DebugProfile::General | DebugProfile::Baseline => {
+            body.push_str(",\"securityContext\":{}");
+        }
+        DebugProfile::Netadmin => {
+            body.push_str(
+                ",\"securityContext\":{\"capabilities\":{\"add\":[\"NET_ADMIN\",\"NET_RAW\"]}}",
+            );
+        }
+        DebugProfile::Restricted => {
+            body.push_str(
+                ",\"securityContext\":{\"allowPrivilegeEscalation\":false,\
+                 \"capabilities\":{\"drop\":[\"ALL\"]},\"runAsNonRoot\":true,\
+                 \"seccompProfile\":{\"type\":\"RuntimeDefault\"}}",
+            );
+        }
+        DebugProfile::Sysadmin => {
+            body.push_str(",\"securityContext\":{\"privileged\":true}");
+        }
+    }
+}
+
+fn build_container_doc(
+    args: &DebugArgs,
+    container_name: &str,
+    image: &str,
+    kind: DebugContainerKind,
+    mount_host: bool,
+    spec: &DebugProfileSpec<'_>,
+) -> Result<DynDoc, CmdError> {
+    let mut body = String::from("{");
     body.push_str("\"name\":");
     push_json_string(&mut body, container_name);
     body.push_str(",\"image\":");
     push_json_string(&mut body, image);
-    if let Some(target) = args
-        .target_container
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        body.push_str(",\"targetContainerName\":");
-        push_json_string(&mut body, target);
+    if debug_container_uses_stdin(args) {
+        body.push_str(",\"stdin\":true");
+    }
+    if debug_container_uses_tty(args) {
+        body.push_str(",\"tty\":true");
     }
     if !args.command.is_empty() {
         push_string_array(&mut body, "command", &args.command);
     }
-    if !args.env.is_empty() {
-        body.push_str(",\"env\":[");
-        for (index, item) in args.env.iter().enumerate() {
-            if index > 0 {
-                body.push(',');
-            }
-            let (key, value) = item.split_once('=').unwrap_or((item.as_str(), ""));
-            body.push_str("{\"name\":");
-            push_json_string(&mut body, key);
-            body.push_str(",\"value\":");
-            push_json_string(&mut body, value);
-            body.push('}');
-        }
-        body.push(']');
+    push_env(&mut body, &args.env);
+    push_security_context(&mut body, spec.profile, kind);
+    if mount_host {
+        body.push_str(",\"volumeMounts\":[{\"name\":\"host-root\",\"mountPath\":\"/host\"}]");
     }
-    body.push_str("}]}}");
-    body
+    body.push('}');
+    let mut container = parse_json(body.as_bytes(), ParseLimits::default())
+        .map_err(|error| cmd_error(format!("failed to build debug container: {error}")))?;
+    if let Some(custom) = spec.custom {
+        container = merge_docs(&container, custom)?;
+    }
+    let name_patch = string_field_doc("name", container_name)?;
+    merge_docs(&container, &name_patch)
+}
+
+fn wrap_ephemeral_patch(container: &DynDoc) -> Result<Vec<u8>, CmdError> {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let container_id = builder.copy_subtree(container, container.root());
+        let containers = builder.push_array(&[container_id]);
+        let spec = builder.push_object(&[("ephemeralContainers", containers)])?;
+        let root = builder.push_object(&[("spec", spec)])?;
+        builder.set_root(root);
+    }
+    kctl_cmd_core::manifest::doc_to_json_bytes(&out)
 }
 
 async fn debug_node(
@@ -162,21 +456,23 @@ async fn debug_node(
     client: &kctl_client::KubeClient,
     args: &DebugArgs,
     node: &str,
+    spec: &DebugProfileSpec<'_>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let namespace = ctx.effective_namespace(args.namespace.as_deref());
-    let container_name = args
-        .container
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(DEFAULT_DEBUG_CONTAINER);
-    let image = args
-        .image
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(DEFAULT_DEBUG_IMAGE);
+    let container_name = debug_container_name(args);
+    let image = debug_image(args);
     let pod_name = node_debug_pod_name(node);
-    let manifest = build_node_debug_pod(args, &namespace, &pod_name, node, container_name, image);
+    let container = build_container_doc(
+        args,
+        container_name,
+        image,
+        DebugContainerKind::Node,
+        node_mounts_host_root(spec.profile),
+        spec,
+    )?;
+    let manifest = build_node_debug_pod_doc(&namespace, &pod_name, node, &container, spec.profile)?;
+    let body = kctl_cmd_core::manifest::doc_to_json_bytes(&manifest)?;
     let options = CreateOptions {
         content_type: Some(MIME_JSON.to_owned()),
         accept: Some(MIME_JSON.to_owned()),
@@ -186,13 +482,16 @@ async fn debug_node(
         .create(
             &Gvr::core("pods"),
             Some(namespace.as_str()),
-            manifest.as_bytes(),
+            &body,
             &options,
         )
         .await?;
     let _status = response.status;
-    let line = format!("Created debugging pod {namespace}/{pod_name} on node {node}\n");
-    write_text(out, &line)
+    if !args.quiet {
+        let line = format!("Created debugging pod {namespace}/{pod_name} on node {node}\n");
+        write_text(out, &line)?;
+    }
+    Ok(())
 }
 
 fn node_debug_pod_name(node: &str) -> String {
@@ -212,50 +511,319 @@ fn node_debug_pod_name(node: &str) -> String {
     format!("{}{suffix}", truncated.trim_end_matches('-'))
 }
 
-fn build_node_debug_pod(
-    args: &DebugArgs,
+fn node_uses_host_namespaces(profile: DebugProfile) -> bool {
+    matches!(
+        profile,
+        DebugProfile::Legacy | DebugProfile::General | DebugProfile::Sysadmin
+    )
+}
+
+fn node_uses_host_network(profile: DebugProfile) -> bool {
+    node_uses_host_namespaces(profile) || matches!(profile, DebugProfile::Netadmin)
+}
+
+fn node_mounts_host_root(profile: DebugProfile) -> bool {
+    node_uses_host_namespaces(profile)
+}
+
+fn build_node_debug_pod_doc(
     namespace: &str,
     pod_name: &str,
     node: &str,
-    container_name: &str,
-    image: &str,
-) -> String {
-    let mut body = String::from("{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":");
-    push_json_string(&mut body, pod_name);
-    body.push_str(",\"namespace\":");
-    push_json_string(&mut body, namespace);
-    body.push_str("},\"spec\":{\"nodeName\":");
-    push_json_string(&mut body, node);
-    body.push_str(
-        ",\"restartPolicy\":\"Never\",\"hostNetwork\":true,\"hostPID\":true,\"hostIPC\":true,\"containers\":[{\"name\":",
-    );
-    push_json_string(&mut body, container_name);
-    body.push_str(",\"image\":");
-    push_json_string(&mut body, image);
-    body.push_str(",\"stdin\":true,\"tty\":true,\"securityContext\":{\"privileged\":true}");
-    if !args.command.is_empty() {
-        push_string_array(&mut body, "command", &args.command);
-    }
-    if !args.env.is_empty() {
-        body.push_str(",\"env\":[");
-        for (index, item) in args.env.iter().enumerate() {
-            if index > 0 {
-                body.push(',');
-            }
-            let (key, value) = item.split_once('=').unwrap_or((item.as_str(), ""));
-            body.push_str("{\"name\":");
-            push_json_string(&mut body, key);
-            body.push_str(",\"value\":");
-            push_json_string(&mut body, value);
-            body.push('}');
+    container: &DynDoc,
+    profile: DebugProfile,
+) -> Result<DynDoc, CmdError> {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let pod_name_id = builder.push_str(pod_name);
+        let namespace_id = builder.push_str(namespace);
+        let metadata =
+            builder.push_object(&[("name", pod_name_id), ("namespace", namespace_id)])?;
+        let container_id = builder.copy_subtree(container, container.root());
+        let containers = builder.push_array(&[container_id]);
+        let node_id = builder.push_str(node);
+        let restart_id = builder.push_str("Never");
+        let mut spec_entries: Vec<(&str, NodeId)> = Vec::new();
+        spec_entries.push(("nodeName", node_id));
+        spec_entries.push(("restartPolicy", restart_id));
+        spec_entries.push(("containers", containers));
+        if node_uses_host_network(profile) {
+            spec_entries.push(("hostNetwork", builder.push_bool(true)));
         }
-        body.push(']');
+        if node_uses_host_namespaces(profile) {
+            spec_entries.push(("hostPID", builder.push_bool(true)));
+            spec_entries.push(("hostIPC", builder.push_bool(true)));
+        }
+        if node_mounts_host_root(profile) {
+            let host_path = builder.push_str("/");
+            let host_path_obj = builder.push_object(&[("path", host_path)])?;
+            let volume_name = builder.push_str("host-root");
+            let volume =
+                builder.push_object(&[("name", volume_name), ("hostPath", host_path_obj)])?;
+            let volumes = builder.push_array(&[volume]);
+            spec_entries.push(("volumes", volumes));
+        }
+        let spec = builder.push_object(&spec_entries)?;
+        let api_version = builder.push_str("v1");
+        let kind = builder.push_str("Pod");
+        let root = builder.push_object(&[
+            ("apiVersion", api_version),
+            ("kind", kind),
+            ("metadata", metadata),
+            ("spec", spec),
+        ])?;
+        builder.set_root(root);
     }
-    body.push_str(
-        ",\"volumeMounts\":[{\"name\":\"host-root\",\"mountPath\":\"/host\"}]}],\
-         \"volumes\":[{\"name\":\"host-root\",\"hostPath\":{\"path\":\"/\"}}]}}",
-    );
-    body
+    Ok(out)
+}
+
+fn build_copied_pod(
+    source: &DynDoc,
+    copy_to: &str,
+    debug_container: &DynDoc,
+    same_node: bool,
+    share_processes: bool,
+) -> Result<DynDoc, CmdError> {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let root = source.root();
+        let mut root_entries: Vec<(&str, NodeId)> = Vec::new();
+        let mut saw_metadata = false;
+        let mut saw_spec = false;
+        if let Some(entries) = source.object(root) {
+            for entry in entries {
+                let key = source.entry_key(entry);
+                match key {
+                    "status" => {}
+                    "metadata" => {
+                        saw_metadata = true;
+                        let meta = build_copy_metadata(&mut builder, source, entry.val, copy_to)?;
+                        root_entries.push((key, meta));
+                    }
+                    "spec" => {
+                        saw_spec = true;
+                        let spec = build_copy_spec(
+                            &mut builder,
+                            source,
+                            entry.val,
+                            debug_container,
+                            same_node,
+                            share_processes,
+                        )?;
+                        root_entries.push((key, spec));
+                    }
+                    _ => root_entries.push((key, builder.copy_subtree(source, entry.val))),
+                }
+            }
+        }
+        if !saw_metadata {
+            let name_id = builder.push_str(copy_to);
+            let metadata = builder.push_object(&[("name", name_id)])?;
+            root_entries.push(("metadata", metadata));
+        }
+        if !saw_spec {
+            let container_id = builder.copy_subtree(debug_container, debug_container.root());
+            let containers = builder.push_array(&[container_id]);
+            let spec = builder.push_object(&[("containers", containers)])?;
+            root_entries.push(("spec", spec));
+        }
+        let root_id = builder.push_object(&root_entries)?;
+        builder.set_root(root_id);
+    }
+    Ok(out)
+}
+
+fn build_copy_metadata(
+    builder: &mut DocBuilder<'_>,
+    source: &DynDoc,
+    meta_id: NodeId,
+    copy_to: &str,
+) -> Result<NodeId, CmdError> {
+    let mut entries: Vec<(&str, NodeId)> = Vec::new();
+    if let Some(meta_entries) = source.object(meta_id) {
+        for entry in meta_entries {
+            let key = source.entry_key(entry);
+            if matches!(
+                key,
+                "uid"
+                    | "resourceVersion"
+                    | "creationTimestamp"
+                    | "managedFields"
+                    | "selfLink"
+                    | "generation"
+                    | "name"
+            ) {
+                continue;
+            }
+            entries.push((key, builder.copy_subtree(source, entry.val)));
+        }
+    }
+    let name_id = builder.push_str(copy_to);
+    entries.push(("name", name_id));
+    builder.push_object(&entries).map_err(CmdError::from)
+}
+
+fn build_copy_spec(
+    builder: &mut DocBuilder<'_>,
+    source: &DynDoc,
+    spec_id: NodeId,
+    debug_container: &DynDoc,
+    same_node: bool,
+    share_processes: bool,
+) -> Result<NodeId, CmdError> {
+    let mut entries: Vec<(&str, NodeId)> = Vec::new();
+    let mut saw_containers = false;
+    let mut saw_share_processes = false;
+    if let Some(spec_entries) = source.object(spec_id) {
+        for entry in spec_entries {
+            let key = source.entry_key(entry);
+            match key {
+                "nodeName" if !same_node => {}
+                "ephemeralContainers" => {}
+                "shareProcessNamespace" => {
+                    saw_share_processes = true;
+                    let value = if share_processes {
+                        builder.push_bool(true)
+                    } else {
+                        builder.copy_subtree(source, entry.val)
+                    };
+                    entries.push((key, value));
+                }
+                "containers" => {
+                    saw_containers = true;
+                    let mut items: Vec<NodeId> = Vec::new();
+                    if let Some(existing) = source.array(entry.val) {
+                        for &item in existing {
+                            items.push(builder.copy_subtree(source, item));
+                        }
+                    }
+                    items.push(builder.copy_subtree(debug_container, debug_container.root()));
+                    let containers = builder.push_array(&items);
+                    entries.push((key, containers));
+                }
+                _ => entries.push((key, builder.copy_subtree(source, entry.val))),
+            }
+        }
+    }
+    if !saw_containers {
+        let container_id = builder.copy_subtree(debug_container, debug_container.root());
+        let containers = builder.push_array(&[container_id]);
+        entries.push(("containers", containers));
+    }
+    if share_processes && !saw_share_processes {
+        entries.push(("shareProcessNamespace", builder.push_bool(true)));
+    }
+    builder.push_object(&entries).map_err(CmdError::from)
+}
+
+fn copy_node_doc(src: &DynDoc, id: NodeId) -> DynDoc {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let copied = builder.copy_subtree(src, id);
+        builder.set_root(copied);
+    }
+    out
+}
+
+fn string_field_doc(key: &str, value: &str) -> Result<DynDoc, CmdError> {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let value_id = builder.push_str(value);
+        let root = builder.push_object(&[(key, value_id)])?;
+        builder.set_root(root);
+    }
+    Ok(out)
+}
+
+fn merge_docs(base: &DynDoc, patch: &DynDoc) -> Result<DynDoc, CmdError> {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let root = merge_nodes(&mut builder, base, base.root(), patch, patch.root())?;
+        builder.set_root(root);
+    }
+    Ok(out)
+}
+
+fn merge_nodes<'a>(
+    builder: &mut DocBuilder<'_>,
+    base: &'a DynDoc,
+    base_id: NodeId,
+    patch: &'a DynDoc,
+    patch_id: NodeId,
+) -> Result<NodeId, CmdError> {
+    let both_objects = base.object(base_id).is_some() && patch.object(patch_id).is_some();
+    if !both_objects {
+        return Ok(match patch.node(patch_id).copied() {
+            Some(DynNode::Null) => builder.push_null(),
+            _ => builder.copy_subtree(patch, patch_id),
+        });
+    }
+    let mut keys: Vec<&'a str> = Vec::new();
+    if let Some(entries) = base.object(base_id) {
+        for entry in entries {
+            keys.push(base.entry_key(entry));
+        }
+    }
+    if let Some(entries) = patch.object(patch_id) {
+        for entry in entries {
+            let key = patch.entry_key(entry);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys.sort_unstable();
+    let mut merged: Vec<(&'a str, NodeId)> = Vec::new();
+    for key in keys {
+        let base_val = base.get_field(base_id, key);
+        let patch_val = patch.get_field(patch_id, key);
+        match (base_val, patch_val) {
+            (Some(base_node), Some(patch_node)) => {
+                if matches!(patch.node(patch_node), Some(DynNode::Null)) {
+                    continue;
+                }
+                let value = merge_nodes(builder, base, base_node, patch, patch_node)?;
+                merged.push((key, value));
+            }
+            (None, Some(patch_node)) => {
+                if matches!(patch.node(patch_node), Some(DynNode::Null)) {
+                    continue;
+                }
+                let value = builder.copy_subtree(patch, patch_node);
+                merged.push((key, value));
+            }
+            (Some(base_node), None) => {
+                let value = builder.copy_subtree(base, base_node);
+                merged.push((key, value));
+            }
+            (None, None) => {}
+        }
+    }
+    builder.push_object(&merged).map_err(CmdError::from)
+}
+
+fn push_env(body: &mut String, env: &[String]) {
+    if env.is_empty() {
+        return;
+    }
+    body.push_str(",\"env\":[");
+    for (index, item) in env.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        let (key, value) = item.split_once('=').unwrap_or((item.as_str(), ""));
+        body.push_str("{\"name\":");
+        push_json_string(body, key);
+        body.push_str(",\"value\":");
+        push_json_string(body, value);
+        body.push('}');
+    }
+    body.push(']');
 }
 
 fn push_string_array(out: &mut String, field: &str, values: &[String]) {

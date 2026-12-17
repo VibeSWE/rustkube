@@ -14,9 +14,10 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, collect_source_docs, doc_namespace, is_crd_resource, load_path_docs, namespace_for,
-    require_doc_name, resolve_doc_resource_async, set_annotation, set_metadata_string,
-    singular_name, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_source_docs, doc_namespace, is_crd_resource,
+    load_path_docs, namespace_for, normalize_field_validation, require_doc_name,
+    resolve_doc_resource_async, set_annotation, set_metadata_string, singular_name,
+    write_status_line,
 };
 use crate::value::Value;
 
@@ -218,6 +219,12 @@ pub struct CreateArgs {
     pub dry_run: DryRunMode,
     /// Stamp `kubectl.kubernetes.io/last-applied-configuration` before creating.
     pub save_config: bool,
+    /// Server-side field validation mode (`--validate`).
+    pub field_validation: Option<String>,
+    /// Record the change cause annotation before creating.
+    pub record: bool,
+    /// Explicit change cause recorded by `--record` (`--record-command`).
+    pub record_command: Option<String>,
 }
 
 /// Arguments for the `replace` command.
@@ -237,6 +244,12 @@ pub struct ReplaceArgs {
     pub namespace: Option<String>,
     /// Stamp `kubectl.kubernetes.io/last-applied-configuration` before replacing.
     pub save_config: bool,
+    /// Server-side field validation mode (`--validate`).
+    pub field_validation: Option<String>,
+    /// Record the change cause annotation before replacing.
+    pub record: bool,
+    /// Explicit change cause recorded by `--record` (`--record-command`).
+    pub record_command: Option<String>,
 }
 
 fn parse_literal(raw: &str) -> Result<(String, String), CmdError> {
@@ -290,6 +303,39 @@ fn read_bytes_file(path: &Path) -> Result<Vec<u8>, CmdError> {
     })
 }
 
+fn push_base64_sextet(out: &mut String, value: u8) {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let index = usize::from(value & 0x3f);
+    if let Some(byte) = TABLE.get(index) {
+        out.push(char::from(*byte));
+    }
+}
+
+fn encode_base64_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    for chunk in bytes.chunks(3) {
+        let first = chunk.first().copied().unwrap_or(0);
+        let second = chunk.get(1).copied();
+        let third = chunk.get(2).copied();
+        push_base64_sextet(&mut out, first >> 2);
+        push_base64_sextet(&mut out, ((first & 0x03) << 4) | (second.unwrap_or(0) >> 4));
+        match second {
+            Some(second) => {
+                push_base64_sextet(&mut out, ((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6));
+                match third {
+                    Some(third) => push_base64_sextet(&mut out, third & 0x3f),
+                    None => out.push('='),
+                }
+            }
+            None => {
+                out.push('=');
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 fn parse_env_file(content: &str) -> Result<Vec<(String, String)>, CmdError> {
     let mut entries = Vec::new();
     for line in content.lines() {
@@ -322,6 +368,7 @@ fn build_generated_doc(
     namespace: Option<&str>,
     type_field: Option<(&str, &str)>,
     data: &BTreeMap<String, String>,
+    binary_data: &BTreeMap<String, String>,
 ) -> Result<DynDoc, CmdError> {
     let mut doc = DynDoc::new_null();
     {
@@ -332,15 +379,32 @@ fn build_generated_doc(
             metadata_entries.push(("namespace", builder.push_str(ns)));
         }
         let metadata = builder.push_object(&metadata_entries)?;
-        let mut data_ids: Vec<(String, NodeId)> = Vec::with_capacity(data.len());
-        for (key, value) in data {
-            data_ids.push((key.clone(), builder.push_str(value)));
-        }
-        let data_refs: Vec<(&str, NodeId)> = data_ids
-            .iter()
-            .map(|(key, id)| (key.as_str(), *id))
-            .collect();
-        let data_id = builder.push_object(&data_refs)?;
+        let data_id = if data.is_empty() {
+            None
+        } else {
+            let mut data_ids: Vec<(String, NodeId)> = Vec::with_capacity(data.len());
+            for (key, value) in data {
+                data_ids.push((key.clone(), builder.push_str(value)));
+            }
+            let data_refs: Vec<(&str, NodeId)> = data_ids
+                .iter()
+                .map(|(key, id)| (key.as_str(), *id))
+                .collect();
+            Some(builder.push_object(&data_refs)?)
+        };
+        let binary_data_id = if binary_data.is_empty() {
+            None
+        } else {
+            let mut binary_ids: Vec<(String, NodeId)> = Vec::with_capacity(binary_data.len());
+            for (key, value) in binary_data {
+                binary_ids.push((key.clone(), builder.push_str(value)));
+            }
+            let binary_refs: Vec<(&str, NodeId)> = binary_ids
+                .iter()
+                .map(|(key, id)| (key.as_str(), *id))
+                .collect();
+            Some(builder.push_object(&binary_refs)?)
+        };
         let mut root_entries: Vec<(&str, NodeId)> = Vec::new();
         root_entries.push(("apiVersion", builder.push_str(api_version)));
         root_entries.push(("kind", builder.push_str(kind)));
@@ -348,7 +412,12 @@ fn build_generated_doc(
         if let Some((field, value)) = type_field {
             root_entries.push((field, builder.push_str(value)));
         }
-        root_entries.push(("data", data_id));
+        if let Some(data_id) = data_id {
+            root_entries.push(("data", data_id));
+        }
+        if let Some(binary_data_id) = binary_data_id {
+            root_entries.push(("binaryData", binary_data_id));
+        }
         let root = builder.push_object(&root_entries)?;
         builder.set_root(root);
     }
@@ -377,10 +446,22 @@ async fn create_doc(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let suffix = args.dry_run.status_suffix();
+    let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     if args.dry_run != DryRunMode::Client {
+        let recorded = if args.record {
+            Some(set_annotation(
+                doc,
+                CHANGE_CAUSE_ANNOTATION,
+                args.record_command.as_deref().unwrap_or("kubectl"),
+            )?)
+        } else {
+            None
+        };
+        let doc = recorded.as_ref().unwrap_or(doc);
         let body = body_with_optional_save_config(doc, args.save_config)?;
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
+            field_validation,
             accept: Some(MIME_JSON.to_owned()),
             ..CreateOptions::default()
         };
@@ -1755,20 +1836,37 @@ pub async fn run_create(
     match lowered.as_str() {
         "namespace" | "namespaces" | "ns" => {
             let resource = ctx.resolve_resource("namespace").await?;
-            let doc = build_generated_doc("v1", "Namespace", name, None, None, &BTreeMap::new())?;
+            let doc = build_generated_doc(
+                "v1",
+                "Namespace",
+                name,
+                None,
+                None,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            )?;
             create_doc(ctx, client, &resource, None, name, &doc, args, out).await
         }
         "configmap" | "configmaps" | "cm" => {
             let resource = ctx.resolve_resource("configmap").await?;
             let namespace = Some(ctx.effective_namespace(args.namespace.as_deref()));
             let mut data = BTreeMap::new();
+            let mut binary_data = BTreeMap::new();
             for literal in &args.literals {
                 let (key, value) = parse_literal(literal)?;
                 data.insert(key, value);
             }
             for spec in &args.from_files {
                 let (key, path) = parse_file_spec(spec)?;
-                data.insert(key, read_text_file(&path)?);
+                let bytes = read_bytes_file(&path)?;
+                match std::str::from_utf8(&bytes) {
+                    Ok(text) => {
+                        data.insert(key, text.to_owned());
+                    }
+                    Err(_) => {
+                        binary_data.insert(key, encode_base64_bytes(&bytes));
+                    }
+                }
             }
             for env_path in &args.from_env_files {
                 let content = read_text_file(Path::new(env_path))?;
@@ -1776,8 +1874,15 @@ pub async fn run_create(
                     data.insert(key, value);
                 }
             }
-            let doc =
-                build_generated_doc("v1", "ConfigMap", name, namespace.as_deref(), None, &data)?;
+            let doc = build_generated_doc(
+                "v1",
+                "ConfigMap",
+                name,
+                namespace.as_deref(),
+                None,
+                &data,
+                &binary_data,
+            )?;
             create_doc(
                 ctx,
                 client,
@@ -1820,6 +1925,7 @@ pub async fn run_create(
                 namespace.as_deref(),
                 Some(("type", secret_type.as_str())),
                 &data,
+                &BTreeMap::new(),
             )?;
             create_doc(
                 ctx,
@@ -1851,6 +1957,7 @@ pub async fn run_replace(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let docs = collect_source_docs(
         args.filename.as_deref(),
         args.filename_recursive,
@@ -1873,6 +1980,13 @@ pub async fn run_replace(
             if doc_namespace(&desired) != Some(ns) {
                 desired = set_metadata_string(&desired, "namespace", ns)?;
             }
+        }
+        if args.record {
+            desired = set_annotation(
+                &desired,
+                CHANGE_CAUSE_ANNOTATION,
+                args.record_command.as_deref().unwrap_or("kubectl"),
+            )?;
         }
         if args.force {
             if args.dry_run != DryRunMode::Client {
@@ -1897,6 +2011,7 @@ pub async fn run_replace(
                 let body = body_with_optional_save_config(&desired, args.save_config)?;
                 let create_options = CreateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
+                    field_validation: field_validation.clone(),
                     accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
                 };
@@ -1929,6 +2044,7 @@ pub async fn run_replace(
             let update_options = UpdateOptions {
                 subresource: args.subresource.clone(),
                 dry_run: args.dry_run.api_value().map(str::to_owned),
+                field_validation: field_validation.clone(),
                 accept: Some(MIME_JSON.to_owned()),
                 ..UpdateOptions::default()
             };

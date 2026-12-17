@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use kctl_client::{ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::resolve_resource_token;
 use kctl_dyndoc::DynDoc;
 use kctl_wire::MIME_JSON;
 
@@ -72,7 +71,7 @@ pub async fn run_rollout(
             "rollout requires a resource type and object name",
         ));
     }
-    let resource = resolve_resource_token(ctx, &args.resource)?;
+    let resource = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
     let gvr = resource.gvr();
     match args.action {
@@ -357,7 +356,7 @@ async fn list_revision_entries(
         .unwrap_or("")
         .to_owned();
     if resource.kind == "StatefulSet" || resource.kind == "DaemonSet" {
-        let revisions = resolve_resource_token(ctx, "controllerrevision")?;
+        let revisions = ctx.resolve_resource("controllerrevision").await?;
         let options = ListOptions {
             accept: Some(MIME_JSON.to_owned()),
             ..ListOptions::default()
@@ -389,7 +388,7 @@ async fn list_revision_entries(
         entries.sort_by_key(|entry| entry.revision);
         return Ok(entries);
     }
-    let replicasets = resolve_resource_token(ctx, "replicaset")?;
+    let replicasets = ctx.resolve_resource("replicaset").await?;
     let selector = selector_from_workload(&target);
     let options = ListOptions {
         label_selector: selector,

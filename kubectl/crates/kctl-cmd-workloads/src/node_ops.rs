@@ -5,7 +5,7 @@ use std::time::Duration;
 use kctl_client::{ClientErrorKind, CreateOptions, DeleteOptions, Gvr, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::{DryRunMode, resolve_resource_token};
+use kctl_cmd_core::manifest::DryRunMode;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
@@ -73,7 +73,7 @@ async fn patch_unschedulable(
         return Err(usage_error("node name is required"));
     }
     let client = ctx.require_client()?;
-    let resource = resolve_resource_token(ctx, "node")?;
+    let resource = ctx.resolve_resource("node").await?;
     if dry_run != DryRunMode::Client {
         let patch = j_doc(&J::obj(vec![(
             "spec",
@@ -242,7 +242,7 @@ pub async fn run_taint(
         .iter()
         .map(|raw| parse_taint(raw))
         .collect::<Result<_, _>>()?;
-    let node_resource = resolve_resource_token(ctx, "node")?;
+    let node_resource = ctx.resolve_resource("node").await?;
     let live = get_json(client, &node_resource.gvr(), None, &args.node).await?;
     let mut entries = existing_taints(&live);
     let mut any_added = false;
@@ -334,7 +334,7 @@ pub async fn run_drain(
             args.dry_run.status_suffix()
         ),
     )?;
-    let pods_resource = resolve_resource_token(ctx, "pods")?;
+    let pods_resource = ctx.resolve_resource("pods").await?;
     let options = ListOptions {
         field_selector: Some(format!("spec.nodeName={}", args.node)),
         accept: Some(MIME_JSON.to_owned()),

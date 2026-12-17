@@ -39,6 +39,10 @@ pub struct GlobalFlags {
     pub request_timeout_secs: Option<u64>,
     /// Discovery cache directory override (defaults to `~/.kube/cache/kctl`).
     pub cache_dir: Option<PathBuf>,
+    /// Impersonated group names (`--as-group`, repeatable).
+    pub as_groups: Vec<String>,
+    /// Impersonated user UID (`--as-uid`).
+    pub as_uid: Option<String>,
 }
 
 /// Execution context holding the connected client, REST mapper, namespace, and schema registry.
@@ -89,6 +93,7 @@ impl CommandContext {
             server: flags.server.clone(),
             token: flags.token.as_deref().map(SecretString::new),
             insecure_skip_tls_verify: flags.insecure_skip_tls_verify.then_some(true),
+            impersonate_groups: flags.as_groups.clone(),
             ..Overrides::default()
         };
         let resolved = resolve_context(&config, &overrides)?;

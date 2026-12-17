@@ -3,7 +3,6 @@
 use kctl_client::{Gvr, ListOptions, WatchEventType, WatchOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::resolve_resource_token;
 use kctl_dyndoc::{DynDoc, ScratchBuf};
 use kctl_query::sort_list_indices;
 use kctl_table::{format_quantity, parse_quantity};
@@ -413,7 +412,7 @@ pub async fn run_events(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    let events_resource = resolve_resource_token(ctx, "event")?;
+    let events_resource = ctx.resolve_resource("event").await?;
     let mut field_selector: Option<String> = None;
     let mut object_filter: Option<(String, String)> = None;
     if let Some(filter) = args
@@ -433,9 +432,9 @@ pub async fn run_events(
             ));
         }
         let kind = ctx
-            .mapper()
-            .resolve(kind_token)
-            .map_or_else(|_| kind_token.to_owned(), |resource| resource.kind.clone());
+            .resolve_resource(kind_token)
+            .await
+            .map_or_else(|_| kind_token.to_owned(), |resource| resource.kind);
         field_selector = Some(format!(
             "involvedObject.kind={kind},involvedObject.name={name}"
         ));

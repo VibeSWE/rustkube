@@ -9,7 +9,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use kctl_client::PatchType;
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::resolve_resource_token;
 use kctl_dyndoc::{DynDoc, NodeId};
 
 use crate::util::{
@@ -152,7 +151,7 @@ pub async fn run_edit(
     if args.resource.is_empty() || args.name.is_empty() {
         return Err(usage_error("edit requires a resource type and object name"));
     }
-    let resource = resolve_resource_token(ctx, &args.resource)?;
+    let resource = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
     let gvr = resource.gvr();
     let subresource = args.subresource.as_deref().map(str::trim);
