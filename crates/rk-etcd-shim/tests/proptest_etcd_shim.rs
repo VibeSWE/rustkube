@@ -188,10 +188,10 @@ struct RefModel {
 impl RefModel {
     fn new() -> Self {
         let mut snapshots = BTreeMap::new();
-        snapshots.insert(ETCD_INITIAL_REVISION as i64, BTreeMap::new());
+        snapshots.insert(ETCD_INITIAL_REVISION.cast_signed(), BTreeMap::new());
         Self {
-            rev: ETCD_INITIAL_REVISION as i64,
-            compacted: ETCD_INITIAL_REVISION as i64,
+            rev: ETCD_INITIAL_REVISION.cast_signed(),
+            compacted: ETCD_INITIAL_REVISION.cast_signed(),
             snapshots,
             leases: BTreeMap::new(),
             next_lease_id: 1,
@@ -264,7 +264,7 @@ impl RefModel {
         }
         self.rev = next_rev;
         self.snapshots.insert(next_rev, map);
-        (to_del.len() as i64, next_rev)
+        (i64::try_from(to_del.len()).unwrap_or(i64::MAX), next_rev)
     }
 
     fn grant_lease(&mut self) -> i64 {
@@ -639,7 +639,7 @@ proptest! {
                             .filter(|kv| kr.matches(&kv.key))
                             .cloned()
                             .collect();
-                        assert_eq!(resp.count, expected.len() as i64);
+                        assert_eq!(resp.count, i64::try_from(expected.len()).unwrap_or(i64::MAX));
                         if count_only {
                             assert!(resp.kvs.is_empty());
                         } else {
@@ -672,7 +672,7 @@ proptest! {
                     .await
                     .unwrap();
                 let snap = &model.snapshots[&check_rev];
-                assert_eq!(resp.count, snap.len() as i64);
+                assert_eq!(resp.count, i64::try_from(snap.len()).unwrap_or(i64::MAX));
                 for (got_kv, exp_kv) in resp.kvs.iter().zip(snap.values()) {
                     assert_eq!(got_kv.key, exp_kv.key);
                     assert_eq!(got_kv.value, exp_kv.value);
