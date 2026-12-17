@@ -4204,6 +4204,7 @@ async fn https_get_json_mtls(
     let tcp = tokio::net::TcpStream::connect(connect_addr)
         .await
         .map_err(|e| format!("connect metrics API: {e}"))?;
+    drop(tcp.set_nodelay(true));
     let sni = ServerName::try_from("localhost").map_err(|e| format!("metrics API SNI: {e}"))?;
     let tls = connector
         .connect(sni, tcp)

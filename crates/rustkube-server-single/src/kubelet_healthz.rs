@@ -170,6 +170,7 @@ async fn serve_conn(
     mut stop_rx: watch::Receiver<bool>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    drop(stream.set_nodelay(true));
     let io = TokioIo::new(stream);
     let service = service_fn(|req: Request<Incoming>| async move {
         Ok::<Response<Full<Bytes>>, Infallible>(handle_healthz(&req))

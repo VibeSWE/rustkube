@@ -1663,24 +1663,28 @@ impl LogFollower {
         }
         let root_fd = open_root_dir_fd(&target.root)?;
         let dir = ConfinedLogDir::open(root_fd.as_fd(), &target.dirs)?;
-        // Snapshot rotated generations already on disk BEFORE opening `<attempt>.log`:
-        // everything already rotated before open is strictly older than the generation
-        // we are about to open, so recording `(name, (dev, ino))` suppresses pre-existing
-        // leftovers while still allowing fresh same-stamp files or inode reuse.
-        // Propagate directory listing errors and `scan_truncated` explicitly!
-        let listing =
-            dir.rotated_generations(&target.file_name, MAX_ROTATED_GENERATIONS, max_scan)?;
-        if listing.scan_truncated {
-            return Err(io::Error::other("log directory scan truncated at entry limit").into());
-        }
-        let mut pre_existing = Vec::with_capacity(listing.rotated.len());
-        for (_, name) in &listing.rotated {
-            match dir.open_file(name) {
+        // Only Live and Final look up successors. Plain reads (including tail)
+        // stay on the selected attempt's file until EOF.
+        let rotated = if opts.follow {
+            // Snapshot BEFORE opening the log to suppress pre-existing generations
+            // while still allowing same-stamp replacements and inode reuse.
+            let listing =
+                dir.rotated_generations(&target.file_name, MAX_ROTATED_GENERATIONS, max_scan)?;
+            if listing.scan_truncated {
+                return Err(io::Error::other("log directory scan truncated at entry limit").into());
+            }
+            listing.rotated
+        } else {
+            Vec::new()
+        };
+        let mut pre_existing = Vec::with_capacity(rotated.len());
+        for (_, name) in rotated {
+            match dir.open_file(&name) {
                 Ok(f) => {
                     let meta = f.metadata()?;
                     let head = read_head_fingerprint(&f)?;
                     pre_existing.push((
-                        name.clone(),
+                        name,
                         RotatedIdentity {
                             id: (meta.dev(), meta.ino()),
                             len: meta.len(),
@@ -2181,8 +2185,7 @@ impl LogFollower {
         self.poll_budget = BATCH_BYTES;
         self.poll_probed = false;
         if !self.opts.follow {
-            // Opened non-follow (`follow=false`, `previous=true`, or an attempt already
-            // terminated at open): a snapshot of the opened file ends at its EOF.
+            // Plain reads end at EOF, including attempts already drained at open.
             return self.poll_plain(chunks);
         }
         if self.finishing && self.final_chain.is_none() {
@@ -6625,6 +6628,41 @@ mod tests {
         follower.stop_following();
         let (rest, _) = drain_to_done(&mut follower);
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn plain_reads_skip_rotation_scan_even_for_previous_and_tail() {
+        let pod = "default_plain_4344";
+        let (_dir, root, cdir) = final_drain_fixture(pod, &line("selected"));
+        std::fs::write(rt_stamped(&cdir, 1), line("rotated")).unwrap();
+        let target =
+            ConfinedLogTarget::cri(root, pod.into(), "app".into(), "0.log".into()).unwrap();
+        for (target, opts) in [
+            (target.clone(), LogOptions::default()),
+            (
+                target.with_attempt_state(crate::backend::AttemptState::Terminated),
+                LogOptions {
+                    previous: true,
+                    follow: true,
+                    tail_lines: Some(1),
+                    since_time: Timestamp::parse_rfc3339("2026-01-01T00:00:02Z"),
+                    ..LogOptions::default()
+                },
+            ),
+        ] {
+            // A scan of even one entry would fail with this limit.
+            let (mut follower, initial) = LogFollower::open_attempt_file_with_scan_limit(
+                target,
+                opts,
+                Timestamp::now(),
+                DEFAULT_MAX_TAIL_BYTES,
+                0,
+            )
+            .unwrap();
+            let mut bytes = initial.concat();
+            bytes.extend_from_slice(drain_to_done(&mut follower).0.as_bytes());
+            assert_eq!(bytes, b"selected\n");
+        }
     }
 
     /// R8 finding 9 (P2): `scan_truncated` propagates as an explicit error across initial

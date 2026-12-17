@@ -85,6 +85,7 @@ async fn serve_health(listener: TcpListener, mut stop: watch::Receiver<bool>) {
             res = stop.changed() => if res.is_err() || *stop.borrow() { break; },
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
+                    drop(stream.set_nodelay(true));
                     let response = Arc::clone(&response);
                     // PERF-ALLOW(spawn-in-loop): one short-lived handler per accepted connection.
                     tokio::spawn(async move {
@@ -105,6 +106,7 @@ async fn serve_status(listener: TcpListener, mode: Arc<str>, mut stop: watch::Re
             res = stop.changed() => if res.is_err() || *stop.borrow() { break; },
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
+                    drop(stream.set_nodelay(true));
                     let response = Arc::clone(&response);
                     // PERF-ALLOW(spawn-in-loop): one short-lived handler per accepted connection.
                     tokio::spawn(async move {

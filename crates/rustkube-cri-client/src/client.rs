@@ -112,6 +112,8 @@ impl CriClient {
         let endpoint = Arc::new(endpoint);
         let channel = Endpoint::from_static("http://cri.sock")
             .connect_timeout(timeouts.connect)
+            .initial_stream_window_size(1024 * 1024)
+            .initial_connection_window_size(2 * 1024 * 1024)
             .connect_with_connector_lazy(UdsConnector(Arc::clone(&endpoint)));
         let grpc = Grpc::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)

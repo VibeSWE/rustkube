@@ -368,6 +368,8 @@ fn build_rustls_server_config(tls: TlsConfig) -> Result<rustls::ServerConfig, Se
     let mut cfg = builder
         .with_single_cert(tls.cert_chain, tls.key)
         .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
+    cfg.ticketer = rustls::crypto::ring::Ticketer::new()
+        .map_err(|e| err_server(format!("build rustls Ticketer: {e}")))?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }

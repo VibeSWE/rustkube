@@ -725,6 +725,7 @@ async fn http_get_with_buf(
     let mut tcp = TcpStream::connect((url.host.as_str(), url.port))
         .await
         .map_err(|e| format!("dial tcp {}: {e}", url.authority()))?;
+    drop(tcp.set_nodelay(true));
     if !url.https {
         return exchange(&mut tcp, url, headers, buf).await;
     }
@@ -1285,6 +1286,7 @@ pub async fn grpc_health_check(host: &str, port: u16, service: &str) -> Result<u
     let tcp = TcpStream::connect((host, port))
         .await
         .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;
+    drop(tcp.set_nodelay(true));
     let (client, conn) = h2::client::handshake(tcp)
         .await
         .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;

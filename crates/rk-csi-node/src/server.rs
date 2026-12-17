@@ -598,6 +598,8 @@ async fn accept_loop<H: GrpcHandler>(
                 }
             });
             let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(1024 * 1024)
+                .initial_connection_window_size(2 * 1024 * 1024)
                 .max_concurrent_streams(opts.max_concurrent_streams)
                 .serve_connection(TokioIo::new(stream), svc);
             tokio::pin!(conn);

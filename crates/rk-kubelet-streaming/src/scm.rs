@@ -1055,6 +1055,7 @@ pub fn dial_in_netns_pinned(
                     "failed to connect to localhost:{port} inside namespace"
                 ))
             })?;
+            drop(stream.set_nodelay(true));
             Ok(OwnedFd::from(stream))
         })?
         .join();

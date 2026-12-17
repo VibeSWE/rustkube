@@ -4635,7 +4635,7 @@ impl ListCompressSink {
             crate::httpcache::ContentEncoding::Gzip => {
                 Ok(Self::Gzip(flate2::write::GzEncoder::new(
                     Vec::with_capacity(32 * 1024),
-                    flate2::Compression::default(),
+                    flate2::Compression::fast(),
                 )))
             }
             crate::httpcache::ContentEncoding::Zstd => Ok(Self::Zstd(ReusableZstdSink::new()?)),

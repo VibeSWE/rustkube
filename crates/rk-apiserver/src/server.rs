@@ -221,6 +221,7 @@ impl TlsConfig {
         let mut cfg = builder
             .with_single_cert(self.cert_chain, self.key)
             .map_err(|e| tls_err(&e))?;
+        cfg.ticketer = rustls::crypto::ring::Ticketer::new().map_err(|e| tls_err(&e))?;
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(cfg)
     }
@@ -2365,5 +2366,30 @@ mod bookmark_schedule_tests {
 
         drop(c2);
         srv.shutdown().await;
+    }
+
+    #[test]
+    fn tls_config_enables_stateless_session_tickets() {
+        use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SystemClock};
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::server("apiserver", vec!["localhost".into()], vec![]),
+                &SystemClock,
+            )
+            .unwrap();
+        let cfg = super::TlsConfig {
+            cert_chain: vec![CertificateDer::from(leaf.cert_der)],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+            client_ca: vec![CertificateDer::from(ca.cert_der().to_vec())],
+        }
+        .into_rustls()
+        .unwrap();
+        assert!(
+            cfg.ticketer.enabled(),
+            "stateless TLS session tickets must be enabled for 1-RTT resumption at scale"
+        );
     }
 }

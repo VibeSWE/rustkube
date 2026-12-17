@@ -40,7 +40,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::{http1, http2};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
@@ -73,6 +73,13 @@ impl Sender {
         match self {
             Self::H1(s) => s.is_closed(),
             Self::H2(s) => s.is_closed(),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_ready(),
+            Self::H2(s) => s.is_ready(),
         }
     }
 
@@ -829,9 +836,12 @@ impl WebhookClient {
         if negotiated_h2 {
             let (sender, conn) = Box::pin(
                 http2::Builder::new(TokioExecutor::new())
+                    .timer(TokioTimer::new())
                     .max_send_buf_size(64 * 1024)
-                    .initial_stream_window_size(256 * 1024)
-                    .initial_connection_window_size(1024 * 1024)
+                    .initial_stream_window_size(1024 * 1024)
+                    .initial_connection_window_size(2 * 1024 * 1024)
+                    .keep_alive_interval(Some(Duration::from_secs(30)))
+                    .keep_alive_timeout(Duration::from_secs(20))
                     .handshake::<_, Full<Bytes>>(TokioIo::new(tls)),
             )
             .await
@@ -1020,6 +1030,11 @@ impl WebhookClient {
             .map_err(|e| call(format!("reading webhook response: {e}")))?
             .to_bytes();
         if !status.is_success() {
+            // An early HTTP/1.1 error response can finish draining before the
+            // server consumes our request body; only recycle H1 if already ready.
+            if sender.is_h2() || sender.is_ready() {
+                self.put_idle(key, sender);
+            }
             let snippet: String = String::from_utf8_lossy(&collected)
                 .chars()
                 .take(256)
@@ -1504,11 +1519,27 @@ mod tests {
                                     .unwrap_or("")
                                     .to_owned();
                                 hosts.lock().unwrap().push(host);
+                                let path = req.uri().path().to_owned();
+                                if path == "/early-reject" {
+                                    // Reply without reading the request body, simulating an
+                                    // early HTTP/1.1 413/400 rejection while upload is pending.
+                                    return Ok::<_, core::convert::Infallible>(
+                                        hyper::Response::builder()
+                                            .status(413)
+                                            .body(Full::new(Bytes::from_static(b"too large")))
+                                            .unwrap(),
+                                    );
+                                }
                                 let _body = req.into_body().collect().await.unwrap();
+                                let (status, payload): (u16, &'static [u8]) = if path == "/fail" {
+                                    (500, b"boom")
+                                } else {
+                                    (200, b"{\"ok\":true}")
+                                };
                                 Ok::<_, core::convert::Infallible>(
                                     hyper::Response::builder()
-                                        .status(200)
-                                        .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                                        .status(status)
+                                        .body(Full::new(Bytes::from_static(payload)))
                                         .unwrap(),
                                 )
                             }
@@ -1617,5 +1648,47 @@ mod tests {
             seen_hosts.lock().unwrap().last().map(String::as_str),
             Some("hooks.webhooks.svc:8443")
         );
+
+        // A drained non-2xx response returns an error while recycling the
+        // healthy HTTP/1.1 keep-alive connection so the next call avoids redialing.
+        let ep_fail = Endpoint {
+            addrs: &addrs,
+            port: 443,
+            server_name: "hooks.webhooks.svc",
+            path: "/fail",
+            ca_bundle: ca_pem,
+        };
+        let err = client
+            .post(&ep_fail, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+        assert!(client.has_idle(server_addr, "hooks.webhooks.svc", ca_pem));
+        let resp4 = client
+            .post(&ep, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp4, b"{\"ok\":true}");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // An early HTTP/1.1 rejection that leaves a large request body unread
+        // must not poison the idle pool for the next request.
+        let ep_early = Endpoint {
+            addrs: &addrs,
+            port: 443,
+            server_name: "hooks.webhooks.svc",
+            path: "/early-reject",
+            ca_bundle: ca_pem,
+        };
+        let err_early = client
+            .post(&ep_early, vec![b'x'; 256 * 1024], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err_early.to_string().contains("413"), "{err_early}");
+        let resp5 = client
+            .post(&ep, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp5, b"{\"ok\":true}");
     }
 }

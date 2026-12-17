@@ -867,6 +867,7 @@ impl NodeStreamingBackend {
             let stream = TcpStream::connect(addr)
                 .await
                 .map_err(|e| io_error("connect synthetic control-plane metrics", &e))?;
+            drop(stream.set_nodelay(true));
             let std = stream
                 .into_std()
                 .map_err(|e| io_error("synthetic control-plane socket", &e))?;

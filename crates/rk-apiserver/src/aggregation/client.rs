@@ -11,7 +11,7 @@ use http::{Request, Response};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -403,10 +403,13 @@ pub(crate) async fn connect(
         let sender = if h2 {
             let (s, conn) = Box::pin(
                 http2::Builder::new(TokioExecutor::new())
+                    .timer(TokioTimer::new())
                     .max_send_buf_size(64 * 1024)
-                    .initial_stream_window_size(256 * 1024)
-                    .initial_connection_window_size(1024 * 1024)
+                    .initial_stream_window_size(1024 * 1024)
+                    .initial_connection_window_size(2 * 1024 * 1024)
                     .max_header_list_size(64 * 1024)
+                    .keep_alive_interval(Some(Duration::from_secs(30)))
+                    .keep_alive_timeout(Duration::from_secs(20))
                     .handshake::<_, ReqBody>(io),
             )
             .await

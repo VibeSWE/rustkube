@@ -885,7 +885,7 @@ fn build_hyper_client(
         .pool_idle_timeout(timeouts.pool_idle_timeout)
         .pool_max_idle_per_host(2)
         .http2_initial_stream_window_size(1024 * 1024)
-        .http2_initial_connection_window_size(2 * 1024 * 1024)
+        .http2_initial_connection_window_size(4 * 1024 * 1024)
         .http2_keep_alive_timeout(timeouts.http2_keep_alive_timeout)
         .http2_keep_alive_while_idle(true);
     if let Some(interval) = timeouts.http2_keep_alive_interval {

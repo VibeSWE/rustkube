@@ -41,6 +41,20 @@ const fn bpf(code: u16, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
 }
 
 impl PacketSocket {
+    #[cfg(test)]
+    pub(crate) fn test_pair() -> io::Result<(Self, std::os::unix::net::UnixDatagram)> {
+        let (socket, peer) = std::os::unix::net::UnixDatagram::pair()?;
+        peer.set_nonblocking(true)?;
+        Ok((
+            Self {
+                fd: socket.into(),
+                ifindex: 0,
+                ifname: "test".into(),
+            },
+            peer,
+        ))
+    }
+
     /// Opens a socket receiving `ethertype` frames on `ifname` only.
     ///
     /// # Errors
@@ -205,6 +219,12 @@ impl PacketSocket {
     /// A failed syscall.
     pub fn send(&self, frame: &[u8]) -> io::Result<()> {
         rustix::net::send(&self.fd, frame, rustix::net::SendFlags::empty())?;
+        Ok(())
+    }
+
+    /// Nonblocking for this send only, leaving the worker's blocking recv intact.
+    pub(crate) fn try_send(&self, frame: &[u8]) -> io::Result<()> {
+        rustix::net::send(&self.fd, frame, rustix::net::SendFlags::DONTWAIT)?;
         Ok(())
     }
 }

@@ -1096,6 +1096,7 @@ async fn post_webhook_json(
         let tcp = TcpStream::connect((host, port))
             .await
             .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        drop(tcp.set_nodelay(true));
         let (_conn_guard, resp) = if scheme == "http" {
             let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
                 .await

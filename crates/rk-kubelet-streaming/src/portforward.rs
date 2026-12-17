@@ -1486,6 +1486,7 @@ async fn ws_pf_write_loop(
 
 fn fd_to_tcp_stream(fd: OwnedFd) -> Result<TcpStream, BackendError> {
     let std_stream = std::net::TcpStream::from(fd);
+    drop(std_stream.set_nodelay(true));
     std_stream.set_nonblocking(true)?;
     TcpStream::from_std(std_stream).map_err(|e: io::Error| BackendError::from(e))
 }

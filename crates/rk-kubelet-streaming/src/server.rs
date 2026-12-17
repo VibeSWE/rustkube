@@ -78,7 +78,7 @@ impl TlsMaterial {
     /// `http/1.1` ALPN (required for HTTP/1.1 WebSocket and SPDY/3.1 upgrades).
     ///
     /// # Errors
-    /// Invalid certificates, private key, or client CA bundle.
+    /// Invalid certificates, private key, client CA bundle, or ticket key generation failure.
     pub fn into_rustls(self) -> Result<rustls::ServerConfig, BackendError> {
         let tls_err = |e: &dyn core::fmt::Display| BackendError::bad_request(format!("tls: {e}"));
         #[allow(deprecated)]
@@ -105,20 +105,83 @@ impl TlsMaterial {
         let mut cfg = builder
             .with_single_cert(self.cert_chain, self.key)
             .map_err(|e| tls_err(&e))?;
+        // Keep TLS resumption stateless (covering both TLS 1.3 and TLS 1.2)
+        // with rotating ticket keys scoped to this config.
+        cfg.ticketer = rustls::crypto::ring::Ticketer::new().map_err(|e| tls_err(&e))?;
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         // Upgrades (WebSocket / SPDY/3.1) run on HTTP/1.1.
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(cfg)
     }
 }
 
+/// Stateless ticket producer whose key is atomically replaced whenever the
+/// serving certificate rotates so reconnecting clients must complete a full
+/// handshake and observe the rotated leaf.
+struct RotatableTicketer {
+    inner: std::sync::RwLock<Arc<dyn rustls::server::ProducesTickets>>,
+}
+
+impl core::fmt::Debug for RotatableTicketer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RotatableTicketer").finish_non_exhaustive()
+    }
+}
+
+impl RotatableTicketer {
+    fn new() -> Result<Self, BackendError> {
+        let ticketer = rustls::crypto::ring::Ticketer::new()
+            .map_err(|e| BackendError::bad_request(format!("tls: {e}")))?;
+        Ok(Self {
+            inner: std::sync::RwLock::new(ticketer),
+        })
+    }
+
+    fn swap(&self, next: Arc<dyn rustls::server::ProducesTickets>) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    fn current(&self) -> Arc<dyn rustls::server::ProducesTickets> {
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+impl rustls::server::ProducesTickets for RotatableTicketer {
+    fn enabled(&self) -> bool {
+        self.current().enabled()
+    }
+
+    fn lifetime(&self) -> u32 {
+        self.current().lifetime()
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.current().encrypt(plain)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        self.current().decrypt(cipher)
+    }
+}
+
 /// A serving certificate + key that can be replaced while the server runs
 /// (kubelet serving-certificate rotation, see
-/// [`KubeletServer::with_serving_cert`]): every NEW TLS handshake presents
-/// the current pair; established connections and upgraded streams keep
-/// theirs. A pair whose key does not match its leaf is refused, so a bad
-/// rotation never replaces a working certificate.
+/// [`KubeletServer::with_serving_cert`]): every new TLS handshake presents
+/// the current pair (replacing the pair rotates the stateless TLS ticket key
+/// so cached tickets force a fresh full handshake); established connections
+/// and upgraded streams keep theirs. A pair whose key does not match its leaf
+/// is refused, so a bad rotation never replaces a working certificate.
 pub struct ReloadableServingCert {
     current: std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>,
+    ticketer: Arc<RotatableTicketer>,
 }
 
 impl core::fmt::Debug for ReloadableServingCert {
@@ -140,27 +203,39 @@ impl ReloadableServingCert {
     ) -> Result<Self, BackendError> {
         Ok(Self {
             current: std::sync::RwLock::new(certified_key(cert_chain, key)?),
+            ticketer: Arc::new(RotatableTicketer::new()?),
         })
     }
 
-    /// Atomically replaces the pair presented by new handshakes.
+    /// Atomically replaces the pair presented by new handshakes and rotates
+    /// the TLS session ticket key so reconnecting clients cannot resume an
+    /// outdated serving identity.
     ///
     /// # Errors
-    /// See [`Self::new`]; the current pair is then kept.
+    /// See [`Self::new`]; the current pair and ticket key are then kept.
     pub fn replace(
         &self,
         cert_chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<(), BackendError> {
         let next = certified_key(cert_chain, key)?;
+        let next_ticketer = rustls::crypto::ring::Ticketer::new()
+            .map_err(|e| BackendError::bad_request(format!("tls: {e}")))?;
         *self
             .current
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        // Rotate the ticket key *after* publishing the new cert so no
+        // concurrent handshake can mint a new-key ticket for the old cert.
+        self.ticketer.swap(next_ticketer);
         Ok(())
     }
 
-    /// The leaf certificate new handshakes present.
+    fn ticketer(&self) -> Arc<dyn rustls::server::ProducesTickets> {
+        Arc::clone(&self.ticketer) as Arc<dyn rustls::server::ProducesTickets>
+    }
+
+    /// The leaf certificate full handshakes present.
     #[must_use]
     pub fn current_leaf(&self) -> Option<CertificateDer<'static>> {
         self.current().cert.first().cloned()
@@ -490,10 +565,13 @@ impl KubeletServer {
 
     /// Serve the (rotatable) `cert` instead of the [`TlsMaterial`] pair given
     /// to [`Self::new`] (whose client CA verification is kept): every new
-    /// handshake presents [`ReloadableServingCert`]'s current pair.
+    /// handshake presents [`ReloadableServingCert`]'s current pair, and
+    /// rotating `cert` invalidates prior TLS session tickets.
     #[must_use]
     pub fn with_serving_cert(mut self, cert: Arc<ReloadableServingCert>) -> Self {
         let mut cfg = (*self.tls).clone();
+        cfg.ticketer = cert.ticketer();
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         cfg.cert_resolver = cert;
         self.tls = Arc::new(cfg);
         self
