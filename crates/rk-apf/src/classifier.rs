@@ -25,7 +25,9 @@ use crate::bootstrap::{
     mandatory_exempt_priority_level, priority_level_uid,
 };
 use crate::hash::flow_hash;
-use crate::request::{Classification, PrecomputedUidHeaders, RequestInfo, precompute_header_value};
+use crate::request::{
+    Classification, PrecomputedUidHeaders, RequestInfo, RequestInfoRef, precompute_header_value,
+};
 
 /// Default `matchingPrecedence` when a `FlowSchema` omits or zeros the field.
 pub const DEFAULT_MATCHING_PRECEDENCE: i32 = 1000;
@@ -392,6 +394,12 @@ impl CompiledClassifier {
     /// order, always falling back to `catch-all` if no schema matches.
     #[must_use]
     pub fn classify(&self, req: &RequestInfo) -> Classification {
+        self.classify_ref(req.as_ref())
+    }
+
+    /// Zero-allocation borrowed counterpart of [`Self::classify`].
+    #[must_use]
+    pub fn classify_ref(&self, req: RequestInfoRef<'_>) -> Classification {
         for schema in &self.flow_schemas {
             if schema_matches(schema, req) {
                 if let Some(pl) = self.priority_levels.get(schema.priority_level_index) {
@@ -925,14 +933,14 @@ fn is_singleton_wildcard(list: &[String]) -> bool {
     list.len() == 1 && list.first().is_some_and(|v| v == "*")
 }
 
-fn schema_matches(schema: &CompiledFlowSchema, req: &RequestInfo) -> bool {
+fn schema_matches(schema: &CompiledFlowSchema, req: RequestInfoRef<'_>) -> bool {
     schema
         .rules
         .iter()
         .any(|rule| policy_rule_matches(rule, req))
 }
 
-fn policy_rule_matches(rule: &CompiledPolicyRule, req: &RequestInfo) -> bool {
+fn policy_rule_matches(rule: &CompiledPolicyRule, req: RequestInfoRef<'_>) -> bool {
     if !rule.subjects.iter().any(|s| subject_matches(s, req)) {
         return false;
     }
@@ -948,15 +956,15 @@ fn policy_rule_matches(rule: &CompiledPolicyRule, req: &RequestInfo) -> bool {
 }
 
 /// Upstream `rule.go:matchesSubject`.
-fn subject_matches(subject: &CompiledSubject, req: &RequestInfo) -> bool {
+fn subject_matches(subject: &CompiledSubject, req: RequestInfoRef<'_>) -> bool {
     match subject {
-        CompiledSubject::User(name) => name == "*" || name == &req.user,
+        CompiledSubject::User(name) => name == "*" || name == req.user,
         CompiledSubject::Group(group) => group == "*" || req.groups.iter().any(|g| g == group),
         CompiledSubject::ServiceAccount { namespace, name } => {
             if name == "*" {
-                service_account_matches_namespace(namespace, &req.user)
+                service_account_matches_namespace(namespace, req.user)
             } else {
-                service_account_matches_username(namespace, name, &req.user)
+                service_account_matches_username(namespace, name, req.user)
             }
         }
     }
@@ -990,25 +998,25 @@ fn service_account_matches_username(namespace: &str, name: &str, username: &str)
 }
 
 /// Upstream `rule.go:matchesResourcePolicyRule`.
-fn resource_rule_matches(rule: &CompiledResourceRule, req: &RequestInfo) -> bool {
-    if !rule.any_verb && !rule.verbs.iter().any(|v| v == &req.verb) {
+fn resource_rule_matches(rule: &CompiledResourceRule, req: RequestInfoRef<'_>) -> bool {
+    if !rule.any_verb && !rule.verbs.iter().any(|v| v == req.verb) {
         return false;
     }
-    if !rule.any_api_group && !rule.api_groups.iter().any(|g| g == &req.api_group) {
+    if !rule.any_api_group && !rule.api_groups.iter().any(|g| g == req.api_group) {
         return false;
     }
     if !rule.any_resource
         && !rule
             .resources
             .iter()
-            .any(|pattern| resource_pattern_matches(pattern, &req.resource, &req.subresource))
+            .any(|pattern| resource_pattern_matches(pattern, req.resource, req.subresource))
     {
         return false;
     }
     if req.namespace.is_empty() {
         rule.cluster_scope
     } else {
-        rule.any_namespace || rule.namespaces.iter().any(|ns| ns == &req.namespace)
+        rule.any_namespace || rule.namespaces.iter().any(|ns| ns == req.namespace)
     }
 }
 
@@ -1029,8 +1037,8 @@ fn resource_pattern_matches(pattern: &str, resource: &str, subresource: &str) ->
     after_slash == subresource
 }
 
-fn non_resource_rule_matches(rule: &CompiledNonResourceRule, req: &RequestInfo) -> bool {
-    if !rule.any_verb && !rule.verbs.iter().any(|v| v == &req.verb) {
+fn non_resource_rule_matches(rule: &CompiledNonResourceRule, req: RequestInfoRef<'_>) -> bool {
+    if !rule.any_verb && !rule.verbs.iter().any(|v| v == req.verb) {
         return false;
     }
     if rule.any_url {
@@ -1038,7 +1046,7 @@ fn non_resource_rule_matches(rule: &CompiledNonResourceRule, req: &RequestInfo) 
     }
     rule.urls
         .iter()
-        .any(|pattern| non_resource_url_matches(pattern, &req.path))
+        .any(|pattern| non_resource_url_matches(pattern, req.path))
 }
 
 /// Upstream `rule.go:matchPolicyRuleNonResourceURL`:
@@ -1064,11 +1072,11 @@ fn non_resource_url_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-fn compute_distinguisher(mode: DistinguisherMode, req: &RequestInfo) -> String {
+fn compute_distinguisher(mode: DistinguisherMode, req: RequestInfoRef<'_>) -> String {
     match mode {
         DistinguisherMode::None => String::new(),
-        DistinguisherMode::ByUser => req.user.clone(),
-        DistinguisherMode::ByNamespace => req.namespace.clone(),
+        DistinguisherMode::ByUser => req.user.to_owned(),
+        DistinguisherMode::ByNamespace => req.namespace.to_owned(),
     }
 }
 

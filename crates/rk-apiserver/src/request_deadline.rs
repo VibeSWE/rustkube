@@ -207,8 +207,19 @@ impl Received {
             false,
             &mut scratch,
         );
+        Self::from_parsed(parsed.as_ref())
+    }
+
+    /// Like [`Self::at`], reusing an already-parsed URL result so the HTTP
+    /// ingress parses the request target once across deadline, APF, and REST.
+    ///
+    /// # Errors
+    /// `400` for a malformed, nonempty `timeout` query parameter.
+    pub(crate) fn from_parsed(
+        parsed: Result<&(RequestInfo<'_>, Option<rk_wire::WireError>), &rk_wire::WireError>,
+    ) -> ApiResult<Self> {
         let (bound, timeout) = match parsed {
-            Ok((info, _)) => (Bound::of(&info)?, info.query.timeout),
+            Ok((info, _)) => (Bound::of(info)?, info.query.timeout),
             // An unroutable target is refused by the handler: bounded like
             // any ordinary request meanwhile.
             Err(_) => (
@@ -232,6 +243,15 @@ impl Received {
     #[must_use]
     pub const fn is_bounded(&self) -> bool {
         self.deadline.is_some()
+    }
+
+    /// Whether the request is a mutating verb (`create` / `update` / `patch` /
+    /// `delete` / `deletecollection`) that may leave storage commits or owed
+    /// quota work in flight past its deadline and therefore requires detached
+    /// settling ([`Self::serve_detached`]).
+    #[must_use]
+    pub(crate) const fn is_mutating(&self) -> bool {
+        matches!(self.deadline, Some((_, true, _)))
     }
 
     /// Enters the local handler after routing and queueing, before reading
@@ -643,6 +663,81 @@ pub(crate) async fn owed<F: Future>(fut: F) -> F::Output {
 /// request's (`admission/plugin/webhook/mutating/dispatcher.go:275-297`).
 pub(crate) fn bound(own: Instant) -> Instant {
     deadline().map_or(own, |d| own.min(d))
+}
+
+/// Zero-allocation header snapshot for timeout error formatting (`HeaderValue`
+/// clones are `Bytes`-backed atomic refcounts; only multi-header `Accept`
+/// allocates a comma-joined `String`).
+enum TimeoutHeader {
+    Empty,
+    Single(http::HeaderValue),
+    Multi(String),
+}
+
+impl TimeoutHeader {
+    fn from_single(headers: &http::HeaderMap, name: http::header::HeaderName) -> Self {
+        headers.get(name).cloned().map_or(Self::Empty, Self::Single)
+    }
+
+    fn from_list(headers: &http::HeaderMap, name: &http::header::HeaderName) -> Self {
+        let mut iter = headers.get_all(name).iter();
+        let Some(first) = iter.next() else {
+            return Self::Empty;
+        };
+        if iter.next().is_none() {
+            return Self::Single(first.clone());
+        }
+        let mut joined = String::new();
+        for v in headers.get_all(name) {
+            let Ok(s) = v.to_str() else { continue };
+            if !joined.is_empty() {
+                joined.push_str(", ");
+            }
+            joined.push_str(s);
+        }
+        Self::Multi(joined)
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Single(v) => v.to_str().unwrap_or(""),
+            Self::Multi(s) => s.as_str(),
+        }
+    }
+}
+
+/// Snapshot of the minimal request metadata needed to render a `504` timeout
+/// error response without eagerly allocating `String`s on the hot path.
+pub(crate) struct TimeoutMeta {
+    uri: http::Uri,
+    accept: TimeoutHeader,
+    user_agent: TimeoutHeader,
+}
+
+impl TimeoutMeta {
+    pub(crate) fn from_parts(parts: &http::request::Parts) -> Self {
+        Self {
+            uri: parts.uri.clone(),
+            accept: TimeoutHeader::from_list(&parts.headers, &http::header::ACCEPT),
+            user_agent: TimeoutHeader::from_single(&parts.headers, http::header::USER_AGENT),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn error_response(&self, e: &ApiError) -> crate::rest::RestResponse {
+        let target = self
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        crate::rest::error_response_for_request(
+            self.accept.as_str(),
+            target,
+            self.user_agent.as_str(),
+            e,
+        )
+    }
 }
 
 #[cfg(test)]

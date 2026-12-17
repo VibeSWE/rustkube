@@ -1317,6 +1317,50 @@ pub struct UpdateInput<'a> {
     pub new_managed: &'a [ManagedFieldsEntry],
 }
 
+/// Opaque pre-decoded base `managedFields` map produced by
+/// [`prepare_track_update`] and consumed by [`track_update_with_base`].
+pub struct PreparedManaged(Managed);
+
+/// Pre-resolved base ownership from [`prepare_track_update`], allowing callers
+/// to detect the `skipNonApplied` and invalid-`managedFields` early exits
+/// BEFORE converting `live` and `new` objects into [`Value`] trees.
+pub enum TrackBase {
+    /// Proceed with diffing against this decoded base ownership map.
+    Track(PreparedManaged),
+    /// Early exit — return this [`Tracked`] result immediately without
+    /// converting or diffing `live` and `new`.
+    Done(Tracked),
+}
+
+/// Resolves the base `managedFields` ownership and checks the
+/// `skipNonAppliedManager` early-exit condition using only metadata slices,
+/// before callers allocate [`Value`] trees for `live` and `new`.
+#[must_use]
+pub fn prepare_track_update(
+    subresource: &str,
+    live_managed: &[ManagedFieldsEntry],
+    live_uid: &str,
+    new_managed: &[ManagedFieldsEntry],
+) -> TrackBase {
+    let base = if !subresource.is_empty() {
+        decode(live_managed)
+    } else if is_reset(new_managed) {
+        Ok(Managed::new())
+    } else {
+        match decode(new_managed) {
+            Ok(m) if !m.is_empty() => Ok(m),
+            _ => decode(live_managed),
+        }
+    };
+    let Ok(managed) = base else {
+        return TrackBase::Done(Tracked::Untouched);
+    };
+    if managed.is_empty() && !live_uid.is_empty() {
+        return TrackBase::Done(Tracked::Managed(Vec::new()));
+    }
+    TrackBase::Track(PreparedManaged(managed))
+}
+
 /// Field tracking of a non-apply write (`Create`, `Update`, every PATCH
 /// flavour, `status` / `scale` / `finalize` subresources) by
 /// `(manager, Update, apiVersion, subresource)`:
@@ -1334,23 +1378,26 @@ pub struct UpdateInput<'a> {
 ///   time-stamped only when it took fields; update managers are capped at
 ///   [`MAX_UPDATE_MANAGERS`] (`ancient-changes`).
 pub fn track_update(t: &Target<'_>, input: &UpdateInput<'_>) -> Tracked {
-    let base = if !t.subresource.is_empty() {
-        decode(input.live_managed)
-    } else if is_reset(input.new_managed) {
-        Ok(Managed::new())
-    } else {
-        match decode(input.new_managed) {
-            Ok(m) if !m.is_empty() => Ok(m),
-            _ => decode(input.live_managed),
-        }
-    };
-    let Ok(mut managed) = base else {
-        return Tracked::Untouched;
-    };
-    if managed.is_empty() && !input.live_uid.is_empty() {
-        return Tracked::Managed(Vec::new());
+    match prepare_track_update(
+        t.subresource,
+        input.live_managed,
+        input.live_uid,
+        input.new_managed,
+    ) {
+        TrackBase::Done(done) => done,
+        TrackBase::Track(managed) => track_update_with_base(t, managed, input.live, input.new),
     }
-    let cmp = compare_without_managed_fields(t, input.live, input.new);
+}
+
+/// Completes [`track_update`] given a pre-resolved `managed` map from
+/// [`prepare_track_update`].
+pub fn track_update_with_base(
+    t: &Target<'_>,
+    PreparedManaged(mut managed): PreparedManaged,
+    live: &Value,
+    new: &Value,
+) -> Tracked {
+    let cmp = compare_without_managed_fields(t, live, new);
     let cur = ManagerId::new(
         "\u{0}current-operation",
         OPERATION_UPDATE,

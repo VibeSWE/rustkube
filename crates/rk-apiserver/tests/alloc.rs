@@ -779,3 +779,713 @@ fn rc17_fb03e_declaration_memory_is_bounded_by_the_budget() {
         );
     }
 }
+
+/// Steady-state latency & `CountingAlloc` measurements across Domain 2 hot paths:
+/// `zstd_compress`, pipeline GET / LIST (Protobuf & JSON, identity & zstd) / UPDATE / PATCH,
+/// `ErasedWatch` + `WatchFrameCache` fan-out, and end-to-end loopback HTTP requests.
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn steady_state_domain2_perf_and_allocs() {
+    use std::time::Instant;
+
+    let id = admin();
+    let api = ApiPipeline::new(MvccCacher::new());
+
+    // 1. zstd_compress (4 KiB and 32 KiB realistic JSON-like payloads)
+    let make_payload = |target_len: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(target_len + 256);
+        let mut i = 0usize;
+        while out.len() < target_len {
+            out.extend_from_slice(
+                format!(
+                    r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"pod-{i:04}","namespace":"default","labels":{{"app":"web","tier":"frontend"}}}},"spec":{{"containers":[{{"name":"app","image":"nginx:1.27"}}]}}}}"#
+                )
+                .as_bytes(),
+            );
+            i += 1;
+        }
+        out.truncate(target_len);
+        out
+    };
+    let p4k = make_payload(4 * 1024);
+    let p32k = make_payload(32 * 1024);
+    // Warm up zstd
+    assert!(!rk_apiserver::httpcache::zstd_compress(&p4k).is_empty());
+    assert!(!rk_apiserver::httpcache::zstd_compress(&p32k).is_empty());
+
+    for (label, payload, iters) in [("zstd_4k", &p4k, 500usize), ("zstd_32k", &p32k, 200usize)] {
+        let (allocs, largest) = profile(|| {
+            let out = rk_apiserver::httpcache::zstd_compress(payload);
+            assert!(!out.is_empty());
+        });
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let out = rk_apiserver::httpcache::zstd_compress(payload);
+            std::hint::black_box(out);
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("METRIC {label}: us_per_op={us:.2} allocs={allocs} largest_b={largest}");
+        assert!(
+            allocs <= 1,
+            "{label} allocated {allocs} > 1 (zstd context should be reused)"
+        );
+    }
+
+    // 2. Seed 200 Pods for GET / LIST / UPDATE / PATCH
+    let pods_url = "/api/v1/namespaces/default/pods";
+    for i in 0..200usize {
+        let body = format!(
+            r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"pod-{i:03}","namespace":"default","labels":{{"app":"bench","shard":"{}"}}}},"spec":{{"containers":[{{"name":"c","image":"busybox:1.36","command":["sleep","3600"]}}]}}}}"#,
+            i % 8
+        );
+        assert_eq!(
+            request(&api, &id, Method::Post, pods_url, body.as_bytes()),
+            201
+        );
+    }
+
+    // Seed an unmanaged Pod (empty managedFields, non-empty uid) to exercise skipNonApplied fast path
+    let unmanaged_key = b"/registry/pods/default/unmanaged-pod";
+    {
+        use rk_apiserver::kind::ApiKind;
+        let mut pod = rk_api_core::Pod::default();
+        pod.metadata.name = "unmanaged-pod".into();
+        pod.metadata.namespace = "default".into();
+        pod.metadata.uid = "uid-unmanaged-bench".into();
+        pod.spec.node_name = "node-1".into();
+        pod.spec.containers = Some(vec![rk_api_core::Container {
+            name: "c".into(),
+            image: "busybox:1.36".into(),
+            ..Default::default()
+        }]);
+        let mut buf = Vec::new();
+        pod.encode_for_storage(&mut buf).unwrap();
+        commit(
+            &api,
+            vec![BatchOp::put(
+                Bytes::from_static(unmanaged_key),
+                Bytes::from(buf),
+            )],
+        );
+    }
+
+    let req_with = |method: Method,
+                    target: &str,
+                    accept: &str,
+                    content_type: &str,
+                    accept_encoding: &str,
+                    body: &[u8]|
+     -> u16 {
+        let r = block_on(Box::pin(api.handle(&RestRequest {
+            method,
+            target,
+            accept,
+            content_type,
+            body,
+            identity: &id,
+            user_agent: "bench-client/1.0",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding,
+        })));
+        match r {
+            RestReply::Response(resp) => resp.code,
+            _ => 0,
+        }
+    };
+
+    let pod0_url = "/api/v1/namespaces/default/pods/pod-000";
+    let unmanaged_url = "/api/v1/namespaces/default/pods/unmanaged-pod";
+    let pb = "application/vnd.kubernetes.protobuf";
+    let json = "application/json";
+
+    // Warm up
+    assert_eq!(req_with(Method::Get, pod0_url, json, json, "", &[]), 200);
+    assert_eq!(req_with(Method::Get, pod0_url, pb, pb, "", &[]), 200);
+    assert_eq!(req_with(Method::Get, pods_url, pb, pb, "", &[]), 200);
+    assert_eq!(req_with(Method::Get, pods_url, pb, pb, "zstd", &[]), 200);
+    assert_eq!(req_with(Method::Get, pods_url, json, json, "", &[]), 200);
+    assert_eq!(
+        req_with(Method::Get, pods_url, json, json, "zstd", &[]),
+        200
+    );
+
+    // Measure GET (JSON & Protobuf)
+    for (label, accept) in [("pipe_get_json", json), ("pipe_get_pb", pb)] {
+        let (allocs, largest) = profile(|| {
+            assert_eq!(
+                req_with(Method::Get, pod0_url, accept, accept, "", &[]),
+                200
+            );
+        });
+        let iters = 500usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            assert_eq!(
+                req_with(Method::Get, pod0_url, accept, accept, "", &[]),
+                200
+            );
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("METRIC {label}: us_per_op={us:.2} allocs={allocs} largest_b={largest}");
+    }
+
+    // Measure LIST 200 Pods (Protobuf & JSON, identity & zstd)
+    for (label, accept, ae, iters) in [
+        ("pipe_list200_pb_id", pb, "", 50usize),
+        ("pipe_list200_pb_zstd", pb, "zstd", 50usize),
+        ("pipe_list200_json_id", json, "", 50usize),
+        ("pipe_list200_json_zstd", json, "zstd", 50usize),
+    ] {
+        let (allocs, largest) = profile(|| {
+            assert_eq!(
+                req_with(Method::Get, pods_url, accept, accept, ae, &[]),
+                200
+            );
+        });
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            assert_eq!(
+                req_with(Method::Get, pods_url, accept, accept, ae, &[]),
+                200
+            );
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("METRIC {label}: us_per_op={us:.2} allocs={allocs} largest_b={largest}");
+    }
+
+    // Measure UPDATE (managed & unmanaged/skipNonApplied)
+    let update_body_for = |target: &str, label_val: usize| -> Vec<u8> {
+        let RestReply::Response(r) = reply(&api, &id, Method::Get, target, &[]) else {
+            panic!("get failed");
+        };
+        let mut v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        v["metadata"]["labels"]["iter"] = serde_json::Value::String(label_val.to_string());
+        serde_json::to_vec(&v).unwrap()
+    };
+
+    for (label, target) in [
+        ("pipe_update_managed", pod0_url),
+        ("pipe_update_unmanaged", unmanaged_url),
+    ] {
+        // Warm up
+        let b0 = update_body_for(target, 0);
+        assert_eq!(req_with(Method::Put, target, json, json, "", &b0), 200);
+
+        let b1 = update_body_for(target, 1);
+        let (allocs, largest) = profile(|| {
+            assert_eq!(req_with(Method::Put, target, json, json, "", &b1), 200);
+        });
+        let iters = 60usize;
+        let mut total = std::time::Duration::ZERO;
+        for i in 0..iters {
+            let b = update_body_for(target, i + 2);
+            let t0 = Instant::now();
+            assert_eq!(req_with(Method::Put, target, json, json, "", &b), 200);
+            total += t0.elapsed();
+        }
+        let us = total.as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("METRIC {label}: us_per_op={us:.2} allocs={allocs} largest_b={largest}");
+        if label == "pipe_update_unmanaged" {
+            assert!(
+                allocs <= 170,
+                "skipNonApplied UPDATE allocated {allocs} > 170 (was 275 before early-exit)"
+            );
+        }
+    }
+
+    // Measure PATCH (Strategic Merge Patch & JSON Merge Patch, managed & unmanaged)
+    for (label, target, ct) in [
+        (
+            "pipe_patch_smp_managed",
+            pod0_url,
+            "application/strategic-merge-patch+json",
+        ),
+        (
+            "pipe_patch_smp_unmanaged",
+            unmanaged_url,
+            "application/strategic-merge-patch+json",
+        ),
+        (
+            "pipe_patch_merge_managed",
+            pod0_url,
+            "application/merge-patch+json",
+        ),
+    ] {
+        let p0 = br#"{"metadata":{"labels":{"patch":"0"}}}"#;
+        assert_eq!(req_with(Method::Patch, target, json, ct, "", p0), 200);
+
+        let p1 = br#"{"metadata":{"labels":{"patch":"1"}}}"#;
+        let (allocs, largest) = profile(|| {
+            assert_eq!(req_with(Method::Patch, target, json, ct, "", p1), 200);
+        });
+        let iters = 60usize;
+        let mut total = std::time::Duration::ZERO;
+        for i in 0..iters {
+            let body = format!(r#"{{"metadata":{{"labels":{{"patch":"{i}"}}}}}}"#);
+            let t0 = Instant::now();
+            assert_eq!(
+                req_with(Method::Patch, target, json, ct, "", body.as_bytes()),
+                200
+            );
+            total += t0.elapsed();
+        }
+        let us = total.as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("METRIC {label}: us_per_op={us:.2} allocs={allocs} largest_b={largest}");
+        if label == "pipe_patch_smp_unmanaged" {
+            assert!(
+                allocs <= 250,
+                "skipNonApplied PATCH allocated {allocs} > 250 (was 353 before early-exit)"
+            );
+        }
+    }
+
+    // 3. ErasedWatch + WatchFrameCache fan-out (16 watchers x 200 events)
+    {
+        let raw = stored(&api, b"/registry/pods/default/pod-000");
+        let rv0 = api.store().current_revision().get();
+        let target = format!("{pods_url}?watch=true&resourceVersion={rv0}");
+        let fan = 16usize;
+        let mut watchers: Vec<WatchResponse> =
+            (0..fan).map(|_| open_watch(&api, &id, &target)).collect();
+        // Warm up
+        commit(
+            &api,
+            vec![BatchOp::put(
+                Bytes::from_static(b"/registry/pods/default/pod-000"),
+                raw.clone(),
+            )],
+        );
+        for w in &mut watchers {
+            assert_eq!(next_out(w).event, EventType::Modified);
+        }
+
+        // Measure 1 miss + (fan - 1) cache hits
+        commit(
+            &api,
+            vec![BatchOp::put(
+                Bytes::from_static(b"/registry/pods/default/pod-000"),
+                raw.clone(),
+            )],
+        );
+        let (miss_allocs, _) = profile(|| {
+            assert_eq!(next_out(&mut watchers[0]).event, EventType::Modified);
+        });
+        let (hit_allocs, _) = profile(|| {
+            for w in &mut watchers[1..] {
+                assert_eq!(next_out(w).event, EventType::Modified);
+            }
+        });
+        let rounds = 100usize;
+        let mut miss_dur = std::time::Duration::ZERO;
+        let mut hit_dur = std::time::Duration::ZERO;
+        for _ in 0..rounds {
+            commit(
+                &api,
+                vec![BatchOp::put(
+                    Bytes::from_static(b"/registry/pods/default/pod-000"),
+                    raw.clone(),
+                )],
+            );
+            let t0 = Instant::now();
+            assert_eq!(next_out(&mut watchers[0]).event, EventType::Modified);
+            miss_dur += t0.elapsed();
+            let t1 = Instant::now();
+            for w in &mut watchers[1..] {
+                assert_eq!(next_out(w).event, EventType::Modified);
+            }
+            hit_dur += t1.elapsed();
+        }
+        let miss_us = miss_dur.as_secs_f64() * 1e6 / (rounds as f64);
+        let hit_us = hit_dur.as_secs_f64() * 1e6 / ((rounds * (fan - 1)) as f64);
+        let hit_allocs_per = hit_allocs as f64 / ((fan - 1) as f64);
+        eprintln!("METRIC watch_poll_miss: us_per_op={miss_us:.2} allocs={miss_allocs}");
+        eprintln!(
+            "METRIC watch_poll_hit: us_per_op={hit_us:.2} allocs_per_poll={hit_allocs_per:.2}"
+        );
+        assert!(
+            hit_allocs < fan,
+            "watch cache hit allocated {hit_allocs} across {} polls (> 1 alloc/poll)",
+            fan - 1
+        );
+    }
+
+    // 4. Full HTTP ingress (ApiServer loopback HTTP/1.1: Received::at + APF + Pipeline + zstd)
+    {
+        use http_body_util::{BodyExt as _, Full};
+        use hyper_util::rt::TokioIo;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let api_http = ApiPipeline::new(MvccCacher::new());
+            for i in 0..200usize {
+                let body = format!(
+                    r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"pod-{i:03}","namespace":"default","labels":{{"app":"bench"}}}},"spec":{{"containers":[{{"name":"c","image":"busybox:1.36","command":["sleep","3600"]}}]}}}}"#
+                );
+                let _ = api_http
+                    .handle(&RestRequest {
+                        method: Method::Post,
+                        target: pods_url,
+                        accept: json,
+                        content_type: json,
+                        body: body.as_bytes(),
+                        identity: &id,
+                        user_agent: "seed",
+                        raw_items: false,
+                        if_none_match: "",
+                        accept_encoding: "",
+                    })
+                    .await;
+            }
+            let srv = rk_apiserver::ApiServer::new(std::sync::Arc::new(api_http))
+                .bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let addr = srv.local_addr();
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            let conn_task = tokio::spawn(async move {
+                drop(conn.await);
+            });
+
+            async fn send_req(
+                sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+                method: http::Method,
+                uri: &str,
+                accept: &str,
+                ct: &str,
+                ae: &str,
+                body: Bytes,
+            ) -> (u16, Bytes) {
+                let mut builder = http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(http::header::ACCEPT, accept)
+                    .header(http::header::USER_AGENT, "bench-http/1.0");
+                if !ct.is_empty() {
+                    builder = builder.header(http::header::CONTENT_TYPE, ct);
+                }
+                if !ae.is_empty() {
+                    builder = builder.header(http::header::ACCEPT_ENCODING, ae);
+                }
+                let req = builder.body(Full::new(body)).unwrap();
+                let resp = sender.send_request(req).await.unwrap();
+                let status = resp.status().as_u16();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, bytes)
+            }
+
+            // Warm up
+            assert_eq!(
+                send_req(&mut sender, http::Method::GET, pod0_url, json, "", "", Bytes::new())
+                    .await
+                    .0,
+                200
+            );
+            assert_eq!(
+                send_req(&mut sender, http::Method::GET, pods_url, pb, "", "zstd", Bytes::new())
+                    .await
+                    .0,
+                200
+            );
+
+            // Helper to measure allocations of an async HTTP round-trip on this current_thread rt
+            async fn profile_async<F: std::future::Future>(f: F) -> (usize, usize, F::Output) {
+                COUNT.with(|c| c.set(0));
+                LARGEST.with(|l| l.set(0));
+                ARMED.with(|a| a.set(true));
+                let out = f.await;
+                ARMED.with(|a| a.set(false));
+                (COUNT.with(Cell::get), LARGEST.with(Cell::get), out)
+            }
+
+            // HTTP GET (1 Pod, JSON)
+            let (http_get_allocs, _, (s, _)) = profile_async(send_req(
+                &mut sender,
+                http::Method::GET,
+                pod0_url,
+                json,
+                "",
+                "",
+                Bytes::new(),
+            ))
+            .await;
+            assert_eq!(s, 200);
+            let iters = 200usize;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let (s, _) = send_req(
+                    &mut sender,
+                    http::Method::GET,
+                    pod0_url,
+                    json,
+                    "",
+                    "",
+                    Bytes::new(),
+                )
+                .await;
+                assert_eq!(s, 200);
+            }
+            eprintln!(
+                "METRIC http_get_json: us_per_op={:.2} allocs={http_get_allocs}",
+                t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)
+            );
+
+            // HTTP GET (1 Pod, JSON + zstd)
+            let (http_get_zstd_allocs, _, (s, _)) = profile_async(send_req(
+                &mut sender,
+                http::Method::GET,
+                pod0_url,
+                json,
+                "",
+                "zstd",
+                Bytes::new(),
+            ))
+            .await;
+            assert_eq!(s, 200);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let (s, _) = send_req(
+                    &mut sender,
+                    http::Method::GET,
+                    pod0_url,
+                    json,
+                    "",
+                    "zstd",
+                    Bytes::new(),
+                )
+                .await;
+                assert_eq!(s, 200);
+            }
+            eprintln!(
+                "METRIC http_get_json_zstd: us_per_op={:.2} allocs={http_get_zstd_allocs}",
+                t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)
+            );
+
+            // HTTP LIST 200 Pods (Protobuf + zstd)
+            let (http_list_pb_allocs, _, (s, _)) = profile_async(send_req(
+                &mut sender,
+                http::Method::GET,
+                pods_url,
+                pb,
+                "",
+                "zstd",
+                Bytes::new(),
+            ))
+            .await;
+            assert_eq!(s, 200);
+            let list_iters = 40usize;
+            let t0 = Instant::now();
+            for _ in 0..list_iters {
+                let (s, _) = send_req(
+                    &mut sender,
+                    http::Method::GET,
+                    pods_url,
+                    pb,
+                    "",
+                    "zstd",
+                    Bytes::new(),
+                )
+                .await;
+                assert_eq!(s, 200);
+            }
+            eprintln!(
+                "METRIC http_list200_pb_zstd: us_per_op={:.2} allocs={http_list_pb_allocs}",
+                t0.elapsed().as_secs_f64() * 1e6 / (list_iters as f64)
+            );
+
+            // HTTP LIST 200 Pods (JSON + zstd)
+            let (http_list_json_allocs, _, (s, _)) = profile_async(send_req(
+                &mut sender,
+                http::Method::GET,
+                pods_url,
+                json,
+                "",
+                "zstd",
+                Bytes::new(),
+            ))
+            .await;
+            assert_eq!(s, 200);
+            let t0 = Instant::now();
+            for _ in 0..list_iters {
+                let (s, _) = send_req(
+                    &mut sender,
+                    http::Method::GET,
+                    pods_url,
+                    json,
+                    "",
+                    "zstd",
+                    Bytes::new(),
+                )
+                .await;
+                assert_eq!(s, 200);
+            }
+            eprintln!(
+                "METRIC http_list200_json_zstd: us_per_op={:.2} allocs={http_list_json_allocs}",
+                t0.elapsed().as_secs_f64() * 1e6 / (list_iters as f64)
+            );
+
+            // HTTP PATCH (Strategic Merge Patch)
+            let body = Bytes::from_static(br#"{"metadata":{"labels":{"hp":"warm"}}}"#);
+            let (http_patch_allocs, _, (s, _)) = profile_async(send_req(
+                &mut sender,
+                http::Method::PATCH,
+                pod0_url,
+                json,
+                "application/strategic-merge-patch+json",
+                "",
+                body,
+            ))
+            .await;
+            assert_eq!(s, 200);
+            let patch_iters = 40usize;
+            let t0 = Instant::now();
+            for i in 0..patch_iters {
+                let body = Bytes::from(format!(r#"{{"metadata":{{"labels":{{"hp":"{i}"}}}}}}"#));
+                let (s, _) = send_req(
+                    &mut sender,
+                    http::Method::PATCH,
+                    pod0_url,
+                    json,
+                    "application/strategic-merge-patch+json",
+                    "",
+                    body,
+                )
+                .await;
+                assert_eq!(s, 200);
+            }
+            eprintln!(
+                "METRIC http_patch_smp: us_per_op={:.2} allocs={http_patch_allocs}",
+                t0.elapsed().as_secs_f64() * 1e6 / (patch_iters as f64)
+            );
+
+            // HTTP UPDATE
+            let (_, cur_bytes) = send_req(
+                &mut sender,
+                http::Method::GET,
+                pod0_url,
+                json,
+                "",
+                "",
+                Bytes::new(),
+            )
+            .await;
+            let mut v: serde_json::Value = serde_json::from_slice(&cur_bytes).unwrap();
+            v["metadata"]["labels"]["hu"] = serde_json::Value::String("warm".to_owned());
+            let body = Bytes::from(serde_json::to_vec(&v).unwrap());
+            let (http_upd_allocs, _, (s, _)) = profile_async(send_req(
+                &mut sender,
+                http::Method::PUT,
+                pod0_url,
+                json,
+                json,
+                "",
+                body,
+            ))
+            .await;
+            assert_eq!(s, 200);
+            let upd_iters = 40usize;
+            let mut upd_dur = std::time::Duration::ZERO;
+            for i in 0..upd_iters {
+                let (_, cur_bytes) = send_req(
+                    &mut sender,
+                    http::Method::GET,
+                    pod0_url,
+                    json,
+                    "",
+                    "",
+                    Bytes::new(),
+                )
+                .await;
+                let mut v: serde_json::Value = serde_json::from_slice(&cur_bytes).unwrap();
+                v["metadata"]["labels"]["hu"] = serde_json::Value::String(i.to_string());
+                let body = Bytes::from(serde_json::to_vec(&v).unwrap());
+                let t0 = Instant::now();
+                let (s, _) = send_req(
+                    &mut sender,
+                    http::Method::PUT,
+                    pod0_url,
+                    json,
+                    json,
+                    "",
+                    body,
+                )
+                .await;
+                upd_dur += t0.elapsed();
+                assert_eq!(s, 200);
+            }
+            eprintln!(
+                "METRIC http_update: us_per_op={:.2} allocs={http_upd_allocs}",
+                upd_dur.as_secs_f64() * 1e6 / (upd_iters as f64)
+            );
+
+            // Measure single-thread HTTP-side overhead: legacy owned APF vs borrowed single-parse APF
+            let apf = rk_apf::ApfController::with_bootstrap(rk_apf::ApfConfig::default());
+            let (http_pre_allocs, _) = profile(|| {
+                let mut scratch = rk_wire::UrlScratch::new();
+                let (info, _) = rk_wire::parse_request_with_body_allow_dots_lenient(
+                    Method::Get,
+                    pod0_url,
+                    false,
+                    &mut scratch,
+                )
+                .unwrap();
+                let verb = info.authz_verb("GET");
+                let apf_req = rk_apf::RequestInfoRef {
+                    user: &id.username,
+                    groups: &id.groups,
+                    verb: verb.as_ref(),
+                    api_group: info.api_group,
+                    resource: info.resource,
+                    subresource: info.subresource,
+                    namespace: info.namespace,
+                    name: &info.name,
+                    is_resource_request: info.is_resource_request(),
+                    path: info.path,
+                };
+                let cls = apf.classify_ref(apf_req);
+                assert!(cls.is_exempt);
+            });
+            eprintln!("METRIC http_pre_deadline_apf_allocs: allocs={http_pre_allocs}");
+            assert_eq!(
+                http_pre_allocs, 0,
+                "single-parse + borrowed APF classification must allocate 0 times"
+            );
+            // Steady-state HTTP allocation regression ceilings (post Domain 2 audit).
+            assert!(
+                http_get_allocs <= 64,
+                "HTTP GET Pod JSON allocated {http_get_allocs} > 64"
+            );
+            assert!(
+                http_get_zstd_allocs <= 76,
+                "HTTP GET Pod JSON+zstd allocated {http_get_zstd_allocs} > 76"
+            );
+            assert!(
+                http_list_pb_allocs <= 6100,
+                "HTTP LIST 200 Pods Protobuf+zstd allocated {http_list_pb_allocs} > 6100"
+            );
+            assert!(
+                http_list_json_allocs <= 6100,
+                "HTTP LIST 200 Pods JSON+zstd allocated {http_list_json_allocs} > 6100"
+            );
+            assert!(
+                http_patch_allocs <= 740,
+                "HTTP PATCH Pod SMP allocated {http_patch_allocs} > 740"
+            );
+            assert!(
+                http_upd_allocs <= 775,
+                "HTTP UPDATE Pod allocated {http_upd_allocs} > 775"
+            );
+
+            drop(sender);
+            conn_task.abort();
+            srv.shutdown().await;
+        });
+    }
+}

@@ -902,12 +902,22 @@ impl UpdateMode {
     }
 }
 
+/// Pre-parsed [`rk_dyndoc::DynDoc`] views carried from PATCH into
+/// [`ApiPipeline::update_with_warnings_live_erased`] so SSA tracking avoids
+/// re-encoding `live` (and `new`, when `patched_doc` is provably canonical).
+#[derive(Clone, Copy)]
+pub(crate) struct PatchDocs<'a> {
+    pub(crate) live: &'a rk_dyndoc::DynDoc,
+    pub(crate) new: Option<&'a rk_dyndoc::DynDoc>,
+    pub(crate) rev: Revision,
+}
+
 /// Original client payload passed into the per-attempt `GuaranteedUpdate` loop
 /// ([`ApiPipeline::update_locked`]): either the resource itself (main /
 /// `/status` / `/finalize` / `/approval`) or an `autoscaling/v1.Scale` payload
 /// transformed against the stored parent on every attempt.
 enum UpdateInput<'a> {
-    Object(Option<ErasedObj>, Option<(&'a rk_dyndoc::DynDoc, Revision)>),
+    Object(Option<ErasedObj>, Option<PatchDocs<'a>>),
     Scale(&'a rk_api_autoscaling::Scale),
 }
 
@@ -2947,6 +2957,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 ops,
                 None,
                 None,
+                None,
                 &mut *obj,
                 manager,
                 sub,
@@ -3383,9 +3394,9 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: ErasedObj,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
-        live_doc: Option<(&rk_dyndoc::DynDoc, Revision)>,
+        patch_docs: Option<PatchDocs<'_>>,
     ) -> ApiResult<(ErasedObj, bool, Vec<String>)> {
-        self.update_with_erased(ops, ns, name, obj, mode, w, false, live_doc)
+        self.update_with_erased(ops, ns, name, obj, mode, w, false, patch_docs)
             .await
     }
 
@@ -3435,7 +3446,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
-        live_doc: Option<(&rk_dyndoc::DynDoc, Revision)>,
+        patch_docs: Option<PatchDocs<'_>>,
     ) -> ApiResult<(ErasedObj, bool, Vec<String>)> {
         check_item_scope_def(ops.def, ns)?;
         if obj.meta().name.is_empty() {
@@ -3459,7 +3470,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ops,
             ns,
             name,
-            UpdateInput::Object(Some(obj), live_doc),
+            UpdateInput::Object(Some(obj), patch_docs),
             mode,
             w,
             is_put,
@@ -3773,11 +3784,13 @@ impl<S: KvStore> ApiPipeline<S> {
     )> {
         let mut dedup_warnings = Vec::new();
         match input {
-            UpdateInput::Object(obj_slot, live_doc) => {
+            UpdateInput::Object(obj_slot, patch_docs) => {
                 let Some(obj_ref) = obj_slot.as_ref() else {
                     return Err(ApiError::conflict_modified(ops.qr(), name).storage_race());
                 };
-                let reused_doc = (*live_doc).and_then(|(doc, rev)| (rev == mod_rev).then_some(doc));
+                let reused_docs = (*patch_docs)
+                    .filter(|d| d.rev == mod_rev)
+                    .map(|d| (d.live, d.new));
                 if is_put && !obj_ref.meta().uid.is_empty() && obj_ref.meta().uid != old.meta().uid
                 {
                     return Err(ApiError::update_precondition_uid(
@@ -3810,7 +3823,8 @@ impl<S: KvStore> ApiPipeline<S> {
                         ops,
                         name,
                         &**old,
-                        reused_doc,
+                        reused_docs.map(|(l, _)| l),
+                        reused_docs.and_then(|(_, n)| n),
                         &mut *attempt,
                         mode,
                         w,
@@ -3858,7 +3872,8 @@ impl<S: KvStore> ApiPipeline<S> {
                         ops,
                         name,
                         &**old,
-                        reused_doc,
+                        reused_docs.map(|(l, _)| l),
+                        reused_docs.and_then(|(_, n)| n),
                         &mut *attempt,
                         mode,
                         w,
@@ -3948,6 +3963,7 @@ impl<S: KvStore> ApiPipeline<S> {
         name: &str,
         old: &dyn DynApiObj,
         live_doc: Option<&rk_dyndoc::DynDoc>,
+        new_doc: Option<&rk_dyndoc::DynDoc>,
         attempt: &mut dyn DynApiObj,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
@@ -3971,6 +3987,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 ops,
                 Some(old),
                 live_doc,
+                new_doc,
                 attempt,
                 manager,
                 mode.subresource(),

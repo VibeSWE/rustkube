@@ -147,22 +147,31 @@ pub(crate) fn push_warnings(w: Vec<String>) {
     });
 }
 
-/// `m` as a JSON value.
+/// `m` as a JSON value, staging canonical JSON through the thread-local buffer.
 pub(crate) fn to_value<M: Message>(m: &M) -> Result<Value, String> {
-    let mut out = Vec::with_capacity(512);
-    rk_wire::encode_json(m, &mut out).map_err(|e| format!("failed to encode object: {e}"))?;
-    serde_json::from_slice(&out).map_err(|e| format!("failed to encode object: {e}"))
+    crate::rest::with_stage_buf(|out| {
+        rk_wire::encode_json(m, out)
+            .map_err(|e| ApiError::internal(format!("failed to encode object: {e}")))?;
+        serde_json::from_slice(out)
+            .map_err(|e| ApiError::internal(format!("failed to encode object: {e}")))
+    })
+    .map_err(|e| e.message().to_owned())
 }
 
-/// `v` decoded as `M` (unknown fields ignored).
+/// `v` decoded as `M` (unknown fields ignored), staging JSON through the
+/// thread-local buffer.
 pub(crate) fn from_value<M: Message>(v: &Value) -> Result<M, String> {
-    let bytes = serde_json::to_vec(v).map_err(|e| e.to_string())?;
     let opts = DecodeOptions {
         validation: FieldValidation::Ignore,
         ..DecodeOptions::default()
     };
     let mut ignored = Vec::new();
-    rk_wire::decode_json(&bytes, &opts, &mut ignored).map_err(|e| e.to_string())
+    crate::rest::with_stage_buf(|bytes| {
+        serde_json::to_writer(&mut *bytes, v).map_err(|e| ApiError::internal(e.to_string()))?;
+        rk_wire::decode_json(bytes, &opts, &mut ignored)
+            .map_err(|e| ApiError::internal(e.to_string()))
+    })
+    .map_err(|e| e.message().to_owned())
 }
 
 fn rejected(e: &AdmissionError) -> ApiError {

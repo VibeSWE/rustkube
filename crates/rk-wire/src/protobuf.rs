@@ -264,8 +264,6 @@ fn proto_schema<M: Message>() -> Result<Schema, WireError> {
 }
 
 enum PbWriteOp<'w, 'o> {
-    Sizer(&'w mut PbSizer),
-    Back(&'w mut PbBackWriter<'o>),
     TypeMetaLen(&'w mut TypeMetaLen),
     TypeMetaOut(&'w mut TypeMetaOut<'o>),
 }
@@ -282,6 +280,8 @@ trait DynPbMsg {
     fn msg_schema(&self) -> Option<Schema>;
     fn msg_gvk(&self) -> Option<Gvk>;
     fn visit_pb_read(&self, idx: u8, op: &mut PbWriteOp<'_, '_>);
+    fn size_pb_body(&self, s: &mut PbSizer, schema: &Schema, tags: BodyTags);
+    fn write_pb_body_back(&self, w: &mut PbBackWriter<'_>, schema: &Schema, tags: BodyTags);
     fn visit_pb_write(&mut self, idx: u8, op: &mut PbReadOp<'_, '_>);
 }
 
@@ -303,11 +303,57 @@ impl<M: Message> DynPbMsg for M {
 
     fn visit_pb_read(&self, idx: u8, op: &mut PbWriteOp<'_, '_>) {
         match op {
-            PbWriteOp::Sizer(s) => self.visit_field(idx, *s),
-            PbWriteOp::Back(w) => self.visit_field(idx, *w),
             PbWriteOp::TypeMetaLen(tm) => self.visit_field(idx, *tm),
             PbWriteOp::TypeMetaOut(tm) => self.visit_field(idx, *tm),
         };
+    }
+
+    fn size_pb_body(&self, s: &mut PbSizer, schema: &Schema, tags: BodyTags) {
+        for &idx in schema.proto_order {
+            let Some(desc) = schema.fields.get(usize::from(idx)).copied() else {
+                continue;
+            };
+            if desc.tag != 0 {
+                let wire = if tags == BodyTags::Schema {
+                    u32::from(desc.tag)
+                } else {
+                    tags.map(u32::from(desc.tag))
+                };
+                (s.tag, s.desc) = (wire, desc);
+                self.visit_field(idx, s);
+            }
+        }
+    }
+
+    fn write_pb_body_back(&self, w: &mut PbBackWriter<'_>, schema: &Schema, tags: BodyTags) {
+        if tags == BodyTags::Schema {
+            for &idx in schema.proto_order.iter().rev() {
+                let Some(desc) = schema.fields.get(usize::from(idx)).copied() else {
+                    continue;
+                };
+                if desc.tag != 0 {
+                    (w.tag, w.desc) = (u32::from(desc.tag), desc);
+                    self.visit_field(idx, w);
+                }
+            }
+        } else {
+            let mut limit = u32::MAX;
+            loop {
+                let next = schema
+                    .proto_order
+                    .iter()
+                    .filter_map(|&idx| {
+                        let desc = schema.fields.get(usize::from(idx)).copied()?;
+                        let wire = tags.map(u32::from(desc.tag));
+                        (desc.tag != 0 && wire < limit).then_some((wire, idx, desc))
+                    })
+                    .max_by_key(|&(wire, ..)| wire);
+                let Some((wire, idx, desc)) = next else { break };
+                (w.tag, w.desc) = (wire, desc);
+                self.visit_field(idx, w);
+                limit = wire;
+            }
+        }
     }
 
     fn visit_pb_write(&mut self, idx: u8, op: &mut PbReadOp<'_, '_>) {
@@ -433,21 +479,7 @@ fn size_body_tagged_dyn(s: &mut PbSizer, m: &dyn DynPbMsg, tags: BodyTags) {
         Err(e) => return s.fail(e),
     };
     let saved = (s.tag, s.desc);
-    for &idx in schema.proto_order {
-        let Some(desc) = schema.fields.get(usize::from(idx)).copied() else {
-            continue;
-        };
-        if desc.tag != 0 {
-            let wire = if tags == BodyTags::Schema {
-                u32::from(desc.tag)
-            } else {
-                tags.map(u32::from(desc.tag))
-            };
-            (s.tag, s.desc) = (wire, desc);
-            let mut op = PbWriteOp::Sizer(s);
-            m.visit_pb_read(idx, &mut op);
-        }
-    }
+    m.size_pb_body(s, &schema, tags);
     (s.tag, s.desc) = saved;
 }
 
@@ -644,36 +676,7 @@ fn write_body_back_tagged_dyn(w: &mut PbBackWriter<'_>, m: &dyn DynPbMsg, tags: 
         Err(e) => return w.fail(e),
     };
     let saved = (w.tag, w.desc);
-    if tags == BodyTags::Schema {
-        for &idx in schema.proto_order.iter().rev() {
-            let Some(desc) = schema.fields.get(usize::from(idx)).copied() else {
-                continue;
-            };
-            if desc.tag != 0 {
-                (w.tag, w.desc) = (u32::from(desc.tag), desc);
-                let mut op = PbWriteOp::Back(w);
-                m.visit_pb_read(idx, &mut op);
-            }
-        }
-    } else {
-        let mut limit = u32::MAX;
-        loop {
-            let next = schema
-                .proto_order
-                .iter()
-                .filter_map(|&idx| {
-                    let desc = schema.fields.get(usize::from(idx)).copied()?;
-                    let wire = tags.map(u32::from(desc.tag));
-                    (desc.tag != 0 && wire < limit).then_some((wire, idx, desc))
-                })
-                .max_by_key(|&(wire, ..)| wire);
-            let Some((wire, idx, desc)) = next else { break };
-            (w.tag, w.desc) = (wire, desc);
-            let mut op = PbWriteOp::Back(w);
-            m.visit_pb_read(idx, &mut op);
-            limit = wire;
-        }
-    }
+    m.write_pb_body_back(w, &schema, tags);
     (w.tag, w.desc) = saved;
 }
 
@@ -822,12 +825,31 @@ pub fn encode_protobuf_body<M: Message>(m: &M, out: &mut Vec<u8>) -> Result<(), 
     encode_protobuf_body_dyn(m, out)
 }
 
+/// gogo `Marshal()` of `m` (no envelope) appended to `out`, reusing a
+/// precomputed `body_len` from [`encode_protobuf_body_len`] so streaming LIST
+/// encoders avoid a second [`PbSizer`] traversal over every item's fields.
+pub fn encode_protobuf_body_with_len<M: Message>(
+    m: &M,
+    body_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    encode_protobuf_body_with_len_dyn(m, body_len, out)
+}
+
 fn encode_protobuf_body_dyn(m: &dyn DynPbMsg, out: &mut Vec<u8>) -> Result<(), WireError> {
     let mut s = PbSizer::new();
     size_body_tagged_dyn(&mut s, m, BodyTags::Schema);
     let body_len = s.finish()?;
+    encode_protobuf_body_with_len_dyn(m, body_len, out)
+}
+
+fn encode_protobuf_body_with_len_dyn(
+    m: &dyn DynPbMsg,
+    body_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
     let start = out.len();
-    let end = start + body_len;
+    let end = start.saturating_add(body_len);
     out.resize(end, 0);
     let mut w = PbBackWriter::new(out, end);
     write_body_back_tagged_dyn(&mut w, m, BodyTags::Schema);
