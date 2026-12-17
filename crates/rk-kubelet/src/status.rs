@@ -1845,164 +1845,7 @@ pub enum StatusWrite {
 /// Max attempts per status write.
 pub const MAX_STATUS_RETRIES: usize = 5;
 
-type StaticPodMap = HashMap<(String, String), Arc<PodObj>>;
-
-#[derive(Clone, Debug)]
-enum PodLookupSource {
-    Informer(rk_informer::Lister<PodObj>),
-    Static(Arc<Mutex<StaticPodMap>>),
-}
-
-type FrozenPodMap = HashMap<(String, String), (Arc<PodObj>, v1::PodStatus)>;
-
-/// Read-only view of the kubelet's current Pod objects and cached `PodStatus`es
-/// (matching upstream `kl.GetPodByName` + `kl.statusManager.GetPodStatus`).
-#[derive(Clone, Debug)]
-pub struct KubeletPodLookup {
-    source: PodLookupSource,
-    observed: Arc<Mutex<HashMap<String, Arc<v1::PodStatus>>>>,
-    frozen: Arc<Mutex<FrozenPodMap>>,
-}
-
-impl KubeletPodLookup {
-    /// Creates a lookup handle from a pod informer lister and a shared status cache.
-    #[must_use]
-    pub fn new(
-        lister: rk_informer::Lister<PodObj>,
-        observed: Arc<Mutex<HashMap<String, Arc<v1::PodStatus>>>>,
-    ) -> Self {
-        Self {
-            source: PodLookupSource::Informer(lister),
-            observed,
-            frozen: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Creates an in-memory lookup handle seeded with `pods` (for tests).
-    #[must_use]
-    pub fn from_pods(pods: Vec<v1::Pod>) -> Self {
-        let mut by_name = HashMap::with_capacity(pods.len());
-        let mut observed = HashMap::with_capacity(pods.len());
-        for pod in pods {
-            let key = (pod.metadata.namespace.clone(), pod.metadata.name.clone());
-            observed.insert(pod.metadata.uid.clone(), Arc::new(pod.status.clone()));
-            by_name.insert(key, Arc::new(crate::api::Typed(pod)));
-        }
-        Self {
-            source: PodLookupSource::Static(Arc::new(Mutex::new(by_name))),
-            observed: Arc::new(Mutex::new(observed)),
-            frozen: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Pins the currently observed `(Pod, PodStatus)` for `(namespace, name)` so later
-    /// [`Self::pod_and_status`] lookups continue seeing that stale revision even after
-    /// the informer advances (deterministic stale-informer test seam).
-    #[must_use]
-    pub fn freeze_pod(&self, namespace: &str, name: &str) -> bool {
-        let Some(current) = self.pod_and_status(namespace, name) else {
-            return false;
-        };
-        self.frozen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert((namespace.to_owned(), name.to_owned()), current);
-        true
-    }
-
-    /// Releases all pinned stale pod views installed by [`Self::freeze_pod`].
-    pub fn clear_frozen(&self) {
-        self.frozen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-    }
-
-    /// Returns the kubelet's current Pod for `(namespace, name)` and its latest cached
-    /// `PodStatus` (falling back to `pod.status` when not yet cached, matching upstream
-    /// `pkg/kubelet/kubelet_pods.go:1633-1659`).
-    #[must_use]
-    pub fn pod_and_status(
-        &self,
-        namespace: &str,
-        name: &str,
-    ) -> Option<(Arc<PodObj>, v1::PodStatus)> {
-        if let Some(pinned) = self
-            .frozen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(namespace.to_owned(), name.to_owned()))
-            .cloned()
-        {
-            return Some(pinned);
-        }
-        let pod = match &self.source {
-            PodLookupSource::Informer(lister) => lister.get(namespace, name)?,
-            PodLookupSource::Static(map) => map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&(namespace.to_owned(), name.to_owned()))
-                .cloned()?,
-        };
-        let status = self
-            .observed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&pod.metadata.uid)
-            .map_or_else(|| pod.0.status.clone(), |s| (**s).clone());
-        Some((pod, status))
-    }
-
-    /// Every Pod the kubelet currently sees as shared `Arc`s paired with its
-    /// latest cached `Arc<v1::PodStatus>` (if observed), avoiding deep clones
-    /// of the full `v1::Pod` spec.
-    #[must_use]
-    pub fn pods_with_status(&self) -> Vec<(Arc<PodObj>, Option<Arc<v1::PodStatus>>)> {
-        let objs: Vec<Arc<PodObj>> = match &self.source {
-            PodLookupSource::Informer(lister) => lister.list_all(),
-            PodLookupSource::Static(map) => map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .values()
-                .cloned()
-                .collect(),
-        };
-        let observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
-        objs.into_iter()
-            .map(|obj| {
-                let st = observed.get(&obj.metadata.uid).cloned();
-                (obj, st)
-            })
-            .collect()
-    }
-
-    /// Every Pod the kubelet currently sees, each carrying its latest cached
-    /// `PodStatus` (falling back to `pod.status`, like [`Self::pod_and_status`];
-    /// pinned stale revisions are a log-resolution seam and are ignored here).
-    /// Backs the kubelet endpoint's `/metrics/resource` pod inventory.
-    #[must_use]
-    pub fn pods(&self) -> Vec<v1::Pod> {
-        let objs: Vec<Arc<PodObj>> = match &self.source {
-            PodLookupSource::Informer(lister) => lister.list_all(),
-            PodLookupSource::Static(map) => map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .values()
-                .cloned()
-                .collect(),
-        };
-        let observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
-        objs.into_iter()
-            .map(|obj| {
-                let mut pod = obj.0.clone();
-                if let Some(status) = observed.get(&pod.metadata.uid) {
-                    pod.status = (**status).clone();
-                }
-                pod
-            })
-            .collect()
-    }
-}
+pub use crate::pod_lookup::KubeletPodLookup;
 
 #[derive(Clone, Debug)]
 struct StatusBase {
@@ -2378,6 +2221,9 @@ pub struct StatusManager<C> {
     /// Lock order: `local` -> `foreign` -> `observed`; `last` is always locked
     /// independently so no lock inversion or deadlock is possible.
     foreign: Mutex<HashMap<String, ForeignSnapshot>>,
+    /// Trusted `static_uid <-> mirror_uid` registry so static pod statuses
+    /// project onto their current mirror pod UID with UID CAS guards intact.
+    mirrors: Arc<crate::mirror_pod::MirrorUidMap>,
 }
 
 impl<C: RkClient> StatusManager<C> {
@@ -2396,7 +2242,36 @@ impl<C: RkClient> StatusManager<C> {
             deliver: tokio::sync::Mutex::new(()),
             clock: StatusClock(Arc::new(crate::clock::SystemClock)),
             foreign: Mutex::new(HashMap::new()),
+            mirrors: Arc::new(crate::mirror_pod::MirrorUidMap::new()),
         }
+    }
+
+    /// Attaches the kubelet's trusted `static_uid <-> mirror_uid` registry.
+    #[must_use]
+    pub fn with_mirrors(mut self, mirrors: Arc<crate::mirror_pod::MirrorUidMap>) -> Self {
+        self.mirrors = mirrors;
+        self
+    }
+
+    /// Clears cached delivery state for `static_uid` after its mirror pod was
+    /// created or recreated, triggering immediate status re-delivery onto the
+    /// new mirror UID.
+    pub(crate) fn rebind_static_mirror(&self, static_uid: &str) {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(static_uid);
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = local.get_mut(static_uid) {
+            e.gone = false;
+            e.reconcile = true;
+            e.failures = 0;
+            e.retry_at = None;
+            e.checked_rv.clear();
+            e.written_rv.clear();
+        }
+        drop(local);
+        self.publish_wake.notify_one();
     }
 
     /// Uses `clock` for the condition transitions this manager sets itself
@@ -2691,7 +2566,8 @@ impl<C: RkClient> StatusManager<C> {
     ///   `resourceVersion`), a strictly older object, or one already checked
     ///   is never drift.
     pub fn observe_api(&self, pod: &v1::Pod) {
-        let uid = pod.metadata.uid.as_str();
+        let uid_cow = self.mirrors.runtime_uid_for_api(&pod.metadata.uid);
+        let uid = uid_cow.as_ref();
         let rv = pod.metadata.resource_version.as_str();
         let now = to_time(self.clock.0.now());
         let last = self
@@ -2989,6 +2865,9 @@ impl<C: RkClient> StatusManager<C> {
         let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(e) = local.get_mut(uid) {
             match &out {
+                Ok(StatusWrite::Gone) if self.mirrors.is_static_uid(uid) => {
+                    e.retry_at = Some(tokio::time::Instant::now() + PUBLISH_RETRY_INITIAL);
+                }
                 Ok(StatusWrite::Gone) => e.gone = true,
                 Ok(_) => {
                     let converged = last.as_ref().is_some_and(|l| {
@@ -3157,7 +3036,11 @@ impl<C: RkClient> StatusManager<C> {
     /// `self.last` if the watch has not delivered our own previous write yet).
     /// Returns `Ok(None)` on cache miss; `Err(())` when the lister already
     /// holds a different UID (this pod UID is gone).
-    fn cached_base(&self, pod: &v1::Pod) -> std::result::Result<Option<StatusBase>, ()> {
+    fn cached_base(
+        &self,
+        pod: &v1::Pod,
+        api_uid: &str,
+    ) -> std::result::Result<Option<StatusBase>, ()> {
         let Some(cached) = self
             .lister
             .as_ref()
@@ -3165,7 +3048,7 @@ impl<C: RkClient> StatusManager<C> {
         else {
             return Ok(None);
         };
-        if cached.0.metadata.uid != pod.metadata.uid {
+        if cached.0.metadata.uid != api_uid {
             return Err(());
         }
         let newer_last = {
@@ -3245,9 +3128,14 @@ impl<C: RkClient> StatusManager<C> {
             .await
     }
 
-    async fn delivery_base(&self, pod: &v1::Pod, use_lister: bool) -> Result<Option<StatusBase>> {
+    async fn delivery_base(
+        &self,
+        pod: &v1::Pod,
+        api_uid: &str,
+        use_lister: bool,
+    ) -> Result<Option<StatusBase>> {
         if use_lister {
-            match self.cached_base(pod) {
+            match self.cached_base(pod, api_uid) {
                 Ok(Some(base)) => return Ok(Some(base)),
                 Err(()) => return Ok(None),
                 Ok(None) => {}
@@ -3259,7 +3147,7 @@ impl<C: RkClient> StatusManager<C> {
         else {
             return Ok(None);
         };
-        if fresh.metadata.uid != pod.metadata.uid {
+        if fresh.metadata.uid != api_uid {
             return Ok(None);
         }
         Ok(Some(StatusBase {
@@ -3292,6 +3180,9 @@ impl<C: RkClient> StatusManager<C> {
         owns_disruption_target: bool,
     ) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
+        let (Some(api_uid), _) = self.mirrors.resolve_status_target(uid) else {
+            return Ok(StatusWrite::Gone);
+        };
         let shared_arc = self.observe_shared(uid, status, shared);
         // Compare in place: never clone the last written status just to read it.
         if self
@@ -3315,7 +3206,7 @@ impl<C: RkClient> StatusManager<C> {
                 rv: base_rv,
                 status: base_status,
                 gates,
-            }) = Box::pin(self.delivery_base(pod, use_lister)).await?
+            }) = Box::pin(self.delivery_base(pod, &api_uid, use_lister)).await?
             else {
                 return Ok(StatusWrite::Gone);
             };
@@ -3344,7 +3235,7 @@ impl<C: RkClient> StatusManager<C> {
                 self.store(uid, base_rv, stored);
                 return Ok(StatusWrite::Unchanged);
             }
-            let patch = build_pod_status_patch(uid, &base_rv, &base_status, &next)?;
+            let patch = build_pod_status_patch(&api_uid, &base_rv, &base_status, &next)?;
             match Box::pin(self.client.patch_status::<PodObj>(
                 &self.ctx,
                 NamespaceScope::namespaced(&pod.metadata.namespace),

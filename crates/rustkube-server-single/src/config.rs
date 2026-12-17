@@ -454,6 +454,9 @@ pub struct ServerConfig {
     pub runtime: RuntimeMode,
     /// Optional CRI pod-log root override (`--log-root`; default `<data-dir>/logs`).
     pub log_root: Option<PathBuf>,
+    /// Optional static pod manifest directory or file (`--pod-manifest-path`;
+    /// disabled by default).
+    pub pod_manifest_path: Option<PathBuf>,
     /// Optional audit log file (in addition to the in-memory ring, if any).
     /// Writes RustKube's native JSON-lines audit schema
     /// (`AuditRecord::to_json_line`), not Kubernetes `audit.k8s.io/v1` `Event`.
@@ -1126,6 +1129,7 @@ impl ServerConfig {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
             },
             log_root: None,
+            pod_manifest_path: None,
             audit_log_path: None,
             audit_capacity: 16_384,
             audit_ring: false,
@@ -1514,6 +1518,13 @@ impl ServerConfig {
         if let Some(log_root) = &self.log_root {
             rk_kubelet::log_layout::LogLayout::validate_pod_logs_dir(log_root)
                 .map_err(|e| err_config(e.detail().to_owned()))?;
+        }
+        if let Some(manifest_path) = &self.pod_manifest_path {
+            if manifest_path.as_os_str().is_empty()
+                || manifest_path.to_string_lossy().contains('\0')
+            {
+                return Err(err_config("--pod-manifest-path must be a non-empty path"));
+            }
         }
         if self.disable_agent && self.managed_runtime.is_some() {
             return Err(err_config(

@@ -208,6 +208,10 @@ pub struct KubeletConfig {
     /// without an explicit pod/container `seccompProfile` default to
     /// `RuntimeDefault` instead of `Unconfined`.
     pub seccomp_default: bool,
+    /// Optional static pod manifest directory or file (`--pod-manifest-path` /
+    /// `KubeletConfiguration.staticPodPath`). `None` disables static pod
+    /// ingestion (and omits `staticPodPath` from `/configz`).
+    pub static_pod_path: Option<PathBuf>,
 }
 
 impl KubeletConfig {
@@ -261,6 +265,7 @@ impl KubeletConfig {
             allowed_unsafe_sysctls: Vec::new(),
             apparmor_enabled: None,
             seccomp_default: false,
+            static_pod_path: None,
         }
     }
 

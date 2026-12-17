@@ -623,6 +623,13 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) runtime_class_cache: RuntimeClassCache,
     /// `true` once event-driven PLEG (`PodRuntime::take_events`) is active.
     pub(crate) pleg_active: AtomicBool,
+    /// Trusted `static_uid <-> mirror_uid` registry shared across status
+    /// projection, pod lookup, and the static pod controller.
+    pub(crate) mirrors: Arc<crate::mirror_pod::MirrorUidMap>,
+    /// Mirror pod API informer events channel (set when `--pod-manifest-path`
+    /// is configured).
+    pub(crate) mirror_events:
+        Mutex<Option<tokio::sync::mpsc::Sender<crate::static_pods::MirrorInformerEvent>>>,
 }
 
 impl<E: KubeletEnv> Shared<E> {

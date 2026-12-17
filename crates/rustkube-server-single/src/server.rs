@@ -5230,6 +5230,7 @@ fn build_kubelet_config(
     kcfg.healthz_port = healthz_port;
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.set_log_layout(&config.log_layout());
+    kcfg.static_pod_path.clone_from(&config.pod_manifest_path);
     if config.local_csi {
         kcfg.labels.insert(
             rk_csi_local::TOPOLOGY_KEY.to_owned(),
