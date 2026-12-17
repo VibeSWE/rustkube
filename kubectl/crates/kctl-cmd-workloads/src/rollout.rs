@@ -603,9 +603,7 @@ async fn undo_rollout(
         .unwrap_or(0);
     let target = args.to_revision.unwrap_or(current - 1);
     if target == current && args.to_revision.is_some() {
-        return Err(usage_error(format!(
-            "already at revision {current}; use --to-revision to choose another revision"
-        )));
+        return Ok(());
     }
     let Some(entry) = entries.iter().find(|entry| entry.revision == target) else {
         return Err(usage_error(format!(

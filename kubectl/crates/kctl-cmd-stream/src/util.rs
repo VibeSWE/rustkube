@@ -3,34 +3,13 @@
 use std::fmt::Write as _;
 
 use kctl_client::{GetOptions, Gvr, KubeClient, ListOptions};
-use kctl_cmd_core::{CmdError, CommandContext, WaitCondition};
+use kctl_cmd_core::{CmdError, CommandContext};
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_wire::MIME_JSON;
 
 /// Builds a [`CmdError`] carrying a descriptive usage message.
-///
-/// `CmdError`'s constructor is crate-private in `kctl-cmd-core`, so the message
-/// is surfaced through the public wait-condition parser, which echoes the
-/// supplied text verbatim inside its diagnostic.
 pub(crate) fn cmd_error(detail: impl AsRef<str>) -> CmdError {
-    let text = detail.as_ref();
-    let needs_prefix =
-        text == "delete" || text.starts_with("condition=") || text.starts_with("jsonpath=");
-    let raw = if needs_prefix {
-        format!("\u{1}{text}")
-    } else {
-        text.to_owned()
-    };
-    if let Err(error) = WaitCondition::parse(&raw) {
-        return error;
-    }
-    let mut fallback = format!("\u{1}{text}");
-    loop {
-        if let Err(error) = WaitCondition::parse(&fallback) {
-            return error;
-        }
-        fallback.push('\u{1}');
-    }
+    CmdError::usage(detail.as_ref())
 }
 
 /// Writes raw bytes to a synchronous output sink, mapping I/O failures.

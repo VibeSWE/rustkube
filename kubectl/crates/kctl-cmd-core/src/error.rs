@@ -94,6 +94,12 @@ pub struct CmdError(Box<CmdErrorInner>);
 const _: () = assert!(core::mem::size_of::<CmdError>() <= 24);
 
 impl CmdError {
+    /// Constructs a [`CmdErrorKind::Usage`] error with a human-readable detail message.
+    #[must_use]
+    pub fn usage(detail: impl Into<String>) -> Self {
+        err_cold(CmdErrorKind::Usage, detail)
+    }
+
     /// Returns the broad error category.
     #[must_use]
     pub fn kind(&self) -> CmdErrorKind {

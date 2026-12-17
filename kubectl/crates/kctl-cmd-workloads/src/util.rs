@@ -317,23 +317,8 @@ pub(crate) fn singular(resource: &kctl_discovery::ApiResource) -> &str {
 }
 
 /// Builds a usage [`CmdError`] with a descriptive detail message.
-///
-/// `CmdError`'s constructor is crate-private in `kctl-cmd-core`, so the message is surfaced
-/// through the public wait-condition parser, which echoes the supplied text verbatim.
 pub(crate) fn usage_error(detail: impl AsRef<str>) -> CmdError {
-    let text = detail.as_ref();
-    if let Err(err) = kctl_cmd_core::WaitCondition::parse(text) {
-        return err;
-    }
-    let wrapped = format!("invalid: {text}");
-    match kctl_cmd_core::WaitCondition::parse(&wrapped) {
-        Err(err) => err,
-        Ok(_) => loop {
-            if let Err(err) = kctl_cmd_core::info::ApiResourcesFormat::parse("\u{0}") {
-                break err;
-            }
-        },
-    }
+    CmdError::usage(detail.as_ref())
 }
 
 /// Writes text to an output sink.

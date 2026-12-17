@@ -455,7 +455,23 @@ pub async fn run_set(
                 return Err(usage_error("set subject requires at least one subject"));
             }
             let default_ns = ctx.effective_namespace(args.namespace.as_deref());
-            let mut parsed = Vec::new();
+            let mut merged = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            if args.dry_run != DryRunMode::Client {
+                let live = get_json(client, &gvr, namespace.as_deref(), &args.name).await?;
+                if let Some(existing_node) = live.get_field(live.root(), "subjects") {
+                    for item in array_nodes(&live, existing_node) {
+                        let key = (
+                            field_str(&live, item, "kind").unwrap_or("").to_owned(),
+                            field_str(&live, item, "name").unwrap_or("").to_owned(),
+                            field_str(&live, item, "namespace").unwrap_or("").to_owned(),
+                        );
+                        if seen.insert(key) {
+                            merged.push(node_j(&live, item));
+                        }
+                    }
+                }
+            }
             for raw in subjects {
                 let item = raw.trim();
                 let Some((kind, rest)) = item.split_once('=') else {
@@ -464,38 +480,56 @@ pub async fn run_set(
                     )));
                 };
                 let kind_lower = kind.trim().to_ascii_lowercase();
-                match kind_lower.as_str() {
-                    "user" => parsed.push(J::obj(vec![
-                        ("kind", J::s("User")),
-                        ("apiGroup", J::s("rbac.authorization.k8s.io")),
-                        ("name", J::s(rest.trim())),
-                    ])),
-                    "group" => parsed.push(J::obj(vec![
-                        ("kind", J::s("Group")),
-                        ("apiGroup", J::s("rbac.authorization.k8s.io")),
-                        ("name", J::s(rest.trim())),
-                    ])),
+                let (key, entry) = match kind_lower.as_str() {
+                    "user" => {
+                        let name = rest.trim();
+                        (
+                            ("User".to_owned(), name.to_owned(), String::new()),
+                            J::obj(vec![
+                                ("kind", J::s("User")),
+                                ("apiGroup", J::s("rbac.authorization.k8s.io")),
+                                ("name", J::s(name)),
+                            ]),
+                        )
+                    }
+                    "group" => {
+                        let name = rest.trim();
+                        (
+                            ("Group".to_owned(), name.to_owned(), String::new()),
+                            J::obj(vec![
+                                ("kind", J::s("Group")),
+                                ("apiGroup", J::s("rbac.authorization.k8s.io")),
+                                ("name", J::s(name)),
+                            ]),
+                        )
+                    }
                     "serviceaccount" => {
                         let (ns, name) = match rest.split_once(':') {
                             Some((ns, name)) => (ns.trim().to_owned(), name.trim().to_owned()),
                             None => (default_ns.clone(), rest.trim().to_owned()),
                         };
-                        parsed.push(J::obj(vec![
-                            ("kind", J::s("ServiceAccount")),
-                            ("name", J::s(name)),
-                            ("namespace", J::s(ns)),
-                        ]));
+                        (
+                            ("ServiceAccount".to_owned(), name.clone(), ns.clone()),
+                            J::obj(vec![
+                                ("kind", J::s("ServiceAccount")),
+                                ("name", J::s(name)),
+                                ("namespace", J::s(ns)),
+                            ]),
+                        )
                     }
                     other => {
                         return Err(usage_error(format!(
                             "unknown subject kind `{other}`; expected user, group, or serviceaccount"
                         )));
                     }
+                };
+                if seen.insert(key) {
+                    merged.push(entry);
                 }
             }
             patch_type = PatchType::Merge;
             verb = "subject updated";
-            j_doc(&J::obj(vec![("subjects", J::arr(parsed))]))?
+            j_doc(&J::obj(vec![("subjects", J::arr(merged))]))?
         }
     };
     if args.dry_run != DryRunMode::Client {

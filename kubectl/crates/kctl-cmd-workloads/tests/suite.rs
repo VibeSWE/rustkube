@@ -3587,6 +3587,7 @@ async fn set_subject_dry_run_client_and_server() {
     );
     let subjects = jnode(&rb, &["subjects"]).unwrap();
     let items = rb.array(subjects).unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(jstr_pod(&rb, items[0], "name"), Some("bob"));
+    assert_eq!(items.len(), 2);
+    assert_eq!(jstr_pod(&rb, items[0], "name"), Some("alice"));
+    assert_eq!(jstr_pod(&rb, items[1], "name"), Some("bob"));
 }
