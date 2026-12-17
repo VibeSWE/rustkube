@@ -1,10 +1,11 @@
 //! `kctl apply` command with Day-1 native `apply -k`, server-side apply, and three-way merge.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use kctl_client::{
-    ApplyBatchOptions, BatchObject, CreateOptions, DEFAULT_BATCH_CONCURRENCY, GetOptions,
-    KubeClient, PatchOptions, PatchType, batch_wave_for_gvr,
+    ApplyBatchOptions, BatchObject, CreateOptions, DEFAULT_BATCH_CONCURRENCY, DeleteOptions,
+    GetOptions, KubeClient, ListOptions, PatchOptions, PatchType, batch_wave_for_gvr,
 };
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
@@ -16,13 +17,33 @@ use kctl_patch::{
 use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
-use crate::error::CmdError;
+use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, collect_source_docs, doc_annotation, doc_api_version, doc_kind, doc_namespace,
-    doc_to_json_bytes, doc_to_json_string, empty_object_doc, is_empty_object, namespace_for,
-    require_doc_name, resolve_doc_resource, set_annotation, set_metadata_string, singular_name,
-    split_api_version, write_status_line,
+    DryRunMode, collect_source_docs, doc_annotation, doc_api_version, doc_kind, doc_name,
+    doc_namespace, doc_to_json_bytes, doc_to_json_string, empty_object_doc, is_crd_resource,
+    is_empty_object, namespace_for, require_doc_name, resolve_doc_resource_async, set_annotation,
+    set_metadata_string, singular_name, split_api_version, write_status_line,
 };
+
+const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
+    ("", "v1", "ConfigMap"),
+    ("", "v1", "Endpoints"),
+    ("", "v1", "Namespace"),
+    ("", "v1", "PersistentVolumeClaim"),
+    ("", "v1", "PersistentVolume"),
+    ("", "v1", "Pod"),
+    ("", "v1", "ReplicationController"),
+    ("", "v1", "Secret"),
+    ("", "v1", "Service"),
+    ("", "v1", "ServiceAccount"),
+    ("apps", "v1", "DaemonSet"),
+    ("apps", "v1", "Deployment"),
+    ("apps", "v1", "ReplicaSet"),
+    ("apps", "v1", "StatefulSet"),
+    ("networking.k8s.io", "v1", "Ingress"),
+    ("batch", "v1", "Job"),
+    ("batch", "v1", "CronJob"),
+];
 
 /// Arguments for the `apply` command.
 #[derive(Clone, Debug, Default)]
@@ -43,6 +64,14 @@ pub struct ApplyArgs {
     pub force_conflicts: bool,
     /// Explicit field manager name.
     pub field_manager: Option<String>,
+    /// Prune objects with the last-applied annotation that are not present in the applied input.
+    pub prune: bool,
+    /// Label selector restricting pruned objects.
+    pub selector: Option<String>,
+    /// Restrict pruned resources to this explicit allowlist of `group/version/kind` entries.
+    pub prune_allowlist: Vec<String>,
+    /// Allow pruning every resource of the allowlisted kinds when no selector is supplied.
+    pub all: bool,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
 }
@@ -100,14 +129,14 @@ impl SmpResolver for RegistryResolver<'_> {
     }
 }
 
-fn prepare_docs(
+async fn prepare_docs(
     ctx: &CommandContext,
     docs: Vec<DynDoc>,
     namespace_override: Option<&str>,
 ) -> Result<Vec<Prepared>, CmdError> {
     let mut prepared = Vec::with_capacity(docs.len());
     for doc in docs {
-        let resource = resolve_doc_resource(ctx, &doc)?;
+        let resource = resolve_doc_resource_async(ctx, &doc).await?;
         let name = require_doc_name(&doc)?;
         let namespace = namespace_for(
             &resource,
@@ -143,18 +172,39 @@ pub async fn run_apply(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    let selector = args
+        .selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if args.prune && selector.is_none() && !args.all {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "--prune requires --selector or --all",
+        ));
+    }
     let docs = collect_source_docs(
         args.filename.as_deref(),
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
     )?;
-    let prepared = prepare_docs(ctx, docs, args.namespace.as_deref())?;
+    let mut prepared = prepare_docs(ctx, docs, args.namespace.as_deref()).await?;
+    prepared.sort_by_key(|item| batch_wave_for_gvr(&item.resource.gvr()));
     if args.server_side {
-        run_server_side_apply(client, &prepared, args, out).await
+        run_server_side_apply(client, &prepared, args, out).await?;
     } else {
-        run_client_side_apply(ctx, client, prepared, args, out).await
+        run_client_side_apply(ctx, client, &prepared, args, out).await?;
     }
+    if args.dry_run != DryRunMode::Client
+        && prepared.iter().any(|item| is_crd_resource(&item.resource))
+    {
+        ctx.invalidate_discovery_cache();
+    }
+    if args.prune {
+        prune_applied(ctx, client, &prepared, selector, args, out).await?;
+    }
+    Ok(())
 }
 
 async fn run_server_side_apply(
@@ -208,17 +258,16 @@ async fn run_server_side_apply(
 async fn run_client_side_apply(
     ctx: &CommandContext,
     client: &KubeClient,
-    mut prepared: Vec<Prepared>,
+    prepared: &[Prepared],
     args: &ApplyArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    prepared.sort_by_key(|item| batch_wave_for_gvr(&item.resource.gvr()));
     let suffix = args.dry_run.status_suffix();
     let field_manager = args
         .field_manager
         .clone()
         .unwrap_or_else(|| "kubectl-client-side-apply".to_owned());
-    for item in &prepared {
+    for item in prepared {
         let gvr = item.resource.gvr();
         let desired_json = doc_to_json_string(&item.desired)?;
         let get_opts = GetOptions {
@@ -299,6 +348,176 @@ async fn run_client_side_apply(
             item.name
         );
         write_status_line(out, &line)?;
+    }
+    Ok(())
+}
+
+fn parse_prune_allowlist_entry(raw: &str) -> Result<(String, String, String), CmdError> {
+    let trimmed = raw.trim();
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    let (group, version, kind) = match parts.as_slice() {
+        [version, kind] => (String::new(), (*version).trim(), (*kind).trim()),
+        [group, version, kind] => {
+            let group = (*group).trim();
+            let normalized = if group == "core" { "" } else { group };
+            (normalized.to_owned(), (*version).trim(), (*kind).trim())
+        }
+        _ => {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid prune allowlist entry `{raw}`; expected group/version/kind"),
+            ));
+        }
+    };
+    if version.is_empty() || kind.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("invalid prune allowlist entry `{raw}`; expected group/version/kind"),
+        ));
+    }
+    Ok((group, version.to_owned(), kind.to_owned()))
+}
+
+async fn prune_targets(
+    ctx: &CommandContext,
+    args: &ApplyArgs,
+) -> Result<Vec<ApiResource>, CmdError> {
+    let explicit_values: Vec<String> = args
+        .prune_allowlist
+        .iter()
+        .flat_map(|entry| entry.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let explicit = !explicit_values.is_empty();
+    let targets: Vec<(String, String, String)> = if explicit {
+        let mut parsed = Vec::with_capacity(explicit_values.len());
+        for raw in &explicit_values {
+            parsed.push(parse_prune_allowlist_entry(raw)?);
+        }
+        parsed
+    } else {
+        DEFAULT_PRUNE_TARGETS
+            .iter()
+            .map(|(group, version, kind)| {
+                (
+                    (*group).to_owned(),
+                    (*version).to_owned(),
+                    (*kind).to_owned(),
+                )
+            })
+            .collect()
+    };
+    let mut resources = Vec::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for (group, version, kind) in targets {
+        let resource = match ctx.resolve_gvk(&group, &version, &kind).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                if explicit {
+                    return Err(error);
+                }
+                continue;
+            }
+        };
+        let key = (
+            resource.group.clone(),
+            resource.version.clone(),
+            resource.resource.clone(),
+        );
+        if seen.insert(key) {
+            resources.push(resource);
+        }
+    }
+    Ok(resources)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn prune_applied(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    prepared: &[Prepared],
+    selector: Option<&str>,
+    args: &ApplyArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let applied: BTreeSet<(String, String, Option<String>, String)> = prepared
+        .iter()
+        .map(|item| {
+            (
+                item.resource.group.clone(),
+                item.resource.kind.clone(),
+                item.namespace.clone(),
+                item.name.clone(),
+            )
+        })
+        .collect();
+    let touched_namespaces: BTreeSet<String> = prepared
+        .iter()
+        .filter_map(|item| item.namespace.clone())
+        .filter(|namespace| !namespace.is_empty())
+        .collect();
+    let list_selector = selector.map(str::to_owned);
+    let delete_dry_run = args.dry_run.api_value().map(str::to_owned);
+    let suffix = args.dry_run.status_suffix();
+    for resource in prune_targets(ctx, args).await? {
+        let scopes: Vec<Option<String>> = if resource.is_namespaced() {
+            touched_namespaces.iter().cloned().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        for namespace in scopes {
+            let list_options = ListOptions {
+                label_selector: list_selector.clone(),
+                ..ListOptions::default()
+            };
+            let docs = match client
+                .list_all_pages(&resource.gvr(), namespace.as_deref(), &list_options)
+                .await
+            {
+                Ok(docs) => docs,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        kctl_client::ClientErrorKind::NotFound
+                            | kctl_client::ClientErrorKind::MethodNotAllowed
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(CmdError::from(error)),
+            };
+            for doc in docs {
+                if doc_annotation(&doc, LAST_APPLIED_ANNOTATION).is_none() {
+                    continue;
+                }
+                let Some(name) = doc_name(&doc) else {
+                    continue;
+                };
+                let key = (
+                    resource.group.clone(),
+                    resource.kind.clone(),
+                    namespace.clone(),
+                    name.to_owned(),
+                );
+                if applied.contains(&key) {
+                    continue;
+                }
+                if args.dry_run != DryRunMode::Client {
+                    let delete_options = DeleteOptions {
+                        dry_run: delete_dry_run.clone(),
+                        accept: Some(MIME_JSON.to_owned()),
+                        ..DeleteOptions::default()
+                    };
+                    client
+                        .delete(&resource.gvr(), namespace.as_deref(), name, &delete_options)
+                        .await?;
+                }
+                let line = format!("{}/{} pruned{suffix}", singular_name(&resource), name);
+                write_status_line(out, &line)?;
+            }
+        }
     }
     Ok(())
 }

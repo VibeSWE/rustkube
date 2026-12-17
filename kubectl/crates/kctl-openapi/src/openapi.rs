@@ -10,7 +10,7 @@ use crate::schema::{FieldDescriptor, NameRefSpec, PatchStrategy, SchemaNode};
 /// Magic header of the compact binary schema cache.
 pub const CACHE_MAGIC: &[u8; 4] = b"KOPN";
 /// Current binary schema cache format version.
-pub const CACHE_VERSION: u8 = 1;
+pub const CACHE_VERSION: u8 = 2;
 
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_CACHE_NODES: usize = 1_000_000;
@@ -43,7 +43,9 @@ fn infer_field_type(doc: &DynDoc, node: NodeId) -> String {
         "object".to_owned()
     } else if doc.get_field(node, "items").is_some() {
         "array".to_owned()
-    } else if doc.get_field(node, "$ref").is_some() {
+    } else if doc.get_field(node, "$ref").is_some()
+        || doc.get_field(node, "additionalProperties").is_some()
+    {
         "object".to_owned()
     } else {
         String::new()
@@ -113,6 +115,17 @@ fn parse_schema_node(
             schema.item = Some(Box::new(parse_schema_node(
                 doc,
                 items_id,
+                "",
+                false,
+                depth + 1,
+            )?));
+        }
+    }
+    if let Some(additional_id) = doc.get_field(node, "additionalProperties") {
+        if doc.object(additional_id).is_some() {
+            schema.additional_properties = Some(Box::new(parse_schema_node(
+                doc,
+                additional_id,
                 "",
                 false,
                 depth + 1,
@@ -189,6 +202,7 @@ impl SchemaRegistry {
             ));
         };
         let mut parsed: Vec<(Gvk, SchemaNode)> = Vec::new();
+        let mut parsed_schemas: Vec<(String, SchemaNode)> = Vec::new();
         for entry in schema_entries {
             let schema_name = doc.entry_key(entry);
             let schema_id = entry.val;
@@ -196,9 +210,6 @@ impl SchemaRegistry {
                 continue;
             }
             let gvks = extract_gvks(&doc, schema_id)?;
-            if gvks.is_empty() {
-                continue;
-            }
             let root_node = parse_schema_node(&doc, schema_id, schema_name, false, 0)?;
             for gvk in gvks {
                 let mut cloned = root_node.clone();
@@ -208,10 +219,14 @@ impl SchemaRegistry {
                 }
                 parsed.push((gvk, cloned));
             }
+            parsed_schemas.push((schema_name.to_owned(), root_node));
         }
         let count = parsed.len();
         for (gvk, root) in parsed {
             self.insert_schema(gvk, root);
+        }
+        for (name, root) in parsed_schemas {
+            self.schemas.insert(name, root);
         }
         Ok(count)
     }
@@ -231,6 +246,11 @@ impl SchemaRegistry {
             encode_gvk(out, &entry.gvk);
             write_str(out, &entry.spec.field_path);
             encode_gvk(out, &entry.spec.target);
+        }
+        write_varint(out, u64::try_from(self.schemas.len()).unwrap_or(u64::MAX));
+        for (name, root) in &self.schemas {
+            write_str(out, name);
+            encode_node(out, root);
         }
     }
 
@@ -274,6 +294,14 @@ impl SchemaRegistry {
                 spec: NameRefSpec { field_path, target },
             });
         }
+        let schema_count = reader.read_len()?;
+        let mut schemas = std::collections::BTreeMap::new();
+        for _ in 0..schema_count {
+            let name = reader.read_string()?;
+            let mut node_count = 0usize;
+            let root = decode_node(&mut reader, 0, &mut node_count)?;
+            schemas.insert(name, root);
+        }
         if !reader.is_empty() {
             return Err(err_cold(
                 OpenApiErrorKind::InvalidCache,
@@ -286,7 +314,11 @@ impl SchemaRegistry {
                 .cmp(&right.gvk)
                 .then_with(|| left.spec.field_path.cmp(&right.spec.field_path))
         });
-        Ok(Self { entries, name_refs })
+        Ok(Self {
+            entries,
+            name_refs,
+            schemas,
+        })
     }
 }
 
@@ -314,6 +346,9 @@ fn encode_node(out: &mut ScratchBuf, node: &SchemaNode) {
     if node.item.is_some() {
         flags |= 32;
     }
+    if node.additional_properties.is_some() {
+        flags |= 64;
+    }
     out.push_byte(flags);
     write_str(out, &descriptor.name);
     write_str(out, &descriptor.field_type);
@@ -326,6 +361,9 @@ fn encode_node(out: &mut ScratchBuf, node: &SchemaNode) {
     }
     if let Some(item) = node.item.as_deref() {
         encode_node(out, item);
+    }
+    if let Some(additional) = node.additional_properties.as_deref() {
+        encode_node(out, additional);
     }
     write_varint(out, u64::try_from(node.fields.len()).unwrap_or(u64::MAX));
     for child in &node.fields {
@@ -388,6 +426,9 @@ fn decode_node(
     });
     if flags & 32 != 0 {
         node.item = Some(Box::new(decode_node(reader, depth + 1, node_count)?));
+    }
+    if flags & 64 != 0 {
+        node.additional_properties = Some(Box::new(decode_node(reader, depth + 1, node_count)?));
     }
     let field_count = reader.read_len()?;
     let mut fields = Vec::with_capacity(field_count.min(1024));

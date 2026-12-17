@@ -1,14 +1,31 @@
 //! `kctl logs` command: pod, workload, multi-pod selector, and follow streaming.
 
+use std::sync::Arc;
+
 use http::Method;
 use kctl_client::{KubeClient, encode_query, join_path_query, percent_encode_path_segment};
 use kctl_cmd_core::{CmdError, CommandContext};
 use kctl_dyndoc::DynDoc;
+use tokio::sync::{Semaphore, mpsc};
 
-use crate::util::{cmd_error, get_json, parse_since_seconds, path_node, resolve_pods, write_bytes};
+use crate::util::{
+    cmd_error, get_json, parse_since_seconds, path_node, resolve_pods, write_bytes, write_text,
+};
 use crate::ws_transport::{RawHttpRequest, collect_body_limited, send_raw_http};
 
 const MAX_LOG_ERROR_BODY: usize = 64 * 1024;
+const DEFAULT_FOLLOW_LOG_REQUESTS: usize = 5;
+const DEFAULT_LOG_REQUESTS: usize = 20;
+const LOG_EVENT_CHANNEL_CAPACITY: usize = 64;
+
+enum LogEvent {
+    Data(Vec<u8>),
+    Finished {
+        pod: String,
+        container: String,
+        error: Option<String>,
+    },
+}
 
 /// Arguments for the `logs` command.
 #[derive(Clone, Debug, Default)]
@@ -39,6 +56,10 @@ pub struct LogsArgs {
     pub selector: Option<String>,
     /// Maximum bytes returned per log stream (`--limit-bytes`).
     pub limit_bytes: Option<u64>,
+    /// Log errors for failing pods/containers and continue (`--ignore-errors`).
+    pub ignore_errors: bool,
+    /// Maximum concurrent follow/fetch requests (`--max-log-requests`).
+    pub max_log_requests: Option<usize>,
 }
 
 /// Executes `kctl logs` and writes log output to `out`.
@@ -70,10 +91,88 @@ pub async fn run_logs(
     if let Some(since) = args.since.as_deref().filter(|value| !value.is_empty()) {
         since_seconds = Some(parse_since_seconds(since)?);
     }
+    let mut targets: Vec<(String, String)> = Vec::new();
     for pod in &pods {
-        let containers = resolve_containers(client, &namespace, pod, args).await?;
-        for container in &containers {
-            fetch_log_stream(client, &namespace, pod, container, args, since_seconds, out).await?;
+        match resolve_containers(client, &namespace, pod, args).await {
+            Ok(containers) => {
+                for container in containers {
+                    targets.push((pod.clone(), container));
+                }
+            }
+            Err(error) => {
+                if args.ignore_errors {
+                    write_log_error(out, pod, "", error.detail())?;
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let max_requests = args
+        .max_log_requests
+        .unwrap_or_else(|| {
+            if args.follow && args.selector.is_some() {
+                DEFAULT_FOLLOW_LOG_REQUESTS
+            } else {
+                DEFAULT_LOG_REQUESTS
+            }
+        })
+        .max(1);
+    let semaphore = Arc::new(Semaphore::new(max_requests));
+    let (sender, mut receiver) = mpsc::channel::<LogEvent>(LOG_EVENT_CHANNEL_CAPACITY);
+    for (pod, container) in targets {
+        let task_client = client.clone();
+        let task_namespace = namespace.clone();
+        let task_args = args.clone();
+        let task_sender = sender.clone();
+        let task_permit = Arc::clone(&semaphore);
+        let task_pod = pod;
+        let task_container = container;
+        tokio::spawn(async move {
+            let Ok(_permit) = task_permit.acquire_owned().await else {
+                return;
+            };
+            let result = fetch_log_stream(
+                &task_client,
+                &task_namespace,
+                &task_pod,
+                &task_container,
+                &task_args,
+                since_seconds,
+                &task_sender,
+            )
+            .await;
+            let error = result.err().map(|err| err.detail().to_owned());
+            drop(
+                task_sender
+                    .send(LogEvent::Finished {
+                        pod: task_pod,
+                        container: task_container,
+                        error,
+                    })
+                    .await,
+            );
+        });
+    }
+    drop(sender);
+    while let Some(event) = receiver.recv().await {
+        match event {
+            LogEvent::Data(bytes) => write_bytes(out, &bytes)?,
+            LogEvent::Finished {
+                pod,
+                container,
+                error: Some(message),
+            } => {
+                if args.ignore_errors {
+                    write_log_error(out, &pod, &container, &message)?;
+                } else {
+                    return Err(cmd_error(message));
+                }
+            }
+            LogEvent::Finished { error: None, .. } => {}
         }
     }
     Ok(())
@@ -151,7 +250,7 @@ async fn fetch_log_stream(
     container: &str,
     args: &LogsArgs,
     since_seconds: Option<u64>,
-    out: &mut impl std::io::Write,
+    sender: &mpsc::Sender<LogEvent>,
 ) -> Result<(), CmdError> {
     let path = format!(
         "/api/v1/namespaces/{}/pods/{}/log",
@@ -202,11 +301,78 @@ async fn fetch_log_stream(
             },
         )
         .await?;
-        stream_log_response(response, prefix.as_deref(), &mut at_line_start, out).await
+        let status = response.status();
+        if !status.is_success() {
+            let body = collect_body_limited(response.into_body(), MAX_LOG_ERROR_BODY).await?;
+            return Err(log_response_error(status, &body));
+        }
+        use http_body_util::BodyExt as _;
+        let mut body = response.into_body();
+        while let Some(frame) = body.frame().await {
+            let frame =
+                frame.map_err(|error| cmd_error(format!("log stream read failed: {error}")))?;
+            if let Ok(data) = frame.into_data() {
+                send_log_chunk(sender, &data, prefix.as_deref(), &mut at_line_start).await?;
+            }
+        }
+        Ok(())
     } else {
         let response = client.raw_get(&path_and_query, "text/plain", None).await?;
-        write_log_bytes(response.body(), prefix.as_deref(), &mut at_line_start, out)
+        send_log_chunk(
+            sender,
+            response.body(),
+            prefix.as_deref(),
+            &mut at_line_start,
+        )
+        .await
     }
+}
+
+async fn send_log_chunk(
+    sender: &mpsc::Sender<LogEvent>,
+    bytes: &[u8],
+    prefix: Option<&str>,
+    at_line_start: &mut bool,
+) -> Result<(), CmdError> {
+    let mut chunk = Vec::new();
+    write_log_bytes(bytes, prefix, at_line_start, &mut chunk)?;
+    if !chunk.is_empty() {
+        sender
+            .send(LogEvent::Data(chunk))
+            .await
+            .map_err(|_error| cmd_error("log output stream closed"))?;
+    }
+    Ok(())
+}
+
+fn log_response_error(status: http::StatusCode, body: &[u8]) -> CmdError {
+    let detail = kctl_wire::Status::from_json(body)
+        .ok()
+        .map(|parsed| parsed.message)
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "log request failed with HTTP {}: {}",
+                status.as_u16(),
+                String::from_utf8_lossy(body)
+            )
+        });
+    cmd_error(detail)
+}
+
+fn write_log_error(
+    out: &mut impl std::io::Write,
+    pod: &str,
+    container: &str,
+    message: &str,
+) -> Result<(), CmdError> {
+    let label = if container.is_empty() {
+        format!("pod/{pod}")
+    } else {
+        format!("pod/{pod}/{container}")
+    };
+    let line = format!("error: failed to get logs for {label}: {message}\n");
+    write_text(out, &line)
 }
 
 fn prefix_for(pod: &str, container: &str) -> String {
@@ -215,39 +381,6 @@ fn prefix_for(pod: &str, container: &str) -> String {
     } else {
         format!("[pod/{pod}/{container}] ")
     }
-}
-
-async fn stream_log_response(
-    response: http::Response<hyper::body::Incoming>,
-    prefix: Option<&str>,
-    at_line_start: &mut bool,
-    out: &mut impl std::io::Write,
-) -> Result<(), CmdError> {
-    use http_body_util::BodyExt as _;
-    let status = response.status();
-    if !status.is_success() {
-        let body = collect_body_limited(response.into_body(), MAX_LOG_ERROR_BODY).await?;
-        let detail = kctl_wire::Status::from_json(&body)
-            .ok()
-            .map(|parsed| parsed.message)
-            .filter(|message| !message.is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "log request failed with HTTP {}: {}",
-                    status.as_u16(),
-                    String::from_utf8_lossy(&body)
-                )
-            });
-        return Err(cmd_error(detail));
-    }
-    let mut body = response.into_body();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| cmd_error(format!("log stream read failed: {error}")))?;
-        if let Ok(data) = frame.into_data() {
-            write_log_bytes(&data, prefix, at_line_start, out)?;
-        }
-    }
-    Ok(())
 }
 
 fn write_log_bytes(

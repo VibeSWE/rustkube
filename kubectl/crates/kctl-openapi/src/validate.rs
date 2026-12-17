@@ -123,25 +123,30 @@ fn push_issue(
     });
 }
 
+struct ValidationContext<'a> {
+    registry: &'a SchemaRegistry,
+    doc: &'a DynDoc,
+    strict: bool,
+}
+
 fn validate_node(
-    doc: &DynDoc,
+    ctx: &ValidationContext<'_>,
     node_id: NodeId,
     schema: &SchemaNode,
     path: &str,
-    strict: bool,
     issues: &mut Vec<ValidationIssue>,
     depth: usize,
 ) {
     if depth > 64 {
         return;
     }
-    let Some(node) = doc.node(node_id).copied() else {
+    let Some(node) = ctx.doc.node(node_id).copied() else {
         return;
     };
     if matches!(node, DynNode::Null) {
         return;
     }
-    let expected = schema.descriptor.field_type.as_str();
+    let expected = ctx.registry.resolved_type(schema);
     if !expected.is_empty() && !matches_type(node, expected) {
         push_issue(
             issues,
@@ -153,21 +158,15 @@ fn validate_node(
     }
     match node {
         DynNode::Object { .. } => {
-            validate_object_node(doc, node_id, schema, path, strict, issues, depth);
+            validate_object_node(ctx, node_id, schema, path, issues, depth);
         }
         DynNode::Array { .. } => {
-            if let (Some(item_schema), Some(items)) = (schema.item.as_deref(), doc.array(node_id)) {
+            if let (Some(item_schema), Some(items)) =
+                (ctx.registry.resolved_item(schema), ctx.doc.array(node_id))
+            {
                 for (index, &item_id) in items.iter().enumerate() {
                     let item_path = format!("{path}[{index}]");
-                    validate_node(
-                        doc,
-                        item_id,
-                        item_schema,
-                        &item_path,
-                        strict,
-                        issues,
-                        depth + 1,
-                    );
+                    validate_node(ctx, item_id, item_schema, &item_path, issues, depth + 1);
                 }
             }
         }
@@ -176,31 +175,28 @@ fn validate_node(
 }
 
 fn validate_object_node(
-    doc: &DynDoc,
+    ctx: &ValidationContext<'_>,
     node_id: NodeId,
     schema: &SchemaNode,
     path: &str,
-    strict: bool,
     issues: &mut Vec<ValidationIssue>,
     depth: usize,
 ) {
-    let Some(entries) = doc.object(node_id) else {
+    let Some(entries) = ctx.doc.object(node_id) else {
         return;
     };
+    let effective_fields = ctx.registry.effective_fields(schema);
+    let has_declared_fields = !effective_fields.is_empty();
+    let has_additional = ctx
+        .registry
+        .effective_additional_properties(schema)
+        .is_some();
     for entry in entries {
-        let key = doc.entry_key(entry);
+        let key = ctx.doc.entry_key(entry);
         let child_path = join_path(path, key);
-        if let Some(child_schema) = schema.find_field(key) {
-            validate_node(
-                doc,
-                entry.val,
-                child_schema,
-                &child_path,
-                strict,
-                issues,
-                depth + 1,
-            );
-        } else if strict && !schema.fields.is_empty() {
+        if let Some(child_schema) = ctx.registry.find_child(schema, key) {
+            validate_node(ctx, entry.val, child_schema, &child_path, issues, depth + 1);
+        } else if ctx.strict && has_declared_fields && !has_additional {
             push_issue(
                 issues,
                 ValidationIssueKind::UnknownField,
@@ -209,9 +205,9 @@ fn validate_object_node(
             );
         }
     }
-    for child_schema in &schema.fields {
+    for child_schema in effective_fields {
         let name = child_schema.descriptor.name.as_str();
-        if child_schema.descriptor.required && doc.get_field(node_id, name).is_none() {
+        if child_schema.descriptor.required && ctx.doc.get_field(node_id, name).is_none() {
             push_issue(
                 issues,
                 ValidationIssueKind::MissingRequiredField,
@@ -240,7 +236,12 @@ impl SchemaRegistry {
         let gvk = object_gvk(doc)?;
         let entry = self.require_entry(gvk.as_ref())?;
         let mut issues = Vec::new();
-        validate_node(doc, doc.root, &entry.root, "", strict, &mut issues, 0);
+        let ctx = ValidationContext {
+            registry: self,
+            doc,
+            strict,
+        };
+        validate_node(&ctx, doc.root, &entry.root, "", &mut issues, 0);
         Ok(issues)
     }
 }

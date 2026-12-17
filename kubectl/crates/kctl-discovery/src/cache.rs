@@ -295,6 +295,37 @@ pub async fn load_or_fetch(
     Ok(snapshot)
 }
 
+/// Removes the cached discovery snapshot for `server_url` on a best-effort basis.
+///
+/// Missing cache files are ignored so callers can invalidate after resource mutations without
+/// having to probe whether a cache entry exists.
+pub fn invalidate_cache(cache_dir: &Path, server_url: &str) {
+    drop(fs::remove_file(cache_path_for_server(
+        cache_dir, server_url,
+    )));
+}
+
+/// Fetches discovery unconditionally and persists it to the cache for `server_url`.
+///
+/// This bypasses both the cache freshness TTL and any cached ETag validators, which is useful
+/// when a freshly created or deleted CRD must become visible immediately. Cache write failures
+/// are ignored so discovery still succeeds on read-only cache directories.
+///
+/// # Errors
+/// Returns any [`DiscoveryError`] from fetching discovery.
+pub async fn fetch_fresh_and_save(
+    client: &KubeClient,
+    cache_dir: &Path,
+    server_url: &str,
+) -> Result<DiscoverySnapshot, DiscoveryError> {
+    let snapshot = fetch_discovery(client, None).await?;
+    drop(save_cache(
+        &cache_path_for_server(cache_dir, server_url),
+        &snapshot,
+    ));
+    Ok(snapshot)
+}
+
 fn io_error(action: &str, path: &Path, error: &std::io::Error) -> DiscoveryError {
     err_cold(
         DiscoveryErrorKind::Io,

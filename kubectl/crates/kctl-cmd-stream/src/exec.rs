@@ -11,8 +11,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::Receiver;
 
 use crate::select::{Select3, select3};
+use crate::spdy_transport::{ChannelStream, open_spdy_exec_stream};
 use crate::util::cmd_error;
-use crate::ws_transport::{CHANNEL_UPGRADE_PROTOCOLS, upgrade_websocket};
+use crate::ws_transport::{CHANNEL_UPGRADE_PROTOCOLS, try_upgrade_websocket};
 
 /// Arguments for the `exec` command.
 #[derive(Clone, Debug, Default)]
@@ -33,6 +34,10 @@ pub struct ExecArgs {
     pub stderr: bool,
     /// Allocate a pseudo-TTY (`-t` / `--tty`).
     pub tty: bool,
+    /// Suppress non-essential status diagnostics (`--quiet`).
+    pub quiet: bool,
+    /// Optional timeout waiting for the target pod to be running (`--pod-running-timeout`).
+    pub pod_running_timeout_secs: Option<u64>,
 }
 
 /// Arguments for the `attach` command.
@@ -52,6 +57,10 @@ pub struct AttachArgs {
     pub stderr: bool,
     /// Allocate a pseudo-TTY (`-t` / `--tty`).
     pub tty: bool,
+    /// Suppress non-essential status diagnostics (`--quiet`).
+    pub quiet: bool,
+    /// Optional timeout waiting for the target pod to be running (`--pod-running-timeout`).
+    pub pod_running_timeout_secs: Option<u64>,
 }
 
 struct SessionRequest {
@@ -221,6 +230,28 @@ fn build_request(
     })
 }
 
+async fn open_session_stream(
+    client: &KubeClient,
+    request: &SessionRequest,
+) -> Result<ChannelStream, CmdError> {
+    match try_upgrade_websocket(client, &request.path_and_query, CHANNEL_UPGRADE_PROTOCOLS).await {
+        Ok(websocket) => Ok(ChannelStream::WebSocket(websocket)),
+        Err(error) if error.should_fallback_to_spdy() => {
+            let spdy = open_spdy_exec_stream(
+                client,
+                &request.path_and_query,
+                request.stdin,
+                request.stdout,
+                request.stderr,
+                request.tty,
+            )
+            .await?;
+            Ok(ChannelStream::Spdy(spdy))
+        }
+        Err(error) => Err(cmd_error(error.detail)),
+    }
+}
+
 async fn run_session<R, W, E>(
     client: &KubeClient,
     request: &SessionRequest,
@@ -234,8 +265,7 @@ where
     W: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    let mut stream =
-        upgrade_websocket(client, &request.path_and_query, CHANNEL_UPGRADE_PROTOCOLS).await?;
+    let mut stream = open_session_stream(client, request).await?;
     let is_v5 = stream.negotiated_protocol() == Some(SUBPROTOCOL_V5);
     let mut out_buf = ScratchBuf::with_capacity(8192);
     let mut stdin_buf = vec![0u8; 8192];
@@ -319,6 +349,8 @@ where
                         stdin_open = false;
                         if is_v5 {
                             stream.send_channel(ChannelId::Close, &[]).await?;
+                        } else if stream.is_spdy() {
+                            stream.send_fin(ChannelId::Stdin).await?;
                         }
                     }
                     Ok(count) => {

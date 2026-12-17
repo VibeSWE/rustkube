@@ -10,7 +10,6 @@ use kctl_yaml::{YamlLimits, parse_yaml};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
-use crate::manifest::resolve_resource_token;
 use crate::manifest::{DryRunMode, doc_to_json_bytes, singular_name, write_status_line};
 
 /// Patch serialization dialect requested by `--type`.
@@ -127,7 +126,7 @@ pub async fn run_patch(
             "patch requires a resource type and object name",
         ));
     }
-    let resource = resolve_resource_token(ctx, &args.resource)?;
+    let resource = ctx.resolve_resource(&args.resource).await?;
     let namespace = if resource.is_namespaced() {
         Some(ctx.effective_namespace(args.namespace.as_deref()))
     } else {
@@ -135,6 +134,7 @@ pub async fn run_patch(
     };
     let (_doc, body) = load_patch_body(args)?;
     let options = PatchOptions {
+        subresource: args.subresource.clone(),
         patch_type: args.patch_type.as_client_patch_type(),
         dry_run: args.dry_run.api_value().map(str::to_owned),
         accept: Some(MIME_JSON.to_owned()),

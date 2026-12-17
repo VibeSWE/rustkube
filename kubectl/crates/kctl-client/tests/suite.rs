@@ -643,6 +643,94 @@ async fn crud_patch_pagination_and_selectors_work() {
 }
 
 #[tokio::test]
+async fn subresource_get_update_patch_paths_route_to_item_subresource() {
+    let server = TestServer::start(|req| {
+        let method = req.method.as_str();
+        let uri = req.uri.as_str();
+        if (method == "GET" && uri.starts_with("/api/v1/namespaces/demo/pods/pod-a/status"))
+            || (method == "PUT" && uri.starts_with("/api/v1/namespaces/demo/pods/pod-a/status"))
+            || (method == "PATCH"
+                && uri.starts_with("/api/v1/namespaces/demo/pods/pod-a/status"))
+        {
+            return MockResponse::json(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pod-a\",\"namespace\":\"demo\"},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let client = test_client(&server.base_url);
+    let pods = Gvr::core("pods");
+
+    let got = client
+        .get(
+            &pods,
+            Some("demo"),
+            "pod-a",
+            &GetOptions {
+                subresource: Some("status".to_owned()),
+                ..GetOptions::default()
+            },
+        )
+        .await
+        .expect("get subresource");
+    assert_eq!(got.status_code(), 200);
+
+    let updated = client
+        .update(
+            &pods,
+            Some("demo"),
+            "pod-a",
+            br#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-a"},"status":{"phase":"Running"}}"#,
+            &UpdateOptions {
+                subresource: Some("status".to_owned()),
+                pretty: true,
+                ..UpdateOptions::default()
+            },
+        )
+        .await
+        .expect("update subresource");
+    assert_eq!(updated.status_code(), 200);
+
+    let patched = client
+        .patch(
+            &pods,
+            Some("demo"),
+            "pod-a",
+            br#"{"status":{"phase":"Running"}}"#,
+            &PatchOptions {
+                subresource: Some("status".to_owned()),
+                patch_type: PatchType::Merge,
+                ..PatchOptions::default()
+            },
+        )
+        .await
+        .expect("patch subresource");
+    assert_eq!(patched.status_code(), 200);
+
+    let get_requests = server.requests_matching("GET", "/api/v1/namespaces/demo/pods/pod-a/status");
+    assert_eq!(get_requests.len(), 1);
+    assert_eq!(
+        get_requests[0].uri,
+        "/api/v1/namespaces/demo/pods/pod-a/status"
+    );
+    let put_requests = server.requests_matching("PUT", "/api/v1/namespaces/demo/pods/pod-a/status");
+    assert_eq!(put_requests.len(), 1);
+    assert_eq!(
+        put_requests[0].uri,
+        "/api/v1/namespaces/demo/pods/pod-a/status?pretty=true"
+    );
+    let patch_requests =
+        server.requests_matching("PATCH", "/api/v1/namespaces/demo/pods/pod-a/status");
+    assert_eq!(patch_requests.len(), 1);
+    assert_eq!(
+        patch_requests[0].uri,
+        "/api/v1/namespaces/demo/pods/pod-a/status"
+    );
+}
+
+#[tokio::test]
 async fn protobuf_negotiation_chunked_envelope_and_crd_406_fallback() {
     let server = TestServer::start(|req| {
         let accept = req.header("accept").unwrap_or("");

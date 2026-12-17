@@ -53,6 +53,8 @@ pub struct RolloutArgs {
     pub timeout: Option<Duration>,
     /// Optional target revision for `rollout undo`.
     pub to_revision: Option<i64>,
+    /// Optional revision whose pod template details are shown by `rollout history`.
+    pub revision: Option<u64>,
 }
 
 /// Executes a `rollout` subcommand.
@@ -141,6 +143,18 @@ pub async fn run_rollout(
             .await
         }
         RolloutAction::History => {
+            if let Some(revision) = args.revision {
+                return print_revision_detail(
+                    ctx,
+                    client,
+                    &resource,
+                    namespace.as_deref(),
+                    &args.name,
+                    revision,
+                    out,
+                )
+                .await;
+            }
             let rows =
                 history_rows(ctx, client, &resource, namespace.as_deref(), &args.name).await?;
             write_table(out, &["REVISION", "CHANGE-CAUSE"], &rows, 0)
@@ -342,7 +356,7 @@ async fn list_revision_entries(
     let owner_uid = path_str(&target, &["metadata", "uid"])
         .unwrap_or("")
         .to_owned();
-    if resource.kind == "StatefulSet" {
+    if resource.kind == "StatefulSet" || resource.kind == "DaemonSet" {
         let revisions = resolve_resource_token(ctx, "controllerrevision")?;
         let options = ListOptions {
             accept: Some(MIME_JSON.to_owned()),
@@ -359,13 +373,13 @@ async fn list_revision_entries(
                     annotation(doc, DEPLOYMENT_REVISION_ANNOTATION).and_then(|v| v.parse().ok())
                 })
                 .unwrap_or(0);
+            if !owner_uid.is_empty() && !owns_doc(doc, &owner_uid) {
+                continue;
+            }
             let change_cause = annotation(doc, CHANGE_CAUSE_ANNOTATION)
                 .unwrap_or("<none>")
                 .to_owned();
-            let template = doc
-                .get_field(doc.root(), "data")
-                .filter(|_| owner_uid.is_empty() || owns_doc(doc, &owner_uid))
-                .map(|id| node_j(doc, id));
+            let template = controller_revision_template(doc).map(|id| node_j(doc, id));
             entries.push(RevisionEntry {
                 revision,
                 change_cause,
@@ -410,6 +424,19 @@ async fn list_revision_entries(
     Ok(entries)
 }
 
+fn controller_revision_template(doc: &DynDoc) -> Option<kctl_dyndoc::NodeId> {
+    let data = doc.get_field(doc.root(), "data")?;
+    if let Some(spec) = doc.get_field(data, "spec") {
+        if let Some(template) = doc.get_field(spec, "template") {
+            return Some(template);
+        }
+    }
+    if let Some(template) = doc.get_field(data, "template") {
+        return Some(template);
+    }
+    Some(data)
+}
+
 fn owns_doc(doc: &DynDoc, uid: &str) -> bool {
     let Some(owners) = path_node(doc, &["metadata", "ownerReferences"]) else {
         return true;
@@ -419,6 +446,61 @@ fn owns_doc(doc: &DynDoc, uid: &str) -> bool {
         .any(|owner| field_str(doc, owner, "uid").is_some_and(|value| value == uid))
 }
 
+fn qualified_resource_name(resource: &kctl_discovery::ApiResource) -> String {
+    let base = if resource.singular_name.is_empty() {
+        resource.resource.as_str()
+    } else {
+        resource.singular_name.as_str()
+    };
+    if resource.group.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}.{}", resource.group)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn print_revision_detail(
+    ctx: &CommandContext,
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    revision: u64,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if resource.kind != "Deployment"
+        && resource.kind != "StatefulSet"
+        && resource.kind != "DaemonSet"
+    {
+        return Err(usage_error(format!(
+            "rollout history is not supported for resource kind {}",
+            resource.kind
+        )));
+    }
+    let entries = list_revision_entries(ctx, client, resource, namespace, name).await?;
+    let target = i64::try_from(revision).ok();
+    let Some(entry) = entries.iter().find(|entry| Some(entry.revision) == target) else {
+        return Err(usage_error(format!(
+            "unable to find rollout revision {revision}"
+        )));
+    };
+    let Some(template) = entry.template.as_ref() else {
+        return Err(usage_error(format!(
+            "rollout revision {revision} does not contain a pod template"
+        )));
+    };
+    write_line(
+        out,
+        &format!(
+            "{}/{name} with revision #{revision}",
+            qualified_resource_name(resource)
+        ),
+    )?;
+    let template_doc = j_doc(template)?;
+    crate::describe::print_pod_template(&template_doc, template_doc.root(), out)
+}
+
 async fn history_rows(
     ctx: &CommandContext,
     client: &kctl_client::KubeClient,
@@ -426,7 +508,10 @@ async fn history_rows(
     namespace: Option<&str>,
     name: &str,
 ) -> Result<Vec<Vec<String>>, CmdError> {
-    if resource.kind != "Deployment" && resource.kind != "StatefulSet" {
+    if resource.kind != "Deployment"
+        && resource.kind != "StatefulSet"
+        && resource.kind != "DaemonSet"
+    {
         return Err(usage_error(format!(
             "rollout history is not supported for resource kind {}",
             resource.kind

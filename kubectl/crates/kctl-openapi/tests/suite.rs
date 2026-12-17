@@ -719,3 +719,327 @@ fn explain_renders_ingested_crd_field_descriptions() {
     assert!(text.contains("FIELD:    spec.size <integer>"));
     assert!(text.contains("Widget replication size."));
 }
+
+const NESTED_OPENAPI_JSON: &[u8] = br##"{
+  "openapi": "3.0.0",
+  "info": {"title": "Nested refs", "version": "v1"},
+  "components": {
+    "schemas": {
+      "io.k8s.api.core.v1.Pod": {
+        "type": "object",
+        "x-kubernetes-group-version-kind": [
+          {"group": "", "version": "v1", "kind": "Pod"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "metadata": {"type": "object"},
+          "status": {
+            "$ref": "#/components/schemas/io.k8s.api.core.v1.PodStatus",
+            "description": "Most recently observed status of the pod."
+          }
+        }
+      },
+      "io.k8s.api.core.v1.PodStatus": {
+        "type": "object",
+        "description": "PodStatus represents information about the status of a pod.",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "A human-readable message indicating details about why the pod is in this state."
+          },
+          "conditions": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/io.k8s.api.core.v1.PodCondition"}
+          }
+        }
+      },
+      "io.k8s.api.core.v1.PodCondition": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": {"type": "string", "description": "Condition type."},
+          "status": {"type": "string", "description": "Condition status."}
+        }
+      },
+      "com.example.v1.Thing": {
+        "type": "object",
+        "description": "Thing is a custom resource.",
+        "x-kubernetes-group-version-kind": [
+          {"group": "example.com", "version": "v1", "kind": "Thing"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "metadata": {"type": "object"},
+          "spec": {
+            "$ref": "#/components/schemas/com.example.v1.ThingSpec",
+            "description": "Desired state of the Thing."
+          }
+        }
+      },
+      "com.example.v1.ThingSpec": {
+        "type": "object",
+        "description": "ThingSpec describes desired Thing state.",
+        "required": ["name"],
+        "properties": {
+          "name": {"type": "string", "description": "Thing name."},
+          "nested": {"$ref": "#/components/schemas/com.example.v1.ThingNested"},
+          "labels": {
+            "type": "object",
+            "description": "Arbitrary labels.",
+            "additionalProperties": {
+              "type": "string",
+              "description": "Label value."
+            }
+          },
+          "configs": {
+            "type": "object",
+            "description": "Named configs.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/com.example.v1.ThingConfig"
+            }
+          }
+        }
+      },
+      "com.example.v1.ThingNested": {
+        "type": "object",
+        "description": "Nested details.",
+        "properties": {
+          "message": {"type": "string", "description": "Nested message text."}
+        }
+      },
+      "com.example.v1.ThingConfig": {
+        "type": "object",
+        "description": "Per-name configuration.",
+        "required": ["enabled"],
+        "properties": {
+          "enabled": {"type": "boolean", "description": "Whether the config is enabled."},
+          "reason": {"type": "string", "description": "Optional reason."}
+        }
+      },
+      "com.example.v1.Node": {
+        "type": "object",
+        "x-kubernetes-group-version-kind": [
+          {"group": "example.com", "version": "v1", "kind": "Node"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "parent": {
+            "$ref": "#/components/schemas/com.example.v1.Node",
+            "description": "Parent node."
+          },
+          "sibling": {"$ref": "#/components/schemas/com.example.v1.Node"},
+          "children": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/com.example.v1.Node"}
+          }
+        }
+      }
+    }
+  }
+}"##;
+
+#[test]
+fn nested_refs_resolve_for_lookup_explain_and_validation() {
+    let mut registry = SchemaRegistry::builtin();
+    assert_eq!(
+        registry.load_openapi_v3_json(NESTED_OPENAPI_JSON).ok(),
+        Some(3)
+    );
+    let pod = gvk("", "v1", "Pod");
+    let message = registry.field(pod, "status.message");
+    assert_eq!(
+        message.map(|field| field.description.as_str()),
+        Some("A human-readable message indicating details about why the pod is in this state.")
+    );
+    assert_eq!(
+        registry
+            .field(pod, "status")
+            .map(|field| field.description.as_str()),
+        Some("Most recently observed status of the pod.")
+    );
+    let mut out = ScratchBuf::new();
+    assert!(registry.explain(pod, &["status"], true, &mut out).is_ok());
+    let text = out.as_str();
+    assert!(text.contains("FIELD:    status <Object>"), "{text}");
+    assert!(text.contains("message\t<string>"), "{text}");
+    assert!(text.contains("Condition type."), "{text}");
+
+    let thing = gvk("example.com", "v1", "Thing");
+    assert_eq!(
+        registry
+            .field(thing, "spec.nested.message")
+            .map(|field| field.description.as_str()),
+        Some("Nested message text.")
+    );
+    assert_eq!(
+        registry
+            .field(thing, "spec.labels")
+            .map(|field| (field.field_type.as_str(), field.description.as_str())),
+        Some(("object", "Arbitrary labels."))
+    );
+    assert_eq!(
+        registry
+            .field(thing, "spec.labels.anyKey")
+            .map(|field| (field.field_type.as_str(), field.description.as_str())),
+        Some(("string", "Label value."))
+    );
+    assert_eq!(
+        registry
+            .field(thing, "spec.configs.primary.enabled")
+            .map(|field| (field.field_type.as_str(), field.description.as_str())),
+        Some(("boolean", "Whether the config is enabled."))
+    );
+    assert!(
+        registry
+            .explain(thing, &["spec", "labels"], false, &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(
+        text.contains("FIELD:    spec.labels <map[string]string>"),
+        "{text}"
+    );
+    assert!(text.contains("Arbitrary labels."), "{text}");
+    assert!(
+        registry
+            .explain(thing, &["spec", "configs"], true, &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(
+        text.contains("FIELD:    spec.configs <map[string]Object>"),
+        "{text}"
+    );
+    assert!(text.contains("Named configs."), "{text}");
+
+    let invalid = parse_doc(
+        br#"{
+          "apiVersion": "example.com/v1",
+          "kind": "Thing",
+          "spec": {
+            "nested": {"message": 7},
+            "labels": {"bad": 42},
+            "configs": {"primary": {"enabled": "yes"}}
+          }
+        }"#,
+    );
+    let issues = registry
+        .validate_object(&invalid, false)
+        .unwrap_or_default();
+    for path in [
+        "spec.nested.message",
+        "spec.labels.bad",
+        "spec.configs.primary.enabled",
+    ] {
+        assert!(
+            issues.iter().any(|issue| {
+                issue.kind == ValidationIssueKind::TypeMismatch && issue.path == path
+            }),
+            "missing mismatch at {path}: {issues:?}"
+        );
+    }
+    assert!(issues.iter().any(|issue| {
+        issue.kind == ValidationIssueKind::MissingRequiredField && issue.path == "spec.name"
+    }));
+
+    let strict_invalid = parse_doc(
+        br#"{
+          "apiVersion": "example.com/v1",
+          "kind": "Thing",
+          "spec": {
+            "name": "demo",
+            "nested": {"bogus": true}
+          }
+        }"#,
+    );
+    let issues = registry
+        .validate_object(&strict_invalid, true)
+        .unwrap_or_default();
+    assert!(issues.iter().any(|issue| {
+        issue.kind == ValidationIssueKind::UnknownField && issue.path == "spec.nested.bogus"
+    }));
+}
+
+#[test]
+fn cyclic_refs_terminate_during_recursive_explain() {
+    let mut registry = SchemaRegistry::builtin();
+    assert_eq!(
+        registry.load_openapi_v3_json(NESTED_OPENAPI_JSON).ok(),
+        Some(3)
+    );
+    let node = gvk("example.com", "v1", "Node");
+    let mut out = ScratchBuf::new();
+    let started = std::time::Instant::now();
+    assert!(registry.explain(node, &[], true, &mut out).is_ok());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let text = out.as_str();
+    assert!(text.contains("FIELD:    Node <Object>"), "{text}");
+    assert!(text.contains("parent\t<Object>"), "{text}");
+    assert!(
+        text.len() < 8192,
+        "recursive explain blew up: {} bytes",
+        text.len()
+    );
+
+    assert!(registry.explain(node, &["parent"], true, &mut out).is_ok());
+    let text = out.as_str();
+    assert!(text.contains("FIELD:    parent <Object>"), "{text}");
+    assert!(text.contains("Parent node."), "{text}");
+    assert!(
+        text.len() < 8192,
+        "recursive explain blew up: {} bytes",
+        text.len()
+    );
+}
+
+#[test]
+fn binary_cache_round_trip_preserves_ref_lookup_and_additional_properties() {
+    let mut registry = SchemaRegistry::builtin();
+    assert_eq!(
+        registry.load_openapi_v3_json(NESTED_OPENAPI_JSON).ok(),
+        Some(3)
+    );
+    let mut encoded = ScratchBuf::new();
+    registry.encode_cache(&mut encoded);
+    let bytes = encoded.as_slice();
+    let decoded = SchemaRegistry::decode_cache(bytes);
+    assert!(decoded.is_ok());
+    let decoded = match decoded {
+        Ok(value) => value,
+        Err(_) => SchemaRegistry::new(),
+    };
+    let pod = gvk("", "v1", "Pod");
+    assert_eq!(
+        decoded
+            .field(pod, "status.message")
+            .map(|field| field.description.as_str()),
+        Some("A human-readable message indicating details about why the pod is in this state.")
+    );
+    let thing = gvk("example.com", "v1", "Thing");
+    assert_eq!(
+        decoded
+            .field(thing, "spec.configs.primary.enabled")
+            .map(|field| field.field_type.as_str()),
+        Some("boolean")
+    );
+    assert_eq!(
+        decoded
+            .field(thing, "spec.labels.anyKey")
+            .map(|field| (field.field_type.as_str(), field.description.as_str())),
+        Some(("string", "Label value."))
+    );
+    let mut out = ScratchBuf::new();
+    assert!(
+        decoded
+            .explain(gvk("example.com", "v1", "Node"), &[], true, &mut out)
+            .is_ok()
+    );
+    assert!(out.as_str().contains("parent\t<Object>"));
+
+    let mut reencoded = ScratchBuf::new();
+    decoded.encode_cache(&mut reencoded);
+    assert_eq!(reencoded.as_slice(), bytes);
+}

@@ -1,6 +1,9 @@
 //! `kctl proxy`: local HTTP reverse proxy forwarding through the Kubernetes client.
 
 use std::convert::Infallible;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::{
@@ -23,6 +26,8 @@ use crate::ws_transport::{RawHttpRequest, collect_body_limited, send_raw_http};
 
 const DEFAULT_PROXY_ADDRESS: &str = "127.0.0.1";
 const DEFAULT_PROXY_PORT: u16 = 8001;
+const DEFAULT_API_PREFIX: &str = "/";
+const DEFAULT_WWW_PREFIX: &str = "/static/";
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
     "keep-alive",
@@ -42,6 +47,14 @@ pub struct ProxyArgs {
     pub address: String,
     /// Local port (`--port`, defaults to `8001`; `0` binds an ephemeral port).
     pub port: u16,
+    /// Prefix stripped before forwarding requests to the API server (`--api-prefix`).
+    pub api_prefix: Option<String>,
+    /// Optional directory served as static files (`--www`).
+    pub www: Option<PathBuf>,
+    /// URL prefix for static files (`--www-prefix`, defaults to `/static/`).
+    pub www_prefix: Option<String>,
+    /// Disable the basic path filter (`--disable-filter`).
+    pub disable_filter: bool,
 }
 
 impl Default for ProxyArgs {
@@ -49,8 +62,19 @@ impl Default for ProxyArgs {
         Self {
             address: DEFAULT_PROXY_ADDRESS.to_owned(),
             port: DEFAULT_PROXY_PORT,
+            api_prefix: Some(DEFAULT_API_PREFIX.to_owned()),
+            www: None,
+            www_prefix: Some(DEFAULT_WWW_PREFIX.to_owned()),
+            disable_filter: false,
         }
     }
+}
+
+struct ProxyConfig {
+    api_prefix: String,
+    www_root: Option<PathBuf>,
+    www_prefix: String,
+    disable_filter: bool,
 }
 
 /// Runs the local Kubernetes API reverse proxy until `shutdown` completes.
@@ -58,7 +82,7 @@ impl Default for ProxyArgs {
 /// Writes `Starting to serve on <addr>` to `out` once the listener is bound.
 ///
 /// # Errors
-/// Returns a command error for bind, listener, or output flush failures.
+/// Returns a command error for bind, listener, static-root, or output flush failures.
 pub async fn run_proxy(
     ctx: &CommandContext,
     args: &ProxyArgs,
@@ -74,6 +98,7 @@ pub async fn run_proxy(
             trimmed
         }
     };
+    let config = Arc::new(build_config(args)?);
     let listener = TcpListener::bind((bind_host, args.port))
         .await
         .map_err(|error| cmd_error(format!("failed to bind proxy listener: {error}")))?;
@@ -93,8 +118,9 @@ pub async fn run_proxy(
                     break;
                 };
                 let task_client = client.clone();
+                let task_config = Arc::clone(&config);
                 let task = tokio::spawn(async move {
-                    serve_connection(stream, task_client).await;
+                    serve_connection(stream, task_client, task_config).await;
                 });
                 drop(task);
             }
@@ -102,6 +128,54 @@ pub async fn run_proxy(
         }
     }
     Ok(local_addr)
+}
+
+fn build_config(args: &ProxyArgs) -> Result<ProxyConfig, CmdError> {
+    let api_prefix = normalize_prefix(args.api_prefix.as_deref().unwrap_or(DEFAULT_API_PREFIX));
+    let www_prefix = normalize_prefix(args.www_prefix.as_deref().unwrap_or(DEFAULT_WWW_PREFIX));
+    let www_root = match args.www.as_deref() {
+        Some(path) => {
+            let canonical = path.canonicalize().map_err(|error| {
+                cmd_error(format!(
+                    "failed to resolve --www path {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if !canonical.is_dir() {
+                return Err(cmd_error(format!(
+                    "--www path {} is not a directory",
+                    path.display()
+                )));
+            }
+            Some(canonical)
+        }
+        None => None,
+    };
+    Ok(ProxyConfig {
+        api_prefix,
+        www_root,
+        www_prefix,
+        disable_filter: args.disable_filter,
+    })
+}
+
+fn normalize_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+    let mut output = String::with_capacity(trimmed.len().saturating_add(2));
+    if !trimmed.starts_with('/') {
+        output.push('/');
+    }
+    output.push_str(trimmed);
+    while output.ends_with("//") {
+        output.pop();
+    }
+    if !output.ends_with('/') {
+        output.push('/');
+    }
+    output
 }
 
 async fn wait_shutdown(shutdown: &mut Option<oneshot::Receiver<()>>) {
@@ -115,22 +189,42 @@ async fn wait_shutdown(shutdown: &mut Option<oneshot::Receiver<()>>) {
     }
 }
 
-async fn serve_connection(stream: TcpStream, client: KubeClient) {
+async fn serve_connection(stream: TcpStream, client: KubeClient, config: Arc<ProxyConfig>) {
     let io = TokioIo::new(stream);
     let service = service_fn(move |request: Request<Incoming>| {
         let client = client.clone();
-        async move { Ok::<_, Infallible>(handle_request(client, request).await) }
+        let config = Arc::clone(&config);
+        async move { Ok::<_, Infallible>(handle_request(client, request, &config).await) }
     });
     let connection = hyper::server::conn::http1::Builder::new().serve_connection(io, service);
     if let Err(_error) = connection.await {}
 }
 
-async fn handle_request(client: KubeClient, request: Request<Incoming>) -> Response<Full<Bytes>> {
+async fn handle_request(
+    client: KubeClient,
+    request: Request<Incoming>,
+    config: &ProxyConfig,
+) -> Response<Full<Bytes>> {
     let method = request.method().clone();
-    let path_and_query = request
-        .uri()
-        .path_and_query()
-        .map_or_else(|| "/".to_owned(), |value| value.as_str().to_owned());
+    let path = request.uri().path().to_owned();
+    if let Some(root) = config.www_root.as_deref() {
+        if let Some(relative) = static_relative(&path, &config.www_prefix) {
+            return serve_static(root, relative, &method);
+        }
+    }
+    if !config.disable_filter && !path_is_safe(&path) {
+        return plain_error(
+            StatusCode::BAD_REQUEST,
+            "path is not allowed by proxy filter",
+        );
+    }
+    let Some(mut path_and_query) = strip_api_prefix(&path, &config.api_prefix) else {
+        return plain_error(StatusCode::NOT_FOUND, "not found");
+    };
+    if let Some(query) = request.uri().query() {
+        path_and_query.push('?');
+        path_and_query.push_str(query);
+    }
     let accept =
         header_text(request.headers(), ACCEPT.as_str()).unwrap_or_else(|| "*/*".to_owned());
     if method == Method::GET {
@@ -189,6 +283,165 @@ async fn handle_request(client: KubeClient, request: Request<Incoming>) -> Respo
     match builder.body(Full::new(Bytes::from(payload))) {
         Ok(response) => response,
         Err(_error) => plain_error(StatusCode::INTERNAL_SERVER_ERROR, "invalid response"),
+    }
+}
+
+fn strip_api_prefix(path: &str, prefix: &str) -> Option<String> {
+    if prefix == "/" {
+        return path.starts_with('/').then(|| path.to_owned());
+    }
+    let base = prefix.trim_end_matches('/');
+    if path == base {
+        return Some("/".to_owned());
+    }
+    let rest = path.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return Some("/".to_owned());
+    }
+    let mut forwarded = String::with_capacity(rest.len().saturating_add(1));
+    if !rest.starts_with('/') {
+        forwarded.push('/');
+    }
+    forwarded.push_str(rest);
+    Some(forwarded)
+}
+
+fn static_relative<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix == "/" {
+        return path.strip_prefix('/');
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        return Some(rest);
+    }
+    let base = prefix.strip_suffix('/').unwrap_or(prefix);
+    if path == base {
+        return Some("");
+    }
+    None
+}
+
+fn path_is_safe(path: &str) -> bool {
+    if !path.starts_with('/') || path.contains('\0') || path.contains('\\') {
+        return false;
+    }
+    if path.split('/').any(is_dot_segment) {
+        return false;
+    }
+    match percent_decode(path) {
+        Some(decoded) => !decoded.split('/').any(is_dot_segment),
+        None => false,
+    }
+}
+
+fn is_dot_segment(segment: &str) -> bool {
+    segment == "." || segment == ".."
+}
+
+fn serve_static(root: &Path, raw_relative: &str, method: &Method) -> Response<Full<Bytes>> {
+    if method != Method::GET && method != Method::HEAD {
+        return plain_error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let relative = match decode_static_relative(raw_relative) {
+        Ok(relative) => relative,
+        Err(status) => return plain_error(status, "invalid static path"),
+    };
+    let candidate = root.join(relative);
+    let Ok(canonical) = candidate.canonicalize() else {
+        return plain_error(StatusCode::NOT_FOUND, "static file not found");
+    };
+    if !canonical.starts_with(root) {
+        return plain_error(StatusCode::FORBIDDEN, "path escapes static root");
+    }
+    if !canonical.is_file() {
+        return plain_error(StatusCode::NOT_FOUND, "static file not found");
+    }
+    let Ok(payload) = fs::read(&canonical) else {
+        return plain_error(StatusCode::NOT_FOUND, "static file not found");
+    };
+    let body = if method == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from(payload)
+    };
+    let mut response = Response::new(Full::new(body));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        http::HeaderValue::from_static(content_type_for(&canonical)),
+    );
+    response
+}
+
+fn decode_static_relative(raw: &str) -> Result<PathBuf, StatusCode> {
+    if raw.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if raw.contains('\0') || raw.contains('\\') {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let decoded = percent_decode(raw).ok_or(StatusCode::BAD_REQUEST)?;
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut relative = PathBuf::new();
+    for segment in decoded.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if is_dot_segment(segment) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        relative.push(segment);
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(relative)
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = *bytes.get(index)?;
+        if byte == b'%' {
+            let high = hex_value(*bytes.get(index.saturating_add(1))?)?;
+            let low = hex_value(*bytes.get(index.saturating_add(2))?)?;
+            output.push((high << 4) | low);
+            index = index.saturating_add(3);
+        } else {
+            output.push(byte);
+            index = index.saturating_add(1);
+        }
+    }
+    String::from_utf8(output).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte.wrapping_sub(b'0')),
+        b'a'..=b'f' => Some(byte.wrapping_sub(b'a').wrapping_add(10)),
+        b'A'..=b'F' => Some(byte.wrapping_sub(b'A').wrapping_add(10)),
+        _ => None,
+    }
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+        return "application/octet-stream";
+    };
+    match extension.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
     }
 }
 

@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use kctl_dyndoc::{DynDoc, ParseLimits, ScratchBuf, encode_json, encode_json_pretty, parse_json};
+use kctl_dyndoc::{
+    DynDoc, ParseLimits, ScratchBuf, encode_json, encode_json_pretty, encode_node_json, parse_json,
+};
 use kctl_gotemplate::{EvalOptions, GoTemplate};
 use kctl_query::{CustomColumns, JsonPath, QueryScratch, sort_list_indices};
 use kctl_table::{TableFormatOptions, TableScratch, format_name_list, format_table};
@@ -30,6 +32,8 @@ pub enum OutputFormat {
     Yaml,
     /// Go-style Kubernetes jsonpath template.
     JsonPath(String),
+    /// Go-style Kubernetes jsonpath template with matched values emitted as a JSON array.
+    JsonPathAsJson(String),
     /// Inline `HEADER:JSONPATH` custom columns specification.
     CustomColumns(String),
     /// File containing a custom columns specification.
@@ -51,6 +55,8 @@ pub struct OutputOptions {
     pub show_labels: bool,
     /// Prefix names with `<kind>/` in table output.
     pub show_kind: bool,
+    /// Explicit resource prefix used with `show_kind` (`deployment.apps`, `service`, ...).
+    pub kind_prefix: Option<String>,
     /// Jsonpath expression used to sort items before rendering.
     pub sort_by: Option<String>,
     /// Allow missing keys to render as `<no value>` in go-template output.
@@ -64,6 +70,7 @@ impl Default for OutputOptions {
             no_headers: false,
             show_labels: false,
             show_kind: false,
+            kind_prefix: None,
             sort_by: None,
             allow_missing_template_keys: true,
         }
@@ -140,6 +147,30 @@ pub fn render_output_list(
             let mut scratch = QueryScratch::new();
             let mut buffer = ScratchBuf::new();
             compiled.eval(&combined, &mut scratch, &mut buffer)?;
+            write_all(out, buffer.as_slice())
+        }
+        OutputFormat::JsonPathAsJson(expr) => {
+            let combined = combined_for(docs, as_list || options.sort_by.is_some(), options)?;
+            let compiled = JsonPath::compile(expr)?;
+            let mut nodes = Vec::new();
+            compiled.eval_nodes(&combined, combined.root(), &mut nodes)?;
+            let mut buffer = ScratchBuf::new();
+            if nodes.is_empty() {
+                buffer.push_str("[]\n");
+            } else {
+                buffer.push_str("[\n");
+                let last = nodes.len().saturating_sub(1);
+                for (index, &node) in nodes.iter().enumerate() {
+                    buffer.push_str("  ");
+                    encode_node_json(&combined, node, &mut buffer)?;
+                    if index == last {
+                        buffer.push_byte(b'\n');
+                    } else {
+                        buffer.push_str(",\n");
+                    }
+                }
+                buffer.push_str("]\n");
+            }
             write_all(out, buffer.as_slice())
         }
         OutputFormat::CustomColumns(spec) => {
@@ -238,7 +269,7 @@ fn render_table_output(
         show_labels: options.show_labels,
         show_kind: options.show_kind,
         all_namespaces,
-        kind_prefix: None,
+        kind_prefix: options.kind_prefix.as_deref(),
     };
     let mut scratch = TableScratch::new();
     let mut buffer = ScratchBuf::new();

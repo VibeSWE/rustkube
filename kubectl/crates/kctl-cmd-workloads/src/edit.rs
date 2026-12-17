@@ -13,8 +13,8 @@ use kctl_cmd_core::manifest::resolve_resource_token;
 use kctl_dyndoc::{DynDoc, NodeId};
 
 use crate::util::{
-    J, doc_yaml, get_json, j_doc, node_j, object_namespace, parse_yaml_doc, patch_object, singular,
-    usage_error, write_line, write_text,
+    J, doc_yaml, get_json_with_subresource, j_doc, node_j, object_namespace, parse_yaml_doc,
+    patch_object_with_subresource, singular, usage_error, write_line, write_text,
 };
 
 /// Arguments for `edit`.
@@ -28,6 +28,8 @@ pub struct EditArgs {
     pub namespace: Option<String>,
     /// Optional editor argv override (takes precedence over `$KUBE_EDITOR` and `$EDITOR`).
     pub editor: Option<Vec<String>>,
+    /// Optional subresource segment (`status`, `scale`, ...).
+    pub subresource: Option<String>,
 }
 
 struct TempFile {
@@ -153,7 +155,10 @@ pub async fn run_edit(
     let resource = resolve_resource_token(ctx, &args.resource)?;
     let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
     let gvr = resource.gvr();
-    let live = get_json(client, &gvr, namespace.as_deref(), &args.name).await?;
+    let subresource = args.subresource.as_deref().map(str::trim);
+    let live =
+        get_json_with_subresource(client, &gvr, namespace.as_deref(), &args.name, subresource)
+            .await?;
     let original_yaml = doc_yaml(&live)?;
     let temp = TempFile {
         path: unique_temp_path(),
@@ -178,7 +183,7 @@ pub async fn run_edit(
         return write_line(out, "Edit cancelled, no changes made.");
     };
     let patch = j_doc(&patch_value)?;
-    patch_object(
+    patch_object_with_subresource(
         client,
         &gvr,
         namespace.as_deref(),
@@ -186,6 +191,7 @@ pub async fn run_edit(
         &patch,
         PatchType::Merge,
         None,
+        subresource,
     )
     .await?;
     drop(temp);

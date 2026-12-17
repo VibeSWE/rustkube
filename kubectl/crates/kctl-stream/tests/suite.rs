@@ -11,8 +11,8 @@
 
 use kctl_dyndoc::ScratchBuf;
 use kctl_stream::{
-    ChannelId, ResizeEvent, SpdyControlType, SpdyDecoder, SpdyFrameRef, StreamErrorKind,
-    TarEntryKind, TarReader, WsDecoder, WsFrameRef, WsOpcode, compute_ws_accept,
+    ChannelId, ResizeEvent, SpdyControlType, SpdyDecoder, SpdyFrameRef, SpdyHeaderEncoder,
+    StreamErrorKind, TarEntryKind, TarReader, WsDecoder, WsFrameRef, WsOpcode, compute_ws_accept,
     decode_error_channel_exit_code, decode_error_channel_status, decode_resize_frame,
     encode_resize_frame, encode_spdy_data_frame, encode_spdy_ping, encode_spdy_rst_stream,
     encode_spdy_syn_stream_stored, encode_spdy_window_update, encode_tar_end_of_archive,
@@ -336,18 +336,20 @@ fn spdy_syn_stream_stored_block_headers_and_bounds() {
     assert_eq!(flags, 0);
     assert_eq!(&payload[..4], &5u32.to_be_bytes());
     assert_eq!(&payload[4..8], &0u32.to_be_bytes());
-    assert_eq!(payload[8], 2);
-    let block = &payload[9..];
+    assert_eq!(payload[8], 2 << 5);
+    assert_eq!(payload[9], 0);
+    let block = &payload[10..];
     assert_eq!(&block[..2], &[0x78, 0x01]);
-    assert_eq!(block[2], 0x01);
+    assert_eq!(block[2], 0x00);
     let len = usize::from(block[3]) | (usize::from(block[4]) << 8);
     let nlen = usize::from(block[5]) | (usize::from(block[6]) << 8);
     assert_eq!(len, (!nlen) & 0xFFFF);
     let raw = &block[7..7 + len];
+    assert_eq!(&block[7 + len..], &[0x00, 0x00, 0x00, 0xFF, 0xFF]);
+    let pair_count = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    assert_eq!(pair_count, 3);
+    let mut cursor = 4usize;
     let str_len = raw.len();
-    let adler = adler32(raw);
-    assert_eq!(&block[7 + len..], adler.to_be_bytes().as_slice());
-    let mut cursor = 0usize;
     let mut headers = Vec::new();
     while cursor < str_len {
         let name_len = u32::from_be_bytes([
@@ -378,6 +380,30 @@ fn spdy_syn_stream_stored_block_headers_and_bounds() {
             ("requestID".to_owned(), "7".to_owned()),
         ]
     );
+
+    // Persistent per-connection zlib stream: first frame writes 0x78 0x01,
+    // subsequent frames continue directly with BFINAL=0 stored blocks + Z_SYNC_FLUSH.
+    let mut enc = SpdyHeaderEncoder::new();
+    let mut multi = ScratchBuf::with_capacity(512);
+    enc.encode_syn_stream(1, 0, "error", 0, 0, &mut multi);
+    enc.encode_syn_stream(3, 0, "stdin", 0, 0, &mut multi);
+    let mut dec = SpdyDecoder::new();
+    dec.feed(multi.as_slice()).expect("feed multi");
+    let first = dec.next_frame().expect("first").expect("frame 1");
+    let SpdyFrameRef::Control { payload: p1, .. } = first else {
+        panic!("expected control 1");
+    };
+    assert_eq!(&p1[10..12], &[0x78, 0x01]);
+    assert!(p1[10..].ends_with(&[0x00, 0x00, 0x00, 0xFF, 0xFF]));
+    let second = dec.next_frame().expect("second").expect("frame 2");
+    let SpdyFrameRef::Control { payload: p2, .. } = second else {
+        panic!("expected control 2");
+    };
+    assert_eq!(
+        p2[10], 0x00,
+        "second SYN_STREAM must not emit a new zlib header"
+    );
+    assert!(p2[10..].ends_with(&[0x00, 0x00, 0x00, 0xFF, 0xFF]));
 
     let mut small = SpdyDecoder::with_max_frame_size(4);
     let mut oversize = ScratchBuf::with_capacity(64);
@@ -492,16 +518,6 @@ fn tar_rejects_checksum_corruption() {
     reader.feed(archive.as_slice()).expect("feed corrupt");
     let err = reader.next_entry().expect_err("reject checksum");
     assert_eq!(err.kind(), StreamErrorKind::InvalidTarChecksum);
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    (b << 16) | a
 }
 
 fn append_malicious(out: &mut ScratchBuf, path: &str) {

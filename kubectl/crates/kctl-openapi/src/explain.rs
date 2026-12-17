@@ -1,11 +1,15 @@
 //! Upstream-style `kubectl explain` formatter.
 
+use std::collections::BTreeSet;
+
 use kctl_dyndoc::ScratchBuf;
 
 use crate::error::{OpenApiError, OpenApiErrorKind, err_cold};
 use crate::gvk::GvkRef;
-use crate::registry::{SchemaRegistry, normalize_segments_for_lookup};
+use crate::registry::{MAX_SCHEMA_REF_HOPS, SchemaRegistry, normalize_segments_for_lookup};
 use crate::schema::SchemaNode;
+
+const MAX_EXPLAIN_DEPTH: usize = 64;
 
 fn push_spaces(out: &mut ScratchBuf, count: usize) {
     const SPACES: &[u8] =
@@ -20,22 +24,30 @@ fn push_spaces(out: &mut ScratchBuf, count: usize) {
     }
 }
 
-fn display_type(node: &SchemaNode) -> String {
-    let field_type = node.descriptor.field_type.as_str();
+fn display_type(registry: &SchemaRegistry, node: &SchemaNode, depth: usize) -> String {
+    if depth > MAX_EXPLAIN_DEPTH {
+        return "Object".to_owned();
+    }
+    let field_type = registry.resolved_type(node);
     if field_type == "array" {
-        return node.item.as_deref().map_or_else(
+        return registry.resolved_item(node).map_or_else(
             || "[]Object".to_owned(),
             |item| {
                 let mut text = String::from("[]");
-                text.push_str(&display_type(item));
+                text.push_str(&display_type(registry, item, depth + 1));
                 text
             },
         );
     }
-    match field_type {
-        "object" | "" => "Object".to_owned(),
-        other => other.to_owned(),
+    if field_type == "object" || field_type.is_empty() {
+        if let Some(additional) = registry.effective_additional_properties(node) {
+            let mut text = String::from("map[string]");
+            text.push_str(&display_type(registry, additional, depth + 1));
+            return text;
+        }
+        return "Object".to_owned();
     }
+    field_type.to_owned()
 }
 
 fn version_label(gvk: GvkRef<'_>) -> String {
@@ -62,24 +74,103 @@ fn push_description(out: &mut ScratchBuf, description: &str, indent: usize) {
     }
 }
 
-fn render_field(out: &mut ScratchBuf, node: &SchemaNode, indent: usize, recursive: bool) {
+fn render_field<'a>(
+    registry: &'a SchemaRegistry,
+    out: &mut ScratchBuf,
+    node: &'a SchemaNode,
+    indent: usize,
+    recursive: bool,
+    visited: &mut Vec<&'a str>,
+    depth: usize,
+) {
     push_spaces(out, indent);
     out.push_str(&node.descriptor.name);
     out.push_byte(b'\t');
     out.push_byte(b'<');
-    out.push_str(&display_type(node));
+    out.push_str(&display_type(registry, node, 0));
     out.push_str(">\n");
-    if !node.descriptor.description.is_empty() {
-        push_description(out, &node.descriptor.description, indent + 2);
+    let description = registry.effective_description(node);
+    if !description.is_empty() {
+        push_description(out, description, indent + 2);
     }
-    if recursive {
-        render_children(out, node.child_fields_for_display(), indent + 3, true);
+    if recursive && depth < MAX_EXPLAIN_DEPTH {
+        render_node_children(registry, out, node, indent + 3, visited, depth + 1);
     }
 }
 
-fn render_children(out: &mut ScratchBuf, fields: &[SchemaNode], indent: usize, recursive: bool) {
+fn unwrap_array<'a>(registry: &'a SchemaRegistry, node: &'a SchemaNode) -> Option<&'a SchemaNode> {
+    let mut current = node;
+    let mut hops = 0usize;
+    while registry.resolved_type(current) == "array" {
+        if hops > MAX_SCHEMA_REF_HOPS {
+            return None;
+        }
+        current = registry.resolved_item(current)?;
+        hops += 1;
+    }
+    Some(current)
+}
+
+fn render_node_children<'a>(
+    registry: &'a SchemaRegistry,
+    out: &mut ScratchBuf,
+    node: &'a SchemaNode,
+    indent: usize,
+    visited: &mut Vec<&'a str>,
+    depth: usize,
+) {
+    if depth >= MAX_EXPLAIN_DEPTH {
+        return;
+    }
+    let Some(node) = unwrap_array(registry, node) else {
+        return;
+    };
+    let mut names: Vec<&'a str> = Vec::new();
+    let mut layers: Vec<&'a SchemaNode> = vec![node];
+    let mut current = node;
+    for _ in 0..MAX_SCHEMA_REF_HOPS {
+        let Some(name) = current.descriptor.target_schema.as_deref() else {
+            break;
+        };
+        if visited.contains(&name) || names.contains(&name) {
+            break;
+        }
+        let Some(mut target) = registry.schema_named(name) else {
+            break;
+        };
+        let mut target_hops = 0usize;
+        while registry.resolved_type(target) == "array" {
+            if target_hops > MAX_SCHEMA_REF_HOPS {
+                break;
+            }
+            let Some(item) = registry.resolved_item(target) else {
+                break;
+            };
+            target = item;
+            target_hops += 1;
+        }
+        names.push(name);
+        layers.push(target);
+        current = target;
+    }
+    let mut seen = BTreeSet::new();
+    let mut fields: Vec<&'a SchemaNode> = Vec::new();
+    for layer in &layers {
+        for field in &layer.fields {
+            if seen.insert(field.descriptor.name.as_str()) {
+                fields.push(field);
+            }
+        }
+    }
+    fields.sort_by(|left, right| left.descriptor.name.cmp(&right.descriptor.name));
+    for name in &names {
+        visited.push(*name);
+    }
     for field in fields {
-        render_field(out, field, indent, recursive);
+        render_field(registry, out, field, indent, true, visited, depth);
+    }
+    for _ in 0..names.len() {
+        visited.pop();
     }
 }
 
@@ -127,15 +218,19 @@ impl SchemaRegistry {
         }
         out.push_byte(b' ');
         out.push_byte(b'<');
-        out.push_str(&display_type(target));
+        out.push_str(&display_type(self, target, 0));
         out.push_str(">\n");
         out.push_str("DESCRIPTION:\n");
-        push_description(out, &target.descriptor.description, 5);
-        let children = target.child_fields_for_display();
+        let description = self.effective_description(target);
+        push_description(out, description, 5);
+        let children = self.effective_fields(target);
         if !children.is_empty() {
             out.push_byte(b'\n');
             out.push_str("FIELDS:\n");
-            render_children(out, children, 3, recursive);
+            let mut visited = Vec::new();
+            for child in children {
+                render_field(self, out, child, 3, recursive, &mut visited, 0);
+            }
         }
         Ok(())
     }

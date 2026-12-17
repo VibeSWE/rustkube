@@ -43,6 +43,21 @@ const API_GROUPS_JSON: &str = r#"{
       "name":"apps",
       "versions":[{"groupVersion":"apps/v1","version":"v1"}],
       "preferredVersion":{"groupVersion":"apps/v1","version":"v1"}
+    },
+    {
+      "name":"batch",
+      "versions":[{"groupVersion":"batch/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"batch/v1","version":"v1"}
+    },
+    {
+      "name":"networking.k8s.io",
+      "versions":[{"groupVersion":"networking.k8s.io/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"networking.k8s.io/v1","version":"v1"}
+    },
+    {
+      "name":"rbac.authorization.k8s.io",
+      "versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}
     }
   ]
 }"#;
@@ -55,6 +70,8 @@ const CORE_API_RESOURCES_JSON: &str = r#"{
     {"name":"configmaps","singularName":"configmap","namespaced":true,"kind":"ConfigMap","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["cm"]},
     {"name":"secrets","singularName":"secret","namespaced":true,"kind":"Secret","verbs":["get","list","watch","create","update","patch","delete"]},
     {"name":"namespaces","singularName":"namespace","namespaced":false,"kind":"Namespace","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["ns"]},
+    {"name":"services","singularName":"service","namespaced":true,"kind":"Service","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["svc"]},
+    {"name":"serviceaccounts","singularName":"serviceaccount","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["sa"]},
     {"name":"widgets","singularName":"widget","namespaced":true,"kind":"Widget","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["wdg"]}
   ]
 }"#;
@@ -64,6 +81,34 @@ const APPS_API_RESOURCES_JSON: &str = r#"{
   "groupVersion":"apps/v1",
   "resources":[
     {"name":"deployments","singularName":"deployment","namespaced":true,"kind":"Deployment","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["deploy"],"categories":["all"]}
+  ]
+}"#;
+const BATCH_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"batch/v1",
+  "resources":[
+    {"name":"jobs","singularName":"job","namespaced":true,"kind":"Job","verbs":["get","list","watch","create","update","patch","delete"]},
+    {"name":"cronjobs","singularName":"cronjob","namespaced":true,"kind":"CronJob","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["cj"]}
+  ]
+}"#;
+const NETWORKING_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"networking.k8s.io/v1",
+  "resources":[
+    {"name":"ingresses","singularName":"ingress","namespaced":true,"kind":"Ingress","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["ing"]}
+  ]
+}"#;
+const RBAC_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"rbac.authorization.k8s.io/v1",
+  "resources":[
+    {"name":"roles","singularName":"role","namespaced":true,"kind":"Role","verbs":["get","list","watch","create","update","patch","delete"]},
+    {"name":"clusterroles","singularName":"clusterrole","namespaced":false,"kind":"ClusterRole","verbs":["get","list","watch","create","update","patch","delete"]},
+    {"name":"rolebindings","singularName":"rolebinding","namespaced":true,"kind":"RoleBinding","verbs":["get","list","watch","create","update","patch","delete"]},
+    {"name":"clusterrolebindings","singularName":"clusterrolebinding","namespaced":false,"kind":"ClusterRoleBinding","verbs":["get","list","watch","create","update","patch","delete"]}
   ]
 }"#;
 const VERSION_JSON: &str = r#"{
@@ -195,6 +240,13 @@ fn handle_get(path: &str, store: &Store) -> Response<Full<Bytes>> {
         "/apis" => return json_response(200, API_GROUPS_JSON.to_owned()),
         "/api/v1" => return json_response(200, CORE_API_RESOURCES_JSON.to_owned()),
         "/apis/apps/v1" => return json_response(200, APPS_API_RESOURCES_JSON.to_owned()),
+        "/apis/batch/v1" => return json_response(200, BATCH_API_RESOURCES_JSON.to_owned()),
+        "/apis/networking.k8s.io/v1" => {
+            return json_response(200, NETWORKING_API_RESOURCES_JSON.to_owned());
+        }
+        "/apis/rbac.authorization.k8s.io/v1" => {
+            return json_response(200, RBAC_API_RESOURCES_JSON.to_owned());
+        }
         "/version" => return json_response(200, VERSION_JSON.to_owned()),
         _ => {}
     }
@@ -615,7 +667,10 @@ fn cli_apply_get_diff_completions_against_mock_apiserver() {
 
     let version = run_cli(&["version", "--client"], temp.path(), None);
     assert!(version.status.success());
-    assert!(stdout_of(&version).starts_with("Client Version: v"));
+    assert_eq!(
+        stdout_of(&version),
+        format!("Client Version: v{}\n", env!("CARGO_PKG_VERSION"))
+    );
 
     let help = run_cli(&["--help"], temp.path(), None);
     assert!(help.status.success());
@@ -816,7 +871,7 @@ fn plugin_discovery_dispatch_shadowing_and_exit_codes() {
     );
     let list_err = stderr_of(&list);
     assert!(list_err.contains("overshadowed by a similarly named plugin"));
-    assert!(list_err.contains("1 plugin warning was found"));
+    assert!(list_err.contains("one plugin warning was found"));
 
     let clean_path = format!("{}:{base_path}", bin_dir.display());
     let list_clean = run_cli(&["plugin", "list"], temp.path(), Some(&clean_path));
@@ -854,6 +909,42 @@ fn plugin_discovery_dispatch_shadowing_and_exit_codes() {
     assert_eq!(failing.status.code(), Some(7));
     assert_eq!(stdout_of(&failing), "");
     assert_eq!(stderr_of(&failing), "failing-plugin:boom\n");
+
+    let empty_dir = temp.path().join("empty-bin");
+    fs::create_dir_all(&empty_dir).expect("empty dir");
+    let no_plugins = run_cli(
+        &["plugin", "list"],
+        temp.path(),
+        Some(&empty_dir.to_string_lossy()),
+    );
+    assert_eq!(no_plugins.status.code(), Some(1));
+    let no_plugins_err = stderr_of(&no_plugins);
+    assert!(
+        no_plugins_err.contains("error: unable to find any kubectl plugins in your PATH"),
+        "{no_plugins_err}"
+    );
+
+    let builtin_dir = temp.path().join("builtin-bin");
+    fs::create_dir_all(&builtin_dir).expect("builtin dir");
+    write_plugin(
+        &builtin_dir.join("kubectl-version"),
+        "#!/bin/sh\necho plugin-version\n",
+    );
+    let builtin_path = builtin_dir.to_string_lossy().into_owned();
+    let shadow_builtin = run_cli(&["plugin", "list"], temp.path(), Some(&builtin_path));
+    assert_eq!(shadow_builtin.status.code(), Some(1));
+    let shadow_builtin_err = stderr_of(&shadow_builtin);
+    assert!(
+        shadow_builtin_err
+            .contains("kubectl-version overwrites existing command: \"kubectl version\""),
+        "{shadow_builtin_err}"
+    );
+    assert!(stdout_of(&shadow_builtin).contains("The following compatible plugins are available:"));
+
+    let builtin_wins = run_cli(&["version", "--client"], temp.path(), Some(&builtin_path));
+    assert!(builtin_wins.status.success());
+    assert!(stdout_of(&builtin_wins).starts_with("Client Version: v"));
+    assert!(!stdout_of(&builtin_wins).contains("plugin-version"));
 }
 
 #[test]
@@ -1135,4 +1226,694 @@ fn cli_streaming_logs_exec_exit_code_and_attach_against_mock_apiserver() {
     );
     assert_eq!(stdout_of(&attach), "attach-out\n");
     assert_eq!(stderr_of(&attach), "attach-err\n");
+}
+
+#[test]
+fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
+    let server = MockServer::start();
+    let temp = TempDir::new("create-wave1");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+    server.store.lock().expect("store lock").insert(
+        "/apis/batch/v1/namespaces/default/cronjobs/source".to_owned(),
+        r#"{"apiVersion":"batch/v1","kind":"CronJob","metadata":{"name":"source","namespace":"default"},"spec":{"schedule":"* * * * *","jobTemplate":{"metadata":{},"spec":{"template":{"metadata":{},"spec":{"containers":[{"name":"c","image":"busybox"}],"restartPolicy":"OnFailure"}}}}}}"#.to_owned(),
+    );
+
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "create",
+                "deployment",
+                "web",
+                "--image=nginx:1.27,redis:7",
+                "--replicas=2",
+                "--port=8080",
+                "--dry-run=client",
+            ],
+            "deployment/web created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "deploy",
+                "worker",
+                "--image=busybox",
+                "--dry-run=client",
+                "--",
+                "sh",
+                "-c",
+                "echo hi",
+            ],
+            "deployment/worker created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "service",
+                "clusterip",
+                "api",
+                "--tcp=80:8080",
+                "--clusterip=10.0.0.1",
+                "--dry-run=client",
+            ],
+            "service/api created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "svc",
+                "nodeport",
+                "web",
+                "--tcp=80",
+                "--node-port=30080",
+                "--dry-run=client",
+            ],
+            "service/web created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "service",
+                "loadbalancer",
+                "lb",
+                "--tcp=443",
+                "--dry-run=client",
+            ],
+            "service/lb created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "service",
+                "externalname",
+                "ext",
+                "--external-name=example.com",
+                "--dry-run=client",
+            ],
+            "service/ext created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "job",
+                "pi",
+                "--image=perl",
+                "--dry-run=client",
+                "--",
+                "perl",
+                "-e",
+                "print 1",
+            ],
+            "job/pi created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "job",
+                "from-cron",
+                "--from=cronjob/source",
+                "--dry-run=client",
+            ],
+            "job/from-cron created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "cj",
+                "tick",
+                "--image=busybox",
+                "--schedule=*/5 * * * *",
+                "--restart=Never",
+                "--dry-run=client",
+                "--",
+                "date",
+            ],
+            "cronjob/tick created (dry run)",
+        ),
+        (
+            &["create", "sa", "bot", "--dry-run=client"],
+            "serviceaccount/bot created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "ing",
+                "web",
+                "--class=nginx",
+                "--rule=example.com/foo=svc:80",
+                "--default-backend=default:80",
+                "--dry-run=client",
+            ],
+            "ingress/web created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "role",
+                "reader",
+                "--verb=get,list",
+                "--resource=pods,deployments.apps",
+                "--resource-name=foo",
+                "--dry-run=client",
+            ],
+            "role/reader created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "clusterrole",
+                "node-reader",
+                "--verb=get",
+                "--resource=nodes",
+                "--dry-run=client",
+            ],
+            "clusterrole/node-reader created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "rolebinding",
+                "rb",
+                "--role=reader",
+                "--serviceaccount=team:bot",
+                "--user=alice",
+                "--group=devs",
+                "--dry-run=client",
+            ],
+            "rolebinding/rb created (dry run)",
+        ),
+        (
+            &[
+                "create",
+                "clusterrolebinding",
+                "crb",
+                "--clusterrole=node-reader",
+                "--user=alice",
+                "--dry-run=client",
+            ],
+            "clusterrolebinding/crb created (dry run)",
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let mut full = vec!["--kubeconfig", kubeconfig_arg.as_str()];
+        full.extend_from_slice(args);
+        let output = run_cli(&full, temp.path(), None);
+        assert!(
+            output.status.success(),
+            "create failed for {args:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            stdout_of(&output).contains(expected),
+            "expected `{expected}` in stdout for {args:?}, got {}",
+            stdout_of(&output)
+        );
+    }
+}
+
+#[test]
+fn cli_wave1_config_subcommands_rewrite_kubeconfig() {
+    let temp = TempDir::new("config-wave1");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    let kubeconfig_text = "apiVersion: v1\nkind: Config\ncurrent-context: test\nclusters:\n- name: test\n  cluster:\n    server: http://127.0.0.1:1\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\n    namespace: default\nusers:\n- name: test\n  user:\n    token: test-token\n";
+    fs::write(&kubeconfig_path, kubeconfig_text).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let set_context_current = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "config",
+            "set-context",
+            "--current",
+            "--namespace=prod",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        set_context_current.status.success(),
+        "set-context --current failed: {}",
+        stderr_of(&set_context_current)
+    );
+
+    let view = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "config",
+            "view",
+            "--minify",
+            "--raw",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(view.status.success(), "view failed: {}", stderr_of(&view));
+    assert!(stdout_of(&view).contains("namespace: prod"));
+
+    let rename = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "config",
+            "rename-context",
+            "test",
+            "renamed",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        rename.status.success(),
+        "rename failed: {}",
+        stderr_of(&rename)
+    );
+
+    let current = run_cli(
+        &["--kubeconfig", &kubeconfig_arg, "config", "current-context"],
+        temp.path(),
+        None,
+    );
+    assert!(current.status.success());
+    assert_eq!(stdout_of(&current), "renamed\n");
+
+    let set = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "config",
+            "set",
+            "preferences.colors",
+            "true",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        set.status.success(),
+        "config set failed: {}",
+        stderr_of(&set)
+    );
+
+    let unset = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "config",
+            "unset",
+            "preferences.colors",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        unset.status.success(),
+        "config unset failed: {}",
+        stderr_of(&unset)
+    );
+
+    for args in [
+        vec![
+            "--kubeconfig",
+            kubeconfig_arg.as_str(),
+            "config",
+            "delete-context",
+            "renamed",
+        ],
+        vec![
+            "--kubeconfig",
+            kubeconfig_arg.as_str(),
+            "config",
+            "delete-cluster",
+            "test",
+        ],
+        vec![
+            "--kubeconfig",
+            kubeconfig_arg.as_str(),
+            "config",
+            "delete-user",
+            "test",
+        ],
+    ] {
+        let output = run_cli(&args, temp.path(), None);
+        assert!(
+            output.status.success(),
+            "config delete failed for {args:?}: {}",
+            stderr_of(&output)
+        );
+    }
+}
+
+#[test]
+fn cli_wave1_apply_prune_auth_reconcile_jsonpath_as_json_and_explain() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    let temp = TempDir::new("wave1-misc");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let jsonpath = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "get",
+            "pods",
+            "-o",
+            "jsonpath-as-json={.items[*].metadata.name}",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        jsonpath.status.success(),
+        "jsonpath-as-json failed: {}",
+        stderr_of(&jsonpath)
+    );
+    let json_text = stdout_of(&jsonpath);
+    assert!(json_text.starts_with("[\n"), "{json_text}");
+    assert!(json_text.ends_with("]\n"), "{json_text}");
+    assert!(json_text.contains("\"pod-a\""), "{json_text}");
+
+    let explain = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "explain",
+            "deployment.spec.template",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        explain.status.success(),
+        "online explain failed: {}",
+        stderr_of(&explain)
+    );
+    assert!(stdout_of(&explain).contains("KIND:     Deployment"));
+
+    let manifest = temp.path().join("configmap.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: new-cm\n  labels:\n    app: web\ndata:\n  A: new\n",
+    )
+    .expect("write manifest");
+    let manifest_arg = manifest.to_string_lossy().into_owned();
+    server.store.lock().expect("store lock").insert(
+        "/api/v1/namespaces/default/configmaps/old-cm".to_owned(),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"old-cm","namespace":"default","labels":{"app":"web"},"annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{}"}},"data":{"A":"old"}}"#.to_owned(),
+    );
+    server.store.lock().expect("store lock").insert(
+        "/api/v1/namespaces/default/configmaps/keep-cm".to_owned(),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"keep-cm","namespace":"default","labels":{"app":"web"}},"data":{"A":"keep"}}"#.to_owned(),
+    );
+
+    let apply_dry_run = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "apply",
+            "-f",
+            &manifest_arg,
+            "--prune",
+            "--all",
+            "--prune-allowlist=core/v1/ConfigMap",
+            "--dry-run=client",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        apply_dry_run.status.success(),
+        "apply prune dry-run failed: {}",
+        stderr_of(&apply_dry_run)
+    );
+    let dry_out = stdout_of(&apply_dry_run);
+    assert!(
+        dry_out.contains("configmap/new-cm created (dry run)"),
+        "{dry_out}"
+    );
+    assert!(
+        dry_out.contains("configmap/old-cm pruned (dry run)"),
+        "{dry_out}"
+    );
+
+    let apply = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "apply",
+            "-f",
+            &manifest_arg,
+            "--prune",
+            "--selector=app=web",
+            "--prune-allowlist=core/v1/ConfigMap",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        apply.status.success(),
+        "apply prune failed: {}",
+        stderr_of(&apply)
+    );
+    let apply_out = stdout_of(&apply);
+    assert!(
+        apply_out.contains("configmap/new-cm created"),
+        "{apply_out}"
+    );
+    assert!(apply_out.contains("configmap/old-cm pruned"), "{apply_out}");
+    {
+        let store = server.store.lock().expect("store lock");
+        assert!(
+            store.contains_key("/api/v1/namespaces/default/configmaps/new-cm"),
+            "new-cm missing"
+        );
+        assert!(
+            !store.contains_key("/api/v1/namespaces/default/configmaps/old-cm"),
+            "old-cm should have been pruned"
+        );
+        assert!(
+            store.contains_key("/api/v1/namespaces/default/configmaps/keep-cm"),
+            "keep-cm should remain"
+        );
+    }
+
+    let rbac_manifest = temp.path().join("role.yaml");
+    fs::write(
+        &rbac_manifest,
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: reader\n  namespace: default\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\"]\n  verbs: [\"get\", \"list\"]\n",
+    )
+    .expect("write rbac manifest");
+    let rbac_arg = rbac_manifest.to_string_lossy().into_owned();
+    let reconcile = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "auth",
+            "reconcile",
+            "-f",
+            &rbac_arg,
+            "--remove-extra-permissions",
+            "--remove-extra-subjects",
+            "--dry-run=client",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        reconcile.status.success(),
+        "auth reconcile failed: {}",
+        stderr_of(&reconcile)
+    );
+    assert!(
+        stdout_of(&reconcile)
+            .contains("role.rbac.authorization.k8s.io/reader reconciled (dry run)"),
+        "{}",
+        stdout_of(&reconcile)
+    );
+}
+
+#[test]
+fn cli_wave1_logs_exec_and_rollout_flags_are_accepted() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    let temp = TempDir::new("wave1-stream");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let logs = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "logs",
+            "pod-a",
+            "-c",
+            "web",
+            "--since-time=2024-01-01T00:00:00Z",
+            "--ignore-errors",
+            "--max-log-requests=2",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(logs.status.success(), "logs failed: {}", stderr_of(&logs));
+    assert!(stdout_of(&logs).contains("log-line-one"));
+
+    let exec = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "exec",
+            "pod-a",
+            "-c",
+            "web",
+            "-q",
+            "--pod-running-timeout=5s",
+            "--",
+            "echo",
+            "hi",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(exec.status.success(), "exec failed: {}", stderr_of(&exec));
+    assert!(stdout_of(&exec).contains("exec-ok"));
+
+    let attach = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "attach",
+            "pod-a",
+            "-c",
+            "web",
+            "--quiet",
+            "--pod-running-timeout",
+            "3s",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        attach.status.success(),
+        "attach failed: {}",
+        stderr_of(&attach)
+    );
+
+    let bad_revision = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "rollout",
+            "history",
+            "deployment",
+            "web",
+            "--revision=not-a-number",
+        ],
+        temp.path(),
+        None,
+    );
+    assert_eq!(bad_revision.status.code(), Some(2));
+    assert!(stderr_of(&bad_revision).contains("invalid --revision"));
+}
+
+#[test]
+fn subcommand_help_exits_zero_without_plugin_fallback() {
+    let temp = TempDir::new("subcommand-help");
+    let plugin_dir = temp.path().join("create-plugins");
+    fs::create_dir_all(&plugin_dir).expect("plugin dir");
+    write_plugin(
+        &plugin_dir.join("kubectl-create-cronjob"),
+        "#!/bin/sh\necho plugin-cronjob-invoked\n",
+    );
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{base_path}", plugin_dir.display());
+    for args in [
+        &["create", "cronjob", "--help"][..],
+        &["create", "--help"][..],
+        &["get", "-h"][..],
+        &["apply", "--help"][..],
+        &["delete", "--help"][..],
+    ] {
+        let output = run_cli(args, temp.path(), Some(&path_env));
+        assert!(
+            output.status.success(),
+            "help failed for {args:?}: {}",
+            stderr_of(&output)
+        );
+        let out = stdout_of(&output);
+        assert!(out.contains("Usage:"), "{args:?} -> {out}");
+        assert!(!out.contains("plugin-cronjob-invoked"), "{args:?} -> {out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn kubectl_path_env_is_injected_from_invoked_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new("kubectl-path");
+    let kubectl_dir = temp.path().join("symlink-bin");
+    let plugin_dir = temp.path().join("plugins");
+    fs::create_dir_all(&kubectl_dir).expect("kubectl dir");
+    fs::create_dir_all(&plugin_dir).expect("plugin dir");
+    let kubectl_link = kubectl_dir.join("kubectl");
+    symlink(env!("CARGO_BIN_EXE_kctl"), &kubectl_link).expect("symlink kubectl");
+    write_plugin(
+        &plugin_dir.join("kubectl-baz"),
+        "#!/bin/sh\necho \"I am plugin baz\"\necho \"KUBECTL_PATH=${KUBECTL_PATH:-<UNSET>}\"\necho \"CUSTOM_ENV_VAR=${CUSTOM_ENV_VAR:-<UNSET>}\"\n",
+    );
+    let path_env = format!("{}:{}", kubectl_dir.display(), plugin_dir.display());
+
+    let output = Command::new("/bin/sh")
+        .args(["-c", "kubectl baz"])
+        .env("PATH", &path_env)
+        .env("HOME", temp.path())
+        .env_remove("KUBECONFIG")
+        .env("KUBECTL_PATH", "invalid")
+        .env("CUSTOM_ENV_VAR", "abc")
+        .output()
+        .expect("run kubectl via symlink");
+    assert!(
+        output.status.success(),
+        "plugin failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(out.contains("I am plugin baz"), "{out}");
+    assert!(
+        out.contains(&format!("KUBECTL_PATH={}\n", kubectl_link.display())),
+        "{out}"
+    );
+    assert!(!out.contains("KUBECTL_PATH=invalid"), "{out}");
+    assert!(out.contains("CUSTOM_ENV_VAR=abc"), "{out}");
+
+    let direct = Command::new(&kubectl_link)
+        .arg("baz")
+        .env("PATH", &path_env)
+        .env("HOME", temp.path())
+        .env_remove("KUBECONFIG")
+        .env("KUBECTL_PATH", "invalid")
+        .env_remove("CUSTOM_ENV_VAR")
+        .output()
+        .expect("run symlink directly");
+    assert!(
+        direct.status.success(),
+        "direct plugin failed: {}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+    let direct_out = String::from_utf8_lossy(&direct.stdout);
+    assert!(
+        direct_out.contains(&format!("KUBECTL_PATH={}\n", kubectl_link.display())),
+        "{direct_out}"
+    );
+    assert!(
+        direct_out.contains("CUSTOM_ENV_VAR=<UNSET>"),
+        "{direct_out}"
+    );
 }

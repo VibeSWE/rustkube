@@ -1,14 +1,21 @@
-//! Admin commands: `auth can-i`, `auth whoami`, `certificate`, and `cluster-info`.
+//! Admin commands: `auth can-i`, `auth whoami`, `auth reconcile`, `certificate`, and
+//! `cluster-info`.
 
-use kctl_client::{CreateOptions, Gvr, ListOptions, PatchType};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use kctl_client::{CreateOptions, Gvr, ListOptions, PatchType, UpdateOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::DryRunMode;
+use kctl_cmd_core::manifest::{
+    DryRunMode, collect_source_docs, require_doc_name, set_metadata_string,
+};
+use kctl_dyndoc::ScratchBuf;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, array_nodes, doc_json_bytes, field, get_json, j_doc, node_j, patch_object, path_bool,
-    write_line, write_table, write_text,
+    J, array_nodes, doc_json_bytes, doc_kind, doc_namespace, field, get_json, j_doc, node_j,
+    patch_object, path_bool, path_str, usage_error, write_line, write_table, write_text,
 };
 
 /// Arguments for `auth can-i`.
@@ -31,6 +38,27 @@ pub struct AuthCanIArgs {
 pub struct AuthWhoamiArgs {
     /// Optional impersonated user hint.
     pub as_user: Option<String>,
+    /// Optional output format (`json` or `yaml`).
+    pub output: Option<String>,
+}
+
+/// Arguments for `auth reconcile`.
+#[derive(Clone, Debug, Default)]
+pub struct AuthReconcileArgs {
+    /// Manifest file, directory, or `-` for stdin.
+    pub filename: Option<PathBuf>,
+    /// Recursively traverse directories passed to `filename`.
+    pub filename_recursive: bool,
+    /// Kustomize directory to build and reconcile (`-k`).
+    pub kustomize: Option<PathBuf>,
+    /// Explicit namespace override for namespaced RBAC objects.
+    pub namespace: Option<String>,
+    /// Replace Role/ClusterRole rules with the desired rules instead of unioning.
+    pub remove_extra_permissions: bool,
+    /// Replace binding subjects with the desired subjects instead of unioning.
+    pub remove_extra_subjects: bool,
+    /// Dry-run execution mode.
+    pub dry_run: DryRunMode,
 }
 
 /// Decision applied by `certificate approve|deny`.
@@ -251,13 +279,211 @@ async fn auth_list(
     )
 }
 
+fn canonical_j(value: &J) -> Result<String, CmdError> {
+    let doc = j_doc(value)?;
+    let mut buffer = ScratchBuf::new();
+    kctl_dyndoc::encode_json(&doc, &mut buffer)?;
+    Ok(buffer.as_str().to_owned())
+}
+
+fn field_j<'a>(value: &'a J, key: &str) -> Option<&'a J> {
+    match value {
+        J::Object(pairs) => pairs
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, item)| item),
+        _ => None,
+    }
+}
+
+fn array_field(value: &J, key: &str) -> Vec<J> {
+    match field_j(value, key) {
+        Some(J::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn set_field(value: &mut J, key: &str, replacement: J) {
+    if let J::Object(pairs) = value {
+        if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == key) {
+            slot.1 = replacement;
+        } else {
+            pairs.push((key.to_owned(), replacement));
+        }
+    }
+}
+
+fn union_j(existing: Vec<J>, desired: Vec<J>) -> Result<Vec<J>, CmdError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in existing.into_iter().chain(desired) {
+        let key = canonical_j(&item)?;
+        if seen.insert(key) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+fn arrays_equal(left: &[J], right: &[J]) -> Result<bool, CmdError> {
+    Ok(canonical_j(&J::arr(left.to_vec()))? == canonical_j(&J::arr(right.to_vec()))?)
+}
+
+/// Executes `auth reconcile`, creating missing RBAC objects and unioning or replacing
+/// rules and subjects on existing ones.
+///
+/// # Errors
+/// Returns a command error for argument, manifest, API, conflict, decode, or output failures.
+#[allow(clippy::too_many_lines)]
+pub async fn run_auth_reconcile(
+    ctx: &CommandContext,
+    args: &AuthReconcileArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let client = ctx.require_client()?;
+    let docs = collect_source_docs(
+        args.filename.as_deref(),
+        args.filename_recursive,
+        args.kustomize.as_deref(),
+        None,
+    )?;
+    let suffix = args.dry_run.status_suffix();
+    for doc in docs {
+        let kind = doc_kind(&doc)
+            .ok_or_else(|| usage_error("RBAC manifest is missing kind"))?
+            .to_owned();
+        let (plural, namespaced) = match kind.as_str() {
+            "Role" => ("roles", true),
+            "ClusterRole" => ("clusterroles", false),
+            "RoleBinding" => ("rolebindings", true),
+            "ClusterRoleBinding" => ("clusterrolebindings", false),
+            other => {
+                return Err(usage_error(format!(
+                    "auth reconcile only supports Role, ClusterRole, RoleBinding, and ClusterRoleBinding; got kind {other}"
+                )));
+            }
+        };
+        let api_version = path_str(&doc, &["apiVersion"]).unwrap_or("");
+        if !api_version.is_empty() && api_version != "rbac.authorization.k8s.io/v1" {
+            return Err(usage_error(format!(
+                "auth reconcile requires apiVersion rbac.authorization.k8s.io/v1; got {api_version}"
+            )));
+        }
+        let name = require_doc_name(&doc)?;
+        let namespace = if namespaced {
+            Some(
+                args.namespace
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| doc_namespace(&doc).map(str::to_owned))
+                    .unwrap_or_else(|| ctx.default_namespace().to_owned()),
+            )
+        } else {
+            None
+        };
+        let mut desired = doc;
+        if let Some(ns) = namespace.as_deref() {
+            if doc_namespace(&desired) != Some(ns) {
+                desired = set_metadata_string(&desired, "namespace", ns)?;
+            }
+        }
+        let gvr = Gvr::new("rbac.authorization.k8s.io", "v1", plural);
+        let existing = match get_json(client, &gvr, namespace.as_deref(), &name).await {
+            Ok(live) => Some(live),
+            Err(error) if error.kind() == kctl_cmd_core::CmdErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(live) = existing {
+            let desired_root = node_j(&desired, desired.root());
+            let live_root = node_j(&live, live.root());
+            let mut updated = live_root.clone();
+            let mut changed = false;
+            match kind.as_str() {
+                "Role" | "ClusterRole" => {
+                    let existing_rules = array_field(&live_root, "rules");
+                    let desired_rules = array_field(&desired_root, "rules");
+                    let rules = if args.remove_extra_permissions {
+                        desired_rules
+                    } else {
+                        union_j(existing_rules.clone(), desired_rules)?
+                    };
+                    if !arrays_equal(&existing_rules, &rules)? {
+                        set_field(&mut updated, "rules", J::arr(rules));
+                        changed = true;
+                    }
+                }
+                "RoleBinding" | "ClusterRoleBinding" => {
+                    let live_ref = field_j(&live_root, "roleRef");
+                    let desired_ref = field_j(&desired_root, "roleRef");
+                    let live_key = match live_ref {
+                        Some(value) => Some(canonical_j(value)?),
+                        None => None,
+                    };
+                    let desired_key = match desired_ref {
+                        Some(value) => Some(canonical_j(value)?),
+                        None => None,
+                    };
+                    if live_key != desired_key {
+                        return Err(usage_error(format!(
+                            "roleRef is immutable and cannot be changed for {kind}/{name}"
+                        )));
+                    }
+                    let existing_subjects = array_field(&live_root, "subjects");
+                    let desired_subjects = array_field(&desired_root, "subjects");
+                    let subjects = if args.remove_extra_subjects {
+                        desired_subjects
+                    } else {
+                        union_j(existing_subjects.clone(), desired_subjects)?
+                    };
+                    if !arrays_equal(&existing_subjects, &subjects)? {
+                        set_field(&mut updated, "subjects", J::arr(subjects));
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            if changed && args.dry_run != DryRunMode::Client {
+                let updated_doc = j_doc(&updated)?;
+                let body = doc_json_bytes(&updated_doc)?;
+                let options = UpdateOptions {
+                    dry_run: args.dry_run.api_value().map(str::to_owned),
+                    accept: Some(MIME_JSON.to_owned()),
+                    ..UpdateOptions::default()
+                };
+                client
+                    .update(&gvr, namespace.as_deref(), &name, &body, &options)
+                    .await?;
+            }
+        } else if args.dry_run != DryRunMode::Client {
+            let body = doc_json_bytes(&desired)?;
+            let options = CreateOptions {
+                dry_run: args.dry_run.api_value().map(str::to_owned),
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            };
+            client
+                .create(&gvr, namespace.as_deref(), &body, &options)
+                .await?;
+        }
+        write_line(
+            out,
+            &format!(
+                "{}.rbac.authorization.k8s.io/{name} reconciled{suffix}",
+                kind.to_ascii_lowercase()
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// Executes `auth whoami` via `authentication.k8s.io/v1` `SelfSubjectReview`.
 ///
 /// # Errors
 /// Returns a command error for API, decode, or output failures.
 pub async fn run_auth_whoami(
     ctx: &CommandContext,
-    _args: &AuthWhoamiArgs,
+    args: &AuthWhoamiArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
@@ -279,6 +505,31 @@ pub async fn run_auth_whoami(
         )
         .await?;
     let doc = response.json_doc()?;
+    if let Some(format) = args
+        .output
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return match format {
+            "json" => {
+                let mut buffer = ScratchBuf::new();
+                kctl_dyndoc::encode_json_pretty(&doc, &mut buffer)?;
+                buffer.push_byte(b'\n');
+                write_text(out, buffer.as_str())
+            }
+            "yaml" | "yml" => {
+                let mut text = crate::util::doc_yaml(&doc)?;
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                write_text(out, &text)
+            }
+            other => Err(usage_error(format!(
+                "unsupported output format `{other}` for auth whoami; expected json or yaml"
+            ))),
+        };
+    }
     let user_info = crate::util::path_node(&doc, &["status", "userInfo"]);
     let mut lines = Vec::new();
     if let Some(info) = user_info {

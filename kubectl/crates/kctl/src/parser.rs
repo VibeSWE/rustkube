@@ -12,10 +12,10 @@ use kctl_cmd_stream::{
     AttachArgs, CpArgs, DebugArgs, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
 };
 use kctl_cmd_workloads::{
-    AuthCanIArgs, AuthWhoamiArgs, AutoscaleArgs, CertificateArgs, CertificateDecision, CordonArgs,
-    DescribeArgs, DrainArgs, EditArgs, EventsArgs, ExplainArgs, ExposeArgs, RolloutAction,
-    RolloutArgs, RunArgs, ScaleArgs, SetAction, SetArgs, TaintArgs, TopArgs, TopTarget,
-    UncordonArgs,
+    AuthCanIArgs, AuthReconcileArgs, AuthWhoamiArgs, AutoscaleArgs, CertificateArgs,
+    CertificateDecision, CordonArgs, DescribeArgs, DrainArgs, EditArgs, EventsArgs, ExplainArgs,
+    ExposeArgs, RolloutAction, RolloutArgs, RunArgs, ScaleArgs, SetAction, SetArgs, TaintArgs,
+    TopArgs, TopTarget, UncordonArgs,
 };
 
 use crate::completion::CompletionShell;
@@ -43,7 +43,7 @@ pub(crate) enum InvocationKind {
     },
     Create {
         flags: GlobalFlags,
-        args: CreateArgs,
+        args: Box<CreateArgs>,
     },
     Replace {
         flags: GlobalFlags,
@@ -125,6 +125,10 @@ pub(crate) enum InvocationKind {
     AuthWhoami {
         flags: GlobalFlags,
         args: AuthWhoamiArgs,
+    },
+    AuthReconcile {
+        flags: GlobalFlags,
+        args: AuthReconcileArgs,
     },
     Certificate {
         flags: GlobalFlags,
@@ -282,6 +286,26 @@ fn take_bool(idx: &mut usize, inline: Option<&str>, flag: &str) -> Result<bool, 
 
 pub(crate) fn contains_global_flag(tokens: &[&str]) -> bool {
     tokens.iter().any(|token| is_global_flag_token(token))
+}
+
+/// Returns `true` when `--help`/`-h` is requested before a `--` terminator.
+pub(crate) fn args_request_help(args: &[&str]) -> bool {
+    for &arg in args {
+        if arg == "--" {
+            return false;
+        }
+        if let Some(inline) = match_long(arg, "--help").or_else(|| match_short_bool(arg, "-h")) {
+            match inline {
+                None => return true,
+                Some(raw) => {
+                    if parse_bool_text(raw, "--help").unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn is_builtin_command(command: &str) -> bool {
@@ -695,6 +719,10 @@ fn parse_output_format(raw: &str) -> Result<OutputFormat, KctlError> {
         other => {
             if let Some(expr) = other.strip_prefix("jsonpath=") {
                 Ok(OutputFormat::JsonPath(expr.to_owned()))
+            } else if let Some(expr) = other.strip_prefix("jsonpath-as-json=") {
+                Ok(OutputFormat::JsonPathAsJson(expr.to_owned()))
+            } else if other == "jsonpath-as-json" {
+                Ok(OutputFormat::JsonPathAsJson(String::new()))
             } else if let Some(spec) = other.strip_prefix("custom-columns=") {
                 Ok(OutputFormat::CustomColumns(spec.to_owned()))
             } else if let Some(path) = other.strip_prefix("custom-columns-file=") {
@@ -713,7 +741,7 @@ fn parse_output_format(raw: &str) -> Result<OutputFormat, KctlError> {
                 Err(err_cold(
                     2,
                     format!(
-                        "unsupported output format `{other}`; expected table, wide, name, json, yaml, jsonpath=, custom-columns=, go-template=, or a *-file variant"
+                        "unsupported output format `{other}`; expected table, wide, name, json, yaml, jsonpath=, jsonpath-as-json=, custom-columns=, go-template=, or a *-file variant"
                     ),
                 ))
             }
@@ -805,6 +833,16 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             args.sort_by = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--raw") {
+            let value = take_value(rest, &mut idx, inline, "--raw")?;
+            args.raw = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--subresource") {
+            let value = take_value(rest, &mut idx, inline, "--subresource")?;
+            args.subresource = Some(value.to_owned());
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--no-headers") {
             args.output.no_headers = take_bool(&mut idx, inline, "--no-headers")?;
             continue;
@@ -888,12 +926,23 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
             args.dry_run = take_dry_run(rest, &mut idx, inline)?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--prune") {
-            let _ = take_bool(&mut idx, inline, "--prune")?;
+            args.prune = take_bool(&mut idx, inline, "--prune")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--prune-allowlist") {
-            let _ = take_value(rest, &mut idx, inline, "--prune-allowlist")?;
+            let value = take_value(rest, &mut idx, inline, "--prune-allowlist")?;
+            args.prune_allowlist.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--all") {
+            args.all = take_bool(&mut idx, inline, "--all")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--load-restrictor") {
@@ -981,6 +1030,11 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         }
         if let Some(inline) = match_long(arg, "--force") {
             args.force = take_bool(&mut idx, inline, "--force")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--timeout") {
+            let value = take_value(rest, &mut idx, inline, "--timeout")?;
+            args.timeout = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--cascade") {
@@ -1090,17 +1144,29 @@ fn parse_patch(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
     })
 }
 
-#[allow(clippy::too_many_lines)]
+fn push_comma_values(values: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            values.push(trimmed.to_owned());
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = CreateArgs {
         namespace: globals.namespace.clone(),
         ..CreateArgs::default()
     };
     let mut positionals: Vec<&str> = Vec::new();
+    let mut command_args: Vec<String> = Vec::new();
     let mut idx = 0usize;
     while let Some(&arg) = rest.get(idx) {
         if arg == "--" {
-            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            for &token in rest.get(idx + 1..).unwrap_or(&[]) {
+                command_args.push(token.to_owned());
+            }
             break;
         }
         if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
@@ -1112,6 +1178,10 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
         {
             args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--save-config") {
+            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--from-literal") {
@@ -1134,6 +1204,111 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.secret_type = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--image") {
+            let value = take_value(rest, &mut idx, inline, "--image")?;
+            push_comma_values(&mut args.image, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--replicas") {
+            let value = take_value(rest, &mut idx, inline, "--replicas")?;
+            args.replicas = Some(parse_i32_flag(value, "--replicas")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--port") {
+            let value = take_value(rest, &mut idx, inline, "--port")?;
+            args.port = Some(parse_i32_flag(value, "--port")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--tcp") {
+            let value = take_value(rest, &mut idx, inline, "--tcp")?;
+            push_comma_values(&mut args.tcp, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--clusterip") {
+            let value = take_value(rest, &mut idx, inline, "--clusterip")?;
+            args.cluster_ip = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--node-port") {
+            let value = take_value(rest, &mut idx, inline, "--node-port")?;
+            args.node_port = Some(parse_i32_flag(value, "--node-port")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--external-name") {
+            let value = take_value(rest, &mut idx, inline, "--external-name")?;
+            args.external_name = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--from") {
+            let value = take_value(rest, &mut idx, inline, "--from")?;
+            args.from = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--schedule") {
+            let value = take_value(rest, &mut idx, inline, "--schedule")?;
+            args.schedule = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--restart") {
+            let value = take_value(rest, &mut idx, inline, "--restart")?;
+            args.restart = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--class") {
+            let value = take_value(rest, &mut idx, inline, "--class")?;
+            args.class_name = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--rule") {
+            let value = take_value(rest, &mut idx, inline, "--rule")?;
+            args.rules.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--default-backend") {
+            let value = take_value(rest, &mut idx, inline, "--default-backend")?;
+            args.default_backend = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--verb") {
+            let value = take_value(rest, &mut idx, inline, "--verb")?;
+            push_comma_values(&mut args.verbs, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--resource") {
+            let value = take_value(rest, &mut idx, inline, "--resource")?;
+            push_comma_values(&mut args.resources, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--resource-name") {
+            let value = take_value(rest, &mut idx, inline, "--resource-name")?;
+            args.resource_names.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--role") {
+            let value = take_value(rest, &mut idx, inline, "--role")?;
+            args.role = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--clusterrole") {
+            let value = take_value(rest, &mut idx, inline, "--clusterrole")?;
+            args.cluster_role = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--serviceaccount") {
+            let value = take_value(rest, &mut idx, inline, "--serviceaccount")?;
+            args.service_accounts.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--user") {
+            let value = take_value(rest, &mut idx, inline, "--user")?;
+            args.users.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--group") {
+            let value = take_value(rest, &mut idx, inline, "--group")?;
+            args.groups.push(value.to_owned());
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--dry-run") {
             args.dry_run = take_dry_run(rest, &mut idx, inline)?;
             continue;
@@ -1149,8 +1324,22 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         idx += 1;
     }
     if args.filename.is_none() {
-        if let Some(&generator) = positionals.first() {
-            args.generator = Some(generator.to_ascii_lowercase());
+        if let Some(&generator_raw) = positionals.first() {
+            let lowered = generator_raw.to_ascii_lowercase();
+            let canonical = match lowered.as_str() {
+                "deploy" | "deployment" | "deployments" => "deployment",
+                "svc" | "service" | "services" => "service",
+                "job" | "jobs" => "job",
+                "cj" | "cronjob" | "cronjobs" => "cronjob",
+                "sa" | "serviceaccount" | "serviceaccounts" => "serviceaccount",
+                "ing" | "ingress" | "ingresses" => "ingress",
+                "role" | "roles" => "role",
+                "clusterrole" | "clusterroles" => "clusterrole",
+                "rolebinding" | "rolebindings" => "rolebinding",
+                "clusterrolebinding" | "clusterrolebindings" => "clusterrolebinding",
+                _ => lowered.as_str(),
+            };
+            args.generator = Some(canonical.to_owned());
             let mut cursor = 1usize;
             if args.generator.as_deref() == Some("secret")
                 && positionals
@@ -1158,19 +1347,38 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
                     .is_some_and(|token| token.eq_ignore_ascii_case("generic"))
             {
                 cursor += 1;
+            } else if args.generator.as_deref() == Some("service") {
+                if let Some(&kind_token) = positionals.get(cursor) {
+                    let kind_lower = kind_token.to_ascii_lowercase();
+                    let service_type = match kind_lower.as_str() {
+                        "clusterip" => Some("ClusterIP"),
+                        "nodeport" => Some("NodePort"),
+                        "loadbalancer" => Some("LoadBalancer"),
+                        "externalname" => Some("ExternalName"),
+                        _ => None,
+                    };
+                    if let Some(service_type) = service_type {
+                        args.service_type = Some(service_type.to_owned());
+                        cursor += 1;
+                    }
+                }
             }
             if let Some(&name) = positionals.get(cursor) {
                 args.name = Some(name.to_owned());
                 cursor += 1;
             }
-            if positionals.len() > cursor {
-                return Err(err_cold(2, "unexpected extra arguments for `create`"));
+            if let Some(&extra) = positionals.get(cursor) {
+                return Err(err_cold(
+                    2,
+                    format!("unexpected extra argument `{extra}` for `create`"),
+                ));
             }
         }
     }
+    args.command = command_args;
     Ok(InvocationKind::Create {
         flags: globals,
-        args,
+        args: Box::new(args),
     })
 }
 
@@ -1193,8 +1401,17 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--save-config") {
+            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--force") {
             args.force = take_bool(&mut idx, inline, "--force")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--subresource") {
+            let value = take_value(rest, &mut idx, inline, "--subresource")?;
+            args.subresource = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--dry-run") {
@@ -1389,12 +1606,13 @@ fn parse_config(
     let Some(&action) = rest.first() else {
         return Err(err_cold(
             2,
-            "config requires a subcommand (get-contexts, current-context, use-context, view, set-context, set-cluster, set-credentials)",
+            "config requires a subcommand (get-contexts, current-context, use-context, view, set-context, set-cluster, set-credentials, delete-context, delete-cluster, delete-user, rename-context, set, unset)",
         ));
     };
     let mut positionals: Vec<&str> = Vec::new();
     let mut minify = false;
     let mut raw = false;
+    let mut current = false;
     let mut cluster: Option<String> = None;
     let mut user: Option<String> = None;
     let mut certificate_authority: Option<String> = None;
@@ -1414,6 +1632,10 @@ fn parse_config(
         }
         if let Some(inline) = match_long(arg, "--raw") {
             raw = take_bool(&mut idx, inline, "--raw")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--current") {
+            current = take_bool(&mut idx, inline, "--current")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--flatten") {
@@ -1474,14 +1696,119 @@ fn parse_config(
         }
         "view" => ConfigAction::View { minify, raw },
         "set-context" => {
+            if current {
+                if let Some(&name) = positionals.first() {
+                    return Err(err_cold(
+                        2,
+                        format!(
+                            "config set-context does not accept context name `{name}` with --current"
+                        ),
+                    ));
+                }
+                ConfigAction::SetContextCurrent {
+                    cluster,
+                    user,
+                    namespace: globals.namespace.clone(),
+                }
+            } else {
+                let Some(&name) = positionals.first() else {
+                    return Err(err_cold(
+                        2,
+                        "config set-context requires a context name or --current",
+                    ));
+                };
+                ConfigAction::SetContext {
+                    name: name.to_owned(),
+                    cluster,
+                    user,
+                    namespace: globals.namespace.clone(),
+                }
+            }
+        }
+        "delete-context" => {
             let Some(&name) = positionals.first() else {
-                return Err(err_cold(2, "config set-context requires a context name"));
+                return Err(err_cold(2, "config delete-context requires a context name"));
             };
-            ConfigAction::SetContext {
+            ConfigAction::DeleteContext {
                 name: name.to_owned(),
-                cluster,
-                user,
-                namespace: globals.namespace.clone(),
+            }
+        }
+        "delete-cluster" => {
+            let Some(&name) = positionals.first() else {
+                return Err(err_cold(2, "config delete-cluster requires a cluster name"));
+            };
+            ConfigAction::DeleteCluster {
+                name: name.to_owned(),
+            }
+        }
+        "delete-user" => {
+            let Some(&name) = positionals.first() else {
+                return Err(err_cold(2, "config delete-user requires a user name"));
+            };
+            ConfigAction::DeleteUser {
+                name: name.to_owned(),
+            }
+        }
+        "rename-context" => {
+            let Some(&old_name) = positionals.first() else {
+                return Err(err_cold(
+                    2,
+                    "config rename-context requires an old and a new context name",
+                ));
+            };
+            let Some(&new_name) = positionals.get(1) else {
+                return Err(err_cold(
+                    2,
+                    "config rename-context requires an old and a new context name",
+                ));
+            };
+            if let Some(&extra) = positionals.get(2) {
+                return Err(err_cold(
+                    2,
+                    format!("unexpected extra argument `{extra}` for `config rename-context`"),
+                ));
+            }
+            ConfigAction::RenameContext {
+                old_name: old_name.to_owned(),
+                new_name: new_name.to_owned(),
+            }
+        }
+        "set" => {
+            let Some(&property) = positionals.first() else {
+                return Err(err_cold(
+                    2,
+                    "config set requires a property path and a value",
+                ));
+            };
+            let Some(&value) = positionals.get(1) else {
+                return Err(err_cold(
+                    2,
+                    "config set requires a property path and a value",
+                ));
+            };
+            if let Some(&extra) = positionals.get(2) {
+                return Err(err_cold(
+                    2,
+                    format!("unexpected extra argument `{extra}` for `config set`"),
+                ));
+            }
+            ConfigAction::Set {
+                property: property.to_owned(),
+                value: value.to_owned(),
+            }
+        }
+        "unset" => {
+            let Some(&property) = positionals.first() else {
+                return Err(err_cold(2, "config unset requires a property path"));
+            };
+            if let Some(&extra) = positionals.get(1) {
+                return Err(err_cold(
+                    2,
+                    format!("unexpected extra argument `{extra}` for `config unset`"),
+                ));
+            }
+            ConfigAction::Unset {
+                property: property.to_owned(),
             }
         }
         "set-cluster" => {
@@ -1620,8 +1947,24 @@ fn parse_i64_flag(value: &str, flag: &str) -> Result<i64, KctlError> {
         .map_err(|_error| err_cold(2, format!("invalid {flag} `{value}`: expected integer")))
 }
 
+fn parse_i32_flag(value: &str, flag: &str) -> Result<i32, KctlError> {
+    value
+        .trim()
+        .parse::<i32>()
+        .map_err(|_error| err_cold(2, format!("invalid {flag} `{value}`: expected integer")))
+}
+
 fn parse_u64_flag(value: &str, flag: &str) -> Result<u64, KctlError> {
     value.trim().parse::<u64>().map_err(|_error| {
+        err_cold(
+            2,
+            format!("invalid {flag} `{value}`: expected unsigned integer"),
+        )
+    })
+}
+
+fn parse_usize_flag(value: &str, flag: &str) -> Result<usize, KctlError> {
+    value.trim().parse::<usize>().map_err(|_error| {
         err_cold(
             2,
             format!("invalid {flag} `{value}`: expected unsigned integer"),
@@ -1839,6 +2182,11 @@ fn parse_rollout(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
         if let Some(inline) = match_long(arg, "--to-revision") {
             let value = take_value(rest, &mut idx, inline, "--to-revision")?;
             args.to_revision = Some(parse_i64_flag(value, "--to-revision")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--revision") {
+            let value = take_value(rest, &mut idx, inline, "--revision")?;
+            args.revision = Some(parse_u64_flag(value, "--revision")?);
             continue;
         }
         if arg.starts_with('-') {
@@ -2231,6 +2579,14 @@ fn parse_top(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             args.all_namespaces = take_bool(&mut idx, inline, "--all-namespaces")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--sum") {
+            args.sum = take_bool(&mut idx, inline, "--sum")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--no-headers") {
+            args.no_headers = take_bool(&mut idx, inline, "--no-headers")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `top`")));
         }
@@ -2292,6 +2648,10 @@ fn parse_events(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.all_namespaces = take_bool(&mut idx, inline, "--all-namespaces")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--watch").or_else(|| match_short_bool(arg, "-w")) {
+            args.watch = take_bool(&mut idx, inline, "--watch")?;
+            continue;
+        }
         return Err(err_cold(
             2,
             format!("unknown argument `{arg}` for `events`"),
@@ -2306,7 +2666,10 @@ fn parse_events(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
 #[allow(clippy::too_many_lines)]
 fn parse_auth(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let Some(&subcommand) = rest.first() else {
-        return Err(err_cold(2, "auth requires a subcommand (can-i or whoami)"));
+        return Err(err_cold(
+            2,
+            "auth requires a subcommand (can-i, whoami, or reconcile)",
+        ));
     };
     match subcommand {
         "can-i" => {
@@ -2367,6 +2730,13 @@ fn parse_auth(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
             let mut args = AuthWhoamiArgs::default();
             let mut idx = 1usize;
             while let Some(&arg) = rest.get(idx) {
+                if let Some(inline) =
+                    match_long(arg, "--output").or_else(|| match_short_value(arg, "-o"))
+                {
+                    let value = take_value(rest, &mut idx, inline, "--output")?;
+                    args.output = Some(value.to_owned());
+                    continue;
+                }
                 if let Some(inline) = match_long(arg, "--as") {
                     let value = take_value(rest, &mut idx, inline, "--as")?;
                     args.as_user = Some(value.to_owned());
@@ -2378,6 +2748,61 @@ fn parse_auth(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
                 ));
             }
             Ok(InvocationKind::AuthWhoami {
+                flags: globals,
+                args,
+            })
+        }
+        "reconcile" => {
+            let mut args = AuthReconcileArgs {
+                namespace: globals.namespace.clone(),
+                ..AuthReconcileArgs::default()
+            };
+            let mut idx = 1usize;
+            while let Some(&arg) = rest.get(idx) {
+                if arg == "--" {
+                    idx += 1;
+                    continue;
+                }
+                if let Some(inline) =
+                    match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+                {
+                    let value = take_value(rest, &mut idx, inline, "--filename")?;
+                    args.filename = Some(PathBuf::from(value));
+                    continue;
+                }
+                if let Some(inline) =
+                    match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+                {
+                    args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+                    continue;
+                }
+                if let Some(inline) =
+                    match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k"))
+                {
+                    let value = take_value(rest, &mut idx, inline, "--kustomize")?;
+                    args.kustomize = Some(PathBuf::from(value));
+                    continue;
+                }
+                if let Some(inline) = match_long(arg, "--remove-extra-permissions") {
+                    args.remove_extra_permissions =
+                        take_bool(&mut idx, inline, "--remove-extra-permissions")?;
+                    continue;
+                }
+                if let Some(inline) = match_long(arg, "--remove-extra-subjects") {
+                    args.remove_extra_subjects =
+                        take_bool(&mut idx, inline, "--remove-extra-subjects")?;
+                    continue;
+                }
+                if let Some(inline) = match_long(arg, "--dry-run") {
+                    args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+                    continue;
+                }
+                return Err(err_cold(
+                    2,
+                    format!("unknown argument `{arg}` for `auth reconcile`"),
+                ));
+            }
+            Ok(InvocationKind::AuthReconcile {
                 flags: globals,
                 args,
             })
@@ -2649,6 +3074,11 @@ fn parse_edit(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
             positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
             break;
         }
+        if let Some(inline) = match_long(arg, "--subresource") {
+            let value = take_value(rest, &mut idx, inline, "--subresource")?;
+            args.subresource = Some(value.to_owned());
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--editor") {
             let value = take_value(rest, &mut idx, inline, "--editor")?;
             args.editor = Some(vec![value.to_owned()]);
@@ -2736,6 +3166,15 @@ fn parse_logs(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
             args.limit_bytes = Some(parse_u64_flag(value, "--limit-bytes")?);
             continue;
         }
+        if let Some(inline) = match_long(arg, "--ignore-errors") {
+            args.ignore_errors = take_bool(&mut idx, inline, "--ignore-errors")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--max-log-requests") {
+            let value = take_value(rest, &mut idx, inline, "--max-log-requests")?;
+            args.max_log_requests = Some(parse_usize_flag(value, "--max-log-requests")?);
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `logs`")));
         }
@@ -2771,7 +3210,7 @@ fn short_bool_cluster(arg: &str) -> Option<&str> {
     }
     let mut saw = false;
     for ch in rest.chars() {
-        if matches!(ch, 'i' | 't') {
+        if matches!(ch, 'i' | 't' | 'q') {
             saw = true;
         } else {
             return None;
@@ -2803,6 +3242,7 @@ fn parse_exec(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
                 match ch {
                     'i' => args.stdin = true,
                     't' => args.tty = true,
+                    'q' => args.quiet = true,
                     _ => {}
                 }
             }
@@ -2830,6 +3270,15 @@ fn parse_exec(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
         }
         if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
             args.tty = take_bool(&mut idx, inline, "--tty")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--quiet").or_else(|| match_short_bool(arg, "-q")) {
+            args.quiet = take_bool(&mut idx, inline, "--quiet")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--pod-running-timeout") {
+            let value = take_value(rest, &mut idx, inline, "--pod-running-timeout")?;
+            args.pod_running_timeout_secs = parse_request_timeout(value)?;
             continue;
         }
         if arg.starts_with('-') {
@@ -2875,6 +3324,7 @@ fn parse_attach(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
                 match ch {
                     'i' => args.stdin = true,
                     't' => args.tty = true,
+                    'q' => args.quiet = true,
                     _ => {}
                 }
             }
@@ -2902,6 +3352,15 @@ fn parse_attach(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         }
         if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
             args.tty = take_bool(&mut idx, inline, "--tty")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--quiet").or_else(|| match_short_bool(arg, "-q")) {
+            args.quiet = take_bool(&mut idx, inline, "--quiet")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--pod-running-timeout") {
+            let value = take_value(rest, &mut idx, inline, "--pod-running-timeout")?;
+            args.pod_running_timeout_secs = parse_request_timeout(value)?;
             continue;
         }
         if arg.starts_with('-') {
@@ -3137,6 +3596,25 @@ fn parse_proxy(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         if let Some(inline) = match_long(arg, "--port") {
             let value = take_value(rest, &mut idx, inline, "--port")?;
             args.port = parse_u16_flag(value, "--port")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--api-prefix") {
+            let value = take_value(rest, &mut idx, inline, "--api-prefix")?;
+            args.api_prefix = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--www") {
+            let value = take_value(rest, &mut idx, inline, "--www")?;
+            args.www = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--www-prefix") {
+            let value = take_value(rest, &mut idx, inline, "--www-prefix")?;
+            args.www_prefix = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--disable-filter") {
+            args.disable_filter = take_bool(&mut idx, inline, "--disable-filter")?;
             continue;
         }
         return Err(err_cold(2, format!("unknown argument `{arg}` for `proxy`")));

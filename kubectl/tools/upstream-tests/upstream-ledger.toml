@@ -1,0 +1,570 @@
+# Monotonic pass-only conformance ledger for upstream kubernetes/test/cmd/*.sh.
+# Update with: python3 kubectl/tools/conformance/ratchet.py ingest-junit \
+#   --junit upstream.xml --ledger kubectl/tools/upstream-tests/upstream-ledger.toml --promote
+schema_version = 1
+kubernetes_version = "v1.38.0"
+kustomize_version = "v5.8.3"
+
+[[tests]]
+id = "upstream-cmd/apply/run_kubectl_apply_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apply"
+
+[[tests]]
+id = "upstream-cmd/apply/run_kubectl_server_side_apply_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apply"
+
+[[tests]]
+id = "upstream-cmd/apps/run_daemonset_history_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apps"
+
+[[tests]]
+id = "upstream-cmd/apps/run_daemonset_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apps"
+
+[[tests]]
+id = "upstream-cmd/apps/run_deployment_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apps"
+
+[[tests]]
+id = "upstream-cmd/apps/run_kubectl_apply_deployments_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apps"
+
+[[tests]]
+id = "upstream-cmd/apps/run_rs_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apps"
+
+[[tests]]
+id = "upstream-cmd/apps/run_stateful_set_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apps"
+
+[[tests]]
+id = "upstream-cmd/apps/run_statefulset_history_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "apps"
+
+[[tests]]
+id = "upstream-cmd/auth_whoami/run_kubectl_auth_whoami_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "auth_whoami"
+
+[[tests]]
+id = "upstream-cmd/authentication/run_exec_credentials_interactive_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "authentication"
+
+[[tests]]
+id = "upstream-cmd/authentication/run_exec_credentials_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "authentication"
+
+[[tests]]
+id = "upstream-cmd/authorization/run_authorization_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "authorization"
+
+[[tests]]
+id = "upstream-cmd/authorization/run_impersonation_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "authorization"
+
+[[tests]]
+id = "upstream-cmd/batch/run_job_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "batch"
+
+[[tests]]
+id = "upstream-cmd/certificate/run_certificates_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "certificate"
+
+[[tests]]
+id = "upstream-cmd/convert/run_convert_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "convert"
+
+[[tests]]
+id = "upstream-cmd/core/run_configmap_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_create_secret_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_namespace_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_nodes_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_pod_templates_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_pod_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_rc_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_service_accounts_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/core/run_service_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "core"
+
+[[tests]]
+id = "upstream-cmd/crd/run_crd_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "crd"
+
+[[tests]]
+id = "upstream-cmd/crd/run_non_native_resource_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "crd"
+
+[[tests]]
+id = "upstream-cmd/create/run_create_job_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "create"
+
+[[tests]]
+id = "upstream-cmd/create/run_kubectl_create_dry_run_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "create"
+
+[[tests]]
+id = "upstream-cmd/create/run_kubectl_create_error_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "create"
+
+[[tests]]
+id = "upstream-cmd/create/run_kubectl_create_filter_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "create"
+
+[[tests]]
+id = "upstream-cmd/create/run_kubectl_create_kustomization_directory_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "create"
+
+[[tests]]
+id = "upstream-cmd/create/run_kubectl_create_validate_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "create"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_baseline_node_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_baseline_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_custom_profile_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_legacy_node_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_legacy_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_netadmin_node_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_netadmin_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_node_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_restricted_node_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_restricted_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/debug/run_kubectl_debug_warning_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "debug"
+
+[[tests]]
+id = "upstream-cmd/delete/run_kubectl_delete_allnamespaces_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "delete"
+
+[[tests]]
+id = "upstream-cmd/delete/run_kubectl_delete_interactive_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "delete"
+
+[[tests]]
+id = "upstream-cmd/diff/run_kubectl_diff_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "diff"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_RESTMapper_evaluation_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_ambiguous_shortname_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_assert_categories_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_assert_short_name_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_assert_singular_name_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_crd_deletion_recreation_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_explain_crd_with_additional_properties_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_kubectl_explain_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_resource_aliasing_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/discovery/run_swagger_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "discovery"
+
+[[tests]]
+id = "upstream-cmd/events/run_kubectl_events_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "events"
+
+[[tests]]
+id = "upstream-cmd/exec/run_kubectl_exec_pod_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "exec"
+
+[[tests]]
+id = "upstream-cmd/exec/run_kubectl_exec_resource_name_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "exec"
+
+[[tests]]
+id = "upstream-cmd/generic-resources/run_lists_tests"
+status = "pass"
+track = "upstream-cmd"
+suite = "generic-resources"
+
+[[tests]]
+id = "upstream-cmd/generic-resources/run_multi_resources_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "generic-resources"
+
+[[tests]]
+id = "upstream-cmd/generic-resources/run_recursive_resources_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "generic-resources"
+
+[[tests]]
+id = "upstream-cmd/get/run_deprecated_api_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "get"
+
+[[tests]]
+id = "upstream-cmd/get/run_kubectl_all_namespace_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "get"
+
+[[tests]]
+id = "upstream-cmd/get/run_kubectl_get_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "get"
+
+[[tests]]
+id = "upstream-cmd/get/run_kubectl_response_compression_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "get"
+
+[[tests]]
+id = "upstream-cmd/get/run_kubectl_sort_by_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "get"
+
+[[tests]]
+id = "upstream-cmd/get/run_retrieve_multiple_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "get"
+
+[[tests]]
+id = "upstream-cmd/help/run_kubectl_help_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "help"
+
+[[tests]]
+id = "upstream-cmd/kubeconfig/run_client_config_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "kubeconfig"
+
+[[tests]]
+id = "upstream-cmd/kubeconfig/run_kubeconfig_impersonate_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "kubeconfig"
+
+[[tests]]
+id = "upstream-cmd/kubeconfig/run_kubectl_config_set_cluster_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "kubeconfig"
+
+[[tests]]
+id = "upstream-cmd/kubeconfig/run_kubectl_config_set_credentials_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "kubeconfig"
+
+[[tests]]
+id = "upstream-cmd/kubeconfig/run_kubectl_config_set_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "kubeconfig"
+
+[[tests]]
+id = "upstream-cmd/kuberc/run_kuberc_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "kuberc"
+
+[[tests]]
+id = "upstream-cmd/node-management/run_cluster_management_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "node-management"
+
+[[tests]]
+id = "upstream-cmd/plugins/run_plugins_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "plugins"
+
+[[tests]]
+id = "upstream-cmd/proxy/run_kubectl_local_proxy_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "proxy"
+
+[[tests]]
+id = "upstream-cmd/rbac/run_clusterroles_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "rbac"
+
+[[tests]]
+id = "upstream-cmd/rbac/run_role_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "rbac"
+
+[[tests]]
+id = "upstream-cmd/request-timeout/run_kubectl_request_timeout_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "request-timeout"
+
+[[tests]]
+id = "upstream-cmd/results/run_kubectl_results_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "results"
+
+[[tests]]
+id = "upstream-cmd/run/run_kubectl_run_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "run"
+
+[[tests]]
+id = "upstream-cmd/save-config/run_save_config_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "save-config"
+
+[[tests]]
+id = "upstream-cmd/scale/run_kubectl_scale_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "scale"
+
+[[tests]]
+id = "upstream-cmd/storage/run_persistent_volume_claims_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "storage"
+
+[[tests]]
+id = "upstream-cmd/storage/run_persistent_volumes_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "storage"
+
+[[tests]]
+id = "upstream-cmd/storage/run_storage_class_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "storage"
+
+[[tests]]
+id = "upstream-cmd/template-output/run_template_output_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "template-output"
+
+[[tests]]
+id = "upstream-cmd/version/run_kubectl_version_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "version"
+
+[[tests]]
+id = "upstream-cmd/wait/run_wait_tests"
+status = "pending"
+track = "upstream-cmd"
+suite = "wait"

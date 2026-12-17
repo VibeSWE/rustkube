@@ -171,6 +171,10 @@ const TOP_SUBCOMMANDS: &[Candidate] = &[
 
 const AUTH_SUBCOMMANDS: &[Candidate] = &[
     ("can-i", "Check whether an action is allowed"),
+    (
+        "reconcile",
+        "Reconciles rules for RBAC role, role binding, cluster role, and cluster role binding objects",
+    ),
     ("whoami", "Experimental: Check self subject attributes"),
 ];
 
@@ -181,10 +185,28 @@ const CERTIFICATE_SUBCOMMANDS: &[Candidate] = &[
 
 const CONFIG_SUBCOMMANDS: &[Candidate] = &[
     ("current-context", "Display the current-context"),
+    (
+        "delete-cluster",
+        "Delete the specified cluster from the kubeconfig",
+    ),
+    (
+        "delete-context",
+        "Delete the specified context from the kubeconfig",
+    ),
+    (
+        "delete-user",
+        "Delete the specified user from the kubeconfig",
+    ),
     ("get-contexts", "Describe one or many contexts"),
+    (
+        "rename-context",
+        "Renames a context from the kubeconfig file",
+    ),
+    ("set", "Set an individual value in a kubeconfig file"),
     ("set-cluster", "Set a cluster entry in kubeconfig"),
     ("set-context", "Set a context entry in kubeconfig"),
     ("set-credentials", "Set a user entry in kubeconfig"),
+    ("unset", "Unset an individual value in a kubeconfig file"),
     (
         "use-context",
         "Set the current-context in a kubeconfig file",
@@ -193,12 +215,36 @@ const CONFIG_SUBCOMMANDS: &[Candidate] = &[
 ];
 
 const CREATE_SUBCOMMANDS: &[Candidate] = &[
+    ("clusterrole", "Create a cluster role"),
+    (
+        "clusterrolebinding",
+        "Create a cluster role binding for a particular cluster role",
+    ),
     (
         "configmap",
         "Create a config map from a local file, directory or literal value",
     ),
+    ("cronjob", "Create a cron job with the specified name"),
+    ("deploy", "Create a deployment with the specified name"),
+    ("deployment", "Create a deployment with the specified name"),
+    ("ing", "Create an ingress with the specified name"),
+    ("ingress", "Create an ingress with the specified name"),
+    ("job", "Create a job with the specified name"),
     ("namespace", "Create a namespace with the specified name"),
+    ("role", "Create a role with single rule"),
+    (
+        "rolebinding",
+        "Create a role binding for a particular role or cluster role",
+    ),
+    ("sa", "Create a service account with the specified name"),
     ("secret", "Create a secret using a specified subcommand"),
+    ("service", "Create a service using a specified subcommand"),
+    (
+        "serviceaccount",
+        "Create a service account with the specified name",
+    ),
+    ("svc", "Create a service using a specified subcommand"),
+    ("cj", "Create a cron job with the specified name"),
 ];
 
 const COMPLETION_SUBCOMMANDS: &[Candidate] = &[
@@ -284,6 +330,10 @@ const GET_FLAGS: &[Candidate] = &[
         "If non-empty, sort list types using this field specification",
     ),
     (
+        "--subresource",
+        "If specified, the requested subresource will be retrieved",
+    ),
+    (
         "--no-headers",
         "When using the default or custom-column output format, don't print headers",
     ),
@@ -338,6 +388,16 @@ const APPLY_FLAGS: &[Candidate] = &[
         "--prune",
         "Delete objects that are not in the current set of configuration files",
     ),
+    (
+        "--prune-allowlist",
+        "Overwrite the default allowlist with <group/version/kind> for --prune",
+    ),
+    (
+        "--all",
+        "Select all resources in the namespace of the specified resource types",
+    ),
+    ("-l", "Selector (label query) to filter on"),
+    ("--selector", "Selector (label query) to filter on"),
     (
         "--load-restrictor",
         "Load restrictions for kustomize directories",
@@ -437,6 +497,33 @@ const CREATE_FLAGS: &[Candidate] = &[
         "Specify the path to a file to read lines of key=val",
     ),
     ("--type", "The type of secret to create"),
+    ("--image", "Image name to run"),
+    ("--replicas", "Number of replicas to create"),
+    ("--port", "The port that this container exposes"),
+    ("--tcp", "Port mappings to expose on the service"),
+    (
+        "--clusterip",
+        "Assign your own ClusterIP or set to None for a headless service",
+    ),
+    (
+        "--node-port",
+        "Port used to expose the service on each node",
+    ),
+    ("--external-name", "External name of the service"),
+    ("--from", "The name of the resource to create from"),
+    ("--schedule", "Cronjob schedule in cron format"),
+    ("--restart", "Policy for restarting pods of the cronjob"),
+    ("--class", "Ingress class name to use"),
+    ("--rule", "Ingress rule in host/path=service:port form"),
+    ("--default-backend", "Default backend for the ingress"),
+    ("--verb", "Allowed verbs for the role"),
+    ("--resource", "Resources the role applies to"),
+    ("--resource-name", "Resource names the rule applies to"),
+    ("--role", "Role to bind"),
+    ("--clusterrole", "ClusterRole to bind"),
+    ("--serviceaccount", "Service account subject to bind"),
+    ("--user", "User subject to bind"),
+    ("--group", "Group subject to bind"),
     ("--dry-run", "Must be none, client, or server"),
     ("-o", "Output format"),
     ("--output", "Output format"),
@@ -457,6 +544,7 @@ const REPLACE_FLAGS: &[Candidate] = &[
         "Process the directory used in -f, --filename recursively",
     ),
     ("--force", "Delete and re-create the specified resource"),
+    ("--subresource", "Subresource to replace"),
     ("--dry-run", "Must be none, client, or server"),
     ("-o", "Output format"),
     ("--output", "Output format"),
@@ -532,6 +620,7 @@ const CONFIG_FLAGS: &[Candidate] = &[
     ("--password", "Password to use for basic authentication"),
     ("--client-certificate", "Path to a client certificate file"),
     ("--client-key", "Path to a client key file"),
+    ("--current", "Modify the current context"),
 ];
 
 const API_RESOURCES_FLAGS: &[Candidate] = &[
@@ -589,6 +678,7 @@ const EXPLAIN_FLAGS: &[Candidate] = &[
 const ROLLOUT_FLAGS: &[Candidate] = &[
     ("--timeout", "The length of time to wait before giving up"),
     ("--to-revision", "The revision to rollback to"),
+    ("--revision", "The revision to view"),
 ];
 
 const SCALE_FLAGS: &[Candidate] = &[
@@ -670,6 +760,11 @@ const TOP_FLAGS: &[Candidate] = &[
         "--all-namespaces",
         "If present, list the requested object(s) across all namespaces",
     ),
+    ("--sum", "Print the sum of the resource usage"),
+    (
+        "--no-headers",
+        "When using the default output format, don't print headers",
+    ),
 ];
 
 const EVENTS_FLAGS: &[Candidate] = &[
@@ -690,6 +785,8 @@ const EVENTS_FLAGS: &[Candidate] = &[
         "--all-namespaces",
         "If present, list the requested object(s) across all namespaces",
     ),
+    ("-w", "Watch the events as they are emitted"),
+    ("--watch", "Watch the events as they are emitted"),
 ];
 
 const AUTH_FLAGS: &[Candidate] = &[
@@ -698,6 +795,30 @@ const AUTH_FLAGS: &[Candidate] = &[
         "--list",
         "If true, list all rules via SelfSubjectRulesReview",
     ),
+    ("-f", "Files that contain the configurations to reconcile"),
+    (
+        "--filename",
+        "Files that contain the configurations to reconcile",
+    ),
+    (
+        "-R",
+        "Process the directory used in -f, --filename recursively",
+    ),
+    (
+        "--recursive",
+        "Process the directory used in -f, --filename recursively",
+    ),
+    ("-k", "Process a kustomization directory"),
+    ("--kustomize", "Process a kustomization directory"),
+    (
+        "--remove-extra-permissions",
+        "If true, removes extra permissions added to roles",
+    ),
+    (
+        "--remove-extra-subjects",
+        "If true, removes extra subjects added to rolebindings",
+    ),
+    ("--dry-run", "Must be none, client, or server"),
 ];
 
 const CERTIFICATE_FLAGS: &[Candidate] = &[
@@ -757,6 +878,14 @@ const LOGS_FLAGS: &[Candidate] = &[
     ("-l", "Selector (label query) to filter on"),
     ("--selector", "Selector (label query) to filter on"),
     ("--limit-bytes", "Maximum bytes of logs to return"),
+    (
+        "--ignore-errors",
+        "If true, all pods will be logged even if errors occur",
+    ),
+    (
+        "--max-log-requests",
+        "Specify maximum number of concurrent logs to follow when using --selector",
+    ),
 ];
 
 const EXEC_FLAGS: &[Candidate] = &[
@@ -772,6 +901,12 @@ const EXEC_FLAGS: &[Candidate] = &[
     ),
     ("-t", "Allocate a pseudo-TTY"),
     ("--tty", "Allocate a pseudo-TTY"),
+    ("-q", "Only print output from the remote session"),
+    ("--quiet", "Only print output from the remote session"),
+    (
+        "--pod-running-timeout",
+        "The length of time to wait until a pod is running",
+    ),
 ];
 
 const PORT_FORWARD_FLAGS: &[Candidate] =
@@ -790,6 +925,13 @@ const DEBUG_FLAGS: &[Candidate] = &[
 const PROXY_FLAGS: &[Candidate] = &[
     ("--port", "The port on which to run the proxy"),
     ("--address", "The IP address on which to serve"),
+    ("--api-prefix", "The prefix to serve the proxied API under"),
+    ("--www", "Also serve static files from the given directory"),
+    ("--www-prefix", "Prefix to serve static files under"),
+    (
+        "--disable-filter",
+        "If true, disable request filtering in the proxy",
+    ),
 ];
 
 const BOOL_VALUES: &[Candidate] = &[("true", "Enable"), ("false", "Disable")];
@@ -800,6 +942,10 @@ const OUTPUT_FORMATS: &[Candidate] = &[
     ("name", "Resource names only"),
     ("wide", "Wide table output"),
     ("jsonpath", "Go-style jsonpath expression"),
+    (
+        "jsonpath-as-json",
+        "Go-style jsonpath expression rendered as JSON",
+    ),
     ("custom-columns", "Custom columns specification"),
     ("custom-columns-file", "Custom columns specification file"),
     ("go-template", "Go text/template source"),
@@ -961,6 +1107,7 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
                 | "--selector"
                 | "--field-selector"
                 | "--sort-by"
+                | "--subresource"
                 | "--chunk-size"
         ),
         "apply" => matches!(
@@ -973,6 +1120,8 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
                 | "--load-restrictor"
                 | "-o"
                 | "--output"
+                | "-l"
+                | "--selector"
                 | "--prune-allowlist"
         ),
         "delete" => matches!(
@@ -1007,11 +1156,35 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
                 | "--from-file"
                 | "--from-env-file"
                 | "--type"
+                | "--image"
+                | "--replicas"
+                | "--port"
+                | "--tcp"
+                | "--clusterip"
+                | "--node-port"
+                | "--external-name"
+                | "--from"
+                | "--schedule"
+                | "--restart"
+                | "--class"
+                | "--rule"
+                | "--default-backend"
+                | "--verb"
+                | "--resource"
+                | "--resource-name"
+                | "--role"
+                | "--clusterrole"
+                | "--serviceaccount"
+                | "--user"
+                | "--group"
                 | "--dry-run"
                 | "-o"
                 | "--output"
         ),
-        "replace" => matches!(name, "-f" | "--filename" | "--dry-run" | "-o" | "--output"),
+        "replace" => matches!(
+            name,
+            "-f" | "--filename" | "--subresource" | "--dry-run" | "-o" | "--output"
+        ),
         "diff" => matches!(
             name,
             "-f" | "--filename" | "-k" | "--kustomize" | "--load-restrictor" | "--field-manager"
@@ -1033,7 +1206,7 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
         "kustomize" => matches!(name, "--load-restrictor"),
         "describe" => matches!(name, "-l" | "--selector"),
         "explain" => matches!(name, "--api-version"),
-        "rollout" => matches!(name, "--timeout" | "--to-revision"),
+        "rollout" => matches!(name, "--timeout" | "--to-revision" | "--revision"),
         "scale" => matches!(
             name,
             "--replicas" | "--current-replicas" | "--resource-version"
@@ -1053,7 +1226,10 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
         ),
         "top" => matches!(name, "--sort-by"),
         "events" => matches!(name, "--for" | "--types" | "--sort-by"),
-        "auth" => matches!(name, "--as"),
+        "auth" => matches!(
+            name,
+            "--as" | "-f" | "--filename" | "-k" | "--kustomize" | "--dry-run"
+        ),
         "certificate" => matches!(name, "--reason" | "--dry-run"),
         "cordon" | "uncordon" | "taint" | "edit" => matches!(name, "--dry-run" | "--editor"),
         "drain" => matches!(name, "--grace-period" | "--dry-run"),
@@ -1066,14 +1242,18 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
                 | "-l"
                 | "--selector"
                 | "--limit-bytes"
+                | "--max-log-requests"
         ),
-        "exec" | "attach" => matches!(name, "-c" | "--container"),
+        "exec" | "attach" => matches!(name, "-c" | "--container" | "--pod-running-timeout"),
         "port-forward" => matches!(name, "--address"),
         "cp" | "debug" => matches!(
             name,
             "-c" | "--container" | "--image" | "--target" | "--env"
         ),
-        "proxy" => matches!(name, "--port" | "--address"),
+        "proxy" => matches!(
+            name,
+            "--port" | "--address" | "--api-prefix" | "--www" | "--www-prefix"
+        ),
         _ => false,
     }
 }
@@ -1285,6 +1465,10 @@ fn flag_values_for(command: &str, flag: &str) -> Option<&'static [Candidate]> {
         ]),
         "--restart" if command == "run" => Some(&[
             ("Always", "Always restart the container"),
+            ("OnFailure", "Restart only on failure"),
+            ("Never", "Never restart the container"),
+        ]),
+        "--restart" if command == "create" => Some(&[
             ("OnFailure", "Restart only on failure"),
             ("Never", "Never restart the container"),
         ]),

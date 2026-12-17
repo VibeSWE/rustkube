@@ -25,7 +25,7 @@ pub use channel::{
 };
 pub use error::{StreamError, StreamErrorKind};
 pub use spdy::{
-    DEFAULT_MAX_SPDY_FRAME_SIZE, SpdyControlType, SpdyDecoder, SpdyFrameRef,
+    DEFAULT_MAX_SPDY_FRAME_SIZE, SpdyControlType, SpdyDecoder, SpdyFrameRef, SpdyHeaderEncoder,
     encode_spdy_data_frame, encode_spdy_ping, encode_spdy_rst_stream,
     encode_spdy_syn_stream_stored, encode_spdy_window_update,
 };

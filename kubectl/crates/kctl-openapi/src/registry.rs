@@ -1,11 +1,15 @@
 //! Schema registry index and lookup APIs.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::error::{OpenApiError, OpenApiErrorKind, err_cold};
 use crate::gvk::{Gvk, GvkRef};
 use crate::schema::{
     FieldDescriptor, NameRefSpec, PatchStrategy, SchemaNode, SmpDescriptor, normalize_path,
     normalize_segments, path_segments,
 };
+
+pub(crate) const MAX_SCHEMA_REF_HOPS: usize = 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SchemaEntry {
@@ -24,6 +28,7 @@ pub(crate) struct NameRefEntry {
 pub struct SchemaRegistry {
     pub(crate) entries: Vec<SchemaEntry>,
     pub(crate) name_refs: Vec<NameRefEntry>,
+    pub(crate) schemas: BTreeMap<String, SchemaNode>,
 }
 
 impl SchemaRegistry {
@@ -84,11 +89,208 @@ impl SchemaRegistry {
         });
     }
 
+    pub(crate) fn schema_named(&self, name: &str) -> Option<&SchemaNode> {
+        self.schemas.get(name)
+    }
+
+    /// Finds a child field by name, resolving arrays and `$ref` targets along the way.
+    pub(crate) fn find_child<'a>(
+        &'a self,
+        start: &'a SchemaNode,
+        name: &str,
+    ) -> Option<&'a SchemaNode> {
+        let mut node = start;
+        let mut additional = None;
+        for _ in 0..MAX_SCHEMA_REF_HOPS {
+            while node.is_array() {
+                node = node.item.as_deref()?;
+            }
+            if let Some(child) = node.find_field(name) {
+                return Some(child);
+            }
+            if additional.is_none() {
+                if let Some(schema) = node.additional_properties.as_deref() {
+                    additional = Some(schema);
+                }
+            }
+            let Some(target_name) = node.descriptor.target_schema.as_deref() else {
+                return additional;
+            };
+            let Some(target) = self.schemas.get(target_name) else {
+                return additional;
+            };
+            node = target;
+        }
+        additional
+    }
+
+    fn lookup_from_root<'a>(
+        &'a self,
+        root: &'a SchemaNode,
+        segments: &[String],
+    ) -> Option<&'a SchemaNode> {
+        let mut current = root;
+        for segment in segments {
+            current = self.find_child(current, segment)?;
+        }
+        Some(current)
+    }
+
+    pub(crate) fn effective_description<'a>(&'a self, start: &'a SchemaNode) -> &'a str {
+        let mut node = start;
+        for _ in 0..MAX_SCHEMA_REF_HOPS {
+            if !node.descriptor.description.is_empty() {
+                return node.descriptor.description.as_str();
+            }
+            let Some(target_name) = node.descriptor.target_schema.as_deref() else {
+                break;
+            };
+            let Some(target) = self.schemas.get(target_name) else {
+                break;
+            };
+            node = target;
+        }
+        ""
+    }
+
+    pub(crate) fn resolved_type<'a>(&'a self, start: &'a SchemaNode) -> &'a str {
+        let mut node = start;
+        let mut fallback = start.descriptor.field_type.as_str();
+        for _ in 0..MAX_SCHEMA_REF_HOPS {
+            let current = node.descriptor.field_type.as_str();
+            let inferred_ref_object = node.descriptor.target_schema.is_some()
+                && (current.is_empty()
+                    || (current == "object" && node.fields.is_empty() && node.item.is_none()));
+            if !current.is_empty() && !inferred_ref_object {
+                return current;
+            }
+            if !current.is_empty() {
+                fallback = current;
+            }
+            let Some(target_name) = node.descriptor.target_schema.as_deref() else {
+                break;
+            };
+            let Some(target) = self.schemas.get(target_name) else {
+                break;
+            };
+            node = target;
+        }
+        fallback
+    }
+
+    pub(crate) fn resolved_item<'a>(&'a self, start: &'a SchemaNode) -> Option<&'a SchemaNode> {
+        let mut node = start;
+        for _ in 0..MAX_SCHEMA_REF_HOPS {
+            if let Some(item) = node.item.as_deref() {
+                return Some(item);
+            }
+            let target_name = node.descriptor.target_schema.as_deref()?;
+            node = self.schemas.get(target_name)?;
+        }
+        None
+    }
+
+    pub(crate) fn effective_additional_properties<'a>(
+        &'a self,
+        start: &'a SchemaNode,
+    ) -> Option<&'a SchemaNode> {
+        let mut node = start;
+        for _ in 0..MAX_SCHEMA_REF_HOPS {
+            if let Some(schema) = node.additional_properties.as_deref() {
+                return Some(schema);
+            }
+            let target_name = node.descriptor.target_schema.as_deref()?;
+            node = self.schemas.get(target_name)?;
+        }
+        None
+    }
+
+    pub(crate) fn effective_fields<'a>(&'a self, start: &'a SchemaNode) -> Vec<&'a SchemaNode> {
+        let mut node = start;
+        let mut array_hops = 0usize;
+        while node.is_array() {
+            if array_hops >= MAX_SCHEMA_REF_HOPS {
+                return Vec::new();
+            }
+            let Some(item) = self.resolved_item(node) else {
+                return Vec::new();
+            };
+            node = item;
+            array_hops += 1;
+        }
+        let mut seen_names = BTreeSet::new();
+        let mut seen_refs = BTreeSet::new();
+        let mut merged = Vec::new();
+        let mut current = Some(node);
+        for _ in 0..=MAX_SCHEMA_REF_HOPS {
+            let Some(layer) = current else {
+                break;
+            };
+            for field in &layer.fields {
+                let name = field.descriptor.name.as_str();
+                if seen_names.insert(name) {
+                    merged.push(field);
+                }
+            }
+            let Some(target_name) = layer.descriptor.target_schema.as_deref() else {
+                break;
+            };
+            if !seen_refs.insert(target_name) {
+                break;
+            }
+            let Some(target) = self.schemas.get(target_name) else {
+                break;
+            };
+            let mut target_layer = target;
+            let mut target_array_hops = 0usize;
+            while target_layer.is_array() {
+                if target_array_hops >= MAX_SCHEMA_REF_HOPS {
+                    break;
+                }
+                let Some(item) = self.resolved_item(target_layer) else {
+                    break;
+                };
+                target_layer = item;
+                target_array_hops += 1;
+            }
+            current = Some(target_layer);
+        }
+        merged.sort_by(|left, right| left.descriptor.name.cmp(&right.descriptor.name));
+        merged
+    }
+
+    pub(crate) fn effective_patch_strategy(&self, start: &SchemaNode) -> Option<PatchStrategy> {
+        let mut node = start;
+        for _ in 0..MAX_SCHEMA_REF_HOPS {
+            if let Some(strategy) = node.descriptor.patch_strategy {
+                return Some(strategy);
+            }
+            let target_name = node.descriptor.target_schema.as_deref()?;
+            node = self.schemas.get(target_name)?;
+        }
+        None
+    }
+
+    pub(crate) fn effective_patch_merge_key<'a>(
+        &'a self,
+        start: &'a SchemaNode,
+    ) -> Option<&'a str> {
+        let mut node = start;
+        for _ in 0..MAX_SCHEMA_REF_HOPS {
+            if let Some(merge_key) = node.descriptor.patch_merge_key.as_deref() {
+                return Some(merge_key);
+            }
+            let target_name = node.descriptor.target_schema.as_deref()?;
+            node = self.schemas.get(target_name)?;
+        }
+        None
+    }
+
     fn lookup_node(&self, gvk: GvkRef<'_>, field_path: &str) -> Option<&SchemaNode> {
         let entry = self.find_entry(gvk)?;
         let normalized = normalize_path(field_path);
         let segments = path_segments(&normalized);
-        if let Some(node) = entry.root.lookup(&segments) {
+        if let Some(node) = self.lookup_from_root(&entry.root, &segments) {
             return Some(node);
         }
         let prefix = workload_pod_spec_prefix(gvk)?;
@@ -97,7 +299,7 @@ impl SchemaRegistry {
         }
         let mut prefixed = path_segments(prefix);
         prefixed.extend(segments);
-        entry.root.lookup(&prefixed)
+        self.lookup_from_root(&entry.root, &prefixed)
     }
 
     /// Looks up a field descriptor by resource GVK and dotted field path.
@@ -112,26 +314,26 @@ impl SchemaRegistry {
     /// Returns the SMP descriptor for a field, when it carries a patch strategy.
     #[must_use]
     pub fn smp(&self, gvk: GvkRef<'_>, field_path: &str) -> Option<SmpDescriptor<'_>> {
-        let descriptor = self.field(gvk, field_path)?;
-        let patch_strategy = descriptor.patch_strategy?;
+        let node = self.lookup_node(gvk, field_path)?;
+        let patch_strategy = self.effective_patch_strategy(node)?;
         Some(SmpDescriptor {
             patch_strategy,
-            patch_merge_key: descriptor.patch_merge_key.as_deref(),
+            patch_merge_key: self.effective_patch_merge_key(node),
         })
     }
 
     /// Returns the strategic merge patch strategy for a field.
     #[must_use]
     pub fn patch_strategy(&self, gvk: GvkRef<'_>, field_path: &str) -> Option<PatchStrategy> {
-        self.field(gvk, field_path)
-            .and_then(|descriptor| descriptor.patch_strategy)
+        self.lookup_node(gvk, field_path)
+            .and_then(|node| self.effective_patch_strategy(node))
     }
 
     /// Returns the strategic merge patch merge key for a field.
     #[must_use]
     pub fn patch_merge_key<'a>(&'a self, gvk: GvkRef<'_>, field_path: &str) -> Option<&'a str> {
-        self.field(gvk, field_path)
-            .and_then(|descriptor| descriptor.patch_merge_key.as_deref())
+        self.lookup_node(gvk, field_path)
+            .and_then(|node| self.effective_patch_merge_key(node))
     }
 
     /// Looks up the cross-resource name reference descriptor for a field path.
@@ -181,13 +383,13 @@ impl SchemaRegistry {
         segments: &[String],
     ) -> Option<&SchemaNode> {
         let entry = self.find_entry(gvk)?;
-        if let Some(node) = entry.root.lookup(segments) {
+        if let Some(node) = self.lookup_from_root(&entry.root, segments) {
             return Some(node);
         }
         let prefix = workload_pod_spec_prefix(gvk)?;
         let mut prefixed = path_segments(prefix);
         prefixed.extend(segments.iter().cloned());
-        entry.root.lookup(&prefixed)
+        self.lookup_from_root(&entry.root, &prefixed)
     }
 
     pub(crate) fn require_entry(&self, gvk: GvkRef<'_>) -> Result<&SchemaEntry, OpenApiError> {

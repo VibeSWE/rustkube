@@ -182,6 +182,8 @@ pub struct CreateOptions {
 /// Options for [`KubeClient::update`].
 #[derive(Clone, Debug, Default)]
 pub struct UpdateOptions {
+    /// Optional subresource segment (`status`, `scale`, ...).
+    pub subresource: Option<String>,
     /// Dry-run mode.
     pub dry_run: Option<String>,
     /// Field manager (`fieldManager`).
@@ -201,6 +203,8 @@ pub struct UpdateOptions {
 /// Options for [`KubeClient::patch`].
 #[derive(Clone, Debug, Default)]
 pub struct PatchOptions {
+    /// Optional subresource segment (`status`, `scale`, ...).
+    pub subresource: Option<String>,
     /// Patch content type/strategy.
     pub patch_type: PatchType,
     /// Dry-run mode (`dryRun`).
@@ -498,6 +502,17 @@ impl KubeClient {
         self.send_spec(&spec).await
     }
 
+    /// Performs a raw authenticated GET for an arbitrary API path and query string.
+    ///
+    /// Sends `Accept: */*` so `/version`, discovery documents, logs, and other raw endpoints
+    /// are returned without content negotiation rewriting the payload.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] for invalid paths, transport failures, or non-2xx responses.
+    pub async fn get_raw(&self, path_and_query: &str) -> Result<RawResponse, ClientError> {
+        self.raw_get(path_and_query, "*/*", None).await
+    }
+
     /// Fetches a single object.
     ///
     /// # Errors
@@ -683,7 +698,7 @@ impl KubeClient {
         body: &[u8],
         opts: &UpdateOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::item_path(gvr, ns, name);
+        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref());
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         url::push_query_param(&mut pairs, "fieldManager", opts.field_manager.as_deref());
@@ -725,7 +740,7 @@ impl KubeClient {
         body: &[u8],
         opts: &PatchOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::item_path(gvr, ns, name);
+        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref());
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         url::push_query_param(&mut pairs, "fieldManager", opts.field_manager.as_deref());

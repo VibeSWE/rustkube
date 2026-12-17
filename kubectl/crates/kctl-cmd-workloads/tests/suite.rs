@@ -89,14 +89,18 @@ struct ObjKey {
 
 struct MockState {
     store: BTreeMap<ObjKey, String>,
+    watch_events: BTreeMap<ObjKey, Vec<String>>,
     eviction_429_remaining: u32,
+    openapi_docs: BTreeMap<String, String>,
 }
 
 impl MockState {
     fn new() -> Self {
         Self {
             store: BTreeMap::new(),
+            watch_events: BTreeMap::new(),
             eviction_429_remaining: 0,
+            openapi_docs: BTreeMap::new(),
         }
     }
 }
@@ -158,11 +162,57 @@ impl MockServer {
         parse_json(text.as_bytes(), ParseLimits::default()).expect("stored json")
     }
 
+    fn seed_watch_event(
+        &self,
+        group: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        event_type: &str,
+        object_json: &str,
+    ) {
+        let key = ObjKey {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: String::new(),
+        };
+        let line = format!("{{\"type\":\"{event_type}\",\"object\":{object_json}}}");
+        self.inner
+            .lock()
+            .expect("state lock")
+            .watch_events
+            .entry(key)
+            .or_default()
+            .push(line);
+    }
+
+    fn contains(&self, group: &str, resource: &str, namespace: Option<&str>, name: &str) -> bool {
+        let key = ObjKey {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        self.inner
+            .lock()
+            .expect("state lock")
+            .store
+            .contains_key(&key)
+    }
+
     fn set_eviction_429(&self, count: u32) {
         self.inner
             .lock()
             .expect("state lock")
             .eviction_429_remaining = count;
+    }
+
+    fn serve_openapi(&self, path: &str, json: &str) {
+        self.inner
+            .lock()
+            .expect("state lock")
+            .openapi_docs
+            .insert(path.to_owned(), json.to_owned());
     }
 }
 
@@ -407,6 +457,18 @@ fn status_error(status: u16, reason: &str, message: &str) -> MockResponse {
 
 fn handle_request(mock: &MockServer, req: &TestRequest) -> MockResponse {
     let (raw_path, query) = req.uri.split_once('?').unwrap_or((&req.uri, ""));
+    if req.method == Method::GET {
+        let openapi = mock
+            .inner
+            .lock()
+            .expect("state lock")
+            .openapi_docs
+            .get(raw_path)
+            .cloned();
+        if let Some(body) = openapi {
+            return MockResponse::json(200, body);
+        }
+    }
     let Some(route) = parse_route(raw_path) else {
         return status_error(404, "NotFound", "unknown route");
     };
@@ -441,6 +503,21 @@ fn handle_get(mock: &MockServer, route: &Route, params: &BTreeMap<String, String
             None => status_error(404, "NotFound", "object not found"),
         };
     }
+    if params.get("watch").map(String::as_str) == Some("true") {
+        let key = ObjKey {
+            group: route.group.clone(),
+            resource: route.resource.clone(),
+            namespace: route.namespace.clone(),
+            name: String::new(),
+        };
+        let lines = state.watch_events.get(&key).cloned().unwrap_or_default();
+        let body = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n"))
+        };
+        return MockResponse::json(200, body);
+    }
     let mut items = Vec::new();
     for (key, doc_text) in &state.store {
         if key.group != route.group || key.resource != route.resource {
@@ -465,7 +542,7 @@ fn handle_get(mock: &MockServer, route: &Route, params: &BTreeMap<String, String
         items.push(doc_text.clone());
     }
     let body = format!(
-        "{{\"apiVersion\":\"v1\",\"kind\":\"List\",\"items\":[{}]}}",
+        "{{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{{\"resourceVersion\":\"42\"}},\"items\":[{}]}}",
         items.join(",")
     );
     MockResponse::json(200, body)
@@ -988,6 +1065,102 @@ async fn explain_deployment_spec_template() {
     assert!(text.contains("FIELDS:"), "{text}");
 }
 
+const POD_OPENAPI_DOC: &str = r##"{
+  "openapi": "3.0.0",
+  "info": {"title": "Kubernetes", "version": "v1"},
+  "components": {
+    "schemas": {
+      "io.k8s.api.core.v1.Pod": {
+        "type": "object",
+        "description": "Pod is a collection of containers that can run on a host.",
+        "x-kubernetes-group-version-kind": [
+          {"group": "", "version": "v1", "kind": "Pod"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "metadata": {"type": "object"},
+          "status": {
+            "$ref": "#/components/schemas/io.k8s.api.core.v1.PodStatus",
+            "description": "Most recently observed status of the pod."
+          }
+        }
+      },
+      "io.k8s.api.core.v1.PodStatus": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "A human-readable message indicating details about why the pod is in this state."
+          },
+          "phase": {
+            "type": "string",
+            "description": "The phase of a Pod is a simple, high-level summary."
+          }
+        }
+      }
+    }
+  }
+}"##;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
+    let (server, mock, ctx) = harness().await;
+    mock.serve_openapi("/openapi/v3/api/v1", POD_OPENAPI_DOC);
+
+    let mut out = Vec::new();
+    run_explain(
+        &ctx,
+        &ExplainArgs {
+            resource: "pod.status.message".to_owned(),
+            api_version: None,
+            recursive: false,
+        },
+        &mut out,
+    )
+    .expect("live explain");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("KIND:     Pod"), "{text}");
+    assert!(text.contains("VERSION:  v1"), "{text}");
+    assert!(text.contains("FIELD:    status.message"), "{text}");
+    assert!(
+        text.contains("A human-readable message indicating details"),
+        "{text}"
+    );
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == Method::GET && request.uri == "/openapi/v3/api/v1"),
+        "expected live OpenAPI v3 fetch, got {requests:?}"
+    );
+
+    // Server has no /openapi/v3/apis/apps/v1 route, so it returns 404 and explain
+    // falls back to the built-in offline schema registry.
+    let mut out = Vec::new();
+    run_explain(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment.spec.template".to_owned(),
+            api_version: None,
+            recursive: false,
+        },
+        &mut out,
+    )
+    .expect("fallback explain");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("KIND:     Deployment"), "{text}");
+    assert!(text.contains("FIELD:    spec.template"), "{text}");
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.method == Method::GET
+                && request.uri == "/openapi/v3/apis/apps/v1"),
+        "expected attempted live fetch before fallback"
+    );
+}
+
 async fn seed_rollout_deployment(mock: &MockServer) {
     mock.seed(
         "apps",
@@ -1460,6 +1633,7 @@ async fn top_nodes_pods_and_events() {
             all_namespaces: false,
             containers: false,
             sort_by: Some("cpu".to_owned()),
+            ..TopArgs::default()
         },
         &mut out,
     )
@@ -1597,6 +1771,54 @@ async fn auth_can_i_whoami_certificate_and_cluster_info() {
     assert!(
         text.contains("Groups: developers,system:authenticated"),
         "{text}"
+    );
+
+    let mut out = Vec::new();
+    run_auth_whoami(
+        &ctx,
+        &AuthWhoamiArgs {
+            output: Some("json".to_owned()),
+            ..AuthWhoamiArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("whoami json");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("\"kind\": \"SelfSubjectReview\""), "{text}");
+    assert!(text.contains("\"username\": \"tester\""), "{text}");
+    assert!(text.ends_with('\n'), "{text}");
+
+    let mut out = Vec::new();
+    run_auth_whoami(
+        &ctx,
+        &AuthWhoamiArgs {
+            output: Some("yaml".to_owned()),
+            ..AuthWhoamiArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("whoami yaml");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("kind: SelfSubjectReview"), "{text}");
+    assert!(text.contains("username: tester"), "{text}");
+    assert!(text.ends_with('\n'), "{text}");
+
+    let mut out = Vec::new();
+    let error = run_auth_whoami(
+        &ctx,
+        &AuthWhoamiArgs {
+            output: Some("wide".to_owned()),
+            ..AuthWhoamiArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("unsupported whoami output format");
+    assert!(
+        error.to_string().contains("unsupported output format"),
+        "{error}"
     );
 
     mock.seed(
@@ -1870,6 +2092,7 @@ async fn edit_changes_object_and_cancels_when_unchanged() {
             name: "edit-cm".to_owned(),
             namespace: None,
             editor: Some(vec![script.to_string_lossy().into_owned()]),
+            ..EditArgs::default()
         },
         &mut out,
     )
@@ -1898,6 +2121,7 @@ async fn edit_changes_object_and_cancels_when_unchanged() {
             name: "edit-cm".to_owned(),
             namespace: None,
             editor: Some(vec![noop.to_string_lossy().into_owned()]),
+            ..EditArgs::default()
         },
         &mut out,
     )
@@ -1908,4 +2132,589 @@ async fn edit_changes_object_and_cancels_when_unchanged() {
     let cm = mock.stored_doc("", "configmaps", Some("default"), "edit-cm");
     assert_eq!(jstr(&cm, &["data", "key"]), Some("new"));
     if let Err(_error) = fs::remove_file(&noop) {}
+}
+
+#[tokio::test]
+async fn edit_subresource_status_hits_status_path() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"sub-edit","namespace":"default"},"spec":{"containers":[{"name":"app","image":"app:1"}]},"status":{"phase":"Running"}}"#,
+    );
+    let script = temp_path("editor-status.sh");
+    let script_text = "#!/bin/sh\nprintf 'apiVersion: v1\\nkind: Pod\\nmetadata:\\n  name: sub-edit\\n  namespace: default\\nspec:\\n  containers:\\n  - name: app\\n    image: app:1\\nstatus:\\n  phase: Succeeded\\n' > \"$1\"\n";
+    fs::write(&script, script_text).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod");
+    }
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "pod".to_owned(),
+            name: "sub-edit".to_owned(),
+            namespace: None,
+            editor: Some(vec![script.to_string_lossy().into_owned()]),
+            subresource: Some("status".to_owned()),
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit status subresource");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("pod/sub-edit edited"), "{text}");
+    let requests = server.requests();
+    assert!(
+        requests.iter().any(|request| request.method == Method::GET
+            && request.uri == "/api/v1/namespaces/default/pods/sub-edit/status"),
+        "expected GET on status subresource, got {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == Method::PATCH
+                && request.uri == "/api/v1/namespaces/default/pods/sub-edit/status"),
+        "expected PATCH on status subresource, got {requests:?}"
+    );
+    if let Err(_error) = fs::remove_file(&script) {}
+}
+
+fn write_manifest(tag: &str, text: &str) -> PathBuf {
+    let path = temp_path(tag);
+    fs::write(&path, text).expect("write manifest");
+    path
+}
+
+#[tokio::test]
+async fn auth_reconcile_create_union_remove_rolebinding_and_dry_run() {
+    let (server, mock, ctx) = harness().await;
+
+    let create_file = write_manifest(
+        "reconcile-create.json",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"fresh","namespace":"default"},"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["get","list"]}]}"#,
+    );
+    let mut out = Vec::new();
+    run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(create_file.clone()),
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("reconcile create");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("role.rbac.authorization.k8s.io/fresh reconciled"),
+        "{text}"
+    );
+    let fresh = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "roles",
+        Some("default"),
+        "fresh",
+    );
+    let fresh_rules = jnode(&fresh, &["rules"]).expect("fresh rules");
+    assert_eq!(fresh.array(fresh_rules).map(<[NodeId]>::len), Some(1));
+
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "roles",
+        Some("default"),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"existing","namespace":"default"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get","list"]},{"apiGroups":[""],"resources":["secrets"],"verbs":["get"]}]}"#,
+    );
+    let union_file = write_manifest(
+        "reconcile-union.json",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"existing","namespace":"default"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get","list"]},{"apiGroups":[""],"resources":["configmaps"],"verbs":["create"]}]}"#,
+    );
+    let mut out = Vec::new();
+    run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(union_file.clone()),
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("reconcile union");
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("role.rbac.authorization.k8s.io/existing reconciled")
+    );
+    let existing = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "roles",
+        Some("default"),
+        "existing",
+    );
+    let existing_rules = jnode(&existing, &["rules"]).expect("existing rules");
+    assert_eq!(
+        existing.array(existing_rules).map(<[NodeId]>::len),
+        Some(3),
+        "union should deduplicate identical rules"
+    );
+    let existing_json = doc_json(&existing);
+    assert!(existing_json.contains("secrets"), "{existing_json}");
+    assert!(existing_json.contains("configmaps"), "{existing_json}");
+
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "roles",
+        Some("default"),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"trim","namespace":"default"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get"]},{"apiGroups":[""],"resources":["secrets"],"verbs":["get"]}]}"#,
+    );
+    let trim_file = write_manifest(
+        "reconcile-trim.json",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"trim","namespace":"default"},"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["list"]}]}"#,
+    );
+    let mut out = Vec::new();
+    run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(trim_file.clone()),
+            remove_extra_permissions: true,
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("reconcile trim");
+    let trim = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "roles",
+        Some("default"),
+        "trim",
+    );
+    let trim_rules = jnode(&trim, &["rules"]).expect("trim rules");
+    assert_eq!(trim.array(trim_rules).map(<[NodeId]>::len), Some(1));
+    let trim_json = doc_json(&trim);
+    assert!(trim_json.contains("configmaps"), "{trim_json}");
+    assert!(!trim_json.contains("secrets"), "{trim_json}");
+
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"rb","namespace":"default"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"alice"}]}"#,
+    );
+    let binding_file = write_manifest(
+        "reconcile-binding.json",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"rb","namespace":"default"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"reader"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"alice"},{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"bob"}]}"#,
+    );
+    let mut out = Vec::new();
+    run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(binding_file),
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("reconcile binding union");
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("rolebinding.rbac.authorization.k8s.io/rb reconciled")
+    );
+    let rb = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        "rb",
+    );
+    let subjects = jnode(&rb, &["subjects"]).expect("subjects");
+    let subject_nodes = rb.array(subjects).expect("subject array");
+    assert_eq!(subject_nodes.len(), 2);
+    assert_eq!(jstr_pod(&rb, subject_nodes[0], "name"), Some("alice"));
+    assert_eq!(jstr_pod(&rb, subject_nodes[1], "name"), Some("bob"));
+
+    let conflict_file = write_manifest(
+        "reconcile-conflict.json",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{"name":"rb","namespace":"default"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"alice"}]}"#,
+    );
+    let mut out = Vec::new();
+    let error = run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(conflict_file.clone()),
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("immutable roleRef");
+    let message = error.to_string();
+    assert!(message.contains("roleRef"), "{message}");
+    assert!(message.contains("immutable"), "{message}");
+    let rb = mock.stored_doc(
+        "rbac.authorization.k8s.io",
+        "rolebindings",
+        Some("default"),
+        "rb",
+    );
+    assert_eq!(jstr(&rb, &["roleRef", "name"]), Some("reader"));
+
+    let dry_file = write_manifest(
+        "reconcile-dry.json",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"clientdry","namespace":"default"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get"]}]}"#,
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(dry_file.clone()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("reconcile client dry run");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("role.rbac.authorization.k8s.io/clientdry reconciled (dry run)"),
+        "{text}"
+    );
+    assert!(
+        !mock.contains(
+            "rbac.authorization.k8s.io",
+            "roles",
+            Some("default"),
+            "clientdry"
+        ),
+        "client dry run must not create the object"
+    );
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method == Method::GET),
+        "client dry run must not issue writes"
+    );
+
+    let bad_file = write_manifest(
+        "reconcile-bad.json",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"not-rbac","namespace":"default"},"data":{"k":"v"}}"#,
+    );
+    let mut out = Vec::new();
+    let error = run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(bad_file.clone()),
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("non-RBAC kind");
+    assert!(error.to_string().contains("only supports"), "{error}");
+
+    for path in [
+        create_file,
+        union_file,
+        trim_file,
+        conflict_file,
+        dry_file,
+        bad_file,
+    ] {
+        if let Err(_error) = fs::remove_file(path) {}
+    }
+}
+
+#[tokio::test]
+async fn events_watch_streams_bookmarks_and_filters_types_and_objects() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed_watch_event(
+        "",
+        "events",
+        Some("default"),
+        "ADDED",
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"watch-normal","namespace":"default"},"involvedObject":{"kind":"Pod","name":"web"},"type":"Normal","reason":"StreamNormal","message":"streamed normal","lastTimestamp":"2026-12-17T09:00:00Z"}"#,
+    );
+    mock.seed_watch_event(
+        "",
+        "events",
+        Some("default"),
+        "MODIFIED",
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"watch-warning","namespace":"default"},"involvedObject":{"kind":"Pod","name":"web"},"type":"Warning","reason":"StreamWarning","message":"streamed warning","lastTimestamp":"2026-12-17T09:05:00Z"}"#,
+    );
+    mock.seed_watch_event(
+        "",
+        "events",
+        Some("default"),
+        "BOOKMARK",
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"resourceVersion":"43"}}"#,
+    );
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            watch: true,
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events watch");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("StreamNormal"), "{text}");
+    assert!(text.contains("streamed normal"), "{text}");
+    assert!(text.contains("StreamWarning"), "{text}");
+    assert!(text.contains("streamed warning"), "{text}");
+    assert!(!text.contains("BOOKMARK"), "{text}");
+    let requests = server.requests();
+    let watch_request = requests
+        .iter()
+        .find(|request| request.uri.contains("watch=true"))
+        .expect("watch request");
+    assert!(
+        watch_request.uri.contains("resourceVersion=42"),
+        "{}",
+        watch_request.uri
+    );
+    assert!(
+        watch_request.uri.contains("allowWatchBookmarks=true"),
+        "{}",
+        watch_request.uri
+    );
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            watch: true,
+            types: vec!["Warning".to_owned()],
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events watch warning");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("streamed warning"), "{text}");
+    assert!(!text.contains("streamed normal"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            watch: true,
+            for_object: Some("pod/other".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events watch object filter");
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("streamed normal"), "{text}");
+    assert!(!text.contains("streamed warning"), "{text}");
+}
+
+#[tokio::test]
+async fn top_sum_and_no_headers() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "metrics.k8s.io",
+        "nodes",
+        None,
+        r#"{"apiVersion":"metrics.k8s.io/v1beta1","kind":"NodeMetrics","metadata":{"name":"node-a"},"usage":{"cpu":"250m","memory":"128Mi"}}"#,
+    );
+    mock.seed(
+        "metrics.k8s.io",
+        "nodes",
+        None,
+        r#"{"apiVersion":"metrics.k8s.io/v1beta1","kind":"NodeMetrics","metadata":{"name":"node-b"},"usage":{"cpu":"1","memory":"512Mi"}}"#,
+    );
+    mock.seed(
+        "metrics.k8s.io",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"metrics.k8s.io/v1beta1","kind":"PodMetrics","metadata":{"name":"web","namespace":"default"},"containers":[{"name":"app","usage":{"cpu":"100m","memory":"64Mi"}},{"name":"side","usage":{"cpu":"50m","memory":"32Mi"}}]}"#,
+    );
+
+    let mut out = Vec::new();
+    run_top(
+        &ctx,
+        &TopArgs {
+            target: TopTarget::Nodes,
+            sum: true,
+            ..TopArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("top nodes sum");
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert!(lines.len() >= 4, "{text}");
+    assert_eq!(
+        lines[lines.len() - 2]
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        vec!["________", "________"]
+    );
+    assert_eq!(
+        lines[lines.len() - 1]
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        vec!["1250m", "640Mi"]
+    );
+
+    let mut out = Vec::new();
+    run_top(
+        &ctx,
+        &TopArgs {
+            target: TopTarget::Pods,
+            no_headers: true,
+            ..TopArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("top pods no headers");
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("NAMESPACE"), "{text}");
+    assert!(!text.contains("CPU(cores)"), "{text}");
+    assert!(text.contains("web"), "{text}");
+    assert!(text.contains("150m"), "{text}");
+    assert!(text.contains("96Mi"), "{text}");
+
+    let mut out = Vec::new();
+    run_top(
+        &ctx,
+        &TopArgs {
+            target: TopTarget::Pods,
+            sum: true,
+            ..TopArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("top pods sum");
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert!(lines.len() >= 4, "{text}");
+    assert_eq!(
+        lines[lines.len() - 2]
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        vec!["________", "________"]
+    );
+    assert_eq!(
+        lines[lines.len() - 1]
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        vec!["150m", "96Mi"]
+    );
+}
+
+#[tokio::test]
+async fn rollout_history_revision_renders_replicaset_and_missing_errors() {
+    let (_server, mock, ctx) = harness().await;
+    seed_rollout_deployment(&mock).await;
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::History,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            revision: Some(2),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout history revision");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("deployment.apps/roll with revision #2"),
+        "{text}"
+    );
+    assert!(text.contains("Pod Template:"), "{text}");
+    assert!(text.contains("Labels:"), "{text}");
+    assert!(text.contains("Containers:"), "{text}");
+    assert!(text.contains("nginx:1.25"), "{text}");
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::History,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            revision: Some(99),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("missing revision");
+    let message = error.to_string();
+    assert!(message.contains("revision 99"), "{message}");
+    assert!(
+        message.contains("unable to find") || message.contains("not found"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn rollout_history_revision_renders_controller_revision_pod_template() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "daemonsets",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"ds","namespace":"default","uid":"ds-uid"},"spec":{"selector":{"matchLabels":{"app":"ds"}},"template":{"metadata":{"labels":{"app":"ds"}},"spec":{"containers":[{"name":"agent","image":"agent:1.0"}]}}}}"#,
+    );
+    mock.seed(
+        "apps",
+        "controllerrevisions",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"ControllerRevision","metadata":{"name":"ds-rev2","namespace":"default","annotations":{"kubernetes.io/change-cause":"upgrade agent"},"ownerReferences":[{"kind":"DaemonSet","name":"ds","uid":"ds-uid"}]},"revision":2,"data":{"spec":{"template":{"metadata":{"labels":{"app":"ds"},"annotations":{"rev":"two"}},"spec":{"containers":[{"name":"agent","image":"agent:2.0","ports":[{"containerPort":8080}],"env":[{"name":"MODE","value":"prod"}],"volumeMounts":[{"name":"cfg","mountPath":"/etc/cfg"}]}]}}}}}"#,
+    );
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::History,
+            resource: "daemonset".to_owned(),
+            name: "ds".to_owned(),
+            revision: Some(2),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("daemonset history revision");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("daemonset.apps/ds with revision #2"),
+        "{text}"
+    );
+    assert!(text.contains("Pod Template:"), "{text}");
+    assert!(text.contains("agent:2.0"), "{text}");
+    assert!(text.contains("8080"), "{text}");
+    assert!(text.contains("MODE"), "{text}");
+    assert!(text.contains("/etc/cfg"), "{text}");
 }

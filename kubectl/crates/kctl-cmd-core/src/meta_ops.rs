@@ -8,8 +8,7 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, doc_annotation, doc_labels, doc_to_json_bytes, resolve_resource_token,
-    singular_name, write_status_line,
+    DryRunMode, doc_annotation, doc_labels, doc_to_json_bytes, singular_name, write_status_line,
 };
 
 /// Arguments shared by `label` and `annotate`.
@@ -109,7 +108,7 @@ async fn run_meta_op(
             "meta command requires a resource type and at least one name",
         ));
     }
-    let resource = resolve_resource_token(ctx, &args.resource)?;
+    let resource = ctx.resolve_resource(&args.resource).await?;
     let updates = parse_updates(&args.updates)?;
     let patch_doc = build_patch_doc(map_field, &updates)?;
     let body = doc_to_json_bytes(&patch_doc)?;

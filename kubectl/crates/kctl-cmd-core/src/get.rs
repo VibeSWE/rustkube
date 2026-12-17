@@ -31,10 +31,14 @@ pub struct GetArgs {
     pub chunk_size: Option<u32>,
     /// Jsonpath expression used to sort results before rendering.
     pub sort_by: Option<String>,
+    /// Optional subresource segment (`status`, `scale`, `log`, ...).
+    pub subresource: Option<String>,
     /// When `true`, stream watch events after the initial result.
     pub watch: bool,
     /// Output rendering options.
     pub output: OutputOptions,
+    /// Raw API path and query string (`--raw /api/v1`); bypasses resource rendering.
+    pub raw: Option<String>,
 }
 
 struct ResourceRequest {
@@ -42,7 +46,10 @@ struct ResourceRequest {
     names: Vec<String>,
 }
 
-fn parse_requests(ctx: &CommandContext, args: &GetArgs) -> Result<Vec<ResourceRequest>, CmdError> {
+async fn parse_requests(
+    ctx: &CommandContext,
+    args: &GetArgs,
+) -> Result<Vec<ResourceRequest>, CmdError> {
     let mut requests = Vec::new();
     for raw in &args.resources {
         for part in raw.split(',') {
@@ -56,18 +63,15 @@ fn parse_requests(ctx: &CommandContext, args: &GetArgs) -> Result<Vec<ResourceRe
                 }
                 _ => (token, None),
             };
-            match ctx.mapper().resolve(resource_token) {
+            match ctx.resolve_resource(resource_token).await {
                 Ok(resource) => {
                     let names = resolve_names(inline_name, &args.names);
-                    requests.push(ResourceRequest {
-                        resource: resource.clone(),
-                        names,
-                    });
+                    requests.push(ResourceRequest { resource, names });
                 }
                 Err(resolve_err) => {
                     let expanded = ctx.mapper().expand_category(resource_token);
                     if expanded.is_empty() {
-                        return Err(CmdError::from(resolve_err));
+                        return Err(resolve_err);
                     }
                     for resource in expanded {
                         let names = resolve_names(inline_name.clone(), &args.names);
@@ -96,23 +100,76 @@ fn resolve_names(inline: Option<String>, explicit: &[String]) -> Vec<String> {
     }
 }
 
+enum OutputSink<'a, W: std::io::Write> {
+    Direct(&'a mut W),
+    Buffered(Vec<u8>),
+}
+
+impl<W: std::io::Write> std::io::Write for OutputSink<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Direct(writer) => writer.write(buf),
+            Self::Buffered(buffer) => buffer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Direct(writer) => writer.flush(),
+            Self::Buffered(_) => Ok(()),
+        }
+    }
+}
+
+fn qualified_resource_name(resource: &ApiResource) -> String {
+    let singular = singular_name(resource);
+    if resource.group.is_empty() {
+        singular.to_owned()
+    } else {
+        format!("{singular}.{}", resource.group)
+    }
+}
+
 /// Executes `get` against the connected API server and writes rendered output to `out`.
 ///
 /// # Errors
 /// Returns a command error for argument, resource-resolution, API, decode, rendering, or I/O
 /// failures.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub async fn run_get(
     ctx: &CommandContext,
     args: &GetArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    let requests = parse_requests(ctx, args)?;
+    if let Some(raw) = &args.raw {
+        if !raw.starts_with('/') {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("--raw path must start with `/`: `{raw}`"),
+            ));
+        }
+        let response = client.get_raw(raw).await?;
+        if !response.body().is_empty() {
+            out.write_all(response.body()).map_err(|error| {
+                err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+            })?;
+        }
+        return Ok(());
+    }
+    let requests = parse_requests(ctx, args).await?;
+    if args.subresource.is_some() && requests.iter().any(|request| request.names.is_empty()) {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "subresource can not be used with list requests",
+        ));
+    }
     let mut output = args.output.clone();
     if args.sort_by.is_some() {
         output.sort_by = args.sort_by.clone();
     }
+    let multiple = requests.len() > 1;
+    let mut printed_table = false;
     for request in requests {
         let resource = &request.resource;
         let gvr = resource.gvr();
@@ -125,19 +182,30 @@ pub async fn run_get(
         } else {
             None
         };
+        let mut request_output = output.clone();
+        if multiple {
+            request_output.show_kind = true;
+            request_output.kind_prefix = Some(qualified_resource_name(resource));
+        }
+        let buffer_table = multiple && request_output.is_table() && !args.watch;
+        let mut sink = if buffer_table {
+            OutputSink::Buffered(Vec::new())
+        } else {
+            OutputSink::Direct(out)
+        };
         let mut docs: Vec<DynDoc> = Vec::new();
         let mut table: Option<Table> = None;
         if request.names.is_empty() {
-            if output.is_table() && output.sort_by.is_none() {
+            if request_output.is_table() && request_output.sort_by.is_none() {
                 let rendered = try_render_table_fast(
                     client,
                     &gvr,
                     namespace.as_deref(),
                     args,
-                    &output,
+                    &request_output,
                     &mut table,
                     &mut docs,
-                    out,
+                    &mut sink,
                 )
                 .await?;
                 if !rendered {
@@ -147,12 +215,12 @@ pub async fn run_get(
                         &resource.resource,
                         args.all_namespaces,
                         true,
-                        &output,
-                        out,
+                        &request_output,
+                        &mut sink,
                     )?;
                 }
-            } else if let OutputFormat::JsonPath(expr) = &output.format {
-                if output.sort_by.is_none() {
+            } else if let OutputFormat::JsonPath(expr) = &request_output.format {
+                if request_output.sort_by.is_none() {
                     let rendered = try_render_jsonpath_fast(
                         client,
                         &gvr,
@@ -160,7 +228,7 @@ pub async fn run_get(
                         args,
                         expr,
                         &mut docs,
-                        out,
+                        &mut sink,
                     )
                     .await?;
                     if !rendered {
@@ -170,8 +238,8 @@ pub async fn run_get(
                             &resource.resource,
                             args.all_namespaces,
                             true,
-                            &output,
-                            out,
+                            &request_output,
+                            &mut sink,
                         )?;
                     }
                 } else {
@@ -190,11 +258,11 @@ pub async fn run_get(
                         &resource.resource,
                         args.all_namespaces,
                         true,
-                        &output,
-                        out,
+                        &request_output,
+                        &mut sink,
                     )?;
                 }
-            } else if output.is_table() {
+            } else if request_output.is_table() {
                 fetch_table_list(
                     client,
                     &gvr,
@@ -210,8 +278,8 @@ pub async fn run_get(
                     &resource.resource,
                     args.all_namespaces,
                     true,
-                    &output,
-                    out,
+                    &request_output,
+                    &mut sink,
                 )?;
             } else {
                 let opts = ListOptions {
@@ -229,15 +297,17 @@ pub async fn run_get(
                     &resource.resource,
                     args.all_namespaces,
                     true,
-                    &output,
-                    out,
+                    &request_output,
+                    &mut sink,
                 )?;
             }
         } else {
+            let table_request = request_output.is_table() && args.subresource.is_none();
             for name in &request.names {
                 let opts = GetOptions {
-                    as_table: output.is_table(),
-                    accept: if output.is_table() {
+                    subresource: args.subresource.clone(),
+                    as_table: table_request,
+                    accept: if table_request {
                         None
                     } else {
                         Some(MIME_JSON.to_owned())
@@ -246,7 +316,7 @@ pub async fn run_get(
                 };
                 let response = client.get(&gvr, namespace.as_deref(), name, &opts).await?;
                 let doc = response.json_doc()?;
-                if output.is_table() && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
+                if table_request && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
                     let decoded = Table::from_doc(&doc)?;
                     match &mut table {
                         Some(existing) => existing.rows.extend(decoded.rows),
@@ -262,8 +332,8 @@ pub async fn run_get(
                 &resource.resource,
                 args.all_namespaces,
                 false,
-                &output,
-                out,
+                &request_output,
+                &mut sink,
             )?;
         }
         if args.watch {
@@ -273,10 +343,26 @@ pub async fn run_get(
                 &gvr,
                 namespace.as_deref(),
                 args,
-                &output,
-                out,
+                &request_output,
+                &mut sink,
             )
             .await?;
+        }
+        match sink {
+            OutputSink::Direct(_) => {}
+            OutputSink::Buffered(buffer) => {
+                if !buffer.is_empty() {
+                    if printed_table {
+                        out.write_all(b"\n").map_err(|error| {
+                            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+                        })?;
+                    }
+                    out.write_all(&buffer).map_err(|error| {
+                        err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+                    })?;
+                    printed_table = true;
+                }
+            }
         }
     }
     Ok(())
@@ -311,7 +397,7 @@ async fn try_render_table_fast(
                 show_labels: output.show_labels,
                 show_kind: output.show_kind,
                 all_namespaces: args.all_namespaces,
-                kind_prefix: None,
+                kind_prefix: output.kind_prefix.as_deref(),
             };
             let mut scratch = TableScratch::new();
             let mut buffer = ScratchBuf::new();

@@ -1,6 +1,7 @@
 //! Synchronous/offline dispatch and lazy Tokio runtime execution for networked commands.
 
 use std::io::{self, Read as _, Write};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -13,9 +14,9 @@ use kctl_cmd_stream::{
     AttachArgs, CpArgs, DebugArgs, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
 };
 use kctl_cmd_workloads::{
-    AuthCanIArgs, AuthWhoamiArgs, AutoscaleArgs, CertificateArgs, CordonArgs, DescribeArgs,
-    DrainArgs, EditArgs, EventsArgs, ExposeArgs, RolloutArgs, RunArgs, ScaleArgs, SetArgs,
-    TaintArgs, TopArgs, UncordonArgs,
+    AuthCanIArgs, AuthReconcileArgs, AuthWhoamiArgs, AutoscaleArgs, CertificateArgs, CordonArgs,
+    DescribeArgs, DrainArgs, EditArgs, EventsArgs, ExplainArgs, ExposeArgs, RolloutArgs, RunArgs,
+    ScaleArgs, SetArgs, TaintArgs, TopArgs, UncordonArgs,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -34,6 +35,7 @@ pub(crate) fn execute_invocation<W: Write, E: Write>(
     kind: &InvocationKind,
     out: &mut W,
     err: &mut E,
+    kubectl_path: Option<&Path>,
 ) -> Result<(), KctlError> {
     match kind {
         InvocationKind::Kustomize(args) => {
@@ -45,7 +47,10 @@ pub(crate) fn execute_invocation<W: Write, E: Write>(
         InvocationKind::PluginList { name_only } => {
             crate::plugin::run_plugin_list(*name_only, out, err)
         }
-        InvocationKind::Plugin { program, args } => crate::plugin::execute_plugin(program, args),
+        InvocationKind::Plugin { program, args } => match kubectl_path {
+            Some(path) => crate::plugin::execute_plugin_with_path(program, args, path),
+            None => crate::plugin::execute_plugin(program, args),
+        },
         InvocationKind::Complete { argv, no_desc } => {
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             run_complete(
@@ -75,10 +80,7 @@ pub(crate) fn execute_invocation<W: Write, E: Write>(
             output,
         } => run_version_command(flags, args, output.as_deref(), out),
         InvocationKind::Describe { flags, args } => run_describe(flags, args, out),
-        InvocationKind::Explain { flags, args } => {
-            let ctx = CommandContext::offline(flags.namespace.as_deref().unwrap_or("default"));
-            kctl_cmd_workloads::run_explain(&ctx, args, out).map_err(KctlError::from)
-        }
+        InvocationKind::Explain { flags, args } => run_explain(flags, args, out),
         InvocationKind::Rollout { flags, args } => run_rollout(flags, args, out),
         InvocationKind::Scale { flags, args } => run_scale(flags, args, out),
         InvocationKind::Autoscale { flags, args } => run_autoscale(flags, args, out),
@@ -89,6 +91,7 @@ pub(crate) fn execute_invocation<W: Write, E: Write>(
         InvocationKind::Events { flags, args } => run_events(flags, args, out),
         InvocationKind::AuthCanI { flags, args } => run_auth_can_i(flags, args, out),
         InvocationKind::AuthWhoami { flags, args } => run_auth_whoami(flags, args, out),
+        InvocationKind::AuthReconcile { flags, args } => run_auth_reconcile(flags, args, out),
         InvocationKind::Certificate { flags, args } => run_certificate(flags, args, out),
         InvocationKind::Cordon { flags, args } => run_cordon(flags, args, out),
         InvocationKind::Uncordon { flags, args } => run_uncordon(flags, args, out),
@@ -244,7 +247,7 @@ fn run_api_versions<W: Write>(flags: &GlobalFlags, out: &mut W) -> Result<(), Kc
 
 fn write_client_version_text<W: Write>(output: Option<&str>, out: &mut W) -> Result<(), KctlError> {
     match output.map(str::trim) {
-        None | Some("") => writeln!(out, "Client Version: v{CLIENT_VERSION} (kctl)")
+        None | Some("") => writeln!(out, "Client Version: v{CLIENT_VERSION}")
             .map_err(|error| err_cold(1, format!("write failed: {error}"))),
         Some("json") => writeln!(
             out,
@@ -293,6 +296,21 @@ fn run_describe<W: Write>(
         kctl_cmd_workloads::run_describe(&ctx, args, out).await?;
         Ok(())
     })
+}
+
+fn run_explain<W: Write>(
+    flags: &GlobalFlags,
+    args: &ExplainArgs,
+    out: &mut W,
+) -> Result<(), KctlError> {
+    let runtime = build_runtime()?;
+    let ctx = runtime.block_on(async {
+        match CommandContext::connect(flags).await {
+            Ok(connected) => connected,
+            Err(_) => CommandContext::offline(flags.namespace.as_deref().unwrap_or("default")),
+        }
+    });
+    kctl_cmd_workloads::run_explain(&ctx, args, out).map_err(KctlError::from)
 }
 
 fn run_rollout<W: Write>(
@@ -409,6 +427,19 @@ fn run_auth_whoami<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_auth_whoami(&ctx, args, out).await?;
+        Ok(())
+    })
+}
+
+fn run_auth_reconcile<W: Write>(
+    flags: &GlobalFlags,
+    args: &AuthReconcileArgs,
+    out: &mut W,
+) -> Result<(), KctlError> {
+    let runtime = build_runtime()?;
+    runtime.block_on(async {
+        let ctx = CommandContext::connect(flags).await?;
+        kctl_cmd_workloads::run_auth_reconcile(&ctx, args, out).await?;
         Ok(())
     })
 }

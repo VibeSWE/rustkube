@@ -116,6 +116,7 @@ pub(crate) struct SchemaNode {
     pub(crate) descriptor: FieldDescriptor,
     pub(crate) fields: Vec<SchemaNode>,
     pub(crate) item: Option<Box<SchemaNode>>,
+    pub(crate) additional_properties: Option<Box<SchemaNode>>,
 }
 
 impl SchemaNode {
@@ -124,6 +125,7 @@ impl SchemaNode {
             descriptor,
             fields: Vec::new(),
             item: None,
+            additional_properties: None,
         }
     }
 
@@ -136,29 +138,6 @@ impl SchemaNode {
 
     pub(crate) fn is_array(&self) -> bool {
         self.descriptor.field_type == "array"
-    }
-
-    pub(crate) fn lookup(&self, segments: &[String]) -> Option<&SchemaNode> {
-        let mut current = self;
-        for segment in segments {
-            let mut object = current;
-            while object.is_array() {
-                object = object.item.as_deref()?;
-            }
-            current = object.find_field(segment)?;
-        }
-        Some(current)
-    }
-
-    pub(crate) fn child_fields_for_display(&self) -> &[SchemaNode] {
-        let mut current = self;
-        while current.is_array() {
-            match current.item.as_deref() {
-                Some(item) => current = item,
-                None => return &[],
-            }
-        }
-        &current.fields
     }
 
     pub(crate) fn sort_fields(&mut self) {

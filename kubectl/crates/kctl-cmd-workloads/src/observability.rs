@@ -1,6 +1,6 @@
 //! `top` and `events` observability commands.
 
-use kctl_client::{Gvr, ListOptions};
+use kctl_client::{Gvr, ListOptions, WatchEventType, WatchOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::resolve_resource_token;
@@ -10,7 +10,8 @@ use kctl_table::{format_quantity, parse_quantity};
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    array_nodes, doc_name, doc_namespace, field_str, format_age, path_str, usage_error, write_table,
+    array_nodes, doc_name, doc_namespace, field_str, format_age, path_str, subtree_doc,
+    usage_error, write_line, write_table, write_table_with_options,
 };
 
 /// Target of the `top` command.
@@ -36,6 +37,10 @@ pub struct TopArgs {
     pub containers: bool,
     /// Sort key (`cpu` or `memory`).
     pub sort_by: Option<String>,
+    /// Append a final total CPU/memory summary row.
+    pub sum: bool,
+    /// Suppress the header row.
+    pub no_headers: bool,
 }
 
 /// Arguments for `events`.
@@ -51,6 +56,8 @@ pub struct EventsArgs {
     pub namespace: Option<String>,
     /// List events across all namespaces.
     pub all_namespaces: bool,
+    /// Stream events after printing the initial list.
+    pub watch: bool,
 }
 
 fn parse_number(raw: &str) -> Option<f64> {
@@ -94,6 +101,13 @@ fn parse_number(raw: &str) -> Option<f64> {
     Some(base * factor)
 }
 
+fn quantity_number(raw: &str) -> Option<f64> {
+    let quantity = parse_quantity(raw.trim()).ok()?;
+    let mut buffer = ScratchBuf::new();
+    format_quantity(quantity, &mut buffer);
+    parse_number(buffer.as_str())
+}
+
 fn format_cpu(raw: &str) -> String {
     let millis = parse_number(raw).map(|value| value * 1000.0);
     match millis {
@@ -135,8 +149,12 @@ fn format_memory(raw: &str) -> String {
 fn usage_pair(doc: &DynDoc, id: kctl_dyndoc::NodeId) -> (String, String, f64, f64) {
     let cpu_raw = field_str(doc, id, "cpu").unwrap_or("0").to_owned();
     let mem_raw = field_str(doc, id, "memory").unwrap_or("0").to_owned();
-    let cpu_num = parse_number(&cpu_raw).unwrap_or(0.0);
-    let mem_num = parse_number(&mem_raw).unwrap_or(0.0);
+    let cpu_num = quantity_number(&cpu_raw)
+        .or_else(|| parse_number(&cpu_raw))
+        .unwrap_or(0.0);
+    let mem_num = quantity_number(&mem_raw)
+        .or_else(|| parse_number(&mem_raw))
+        .unwrap_or(0.0);
     (
         format_cpu(&cpu_raw),
         format_memory(&mem_raw),
@@ -200,8 +218,7 @@ pub async fn run_top(
                 });
             }
             sort_rows(&mut rows, sort);
-            let cell_rows: Vec<Vec<String>> = rows.into_iter().map(|row| row.cells).collect();
-            write_table(out, &["NAME", "CPU(cores)", "MEMORY(bytes)"], &cell_rows, 0)
+            render_metrics(out, &["NAME", "CPU(cores)", "MEMORY(bytes)"], rows, args)
         }
         TopTarget::Pods => {
             let gvr = Gvr::new("metrics.k8s.io", "v1beta1", "pods");
@@ -258,9 +275,8 @@ pub async fn run_top(
                 }
             }
             sort_rows(&mut rows, sort);
-            let cell_rows: Vec<Vec<String>> = rows.into_iter().map(|row| row.cells).collect();
             if args.containers {
-                write_table(
+                render_metrics(
                     out,
                     &[
                         "NAMESPACE",
@@ -269,19 +285,38 @@ pub async fn run_top(
                         "CPU(cores)",
                         "MEMORY(bytes)",
                     ],
-                    &cell_rows,
-                    0,
+                    rows,
+                    args,
                 )
             } else {
-                write_table(
+                render_metrics(
                     out,
                     &["NAMESPACE", "NAME", "CPU(cores)", "MEMORY(bytes)"],
-                    &cell_rows,
-                    0,
+                    rows,
+                    args,
                 )
             }
         }
     }
+}
+
+fn render_metrics(
+    out: &mut impl std::io::Write,
+    headers: &[&str],
+    rows: Vec<MetricRow>,
+    args: &TopArgs,
+) -> Result<(), CmdError> {
+    let total_cpu: f64 = rows.iter().map(|row| row.cpu).sum();
+    let total_memory: f64 = rows.iter().map(|row| row.memory).sum();
+    let mut cell_rows: Vec<Vec<String>> = rows.into_iter().map(|row| row.cells).collect();
+    if args.sum {
+        cell_rows.push(vec!["________".to_owned(), "________".to_owned()]);
+        cell_rows.push(vec![
+            format!("{}m", (total_cpu * 1000.0).round() as i64),
+            format!("{}Mi", (total_memory / (1024.0 * 1024.0)).round() as i64),
+        ]);
+    }
+    write_table_with_options(out, headers, &cell_rows, 0, !args.no_headers)
 }
 
 fn sort_rows(rows: &mut [MetricRow], key: Option<&str>) {
@@ -329,10 +364,49 @@ fn sort_docs(docs: &[DynDoc], expr: &str) -> Result<Vec<DynDoc>, CmdError> {
     Ok(sorted)
 }
 
-/// Executes `events` with optional object, type, and sort filters.
+fn event_cells(doc: &DynDoc) -> Vec<String> {
+    let timestamp = path_str(doc, &["lastTimestamp"])
+        .or_else(|| path_str(doc, &["eventTime"]))
+        .or_else(|| path_str(doc, &["metadata", "creationTimestamp"]))
+        .unwrap_or("");
+    let age = format_age(timestamp);
+    let event_type = path_str(doc, &["type"]).unwrap_or("Normal").to_owned();
+    let reason = path_str(doc, &["reason"]).unwrap_or("").to_owned();
+    let object = match (
+        path_str(doc, &["involvedObject", "kind"]),
+        path_str(doc, &["involvedObject", "name"]),
+    ) {
+        (Some(kind), Some(name)) => format!("{kind}/{name}"),
+        (_, Some(name)) => name.to_owned(),
+        _ => String::new(),
+    };
+    let message = path_str(doc, &["message"]).unwrap_or("").to_owned();
+    vec![age, event_type, reason, object, message]
+}
+
+fn event_type_allowed(doc: &DynDoc, allowed_types: &[String]) -> bool {
+    if allowed_types.is_empty() {
+        return true;
+    }
+    let event_type = path_str(doc, &["type"])
+        .unwrap_or("Normal")
+        .to_ascii_lowercase();
+    allowed_types.contains(&event_type)
+}
+
+fn event_object_allowed(doc: &DynDoc, object_filter: Option<&(String, String)>) -> bool {
+    let Some((kind, name)) = object_filter else {
+        return true;
+    };
+    path_str(doc, &["involvedObject", "kind"]) == Some(kind.as_str())
+        && path_str(doc, &["involvedObject", "name"]) == Some(name.as_str())
+}
+
+/// Executes `events` with optional object, type, sort, and watch filters.
 ///
 /// # Errors
 /// Returns a command error for argument, API, query, decode, or output failures.
+#[allow(clippy::too_many_lines)]
 pub async fn run_events(
     ctx: &CommandContext,
     args: &EventsArgs,
@@ -341,6 +415,7 @@ pub async fn run_events(
     let client = ctx.require_client()?;
     let events_resource = resolve_resource_token(ctx, "event")?;
     let mut field_selector: Option<String> = None;
+    let mut object_filter: Option<(String, String)> = None;
     if let Some(filter) = args
         .for_object
         .as_deref()
@@ -364,6 +439,7 @@ pub async fn run_events(
         field_selector = Some(format!(
             "involvedObject.kind={kind},involvedObject.name={name}"
         ));
+        object_filter = Some((kind, name.to_owned()));
     }
     let namespace = if args.all_namespaces {
         None
@@ -371,13 +447,30 @@ pub async fn run_events(
         Some(ctx.effective_namespace(args.namespace.as_deref()))
     };
     let options = ListOptions {
-        field_selector,
+        field_selector: field_selector.clone(),
         accept: Some(MIME_JSON.to_owned()),
         ..ListOptions::default()
     };
-    let mut docs = client
-        .list_all_pages(&events_resource.gvr(), namespace.as_deref(), &options)
-        .await?;
+    let (mut docs, initial_resource_version) = if args.watch {
+        let response = client
+            .list(&events_resource.gvr(), namespace.as_deref(), &options)
+            .await?;
+        let list_doc = response.json_doc()?;
+        let resource_version =
+            path_str(&list_doc, &["metadata", "resourceVersion"]).map(str::to_owned);
+        let mut items = Vec::new();
+        if let Some(array_id) = list_doc.get_field(list_doc.root(), "items") {
+            for item in array_nodes(&list_doc, array_id) {
+                items.push(subtree_doc(&list_doc, item)?);
+            }
+        }
+        (items, resource_version)
+    } else {
+        let items = client
+            .list_all_pages(&events_resource.gvr(), namespace.as_deref(), &options)
+            .await?;
+        (items, None)
+    };
     let mut allowed_types: Vec<String> = Vec::new();
     for raw in &args.types {
         for part in raw.split(',') {
@@ -387,14 +480,9 @@ pub async fn run_events(
             }
         }
     }
-    if !allowed_types.is_empty() {
-        docs.retain(|doc| {
-            let event_type = path_str(doc, &["type"])
-                .unwrap_or("Normal")
-                .to_ascii_lowercase();
-            allowed_types.contains(&event_type)
-        });
-    }
+    docs.retain(|doc| {
+        event_type_allowed(doc, &allowed_types) && event_object_allowed(doc, object_filter.as_ref())
+    });
     if let Some(expr) = args
         .sort_by
         .as_deref()
@@ -403,30 +491,47 @@ pub async fn run_events(
     {
         docs = sort_docs(&docs, expr)?;
     }
-    let mut rows = Vec::with_capacity(docs.len());
-    for doc in &docs {
-        let timestamp = path_str(doc, &["lastTimestamp"])
-            .or_else(|| path_str(doc, &["eventTime"]))
-            .or_else(|| path_str(doc, &["metadata", "creationTimestamp"]))
-            .unwrap_or("");
-        let age = format_age(timestamp);
-        let event_type = path_str(doc, &["type"]).unwrap_or("Normal").to_owned();
-        let reason = path_str(doc, &["reason"]).unwrap_or("").to_owned();
-        let object = match (
-            path_str(doc, &["involvedObject", "kind"]),
-            path_str(doc, &["involvedObject", "name"]),
-        ) {
-            (Some(kind), Some(name)) => format!("{kind}/{name}"),
-            (_, Some(name)) => name.to_owned(),
-            _ => String::new(),
-        };
-        let message = path_str(doc, &["message"]).unwrap_or("").to_owned();
-        rows.push(vec![age, event_type, reason, object, message]);
+    let rows: Vec<Vec<String>> = docs.iter().map(event_cells).collect();
+    let headers = ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"];
+    write_table(out, &headers, &rows, 0)?;
+    if !args.watch {
+        return Ok(());
     }
-    write_table(
-        out,
-        &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
-        &rows,
-        0,
-    )
+    out.flush()
+        .map_err(|error| usage_error(format!("failed to flush output: {error}")))?;
+    let watch_options = WatchOptions {
+        resource_version: initial_resource_version,
+        field_selector,
+        allow_watch_bookmarks: true,
+        accept: Some(MIME_JSON.to_owned()),
+        ..WatchOptions::default()
+    };
+    let mut stream = client
+        .watch(&events_resource.gvr(), namespace.as_deref(), &watch_options)
+        .await?;
+    while let Some(event) = stream.next_event().await? {
+        if event.event_type == WatchEventType::Bookmark {
+            continue;
+        }
+        if event.event_type == WatchEventType::Error {
+            let status = event.status()?;
+            let message = if status.message.is_empty() {
+                "watch stream reported an error event".to_owned()
+            } else {
+                status.message
+            };
+            return Err(usage_error(message));
+        }
+        let doc = event.json_doc()?;
+        if !event_type_allowed(&doc, &allowed_types)
+            || !event_object_allowed(&doc, object_filter.as_ref())
+        {
+            continue;
+        }
+        let cells = event_cells(&doc);
+        write_line(out, &cells.join("  "))?;
+        out.flush()
+            .map_err(|error| usage_error(format!("failed to flush output: {error}")))?;
+    }
+    Ok(())
 }

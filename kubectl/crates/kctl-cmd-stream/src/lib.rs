@@ -1,8 +1,8 @@
 //! Tier-2 streaming and interactive `kctl` commands.
 //!
 //! Provides `logs`, `exec`, `attach`, `port-forward`, `cp`, `debug`, and
-//! `proxy`, plus the shared WebSocket channel upgrade transport built on
-//! `kctl-client`'s kubeconfig-aware TLS connector.
+//! `proxy`, plus the shared WebSocket and SPDY/3.1 channel upgrade transports
+//! built on `kctl-client`'s kubeconfig-aware TLS connector.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -15,6 +15,7 @@ pub mod logs;
 pub mod port_forward;
 pub mod proxy;
 mod select;
+pub mod spdy_transport;
 mod util;
 pub mod ws_transport;
 
@@ -26,6 +27,10 @@ pub use exec::{
 pub use logs::LogsArgs;
 pub use port_forward::{PortForwardArgs, PortMapping, parse_port_mapping, run_port_forward};
 pub use proxy::{ProxyArgs, run_proxy};
+pub use spdy_transport::{
+    ChannelStream, SPDY_CHANNEL_PROTOCOL, SPDY_PORT_FORWARD_PROTOCOL, SPDY_UPGRADE_TOKEN,
+    SpdyChannelStream, open_spdy_exec_stream, open_spdy_port_forward_stream,
+};
 pub use ws_transport::{CHANNEL_UPGRADE_PROTOCOLS, WsChannelStream, upgrade_websocket};
 
 /// Executes `kctl logs` and writes log output to `out`.

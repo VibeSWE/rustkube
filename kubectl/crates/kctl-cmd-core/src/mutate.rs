@@ -1,4 +1,4 @@
-//! `kctl create` and `kctl replace` commands with built-in ConfigMap/Secret generators.
+//! `kctl create` and `kctl replace` commands with built-in imperative generators.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,14 +8,142 @@ use kctl_client::{CreateOptions, DeleteOptions, GetOptions, KubeClient, UpdateOp
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_kubeconfig::encode_base64;
+use kctl_patch::LAST_APPLIED_ANNOTATION;
 use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, collect_source_docs, doc_namespace, load_path_docs, namespace_for,
-    require_doc_name, resolve_doc_resource, set_metadata_string, singular_name, write_status_line,
+    DryRunMode, collect_source_docs, doc_namespace, is_crd_resource, load_path_docs, namespace_for,
+    require_doc_name, resolve_doc_resource_async, set_annotation, set_metadata_string,
+    singular_name, write_status_line,
 };
+use crate::value::Value;
+
+/// Imperative generator specification for `kctl create`.
+#[derive(Clone, Debug)]
+pub enum CreateSubcommand {
+    /// Create a `Deployment`.
+    Deployment {
+        /// Deployment name.
+        name: String,
+        /// Container images (`--image`, repeatable).
+        image: Vec<String>,
+        /// Desired replica count (defaults to `1`).
+        replicas: Option<i32>,
+        /// Container port exposed by the first container.
+        port: Option<i32>,
+        /// Container command override applied to the first container.
+        command: Vec<String>,
+    },
+    /// Create a `Service`.
+    Service {
+        /// Service type (`ClusterIP`, `NodePort`, `LoadBalancer`, or `ExternalName`).
+        service_type: String,
+        /// Service name.
+        name: String,
+        /// `port[:targetPort]` mappings (`--tcp`, repeatable).
+        tcp: Vec<String>,
+        /// Explicit `clusterIP` address (or `None`).
+        cluster_ip: Option<String>,
+        /// Explicit `nodePort` for a `NodePort` service.
+        node_port: Option<i32>,
+        /// External DNS name for an `ExternalName` service.
+        external_name: Option<String>,
+    },
+    /// Create a `Job`.
+    Job {
+        /// Job name.
+        name: String,
+        /// Container image.
+        image: Option<String>,
+        /// Source CronJob reference (`cronjob/<name>`).
+        from: Option<String>,
+        /// Container command override.
+        command: Vec<String>,
+    },
+    /// Create a `CronJob`.
+    CronJob {
+        /// CronJob name.
+        name: String,
+        /// Container image.
+        image: String,
+        /// Cron schedule expression.
+        schedule: String,
+        /// Job pod restart policy (`OnFailure` or `Never`).
+        restart: Option<String>,
+        /// Container command override.
+        command: Vec<String>,
+    },
+    /// Create a `ServiceAccount`.
+    ServiceAccount {
+        /// ServiceAccount name.
+        name: String,
+    },
+    /// Create a networking `Ingress`.
+    Ingress {
+        /// Ingress name.
+        name: String,
+        /// `ingressClassName` value.
+        class_name: Option<String>,
+        /// Rule strings in `host/path=service:port` form.
+        rules: Vec<String>,
+        /// Default backend string in `service:port` form.
+        default_backend: Option<String>,
+    },
+    /// Create a namespaced RBAC `Role`.
+    Role {
+        /// Role name.
+        name: String,
+        /// Allowed verbs.
+        verbs: Vec<String>,
+        /// Resource specs (`resource` or `resource.group`).
+        resources: Vec<String>,
+        /// Optional `resourceNames` restriction.
+        resource_names: Vec<String>,
+    },
+    /// Create a cluster-scoped RBAC `ClusterRole`.
+    ClusterRole {
+        /// ClusterRole name.
+        name: String,
+        /// Allowed verbs.
+        verbs: Vec<String>,
+        /// Resource specs (`resource` or `resource.group`).
+        resources: Vec<String>,
+        /// Optional `resourceNames` restriction.
+        resource_names: Vec<String>,
+    },
+    /// Create a namespaced RBAC `RoleBinding`.
+    RoleBinding {
+        /// RoleBinding name.
+        name: String,
+        /// Referenced `Role` name.
+        role: Option<String>,
+        /// Referenced `ClusterRole` name.
+        cluster_role: Option<String>,
+        /// ServiceAccount subjects in `namespace:name` form.
+        service_accounts: Vec<String>,
+        /// User subjects.
+        users: Vec<String>,
+        /// Group subjects.
+        groups: Vec<String>,
+    },
+    /// Create a cluster-scoped RBAC `ClusterRoleBinding`.
+    ClusterRoleBinding {
+        /// ClusterRoleBinding name.
+        name: String,
+        /// Referenced `Role` name.
+        role: Option<String>,
+        /// Referenced `ClusterRole` name.
+        cluster_role: Option<String>,
+        /// ServiceAccount subjects in `namespace:name` form.
+        service_accounts: Vec<String>,
+        /// User subjects.
+        users: Vec<String>,
+        /// Group subjects.
+        groups: Vec<String>,
+    },
+}
 
 /// Arguments for the `create` command.
 #[derive(Clone, Debug, Default)]
@@ -24,10 +152,20 @@ pub struct CreateArgs {
     pub filename: Option<PathBuf>,
     /// Recursively traverse directories passed to `filename`.
     pub filename_recursive: bool,
-    /// Generator resource kind (`namespace`, `configmap`, or `secret`).
+    /// Generator resource kind (`namespace`, `configmap`, `secret`, `deployment`, ...).
     pub generator: Option<String>,
     /// Generated object name.
     pub name: Option<String>,
+    /// Structured imperative generator specification.
+    pub subcommand: Option<CreateSubcommand>,
+    /// Deployment/Job/CronJob container images (`--image`, repeatable).
+    pub image: Vec<String>,
+    /// Deployment replica count.
+    pub replicas: Option<i32>,
+    /// Deployment container port.
+    pub port: Option<i32>,
+    /// Container command arguments.
+    pub command: Vec<String>,
     /// `--from-literal` entries (`key=value`).
     pub literals: Vec<String>,
     /// `--from-file` entries (`path` or `key=path`).
@@ -36,10 +174,50 @@ pub struct CreateArgs {
     pub from_env_files: Vec<String>,
     /// Secret type (defaults to `Opaque`).
     pub secret_type: Option<String>,
+    /// Service `--tcp` mappings (`port[:targetPort]`).
+    pub tcp: Vec<String>,
+    /// Service `clusterIP` override.
+    pub cluster_ip: Option<String>,
+    /// Service `nodePort` override.
+    pub node_port: Option<i32>,
+    /// ExternalName service DNS name.
+    pub external_name: Option<String>,
+    /// Service type override (`ClusterIP`, `NodePort`, `LoadBalancer`, `ExternalName`).
+    pub service_type: Option<String>,
+    /// Job `--from` source CronJob reference.
+    pub from: Option<String>,
+    /// CronJob schedule expression.
+    pub schedule: Option<String>,
+    /// CronJob restart policy (`OnFailure` or `Never`).
+    pub restart: Option<String>,
+    /// Ingress class name.
+    pub class_name: Option<String>,
+    /// Ingress rule specs.
+    pub rules: Vec<String>,
+    /// Ingress default backend spec.
+    pub default_backend: Option<String>,
+    /// RBAC allowed verbs.
+    pub verbs: Vec<String>,
+    /// RBAC resources.
+    pub resources: Vec<String>,
+    /// RBAC resource names.
+    pub resource_names: Vec<String>,
+    /// RBAC referenced Role name.
+    pub role: Option<String>,
+    /// RBAC referenced ClusterRole name.
+    pub cluster_role: Option<String>,
+    /// RBAC ServiceAccount subjects (`namespace:name`).
+    pub service_accounts: Vec<String>,
+    /// RBAC user subjects.
+    pub users: Vec<String>,
+    /// RBAC group subjects.
+    pub groups: Vec<String>,
     /// Explicit namespace override.
     pub namespace: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Stamp `kubectl.kubernetes.io/last-applied-configuration` before creating.
+    pub save_config: bool,
 }
 
 /// Arguments for the `replace` command.
@@ -51,10 +229,14 @@ pub struct ReplaceArgs {
     pub filename_recursive: bool,
     /// Delete and recreate the object instead of issuing `PUT`.
     pub force: bool,
+    /// Optional subresource segment (`status`, `scale`, ...).
+    pub subresource: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
     /// Explicit namespace override.
     pub namespace: Option<String>,
+    /// Stamp `kubectl.kubernetes.io/last-applied-configuration` before replacing.
+    pub save_config: bool,
 }
 
 fn parse_literal(raw: &str) -> Result<(String, String), CmdError> {
@@ -173,7 +355,19 @@ fn build_generated_doc(
     Ok(doc)
 }
 
+fn body_with_optional_save_config(doc: &DynDoc, save_config: bool) -> Result<Vec<u8>, CmdError> {
+    if save_config {
+        let last_applied = crate::manifest::doc_to_json_string(doc)?;
+        let stamped = set_annotation(doc, LAST_APPLIED_ANNOTATION, &last_applied)?;
+        crate::manifest::doc_to_json_bytes(&stamped)
+    } else {
+        crate::manifest::doc_to_json_bytes(doc)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn create_doc(
+    ctx: &CommandContext,
     client: &KubeClient,
     resource: &ApiResource,
     namespace: Option<&str>,
@@ -184,7 +378,7 @@ async fn create_doc(
 ) -> Result<(), CmdError> {
     let suffix = args.dry_run.status_suffix();
     if args.dry_run != DryRunMode::Client {
-        let body = crate::manifest::doc_to_json_bytes(doc)?;
+        let body = body_with_optional_save_config(doc, args.save_config)?;
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
             accept: Some(MIME_JSON.to_owned()),
@@ -193,9 +387,1302 @@ async fn create_doc(
         let _response = client
             .create(&resource.gvr(), namespace, &body, &options)
             .await?;
+        if is_crd_resource(resource) {
+            ctx.invalidate_discovery_cache();
+        }
     }
     let line = format!("{}/{name} created{suffix}", singular_name(resource));
     write_status_line(out, &line)
+}
+
+fn require_nonempty(value: &str, what: &str) -> Result<String, CmdError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("create {what} requires a non-empty name"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn flatten_csv(values: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in values {
+        for part in raw.split(',') {
+            let item = part.trim();
+            if !item.is_empty() {
+                out.push(item.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn string_array(values: &[String]) -> Value {
+    Value::arr(
+        values
+            .iter()
+            .map(|value| Value::s(value.as_str()))
+            .collect(),
+    )
+}
+
+fn labels_value(name: &str) -> Value {
+    Value::obj(vec![("app", Value::s(name))])
+}
+
+fn metadata_value(name: &str, namespace: Option<&str>, labels: Option<Value>) -> Value {
+    let mut pairs: Vec<(String, Value)> = vec![("name".to_owned(), Value::s(name))];
+    if let Some(ns) = namespace.filter(|value| !value.is_empty()) {
+        pairs.push(("namespace".to_owned(), Value::s(ns)));
+    }
+    if let Some(labels) = labels {
+        pairs.push(("labels".to_owned(), labels));
+    }
+    Value::obj_s(pairs)
+}
+
+fn container_name_for_image(image: &str, fallback: &str) -> String {
+    let without_digest = image.split_once('@').map_or(image, |(left, _)| left);
+    let last = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    let base = last.split(':').next().unwrap_or(last);
+    let mut out = String::with_capacity(base.len());
+    for ch in base.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '-' || lower == '.' {
+            out.push(lower);
+        } else {
+            out.push('-');
+        }
+    }
+    let mut trimmed = out.trim_matches(['-', '.']).to_owned();
+    if trimmed.is_empty() {
+        fallback.clone_into(&mut trimmed);
+    }
+    if trimmed.chars().count() > 63 {
+        trimmed = trimmed.chars().take(63).collect();
+        trimmed = trimmed.trim_end_matches(['-', '.']).to_owned();
+    }
+    trimmed
+}
+
+fn validate_port(port: i32, what: &str) -> Result<i64, CmdError> {
+    if !(1..=65_535).contains(&port) {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("{what} must be between 1 and 65535"),
+        ));
+    }
+    Ok(i64::from(port))
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_deployment_doc(
+    name: &str,
+    namespace: Option<&str>,
+    image: &[String],
+    replicas: Option<i32>,
+    port: Option<i32>,
+    command: &[String],
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "deployment")?;
+    if image.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "deployment requires at least one --image",
+        ));
+    }
+    if image.len() > 1 && !command.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "cannot specify multiple --image options and command",
+        ));
+    }
+    if let Some(replicas) = replicas {
+        if replicas < 0 {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "deployment replicas must be non-negative",
+            ));
+        }
+    }
+    let port_value = match port {
+        Some(port) => Some(validate_port(port, "deployment port")?),
+        None => None,
+    };
+    let mut containers = Vec::with_capacity(image.len());
+    let mut used_names: Vec<String> = Vec::with_capacity(image.len());
+    for (index, raw_image) in image.iter().enumerate() {
+        let image_text = raw_image.trim();
+        if image_text.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "deployment image must not be empty",
+            ));
+        }
+        let mut container_name = container_name_for_image(image_text, &name);
+        if used_names
+            .iter()
+            .any(|existing| existing == &container_name)
+        {
+            container_name = format!("{container_name}-{}", index + 1);
+        }
+        used_names.push(container_name.clone());
+        let mut pairs: Vec<(String, Value)> = vec![
+            ("name".to_owned(), Value::s(container_name)),
+            ("image".to_owned(), Value::s(image_text)),
+        ];
+        if index == 0 && !command.is_empty() {
+            pairs.push(("command".to_owned(), string_array(command)));
+        }
+        if index == 0 {
+            if let Some(port_value) = port_value {
+                pairs.push((
+                    "ports".to_owned(),
+                    Value::arr(vec![Value::obj(vec![(
+                        "containerPort",
+                        Value::i(port_value),
+                    )])]),
+                ));
+            }
+        }
+        pairs.push(("resources".to_owned(), Value::obj(vec![])));
+        containers.push(Value::obj_s(pairs));
+    }
+    let labels = labels_value(&name);
+    let template = Value::obj(vec![
+        ("metadata", Value::obj(vec![("labels", labels.clone())])),
+        (
+            "spec",
+            Value::obj(vec![("containers", Value::arr(containers))]),
+        ),
+    ]);
+    let spec = Value::obj(vec![
+        ("replicas", Value::i(i64::from(replicas.unwrap_or(1)))),
+        (
+            "selector",
+            Value::obj(vec![("matchLabels", labels.clone())]),
+        ),
+        ("template", template),
+        ("strategy", Value::obj(vec![])),
+    ]);
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("apps/v1")),
+        ("kind", Value::s("Deployment")),
+        ("metadata", metadata_value(&name, namespace, Some(labels))),
+        ("spec", spec),
+        ("status", Value::obj(vec![])),
+    ]);
+    Ok(root.to_doc()?)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_service_doc(
+    service_type: &str,
+    name: &str,
+    namespace: Option<&str>,
+    tcp: &[String],
+    cluster_ip: Option<&str>,
+    node_port: Option<i32>,
+    external_name: Option<&str>,
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "service")?;
+    let raw_type = service_type.trim();
+    let canonical_type = match raw_type.to_ascii_lowercase().as_str() {
+        "" | "clusterip" | "cluster-ip" => "ClusterIP",
+        "nodeport" | "node-port" => "NodePort",
+        "loadbalancer" | "load-balancer" => "LoadBalancer",
+        "externalname" | "external-name" => "ExternalName",
+        _ => {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!(
+                    "invalid service type `{raw_type}`; expected ClusterIP, NodePort, LoadBalancer, or ExternalName"
+                ),
+            ));
+        }
+    };
+    if canonical_type == "ExternalName"
+        && external_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+    {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "ExternalName service requires --external-name",
+        ));
+    }
+    let node_port_value = node_port
+        .map(|value| validate_port(value, "service node port"))
+        .transpose()?;
+    let mut ports: Vec<Value> = Vec::new();
+    for raw in tcp {
+        let spec = raw.trim();
+        if spec.is_empty() {
+            continue;
+        }
+        let (port_text, target_text) = match spec.split_once(':') {
+            Some((port, target)) => (port, target),
+            None => (spec, spec),
+        };
+        let port: i32 = port_text.trim().parse().map_err(|_error| {
+            err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid --tcp port `{port_text}`; expected integer"),
+            )
+        })?;
+        let port_value = validate_port(port, "service port")?;
+        let target = target_text.trim();
+        if target.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid --tcp mapping `{spec}`: empty targetPort"),
+            ));
+        }
+        let target_value = match target.parse::<i64>() {
+            Ok(port) => {
+                if !(1..=65_535).contains(&port) {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        format!("invalid targetPort `{target}`; expected 1..65535"),
+                    ));
+                }
+                Value::i(port)
+            }
+            Err(_error) => Value::s(target),
+        };
+        let mut pairs: Vec<(String, Value)> = vec![
+            ("name".to_owned(), Value::s(spec.replacen(':', "-", 1))),
+            ("port".to_owned(), Value::i(port_value)),
+            ("protocol".to_owned(), Value::s("TCP")),
+            ("targetPort".to_owned(), target_value),
+        ];
+        if let Some(node_port_value) = node_port_value {
+            if ports.is_empty() {
+                pairs.push(("nodePort".to_owned(), Value::i(node_port_value)));
+            }
+        }
+        ports.push(Value::obj_s(pairs));
+    }
+    let labels = labels_value(&name);
+    let mut spec_pairs: Vec<(String, Value)> = Vec::new();
+    if let Some(cluster_ip) = cluster_ip.map(str::trim).filter(|value| !value.is_empty()) {
+        spec_pairs.push(("clusterIP".to_owned(), Value::s(cluster_ip)));
+    }
+    if let Some(external_name) = external_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if canonical_type == "ExternalName" {
+            spec_pairs.push(("externalName".to_owned(), Value::s(external_name)));
+        }
+    }
+    if !ports.is_empty() {
+        spec_pairs.push(("ports".to_owned(), Value::arr(ports)));
+    }
+    spec_pairs.push(("selector".to_owned(), labels.clone()));
+    spec_pairs.push(("type".to_owned(), Value::s(canonical_type)));
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("v1")),
+        ("kind", Value::s("Service")),
+        ("metadata", metadata_value(&name, namespace, Some(labels))),
+        ("spec", Value::obj_s(spec_pairs)),
+        (
+            "status",
+            Value::obj(vec![("loadBalancer", Value::obj(vec![]))]),
+        ),
+    ]);
+    Ok(root.to_doc()?)
+}
+
+fn build_service_account_doc(name: &str, namespace: Option<&str>) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "serviceaccount")?;
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("v1")),
+        ("kind", Value::s("ServiceAccount")),
+        ("metadata", metadata_value(&name, namespace, None)),
+    ]);
+    Ok(root.to_doc()?)
+}
+
+fn build_job_doc(
+    name: &str,
+    namespace: Option<&str>,
+    image: &str,
+    command: &[String],
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "job")?;
+    let image = image.trim();
+    if image.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "job requires --image or --from",
+        ));
+    }
+    let mut container_pairs: Vec<(String, Value)> = Vec::new();
+    if !command.is_empty() {
+        container_pairs.push(("command".to_owned(), string_array(command)));
+    }
+    container_pairs.push(("image".to_owned(), Value::s(image)));
+    container_pairs.push(("name".to_owned(), Value::s(&name)));
+    container_pairs.push(("resources".to_owned(), Value::obj(vec![])));
+    let template = Value::obj(vec![
+        ("metadata", Value::obj(vec![])),
+        (
+            "spec",
+            Value::obj(vec![
+                (
+                    "containers",
+                    Value::arr(vec![Value::obj_s(container_pairs)]),
+                ),
+                ("restartPolicy", Value::s("Never")),
+            ]),
+        ),
+    ]);
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("batch/v1")),
+        ("kind", Value::s("Job")),
+        ("metadata", metadata_value(&name, namespace, None)),
+        ("spec", Value::obj(vec![("template", template)])),
+        ("status", Value::obj(vec![])),
+    ]);
+    Ok(root.to_doc()?)
+}
+
+async fn build_job_from_cronjob_doc(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    name: &str,
+    namespace: Option<&str>,
+    from: &str,
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "job")?;
+    let source = from.trim();
+    let (kind_token, source_name) = source.split_once('/').ok_or_else(|| {
+        err_cold(
+            CmdErrorKind::Usage,
+            format!("invalid --from `{source}`; expected cronjob/<name>"),
+        )
+    })?;
+    let kind_token = kind_token.trim().to_ascii_lowercase();
+    if !matches!(kind_token.as_str(), "cronjob" | "cronjobs" | "cj") {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("unsupported job --from source `{source}`; expected cronjob/<name>"),
+        ));
+    }
+    let source_name = source_name.trim();
+    if source_name.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "job --from source name must not be empty",
+        ));
+    }
+    let resource = ctx.resolve_resource("cronjob").await?;
+    let get_options = GetOptions {
+        accept: Some(MIME_JSON.to_owned()),
+        ..GetOptions::default()
+    };
+    let response = client
+        .get(&resource.gvr(), namespace, source_name, &get_options)
+        .await?;
+    let live = response.json_doc()?;
+    let root = Value::from_doc(&live);
+    let job_spec = root
+        .get("spec")
+        .and_then(|spec| spec.get("jobTemplate"))
+        .and_then(|template| template.get("spec"))
+        .cloned()
+        .ok_or_else(|| {
+            err_cold(
+                CmdErrorKind::Decode,
+                format!("cronjob `{source_name}` is missing spec.jobTemplate.spec"),
+            )
+        })?;
+    let job = Value::obj(vec![
+        ("apiVersion", Value::s("batch/v1")),
+        ("kind", Value::s("Job")),
+        ("metadata", metadata_value(&name, namespace, None)),
+        ("spec", job_spec),
+        ("status", Value::obj(vec![])),
+    ]);
+    Ok(job.to_doc()?)
+}
+
+fn normalize_restart_policy(raw: Option<&str>) -> Result<&'static str, CmdError> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok("OnFailure"),
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "onfailure" | "on-failure" => Ok("OnFailure"),
+            "never" => Ok("Never"),
+            other => Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid cronjob restart policy `{other}`; expected OnFailure or Never"),
+            )),
+        },
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_cronjob_doc(
+    name: &str,
+    namespace: Option<&str>,
+    image: &str,
+    schedule: &str,
+    restart: Option<&str>,
+    command: &[String],
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "cronjob")?;
+    let image = image.trim();
+    if image.is_empty() {
+        return Err(err_cold(CmdErrorKind::Usage, "cronjob requires --image"));
+    }
+    let schedule = schedule.trim();
+    if schedule.is_empty() {
+        return Err(err_cold(CmdErrorKind::Usage, "cronjob requires --schedule"));
+    }
+    let restart_policy = normalize_restart_policy(restart)?;
+    let mut container_pairs: Vec<(String, Value)> = Vec::new();
+    if !command.is_empty() {
+        container_pairs.push(("command".to_owned(), string_array(command)));
+    }
+    container_pairs.push(("image".to_owned(), Value::s(image)));
+    container_pairs.push(("name".to_owned(), Value::s(&name)));
+    container_pairs.push(("resources".to_owned(), Value::obj(vec![])));
+    let job_template = Value::obj(vec![
+        ("metadata", Value::obj(vec![("name", Value::s(&name))])),
+        (
+            "spec",
+            Value::obj(vec![(
+                "template",
+                Value::obj(vec![
+                    ("metadata", Value::obj(vec![])),
+                    (
+                        "spec",
+                        Value::obj(vec![
+                            (
+                                "containers",
+                                Value::arr(vec![Value::obj_s(container_pairs)]),
+                            ),
+                            ("restartPolicy", Value::s(restart_policy)),
+                        ]),
+                    ),
+                ]),
+            )]),
+        ),
+    ]);
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("batch/v1")),
+        ("kind", Value::s("CronJob")),
+        ("metadata", metadata_value(&name, namespace, None)),
+        (
+            "spec",
+            Value::obj(vec![
+                ("jobTemplate", job_template),
+                ("schedule", Value::s(schedule)),
+            ]),
+        ),
+        ("status", Value::obj(vec![])),
+    ]);
+    Ok(root.to_doc()?)
+}
+
+fn parse_ingress_backend(raw: &str) -> Result<Value, CmdError> {
+    let spec = raw.trim();
+    let (service, port_text) = spec.split_once(':').ok_or_else(|| {
+        err_cold(
+            CmdErrorKind::Usage,
+            format!("invalid backend `{spec}`; expected service:port"),
+        )
+    })?;
+    let service = service.trim();
+    let port_text = port_text.trim();
+    if service.is_empty() || port_text.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("invalid backend `{spec}`; expected service:port"),
+        ));
+    }
+    let port = match port_text.parse::<i64>() {
+        Ok(number) if (1..=65_535).contains(&number) => {
+            Value::obj(vec![("number", Value::i(number))])
+        }
+        Ok(_) => {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid backend port `{port_text}`; expected 1..65535"),
+            ));
+        }
+        Err(_error) => Value::obj(vec![("name", Value::s(port_text))]),
+    };
+    Ok(Value::obj(vec![(
+        "service",
+        Value::obj(vec![("name", Value::s(service)), ("port", port)]),
+    )]))
+}
+
+struct IngressRuleEntry {
+    host: String,
+    tls: Option<String>,
+    path: String,
+    path_type: &'static str,
+    backend: Value,
+}
+
+fn parse_ingress_rule(raw: &str) -> Result<IngressRuleEntry, CmdError> {
+    let mut parts = raw.split(',');
+    let main = parts.next().unwrap_or("").trim();
+    let mut tls = None;
+    for option in parts {
+        let option = option.trim();
+        if option.is_empty() {
+            continue;
+        }
+        if let Some(secret) = option.strip_prefix("tls=") {
+            let secret = secret.trim();
+            if !secret.is_empty() {
+                tls = Some(secret.to_owned());
+            }
+            continue;
+        }
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("unsupported ingress rule option `{option}`; expected tls=<secret>"),
+        ));
+    }
+    let (left, backend_raw) = main.split_once('=').ok_or_else(|| {
+        err_cold(
+            CmdErrorKind::Usage,
+            format!("invalid ingress rule `{raw}`; expected host/path=service:port"),
+        )
+    })?;
+    let left = left.trim();
+    let (host, path_raw) = match left.split_once('/') {
+        Some((host, path)) => (host.trim(), path.trim()),
+        None => (left, "/"),
+    };
+    let (path, path_type) = if path_raw == "*" {
+        ("/".to_owned(), "Prefix")
+    } else if let Some(stripped) = path_raw.strip_suffix('*') {
+        let path = if stripped.is_empty() { "/" } else { stripped };
+        (ensure_leading_slash(path), "Prefix")
+    } else if let Some(stripped) = path_raw.strip_prefix('*') {
+        let path = if stripped.is_empty() { "/" } else { stripped };
+        (ensure_leading_slash(path), "Prefix")
+    } else if path_raw.is_empty() {
+        ("/".to_owned(), "Exact")
+    } else {
+        (ensure_leading_slash(path_raw), "Exact")
+    };
+    let backend = parse_ingress_backend(backend_raw)?;
+    Ok(IngressRuleEntry {
+        host: host.to_owned(),
+        tls,
+        path,
+        path_type,
+        backend,
+    })
+}
+
+fn ensure_leading_slash(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_ingress_doc(
+    name: &str,
+    namespace: Option<&str>,
+    class_name: Option<&str>,
+    rules: &[String],
+    default_backend: Option<&str>,
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "ingress")?;
+    let mut parsed_rules: Vec<IngressRuleEntry> = Vec::new();
+    for raw in rules {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        parsed_rules.push(parse_ingress_rule(raw)?);
+    }
+    let mut hosts: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut tls_entries: Vec<(String, Vec<String>)> = Vec::new();
+    for rule in &parsed_rules {
+        let path_item = Value::obj(vec![
+            ("backend", rule.backend.clone()),
+            ("path", Value::s(rule.path.as_str())),
+            ("pathType", Value::s(rule.path_type)),
+        ]);
+        if let Some((_, paths)) = hosts.iter_mut().find(|(host, _)| host == &rule.host) {
+            paths.push(path_item);
+        } else {
+            hosts.push((rule.host.clone(), vec![path_item]));
+        }
+        if let Some(secret) = &rule.tls {
+            if let Some((_, hosts)) = tls_entries
+                .iter_mut()
+                .find(|(existing, _)| existing == secret)
+            {
+                if !hosts.iter().any(|host| host == &rule.host) && !rule.host.is_empty() {
+                    hosts.push(rule.host.clone());
+                }
+            } else {
+                let mut tls_hosts = Vec::new();
+                if !rule.host.is_empty() {
+                    tls_hosts.push(rule.host.clone());
+                }
+                tls_entries.push((secret.clone(), tls_hosts));
+            }
+        }
+    }
+    let mut spec_pairs: Vec<(String, Value)> = Vec::new();
+    if let Some(backend) = default_backend
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        spec_pairs.push(("defaultBackend".to_owned(), parse_ingress_backend(backend)?));
+    }
+    if let Some(class_name) = class_name.map(str::trim).filter(|value| !value.is_empty()) {
+        spec_pairs.push(("ingressClassName".to_owned(), Value::s(class_name)));
+    }
+    if !hosts.is_empty() {
+        let rules_value: Vec<Value> = hosts
+            .into_iter()
+            .map(|(host, paths)| {
+                let mut pairs: Vec<(String, Value)> = Vec::new();
+                if !host.is_empty() {
+                    pairs.push(("host".to_owned(), Value::s(host)));
+                }
+                pairs.push((
+                    "http".to_owned(),
+                    Value::obj(vec![("paths", Value::arr(paths))]),
+                ));
+                Value::obj_s(pairs)
+            })
+            .collect();
+        spec_pairs.push(("rules".to_owned(), Value::arr(rules_value)));
+    }
+    if !tls_entries.is_empty() {
+        let tls_value: Vec<Value> = tls_entries
+            .into_iter()
+            .map(|(secret, hosts)| {
+                let mut pairs: Vec<(String, Value)> = Vec::new();
+                if !hosts.is_empty() {
+                    pairs.push((
+                        "hosts".to_owned(),
+                        Value::arr(hosts.iter().map(|host| Value::s(host.as_str())).collect()),
+                    ));
+                }
+                pairs.push(("secretName".to_owned(), Value::s(secret)));
+                Value::obj_s(pairs)
+            })
+            .collect();
+        spec_pairs.push(("tls".to_owned(), Value::arr(tls_value)));
+    }
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("networking.k8s.io/v1")),
+        ("kind", Value::s("Ingress")),
+        ("metadata", metadata_value(&name, namespace, None)),
+        ("spec", Value::obj_s(spec_pairs)),
+        (
+            "status",
+            Value::obj(vec![("loadBalancer", Value::obj(vec![]))]),
+        ),
+    ]);
+    Ok(root.to_doc()?)
+}
+
+fn split_resource_group(spec: &str) -> (String, String) {
+    let parts: Vec<&str> = spec.split('.').collect();
+    match parts.as_slice() {
+        [resource] => (String::new(), (*resource).to_owned()),
+        [resource, group] => ((*group).to_owned(), (*resource).to_owned()),
+        [resource, _version, rest @ ..] => (rest.join("."), (*resource).to_owned()),
+        [] => (String::new(), spec.to_owned()),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_role_doc(
+    kind: &str,
+    name: &str,
+    namespace: Option<&str>,
+    verbs: &[String],
+    resources: &[String],
+    resource_names: &[String],
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "role")?;
+    let verbs = flatten_csv(verbs);
+    if verbs.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "role requires at least one --verb",
+        ));
+    }
+    let resources = flatten_csv(resources);
+    if resources.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "role requires at least one --resource",
+        ));
+    }
+    let resource_names = flatten_csv(resource_names);
+    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+    for spec in &resources {
+        let (group, resource) = split_resource_group(spec);
+        if let Some((_, grouped_resources)) =
+            grouped.iter_mut().find(|(existing, _)| existing == &group)
+        {
+            grouped_resources.push(resource);
+        } else {
+            grouped.push((group, vec![resource]));
+        }
+    }
+    let mut rule_values = Vec::with_capacity(grouped.len());
+    for (group, group_resources) in grouped {
+        let mut pairs: Vec<(String, Value)> = vec![
+            (
+                "apiGroups".to_owned(),
+                Value::arr(vec![Value::s(group.as_str())]),
+            ),
+            (
+                "resources".to_owned(),
+                Value::arr(
+                    group_resources
+                        .iter()
+                        .map(|resource| Value::s(resource.as_str()))
+                        .collect(),
+                ),
+            ),
+        ];
+        if !resource_names.is_empty() {
+            pairs.push(("resourceNames".to_owned(), string_array(&resource_names)));
+        }
+        pairs.push(("verbs".to_owned(), string_array(&verbs)));
+        rule_values.push(Value::obj_s(pairs));
+    }
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("rbac.authorization.k8s.io/v1")),
+        ("kind", Value::s(kind)),
+        ("metadata", metadata_value(&name, namespace, None)),
+        ("rules", Value::arr(rule_values)),
+    ]);
+    Ok(root.to_doc()?)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn build_binding_doc(
+    kind: &str,
+    name: &str,
+    namespace: Option<&str>,
+    role: Option<&str>,
+    cluster_role: Option<&str>,
+    service_accounts: &[String],
+    users: &[String],
+    groups: &[String],
+    default_service_account_namespace: &str,
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "rolebinding")?;
+    let role = role.map(str::trim).filter(|value| !value.is_empty());
+    let cluster_role = cluster_role
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (role_ref_kind, role_ref_name) = if kind == "ClusterRoleBinding" {
+        let selected = cluster_role.or(role).ok_or_else(|| {
+            err_cold(
+                CmdErrorKind::Usage,
+                "clusterrolebinding requires a cluster role name",
+            )
+        })?;
+        ("ClusterRole", selected)
+    } else {
+        match (role, cluster_role) {
+            (Some(role), None) => ("Role", role),
+            (None, Some(cluster_role)) => ("ClusterRole", cluster_role),
+            (Some(_), Some(_)) => {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "rolebinding requires only one of --role or --clusterrole",
+                ));
+            }
+            (None, None) => {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "rolebinding requires --role or --clusterrole",
+                ));
+            }
+        }
+    };
+    let mut subjects = Vec::new();
+    for user in flatten_csv(users) {
+        subjects.push(Value::obj(vec![
+            ("apiGroup", Value::s("rbac.authorization.k8s.io")),
+            ("kind", Value::s("User")),
+            ("name", Value::s(user)),
+        ]));
+    }
+    for group in flatten_csv(groups) {
+        subjects.push(Value::obj(vec![
+            ("apiGroup", Value::s("rbac.authorization.k8s.io")),
+            ("kind", Value::s("Group")),
+            ("name", Value::s(group)),
+        ]));
+    }
+    for account in flatten_csv(service_accounts) {
+        let (subject_ns, subject_name) = match account.split_once(':') {
+            Some((ns, name)) => (ns.trim(), name.trim()),
+            None => (default_service_account_namespace, account.trim()),
+        };
+        if subject_name.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "service account subject name must not be empty",
+            ));
+        }
+        let subject_ns = if subject_ns.is_empty() {
+            default_service_account_namespace
+        } else {
+            subject_ns
+        };
+        subjects.push(Value::obj(vec![
+            ("kind", Value::s("ServiceAccount")),
+            ("name", Value::s(subject_name)),
+            ("namespace", Value::s(subject_ns)),
+        ]));
+    }
+    let role_ref = Value::obj(vec![
+        ("apiGroup", Value::s("rbac.authorization.k8s.io")),
+        ("kind", Value::s(role_ref_kind)),
+        ("name", Value::s(role_ref_name)),
+    ]);
+    let mut root_pairs: Vec<(&str, Value)> = vec![
+        ("apiVersion", Value::s("rbac.authorization.k8s.io/v1")),
+        ("kind", Value::s(kind)),
+        ("metadata", metadata_value(&name, namespace, None)),
+        ("roleRef", role_ref),
+    ];
+    if !subjects.is_empty() {
+        root_pairs.push(("subjects", Value::arr(subjects)));
+    }
+    Ok(Value::obj(root_pairs).to_doc()?)
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn run_subcommand(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    subcommand: &CreateSubcommand,
+    args: &CreateArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let effective_namespace = ctx.effective_namespace(args.namespace.as_deref());
+    match subcommand {
+        CreateSubcommand::Deployment {
+            name,
+            image,
+            replicas,
+            port,
+            command,
+        } => {
+            let namespace = Some(effective_namespace);
+            let doc =
+                build_deployment_doc(name, namespace.as_deref(), image, *replicas, *port, command)?;
+            let resource = ctx.resolve_resource("deployment").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::Service {
+            service_type,
+            name,
+            tcp,
+            cluster_ip,
+            node_port,
+            external_name,
+        } => {
+            let namespace = Some(effective_namespace);
+            let doc = build_service_doc(
+                service_type,
+                name,
+                namespace.as_deref(),
+                tcp,
+                cluster_ip.as_deref(),
+                *node_port,
+                external_name.as_deref(),
+            )?;
+            let resource = ctx.resolve_resource("service").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::Job {
+            name,
+            image,
+            from,
+            command,
+        } => {
+            let namespace = Some(effective_namespace);
+            let from = from
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let image = image
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let doc = match (from, image) {
+                (Some(_), Some(_)) => {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        "cannot specify both --from and --image for job",
+                    ));
+                }
+                (Some(from), None) => {
+                    if !command.is_empty() {
+                        return Err(err_cold(
+                            CmdErrorKind::Usage,
+                            "cannot specify --from and command for job",
+                        ));
+                    }
+                    build_job_from_cronjob_doc(ctx, client, name, namespace.as_deref(), from)
+                        .await?
+                }
+                (None, Some(image)) => build_job_doc(name, namespace.as_deref(), image, command)?,
+                (None, None) => {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        "job requires --image or --from",
+                    ));
+                }
+            };
+            let resource = ctx.resolve_resource("job").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::CronJob {
+            name,
+            image,
+            schedule,
+            restart,
+            command,
+        } => {
+            let namespace = Some(effective_namespace);
+            let doc = build_cronjob_doc(
+                name,
+                namespace.as_deref(),
+                image,
+                schedule,
+                restart.as_deref(),
+                command,
+            )?;
+            let resource = ctx.resolve_resource("cronjob").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::ServiceAccount { name } => {
+            let namespace = Some(effective_namespace);
+            let doc = build_service_account_doc(name, namespace.as_deref())?;
+            let resource = ctx.resolve_resource("serviceaccount").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::Ingress {
+            name,
+            class_name,
+            rules,
+            default_backend,
+        } => {
+            let namespace = Some(effective_namespace);
+            let doc = build_ingress_doc(
+                name,
+                namespace.as_deref(),
+                class_name.as_deref(),
+                rules,
+                default_backend.as_deref(),
+            )?;
+            let resource = ctx.resolve_resource("ingress").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::Role {
+            name,
+            verbs,
+            resources,
+            resource_names,
+        }
+        | CreateSubcommand::ClusterRole {
+            name,
+            verbs,
+            resources,
+            resource_names,
+        } => {
+            let cluster = matches!(subcommand, CreateSubcommand::ClusterRole { .. });
+            let namespace = if cluster {
+                None
+            } else {
+                Some(effective_namespace)
+            };
+            let kind = if cluster { "ClusterRole" } else { "Role" };
+            let doc = build_role_doc(
+                kind,
+                name,
+                namespace.as_deref(),
+                verbs,
+                resources,
+                resource_names,
+            )?;
+            let token = if cluster { "clusterrole" } else { "role" };
+            let resource = ctx.resolve_resource(token).await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::RoleBinding {
+            name,
+            role,
+            cluster_role,
+            service_accounts,
+            users,
+            groups,
+        }
+        | CreateSubcommand::ClusterRoleBinding {
+            name,
+            role,
+            cluster_role,
+            service_accounts,
+            users,
+            groups,
+        } => {
+            let cluster = matches!(subcommand, CreateSubcommand::ClusterRoleBinding { .. });
+            let namespace = if cluster {
+                None
+            } else {
+                Some(effective_namespace.clone())
+            };
+            let kind = if cluster {
+                "ClusterRoleBinding"
+            } else {
+                "RoleBinding"
+            };
+            let doc = build_binding_doc(
+                kind,
+                name,
+                namespace.as_deref(),
+                role.as_deref(),
+                cluster_role.as_deref(),
+                service_accounts,
+                users,
+                groups,
+                &effective_namespace,
+            )?;
+            let token = if cluster {
+                "clusterrolebinding"
+            } else {
+                "rolebinding"
+            };
+            let resource = ctx.resolve_resource(token).await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+    }
+}
+
+fn first_image(images: &[String]) -> Option<String> {
+    images
+        .iter()
+        .map(|image| image.trim())
+        .find(|image| !image.is_empty())
+        .map(str::to_owned)
+}
+
+fn service_subcommand(service_type: &str, name: &str, args: &CreateArgs) -> CreateSubcommand {
+    CreateSubcommand::Service {
+        service_type: service_type.to_owned(),
+        name: name.to_owned(),
+        tcp: args.tcp.clone(),
+        cluster_ip: args.cluster_ip.clone(),
+        node_port: args.node_port,
+        external_name: args.external_name.clone(),
+    }
+}
+
+fn build_subcommand_from_args(
+    lowered: &str,
+    name: &str,
+    args: &CreateArgs,
+) -> Result<Option<CreateSubcommand>, CmdError> {
+    let subcommand = match lowered {
+        "deployment" | "deployments" | "deploy" => CreateSubcommand::Deployment {
+            name: name.to_owned(),
+            image: args.image.clone(),
+            replicas: args.replicas,
+            port: args.port,
+            command: args.command.clone(),
+        },
+        "service" => {
+            let service_type = args
+                .service_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("ClusterIP");
+            service_subcommand(service_type, name, args)
+        }
+        "service-clusterip" | "serviceclusterip" | "clusterip" => {
+            service_subcommand("ClusterIP", name, args)
+        }
+        "service-nodeport" | "servicenodeport" | "nodeport" => {
+            service_subcommand("NodePort", name, args)
+        }
+        "service-loadbalancer" | "serviceloadbalancer" | "loadbalancer" | "service-lb" => {
+            service_subcommand("LoadBalancer", name, args)
+        }
+        "service-externalname" | "serviceexternalname" | "externalname" => {
+            service_subcommand("ExternalName", name, args)
+        }
+        "job" | "jobs" => {
+            if args.image.len() > 1 {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "job accepts at most one --image",
+                ));
+            }
+            CreateSubcommand::Job {
+                name: name.to_owned(),
+                image: first_image(&args.image),
+                from: args.from.clone(),
+                command: args.command.clone(),
+            }
+        }
+        "cronjob" | "cronjobs" | "cj" => {
+            if args.image.len() > 1 {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "cronjob accepts only one --image",
+                ));
+            }
+            CreateSubcommand::CronJob {
+                name: name.to_owned(),
+                image: first_image(&args.image).unwrap_or_default(),
+                schedule: args.schedule.clone().unwrap_or_default(),
+                restart: args.restart.clone(),
+                command: args.command.clone(),
+            }
+        }
+        "serviceaccount" | "serviceaccounts" | "sa" => CreateSubcommand::ServiceAccount {
+            name: name.to_owned(),
+        },
+        "ingress" | "ingresses" | "ing" => CreateSubcommand::Ingress {
+            name: name.to_owned(),
+            class_name: args.class_name.clone(),
+            rules: args.rules.clone(),
+            default_backend: args.default_backend.clone(),
+        },
+        "role" | "roles" => CreateSubcommand::Role {
+            name: name.to_owned(),
+            verbs: args.verbs.clone(),
+            resources: args.resources.clone(),
+            resource_names: args.resource_names.clone(),
+        },
+        "clusterrole" | "clusterroles" => CreateSubcommand::ClusterRole {
+            name: name.to_owned(),
+            verbs: args.verbs.clone(),
+            resources: args.resources.clone(),
+            resource_names: args.resource_names.clone(),
+        },
+        "rolebinding" | "rolebindings" => CreateSubcommand::RoleBinding {
+            name: name.to_owned(),
+            role: args.role.clone(),
+            cluster_role: args.cluster_role.clone(),
+            service_accounts: args.service_accounts.clone(),
+            users: args.users.clone(),
+            groups: args.groups.clone(),
+        },
+        "clusterrolebinding" | "clusterrolebindings" => CreateSubcommand::ClusterRoleBinding {
+            name: name.to_owned(),
+            role: args.role.clone(),
+            cluster_role: args.cluster_role.clone(),
+            service_accounts: args.service_accounts.clone(),
+            users: args.users.clone(),
+            groups: args.groups.clone(),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(subcommand))
 }
 
 /// Executes `create` from manifests or a built-in generator.
@@ -209,10 +1696,13 @@ pub async fn run_create(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    if let Some(subcommand) = &args.subcommand {
+        return run_subcommand(ctx, client, subcommand, args, out).await;
+    }
     if let Some(filename) = &args.filename {
         let docs = load_path_docs(filename, args.filename_recursive)?;
         for doc in docs {
-            let resource = resolve_doc_resource(ctx, &doc)?;
+            let resource = resolve_doc_resource_async(ctx, &doc).await?;
             let name = require_doc_name(&doc)?;
             let namespace = namespace_for(
                 &resource,
@@ -228,6 +1718,7 @@ pub async fn run_create(
                 }
             }
             create_doc(
+                ctx,
                 client,
                 &resource,
                 namespace.as_deref(),
@@ -248,7 +1739,7 @@ pub async fn run_create(
         .ok_or_else(|| {
             err_cold(
                 CmdErrorKind::Usage,
-                "create requires -f/--filename or a generator resource (namespace, configmap, secret)",
+                "create requires -f/--filename or a generator resource (namespace, configmap, secret, deployment, service, job, cronjob, serviceaccount, ingress, role, clusterrole, rolebinding, clusterrolebinding)",
             )
         })?;
     let name = args
@@ -258,14 +1749,17 @@ pub async fn run_create(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| err_cold(CmdErrorKind::Usage, "generator requires a name"))?;
     let lowered = generator.to_ascii_lowercase();
+    if let Some(subcommand) = build_subcommand_from_args(&lowered, name, args)? {
+        return run_subcommand(ctx, client, &subcommand, args, out).await;
+    }
     match lowered.as_str() {
         "namespace" | "namespaces" | "ns" => {
-            let resource = crate::manifest::resolve_resource_token(ctx, "namespace")?;
+            let resource = ctx.resolve_resource("namespace").await?;
             let doc = build_generated_doc("v1", "Namespace", name, None, None, &BTreeMap::new())?;
-            create_doc(client, &resource, None, name, &doc, args, out).await
+            create_doc(ctx, client, &resource, None, name, &doc, args, out).await
         }
         "configmap" | "configmaps" | "cm" => {
-            let resource = crate::manifest::resolve_resource_token(ctx, "configmap")?;
+            let resource = ctx.resolve_resource("configmap").await?;
             let namespace = Some(ctx.effective_namespace(args.namespace.as_deref()));
             let mut data = BTreeMap::new();
             for literal in &args.literals {
@@ -285,6 +1779,7 @@ pub async fn run_create(
             let doc =
                 build_generated_doc("v1", "ConfigMap", name, namespace.as_deref(), None, &data)?;
             create_doc(
+                ctx,
                 client,
                 &resource,
                 namespace.as_deref(),
@@ -296,7 +1791,7 @@ pub async fn run_create(
             .await
         }
         "secret" => {
-            let resource = crate::manifest::resolve_resource_token(ctx, "secret")?;
+            let resource = ctx.resolve_resource("secret").await?;
             let namespace = Some(ctx.effective_namespace(args.namespace.as_deref()));
             let mut data = BTreeMap::new();
             for literal in &args.literals {
@@ -327,6 +1822,7 @@ pub async fn run_create(
                 &data,
             )?;
             create_doc(
+                ctx,
                 client,
                 &resource,
                 namespace.as_deref(),
@@ -363,7 +1859,7 @@ pub async fn run_replace(
     )?;
     let suffix = args.dry_run.status_suffix();
     for doc in docs {
-        let resource = resolve_doc_resource(ctx, &doc)?;
+        let resource = resolve_doc_resource_async(ctx, &doc).await?;
         let name = require_doc_name(&doc)?;
         let namespace = namespace_for(
             &resource,
@@ -398,7 +1894,7 @@ pub async fn run_replace(
                     Err(error) if error.kind() == kctl_client::ClientErrorKind::NotFound => {}
                     Err(error) => return Err(CmdError::from(error)),
                 }
-                let body = crate::manifest::doc_to_json_bytes(&desired)?;
+                let body = body_with_optional_save_config(&desired, args.save_config)?;
                 let create_options = CreateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     accept: Some(MIME_JSON.to_owned()),
@@ -415,6 +1911,7 @@ pub async fn run_replace(
             }
         } else if args.dry_run != DryRunMode::Client {
             let get_options = GetOptions {
+                subresource: args.subresource.clone(),
                 accept: Some(MIME_JSON.to_owned()),
                 ..GetOptions::default()
             };
@@ -428,8 +1925,9 @@ pub async fn run_replace(
                 }
                 _ => desired,
             };
-            let body = crate::manifest::doc_to_json_bytes(&desired)?;
+            let body = body_with_optional_save_config(&desired, args.save_config)?;
             let update_options = UpdateOptions {
+                subresource: args.subresource.clone(),
                 dry_run: args.dry_run.api_value().map(str::to_owned),
                 accept: Some(MIME_JSON.to_owned()),
                 ..UpdateOptions::default()
@@ -443,6 +1941,9 @@ pub async fn run_replace(
                     &update_options,
                 )
                 .await?;
+        }
+        if args.dry_run != DryRunMode::Client && is_crd_resource(&resource) {
+            ctx.invalidate_discovery_cache();
         }
         let line = format!("{}/{name} replaced{suffix}", singular_name(&resource));
         write_status_line(out, &line)?;

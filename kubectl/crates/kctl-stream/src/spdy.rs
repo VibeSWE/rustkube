@@ -115,8 +115,78 @@ pub fn encode_spdy_rst_stream(stream_id: u32, status_code: u32, out: &mut Scratc
     out.push_bytes(&status_code.to_be_bytes());
 }
 
-/// Appends a SPDY/3.1 `SYN_STREAM` control frame with a stored-block zlib
+/// Persistent per-connection SPDY/3.1 header-block encoder using uncompressed
+/// DEFLATE stored blocks terminated with `Z_SYNC_FLUSH` (`00 00 00 ff ff`).
+///
+/// SPDY/3.1 §2.6.10 requires all `SYN_STREAM` header blocks on a connection to
+/// share a single continuous zlib stream: the first frame emits the 2-byte zlib
+/// header (`0x78 0x01`, `FDICT=0`), every data block uses `BFINAL=0`, and no
+/// trailing Adler-32 footer is written between frames.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SpdyHeaderEncoder {
+    header_written: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<SpdyHeaderEncoder>() <= 1);
+
+impl SpdyHeaderEncoder {
+    /// Creates a fresh persistent encoder for a new SPDY/3.1 connection.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            header_written: false,
+        }
+    }
+
+    /// Appends a SPDY/3.1 `SYN_STREAM` control frame carrying `streamType`,
+    /// `port`, and `requestID` headers onto the connection's persistent zlib stream.
+    pub fn encode_syn_stream(
+        &mut self,
+        stream_id: u32,
+        priority: u8,
+        stream_type: &str,
+        port: u16,
+        request_id: u32,
+        out: &mut ScratchBuf,
+    ) {
+        let mut port_buf = [0u8; 10];
+        let port_digits = format_u32(u32::from(port), &mut port_buf);
+        let mut request_buf = [0u8; 10];
+        let request_digits = format_u32(request_id, &mut request_buf);
+
+        // 4-byte pair count (3) + three (u32 name_len, name, u32 val_len, val) pairs.
+        let raw_len = 4usize
+            .saturating_add(header_pair_len("streamType", stream_type))
+            .saturating_add(header_pair_len("port", ""))
+            .saturating_add(port_digits.len())
+            .saturating_add(header_pair_len("requestID", ""))
+            .saturating_add(request_digits.len());
+        let include_zlib_header = !self.header_written;
+        let block_len = zlib_sync_flush_len(raw_len, include_zlib_header);
+        // SPDY/3.1 §2.6.1: 4B stream_id + 4B assoc_id + 1B (priority<<5|unused) + 1B slot = 10B.
+        let payload_len = 10usize.saturating_add(block_len);
+
+        push_control_header(SpdyControlType::SynStream, 0, payload_len, out);
+        out.push_bytes(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
+        out.push_bytes(&0u32.to_be_bytes());
+        out.push_byte((priority & 0x07) << 5);
+        out.push_byte(0u8);
+
+        let mut zlib = StoredZlibWriter::new(out, raw_len, include_zlib_header);
+        zlib.write_bytes(&3u32.to_be_bytes());
+        zlib.write_header(b"streamType", stream_type.as_bytes());
+        zlib.write_header(b"port", port_digits);
+        zlib.write_header(b"requestID", request_digits);
+        zlib.finish();
+        self.header_written = true;
+    }
+}
+
+/// Appends a single SPDY/3.1 `SYN_STREAM` control frame with a stored-block zlib
 /// header block carrying `streamType`, `port`, and `requestID` headers.
+///
+/// For connections that open multiple streams, reuse a single
+/// [`SpdyHeaderEncoder`] so consecutive frames share one persistent zlib stream.
 pub fn encode_spdy_syn_stream_stored(
     stream_id: u32,
     priority: u8,
@@ -125,29 +195,8 @@ pub fn encode_spdy_syn_stream_stored(
     request_id: u32,
     out: &mut ScratchBuf,
 ) {
-    let mut port_buf = [0u8; 10];
-    let port_digits = format_u32(u32::from(port), &mut port_buf);
-    let mut request_buf = [0u8; 10];
-    let request_digits = format_u32(request_id, &mut request_buf);
-
-    let raw_len = header_pair_len("streamType", stream_type)
-        .saturating_add(header_pair_len("port", ""))
-        .saturating_add(port_digits.len())
-        .saturating_add(header_pair_len("requestID", ""))
-        .saturating_add(request_digits.len());
-    let block_len = zlib_stored_len(raw_len);
-    let payload_len = 9usize.saturating_add(block_len);
-
-    push_control_header(SpdyControlType::SynStream, 0, payload_len, out);
-    out.push_bytes(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
-    out.push_bytes(&0u32.to_be_bytes());
-    out.push_byte(priority & 0x07);
-
-    let mut zlib = StoredZlibWriter::new(out, raw_len);
-    zlib.write_header(b"streamType", stream_type.as_bytes());
-    zlib.write_header(b"port", port_digits);
-    zlib.write_header(b"requestID", request_digits);
-    zlib.finish();
+    let mut encoder = SpdyHeaderEncoder::new();
+    encoder.encode_syn_stream(stream_id, priority, stream_type, port, request_id, out);
 }
 
 fn header_pair_len(name: &str, value: &str) -> usize {
@@ -156,18 +205,21 @@ fn header_pair_len(name: &str, value: &str) -> usize {
         .saturating_add(value.len())
 }
 
-fn zlib_stored_len(raw_len: usize) -> usize {
-    let blocks = if raw_len == 0 {
-        1
+fn zlib_sync_flush_len(raw_len: usize, include_zlib_header: bool) -> usize {
+    let data_blocks = if raw_len == 0 {
+        0
     } else {
         raw_len
             .saturating_add(65_534)
             .checked_div(65_535)
             .unwrap_or(1)
     };
-    raw_len
-        .saturating_add(blocks.saturating_mul(5))
-        .saturating_add(6)
+    let header_len: usize = if include_zlib_header { 2 } else { 0 };
+    // Data stored blocks (5B header + payload) + 5B Z_SYNC_FLUSH empty stored block.
+    header_len
+        .saturating_add(raw_len)
+        .saturating_add(data_blocks.saturating_mul(5))
+        .saturating_add(5)
 }
 
 fn push_control_header(
@@ -212,38 +264,29 @@ struct StoredZlibWriter<'a> {
     out: &'a mut ScratchBuf,
     total_remaining: usize,
     block_remaining: usize,
-    started: bool,
-    adler_a: u32,
-    adler_b: u32,
 }
 
 impl<'a> StoredZlibWriter<'a> {
-    fn new(out: &'a mut ScratchBuf, total_len: usize) -> Self {
-        out.push_byte(0x78);
-        out.push_byte(0x01);
+    fn new(out: &'a mut ScratchBuf, total_len: usize, include_zlib_header: bool) -> Self {
+        if include_zlib_header {
+            out.push_byte(0x78);
+            out.push_byte(0x01);
+        }
         Self {
             out,
             total_remaining: total_len,
             block_remaining: 0,
-            started: false,
-            adler_a: 1,
-            adler_b: 0,
         }
     }
 
     fn begin_block(&mut self) {
         let block_len = self.total_remaining.min(65_535);
-        let final_flag = if self.total_remaining <= 65_535 {
-            0x01u8
-        } else {
-            0x00u8
-        };
-        self.out.push_byte(final_flag);
+        // Non-final uncompressed DEFLATE block (BFINAL=0, BTYPE=00).
+        self.out.push_byte(0x00);
         let len = u16::try_from(block_len).unwrap_or(0);
         self.out.push_bytes(&len.to_le_bytes());
         self.out.push_bytes(&(!len).to_le_bytes());
         self.block_remaining = block_len;
-        self.started = true;
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) {
@@ -255,10 +298,6 @@ impl<'a> StoredZlibWriter<'a> {
             let take = rest.len().min(self.block_remaining);
             let chunk = rest.get(..take).unwrap_or(&[]);
             self.out.push_bytes(chunk);
-            for &byte in chunk {
-                self.adler_a = self.adler_a.wrapping_add(u32::from(byte)) % 65_521;
-                self.adler_b = self.adler_b.wrapping_add(self.adler_a) % 65_521;
-            }
             self.block_remaining = self.block_remaining.saturating_sub(take);
             self.total_remaining = self.total_remaining.saturating_sub(take);
             rest = rest.get(take..).unwrap_or(&[]);
@@ -274,12 +313,9 @@ impl<'a> StoredZlibWriter<'a> {
         self.write_bytes(value);
     }
 
-    fn finish(mut self) {
-        if !self.started {
-            self.begin_block();
-        }
-        let adler = (self.adler_b << 16) | self.adler_a;
-        self.out.push_bytes(&adler.to_be_bytes());
+    fn finish(self) {
+        // Z_SYNC_FLUSH marker: non-final empty stored block.
+        self.out.push_bytes(&[0x00, 0x00, 0x00, 0xFF, 0xFF]);
     }
 }
 

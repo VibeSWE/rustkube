@@ -19,6 +19,7 @@ pub mod meta_ops;
 pub mod mutate;
 pub mod output;
 pub mod patch;
+mod value;
 pub mod wait;
 
 pub use apply::{ApplyArgs, run_apply};
@@ -35,7 +36,7 @@ pub use info::{
 pub use kustomize::{KustomizeArgs, run_kustomize};
 pub use manifest::{DryRunMode, parse_load_restrictor};
 pub use meta_ops::{AnnotateArgs, LabelArgs, MetaArgs, run_annotate, run_label};
-pub use mutate::{CreateArgs, ReplaceArgs, run_create, run_replace};
+pub use mutate::{CreateArgs, CreateSubcommand, ReplaceArgs, run_create, run_replace};
 pub use output::{OutputFormat, OutputOptions, render_output, render_output_list};
 pub use patch::{PatchArgs, PatchKind, run_patch};
 pub use wait::{WaitArgs, WaitCondition, parse_duration, run_wait};

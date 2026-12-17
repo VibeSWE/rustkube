@@ -5,17 +5,19 @@ use std::sync::Arc;
 use kctl_client::{KubeClient, percent_encode_path_segment};
 use kctl_cmd_core::{CmdError, CommandContext};
 use kctl_dyndoc::ScratchBuf;
-use kctl_stream::{ChannelId, PORT_FORWARD_SUBPROTOCOLS, SUBPROTOCOL_V1, SUBPROTOCOL_V4};
+use kctl_stream::{ChannelId, PORT_FORWARD_SUBPROTOCOLS, SUBPROTOCOL_V4};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::select::{Select2, select2};
+use crate::spdy_transport::{ChannelStream, open_spdy_port_forward_stream};
 use crate::util::{cmd_error, resolve_single_pod, write_text};
-use crate::ws_transport::upgrade_websocket;
+use crate::ws_transport::try_upgrade_websocket;
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
-const PORT_FORWARD_WS_PROTOCOLS: &[&str] = &[SUBPROTOCOL_V4, SUBPROTOCOL_V1];
+const PORT_FORWARD_WS_SUBPROTOCOL_V1: &str = "v1.portforward.k8s.io";
+const PORT_FORWARD_WS_PROTOCOLS: &[&str] = &[SUBPROTOCOL_V4, PORT_FORWARD_WS_SUBPROTOCOL_V1];
 
 const _: () = assert!(PORT_FORWARD_SUBPROTOCOLS.len() >= 2);
 
@@ -252,7 +254,15 @@ async fn proxy_connection(
         percent_encode_path_segment(&pod)
     );
     let mut websocket =
-        upgrade_websocket(&client, &path_and_query, PORT_FORWARD_WS_PROTOCOLS).await?;
+        match try_upgrade_websocket(&client, &path_and_query, PORT_FORWARD_WS_PROTOCOLS).await {
+            Ok(websocket) => ChannelStream::WebSocket(websocket),
+            Err(error) if error.should_fallback_to_spdy() => {
+                let spdy =
+                    open_spdy_port_forward_stream(&client, &path_and_query, remote_port).await?;
+                ChannelStream::Spdy(spdy)
+            }
+            Err(error) => return Err(cmd_error(error.detail)),
+        };
     let mut ws_buf = ScratchBuf::with_capacity(8192);
     let mut tcp_buf = vec![0u8; 8192];
     loop {

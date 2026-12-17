@@ -357,13 +357,31 @@ pub(crate) fn write_table(
     rows: &[Vec<String>],
     indent: usize,
 ) -> Result<(), CmdError> {
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
+    write_table_with_options(out, headers, rows, indent, true)
+}
+
+/// Writes an aligned table, optionally suppressing the header row.
+pub(crate) fn write_table_with_options(
+    out: &mut impl std::io::Write,
+    headers: &[&str],
+    rows: &[Vec<String>],
+    indent: usize,
+    show_headers: bool,
+) -> Result<(), CmdError> {
+    let mut widths: Vec<usize> = if show_headers {
+        headers
+            .iter()
+            .map(|header| header.chars().count())
+            .collect()
+    } else {
+        Vec::new()
+    };
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
             let width = cell.chars().count();
+            if index >= widths.len() {
+                widths.resize(index + 1, 0);
+            }
             if let Some(slot) = widths.get_mut(index) {
                 if width > *slot {
                     *slot = width;
@@ -373,7 +391,9 @@ pub(crate) fn write_table(
     }
     let prefix = " ".repeat(indent);
     let mut text = String::new();
-    write_row(&mut text, headers, &widths, &prefix);
+    if show_headers {
+        write_row(&mut text, headers, &widths, &prefix);
+    }
     for row in rows {
         write_row(&mut text, row, &widths, &prefix);
     }
@@ -409,7 +429,21 @@ pub(crate) async fn get_json(
     namespace: Option<&str>,
     name: &str,
 ) -> Result<DynDoc, CmdError> {
+    get_json_with_subresource(client, gvr, namespace, name, None).await
+}
+
+/// Fetches a live object (or subresource) as JSON.
+pub(crate) async fn get_json_with_subresource(
+    client: &KubeClient,
+    gvr: &Gvr,
+    namespace: Option<&str>,
+    name: &str,
+    subresource: Option<&str>,
+) -> Result<DynDoc, CmdError> {
     let options = GetOptions {
+        subresource: subresource
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
         accept: Some(MIME_JSON.to_owned()),
         ..GetOptions::default()
     };
@@ -427,10 +461,31 @@ pub(crate) async fn patch_object(
     patch_type: PatchType,
     dry_run: Option<&str>,
 ) -> Result<(), CmdError> {
+    patch_object_with_subresource(
+        client, gvr, namespace, name, patch, patch_type, dry_run, None,
+    )
+    .await
+}
+
+/// Sends a patch request for an object or subresource.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn patch_object_with_subresource(
+    client: &KubeClient,
+    gvr: &Gvr,
+    namespace: Option<&str>,
+    name: &str,
+    patch: &DynDoc,
+    patch_type: PatchType,
+    dry_run: Option<&str>,
+    subresource: Option<&str>,
+) -> Result<(), CmdError> {
     let mut buffer = ScratchBuf::new();
     kctl_dyndoc::encode_json(patch, &mut buffer)?;
     let body = buffer.as_slice().to_vec();
     let options = PatchOptions {
+        subresource: subresource
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
         patch_type,
         dry_run: dry_run.map(str::to_owned),
         accept: Some(MIME_JSON.to_owned()),

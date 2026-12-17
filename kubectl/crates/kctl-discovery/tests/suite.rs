@@ -14,7 +14,7 @@
 use std::convert::Infallible;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use kctl_client::{ClientOptions, KubeClient};
 use kctl_discovery::{
     ACCEPT_AGGREGATED_DISCOVERY_V2, ApiResource, CACHE_MAGIC, DiscoveryErrorKind,
     DiscoverySnapshot, ResourceScope, RestMapper, cache_path_for_server, fetch_discovery,
-    load_cache, load_or_fetch, save_cache,
+    fetch_fresh_and_save, invalidate_cache, load_cache, load_or_fetch, save_cache,
 };
 use kctl_dyndoc::ScratchBuf;
 use kctl_kubeconfig::ResolvedClientConfig;
@@ -982,6 +982,138 @@ fn rest_mapper_resolves_tokens_gvks_and_categories() {
         );
     }
     assert_eq!(mapper.api_versions(), versions.as_slice());
+}
+
+const FOO_GROUP_ITEM: &str = r#"{
+      "metadata": {"name": "foo.example.com"},
+      "versions": [
+        {
+          "version": "v1",
+          "resources": [
+            {
+              "resource": "foos",
+              "responseKind": {"group": "foo.example.com", "version": "v1", "kind": "Foo"},
+              "scope": "Namespaced",
+              "singularResource": "foo",
+              "shortNames": ["f"],
+              "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
+            }
+          ]
+        }
+      ]
+    },"#;
+
+#[test]
+fn invalidate_cache_removes_target_cache_file() {
+    let temp = TempDir::new("invalidate");
+    let path_a = cache_path_for_server(&temp.path, "https://cluster-a.example.com:6443");
+    let path_b = cache_path_for_server(&temp.path, "https://cluster-b.example.com:6443");
+    let snapshot = sample_snapshot();
+    save_cache(&path_a, &snapshot).expect("save cache a");
+    save_cache(&path_b, &snapshot).expect("save cache b");
+    assert!(path_a.exists());
+    assert!(path_b.exists());
+
+    invalidate_cache(&temp.path, "https://cluster-a.example.com:6443/");
+    assert!(!path_a.exists());
+    assert!(path_b.exists());
+
+    // Invalidating a missing cache entry is a no-op.
+    invalidate_cache(&temp.path, "https://cluster-a.example.com:6443");
+}
+
+#[tokio::test]
+async fn fetch_fresh_and_save_bypasses_fresh_cache_and_picks_up_new_crd() {
+    let has_foo = Arc::new(AtomicBool::new(false));
+    let handler_has_foo = Arc::clone(&has_foo);
+    let server = TestServer::start(move |req| match req.uri.as_str() {
+        "/api" => MockResponse::json(200, CORE_AGGREGATED_JSON).header("etag", "core-etag-1"),
+        "/apis" => {
+            if handler_has_foo.load(Ordering::SeqCst) {
+                let mut body = String::from(APIS_AGGREGATED_JSON);
+                body = body.replacen(
+                    "\"items\": [",
+                    &format!("\"items\": [\n    {FOO_GROUP_ITEM}"),
+                    1,
+                );
+                MockResponse::json(200, body).header("etag", "apis-etag-2")
+            } else {
+                MockResponse::json(200, APIS_AGGREGATED_JSON).header("etag", "apis-etag-1")
+            }
+        }
+        _ => MockResponse::json(404, r#"{"kind":"Status","status":"Failure","code":404}"#),
+    })
+    .await;
+    let temp = TempDir::new("fresh-save");
+    let path = cache_path_for_server(&temp.path, &server.base_url);
+    let client = test_client(&server.base_url);
+
+    let first = load_or_fetch(&client, Some(&path), 3600)
+        .await
+        .expect("initial load_or_fetch");
+    assert!(
+        first
+            .resources
+            .iter()
+            .all(|resource| resource.resource != "foos")
+    );
+    let cached = load_cache(&path, 3600, first.fetched_unix_secs)
+        .expect("load fresh cache")
+        .expect("fresh cache present");
+    assert!(
+        cached
+            .resources
+            .iter()
+            .all(|resource| resource.resource != "foos")
+    );
+    assert_eq!(server.requests().len(), 2);
+
+    has_foo.store(true, Ordering::SeqCst);
+    let fresh = fetch_fresh_and_save(&client, &temp.path, &server.base_url)
+        .await
+        .expect("fresh fetch");
+    let foos = fresh
+        .resources
+        .iter()
+        .find(|resource| resource.resource == "foos")
+        .expect("foos resource");
+    assert_eq!(foos.group, "foo.example.com");
+    assert_eq!(foos.version, "v1");
+    assert_eq!(foos.singular_name, "foo");
+    assert_eq!(foos.kind, "Foo");
+    assert_eq!(fresh.etag_apis.as_deref(), Some("apis-etag-2"));
+
+    let mapper = RestMapper::from_snapshot(&fresh);
+    assert_eq!(
+        mapper.resolve("foos").expect("foos plural").group,
+        "foo.example.com"
+    );
+    assert_eq!(
+        mapper
+            .resolve("foos.foo.example.com")
+            .expect("foos qualified")
+            .group,
+        "foo.example.com"
+    );
+    assert_eq!(mapper.resolve("foo").expect("foo singular").kind, "Foo");
+    assert_eq!(mapper.resolve("f").expect("foo shortname").resource, "foos");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for request in requests.iter().skip(2) {
+        assert!(request.uri == "/api" || request.uri == "/apis");
+        assert!(request.header("if-none-match").is_none());
+    }
+
+    let saved = load_cache(&path, 3600, fresh.fetched_unix_secs)
+        .expect("load saved cache")
+        .expect("saved cache present");
+    assert!(
+        saved
+            .resources
+            .iter()
+            .any(|resource| resource.resource == "foos")
+    );
 }
 
 #[tokio::test]

@@ -61,7 +61,7 @@ impl DryRunMode {
         match self {
             Self::None => None,
             Self::Client => Some("client"),
-            Self::Server => Some("server"),
+            Self::Server => Some("All"),
         }
     }
 
@@ -272,6 +272,7 @@ fn flatten_docs(docs: Vec<DynDoc>) -> Result<Vec<DynDoc>, CmdError> {
                             let _ = id;
                             out.push(child);
                         }
+                        continue;
                     }
                 }
             }
@@ -424,12 +425,43 @@ pub fn resolve_doc_resource(ctx: &CommandContext, doc: &DynDoc) -> Result<ApiRes
         })
 }
 
+/// Resolves a manifest document's GVK, refreshing discovery once on a miss.
+///
+/// # Errors
+/// Returns a usage error when `apiVersion`/`kind` is missing or unknown.
+pub async fn resolve_doc_resource_async(
+    ctx: &CommandContext,
+    doc: &DynDoc,
+) -> Result<ApiResource, CmdError> {
+    let api_version = doc_api_version(doc).ok_or_else(|| {
+        err_cold(
+            CmdErrorKind::Decode,
+            "resource manifest is missing apiVersion",
+        )
+    })?;
+    let kind = doc_kind(doc)
+        .ok_or_else(|| err_cold(CmdErrorKind::Decode, "resource manifest is missing kind"))?;
+    let (group, version) = split_api_version(api_version);
+    ctx.resolve_gvk(group, version, kind).await
+}
+
 /// Resolves a kubectl resource token through the context REST mapper.
 ///
 /// # Errors
 /// Returns a not-found error when the resource token is unknown.
 pub fn resolve_resource_token(ctx: &CommandContext, token: &str) -> Result<ApiResource, CmdError> {
     ctx.mapper().resolve(token).cloned().map_err(CmdError::from)
+}
+
+/// Returns `true` when `resource` denotes a CustomResourceDefinition.
+#[must_use]
+pub fn is_crd_resource(resource: &ApiResource) -> bool {
+    resource
+        .kind
+        .eq_ignore_ascii_case("CustomResourceDefinition")
+        || resource
+            .resource
+            .eq_ignore_ascii_case("customresourcedefinitions")
 }
 
 /// Computes the namespace for an object operation.

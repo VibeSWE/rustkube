@@ -330,6 +330,9 @@ pub fn parse_args_with_bin<'a>(
         }
         "kustomize" if !parser::contains_global_flag(rest) => parse_kustomize_args(rest),
         _ => {
+            if parser::args_request_help(args) {
+                return Ok(Command::Help);
+            }
             if !first.starts_with('-') && !parser::is_builtin_command(first) {
                 if let Some((program, remaining)) = plugin::find_command(args) {
                     let owned_args: Vec<String> =
@@ -418,9 +421,31 @@ pub fn execute_io<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Result<(), KctlError> {
+    execute_io_inner(cmd, out, err, None)
+}
+
+/// Executes a parsed [`Command`] with an explicit invoked `kubectl` path for plugin `KUBECTL_PATH`.
+///
+/// # Errors
+/// Returns a cold boxed [`KctlError`] if command execution or writing fails.
+pub fn execute_io_with_kubectl_path<W: Write, E: Write>(
+    cmd: Command<'_>,
+    out: &mut W,
+    err: &mut E,
+    kubectl_path: &Path,
+) -> Result<(), KctlError> {
+    execute_io_inner(cmd, out, err, Some(kubectl_path))
+}
+
+fn execute_io_inner<W: Write, E: Write>(
+    cmd: Command<'_>,
+    out: &mut W,
+    err: &mut E,
+    kubectl_path: Option<&Path>,
+) -> Result<(), KctlError> {
     match cmd {
         Command::Help => write_static(out, HELP_TEXT),
-        Command::VersionClient => writeln!(out, "Client Version: v{CLIENT_VERSION} (kctl)")
+        Command::VersionClient => writeln!(out, "Client Version: v{CLIENT_VERSION}")
             .map_err(|e| err_cold(1, format!("write failed: {e}"))),
         Command::Kustomize {
             dir,
@@ -437,7 +462,9 @@ pub fn execute_io<W: Write, E: Write>(
         }
         Command::Complete(request) => completion::run_complete(request, out, err),
         Command::Completion { shell, bin } => completion::write_script(shell, bin, out),
-        Command::Invoke(invocation) => dispatch::execute_invocation(invocation.kind(), out, err),
+        Command::Invoke(invocation) => {
+            dispatch::execute_invocation(invocation.kind(), out, err, kubectl_path)
+        }
     }
 }
 
@@ -458,6 +485,15 @@ mod tests {
             parse_args(&["version", "--client"]).unwrap(),
             Command::VersionClient
         );
+        assert_eq!(
+            parse_args(&["create", "cronjob", "--help"]).unwrap(),
+            Command::Help
+        );
+        assert_eq!(parse_args(&["get", "-h"]).unwrap(), Command::Help);
+        assert!(matches!(
+            parse_args(&["get", "--", "--help"]).unwrap(),
+            Command::Invoke(_)
+        ));
         assert_eq!(
             parse_args(&["kustomize", "overlays/prod"]).unwrap(),
             Command::Kustomize {

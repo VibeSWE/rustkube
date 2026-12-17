@@ -11,7 +11,7 @@ use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, diff_found_error, err_cold};
 use crate::manifest::{
     collect_source_docs, doc_namespace, doc_to_json_string, doc_to_yaml_string, namespace_for,
-    require_doc_name, resolve_doc_resource, set_metadata_string,
+    require_doc_name, resolve_doc_resource_async, set_metadata_string,
 };
 
 /// Arguments for the `diff` command.
@@ -66,7 +66,7 @@ pub async fn run_diff(
     let mut output = String::new();
     let mut had_diff = false;
     for doc in docs {
-        let resource = resolve_doc_resource(ctx, &doc)?;
+        let resource = resolve_doc_resource_async(ctx, &doc).await?;
         let name = require_doc_name(&doc)?;
         let namespace = namespace_for(
             &resource,

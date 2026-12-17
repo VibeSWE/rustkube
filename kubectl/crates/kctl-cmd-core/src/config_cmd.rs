@@ -3,12 +3,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use kctl_dyndoc::ScratchBuf;
 use kctl_kubeconfig::{
-    ClusterConfig, ContextConfig, KubeConfig, SecretString, UserConfig, load_with_explicit,
-    serialize_kubeconfig_yaml, set_cluster, set_context, set_credentials, use_context,
+    ClusterConfig, ContextConfig, KubeConfig, SecretString, UserConfig, delete_cluster,
+    delete_context, delete_user, load_with_explicit, serialize_kubeconfig_yaml, set_cluster,
+    set_context, set_credentials, use_context,
 };
+use kctl_yaml::encode_yaml;
 
 use crate::error::{CmdError, CmdErrorKind, err_cold};
+use crate::value::Value;
 
 /// Action dispatched by `kctl config`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,6 +69,49 @@ pub enum ConfigAction {
         client_certificate: Option<String>,
         /// Path to a client key.
         client_key: Option<String>,
+    },
+    /// Delete a named context.
+    DeleteContext {
+        /// Context name to delete.
+        name: String,
+    },
+    /// Delete a named cluster.
+    DeleteCluster {
+        /// Cluster name to delete.
+        name: String,
+    },
+    /// Delete a named user.
+    DeleteUser {
+        /// User name to delete.
+        name: String,
+    },
+    /// Rename an existing context, updating `current-context` when it referenced the old name.
+    RenameContext {
+        /// Existing context name.
+        old_name: String,
+        /// Replacement context name.
+        new_name: String,
+    },
+    /// Set an arbitrary dot-separated kubeconfig property path to a string or boolean value.
+    Set {
+        /// Dot-separated property path (for example `clusters.prod.server`).
+        property: String,
+        /// Value to assign.
+        value: String,
+    },
+    /// Remove an arbitrary dot-separated kubeconfig property path.
+    Unset {
+        /// Dot-separated property path (for example `current-context`).
+        property: String,
+    },
+    /// Create or update the active (`current-context`) context without naming it.
+    SetContextCurrent {
+        /// Cluster reference.
+        cluster: Option<String>,
+        /// User/authinfo reference.
+        user: Option<String>,
+        /// Default namespace.
+        namespace: Option<String>,
     },
 }
 
@@ -234,27 +281,118 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
             namespace,
         } => {
             let mut mutable = config;
-            let mut context = mutable
-                .contexts
-                .get(name)
-                .cloned()
-                .unwrap_or_else(ContextConfig::default);
-            if let Some(cluster) = cluster {
-                context.cluster.clone_from(cluster);
-            }
-            if let Some(user) = user {
-                context.user.clone_from(user);
-            }
-            if let Some(namespace) = namespace {
-                context.namespace = if namespace.is_empty() {
-                    None
-                } else {
-                    Some(namespace.clone())
-                };
-            }
-            set_context(&mut mutable, name, context);
+            let target_name = if name.trim().is_empty() {
+                mutable
+                    .current_context
+                    .clone()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        err_cold(CmdErrorKind::Kubeconfig, "current-context is not set")
+                    })?
+            } else {
+                name.clone()
+            };
+            apply_context_update(
+                &mut mutable,
+                &target_name,
+                cluster.as_deref(),
+                user.as_deref(),
+                namespace.as_deref(),
+                true,
+            )?;
             let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
             write_kubeconfig(&target, &mutable)
+        }
+        ConfigAction::SetContextCurrent {
+            cluster,
+            user,
+            namespace,
+        } => {
+            let mut mutable = config;
+            let target_name = mutable
+                .current_context
+                .clone()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| err_cold(CmdErrorKind::Kubeconfig, "current-context is not set"))?;
+            apply_context_update(
+                &mut mutable,
+                &target_name,
+                cluster.as_deref(),
+                user.as_deref(),
+                namespace.as_deref(),
+                false,
+            )?;
+            let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
+            write_kubeconfig(&target, &mutable)
+        }
+        ConfigAction::DeleteContext { name } => {
+            let mut mutable = config;
+            let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
+            delete_context(&mut mutable, name)?;
+            write_kubeconfig(&target, &mutable)
+        }
+        ConfigAction::DeleteCluster { name } => {
+            let mut mutable = config;
+            let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
+            if delete_cluster(&mut mutable, name).is_none() {
+                return Err(err_cold(
+                    CmdErrorKind::Kubeconfig,
+                    format!("cluster `{name}` does not exist"),
+                ));
+            }
+            write_kubeconfig(&target, &mutable)
+        }
+        ConfigAction::DeleteUser { name } => {
+            let mut mutable = config;
+            let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
+            if delete_user(&mut mutable, name).is_none() {
+                return Err(err_cold(
+                    CmdErrorKind::Kubeconfig,
+                    format!("user `{name}` does not exist"),
+                ));
+            }
+            write_kubeconfig(&target, &mutable)
+        }
+        ConfigAction::RenameContext { old_name, new_name } => {
+            let mut mutable = config;
+            if new_name.trim().is_empty() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "rename-context requires a non-empty new context name",
+                ));
+            }
+            let Some(old_context) = mutable.contexts.remove(old_name) else {
+                return Err(err_cold(
+                    CmdErrorKind::Kubeconfig,
+                    format!("context `{old_name}` does not exist"),
+                ));
+            };
+            if old_name != new_name && mutable.contexts.contains_key(new_name) {
+                return Err(err_cold(
+                    CmdErrorKind::Kubeconfig,
+                    format!("context `{new_name}` already exists"),
+                ));
+            }
+            mutable.contexts.insert(new_name.clone(), old_context);
+            if mutable.current_context.as_deref() == Some(old_name.as_str()) {
+                mutable.current_context = Some(new_name.clone());
+            }
+            let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
+            write_kubeconfig(&target, &mutable)
+        }
+        ConfigAction::Set { property, value } => {
+            let doc = config.to_dyn_doc(false)?;
+            let mut root = Value::from_doc(&doc);
+            mutate_config_set(&mut root, property, value)?;
+            let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
+            write_value_kubeconfig(&target, &root)
+        }
+        ConfigAction::Unset { property } => {
+            let doc = config.to_dyn_doc(false)?;
+            let mut root = Value::from_doc(&doc);
+            mutate_config_unset(&mut root, property)?;
+            let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
+            write_value_kubeconfig(&target, &root)
         }
         ConfigAction::SetCluster {
             name,
@@ -339,6 +477,293 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
             write_kubeconfig(&target, &mutable)
         }
     }
+}
+
+fn write_value_kubeconfig(path: &Path, value: &Value) -> Result<(), CmdError> {
+    let doc = value.to_doc()?;
+    let mut buffer = ScratchBuf::new();
+    encode_yaml(&doc, &mut buffer)?;
+    let mut yaml = buffer.as_str().to_owned();
+    if !yaml.ends_with('\n') {
+        yaml.push('\n');
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            err_cold(
+                CmdErrorKind::Io,
+                format!("failed to create {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    fs::write(path, yaml).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to write {}: {error}", path.display()),
+        )
+    })
+}
+
+fn apply_context_update(
+    config: &mut KubeConfig,
+    name: &str,
+    cluster: Option<&str>,
+    user: Option<&str>,
+    namespace: Option<&str>,
+    allow_create: bool,
+) -> Result<(), CmdError> {
+    let mut context = match config.contexts.get(name).cloned() {
+        Some(context) => context,
+        None if allow_create => ContextConfig::default(),
+        None => {
+            return Err(err_cold(
+                CmdErrorKind::Kubeconfig,
+                format!("context `{name}` does not exist"),
+            ));
+        }
+    };
+    if let Some(cluster) = cluster {
+        cluster.clone_into(&mut context.cluster);
+    }
+    if let Some(user) = user {
+        user.clone_into(&mut context.user);
+    }
+    if let Some(namespace) = namespace {
+        context.namespace = if namespace.is_empty() {
+            None
+        } else {
+            Some(namespace.to_owned())
+        };
+    }
+    set_context(config, name, context);
+    Ok(())
+}
+
+fn property_segments(property: &str) -> Result<Vec<String>, CmdError> {
+    let segments: Vec<String> = property
+        .split('.')
+        .map(str::trim)
+        .map(str::to_owned)
+        .collect();
+    if segments.is_empty() || segments.iter().any(String::is_empty) {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("invalid property path `{property}`"),
+        ));
+    }
+    Ok(segments)
+}
+
+fn ensure_object_child<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Value, CmdError> {
+    if !matches!(value, Value::Object(_)) {
+        *value = Value::Object(Vec::new());
+    }
+    if value.get(key).is_none() {
+        value.set(key, Value::Object(Vec::new()));
+    }
+    let Some(child) = value.get_mut(key) else {
+        return Err(err_cold(
+            CmdErrorKind::Transform,
+            format!("failed to create kubeconfig property `{key}`"),
+        ));
+    };
+    if !matches!(child, Value::Object(_)) {
+        *child = Value::Object(Vec::new());
+    }
+    Ok(child)
+}
+
+fn ensure_named_entry<'a>(
+    root: &'a mut Value,
+    section: &str,
+    entry_name: &str,
+    wrapper: &str,
+) -> Result<&'a mut Value, CmdError> {
+    if !matches!(root, Value::Object(_)) {
+        *root = Value::Object(Vec::new());
+    }
+    if root.get(section).is_none() {
+        root.set(section, Value::Array(Vec::new()));
+    }
+    let Some(section_value) = root.get_mut(section) else {
+        return Err(err_cold(
+            CmdErrorKind::Transform,
+            format!("failed to access kubeconfig section `{section}`"),
+        ));
+    };
+    if !matches!(section_value, Value::Array(_)) {
+        *section_value = Value::Array(Vec::new());
+    }
+    let Some(items) = section_value.as_array_mut() else {
+        return Err(err_cold(
+            CmdErrorKind::Transform,
+            format!("kubeconfig section `{section}` is not an array"),
+        ));
+    };
+    let existing_index = items
+        .iter()
+        .position(|item| item.get("name").and_then(Value::as_str) == Some(entry_name));
+    let item = if let Some(index) = existing_index {
+        items.get_mut(index).ok_or_else(|| {
+            err_cold(
+                CmdErrorKind::Transform,
+                format!("kubeconfig entry `{entry_name}` is missing"),
+            )
+        })?
+    } else {
+        items.push(Value::obj(vec![
+            ("name", Value::s(entry_name)),
+            (wrapper, Value::obj(vec![])),
+        ]));
+        items
+            .last_mut()
+            .ok_or_else(|| err_cold(CmdErrorKind::Transform, "failed to append kubeconfig entry"))?
+    };
+    if !matches!(item, Value::Object(_)) {
+        *item = Value::obj(vec![
+            ("name", Value::s(entry_name)),
+            (wrapper, Value::obj(vec![])),
+        ]);
+    }
+    ensure_object_child(item, wrapper)
+}
+
+fn set_path(target: &mut Value, segments: &[&str], new_value: Value) -> Result<(), CmdError> {
+    let Some((last, prefix)) = segments.split_last() else {
+        return Err(err_cold(CmdErrorKind::Usage, "empty property path"));
+    };
+    let mut current = target;
+    for segment in prefix {
+        current = ensure_object_child(current, segment)?;
+    }
+    if !matches!(current, Value::Object(_)) {
+        *current = Value::Object(Vec::new());
+    }
+    current.set(last, new_value);
+    Ok(())
+}
+
+fn remove_path_from(target: &mut Value, segments: &[&str]) -> Option<Value> {
+    let (last, prefix) = segments.split_last()?;
+    let mut current = target;
+    for segment in prefix {
+        current = current.get_mut(segment)?;
+    }
+    current.remove(last)
+}
+
+fn section_wrapper(section: &str) -> Option<&'static str> {
+    match section {
+        "clusters" => Some("cluster"),
+        "contexts" => Some("context"),
+        "users" => Some("user"),
+        _ => None,
+    }
+}
+
+fn config_value_for(property: &str, raw: &str) -> Result<Value, CmdError> {
+    let last = property.rsplit('.').next().unwrap_or(property);
+    if matches!(
+        last,
+        "insecure-skip-tls-verify" | "disable-compression" | "colors" | "provideClusterInfo"
+    ) {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(Value::b(true)),
+            "false" => Ok(Value::b(false)),
+            _ => Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("property `{last}` expects a boolean value"),
+            )),
+        };
+    }
+    Ok(Value::s(raw))
+}
+
+#[allow(clippy::too_many_lines)]
+fn mutate_config_set(root: &mut Value, property: &str, raw_value: &str) -> Result<(), CmdError> {
+    let segments = property_segments(property)?;
+    let value = config_value_for(property, raw_value)?;
+    let first = segments
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| err_cold(CmdErrorKind::Usage, "empty property path"))?;
+    if let Some(wrapper) = section_wrapper(first) {
+        if segments.len() < 3 {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("property `{property}` must select a field under `{first}.<name>.<field>`"),
+            ));
+        }
+        let entry_name = segments
+            .get(1)
+            .map(String::as_str)
+            .ok_or_else(|| err_cold(CmdErrorKind::Usage, "missing kubeconfig entry name"))?;
+        let mut rest: Vec<&str> = segments.iter().skip(2).map(String::as_str).collect();
+        if rest.first() == Some(&wrapper) {
+            rest.remove(0);
+        }
+        if rest.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("property `{property}` must select a field under `{first}.<name>.<field>`"),
+            ));
+        }
+        let entry = ensure_named_entry(root, first, entry_name, wrapper)?;
+        return set_path(entry, &rest, value);
+    }
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    set_path(root, &refs, value)
+}
+
+fn mutate_config_unset(root: &mut Value, property: &str) -> Result<(), CmdError> {
+    let segments = property_segments(property)?;
+    let first = segments
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| err_cold(CmdErrorKind::Usage, "empty property path"))?;
+    if let Some(wrapper) = section_wrapper(first) {
+        if segments.len() < 3 {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("property `{property}` must select a field under `{first}.<name>.<field>`"),
+            ));
+        }
+        let entry_name = segments
+            .get(1)
+            .map(String::as_str)
+            .ok_or_else(|| err_cold(CmdErrorKind::Usage, "missing kubeconfig entry name"))?;
+        let mut rest: Vec<&str> = segments.iter().skip(2).map(String::as_str).collect();
+        if rest.first() == Some(&wrapper) {
+            rest.remove(0);
+        }
+        if rest.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("property `{property}` must select a field under `{first}.<name>.<field>`"),
+            ));
+        }
+        let Some(section_value) = root.get_mut(first) else {
+            return Ok(());
+        };
+        let Some(items) = section_value.as_array_mut() else {
+            return Ok(());
+        };
+        let Some(entry) = items
+            .iter_mut()
+            .find(|item| item.get("name").and_then(Value::as_str) == Some(entry_name))
+        else {
+            return Ok(());
+        };
+        if let Some(wrapper_value) = entry.get_mut(wrapper) {
+            remove_path_from(wrapper_value, &rest);
+        }
+        return Ok(());
+    }
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    remove_path_from(root, &refs);
+    Ok(())
 }
 
 fn minimize_config(config: &KubeConfig) -> KubeConfig {

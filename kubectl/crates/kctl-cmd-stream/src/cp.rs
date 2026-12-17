@@ -171,6 +171,7 @@ async fn upload(
         stdout: true,
         stderr: true,
         tty: false,
+        ..ExecArgs::default()
     };
     let reader = SliceReader::new(&archive);
     let mut stderr = CollectWriter::new();
@@ -282,6 +283,7 @@ async fn download(
         stdout: true,
         stderr: true,
         tty: false,
+        ..ExecArgs::default()
     };
     let mut stdout = CollectWriter::new();
     let mut stderr = CollectWriter::new();

@@ -40,10 +40,11 @@ use kctl_cmd_stream::{
     run_port_forward, run_proxy,
 };
 use kctl_discovery::RestMapper;
-use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
+use kctl_dyndoc::{DynDoc, ParseLimits, ScratchBuf, parse_json};
 use kctl_kubeconfig::SecretString;
 use kctl_stream::{
-    ChannelId, ResizeEvent, WsDecoder, WsOpcode, compute_ws_accept, decode_resize_frame,
+    ChannelId, ResizeEvent, SpdyControlType, SpdyDecoder, SpdyFrameRef, WsDecoder, WsOpcode,
+    compute_ws_accept, decode_resize_frame, encode_spdy_data_frame, encode_spdy_ping,
     encode_tar_end_of_archive, encode_tar_header, encode_tar_padding,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -52,6 +53,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const VERSION_JSON: &str = r#"{"major":"1","minor":"30","gitVersion":"v1.30.0","gitCommit":"abc123","gitTreeState":"clean","buildDate":"2024-01-01T00:00:00Z","goVersion":"go1.22.0","compiler":"gc","platform":"linux/amd64"}"#;
 const EXIT42_STATUS: &str = r#"{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"42"}]}}"#;
+const EXIT7_STATUS: &str = r#"{"metadata":{},"status":"Failure","message":"spdy command failed","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"7"}]}}"#;
 
 #[derive(Default)]
 struct MockState {
@@ -62,6 +64,10 @@ struct MockState {
     ephemeral_patches: Vec<String>,
     created_pods: Vec<String>,
     resize_events: Vec<(u16, u16)>,
+    upgrade_headers: Vec<String>,
+    spdy_streams: Vec<(u32, String, String)>,
+    spdy_ping_replies: Vec<u32>,
+    spdy_window_updates: Vec<(u32, u32)>,
 }
 
 struct MockServer {
@@ -194,11 +200,20 @@ async fn handle_request(
         Some(query) => format!("{path}?{query}"),
         None => path.clone(),
     };
+    let upgrade_header = request
+        .headers()
+        .get("upgrade")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     {
         let mut locked = state.lock().expect("state lock");
         locked
             .requests
             .push((method.to_string(), path_and_query.clone()));
+        if !upgrade_header.is_empty() {
+            locked.upgrade_headers.push(upgrade_header.clone());
+        }
         if let Some(auth) = request
             .headers()
             .get("authorization")
@@ -207,14 +222,16 @@ async fn handle_request(
             locked.auth_headers.push(auth.to_owned());
         }
     }
-    let is_upgrade = request
-        .headers()
-        .get("upgrade")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     let is_ws_path =
         path.ends_with("/exec") || path.ends_with("/attach") || path.ends_with("/portforward");
+    if is_ws_path && upgrade_header.eq_ignore_ascii_case("SPDY/3.1") {
+        return handle_spdy_upgrade(&mut request, &path, &query, state).await;
+    }
+    let is_upgrade = upgrade_header.eq_ignore_ascii_case("websocket");
     if is_upgrade && is_ws_path {
+        if pod_from_path(&path) == "spdy7" {
+            return text_response(400, "websocket upgrade rejected");
+        }
         return handle_upgrade(&mut request, &path, &query, state).await;
     }
     let segments = path_segments(&path);
@@ -223,6 +240,12 @@ async fn handle_request(
     }
     if method == http::Method::GET && path.ends_with("/log") && segments.len() >= 7 {
         let pod = pod_from_path(&path);
+        if pod == "bad-pod" {
+            return json_response(
+                404,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"NotFound\",\"message\":\"bad-pod log unavailable\",\"code\":404}",
+            );
+        }
         let container = query_value(&query, "container").unwrap_or_default();
         let container_label = if container.is_empty() {
             "default".to_owned()
@@ -253,6 +276,8 @@ async fn handle_request(
         let selector = query_value(&query, "labelSelector").unwrap_or_default();
         let names: Vec<&str> = if selector.contains("app=demo") {
             vec!["demo-a", "demo-b"]
+        } else if selector.contains("app=mixed") {
+            vec!["good-pod", "bad-pod"]
         } else if selector.contains("app=svc") {
             vec!["svc-pod"]
         } else if selector.contains("app=web") {
@@ -395,6 +420,188 @@ async fn handle_upgrade(
         http::HeaderValue::from_static(selected),
     );
     response
+}
+
+async fn handle_spdy_upgrade(
+    request: &mut Request<Incoming>,
+    path: &str,
+    _query: &str,
+    state: Arc<Mutex<MockState>>,
+) -> Response<Full<Bytes>> {
+    let offered = request
+        .headers()
+        .get("x-stream-protocol-version")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let negotiated = if offered.contains("portforward.k8s.io") {
+        "portforward.k8s.io"
+    } else {
+        "v4.channel.k8s.io"
+    };
+    let on_upgrade = hyper::upgrade::on(request);
+    let pod = pod_from_path(path);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let io = TokioIo::new(upgraded);
+        let _result = run_spdy_endpoint(io, &pod, state).await;
+    });
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
+    let headers = response.headers_mut();
+    headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    headers.insert(
+        http::header::UPGRADE,
+        http::HeaderValue::from_static("SPDY/3.1"),
+    );
+    headers.insert(
+        http::header::HeaderName::from_static("x-stream-protocol-version"),
+        http::HeaderValue::from_static(negotiated),
+    );
+    response
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn parse_syn_headers(payload: &[u8], expect_zlib_header: bool) -> Vec<(String, String)> {
+    let block = &payload[10..];
+    let offset = if expect_zlib_header {
+        assert_eq!(&block[..2], &[0x78, 0x01]);
+        2
+    } else {
+        assert_eq!(block[0], 0x00);
+        0
+    };
+    assert_eq!(block[offset], 0x00);
+    let len = usize::from(block[offset + 1]) | (usize::from(block[offset + 2]) << 8);
+    let raw = &block[offset + 5..offset + 5 + len];
+    assert_eq!(
+        &block[offset + 5 + len..],
+        &[0x00, 0x00, 0x00, 0xFF, 0xFF],
+        "expected Z_SYNC_FLUSH marker"
+    );
+    let count = read_be_u32(raw, 0);
+    assert_eq!(count, 3);
+    let mut headers = Vec::new();
+    let mut cursor = 4usize;
+    while cursor < raw.len() {
+        let name_len = read_be_u32(raw, cursor) as usize;
+        cursor += 4;
+        let name = std::str::from_utf8(&raw[cursor..cursor + name_len])
+            .expect("name")
+            .to_owned();
+        cursor += name_len;
+        let value_len = read_be_u32(raw, cursor) as usize;
+        cursor += 4;
+        let value = std::str::from_utf8(&raw[cursor..cursor + value_len])
+            .expect("value")
+            .to_owned();
+        cursor += value_len;
+        headers.push((name, value));
+    }
+    headers
+}
+
+async fn run_spdy_endpoint<T: AsyncRead + AsyncWrite + Unpin + Send>(
+    mut io: T,
+    pod: &str,
+    state: Arc<Mutex<MockState>>,
+) -> io::Result<()> {
+    let mut decoder = SpdyDecoder::new();
+    let mut buf = vec![0u8; 8192];
+    let mut syn_count = 0usize;
+    let mut sent = false;
+    if pod == "spdy7" {
+        loop {
+            let read = io.read(&mut buf).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            decoder.feed(&buf[..read]).unwrap();
+            let mut should_send = false;
+            while let Some(frame) = decoder.next_frame().unwrap() {
+                match frame {
+                    SpdyFrameRef::Data { .. } => {}
+                    SpdyFrameRef::Control {
+                        control_type,
+                        payload,
+                        ..
+                    } => match control_type {
+                        SpdyControlType::SynStream => {
+                            let stream_id = read_be_u32(payload, 0);
+                            let headers = parse_syn_headers(payload, syn_count == 0);
+                            let stream_type = headers
+                                .iter()
+                                .find(|(name, _)| name == "streamType")
+                                .map(|(_, value)| value.clone())
+                                .unwrap_or_default();
+                            let port = headers
+                                .iter()
+                                .find(|(name, _)| name == "port")
+                                .map(|(_, value)| value.clone())
+                                .unwrap_or_default();
+                            let request_id = headers
+                                .iter()
+                                .find(|(name, _)| name == "requestID")
+                                .map(|(_, value)| value.clone())
+                                .unwrap_or_default();
+                            state.lock().expect("state lock").spdy_streams.push((
+                                stream_id,
+                                stream_type,
+                                format!("{port}:{request_id}"),
+                            ));
+                            syn_count += 1;
+                            if syn_count == 5 && !sent {
+                                sent = true;
+                                should_send = true;
+                            }
+                        }
+                        SpdyControlType::Ping => {
+                            let ping_id = read_be_u32(payload, 0);
+                            state
+                                .lock()
+                                .expect("state lock")
+                                .spdy_ping_replies
+                                .push(ping_id);
+                        }
+                        SpdyControlType::WindowUpdate => {
+                            let stream_id = read_be_u32(payload, 0) & 0x7FFF_FFFF;
+                            let delta = read_be_u32(payload, 4) & 0x7FFF_FFFF;
+                            state
+                                .lock()
+                                .expect("state lock")
+                                .spdy_window_updates
+                                .push((stream_id, delta));
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            if should_send {
+                let mut wire = ScratchBuf::with_capacity(256);
+                encode_spdy_data_frame(5, false, b"spdy-out", &mut wire);
+                encode_spdy_data_frame(7, false, b"spdy-err", &mut wire);
+                encode_spdy_ping(99, &mut wire);
+                encode_spdy_data_frame(1, true, EXIT7_STATUS.as_bytes(), &mut wire);
+                io.write_all(wire.as_slice()).await?;
+                io.flush().await?;
+            }
+        }
+    } else {
+        Ok(())
+    }
 }
 
 fn encode_server_frame(opcode: WsOpcode, payload: &[u8], out: &mut Vec<u8>) {
@@ -1231,6 +1438,7 @@ async fn proxy_forwards_version_with_kubeconfig_auth() {
     let args = ProxyArgs {
         address: "127.0.0.1".to_owned(),
         port: 0,
+        ..ProxyArgs::default()
     };
     let writer = SharedWriter::new();
     let mut task_writer = writer.clone();
@@ -1269,4 +1477,228 @@ async fn proxy_forwards_version_with_kubeconfig_auth() {
         .expect("proxy task join")
         .expect("proxy result");
     assert_eq!(addr.port(), port);
+}
+
+#[tokio::test]
+async fn logs_since_time_and_ignore_errors() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+    let args = LogsArgs {
+        target: "good-pod".to_owned(),
+        container: Some("app".to_owned()),
+        since_time: Some("2024-01-01T00:00:00Z".to_owned()),
+        ..LogsArgs::default()
+    };
+    run_logs(&ctx, &args, &mut out)
+        .await
+        .expect("logs since-time");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("log-good-pod-app-line1"));
+    let since_request = server
+        .state()
+        .requests
+        .iter()
+        .find(|(_, target)| target.contains("/pods/good-pod/log"))
+        .cloned()
+        .expect("log request");
+    assert_eq!(
+        query_value(
+            since_request
+                .1
+                .split_once('?')
+                .map_or("", |(_, query)| query),
+            "sinceTime"
+        ),
+        Some("2024-01-01T00:00:00Z".to_owned())
+    );
+
+    let mut ignored = Vec::new();
+    let ignore_args = LogsArgs {
+        selector: Some("app=mixed".to_owned()),
+        container: Some("app".to_owned()),
+        ignore_errors: true,
+        max_log_requests: Some(1),
+        ..LogsArgs::default()
+    };
+    run_logs(&ctx, &ignore_args, &mut ignored)
+        .await
+        .expect("logs ignore errors");
+    let ignored_text = String::from_utf8(ignored).expect("utf8");
+    assert!(ignored_text.contains("log-good-pod-app-line1"));
+    assert!(
+        ignored_text.contains("bad-pod") && ignored_text.contains("error:"),
+        "expected logged error for failing pod, got `{ignored_text}`"
+    );
+
+    let mut strict = Vec::new();
+    let strict_args = LogsArgs {
+        selector: Some("app=mixed".to_owned()),
+        container: Some("app".to_owned()),
+        ..LogsArgs::default()
+    };
+    let error = run_logs(&ctx, &strict_args, &mut strict)
+        .await
+        .expect_err("without ignore-errors failing pod aborts");
+    assert!(error.detail().contains("bad-pod log unavailable"));
+}
+
+#[tokio::test]
+async fn exec_websocket_rejected_falls_back_to_spdy() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = ExecArgs {
+        pod: "spdy7".to_owned(),
+        container: Some("app".to_owned()),
+        command: vec!["sh".to_owned(), "-c".to_owned(), "exit 7".to_owned()],
+        stdin: true,
+        stdout: true,
+        stderr: true,
+        tty: true,
+        ..ExecArgs::default()
+    };
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let code = run_exec(
+        &ctx,
+        &args,
+        MemoryReader::new(Vec::new()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .expect("spdy exec fallback");
+    assert_eq!(code, 7);
+    assert_eq!(stdout.text(), "spdy-out");
+    assert!(stderr.text().contains("spdy-err"));
+    assert!(stderr.text().contains("spdy command failed"));
+    for _ in 0..200 {
+        let ready = {
+            let state = server.state();
+            state.spdy_ping_replies.contains(&99) && state.spdy_window_updates.len() >= 3
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let state = server.state();
+    assert_eq!(
+        state.upgrade_headers,
+        vec!["websocket".to_owned(), "SPDY/3.1".to_owned()]
+    );
+    let mut streams = state.spdy_streams.clone();
+    streams.sort_by_key(|(stream_id, _, _)| *stream_id);
+    let mapping: Vec<(u32, &str)> = streams
+        .iter()
+        .map(|(stream_id, stream_type, _)| (*stream_id, stream_type.as_str()))
+        .collect();
+    assert_eq!(
+        mapping,
+        vec![
+            (1, "error"),
+            (3, "stdin"),
+            (5, "stdout"),
+            (7, "stderr"),
+            (9, "resize"),
+        ]
+    );
+    assert_eq!(state.spdy_ping_replies, vec![99]);
+    assert!(
+        state
+            .spdy_window_updates
+            .iter()
+            .any(|(stream_id, delta)| *stream_id == 5 && *delta == 8),
+        "expected WINDOW_UPDATE for stdout stream: {:?}",
+        state.spdy_window_updates
+    );
+    assert!(
+        state
+            .spdy_window_updates
+            .iter()
+            .any(|(stream_id, delta)| *stream_id == 7 && *delta == 8),
+        "expected WINDOW_UPDATE for stderr stream"
+    );
+}
+
+#[tokio::test]
+async fn proxy_api_prefix_www_and_traversal_rejection() {
+    let (_server, url) = MockServer::start().await;
+    let ctx = Arc::new(test_context_with_token(&url, "test-token"));
+    let www_base = temp_path("proxy-www");
+    let www_root = www_base.join("public");
+    fs::create_dir_all(&www_root).expect("create www dir");
+    fs::write(www_root.join("hello.txt"), b"hello static").expect("write static file");
+    fs::write(www_base.join("secret.txt"), b"top secret").expect("write secret file");
+    let args = ProxyArgs {
+        address: "127.0.0.1".to_owned(),
+        port: 0,
+        api_prefix: Some("/api-proxy/".to_owned()),
+        www: Some(www_root.clone()),
+        www_prefix: Some("/static/".to_owned()),
+        disable_filter: false,
+    };
+    let writer = SharedWriter::new();
+    let mut task_writer = writer.clone();
+    let task_ctx = Arc::clone(&ctx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_proxy(&task_ctx, &args, &mut task_writer, Some(shutdown_rx)).await
+    });
+    let output = wait_for_output(&writer, "Starting to serve on ").await;
+    let port = parse_port_after(&output, "Starting to serve on 127.0.0.1:");
+
+    let response = raw_proxy_request(port, "/api-proxy/version").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+    assert!(response.contains("\"gitVersion\":\"v1.30.0\""));
+
+    let outside = raw_proxy_request(port, "/version").await;
+    assert!(outside.starts_with("HTTP/1.1 404"), "response: {outside}");
+
+    let static_response = raw_proxy_request(port, "/static/hello.txt").await;
+    assert!(
+        static_response.starts_with("HTTP/1.1 200"),
+        "response: {static_response}"
+    );
+    assert!(static_response.contains("hello static"));
+
+    let traversal = raw_proxy_request(port, "/static/../secret.txt").await;
+    assert!(
+        traversal.starts_with("HTTP/1.1 403") || traversal.starts_with("HTTP/1.1 404"),
+        "response: {traversal}"
+    );
+    assert!(!traversal.contains("top secret"));
+
+    let encoded_traversal = raw_proxy_request(port, "/static/%2e%2e/secret.txt").await;
+    assert!(
+        encoded_traversal.starts_with("HTTP/1.1 403")
+            || encoded_traversal.starts_with("HTTP/1.1 404"),
+        "response: {encoded_traversal}"
+    );
+    assert!(!encoded_traversal.contains("top secret"));
+
+    shutdown_tx.send(()).expect("proxy shutdown send");
+    let _addr = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy shutdown timeout")
+        .expect("proxy task join")
+        .expect("proxy result");
+    drop(fs::remove_dir_all(&www_base));
+}
+
+async fn raw_proxy_request(port: u16, path: &str) -> String {
+    let mut tcp = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect proxy");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    tcp.write_all(request.as_bytes())
+        .await
+        .expect("proxy request write");
+    let mut raw_response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut raw_response))
+        .await
+        .expect("proxy response timeout")
+        .expect("proxy response read");
+    String::from_utf8_lossy(&raw_response).into_owned()
 }

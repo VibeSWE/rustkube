@@ -1,12 +1,17 @@
 //! Global CLI flags and the connected/offline command execution context.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kctl_client::{ClientOptions, KubeClient};
-use kctl_discovery::{RestMapper, cache_path_for_server, load_or_fetch};
+use kctl_discovery::{
+    ApiResource, RestMapper, cache_path_for_server, fetch_discovery, fetch_fresh_and_save,
+    invalidate_cache, load_or_fetch,
+};
 use kctl_kubeconfig::{Overrides, SecretString, load_with_explicit, resolve_context};
-use kctl_openapi::SchemaRegistry;
+use kctl_openapi::{GvkRef, SchemaRegistry};
 
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 
@@ -40,7 +45,11 @@ pub struct GlobalFlags {
 #[derive(Debug)]
 pub struct CommandContext {
     client: Option<KubeClient>,
-    mapper: RestMapper,
+    initial_mapper: RestMapper,
+    refreshed_mapper: OnceLock<RestMapper>,
+    refresh_attempted: AtomicBool,
+    cache_dir: Option<PathBuf>,
+    server_url: Option<String>,
     default_namespace: String,
     schema: SchemaRegistry,
 }
@@ -53,9 +62,15 @@ impl CommandContext {
         mapper: RestMapper,
         default_ns: impl Into<String>,
     ) -> Self {
+        let client = client.into();
+        let server_url = client.as_ref().map(|client| client.base_url().to_owned());
         Self {
-            client: client.into(),
-            mapper,
+            client,
+            initial_mapper: mapper,
+            refreshed_mapper: OnceLock::new(),
+            refresh_attempted: AtomicBool::new(false),
+            cache_dir: None,
+            server_url,
             default_namespace: default_ns.into(),
             schema: SchemaRegistry::builtin(),
         }
@@ -84,13 +99,20 @@ impl CommandContext {
         options.user_agent = format!("kctl/{}", env!("CARGO_PKG_VERSION"));
         let client = KubeClient::from_config(resolved, options)?;
         let cache_dir = flags.cache_dir.clone().or_else(default_cache_dir);
-        let cache_path = cache_dir.map(|dir| cache_path_for_server(&dir, client.base_url()));
+        let cache_path = cache_dir
+            .as_ref()
+            .map(|dir| cache_path_for_server(dir, client.base_url()));
         let snapshot = load_or_fetch(&client, cache_path.as_deref(), DISCOVERY_TTL_SECS).await?;
-        let mapper = RestMapper::from_snapshot(&snapshot);
+        let initial_mapper = RestMapper::from_snapshot(&snapshot);
+        let server_url = client.base_url().to_owned();
         let default_namespace = client.default_namespace().to_owned();
         Ok(Self {
             client: Some(client),
-            mapper,
+            initial_mapper,
+            refreshed_mapper: OnceLock::new(),
+            refresh_attempted: AtomicBool::new(false),
+            cache_dir,
+            server_url: Some(server_url),
             default_namespace,
             schema: SchemaRegistry::builtin(),
         })
@@ -101,7 +123,11 @@ impl CommandContext {
     pub fn offline(default_ns: impl Into<String>) -> Self {
         Self {
             client: None,
-            mapper: RestMapper::builtin_offline(),
+            initial_mapper: RestMapper::builtin_offline(),
+            refreshed_mapper: OnceLock::new(),
+            refresh_attempted: AtomicBool::new(false),
+            cache_dir: None,
+            server_url: None,
             default_namespace: default_ns.into(),
             schema: SchemaRegistry::builtin(),
         }
@@ -129,7 +155,101 @@ impl CommandContext {
     /// Returns the REST mapper used to resolve resource tokens and GVKs.
     #[must_use]
     pub fn mapper(&self) -> &RestMapper {
-        &self.mapper
+        self.refreshed_mapper.get().unwrap_or(&self.initial_mapper)
+    }
+
+    /// Resolves a resource token, refreshing discovery once on an unknown-resource miss.
+    ///
+    /// # Errors
+    /// Returns the original discovery error when the token is still unknown after one refresh.
+    pub async fn resolve_resource(&self, token: &str) -> Result<ApiResource, CmdError> {
+        let miss = match self.mapper().resolve(token) {
+            Ok(resource) => return Ok(resource.clone()),
+            Err(error) => error,
+        };
+        if self.refresh_discovery().await {
+            if let Ok(resource) = self.mapper().resolve(token) {
+                return Ok(resource.clone());
+            }
+        }
+        Err(CmdError::from(miss))
+    }
+
+    /// Resolves an exact group/version/kind identity, refreshing discovery once on a miss.
+    ///
+    /// # Errors
+    /// Returns a not-found error when no resource matches the GVK after one refresh.
+    pub async fn resolve_gvk(
+        &self,
+        group: &str,
+        version: &str,
+        kind: &str,
+    ) -> Result<ApiResource, CmdError> {
+        if let Some(resource) = self
+            .mapper()
+            .resolve_gvk(GvkRef::new(group, version, kind))
+            .cloned()
+        {
+            return Ok(resource);
+        }
+        if self.refresh_discovery().await {
+            if let Some(resource) = self
+                .mapper()
+                .resolve_gvk(GvkRef::new(group, version, kind))
+                .cloned()
+            {
+                return Ok(resource);
+            }
+        }
+        let api_version = if group.is_empty() {
+            version.to_owned()
+        } else {
+            format!("{group}/{version}")
+        };
+        Err(err_cold(
+            CmdErrorKind::NotFound,
+            format!("no matches for kind \"{kind}\" in version \"{api_version}\""),
+        ))
+    }
+
+    /// Fetches fresh discovery once per context and replaces the active mapper on success.
+    ///
+    /// Returns `true` when the refreshed mapper is available.
+    pub async fn refresh_discovery(&self) -> bool {
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        if self.refresh_attempted.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let snapshot = match (self.cache_dir.as_deref(), self.server_url.as_deref()) {
+            (Some(cache_dir), Some(server_url)) => {
+                fetch_fresh_and_save(client, cache_dir, server_url).await
+            }
+            _ => fetch_discovery(client, None).await,
+        };
+        match snapshot {
+            Ok(snapshot) => {
+                drop(
+                    self.refreshed_mapper
+                        .set(RestMapper::from_snapshot(&snapshot)),
+                );
+                true
+            }
+            Err(_error) => false,
+        }
+    }
+
+    /// Invalidates the on-disk discovery cache for this context's API server.
+    pub fn invalidate_discovery_cache(&self) {
+        if let (Some(cache_dir), Some(server_url)) =
+            (self.cache_dir.as_deref(), self.server_url.as_deref())
+        {
+            invalidate_cache(cache_dir, server_url);
+        }
+        if self.refreshed_mapper.get().is_none() {
+            self.refresh_attempted.store(false, Ordering::Release);
+        }
     }
 
     /// Returns the default namespace for this context.

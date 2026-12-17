@@ -20,8 +20,8 @@ pub mod scale;
 mod util;
 
 pub use admin::{
-    AuthCanIArgs, AuthWhoamiArgs, CertificateArgs, CertificateDecision, run_auth_can_i,
-    run_auth_whoami, run_certificate, run_cluster_info,
+    AuthCanIArgs, AuthReconcileArgs, AuthWhoamiArgs, CertificateArgs, CertificateDecision,
+    run_auth_can_i, run_auth_reconcile, run_auth_whoami, run_certificate, run_cluster_info,
 };
 pub use describe::{DescribeArgs, run_describe};
 pub use edit::{EditArgs, run_edit};

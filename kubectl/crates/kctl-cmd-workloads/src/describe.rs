@@ -510,7 +510,7 @@ fn volume_type_name(key: &str) -> &'static str {
     }
 }
 
-fn print_pod_template(
+pub(crate) fn print_pod_template(
     doc: &DynDoc,
     template: NodeId,
     out: &mut impl std::io::Write,

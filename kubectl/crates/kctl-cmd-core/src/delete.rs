@@ -8,8 +8,8 @@ use kctl_discovery::ApiResource;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, collect_source_docs, doc_name, doc_namespace, namespace_for, require_doc_name,
-    resolve_doc_resource, singular_name, write_status_line,
+    DryRunMode, collect_source_docs, doc_name, doc_namespace, is_crd_resource, namespace_for,
+    require_doc_name, resolve_doc_resource_async, singular_name, write_status_line,
 };
 
 /// Arguments for the `delete` command.
@@ -45,6 +45,8 @@ pub struct DeleteArgs {
     pub namespace: Option<String>,
     /// When `true`, delete across all namespaces.
     pub all_namespaces: bool,
+    /// Optional Go-style delete timeout (`30s`, `1m`, `500ms`, `0s`).
+    pub timeout: Option<String>,
 }
 
 fn parse_cascade(value: Option<&str>) -> Result<Option<String>, CmdError> {
@@ -64,6 +66,21 @@ fn parse_cascade(value: Option<&str>) -> Result<Option<String>, CmdError> {
     }
 }
 
+fn parse_delete_timeout(raw: &str) -> Result<Option<u32>, CmdError> {
+    let duration = crate::wait::parse_duration(raw)?;
+    if duration.is_zero() {
+        return Ok(None);
+    }
+    let seconds = duration.as_secs().max(1);
+    let timeout_seconds = u32::try_from(seconds).map_err(|_error| {
+        err_cold(
+            CmdErrorKind::Usage,
+            format!("timeout `{raw}` is out of range"),
+        )
+    })?;
+    Ok(Some(timeout_seconds))
+}
+
 /// Executes `delete` and writes one deletion status line per object to `out`.
 ///
 /// # Errors
@@ -75,12 +92,19 @@ pub async fn run_delete(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    let delete_options = DeleteOptions {
+    let mut delete_options = DeleteOptions {
         dry_run: args.dry_run.api_value().map(str::to_owned),
         grace_period_seconds: args.grace_period.or_else(|| args.force.then_some(0)),
         propagation_policy: parse_cascade(args.cascade.as_deref())?,
         ..DeleteOptions::default()
     };
+    if let Some(raw_timeout) = args.timeout.as_deref() {
+        if let Some(timeout_seconds) = parse_delete_timeout(raw_timeout)? {
+            delete_options
+                .extra_query
+                .push(("timeoutSeconds".to_owned(), timeout_seconds.to_string()));
+        }
+    }
     if args.filename.is_some() || args.kustomize.is_some() {
         let docs = collect_source_docs(
             args.filename.as_deref(),
@@ -89,7 +113,7 @@ pub async fn run_delete(
             args.load_restrictor.as_deref(),
         )?;
         for doc in docs {
-            let resource = resolve_doc_resource(ctx, &doc)?;
+            let resource = resolve_doc_resource_async(ctx, &doc).await?;
             let name = require_doc_name(&doc)?;
             let namespace = namespace_for(
                 &resource,
@@ -99,6 +123,7 @@ pub async fn run_delete(
                 doc_namespace(&doc),
             );
             delete_one(
+                ctx,
                 client,
                 &resource,
                 namespace.as_deref(),
@@ -130,9 +155,8 @@ pub async fn run_delete(
                 }
                 _ => (token, None),
             };
-            match ctx.mapper().resolve(resource_token) {
+            match ctx.resolve_resource(resource_token).await {
                 Ok(resource) => {
-                    let resource = resource.clone();
                     delete_resource(
                         ctx,
                         client,
@@ -148,7 +172,7 @@ pub async fn run_delete(
                 Err(resolve_err) => {
                     let expanded = ctx.mapper().expand_category(resource_token);
                     if expanded.is_empty() {
-                        return Err(CmdError::from(resolve_err));
+                        return Err(resolve_err);
                     }
                     for resource in expanded {
                         let resource = resource.clone();
@@ -193,6 +217,7 @@ async fn delete_resource(
     };
     if let Some(name) = inline_name {
         return delete_one(
+            ctx,
             client,
             resource,
             namespace.as_deref(),
@@ -206,6 +231,7 @@ async fn delete_resource(
     if any_names {
         for name in &args.names {
             delete_one(
+                ctx,
                 client,
                 resource,
                 namespace.as_deref(),
@@ -236,6 +262,7 @@ async fn delete_resource(
             continue;
         };
         delete_one(
+            ctx,
             client,
             resource,
             namespace.as_deref(),
@@ -251,6 +278,7 @@ async fn delete_resource(
 
 #[allow(clippy::too_many_arguments)]
 async fn delete_one(
+    ctx: &CommandContext,
     client: &KubeClient,
     resource: &ApiResource,
     namespace: Option<&str>,
@@ -273,6 +301,9 @@ async fn delete_one(
                 return Ok(());
             }
             Err(error) => return Err(CmdError::from(error)),
+        }
+        if is_crd_resource(resource) {
+            ctx.invalidate_discovery_cache();
         }
     }
     let line = format!("{} \"{name}\" deleted{suffix}", singular_name(resource));

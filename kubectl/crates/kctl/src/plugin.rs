@@ -5,6 +5,7 @@
 //! semantics. Dispatch performs longest-prefix command matching and propagates the child exit code.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -141,18 +142,78 @@ pub fn find_command<'a>(args: &'a [&'a str]) -> Option<(PathBuf, &'a [&'a str])>
     None
 }
 
+fn absolutize_without_symlinks(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    std::env::current_dir().map_or(path.clone(), |cwd| cwd.join(&path))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    metadata.is_file() && is_executable(&metadata)
+}
+
+/// Resolves the invoked `kubectl` path from `argv[0]` without canonicalizing symlinks.
+#[must_use]
+pub fn resolve_kubectl_path(argv0: &OsStr) -> PathBuf {
+    let raw = Path::new(argv0);
+    let contains_separator = raw.is_absolute()
+        || raw
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty());
+    if contains_separator {
+        return absolutize_without_symlinks(raw.to_path_buf());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = if dir.as_os_str().is_empty() {
+                PathBuf::from(argv0)
+            } else {
+                dir.join(argv0)
+            };
+            if is_executable_file(&candidate) {
+                return absolutize_without_symlinks(candidate);
+            }
+        }
+    }
+    std::env::current_exe().unwrap_or_else(|_| raw.to_path_buf())
+}
+
+fn invoked_kubectl_path() -> PathBuf {
+    match std::env::args_os().next() {
+        Some(argv0) => resolve_kubectl_path(&argv0),
+        None => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kubectl")),
+    }
+}
+
 /// Executes an external plugin, propagating its exact exit code without extra diagnostics.
 ///
 /// # Errors
 /// Returns a silent exit-code error for a non-zero child status or a cold error when spawning
 /// fails.
 pub fn execute_plugin(program: &Path, args: &[String]) -> Result<(), KctlError> {
-    let status = Command::new(program).args(args).status().map_err(|error| {
-        err_cold(
-            1,
-            format!("failed to execute plugin {}: {error}", program.display()),
-        )
-    })?;
+    let kubectl_path = invoked_kubectl_path();
+    execute_plugin_with_path(program, args, &kubectl_path)
+}
+
+pub(crate) fn execute_plugin_with_path(
+    program: &Path,
+    args: &[String],
+    kubectl_path: &Path,
+) -> Result<(), KctlError> {
+    let status = Command::new(program)
+        .args(args)
+        .env("KUBECTL_PATH", kubectl_path)
+        .status()
+        .map_err(|error| {
+            err_cold(
+                1,
+                format!("failed to execute plugin {}: {error}", program.display()),
+            )
+        })?;
     if status.success() {
         return Ok(());
     }
@@ -175,6 +236,127 @@ fn write_plugin_line(out: &mut impl Write, text: &str) -> Result<(), KctlError> 
 
 fn write_warning(err: &mut impl Write, text: &str) {
     drop(writeln!(err, "  - warning: {text}"));
+}
+
+fn is_builtin_root_command(token: &str) -> bool {
+    matches!(
+        token,
+        "get"
+            | "apply"
+            | "kustomize"
+            | "delete"
+            | "patch"
+            | "create"
+            | "replace"
+            | "diff"
+            | "wait"
+            | "label"
+            | "annotate"
+            | "config"
+            | "api-resources"
+            | "api-versions"
+            | "version"
+            | "plugin"
+            | "completion"
+            | "describe"
+            | "explain"
+            | "rollout"
+            | "scale"
+            | "autoscale"
+            | "set"
+            | "expose"
+            | "run"
+            | "top"
+            | "events"
+            | "auth"
+            | "certificate"
+            | "cordon"
+            | "uncordon"
+            | "drain"
+            | "taint"
+            | "cluster-info"
+            | "edit"
+            | "logs"
+            | "exec"
+            | "attach"
+            | "port-forward"
+            | "cp"
+            | "debug"
+            | "proxy"
+            | "help"
+    )
+}
+
+fn builtin_subcommand_canonical(parent: &str, child: &str) -> Option<&'static str> {
+    let canonical = match (parent, child) {
+        ("create", "deployment" | "deploy") => "deployment",
+        ("create", "service" | "svc") => "service",
+        ("create", "job") => "job",
+        ("create", "cronjob" | "cj") => "cronjob",
+        ("create", "serviceaccount" | "sa") | ("set", "serviceaccount") => "serviceaccount",
+        ("create", "ingress" | "ing") => "ingress",
+        ("create", "role") => "role",
+        ("create", "clusterrole") => "clusterrole",
+        ("create", "rolebinding") => "rolebinding",
+        ("create", "clusterrolebinding") => "clusterrolebinding",
+        ("create", "configmap") => "configmap",
+        ("create", "namespace") => "namespace",
+        ("create", "secret") => "secret",
+        ("config", "get-contexts") => "get-contexts",
+        ("config", "current-context") => "current-context",
+        ("config", "use-context") => "use-context",
+        ("config", "view") => "view",
+        ("config", "set-context") => "set-context",
+        ("config", "set-cluster") => "set-cluster",
+        ("config", "set-credentials") => "set-credentials",
+        ("config", "delete-context") => "delete-context",
+        ("config", "delete-cluster") => "delete-cluster",
+        ("config", "delete-user") => "delete-user",
+        ("config", "rename-context") => "rename-context",
+        ("config", "set") => "set",
+        ("config", "unset") => "unset",
+        ("auth", "can-i") => "can-i",
+        ("auth", "whoami") => "whoami",
+        ("auth", "reconcile") => "reconcile",
+        ("rollout", "status") => "status",
+        ("rollout", "restart") => "restart",
+        ("rollout", "pause") => "pause",
+        ("rollout", "resume") => "resume",
+        ("rollout", "history") => "history",
+        ("rollout", "undo") => "undo",
+        ("set", "image") => "image",
+        ("set", "env") => "env",
+        ("set", "resources") => "resources",
+        ("set", "selector") => "selector",
+        ("set", "subject") => "subject",
+        ("top", "nodes") => "nodes",
+        ("top", "pods") => "pods",
+        ("certificate", "approve") => "approve",
+        ("certificate", "deny") => "deny",
+        ("plugin", "list") => "list",
+        ("completion", "bash") => "bash",
+        ("completion", "zsh") => "zsh",
+        ("completion", "fish") => "fish",
+        ("completion", "powershell") => "powershell",
+        _ => return None,
+    };
+    Some(canonical)
+}
+
+fn builtin_override_command(file_name: &str) -> Option<String> {
+    let raw = file_name.strip_prefix("kubectl-")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = raw.split('-').filter(|token| !token.is_empty()).collect();
+    match tokens.as_slice() {
+        [root] if is_builtin_root_command(root) => Some(format!("kubectl {root}")),
+        [parent, child] => {
+            let canonical = builtin_subcommand_canonical(parent, child)?;
+            Some(format!("kubectl {parent} {canonical}"))
+        }
+        _ => None,
+    }
 }
 
 /// Lists discovered plugins with upstream-compatible warnings for shadowed/non-executable files.
@@ -209,6 +391,14 @@ pub fn run_plugin_list(
             continue;
         }
         seen.insert(entry.command_name.clone(), entry.path.clone());
+        if let Some(command_path) = builtin_override_command(&entry.file_name) {
+            let message = format!(
+                "{} overwrites existing command: \"{}\"",
+                entry.file_name, command_path
+            );
+            write_warning(err, &message);
+            warnings += 1;
+        }
         if !entry.executable {
             let message = format!(
                 "{} identified as a kubectl plugin, but it is not executable",
@@ -235,7 +425,7 @@ pub fn run_plugin_list(
         Ok(())
     } else {
         let message = if warnings == 1 {
-            "1 plugin warning was found".to_owned()
+            "one plugin warning was found".to_owned()
         } else {
             format!("{warnings} plugin warnings were found")
         };

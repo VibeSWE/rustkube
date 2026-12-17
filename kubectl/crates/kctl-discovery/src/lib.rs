@@ -22,8 +22,8 @@ pub mod types;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use cache::{
-    CACHE_MAGIC, CACHE_VERSION, cache_path_for_server, decode_cache, encode_cache, load_cache,
-    load_or_fetch, save_cache,
+    CACHE_MAGIC, CACHE_VERSION, cache_path_for_server, decode_cache, encode_cache,
+    fetch_fresh_and_save, invalidate_cache, load_cache, load_or_fetch, save_cache,
 };
 pub use error::{DiscoveryError, DiscoveryErrorKind};
 pub use fetch::{ACCEPT_AGGREGATED_DISCOVERY_V2, fetch_discovery};

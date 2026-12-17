@@ -10,7 +10,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
-use crate::manifest::{resolve_resource_token, singular_name};
+use crate::manifest::singular_name;
 
 /// Parsed `--for` wait condition.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,7 +142,7 @@ struct WaitTarget {
     namespace: Option<String>,
 }
 
-fn parse_targets(ctx: &CommandContext, args: &WaitArgs) -> Result<Vec<WaitTarget>, CmdError> {
+async fn parse_targets(ctx: &CommandContext, args: &WaitArgs) -> Result<Vec<WaitTarget>, CmdError> {
     let mut targets = Vec::new();
     for raw in &args.resources {
         for part in raw.split(',') {
@@ -156,7 +156,7 @@ fn parse_targets(ctx: &CommandContext, args: &WaitArgs) -> Result<Vec<WaitTarget
                 }
                 _ => (token, None),
             };
-            let resource = resolve_resource_token(ctx, resource_token)?;
+            let resource = ctx.resolve_resource(resource_token).await?;
             let names: Vec<String> = match inline_name {
                 Some(name) => vec![name],
                 None => args.names.clone(),
@@ -202,7 +202,7 @@ pub async fn run_wait(
     let _ = out;
     let client = ctx.require_client()?;
     let condition = WaitCondition::parse(&args.condition)?;
-    let targets = parse_targets(ctx, args)?;
+    let targets = parse_targets(ctx, args).await?;
     let compiled_jsonpath = match &condition {
         WaitCondition::JsonPath { expr, .. } => Some(JsonPath::compile(expr)?),
         _ => None,

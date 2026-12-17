@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
+use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -12,6 +13,7 @@ fn main() -> ExitCode {
     let Some((bin, rest)) = raw.split_first() else {
         return ExitCode::SUCCESS;
     };
+    let kubectl_path = kctl::plugin::resolve_kubectl_path(OsStr::new(bin.as_str()));
     let bin_name = Path::new(bin)
         .file_name()
         .and_then(|name| name.to_str())
@@ -20,9 +22,9 @@ fn main() -> ExitCode {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
 
-    match kctl::parse_args_with_bin(bin_name, &refs)
-        .and_then(|cmd| kctl::execute_io(cmd, &mut stdout, &mut stderr))
-    {
+    match kctl::parse_args_with_bin(bin_name, &refs).and_then(|cmd| {
+        kctl::execute_io_with_kubectl_path(cmd, &mut stdout, &mut stderr, &kubectl_path)
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             if err.should_report() && writeln!(stderr, "error: {err}").is_err() {

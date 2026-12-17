@@ -29,7 +29,7 @@ use crate::util::cmd_error;
 /// Requested channel subprotocols in upstream client preference order.
 pub const CHANNEL_UPGRADE_PROTOCOLS: &[&str] = &[SUBPROTOCOL_V5, SUBPROTOCOL_V4, SUBPROTOCOL_V1];
 
-const USER_AGENT_VALUE: &str = concat!("kctl/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT_VALUE: &str = concat!("kctl/", env!("CARGO_PKG_VERSION"));
 const MAX_UPGRADE_ERROR_BODY: usize = 64 * 1024;
 const READ_CHUNK_SIZE: usize = 8192;
 
@@ -118,7 +118,7 @@ fn auth_headers(config: &ResolvedClientConfig) -> Vec<(String, String)> {
     headers
 }
 
-fn build_http_client(
+pub(crate) fn build_http_client(
     config: &ResolvedClientConfig,
     connect_timeout: Duration,
 ) -> Result<LegacyClient<HttpsConnector, Full<Bytes>>, CmdError> {
@@ -130,14 +130,14 @@ fn build_http_client(
         .build::<_, Full<Bytes>>(connector))
 }
 
-fn build_uri(client: &KubeClient, path_and_query: &str) -> Result<Uri, CmdError> {
+pub(crate) fn build_uri(client: &KubeClient, path_and_query: &str) -> Result<Uri, CmdError> {
     let combined = format!("{}{}", client.base_url(), path_and_query);
     combined
         .parse()
         .map_err(|_error| cmd_error("request URL is malformed"))
 }
 
-fn apply_headers(
+pub(crate) fn apply_headers(
     mut builder: http::request::Builder,
     headers: &[(String, String)],
 ) -> Result<http::request::Builder, CmdError> {
@@ -201,19 +201,49 @@ pub(crate) async fn send_raw_http(
     }
 }
 
-/// Upgrades an HTTP/1.1 connection to a Kubernetes WebSocket channel stream.
-///
-/// # Errors
-/// Returns a command error when configuration resolution, the TCP/TLS
-/// connection, the HTTP upgrade, or `Sec-WebSocket-Accept` verification fails.
-pub async fn upgrade_websocket(
+/// Structured failure from a WebSocket upgrade attempt, preserving the HTTP
+/// status so callers can decide whether to fall back to SPDY/3.1.
+pub(crate) struct UpgradeAttemptError {
+    pub(crate) status: Option<StatusCode>,
+    pub(crate) detail: String,
+}
+
+impl UpgradeAttemptError {
+    /// Returns `true` when the server rejected the WebSocket upgrade in a way
+    /// that indicates a legacy SPDY/3.1 endpoint should be tried.
+    pub(crate) fn should_fallback_to_spdy(&self) -> bool {
+        match self.status {
+            Some(status) => matches!(status.as_u16(), 200 | 400 | 406 | 426 | 501),
+            None => false,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<UpgradeAttemptError>() <= 40);
+
+fn upgrade_attempt_error(
+    status: Option<StatusCode>,
+    detail: impl Into<String>,
+) -> UpgradeAttemptError {
+    UpgradeAttemptError {
+        status,
+        detail: detail.into(),
+    }
+}
+
+/// Attempts an HTTP/1.1 WebSocket upgrade and returns structured status
+/// information on failure for fallback decisions.
+pub(crate) async fn try_upgrade_websocket(
     client: &KubeClient,
     path_and_query: &str,
     protocols: &[&str],
-) -> Result<WsChannelStream, CmdError> {
-    let connection = resolve_connection(client)?;
-    let http = build_http_client(&connection.config, client.options().connect_timeout)?;
-    let uri = build_uri(client, path_and_query)?;
+) -> Result<WsChannelStream, UpgradeAttemptError> {
+    let connection = resolve_connection(client)
+        .map_err(|error| upgrade_attempt_error(None, error.detail().to_owned()))?;
+    let http = build_http_client(&connection.config, client.options().connect_timeout)
+        .map_err(|error| upgrade_attempt_error(None, error.detail().to_owned()))?;
+    let uri = build_uri(client, path_and_query)
+        .map_err(|error| upgrade_attempt_error(None, error.detail().to_owned()))?;
     let key = generate_ws_key();
     let mut builder = Request::builder()
         .method(Method::GET)
@@ -227,33 +257,38 @@ pub async fn upgrade_websocket(
         let joined = protocols.join(", ");
         builder = builder.header("sec-websocket-protocol", joined);
     }
-    builder = apply_headers(builder, &connection.headers)?;
-    let request = builder
-        .body(Full::new(Bytes::new()))
-        .map_err(|_error| cmd_error("failed to build WebSocket upgrade request"))?;
+    builder = apply_headers(builder, &connection.headers)
+        .map_err(|error| upgrade_attempt_error(None, error.detail().to_owned()))?;
+    let request = builder.body(Full::new(Bytes::new())).map_err(|_error| {
+        upgrade_attempt_error(None, "failed to build WebSocket upgrade request")
+    })?;
     let timeout = client.options().request_timeout;
     let response = match tokio::time::timeout(timeout, http.request(request)).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
-            return Err(cmd_error(format!(
-                "WebSocket upgrade request failed: {error}"
-            )));
+            return Err(upgrade_attempt_error(
+                None,
+                format!("WebSocket upgrade request failed: {error}"),
+            ));
         }
         Err(_) => {
-            return Err(cmd_error(format!(
-                "WebSocket upgrade timed out after {timeout:?}"
-            )));
+            return Err(upgrade_attempt_error(
+                None,
+                format!("WebSocket upgrade timed out after {timeout:?}"),
+            ));
         }
     };
     let status = response.status();
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        let body = collect_body_limited(response.into_body(), MAX_UPGRADE_ERROR_BODY).await?;
+        let body = collect_body_limited(response.into_body(), MAX_UPGRADE_ERROR_BODY)
+            .await
+            .map_err(|error| upgrade_attempt_error(Some(status), error.detail().to_owned()))?;
         let detail = kctl_wire::Status::from_json(&body)
             .ok()
             .map(|parsed| parsed.message)
             .filter(|message| !message.is_empty())
             .unwrap_or_else(|| format!("WebSocket upgrade failed with HTTP {}", status.as_u16()));
-        return Err(cmd_error(detail));
+        return Err(upgrade_attempt_error(Some(status), detail));
     }
     let accept = response
         .headers()
@@ -261,7 +296,8 @@ pub async fn upgrade_websocket(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     if !verify_ws_accept(&key, accept) {
-        return Err(cmd_error(
+        return Err(upgrade_attempt_error(
+            Some(status),
             "WebSocket handshake failed: Sec-WebSocket-Accept mismatch",
         ));
     }
@@ -270,10 +306,25 @@ pub async fn upgrade_websocket(
         .get("sec-websocket-protocol")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let upgraded = hyper::upgrade::on(response)
-        .await
-        .map_err(|error| cmd_error(format!("WebSocket upgrade failed: {error}")))?;
+    let upgraded = hyper::upgrade::on(response).await.map_err(|error| {
+        upgrade_attempt_error(Some(status), format!("WebSocket upgrade failed: {error}"))
+    })?;
     Ok(WsChannelStream::new(TokioIo::new(upgraded), negotiated))
+}
+
+/// Upgrades an HTTP/1.1 connection to a Kubernetes WebSocket channel stream.
+///
+/// # Errors
+/// Returns a command error when configuration resolution, the TCP/TLS
+/// connection, the HTTP upgrade, or `Sec-WebSocket-Accept` verification fails.
+pub async fn upgrade_websocket(
+    client: &KubeClient,
+    path_and_query: &str,
+    protocols: &[&str],
+) -> Result<WsChannelStream, CmdError> {
+    try_upgrade_websocket(client, path_and_query, protocols)
+        .await
+        .map_err(|error| cmd_error(error.detail))
 }
 
 enum DecodedFrame {
