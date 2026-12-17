@@ -815,7 +815,7 @@ impl Registry {
                 }
             }
         }
-        if credit > 0 {
+        if credit != 0 {
             meter.fetch_sub(credit, Ordering::Relaxed);
         }
         if !evict.is_empty() {
@@ -971,7 +971,7 @@ impl Registry {
                 wakers.push(w);
             }
         }
-        if unbounded_total > 0 {
+        if unbounded_total != 0 {
             meter.fetch_add(unbounded_total, Ordering::Relaxed);
         }
         batch.reset();
@@ -1746,5 +1746,196 @@ mod tests {
             shrunk_q_cap <= WATCH_QUEUE_SHRINK_CAP,
             "live queue capacity should shrink after burst drain: peak={peak_q_cap}, now={shrunk_q_cap}"
         );
+    }
+
+    fn test_delta(key: &'static [u8], rev: u64) -> Arc<Delta> {
+        Arc::new(Delta {
+            rev,
+            prev: None,
+            cur: Some(Arc::new(KvEntry {
+                key: Bytes::from_static(key),
+                value: Bytes::from_static(b"val"),
+                create_rev: Revision(rev),
+                mod_rev: Revision(rev),
+                version: 1,
+            })),
+        })
+    }
+
+    #[test]
+    fn try_reserve_up_to_cases() {
+        let meter = AtomicUsize::new(0);
+        // Zero unit or zero count returns 0 without dividing by zero or charging.
+        assert_eq!(try_reserve_up_to(&meter, 100, 0, 5), 0);
+        assert_eq!(try_reserve_up_to(&meter, 100, 10, 0), 0);
+        assert_eq!(meter.load(Ordering::Relaxed), 0);
+
+        // Unbounded (`budget == 0`): `max_count` > `usize::MAX % 16` (15) kills `/ -> %` and `* -> +`.
+        assert_eq!(try_reserve_up_to(&meter, 0, 16, 20), 320);
+        assert_eq!(meter.load(Ordering::Relaxed), 320);
+
+        // Bounded partial fit (`avail = 25`, `unit = 10`, `max = 5` -> `n = 2`, `take = 20`).
+        meter.store(0, Ordering::Relaxed);
+        assert_eq!(try_reserve_up_to(&meter, 25, 10, 5), 20);
+        assert_eq!(meter.load(Ordering::Relaxed), 20);
+
+        // Bounded cannot fit even 1 unit (`avail = 5 < 10` -> `n = 0` -> returns 0).
+        assert_eq!(try_reserve_up_to(&meter, 25, 10, 5), 0);
+        assert_eq!(meter.load(Ordering::Relaxed), 20);
+
+        // Bounded full fit (`avail >= want`).
+        meter.store(0, Ordering::Relaxed);
+        assert_eq!(try_reserve_up_to(&meter, 100, 10, 5), 50);
+        assert_eq!(meter.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn registry_same_length_prefixes_refcount() {
+        let meter = Arc::new(AtomicUsize::new(0));
+        let mut reg = Registry::with_budget(0, Arc::clone(&meter));
+        let opts = WatchOptions::default();
+        let pa = normalize_prefixes(&[b"/aa/"]);
+        let pb = normalize_prefixes(&[b"/bb/"]);
+        let slot_a = Slot::new(opts, 0, pa.clone(), &meter);
+        let slot_b = Slot::new(opts, 0, pb.clone(), &meter);
+
+        let id_a = reg.register(&slot_a);
+        assert_eq!(reg.lens, vec![(4, 1)]);
+        let id_b = reg.register(&slot_b);
+        assert_eq!(reg.lens, vec![(4, 2)]);
+
+        reg.deregister(&pa, id_a);
+        assert_eq!(reg.lens, vec![(4, 1)]);
+        assert_eq!(reg.watchers(), 1);
+
+        reg.deregister(&pb, id_b);
+        assert!(reg.lens.is_empty());
+        assert_eq!(reg.watchers(), 0);
+    }
+
+    #[test]
+    fn fanout_lazy_credit_exact_and_refund() {
+        let delta = test_delta(b"/p/k", 10);
+        let charge = delta.queued_charge();
+        assert!(charge > 0);
+        let meter = Arc::new(AtomicUsize::new(0));
+        let mut reg = Registry::with_budget(charge * 10, Arc::clone(&meter));
+        let opts = WatchOptions::default();
+        let prefixes = normalize_prefixes(&[b"/p/"]);
+        // Watcher 0 is skipped (`skip_through = 100`), watcher 1 is admitted and reserves
+        // `remaining + 1 = 2` units, watcher 2 is skipped so 1 unit must be refunded.
+        let s0 = Slot::new(opts, 100, prefixes.clone(), &meter);
+        let s1 = Slot::new(opts, 0, prefixes.clone(), &meter);
+        let s2 = Slot::new(opts, 100, prefixes, &meter);
+        reg.register(&s0);
+        reg.register(&s1);
+        reg.register(&s2);
+
+        let seen_during_admit = Arc::new(AtomicUsize::new(0));
+        let seen_hook = Arc::clone(&seen_during_admit);
+        let meter_hook = Arc::clone(&meter);
+        LIVE_ADMIT_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                seen_hook.store(meter_hook.load(Ordering::Relaxed), Ordering::Relaxed);
+            }));
+        });
+
+        let mut wakers = Vec::new();
+        assert_eq!(reg.fanout(&delta, &mut wakers), 0);
+        assert_eq!(
+            seen_during_admit.load(Ordering::Relaxed),
+            charge * 2,
+            "must reserve exactly `remaining + 1 = 2` units when admitting watcher 1"
+        );
+        assert_eq!(
+            meter.load(Ordering::Relaxed),
+            charge,
+            "unused credit must be refunded after fanout"
+        );
+    }
+
+    #[test]
+    fn fanout_batch_evicts_overflowed_and_charges_unbounded_meter() {
+        let d1 = test_delta(b"/p/a", 10);
+        let d2 = test_delta(b"/p/b", 10);
+        let expected_charge = d1.queued_charge() + d2.queued_charge();
+        assert!(expected_charge > 0);
+        let meter = Arc::new(AtomicUsize::new(0));
+        let mut reg = Registry::with_budget(0, Arc::clone(&meter));
+        let prefixes = normalize_prefixes(&[b"/p/"]);
+        let ok_slot = Slot::new(
+            WatchOptions {
+                queue_capacity: 8,
+                bookmarks: false,
+            },
+            0,
+            prefixes.clone(),
+            &meter,
+        );
+        let small_slot = Slot::new(
+            WatchOptions {
+                queue_capacity: 1,
+                bookmarks: false,
+            },
+            0,
+            prefixes,
+            &meter,
+        );
+        reg.register(&ok_slot);
+        reg.register(&small_slot);
+
+        let mut wakers = Vec::new();
+        let overflowed = reg.fanout_batch(&[d1, d2], &mut wakers);
+        assert_eq!(overflowed, 1);
+        assert_eq!(meter.load(Ordering::Relaxed), expected_charge);
+        assert_eq!(reg.watchers(), 1, "overflowed watcher must be evicted");
+    }
+
+    #[test]
+    fn poll_event_step_buf_shrink_boundary() {
+        let store = MvccCacher::new();
+        let mut w = store.subscribe(b"/p/", store.current_revision()).unwrap();
+        assert!(matches!(w.phase, Phase::Live));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Empty `buf` in `Phase::Live`: exact boundary `== WATCH_QUEUE_SHRINK_CAP` kept.
+        w.buf = VecDeque::with_capacity(WATCH_QUEUE_SHRINK_CAP);
+        assert_eq!(w.buf.capacity(), WATCH_QUEUE_SHRINK_CAP);
+        assert!(matches!(w.poll_event_step(&mut cx), Some(Poll::Pending)));
+        assert_eq!(w.buf.capacity(), WATCH_QUEUE_SHRINK_CAP);
+
+        // Empty `buf` below boundary kept.
+        w.buf = VecDeque::with_capacity(8);
+        let small_cap = w.buf.capacity();
+        assert!(small_cap > 0 && small_cap < WATCH_QUEUE_SHRINK_CAP);
+        assert!(matches!(w.poll_event_step(&mut cx), Some(Poll::Pending)));
+        assert_eq!(w.buf.capacity(), small_cap);
+
+        // Empty `buf` above boundary freed.
+        w.buf = VecDeque::with_capacity(WATCH_QUEUE_SHRINK_CAP + 1);
+        assert!(w.buf.capacity() > WATCH_QUEUE_SHRINK_CAP);
+        assert!(matches!(w.poll_event_step(&mut cx), Some(Poll::Pending)));
+        assert_eq!(w.buf.capacity(), 0);
+
+        // Popping last item from `buf` in `Phase::Live`: exact boundary kept, above freed.
+        w.buf = VecDeque::with_capacity(WATCH_QUEUE_SHRINK_CAP);
+        w.buf.push_back(Item::bookmark(1, false));
+        assert_eq!(w.buf.capacity(), WATCH_QUEUE_SHRINK_CAP);
+        assert!(matches!(
+            w.poll_event_step(&mut cx),
+            Some(Poll::Ready(Ok(_)))
+        ));
+        assert!(w.buf.is_empty());
+        assert_eq!(w.buf.capacity(), WATCH_QUEUE_SHRINK_CAP);
+
+        w.buf = VecDeque::with_capacity(WATCH_QUEUE_SHRINK_CAP + 1);
+        w.buf.push_back(Item::bookmark(2, false));
+        assert!(w.buf.capacity() > WATCH_QUEUE_SHRINK_CAP);
+        assert!(matches!(
+            w.poll_event_step(&mut cx),
+            Some(Poll::Ready(Ok(_)))
+        ));
+        assert!(w.buf.is_empty());
+        assert_eq!(w.buf.capacity(), 0);
     }
 }

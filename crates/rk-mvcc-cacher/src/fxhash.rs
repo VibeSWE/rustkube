@@ -105,3 +105,68 @@ impl Hasher for FxHasher {
         self.add(u64::try_from(i).unwrap_or(u64::MAX));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        let mut h = FxHasher::default();
+        h.write(bytes);
+        h.finish()
+    }
+
+    #[test]
+    fn fmix64_and_add_match_golden_vectors() {
+        assert_eq!(fmix64(0xdead_beef_cafe_babe), 0x7082_9950_08f0_c48c);
+
+        // Two words with overlapping set bits distinguish `^` from `|` and `&`.
+        let mut h = FxHasher::default();
+        h.write_u64(0x1234_5678_9abc_def0);
+        h.write_u64(u64::MAX);
+        assert_eq!(h.finish(), 0xddee_7977_fb22_d92c);
+    }
+
+    #[test]
+    fn write_slices_and_int_methods_match_golden_vectors() {
+        let sample: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let expected: [(usize, u64); 12] = [
+            (0, 0x0000_0000_0000_0000),
+            (1, 0x37e8_d294_6949_7cd2),
+            (2, 0x602e_8ca8_338c_4484),
+            (3, 0x1990_80cb_6793_5870),
+            (4, 0xa4df_e4f8_294f_d94c),
+            (5, 0xd9b7_8453_a807_21d1),
+            (6, 0x60f9_2fad_11bd_cf63),
+            (7, 0x7f9a_238f_0a8d_b627),
+            (8, 0x6359_2af0_530d_e21e),
+            (9, 0xc11f_3d61_d5f6_9dcd),
+            (15, 0xcf38_f2fd_713b_33fd),
+            (16, 0x10e3_14d1_f591_095d),
+        ];
+        for (len, want) in expected {
+            let slice = sample.get(..len).expect("sample length in bounds");
+            assert_eq!(hash_bytes(slice), want, "len={len}");
+        }
+
+        let mut h = FxHasher::default();
+        h.write_u8(0x5a);
+        assert_eq!(h.finish(), 0x020e_36b0_6382_1cce);
+
+        let mut h = FxHasher::default();
+        h.write_u16(0x5a3c);
+        assert_eq!(h.finish(), 0xac59_a081_e013_21da);
+
+        let mut h = FxHasher::default();
+        h.write_u32(0x1234_5678);
+        assert_eq!(h.finish(), 0x91f4_bd86_aa24_4b6e);
+
+        let mut h = FxHasher::default();
+        h.write_u64(0x1234_5678_9abc_def0);
+        assert_eq!(h.finish(), 0x5483_f71e_308a_13e3);
+
+        let mut h = FxHasher::default();
+        h.write_usize(0x0012_3456);
+        assert_eq!(h.finish(), 0x033f_9ead_5026_6090);
+    }
+}

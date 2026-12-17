@@ -478,9 +478,7 @@ impl DeltaRing {
             self.evict_front();
             evicted = true;
         }
-        if forced_inc > 0 {
-            self.forced = self.forced.saturating_add(forced_inc);
-        }
+        self.forced = self.forced.saturating_add(forced_inc);
         if evicted {
             self.shrink_after_evict();
         }
@@ -560,9 +558,7 @@ impl DeltaRing {
         }
         let (len, cap) = (self.key_revs.len(), self.key_revs.capacity());
         if len == 0 {
-            if cap > 0 {
-                self.key_revs = FxHashMap::default();
-            }
+            self.key_revs = FxHashMap::default();
         } else if cap > KEY_INDEX_SHRINK_MIN_CAP && cap > len.saturating_mul(4) {
             self.key_revs.shrink_to_fit();
         }

@@ -665,6 +665,9 @@ impl RetainedLedger {
 /// Maximum retained capacity of writer-owned label scratch buffers (template 4).
 const LABEL_SCRATCH_KEEP: usize = 256;
 
+/// Maximum retained capacity of `WriterState::staged_revs` (`2048 * 32 B = 64 KiB`, template 4).
+const STAGED_REVS_KEEP: usize = 2048;
+
 /// Scratch owned by the single writer.
 #[derive(Debug, Default)]
 struct WriterState {
@@ -1700,7 +1703,7 @@ impl MvccCacher {
         }
         core.rev.store(rev_u64, Ordering::Release);
         staged.clear();
-        if staged.capacity() * size_of::<StagedRev>() <= 64 * 1024 {
+        if staged.capacity() <= STAGED_REVS_KEEP {
             w.staged_revs = staged;
         }
         drop(w);
