@@ -159,6 +159,25 @@ pub(crate) fn build_raw_path_uri(base_url: &str, api_path: &str) -> Result<http:
     finish_uri(url)
 }
 
+/// Builds a [`http::Uri`] for a validated raw API path with query pairs.
+pub(crate) fn build_raw_path_query_uri(
+    base_url: &str,
+    api_path: &str,
+    query: &[(&str, &str)],
+) -> Result<http::Uri, ClientError> {
+    if query.is_empty() {
+        return build_raw_path_uri(base_url, api_path);
+    }
+    // Reuse the strict raw-path validation above before appending encoded query pairs.
+    let _ = build_raw_path_uri(base_url, api_path)?;
+    let mut url = append_validated_path(base_url, api_path);
+    let mut q = QueryBuilder::new(&mut url);
+    for (k, v) in query {
+        q.push_pair(k, v);
+    }
+    finish_uri(url)
+}
+
 /// Builds the full request [`http::Uri`] for a `GET` single-object operation.
 pub(crate) fn build_get_uri(
     base_url: &str,

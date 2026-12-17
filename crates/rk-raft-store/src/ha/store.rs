@@ -146,6 +146,29 @@ pub struct HaStatus {
     pub stats: ReplicaStats,
 }
 
+/// Atomic point-in-time capture of an HA replica's applied state and Raft provenance,
+/// taken within one event-loop turn so `capture.snapshot`, `compacted_rev`, `ttls`,
+/// `applied_index`, `term`, and `membership` all refer to the exact same applied state.
+#[derive(Clone, Debug)]
+pub struct HaCapture {
+    /// Applied MVCC snapshot, replicated compaction floor, and active TTL table.
+    pub capture: crate::StoreCapture,
+    /// Cluster ID configured on the replica.
+    pub cluster_id: u64,
+    /// Cluster lineage ID (`0` only before an established lineage).
+    pub lineage_id: u64,
+    /// Producing replica's node ID.
+    pub node_id: NodeId,
+    /// Raft term of `applied_index` (`0` when `applied_index == 0`).
+    pub term: u64,
+    /// Last Raft log index applied to `capture.snapshot`.
+    pub applied_index: u64,
+    /// Membership in effect at `applied_index`.
+    pub membership: Membership,
+    /// `true` when a linearizable `ReadIndex` barrier completed before this capture.
+    pub linearizable: bool,
+}
+
 type Shot = Arc<OneShot<Response>>;
 
 enum Cmd {
@@ -156,6 +179,7 @@ enum Cmd {
     SnapLoaded(SnapshotLoadResult),
     SnapInstalled(SnapshotInstallResult),
     Status(Arc<OneShot<Option<HaStatus>>>),
+    Capture(Arc<OneShot<Option<core::result::Result<HaCapture, StoreError>>>>),
     Snapshot,
     SetPeer(NodeId, Option<SocketAddr>),
 }
@@ -961,6 +985,43 @@ impl HaRaftStore {
         self.submit(Request::Read, map_read)
     }
 
+    /// Atomically captures the replica's applied state, compaction floor, active TTLs,
+    /// and Raft provenance (`term`, `applied_index`, `membership`, `cluster_id`) without
+    /// writing to disk or touching `CheckpointStore`.
+    ///
+    /// With [`ReadConsistency::Linearizable`], first completes a `ReadIndex` barrier
+    /// (forwarded to the leader when called on a follower) so every write acknowledged
+    /// before this call started is included. With [`ReadConsistency::Serializable`],
+    /// captures the local applied state directly (useful for emergency rescue when quorum
+    /// is lost).
+    pub async fn capture_with(
+        &self,
+        consistency: ReadConsistency,
+    ) -> core::result::Result<HaCapture, StoreError> {
+        self.shared.fence()?;
+        let barrier_rev = match consistency {
+            ReadConsistency::Linearizable => Some(self.read_barrier().await?),
+            ReadConsistency::Serializable => None,
+        };
+        self.shared.fence()?;
+        let shot = OneShot::new();
+        if !self.shared.offer(Cmd::Capture(Arc::clone(&shot))) {
+            return Err(if self.is_closed() { SHUT_DOWN } else { BUSY });
+        }
+        let mut cap = core::future::poll_fn(|cx| shot.poll(cx))
+            .await
+            .ok_or(SHUT_DOWN)??;
+        if let Some(min_rev) = barrier_rev {
+            if cap.capture.snapshot.revision() < min_rev {
+                return Err(StoreError::Transient(
+                    "captured snapshot revision fell behind read barrier",
+                ));
+            }
+            cap.linearizable = true;
+        }
+        Ok(cap)
+    }
+
     /// Configured default [`ReadConsistency`] for [`KvStore`] reads on this handle.
     #[must_use]
     pub fn read_consistency(&self) -> ReadConsistency {
@@ -1449,6 +1510,7 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
                 _ => Response::Read(Err(SHUT_DOWN)),
             }),
             Cmd::Status(s) => s.set(None),
+            Cmd::Capture(s) => s.set(None),
             _ => {}
         }
     }
@@ -1601,6 +1663,7 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             }
             Cmd::Msg(m) => self.driver.on_message(m),
             Cmd::Status(s) => s.set(Some(self.status())),
+            Cmd::Capture(s) => s.set(Some(self.driver.replica().capture_applied())),
             Cmd::Snapshot => self.driver.replica_mut().request_snapshot(),
             Cmd::SetPeer(id, addr) => match addr {
                 Some(a) => self.driver.transport().set_peer(id, a),

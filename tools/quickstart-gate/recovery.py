@@ -127,6 +127,20 @@ def rehearse(binary: Path, kubectl: Path, root: Path, previous: Path | None = No
         invoke(*snapshot, "save", archive, "--data-dir", data, expected=4)
         if archive.exists():
             raise RuntimeError("refused live save left an archive")
+        if previous is None:
+            online_archive = root / "online.rksnap"
+            online_info = json.loads(
+                invoke(*snapshot, "save", online_archive, "--kubeconfig", config, "-o", "json")
+            )
+            if not online_info.get("ok") or online_info["header"]["source"] != "live":
+                raise RuntimeError(f"unexpected online snapshot report: {online_info}")
+            invoke(*snapshot, "verify", online_archive)
+            print(json.dumps({
+                "gate": "online-snapshot",
+                "ok": True,
+                "head_rev": online_info["header"]["head_rev"],
+                "file_len": online_info["file_len"],
+            }))
     invoke(*snapshot, "save", archive, "--data-dir", data)
     invoke(*snapshot, "verify", archive)
     info = json.loads(invoke(*snapshot, "status", archive, "-o", "json"))

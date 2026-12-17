@@ -15,6 +15,7 @@
 
 #[cfg(feature = "console")]
 mod console;
+mod snapshot;
 
 use core::convert::Infallible;
 use core::pin::Pin;
@@ -76,6 +77,7 @@ enum ResBody {
     Full(Option<Bytes>),
     Stream(mpsc::Receiver<Bytes>),
     FallibleStream(rk_apiserver::list_stream::StreamBody),
+    FallibleChannel(mpsc::Receiver<Result<Bytes, std::io::Error>>),
     Proxied(ProxiedBody),
 }
 
@@ -93,6 +95,9 @@ impl Body for ResBody {
             Self::FallibleStream(rx) => rx
                 .poll_recv(cx)
                 .map(|o| o.map(|r| r.map(Frame::data).map_err(BodyError::from))),
+            Self::FallibleChannel(rx) => rx
+                .poll_recv(cx)
+                .map(|o| o.map(|r| r.map(Frame::data).map_err(BodyError::from))),
             Self::Proxied(b) => Pin::new(b).poll_frame(cx),
         }
     }
@@ -100,7 +105,7 @@ impl Body for ResBody {
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Full(b) => b.is_none(),
-            Self::Stream(_) | Self::FallibleStream(_) => false,
+            Self::Stream(_) | Self::FallibleStream(_) | Self::FallibleChannel(_) => false,
             Self::Proxied(b) => b.is_end_stream(),
         }
     }
@@ -109,7 +114,9 @@ impl Body for ResBody {
         match self {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
-            Self::Stream(_) | Self::FallibleStream(_) => SizeHint::default(),
+            Self::Stream(_) | Self::FallibleStream(_) | Self::FallibleChannel(_) => {
+                SizeHint::default()
+            }
             Self::Proxied(b) => b.size_hint(),
         }
     }
@@ -148,6 +155,8 @@ struct Shared<S: KvStore> {
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
     ha_store: Option<Arc<HaRaftStore>>,
+    single_store: Option<rk_raft_store::RaftStore>,
+    snapshot_slots: Arc<Semaphore>,
     /// `Some` on an HA voter's API listener: the follower RBAC freshness barrier of
     /// mutating requests ([`RbacFreshness`]).
     rbac_fresh: Option<Arc<RbacFreshness>>,
@@ -408,6 +417,7 @@ where
     pipeline.bind_self();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(None);
+    let single_store = pipeline.store().raft_store().cloned();
     let shared = Arc::new(Shared {
         storage_snapshot: S::mvcc_snapshot,
         metrics_snapshot,
@@ -418,6 +428,8 @@ where
         rbac_authoritative,
         rbac_syncer_healthy,
         ha_store,
+        single_store,
+        snapshot_slots: Arc::new(Semaphore::new(snapshot::MAX_CONCURRENT_SNAPSHOTS)),
         rbac_fresh,
         startup_status,
         admission_syncer_healthy,
@@ -727,7 +739,10 @@ fn strip_head_body(
     // ever emit body bytes on the wire for a `head`-classified request.
     let (len, dropped_stream) = match core::mem::replace(resp.body_mut(), ResBody::Full(None)) {
         ResBody::Full(body) => (body.map(|b| b.len()), false),
-        ResBody::Stream(_) | ResBody::FallibleStream(_) | ResBody::Proxied(_) => (None, true),
+        ResBody::Stream(_)
+        | ResBody::FallibleStream(_)
+        | ResBody::FallibleChannel(_)
+        | ResBody::Proxied(_) => (None, true),
     };
     if dropped_stream {
         resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
@@ -1800,6 +1815,27 @@ where
                 reason,
             };
         }
+    }
+    if decoded_path == "/raft/snapshot" && shared.kind != ListenerKind::Metrics {
+        let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+        let (response, status_code, reason) = Box::pin(snapshot::handle_raft_snapshot(
+            shared.ha_store.as_ref(),
+            shared.single_store.as_ref(),
+            &shared.snapshot_slots,
+            shared.pipeline.is_shutting_down(),
+            &*shared.authz,
+            &identity,
+            method,
+            parts.uri.query(),
+            accept.as_ref(),
+        ))
+        .await;
+        return HandleOutcome {
+            response,
+            identity: Some(identity),
+            status_code,
+            reason,
+        };
     }
     if shared.kind == ListenerKind::Metrics && !is_health_path(decoded_path) {
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
@@ -3860,6 +3896,8 @@ mod tests {
             rbac_authoritative: Arc::new(AtomicBool::new(true)),
             rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
             ha_store: None,
+            single_store: None,
+            snapshot_slots: Arc::new(Semaphore::new(snapshot::MAX_CONCURRENT_SNAPSHOTS)),
             rbac_fresh,
             startup_status: None,
             admission_syncer_healthy,
@@ -4725,6 +4763,8 @@ mod tests {
             rbac_authoritative: Arc::new(AtomicBool::new(true)),
             rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
             ha_store: Some(Arc::clone(&ha)),
+            single_store: None,
+            snapshot_slots: Arc::new(Semaphore::new(snapshot::MAX_CONCURRENT_SNAPSHOTS)),
             rbac_fresh: Some(fresh),
             startup_status: None,
             admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
@@ -4966,6 +5006,8 @@ mod tests {
                 rbac_authoritative: Arc::new(AtomicBool::new(true)),
                 rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
                 ha_store: None,
+                single_store: None,
+                snapshot_slots: Arc::new(Semaphore::new(snapshot::MAX_CONCURRENT_SNAPSHOTS)),
                 rbac_fresh: None,
                 startup_status: None,
                 admission_syncer_healthy: Arc::new(AtomicBool::new(true)),

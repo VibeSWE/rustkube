@@ -45,9 +45,27 @@ Use a fresh destination and isolate the recovery environment from the live clust
 
 `verify` checks the archive structure and checksums. It cannot prove that your keys decrypt stored values or that applications can read their volumes. Include a restore and application read in each recovery drill.
 
-## HA cold backup and reseeding
+## Online backup (single-node and HA)
 
-Plan a full outage. Once clients have finished the writes you need to preserve, capture a minimum acceptable revision while the API is still serving. RustKube returns its store revision on a fresh list. Use the raw response so `kubectl` preserves the list metadata. A Raft log index is a different value.
+No outage is required to take a consistent snapshot of a running single-node or HA cluster. Run `ctl snapshot save` against the authenticated API listener with an admin kubeconfig (`POST /raft/snapshot`, RBAC verb `create` on `/raft/snapshot`):
+
+```sh
+set -eu
+umask 077
+rustkube ctl snapshot save /backup/rk-$(date -u +%Y%m%dT%H%M%SZ).rksnap \
+  --kubeconfig /etc/rustkube/admin.kubeconfig
+```
+
+In HA mode, the server runs a linearizable Raft `ReadIndex` barrier by default and captures an atomic point-in-time MVCC snapshot in memory (including active TTLs, compaction floor, Raft term/index, and membership) without writing to `CheckpointStore` or touching local disk. The client streams the `RKSNAP` archive into a staged `0600` temp file, verifies every CRC32C, key order, the SHA-256 trailer, and EOF, calls `fsync`, and only then atomically publishes the destination path. A dropped connection or corrupt stream leaves the destination untouched.
+
+- **Offload the leader:** pass `--endpoint https://FOLLOWER:6443` alongside `--kubeconfig`. Followers forward `ReadIndex` to the leader, so the snapshot stays strictly linearizable while encoding CPU and network egress stay off the leader.
+- **Fence a revision:** pass `--fence-rev R` to reject the snapshot (`409` / exit `4`) unless `head_rev >= R` (checked both before streaming and during verification).
+- **Quorum-loss rescue:** when fewer than a majority of voters can reach each other, linearizable capture fails with `503`. An unimpersonated `system:masters` caller can pass `--consistency serializable` against a surviving voter to back up its local applied state.
+- **Encryption at rest:** `k8s:enc:` envelopes are copied verbatim without consulting KMS or AEAD keys. Protect the archive as sensitive cluster data.
+
+## HA cold backup and reseeding (disaster recovery)
+
+Use cold backup only when the HA voters cannot be started or have lost quorum and you need offline proof of the committed state across stopped disks. Plan a full outage. Once clients have finished the writes you need to preserve, capture a minimum acceptable revision while the API is still serving. RustKube returns its store revision on a fresh list. Use the raw response so `kubectl` preserves the list metadata. A Raft log index is a different value.
 
 ```sh
 minimum_revision=$(kubectl get --raw='/api/v1/configmaps?limit=1' | \

@@ -67,6 +67,6 @@ pub use crate::ha::observe::{
 };
 pub use crate::ha::replica::{HaConfig, Replica, Request, Response, SeedFence, TRANSFER_TO_BEST};
 pub use crate::ha::store::{
-    HaFuture, HaRaftStore, HaReadFuture, HaStatus, HaStoreConfig, ReadConsistency,
+    HaCapture, HaFuture, HaRaftStore, HaReadFuture, HaStatus, HaStoreConfig, ReadConsistency,
 };
 pub use crate::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig};

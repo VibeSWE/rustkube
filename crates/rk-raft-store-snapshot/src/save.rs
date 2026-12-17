@@ -319,6 +319,71 @@ fn write_entries(
     Ok((header, fin))
 }
 
+/// Streams an archive of `capture` (applied MVCC snapshot plus its live TTL map) to
+/// `out` without creating local files or touching `CheckpointStore`.
+///
+/// The caller supplies `meta` (typically `SourceKind::Live` with the capture's exact
+/// `head_rev`, `compacted_rev`, `term`, and `applied_index`) and `identity`.
+pub fn write_mvcc_snapshot(
+    out: &mut dyn Write,
+    capture: &StoreCapture,
+    meta: &CaptureMeta,
+    identity: &SourceIdentity,
+    created_unix_secs: u64,
+) -> Result<(SnapshotHeader, Finished)> {
+    let ttl_src = capture
+        .ttls
+        .as_deref()
+        .map_or(TtlSource::None, TtlSource::Map);
+    write_entries(
+        out,
+        &Entries::Snap(&capture.snapshot),
+        ttl_src,
+        meta,
+        identity,
+        created_unix_secs,
+    )
+}
+
+/// Streams a raw `RKSNAP` byte stream (e.g. from `POST /raft/snapshot`) into a staged
+/// temp file next to `path`, verifies the full archive (header CRC, every record CRC,
+/// key order, SHA-256 trailer, EOF) and optional minimum `fence_rev`, `fsync`s it, and
+/// only then atomically publishes `path`.
+///
+/// On any write, truncation, corruption, or fence error the temp file is removed and
+/// `path` is untouched.
+pub fn save_verified_stream(
+    path: &Path,
+    overwrite: bool,
+    fence_rev: Option<Revision>,
+    fill: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
+) -> Result<SaveReport> {
+    let out = OutputFile::open(path, overwrite)?;
+    let rep = out.write_verified(fill, &mut |r| {
+        let verified = crate::format::verify_reader(r)?;
+        if let Some(min_rev) = fence_rev {
+            if verified.header.head_rev < min_rev {
+                return Err(err(
+                    ErrorKind::Refused,
+                    format!(
+                        "snapshot head revision {} is below the fence revision {}: \
+                         nothing written",
+                        verified.header.head_rev.get(),
+                        min_rev.get()
+                    ),
+                ));
+            }
+        }
+        Ok(verified)
+    })?;
+    Ok(SaveReport {
+        path: path.to_path_buf(),
+        header: rep.header,
+        sha256: rep.sha256,
+        file_len: rep.file_len,
+    })
+}
+
 /// Streams an archive of `entries` (ascending keys) to `out` (no file handling).
 pub fn write_archive(
     out: &mut dyn Write,

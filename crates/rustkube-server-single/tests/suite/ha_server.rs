@@ -2994,3 +2994,244 @@ async fn f320_r6_ha_voters_warn_on_refused_crds_and_failed_events() {
     }
     Box::pin(h1.shutdown()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_online_snapshot_from_follower_kms_rbac_and_quorum_loss() {
+    use rk_client_api::RequestContext;
+    use rk_client_remote::RemoteClient;
+    use rk_raft_store_snapshot::{SourceKind, load_verified, save_verified_stream};
+    use rk_store_api::Revision;
+
+    let mut cluster = HaCluster::start();
+    // Wait until node 1 writes admin.kubeconfig, then wait for all 3 voters ready.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cluster.data_dirs[&1].join("admin.kubeconfig").exists() {
+        assert!(Instant::now() < deadline, "admin.kubeconfig not created");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let kc = cluster.load_admin_kubeconfig(1);
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let leader = wait_ha_ready(&cluster, &kc, |_| async {}).await;
+    let follower = [1u64, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    let leader_addr = cluster.api_addrs[&leader];
+    let follower_addr = cluster.api_addrs[&follower];
+
+    // Create a ConfigMap and an encrypted Secret through the leader.
+    let sentinel_plain = "SUPER-SECRET-ONLINE-SNAP-VALUE-9941";
+    let sentinel_b64 = base64_encode(sentinel_plain.as_bytes());
+    let cm_body = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "online-snap-cm" },
+        "data": { "k": "hello-world" }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        leader_addr,
+        "POST",
+        "/api/v1/namespaces/default/configmaps",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&cm_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create cm: {body}");
+
+    let sec_body = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "online-snap-sec" },
+        "data": { "token": sentinel_b64 }
+    }))
+    .unwrap();
+    let (code, _, body) = https_call(
+        leader_addr,
+        "POST",
+        "/api/v1/namespaces/default/secrets",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&sec_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create secret: {body}");
+    let sec_json: Value = serde_json::from_str(&body).unwrap();
+    let sec_rev: u64 = sec_json["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 1. GET /raft/snapshot -> 405 with Allow: POST.
+    let (code, hdrs, body) = https_call(
+        follower_addr,
+        "GET",
+        "/raft/snapshot",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 405, "GET must be 405: {body}");
+    assert_eq!(hdrs.get("allow").and_then(|v| v.to_str().ok()), Some("POST"));
+
+    // 2. Invalid consistency -> 400.
+    let (code, _, body) = https_call(
+        follower_addr,
+        "POST",
+        "/raft/snapshot?consistency=bogus",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 400, "bogus consistency: {body}");
+
+    // 3. minRevision above head -> 409 Conflict.
+    let (code, _, body) = https_call(
+        follower_addr,
+        "POST",
+        &format!("/raft/snapshot?minRevision={}", sec_rev + 10_000_000),
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 409, "minRevision too high (body len {}): {:?}", body.len(), body.get(..120));
+
+    // 4. Unprivileged impersonated user -> 403 Forbidden.
+    let (code, _, body) = https_call_with(
+        follower_addr,
+        "POST",
+        "/raft/snapshot",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+        &[("Impersonate-User", "system:serviceaccount:default:default")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "unprivileged user must be 403: {body}");
+
+    // 5. Pull a linearizable snapshot from the FOLLOWER via RemoteClient::post_path_stream.
+    let follower_kc = cluster.data_dirs[&follower].join("admin.kubeconfig");
+    let client = RemoteClient::from_kubeconfig_file(&follower_kc).unwrap();
+    let mut ctx = RequestContext::default();
+    ctx.timeout = Some(Duration::from_secs(30));
+    let mut stream = client
+        .post_path_stream(
+            &ctx,
+            "/raft/snapshot",
+            &[("minRevision", &sec_rev.to_string())],
+            Some("application/octet-stream"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.header("x-rustkube-snapshot-consistency"),
+        Some("linearizable")
+    );
+    assert_eq!(stream.header("cache-control"), Some("no-store"));
+
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next_chunk().await.unwrap() {
+        chunks.push(chunk);
+    }
+    let out_path = cluster.root.path().join("follower-live.rksnap");
+    let rep = save_verified_stream(&out_path, false, Some(Revision(sec_rev)), &mut |w| {
+        for c in &chunks {
+            w.write_all(c).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rep.header.source, SourceKind::Live);
+    assert!(rep.header.head_rev.get() >= sec_rev);
+    assert!(rep.header.source_term >= 1);
+    assert!(rep.header.source_applied_index >= 1);
+    assert_eq!(rep.header.identity.node_id, follower.to_string());
+    assert_eq!(rep.header.identity.voters, vec!["1", "2", "3"]);
+
+    // Verify encrypted Secret is opaque in the raw archive (no plaintext leak!).
+    let raw_bytes = std::fs::read(&out_path).unwrap();
+    assert!(
+        !raw_bytes
+            .windows(sentinel_plain.len())
+            .any(|w| w == sentinel_plain.as_bytes()),
+        "plaintext secret leaked into snapshot archive!"
+    );
+    let loaded = load_verified(&out_path).unwrap();
+    assert!(
+        loaded
+            .entries
+            .iter()
+            .any(|e| e.key.ends_with(b"/configmaps/default/online-snap-cm")),
+        "ConfigMap missing from follower snapshot"
+    );
+    let sec_entry = loaded
+        .entries
+        .iter()
+        .find(|e| e.key.ends_with(b"/secrets/default/online-snap-sec"))
+        .expect("Secret missing from follower snapshot");
+    assert!(
+        sec_entry.value.starts_with(b"k8s:enc:"),
+        "Secret in snapshot is not encrypted envelope!"
+    );
+
+    // 6. Kill the other two voters so `follower` loses quorum.
+    for id in [1u64, 2, 3] {
+        if id != follower {
+            cluster.kill_node(id);
+        }
+    }
+    // Serializable break-glass rescue as unimpersonated system:masters succeeds.
+    let mut s_stream = client
+        .post_path_stream(
+            &ctx,
+            "/raft/snapshot",
+            &[("consistency", "serializable")],
+            Some("application/octet-stream"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s_stream.header("x-rustkube-snapshot-consistency"),
+        Some("serializable")
+    );
+    let mut s_bytes = Vec::new();
+    while let Some(c) = s_stream.next_chunk().await.unwrap() {
+        s_bytes.extend_from_slice(&c);
+    }
+    let s_path = cluster.root.path().join("quorum-loss-rescue.rksnap");
+    save_verified_stream(&s_path, false, Some(Revision(sec_rev)), &mut |w| {
+        w.write_all(&s_bytes).unwrap();
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}

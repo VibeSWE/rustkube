@@ -1339,6 +1339,12 @@ where
         None
     }
 
+    /// Underlying raw [`RaftStore`] when running in single-node mode (including behind
+    /// at-rest encryption, so `k8s:enc:` envelopes remain opaque).
+    fn raft_store(&self) -> Option<&RaftStore> {
+        None
+    }
+
     /// `true` once the backing store has shut down, been fenced, or been poisoned.
     fn is_store_closed(&self) -> bool {
         false
@@ -1381,6 +1387,10 @@ impl ControlPlaneStore for RaftStore {
 
     fn is_fenced(&self) -> bool {
         Self::is_fenced(self)
+    }
+
+    fn raft_store(&self) -> Option<&RaftStore> {
+        Some(self)
     }
 }
 
@@ -2013,6 +2023,14 @@ impl ControlPlaneStore for ServerStore {
 
     fn ha_store(&self) -> Option<&Arc<HaRaftStore>> {
         self.raw_ha()
+    }
+
+    fn raft_store(&self) -> Option<&RaftStore> {
+        match self {
+            Self::Single(s) => Some(s),
+            Self::SingleEncrypted(e) => Some(e.inner()),
+            Self::Ha(_) | Self::HaEncrypted(_) => None,
+        }
     }
 
     fn is_store_closed(&self) -> bool {

@@ -211,6 +211,10 @@ fn listener<S: rk_store_api::KvStore>(
         rbac_authoritative: Arc::new(AtomicBool::new(true)),
         rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
         ha_store: None,
+        single_store: None,
+        snapshot_slots: Arc::new(tokio::sync::Semaphore::new(
+            super::snapshot::MAX_CONCURRENT_SNAPSHOTS,
+        )),
         rbac_fresh: None,
         startup_status: None,
         admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
