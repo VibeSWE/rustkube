@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use kctl_client::{CreateOptions, Gvr, ListOptions, PatchType, UpdateOptions};
+use kctl_client::{CreateOptions, Gvr, ListOptions, UpdateOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
@@ -15,7 +15,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, doc_kind, doc_namespace, field, get_json, j_doc, node_j,
-    patch_object, path_bool, path_str, usage_error, write_line, write_table, write_text,
+    path_bool, path_str, usage_error, write_line, write_table, write_text,
 };
 
 /// Arguments for `auth can-i`.
@@ -631,20 +631,26 @@ pub async fn run_certificate(
             ),
             ("lastUpdateTime", J::s(crate::util::now_rfc3339())),
         ]));
-        let patch = j_doc(&J::obj(vec![(
-            "status",
-            J::obj(vec![("conditions", J::arr(conditions))]),
-        )]))?;
-        patch_object(
-            client,
-            &gvr,
-            None,
-            csr_name,
-            &patch,
-            PatchType::Merge,
-            args.dry_run.api_value(),
-        )
-        .await?;
+        let mut updated = node_j(&live, live.root());
+        let mut status = field_j(&updated, "status")
+            .cloned()
+            .unwrap_or_else(|| J::obj(vec![]));
+        set_field(&mut status, "conditions", J::arr(conditions));
+        set_field(&mut updated, "status", status);
+        if args.dry_run != DryRunMode::Client {
+            let updated_doc = j_doc(&updated)?;
+            let updated_csr_bytes = doc_json_bytes(&updated_doc)?;
+            let options = UpdateOptions {
+                subresource: Some("approval".to_owned()),
+                dry_run: args.dry_run.api_value().map(str::to_owned),
+                accept: Some(MIME_JSON.to_owned()),
+                field_manager: Some("kubectl-certificate".to_owned()),
+                ..UpdateOptions::default()
+            };
+            client
+                .update(&gvr, None, csr_name, &updated_csr_bytes, &options)
+                .await?;
+        }
         write_line(
             out,
             &format!(

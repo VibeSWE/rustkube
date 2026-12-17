@@ -13,7 +13,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, doc_namespace, field_str, get_json, j_doc, node_j,
-    object_namespace, patch_object, path_node, path_str, render_doc_output, singular,
+    object_namespace, patch_object_with_options, path_node, path_str, render_doc_output, singular,
     stamp_last_applied, usage_error, write_line,
 };
 
@@ -602,7 +602,7 @@ async fn run_set_one(
         }
     };
     if args.dry_run != DryRunMode::Client {
-        patch_object(
+        patch_object_with_options(
             client,
             &gvr,
             namespace,
@@ -610,6 +610,8 @@ async fn run_set_one(
             &patch,
             patch_type,
             args.dry_run.api_value(),
+            None,
+            Some("kubectl-set"),
         )
         .await?;
     }

@@ -11,7 +11,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, doc_name, doc_namespace, field, field_str, get_json, j_doc,
-    patch_object, path_str, render_doc_output, usage_error, write_line,
+    patch_object, patch_object_with_options, path_str, render_doc_output, usage_error, write_line,
 };
 
 /// Arguments for `cordon`.
@@ -37,7 +37,7 @@ pub struct UncordonArgs {
 pub struct TaintArgs {
     /// Node name.
     pub node: String,
-    /// Taint specifications (`key[=value]:Effect` or `key[=value]:Effect-`).
+    /// Taint specifications (`key[=value]:Effect`, `key[=value]:Effect-`, or `key-`).
     pub taints: Vec<String>,
     /// Overwrite existing taints with a different value.
     pub overwrite: bool,
@@ -140,7 +140,7 @@ pub async fn run_uncordon(
 struct TaintSpec {
     key: String,
     value: Option<String>,
-    effect: String,
+    effect: Option<String>,
     remove: bool,
 }
 
@@ -153,17 +153,23 @@ fn parse_taint(raw: &str) -> Result<TaintSpec, CmdError> {
         Some(rest) => (rest, true),
         None => (trimmed, false),
     };
-    let Some((left, effect)) = body.split_once(':') else {
-        return Err(usage_error(format!(
-            "invalid taint `{raw}`: expected key[=value]:Effect"
-        )));
+    let (left, effect) = match body.split_once(':') {
+        Some((left, effect)) => {
+            let effect = effect.trim();
+            if !matches!(effect, "NoSchedule" | "PreferNoSchedule" | "NoExecute") {
+                return Err(usage_error(format!(
+                    "invalid taint effect `{effect}`; expected NoSchedule, PreferNoSchedule, or NoExecute"
+                )));
+            }
+            (left, Some(effect.to_owned()))
+        }
+        None if remove => (body, None),
+        None => {
+            return Err(usage_error(format!(
+                "invalid taint `{raw}`: expected key[=value]:Effect or key-"
+            )));
+        }
     };
-    let effect = effect.trim();
-    if !matches!(effect, "NoSchedule" | "PreferNoSchedule" | "NoExecute") {
-        return Err(usage_error(format!(
-            "invalid taint effect `{effect}`; expected NoSchedule, PreferNoSchedule, or NoExecute"
-        )));
-    }
     let (key, value) = match left.split_once('=') {
         Some((key, value)) => (key.trim(), Some(value.trim().to_owned())),
         None => (left.trim(), None),
@@ -176,7 +182,7 @@ fn parse_taint(raw: &str) -> Result<TaintSpec, CmdError> {
     Ok(TaintSpec {
         key: key.to_owned(),
         value,
-        effect: effect.to_owned(),
+        effect,
         remove,
     })
 }
@@ -253,22 +259,36 @@ pub async fn run_taint(
         if spec.remove {
             let before = entries.len();
             entries.retain(|entry| {
+                let effect_matches = match spec.effect.as_deref() {
+                    Some(effect) => entry.effect == effect,
+                    None => true,
+                };
                 !(entry.key == spec.key
-                    && entry.effect == spec.effect
+                    && effect_matches
                     && (spec.value.is_none() || entry.value == spec.value))
             });
             if entries.len() == before {
+                let target = match spec.effect.as_deref() {
+                    Some(effect) => format!("{}:{}", spec.key, effect),
+                    None => spec.key.clone(),
+                };
                 return Err(usage_error(format!(
-                    "taint {}:{} not found on node {}",
-                    spec.key, spec.effect, args.node
+                    "taint {target} not found on node {}",
+                    args.node
                 )));
             }
             continue;
         }
+        let Some(effect) = spec.effect.as_deref() else {
+            return Err(usage_error(format!(
+                "invalid taint `{}`: expected key[=value]:Effect",
+                spec.key
+            )));
+        };
         any_added = true;
         let existing = entries
             .iter_mut()
-            .find(|entry| entry.key == spec.key && entry.effect == spec.effect);
+            .find(|entry| entry.key == spec.key && entry.effect == effect);
         match existing {
             Some(entry) => {
                 if entry.value == spec.value {
@@ -277,7 +297,7 @@ pub async fn run_taint(
                 if !args.overwrite {
                     return Err(usage_error(format!(
                         "node {} already has a taint with key {} and effect {}; use --overwrite to replace it",
-                        args.node, spec.key, spec.effect
+                        args.node, spec.key, effect
                     )));
                 }
                 entry.value.clone_from(&spec.value);
@@ -285,7 +305,7 @@ pub async fn run_taint(
             None => entries.push(TaintEntry {
                 key: spec.key.clone(),
                 value: spec.value.clone(),
-                effect: spec.effect.clone(),
+                effect: effect.to_owned(),
             }),
         }
     }
@@ -302,7 +322,7 @@ pub async fn run_taint(
             }
         }
     } else {
-        let response = patch_object(
+        let response = patch_object_with_options(
             client,
             &node_resource.gvr(),
             None,
@@ -310,6 +330,8 @@ pub async fn run_taint(
             &patch,
             PatchType::Merge,
             args.dry_run.api_value(),
+            None,
+            Some("kubectl-taint"),
         )
         .await?;
         if args.output.is_some() {

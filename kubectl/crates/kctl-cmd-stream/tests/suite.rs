@@ -297,6 +297,12 @@ async fn handle_request(
     }
     if method == http::Method::GET && segments.len() == 6 && segments.get(4) == Some(&"pods") {
         let pod = segments[5];
+        if pod == "test-pod" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"test-pod\",\"namespace\":\"default\"},\"spec\":{\"containers\":[{\"name\":\"kubernetes-pause\",\"image\":\"registry.k8s.io/pause:3.9\"}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
         if pod == "copy-src" {
             return json_response(
                 200,
@@ -1189,6 +1195,118 @@ async fn exec_stdin_stdout_stderr_and_exit_code() {
     assert_eq!(code, 42);
     assert_eq!(exit_stdout.text(), "before-exit");
     assert!(exit_stderr.text().contains("bad-news"));
+}
+
+#[tokio::test]
+async fn exec_file_multiple_objects_returns_error() {
+    let (_server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let manifest = temp_path("exec-multi.yaml");
+    fs::write(
+        &manifest,
+        b"apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-a\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-b\n",
+    )
+    .expect("write manifest");
+    let args = ExecArgs {
+        filename: Some(manifest.clone()),
+        command: vec!["date".to_owned()],
+        stdout: true,
+        stderr: true,
+        ..ExecArgs::default()
+    };
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let error = run_exec(
+        &ctx,
+        &args,
+        MemoryReader::new(Vec::new()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .expect_err("multiple objects must be rejected");
+    assert!(
+        error
+            .detail()
+            .contains("cannot exec into multiple objects at a time"),
+        "unexpected error: {}",
+        error.detail()
+    );
+    drop(fs::remove_file(&manifest));
+}
+
+#[tokio::test]
+async fn exec_file_single_pod_uses_manifest_target() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let manifest = temp_path("exec-single.yaml");
+    fs::write(
+        &manifest,
+        b"apiVersion: v1\nkind: Pod\nmetadata:\n  name: echo\n  namespace: default\n",
+    )
+    .expect("write manifest");
+    let args = ExecArgs {
+        filename: Some(manifest.clone()),
+        container: Some("app".to_owned()),
+        command: vec!["sh".to_owned(), "-c".to_owned(), "cat".to_owned()],
+        stdin: true,
+        stdout: true,
+        stderr: true,
+        ..ExecArgs::default()
+    };
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let code = run_exec(
+        &ctx,
+        &args,
+        MemoryReader::new(b"hello".to_vec()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .expect("exec from manifest");
+    assert_eq!(code, 0);
+    assert_eq!(stdout.text(), "hello");
+    assert!(
+        server
+            .state()
+            .requests
+            .iter()
+            .any(|(_, target)| target.contains("/pods/echo/exec"))
+    );
+    drop(fs::remove_file(&manifest));
+}
+
+#[tokio::test]
+async fn exec_invalid_container_returns_error() {
+    let (_server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = ExecArgs {
+        pod: "test-pod".to_owned(),
+        container: Some("nonexistent".to_owned()),
+        command: vec!["date".to_owned()],
+        stdout: true,
+        stderr: true,
+        ..ExecArgs::default()
+    };
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let error = run_exec(
+        &ctx,
+        &args,
+        MemoryReader::new(Vec::new()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .expect_err("invalid container must be rejected");
+    assert!(
+        error.detail().contains(
+            "container nonexistent is not valid for pod test-pod out of: kubernetes-pause"
+        ),
+        "unexpected error: {}",
+        error.detail()
+    );
 }
 
 #[tokio::test]
@@ -2723,6 +2841,62 @@ async fn exec_websocket_rejected_falls_back_to_spdy() {
             .any(|(stream_id, delta)| *stream_id == 7 && *delta == 8),
         "expected WINDOW_UPDATE for stderr stream"
     );
+}
+
+#[tokio::test]
+async fn proxy_www_directory_listing_and_index() {
+    let (_server, url) = MockServer::start().await;
+    let ctx = Arc::new(test_context_with_token(&url, "test-token"));
+    let www_base = temp_path("proxy-www-dir");
+    let www_root = www_base.join("public");
+    fs::create_dir_all(&www_root).expect("create www dir");
+    fs::write(www_root.join("b.txt"), b"b").expect("write b");
+    fs::write(www_root.join("a&<x>.txt"), b"a").expect("write a");
+    let args = ProxyArgs {
+        address: "127.0.0.1".to_owned(),
+        port: 0,
+        api_prefix: Some("/".to_owned()),
+        www: Some(www_root.clone()),
+        www_prefix: Some("/static/".to_owned()),
+        disable_filter: false,
+    };
+    let writer = SharedWriter::new();
+    let mut task_writer = writer.clone();
+    let task_ctx = Arc::clone(&ctx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_proxy(&task_ctx, &args, &mut task_writer, Some(shutdown_rx)).await
+    });
+    let output = wait_for_output(&writer, "Starting to serve on ").await;
+    let port = parse_port_after(&output, "Starting to serve on 127.0.0.1:");
+
+    let listing = raw_proxy_request(port, "/static/").await;
+    assert!(listing.starts_with("HTTP/1.1 200"), "response: {listing}");
+    assert!(
+        listing.contains("text/html; charset=utf-8"),
+        "response: {listing}"
+    );
+    assert!(listing.contains("<pre>"), "response: {listing}");
+    let a_pos = listing.find("a&amp;&lt;x&gt;.txt").expect("escaped entry");
+    let b_pos = listing.find("b.txt").expect("b entry");
+    assert!(a_pos < b_pos, "entries must be sorted: {listing}");
+
+    fs::write(www_root.join("index.html"), b"<h1>index page</h1>").expect("write index");
+    let index = raw_proxy_request(port, "/static/").await;
+    assert!(index.starts_with("HTTP/1.1 200"), "response: {index}");
+    assert!(index.contains("<h1>index page</h1>"), "response: {index}");
+    assert!(
+        index.contains("text/html; charset=utf-8"),
+        "response: {index}"
+    );
+
+    shutdown_tx.send(()).expect("proxy shutdown send");
+    let _addr = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy shutdown timeout")
+        .expect("proxy task join")
+        .expect("proxy result");
+    drop(fs::remove_dir_all(&www_base));
 }
 
 #[tokio::test]

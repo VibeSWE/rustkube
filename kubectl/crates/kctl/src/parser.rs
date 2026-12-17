@@ -1014,6 +1014,10 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             args.load_restrictor = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--show-managed-fields") {
+            args.show_managed_fields = take_bool(&mut idx, inline, "--show-managed-fields")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `get`")));
         }
@@ -3796,18 +3800,35 @@ fn parse_exec(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
             args.pod_running_timeout_secs = parse_request_timeout(value)?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `exec`")));
         }
         positionals.push(arg);
         idx += 1;
     }
-    let Some(&pod) = positionals.first() else {
-        return Err(err_cold(2, "exec requires a pod name and a command"));
-    };
-    pod.clone_into(&mut args.pod);
-    for &extra in positionals.iter().skip(1) {
-        command_args.push(extra.to_owned());
+    if args.filename.is_some() {
+        for &extra in &positionals {
+            command_args.push(extra.to_owned());
+        }
+    } else {
+        let Some(&pod) = positionals.first() else {
+            return Err(err_cold(2, "exec requires a pod name and a command"));
+        };
+        pod.clone_into(&mut args.pod);
+        for &extra in positionals.iter().skip(1) {
+            command_args.push(extra.to_owned());
+        }
     }
     args.command = command_args;
     if args.command.is_empty() {

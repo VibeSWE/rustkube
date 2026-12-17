@@ -1953,7 +1953,7 @@ async fn top_nodes_pods_and_events() {
 
 #[tokio::test]
 async fn auth_can_i_whoami_certificate_and_cluster_info() {
-    let (_server, mock, ctx) = harness().await;
+    let (server, mock, ctx) = harness().await;
     let mut out = Vec::new();
     run_auth_can_i(
         &ctx,
@@ -2082,6 +2082,7 @@ async fn auth_can_i_whoami_certificate_and_cluster_info() {
         None,
         r#"{"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"name":"csr-1"},"status":{"conditions":[]}}"#,
     );
+    let before = server.requests().len();
     let mut out = Vec::new();
     run_certificate(
         &ctx,
@@ -2097,6 +2098,42 @@ async fn auth_can_i_whoami_certificate_and_cluster_info() {
     .await
     .expect("certificate approve");
     assert!(String::from_utf8(out).unwrap().contains("approved"));
+    let requests = server.requests();
+    let approval_requests: Vec<&TestRequest> = requests[before..]
+        .iter()
+        .filter(|request| {
+            request.method == Method::PUT
+                && request
+                    .uri
+                    .contains("/certificatesigningrequests/csr-1/approval")
+        })
+        .collect();
+    assert_eq!(
+        approval_requests.len(),
+        1,
+        "expected PUT on approval subresource, got {:?}",
+        &requests[before..]
+    );
+    assert!(
+        approval_requests[0]
+            .uri
+            .contains("fieldManager=kubectl-certificate"),
+        "expected kubectl-certificate field manager, got {}",
+        approval_requests[0].uri
+    );
+    let approval_body = String::from_utf8_lossy(&approval_requests[0].body).into_owned();
+    assert!(
+        approval_body.contains("\"type\":\"Approved\""),
+        "{approval_body}"
+    );
+    assert!(
+        approval_body.contains("\"status\":\"True\""),
+        "{approval_body}"
+    );
+    assert!(
+        approval_body.contains("\"kind\":\"CertificateSigningRequest\""),
+        "approval PUT must carry the full CSR: {approval_body}"
+    );
     let csr = mock.stored_doc(
         "certificates.k8s.io",
         "certificatesigningrequests",
@@ -2107,6 +2144,50 @@ async fn auth_can_i_whoami_certificate_and_cluster_info() {
     let first = csr.array(conditions).unwrap()[0];
     assert_eq!(jstr_pod(&csr, first, "type"), Some("Approved"));
     assert_eq!(jstr_pod(&csr, first, "reason"), Some("KubectlApprove"));
+    assert_eq!(jstr_pod(&csr, first, "status"), Some("True"));
+
+    mock.seed(
+        "certificates.k8s.io",
+        "certificatesigningrequests",
+        None,
+        r#"{"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"name":"csr-dry"},"status":{"conditions":[]}}"#,
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_certificate(
+        &ctx,
+        &CertificateArgs {
+            decision: Some(CertificateDecision::Approve),
+            csr_name: "csr-dry".to_owned(),
+            reason: None,
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..CertificateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("certificate client dry run");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("certificatesigningrequest/csr-dry (dry run) approved"),
+        "{text}"
+    );
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PUT),
+        "client dry run must not PUT: {:?}",
+        &requests[before..]
+    );
+    let csr = mock.stored_doc(
+        "certificates.k8s.io",
+        "certificatesigningrequests",
+        None,
+        "csr-dry",
+    );
+    let conditions = jnode(&csr, &["status", "conditions"]).unwrap();
+    assert_eq!(csr.array(conditions).unwrap().len(), 0);
 
     mock.seed(
         "",
@@ -4040,6 +4121,276 @@ async fn taint_dry_run_client_template_output_without_patch() {
     );
     let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
     assert!(jnode(&node, &["spec", "taints"]).is_none());
+}
+
+#[tokio::test]
+async fn taint_key_effect_forms_and_field_manager() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"127.0.0.1"},"spec":{"unschedulable":false}}"#,
+    );
+    let before = server.requests().len();
+
+    // Add key:Effect without value.
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "127.0.0.1".to_owned(),
+            taints: vec!["dedicated:PreferNoSchedule".to_owned()],
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint add without value");
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    let taints = jnode(&node, &["spec", "taints"]).unwrap();
+    let items = node.array(taints).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(jstr_pod(&node, items[0], "key"), Some("dedicated"));
+    assert_eq!(
+        jstr_pod(&node, items[0], "effect"),
+        Some("PreferNoSchedule")
+    );
+    assert!(
+        node.get_field(items[0], "value").is_none(),
+        "taint without value must omit the value field"
+    );
+
+    // Add a second taint with a distinct effect and value.
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "127.0.0.1".to_owned(),
+            taints: vec!["dedicated=foo:NoSchedule".to_owned()],
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint add with value");
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    let taints = jnode(&node, &["spec", "taints"]).unwrap();
+    assert_eq!(node.array(taints).unwrap().len(), 2);
+
+    // Remove key:effect- only matching key and effect.
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "127.0.0.1".to_owned(),
+            taints: vec!["dedicated:PreferNoSchedule-".to_owned()],
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint remove key effect");
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    let taints = jnode(&node, &["spec", "taints"]).unwrap();
+    let items = node.array(taints).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(jstr_pod(&node, items[0], "key"), Some("dedicated"));
+    assert_eq!(jstr_pod(&node, items[0], "effect"), Some("NoSchedule"));
+    assert_eq!(jstr_pod(&node, items[0], "value"), Some("foo"));
+
+    // Re-add the second effect so key- removes multiple effects at once.
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "127.0.0.1".to_owned(),
+            taints: vec!["dedicated:PreferNoSchedule".to_owned()],
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint re-add without value");
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    let taints = jnode(&node, &["spec", "taints"]).unwrap();
+    assert_eq!(node.array(taints).unwrap().len(), 2);
+
+    // key- removes all taints with the key regardless of effect/value.
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "127.0.0.1".to_owned(),
+            taints: vec!["dedicated-".to_owned()],
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint remove key");
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    let taints = jnode(&node, &["spec", "taints"]).unwrap();
+    assert_eq!(node.array(taints).unwrap().len(), 0);
+
+    let requests = server.requests();
+    let patches: Vec<&TestRequest> = requests[before..]
+        .iter()
+        .filter(|request| request.method == Method::PATCH)
+        .collect();
+    assert_eq!(patches.len(), 5, "expected five node PATCH requests");
+    for patch in &patches {
+        assert!(
+            patch.uri.contains("fieldManager=kubectl-taint"),
+            "expected kubectl-taint field manager, got {}",
+            patch.uri
+        );
+    }
+}
+
+#[tokio::test]
+async fn cordon_uncordon_dry_run_modes() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"127.0.0.1"},"spec":{"unschedulable":false}}"#,
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_cordon(
+        &ctx,
+        &CordonArgs {
+            node: "127.0.0.1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+        },
+        &mut out,
+    )
+    .await
+    .expect("cordon client dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "node/127.0.0.1 cordoned (dry run)\n");
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "cordon client dry run must not PATCH"
+    );
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    assert_eq!(jbool(&node, &["spec", "unschedulable"]), Some(false));
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_cordon(
+        &ctx,
+        &CordonArgs {
+            node: "127.0.0.1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+        },
+        &mut out,
+    )
+    .await
+    .expect("cordon server dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "node/127.0.0.1 cordoned (server dry run)\n");
+    let requests = server.requests();
+    assert!(
+        requests[before..].iter().any(|request| {
+            request.method == Method::PATCH && request.uri.contains("dryRun=All")
+        }),
+        "cordon server dry run must PATCH with dryRun=All"
+    );
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    assert_eq!(jbool(&node, &["spec", "unschedulable"]), Some(false));
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_uncordon(
+        &ctx,
+        &UncordonArgs {
+            node: "127.0.0.1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+        },
+        &mut out,
+    )
+    .await
+    .expect("uncordon client dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "node/127.0.0.1 uncordoned (dry run)\n");
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "uncordon client dry run must not PATCH"
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_uncordon(
+        &ctx,
+        &UncordonArgs {
+            node: "127.0.0.1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+        },
+        &mut out,
+    )
+    .await
+    .expect("uncordon server dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "node/127.0.0.1 uncordoned (server dry run)\n");
+    let requests = server.requests();
+    assert!(
+        requests[before..].iter().any(|request| {
+            request.method == Method::PATCH && request.uri.contains("dryRun=All")
+        }),
+        "uncordon server dry run must PATCH with dryRun=All"
+    );
+}
+
+#[tokio::test]
+async fn set_patch_uses_kubectl_set_field_manager() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"set-fm","namespace":"default"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"set-fm"}},"template":{"metadata":{"labels":{"app":"set-fm"}},"spec":{"containers":[{"name":"web","image":"nginx:1.24"}]}}}}"#,
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Image {
+                updates: vec!["web=nginx:1.25".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "set-fm".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set image");
+    let requests = server.requests();
+    let patches: Vec<&TestRequest> = requests[before..]
+        .iter()
+        .filter(|request| request.method == Method::PATCH)
+        .collect();
+    assert_eq!(patches.len(), 1);
+    assert!(
+        patches[0].uri.contains("fieldManager=kubectl-set"),
+        "expected kubectl-set field manager, got {}",
+        patches[0].uri
+    );
+    let deployment = mock.stored_doc("apps", "deployments", Some("default"), "set-fm");
+    let containers = jnode(&deployment, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = deployment.array(containers).unwrap()[0];
+    assert_eq!(jstr_pod(&deployment, first, "image"), Some("nginx:1.25"));
 }
 
 #[tokio::test]

@@ -352,10 +352,17 @@ fn serve_static(root: &Path, raw_relative: &str, method: &Method) -> Response<Fu
     if !canonical.starts_with(root) {
         return plain_error(StatusCode::FORBIDDEN, "path escapes static root");
     }
+    if canonical.is_dir() {
+        return serve_static_directory(root, &canonical, method);
+    }
     if !canonical.is_file() {
         return plain_error(StatusCode::NOT_FOUND, "static file not found");
     }
-    let Ok(payload) = fs::read(&canonical) else {
+    serve_static_file(&canonical, method)
+}
+
+fn serve_static_file(path: &Path, method: &Method) -> Response<Full<Bytes>> {
+    let Ok(payload) = fs::read(path) else {
         return plain_error(StatusCode::NOT_FOUND, "static file not found");
     };
     let body = if method == Method::HEAD {
@@ -366,15 +373,60 @@ fn serve_static(root: &Path, raw_relative: &str, method: &Method) -> Response<Fu
     let mut response = Response::new(Full::new(body));
     response.headers_mut().insert(
         CONTENT_TYPE,
-        http::HeaderValue::from_static(content_type_for(&canonical)),
+        http::HeaderValue::from_static(content_type_for(path)),
     );
     response
 }
 
-fn decode_static_relative(raw: &str) -> Result<PathBuf, StatusCode> {
-    if raw.is_empty() {
-        return Err(StatusCode::NOT_FOUND);
+fn serve_static_directory(root: &Path, directory: &Path, method: &Method) -> Response<Full<Bytes>> {
+    let index_path = directory.join("index.html");
+    if let Ok(index_canonical) = index_path.canonicalize() {
+        if index_canonical.starts_with(root) && index_canonical.is_file() {
+            return serve_static_file(&index_canonical, method);
+        }
     }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return plain_error(StatusCode::NOT_FOUND, "static directory not found");
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    let mut html = String::from("<!doctype html>\n<html>\n<body>\n<pre>\n");
+    for name in &names {
+        html.push_str(&escape_html(name));
+        html.push('\n');
+    }
+    html.push_str("</pre>\n</body>\n</html>\n");
+    let body = if method == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from(html)
+    };
+    let mut response = Response::new(Full::new(body));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        http::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
+}
+
+fn escape_html(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            other => output.push(other),
+        }
+    }
+    output
+}
+
+fn decode_static_relative(raw: &str) -> Result<PathBuf, StatusCode> {
     if raw.contains('\0') || raw.contains('\\') {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -391,9 +443,6 @@ fn decode_static_relative(raw: &str) -> Result<PathBuf, StatusCode> {
             return Err(StatusCode::FORBIDDEN);
         }
         relative.push(segment);
-    }
-    if relative.as_os_str().is_empty() {
-        return Err(StatusCode::NOT_FOUND);
     }
     Ok(relative)
 }

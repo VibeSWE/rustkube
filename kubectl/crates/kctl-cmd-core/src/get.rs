@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use kctl_client::{GetOptions, Gvr, KubeClient, ListOptions, WatchEventType, WatchOptions};
 use kctl_discovery::ApiResource;
-use kctl_dyndoc::{DynDoc, ScratchBuf};
+use kctl_dyndoc::{DocBuilder, DynDoc, NodeId, ScratchBuf};
 use kctl_query::{JsonPath, QueryScratch};
 use kctl_table::{TableFormatOptions, TableScratch, format_table_doc};
 use kctl_wire::{MIME_JSON, Table};
@@ -57,6 +57,9 @@ pub struct GetArgs {
     pub raw: Option<String>,
     /// Skip objects that are not found instead of returning an error.
     pub ignore_not_found: bool,
+    /// Preserve server-returned `metadata.managedFields` when rendering objects
+    /// (`--show-managed-fields`).
+    pub show_managed_fields: bool,
 }
 
 struct ResourceRequest {
@@ -137,6 +140,214 @@ fn is_structured_output(format: &OutputFormat) -> bool {
             | OutputFormat::CustomColumns(_)
             | OutputFormat::CustomColumnsFile(_)
     )
+}
+
+const ITEM_METADATA_REWRITE_LIMIT: usize = 1000;
+
+fn output_renders_item_metadata(format: &OutputFormat) -> bool {
+    matches!(
+        format,
+        OutputFormat::Json
+            | OutputFormat::Yaml
+            | OutputFormat::JsonPath(_)
+            | OutputFormat::JsonPathAsJson(_)
+            | OutputFormat::GoTemplate(_)
+    )
+}
+
+fn item_metadata_rewrite_enabled(format: &OutputFormat, item_count: usize) -> bool {
+    match format {
+        OutputFormat::Json | OutputFormat::Yaml | OutputFormat::JsonPathAsJson(_) => true,
+        OutputFormat::JsonPath(expr) | OutputFormat::GoTemplate(expr) => {
+            item_count <= ITEM_METADATA_REWRITE_LIMIT
+                || expr.contains("apiVersion")
+                || expr.contains("kind")
+        }
+        _ => false,
+    }
+}
+
+fn item_has_nonempty_string_field(doc: &DynDoc, item: NodeId, key: &str) -> bool {
+    doc.get_field(item, key)
+        .and_then(|id| doc.as_str(id))
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn copy_item_with_metadata(
+    builder: &mut DocBuilder<'_>,
+    doc: &DynDoc,
+    item: NodeId,
+    api_version: &str,
+    kind: &str,
+) -> Result<NodeId, CmdError> {
+    let Some(entries) = doc.object(item) else {
+        return Ok(builder.copy_subtree(doc, item));
+    };
+    let missing_api_version = !item_has_nonempty_string_field(doc, item, "apiVersion");
+    let missing_kind = !item_has_nonempty_string_field(doc, item, "kind");
+    let mut pairs: Vec<(&str, NodeId)> = Vec::with_capacity(entries.len() + 2);
+    for entry in entries {
+        let key = doc.entry_key(entry);
+        let value = builder.copy_subtree(doc, entry.val);
+        pairs.push((key, value));
+    }
+    if missing_api_version {
+        let value = builder.push_str(api_version);
+        pairs.push(("apiVersion", value));
+    }
+    if missing_kind {
+        let value = builder.push_str(kind);
+        pairs.push(("kind", value));
+    }
+    builder.push_object(&pairs).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Decode,
+            format!("failed to rebuild list item: {error}"),
+        )
+    })
+}
+
+/// Copies a `*List` document, filling missing `apiVersion`/`kind` on each `items[i]`
+/// from the list envelope. Returns `None` when no rewrite is needed.
+fn normalize_list_doc<'a>(
+    doc: &'a DynDoc,
+    format: &OutputFormat,
+    fallback_api_version: Option<&'a str>,
+    fallback_kind: Option<&'a str>,
+) -> Result<Option<DynDoc>, CmdError> {
+    if !output_renders_item_metadata(format) {
+        return Ok(None);
+    }
+    let root = doc.root();
+    let root_kind = doc.get_field(root, "kind").and_then(|id| doc.as_str(id));
+    let root_api_version = doc
+        .get_field(root, "apiVersion")
+        .and_then(|id| doc.as_str(id))
+        .filter(|value| !value.is_empty());
+    let (api_version, kind) = match root_kind
+        .and_then(|value| value.strip_suffix("List"))
+        .filter(|value| !value.is_empty())
+    {
+        Some(item_kind) => {
+            let Some(api_version) = root_api_version else {
+                return Ok(None);
+            };
+            (api_version, item_kind)
+        }
+        None if root_kind == Some("List") => {
+            let (Some(api_version), Some(kind)) = (fallback_api_version, fallback_kind) else {
+                return Ok(None);
+            };
+            if api_version.is_empty() || kind.is_empty() {
+                return Ok(None);
+            }
+            (api_version, kind)
+        }
+        None => return Ok(None),
+    };
+    let Some(items_id) = doc.get_field(root, "items") else {
+        return Ok(None);
+    };
+    let Some(items) = doc.array(items_id) else {
+        return Ok(None);
+    };
+    let Some(&first_item) = items.first() else {
+        return Ok(None);
+    };
+    if item_has_nonempty_string_field(doc, first_item, "apiVersion")
+        && item_has_nonempty_string_field(doc, first_item, "kind")
+    {
+        return Ok(None);
+    }
+    if !item_metadata_rewrite_enabled(format, items.len()) {
+        return Ok(None);
+    }
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let root_entries = doc.object(root).unwrap_or(&[]);
+        let mut pairs: Vec<(&str, NodeId)> = Vec::with_capacity(root_entries.len());
+        for entry in root_entries {
+            let key = doc.entry_key(entry);
+            if key == "items" {
+                let mut new_items = Vec::with_capacity(items.len());
+                for &item in items {
+                    new_items.push(copy_item_with_metadata(
+                        &mut builder,
+                        doc,
+                        item,
+                        api_version,
+                        kind,
+                    )?);
+                }
+                let items_node = builder.push_array(&new_items);
+                pairs.push(("items", items_node));
+            } else {
+                let value = builder.copy_subtree(doc, entry.val);
+                pairs.push((key, value));
+            }
+        }
+        let new_root = builder.push_object(&pairs).map_err(|error| {
+            err_cold(
+                CmdErrorKind::Decode,
+                format!("failed to rebuild list: {error}"),
+            )
+        })?;
+        builder.set_root(new_root);
+    }
+    Ok(Some(out))
+}
+
+fn inject_item_metadata_if_missing(
+    doc: &DynDoc,
+    api_version: &str,
+    kind: &str,
+) -> Result<Option<DynDoc>, CmdError> {
+    let root = doc.root();
+    if doc.object(root).is_none() {
+        return Ok(None);
+    }
+    if item_has_nonempty_string_field(doc, root, "apiVersion")
+        && item_has_nonempty_string_field(doc, root, "kind")
+    {
+        return Ok(None);
+    }
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let new_root = copy_item_with_metadata(&mut builder, doc, root, api_version, kind)?;
+        builder.set_root(new_root);
+    }
+    Ok(Some(out))
+}
+
+fn inject_item_metadata_if_needed(
+    docs: &mut [DynDoc],
+    api_version: &str,
+    kind: &str,
+    format: &OutputFormat,
+) -> Result<(), CmdError> {
+    if !output_renders_item_metadata(format) || docs.is_empty() {
+        return Ok(());
+    }
+    let Some(first) = docs.first() else {
+        return Ok(());
+    };
+    let first_root = first.root();
+    if item_has_nonempty_string_field(first, first_root, "apiVersion")
+        && item_has_nonempty_string_field(first, first_root, "kind")
+    {
+        return Ok(());
+    }
+    if !item_metadata_rewrite_enabled(format, docs.len()) {
+        return Ok(());
+    }
+    for doc in docs.iter_mut() {
+        if let Some(rebuilt) = inject_item_metadata_if_missing(doc, api_version, kind)? {
+            *doc = rebuilt;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::print_stderr)]
@@ -234,6 +445,12 @@ pub async fn run_get(
                 let mut listed = client
                     .list_all_pages(&gvr, namespace.as_deref(), &opts)
                     .await?;
+                inject_item_metadata_if_needed(
+                    &mut listed,
+                    &resource.api_version(),
+                    &resource.kind,
+                    &output.format,
+                )?;
                 docs.append(&mut listed);
             } else {
                 for name in &request.names {
@@ -318,10 +535,12 @@ pub async fn run_get(
                 if request_output.sort_by.is_none() {
                     let rendered = try_render_jsonpath_fast(
                         client,
+                        resource,
                         &gvr,
                         namespace.as_deref(),
                         args,
                         expr,
+                        &request_output.format,
                         &mut docs,
                         &mut sink,
                     )
@@ -347,6 +566,12 @@ pub async fn run_get(
                     docs = client
                         .list_all_pages(&gvr, namespace.as_deref(), &opts)
                         .await?;
+                    inject_item_metadata_if_needed(
+                        &mut docs,
+                        &resource.api_version(),
+                        &resource.kind,
+                        &request_output.format,
+                    )?;
                     render_output_list(
                         &docs,
                         table.as_ref(),
@@ -390,6 +615,12 @@ pub async fn run_get(
                 docs = client
                     .list_all_pages(&gvr, namespace.as_deref(), &opts)
                     .await?;
+                inject_item_metadata_if_needed(
+                    &mut docs,
+                    &resource.api_version(),
+                    &resource.kind,
+                    &request_output.format,
+                )?;
                 render_output_list(
                     &docs,
                     table.as_ref(),
@@ -672,13 +903,20 @@ async fn try_render_table_fast(
 #[allow(clippy::too_many_arguments)]
 async fn try_render_jsonpath_fast(
     client: &KubeClient,
+    resource: &ApiResource,
     gvr: &Gvr,
     namespace: Option<&str>,
     args: &GetArgs,
     expr: &str,
+    format: &OutputFormat,
     docs: &mut Vec<DynDoc>,
     out: &mut impl std::io::Write,
 ) -> Result<bool, CmdError> {
+    let fallback_api_version = resource.api_version();
+    let fallback = (
+        Some(fallback_api_version.as_str()),
+        Some(resource.kind.as_str()),
+    );
     let first_opts = ListOptions {
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
@@ -687,19 +925,21 @@ async fn try_render_jsonpath_fast(
         ..ListOptions::default()
     };
     let response = client.list(gvr, namespace, &first_opts).await?;
-    let doc = response.json_doc()?;
-    let next = list_continue_token(&doc);
+    let raw_doc = response.json_doc()?;
+    let next = list_continue_token(&raw_doc);
+    let normalized = normalize_list_doc(&raw_doc, format, fallback.0, fallback.1)?;
+    let doc = normalized.as_ref().unwrap_or(&raw_doc);
     if next.is_none() {
         let compiled = JsonPath::compile(expr)?;
         let mut scratch = QueryScratch::new();
         let mut buffer = ScratchBuf::new();
-        compiled.eval(&doc, &mut scratch, &mut buffer)?;
+        compiled.eval(doc, &mut scratch, &mut buffer)?;
         out.write_all(buffer.as_slice()).map_err(|error| {
             err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
         })?;
         return Ok(true);
     }
-    docs.extend(split_list_items(&doc)?);
+    docs.extend(split_list_items(doc)?);
     let mut continue_token = next;
     for _page in 1..10_000usize {
         let Some(token) = continue_token.take() else {
@@ -715,8 +955,10 @@ async fn try_render_jsonpath_fast(
         };
         let page = client.list(gvr, namespace, &opts).await?;
         let page_doc = page.json_doc()?;
-        docs.extend(split_list_items(&page_doc)?);
-        continue_token = list_continue_token(&page_doc);
+        let page_normalized = normalize_list_doc(&page_doc, format, fallback.0, fallback.1)?;
+        let page_doc = page_normalized.as_ref().unwrap_or(&page_doc);
+        docs.extend(split_list_items(page_doc)?);
+        continue_token = list_continue_token(page_doc);
         if continue_token.is_none() {
             return Ok(false);
         }

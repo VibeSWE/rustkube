@@ -233,6 +233,7 @@ struct MockState {
     watch_events: BTreeMap<ObjKey, Vec<String>>,
     server_defaults: Option<String>,
     foo_discovery: bool,
+    raw_list_responses: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -250,6 +251,7 @@ impl MockServer {
                 watch_events: BTreeMap::new(),
                 server_defaults: None,
                 foo_discovery: false,
+                raw_list_responses: BTreeMap::new(),
             })),
         }
     }
@@ -260,6 +262,14 @@ impl MockServer {
 
     fn enable_foo_discovery(&self) {
         self.inner.lock().unwrap().foo_discovery = true;
+    }
+
+    fn set_raw_list_response(&self, resource: &str, json: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .raw_list_responses
+            .insert(resource.to_owned(), json.to_owned());
     }
 
     async fn start() -> (Self, String) {
@@ -956,6 +966,9 @@ fn handle_resource(
                     label_selector,
                     field_selector,
                 );
+            }
+            if let Some(raw) = state.raw_list_responses.get(&route.resource) {
+                return json_response(200, raw.clone());
             }
             let objects = filter_objects(
                 matching_objects(
@@ -1737,6 +1750,81 @@ async fn get_formats_sorting_selectors_and_watch() {
         occurrences >= 3,
         "expected streaming watch events in output:\n{watch_text}"
     );
+}
+
+#[tokio::test]
+async fn get_list_items_inherit_api_version_and_kind_from_list_envelope() {
+    let env = setup_env().await;
+    env.server.set_raw_list_response(
+        "deployments",
+        r#"{"apiVersion":"apps/v1","kind":"DeploymentList","metadata":{"resourceVersion":"1"},"items":[{"metadata":{"name":"demo","namespace":"default"}}]}"#,
+    );
+
+    let mut api_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["deployment.apps".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::JsonPath("{.items[0].apiVersion}".to_owned()),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut api_out,
+    )
+    .await
+    .expect("get deployment item apiVersion");
+    assert_eq!(text_of(&api_out), "apps/v1");
+
+    let mut kind_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["deployment.apps".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::JsonPath("{.items[0].kind}".to_owned()),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut kind_out,
+    )
+    .await
+    .expect("get deployment item kind");
+    assert_eq!(text_of(&kind_out), "Deployment");
+}
+
+#[tokio::test]
+async fn get_show_managed_fields_preserves_managed_fields() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-mf",
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-mf","namespace":"default","managedFields":[{"manager":"kctl-test","operation":"Update","apiVersion":"v1"}]}}"#,
+    );
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            show_managed_fields: true,
+            output: OutputOptions {
+                format: OutputFormat::JsonPath(
+                    "{.items[0].metadata.managedFields[*].manager}".to_owned(),
+                ),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get with show-managed-fields");
+    assert_eq!(text_of(&out), "kctl-test");
 }
 
 #[tokio::test]

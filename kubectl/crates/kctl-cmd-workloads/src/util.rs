@@ -475,8 +475,8 @@ pub(crate) async fn patch_object(
     patch_type: PatchType,
     dry_run: Option<&str>,
 ) -> Result<kctl_client::RawResponse, CmdError> {
-    patch_object_with_subresource(
-        client, gvr, namespace, name, patch, patch_type, dry_run, None,
+    patch_object_with_options(
+        client, gvr, namespace, name, patch, patch_type, dry_run, None, None,
     )
     .await
 }
@@ -493,6 +493,33 @@ pub(crate) async fn patch_object_with_subresource(
     dry_run: Option<&str>,
     subresource: Option<&str>,
 ) -> Result<kctl_client::RawResponse, CmdError> {
+    patch_object_with_options(
+        client,
+        gvr,
+        namespace,
+        name,
+        patch,
+        patch_type,
+        dry_run,
+        subresource,
+        None,
+    )
+    .await
+}
+
+/// Sends a patch request with explicit subresource and field-manager options.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn patch_object_with_options(
+    client: &KubeClient,
+    gvr: &Gvr,
+    namespace: Option<&str>,
+    name: &str,
+    patch: &DynDoc,
+    patch_type: PatchType,
+    dry_run: Option<&str>,
+    subresource: Option<&str>,
+    field_manager: Option<&str>,
+) -> Result<kctl_client::RawResponse, CmdError> {
     let mut buffer = ScratchBuf::new();
     kctl_dyndoc::encode_json(patch, &mut buffer)?;
     let body = buffer.as_slice().to_vec();
@@ -502,6 +529,7 @@ pub(crate) async fn patch_object_with_subresource(
             .map(str::to_owned),
         patch_type,
         dry_run: dry_run.map(str::to_owned),
+        field_manager: field_manager.map(str::to_owned),
         accept: Some(MIME_JSON.to_owned()),
         ..PatchOptions::default()
     };

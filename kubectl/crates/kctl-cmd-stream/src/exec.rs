@@ -1,8 +1,11 @@
 //! `kctl exec` and `kctl attach`: WebSocket channel multiplexing with resize support.
 
-use kctl_client::{KubeClient, encode_query, join_path_query, percent_encode_path_segment};
+use std::path::PathBuf;
+
+use kctl_client::{Gvr, KubeClient, encode_query, join_path_query, percent_encode_path_segment};
+use kctl_cmd_core::manifest::{collect_all_source_docs, doc_kind, doc_name, doc_namespace};
 use kctl_cmd_core::{CmdError, CommandContext};
-use kctl_dyndoc::ScratchBuf;
+use kctl_dyndoc::{DynDoc, NodeId, ScratchBuf};
 use kctl_stream::{
     ChannelId, ResizeEvent, SUBPROTOCOL_V5, decode_error_channel_exit_code,
     decode_error_channel_status,
@@ -12,7 +15,7 @@ use tokio::sync::mpsc::Receiver;
 
 use crate::select::{Select3, select3};
 use crate::spdy_transport::{ChannelStream, open_spdy_exec_stream};
-use crate::util::cmd_error;
+use crate::util::{cmd_error, get_json, resolve_single_pod};
 use crate::ws_transport::{CHANNEL_UPGRADE_PROTOCOLS, try_upgrade_websocket};
 
 /// Arguments for the `exec` command.
@@ -22,6 +25,12 @@ pub struct ExecArgs {
     pub pod: String,
     /// Explicit namespace override.
     pub namespace: Option<String>,
+    /// Manifest filename (`-f` / `--filename`).
+    pub filename: Option<PathBuf>,
+    /// Additional manifest filenames.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recursively load manifest directories (`-R` / `--recursive`).
+    pub filename_recursive: bool,
     /// Container name (`-c` / `--container`).
     pub container: Option<String>,
     /// Command and arguments to execute in the container.
@@ -108,10 +117,19 @@ where
     E: AsyncWrite + Unpin,
 {
     let client = ctx.require_client()?;
+    let (pod, namespace) = resolve_exec_target(ctx, client, args).await?;
+    let effective_namespace = ctx.effective_namespace(namespace.as_deref());
+    validate_exec_container(
+        client,
+        &effective_namespace,
+        &pod,
+        args.container.as_deref(),
+    )
+    .await?;
     let request = build_request(
         ctx,
-        &args.pod,
-        args.namespace.as_deref(),
+        &pod,
+        namespace.as_deref(),
         args.container.as_deref(),
         "exec",
         &args.command,
@@ -121,6 +139,89 @@ where
         args.tty,
     )?;
     run_session(client, &request, stdin, stdout, stderr, resize).await
+}
+
+async fn resolve_exec_target(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &ExecArgs,
+) -> Result<(String, Option<String>), CmdError> {
+    let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if !has_sources {
+        return Ok((args.pod.clone(), args.namespace.clone()));
+    }
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    if docs.len() > 1 {
+        return Err(cmd_error("cannot exec into multiple objects at a time"));
+    }
+    let Some(doc) = docs.first() else {
+        return Err(cmd_error("exec -f requires at least one object"));
+    };
+    let kind = doc_kind(doc)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("pod");
+    let Some(name) = doc_name(doc) else {
+        return Err(cmd_error("exec -f object is missing metadata.name"));
+    };
+    let namespace = args
+        .namespace
+        .clone()
+        .or_else(|| doc_namespace(doc).map(str::to_owned));
+    let target = format!("{kind}/{name}");
+    let effective_namespace = ctx.effective_namespace(namespace.as_deref());
+    let pod = resolve_single_pod(ctx, client, &effective_namespace, &target).await?;
+    Ok((pod, namespace))
+}
+
+async fn validate_exec_container(
+    client: &KubeClient,
+    namespace: &str,
+    pod: &str,
+    requested: Option<&str>,
+) -> Result<(), CmdError> {
+    let Some(requested) = requested.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let Ok(doc) = get_json(client, &Gvr::core("pods"), namespace, pod).await else {
+        return Ok(());
+    };
+    let names = pod_container_names(&doc);
+    if names.is_empty() || names.iter().any(|name| name == requested) {
+        return Ok(());
+    }
+    Err(cmd_error(format!(
+        "container {requested} is not valid for pod {pod} out of: {}",
+        names.join(", ")
+    )))
+}
+
+fn pod_container_names(doc: &DynDoc) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(spec) = doc.get_field(doc.root(), "spec") else {
+        return names;
+    };
+    for field in ["containers", "initContainers", "ephemeralContainers"] {
+        let Some(entries) = doc.get_field(spec, field).and_then(|list| doc.array(list)) else {
+            continue;
+        };
+        for &entry in entries {
+            if let Some(name) = container_name(doc, entry) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn container_name(doc: &DynDoc, entry: NodeId) -> Option<String> {
+    let name = doc.get_field(entry, "name").and_then(|id| doc.as_str(id))?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Runs `kctl attach`, returning the container process exit code.
