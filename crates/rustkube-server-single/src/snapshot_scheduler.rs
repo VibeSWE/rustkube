@@ -128,7 +128,7 @@ pub(crate) async fn run_once<S: ControlPlaneStore>(
             ha.capture_with(ReadConsistency::Linearizable),
         )
         .await
-        .map_err(|_| "timed out waiting for HA snapshot capture".to_owned())?
+        .map_err(|_e| "timed out waiting for HA snapshot capture".to_owned())?
         .map_err(|e| format!("HA snapshot capture failed: {e}"))?;
         let head = cap.capture.snapshot.revision();
         let meta = CaptureMeta {
@@ -163,7 +163,7 @@ pub(crate) async fn run_once<S: ControlPlaneStore>(
             tokio::task::spawn_blocking(move || cloned.capture_blocking()),
         )
         .await
-        .map_err(|_| "timed out waiting for snapshot capture".to_owned())?
+        .map_err(|_e| "timed out waiting for snapshot capture".to_owned())?
         .map_err(|e| format!("snapshot capture task aborted: {e}"))?
         .map_err(|e| format!("snapshot capture failed: {e}"))?;
         let head = cap.snapshot.revision();
@@ -242,7 +242,7 @@ pub(crate) fn prune_old(dir: &Path, keep: usize) -> Result<usize, String> {
 /// Spawns the periodic online snapshot task when `config.is_enabled()`.
 pub(crate) fn spawn_snapshot_scheduler<S: ControlPlaneStore>(
     store: S,
-    config: SnapshotScheduleConfig,
+    config: &SnapshotScheduleConfig,
     data_dir: &Path,
     mut shutdown: ShutdownSignal,
 ) -> Option<JoinHandle<()>> {

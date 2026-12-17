@@ -1374,7 +1374,7 @@ where
     }
     bg_tasks.extend(crate::snapshot_scheduler::spawn_snapshot_scheduler(
         store.clone(),
-        config.snapshot_schedule.clone(),
+        &config.snapshot_schedule,
         &config.data_dir,
         bg_shutdown.signal(),
     ));
@@ -3081,7 +3081,7 @@ async fn start_ha_control_plane(
     }
     bg_tasks.extend(crate::snapshot_scheduler::spawn_snapshot_scheduler(
         store.clone(),
-        config.snapshot_schedule.clone(),
+        &config.snapshot_schedule,
         &config.data_dir,
         bg_shutdown.signal(),
     ));
