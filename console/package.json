@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@tanstack/preact-hotkeys": "^1.0.0",
     "@tanstack/query-core": "5.108.7",
     "preact": "11.3.0"
   },

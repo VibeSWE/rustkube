@@ -1,6 +1,9 @@
-import { useMemo } from 'preact/hooks'
+import { useMemo, useState } from 'preact/hooks'
 import type { DrawerTarget } from '../components/DetailDrawer'
+import { IconShieldOff } from '../components/Icons'
 import { EmptyState, ErrorBanner, MetricGauge, StatusBadge } from '../components/Primitives'
+import type { ToastTone } from '../components/Toast'
+import { K8sApiError, setNodeUnschedulable } from '../lib/api'
 import {
   formatAge,
   formatBytes,
@@ -11,15 +14,32 @@ import {
   parseCpuMillicores,
 } from '../lib/format'
 import type { Node, NodeMetrics, Pod } from '../lib/k8s-types'
-import { useK8sList } from '../lib/query'
+import { invalidateAllK8sQueries, useK8sList } from '../lib/query'
 
 export function NodesView({
   search,
   onInspect,
+  onNotify,
 }: {
   search: string
   onInspect: (target: DrawerTarget) => void
+  onNotify?: (tone: ToastTone, title: string, detail?: string) => void
 }) {
+  const [busyNode, setBusyNode] = useState<string | null>(null)
+
+  const handleToggleCordon = async (node: Node) => {
+    const nextUnsched = !Boolean(node.spec?.unschedulable)
+    setBusyNode(node.metadata.name)
+    try {
+      await setNodeUnschedulable(node.metadata.name, nextUnsched)
+      invalidateAllK8sQueries()
+      onNotify?.(nextUnsched ? 'warn' : 'ok', `${nextUnsched ? 'Cordoned' : 'Uncordoned'} node ${node.metadata.name}`)
+    } catch (err) {
+      onNotify?.('err', 'Node update failed', err instanceof K8sApiError ? err.message : String(err))
+    } finally {
+      setBusyNode(null)
+    }
+  }
   const nodesQ = useK8sList<Node>({ group: '', version: 'v1', resource: 'nodes', namespaced: false })
   const podsQ = useK8sList<Pod>({ group: '', version: 'v1', resource: 'pods', namespace: '_all' })
   const metricsQ = useK8sList<NodeMetrics>(
@@ -120,7 +140,18 @@ export function NodesView({
                       {node.spec?.unschedulable && <StatusBadge tone="warn" label="Unschedulable" />}
                     </div>
                   </div>
-                  <StatusBadge tone={ready ? 'ok' : 'err'} label={ready ? 'Ready' : 'NotReady'} />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busyNode === node.metadata.name}
+                      onClick={() => void handleToggleCordon(node)}
+                    >
+                      <IconShieldOff size={12} />
+                      <span>{node.spec?.unschedulable ? 'Uncordon' : 'Cordon'}</span>
+                    </button>
+                    <StatusBadge tone={ready ? 'ok' : 'err'} label={ready ? 'Ready' : 'NotReady'} />
+                  </div>
                 </div>
 
                 <div className="kv-grid" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 }}>
