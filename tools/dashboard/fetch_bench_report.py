@@ -115,7 +115,7 @@ def publish_latest_bench_report(
     out_dir: pathlib.Path,
     token: str | None,
     *,
-    preferred_branch: str = "main",
+    preferred_branch: str | None = None,
     fetch: Callable[[str, str | None], Any] = fetch_json,
     download: Callable[[str, str | None], bytes] = download_bytes,
 ) -> dict[str, Any]:
@@ -133,10 +133,12 @@ def publish_latest_bench_report(
         runs_url = f"{API}/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?status=completed&per_page=15"
         runs_payload = fetch(runs_url, token)
         runs = [r for r in runs_payload.get("workflow_runs", []) if r.get("conclusion") == "success"]
-        # Prefer successful runs on `preferred_branch`, falling back to any other branch.
-        ordered = [r for r in runs if r.get("head_branch") == preferred_branch] + [
-            r for r in runs if r.get("head_branch") != preferred_branch
-        ]
+        # GitHub returns runs newest-first. Only reorder when a branch is preferred.
+        ordered = runs
+        if preferred_branch:
+            ordered = [r for r in runs if r.get("head_branch") == preferred_branch] + [
+                r for r in runs if r.get("head_branch") != preferred_branch
+            ]
         chosen_run: dict[str, Any] | None = None
         chosen_artifact: dict[str, Any] | None = None
         for run in ordered:
@@ -192,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=REPO_DEFAULT)
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("dashboard/public/bench"))
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
-    parser.add_argument("--branch", default="main")
+    parser.add_argument("--branch", default=None, help="Optional branch to prefer over newer runs")
     args = parser.parse_args(argv)
 
     meta = publish_latest_bench_report(args.repo, args.out_dir, args.token, preferred_branch=args.branch)
