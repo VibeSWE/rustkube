@@ -7182,24 +7182,9 @@ fn spawn_confined_pid_target_payload(
     proc_task: BorrowedFd<'_>,
     tty: bool,
 ) -> io::Result<()> {
-    let status_raw = std::os::fd::AsRawFd::as_raw_fd(&st);
     // `init` stays in the host PID namespace under the target's procfs: the
     // single-thread check reads the trusted task handle, never `/proc/self`.
-    // SAFETY: single-threaded (checked via `proc_task`), raw syscalls only, `status_raw` unused in child.
-    #[allow(unsafe_code)]
-    let mut child = unsafe {
-        sys::spawn_forked_at(&mut cmd, proc_task, move || {
-            sys::close_raw_fd_in_child(status_raw);
-            if tty {
-                rustix::process::setsid()
-                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())
-                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-            }
-            check_nondumpable(ChildStage::BeforeExec)
-                .map_err(|e| io::Error::from_raw_os_error(e.errno))
-        })
-    }?;
+    let mut child = sys::spawn_confined_payload(&mut cmd, proc_task, st, tty)?;
     let pid = Pid::from_child(&child);
     let raw_pid = pid.as_raw_nonzero().get();
     let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
@@ -7560,7 +7545,7 @@ fn expect_nondumpable(at: &'static str) -> io::Result<()> {
 /// `cap_last_cap`) and the `CLOEXEC` report pipe. [`Self::run`] then issues raw
 /// syscalls only — no `String`, `Vec`, `format!` or file read after `fork`
 /// (async-signal-safe; pinned by `tests/alloc.rs`).
-struct ExecChild {
+pub(crate) struct ExecChild {
     /// F-286: `exec <name>` for [`crate::apparmor::set_onexec`], built before `fork`.
     apparmor: Option<std::ffi::CString>,
     mnt: Option<OwnedFd>,
@@ -7638,7 +7623,7 @@ impl ExecChild {
 
     /// The `pre_exec` hook: on failure writes the fixed-size record to the report pipe
     /// and hands std the raw `errno` (`io::Error::from_raw_os_error`: no allocation).
-    fn hook(&mut self) -> io::Result<()> {
+    pub(crate) fn hook(&mut self) -> io::Result<()> {
         self.run().map_err(|e| {
             let _ignored = rustix::io::write(&self.report, &e.to_bytes());
             let errno = if e.errno == 0 {
@@ -7965,7 +7950,7 @@ fn exec_session(
     expect_nondumpable("before fork")?;
     // Everything the child touches is built now: after `fork` it only issues syscalls.
     let (report_r, report_w) = rustix::pipe::pipe_with(cloexec)?;
-    let mut child_plan = ExecChild {
+    let child_plan = ExecChild {
         apparmor,
         mnt,
         user,
@@ -7975,9 +7960,7 @@ fn exec_session(
         identity,
         report: report_w,
     };
-    // SAFETY: single-threaded launcher; `ExecChild::hook` is async-signal-safe, zero-alloc.
-    #[allow(unsafe_code)]
-    let spawned = unsafe { crate::sys::spawn_forked(&mut cmd, move || child_plan.hook()) };
+    let spawned = crate::sys::spawn_exec_child(&mut cmd, child_plan);
     drop(cmd); // closes the child's stdio ends, the report write end and the mnt-ns fd
     let mut child = spawned.map_err(|e| exec_spawn_error(&report_r, e))?;
     drop(report_r);
@@ -8762,19 +8745,7 @@ fn spawn_reaper_in_userns(user: OwnedFd, control: OwnedFd) -> io::Result<Reaper>
         .stdin(Stdio::from(control))
         .stdout(Stdio::from(report_theirs))
         .stderr(Stdio::null());
-    // SAFETY: single-threaded launcher; hook uses raw async-signal-safe syscalls only.
-    #[allow(unsafe_code)]
-    let mut stage = unsafe {
-        sys::spawn_forked(&mut cmd, move || {
-            let os = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
-            rustix::thread::move_into_link_name_space(user.as_fd(), Some(LinkNameSpaceType::User))
-                .map_err(os)?;
-            rustix::thread::set_thread_groups(&[]).map_err(os)?;
-            rustix::thread::set_thread_gid(rustix::process::Gid::ROOT).map_err(os)?;
-            rustix::thread::set_thread_uid(rustix::process::Uid::ROOT).map_err(os)?;
-            sys::unshare_namespaces(UnshareFlags::NEWNS | UnshareFlags::NEWPID)
-        })
-    }?;
+    let mut stage = sys::spawn_in_userns_new_pid_mnt(&mut cmd, user)?;
     drop(cmd);
     if !wait_readable(Some(report.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
         return Err(kill_child(
@@ -14050,14 +14021,20 @@ mod tests {
         let setsid = init.find("step(\"setsid\"").expect("init setsid");
         assert!(gate < setsid, "setsid must sit behind the gate:\n{init}");
         let spawn = fn_body(src, "fn spawn_confined_pid_target_payload(");
-        let hook = spawn.find("sys::spawn_forked_at(").expect("fork");
-        let s = spawn
+        assert!(
+            spawn.contains("sys::spawn_confined_payload("),
+            "spawn_confined_pid_target_payload must delegate to sys::spawn_confined_payload:\n{spawn}"
+        );
+        let sys_src = include_str!("sys.rs");
+        let sys_spawn = fn_body(sys_src, "fn spawn_confined_payload(");
+        let hook = sys_spawn.find("spawn_forked_at(").expect("fork");
+        let s = sys_spawn
             .find("rustix::process::setsid()")
             .expect("child setsid");
-        let t = spawn
+        let t = sys_spawn
             .find("rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())")
             .expect("child TIOCSCTTY");
-        assert!(hook < s && s < t, "{spawn}");
+        assert!(hook < s && s < t, "{sys_spawn}");
         let run = fn_body(src, "pub fn run_init(");
         assert!(run.contains(
             "spawn_confined_pid_target_payload(st.as_fd(), id, cmd, task.as_fd(), spec.tty)"
@@ -14114,8 +14091,11 @@ mod tests {
         assert!(init.contains("verify_task_maps(task.as_fd(), m)"));
         assert!(init.contains("IdentityPlan::new_at(spec, task.as_fd())"));
         let spawn = fn_body(src, "fn spawn_confined_pid_target_payload(");
-        assert!(spawn.contains("sys::spawn_forked_at("));
+        assert!(spawn.contains("sys::spawn_confined_payload("));
         assert!(!spawn.contains("sys::spawn_forked("));
+        let sys_spawn = fn_body(include_str!("sys.rs"), "fn spawn_confined_payload(");
+        assert!(sys_spawn.contains("spawn_forked_at("));
+        assert!(!sys_spawn.contains("spawn_forked("));
     }
 
     /// The fd-only `mount_setattr` path privatizes and hardens a detached

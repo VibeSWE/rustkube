@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn exploit_seccomp_localhost_symlink_escape_rejected_by_openat2() {
         let base = std::env::temp_dir().join(format!("rk-seccomp-escape-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        drop(std::fs::remove_dir_all(&base));
         let root = base.join("seccomp");
         let outside = base.join("outside.json");
         std::fs::create_dir_all(&root).unwrap();
@@ -820,7 +820,7 @@ mod tests {
 
         let ok_res = load_localhost_profile(&root, "ok.json");
         let esc_res = load_localhost_profile(&root, "escape.json");
-        let _ = std::fs::remove_dir_all(&base);
+        drop(std::fs::remove_dir_all(&base));
 
         assert!(ok_res.is_ok(), "valid profile failed: {ok_res:?}");
         let err = esc_res.unwrap_err();

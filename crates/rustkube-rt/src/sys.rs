@@ -223,6 +223,78 @@ where
     cmd.spawn()
 }
 
+/// Spawns a confined `--target` PID-namespace payload child from a
+/// single-threaded launcher (verified through the trusted `proc_task` handle):
+/// closes the inherited parent `close_fd`, optionally establishes a controlling
+/// session/TTY, and verifies `PR_GET_DUMPABLE == 0` right before `execve`.
+pub(crate) fn spawn_confined_payload(
+    cmd: &mut std::process::Command,
+    proc_task: std::os::fd::BorrowedFd<'_>,
+    close_fd: std::os::fd::BorrowedFd<'_>,
+    tty: bool,
+) -> io::Result<std::process::Child> {
+    let raw_close_fd = std::os::fd::AsRawFd::as_raw_fd(&close_fd);
+    // SAFETY: `spawn_forked_at` verifies single-threadedness via `proc_task`;
+    // the hook performs only async-signal-safe syscalls (`close`, `setsid`,
+    // `ioctl(TIOCSCTTY)`, `prctl(PR_GET_DUMPABLE)`), and `raw_close_fd` is an
+    // inherited parent status descriptor never accessed in the child.
+    unsafe {
+        spawn_forked_at(cmd, proc_task, move || {
+            close_raw_fd_in_child(raw_close_fd);
+            if tty {
+                rustix::process::setsid()
+                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())
+                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+            }
+            match rustix::process::dumpable_behavior() {
+                Ok(rustix::process::DumpableBehavior::NotDumpable) => Ok(()),
+                Ok(_) => Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::PERM.raw_os_error(),
+                )),
+                Err(e) => Err(io::Error::from_raw_os_error(e.raw_os_error())),
+            }
+        })
+    }
+}
+
+/// Spawns an `exec` child using the audited, zero-allocation [`crate::launch::ExecChild`]
+/// `pre_exec` plan.
+pub(crate) fn spawn_exec_child(
+    cmd: &mut std::process::Command,
+    mut plan: crate::launch::ExecChild,
+) -> io::Result<std::process::Child> {
+    // SAFETY: `spawn_forked` verifies single-threadedness; `ExecChild::hook`
+    // is a fixed, zero-alloc, async-signal-safe syscall sequence (verified by
+    // `tests/alloc.rs`).
+    unsafe { spawn_forked(cmd, move || plan.hook()) }
+}
+
+/// Spawns the `pidns-stage` helper inside `user` (as root with empty
+/// supplementary groups) and unshares `CLONE_NEWNS | CLONE_NEWPID`.
+pub(crate) fn spawn_in_userns_new_pid_mnt(
+    cmd: &mut std::process::Command,
+    user: std::os::fd::OwnedFd,
+) -> io::Result<std::process::Child> {
+    // SAFETY: `spawn_forked` verifies single-threadedness; the hook issues only
+    // async-signal-safe syscalls (`setns`, `setgroups`, `setgid`, `setuid`,
+    // `unshare`) with no heap allocation or locking.
+    unsafe {
+        spawn_forked(cmd, move || {
+            let os = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
+            rustix::thread::move_into_link_name_space(
+                std::os::fd::AsFd::as_fd(&user),
+                Some(rustix::thread::LinkNameSpaceType::User),
+            )
+            .map_err(os)?;
+            rustix::thread::set_thread_groups(&[]).map_err(os)?;
+            rustix::thread::set_thread_gid(rustix::process::Gid::ROOT).map_err(os)?;
+            rustix::thread::set_thread_uid(rustix::process::Uid::ROOT).map_err(os)?;
+            unshare_namespaces(UnshareFlags::NEWNS | UnshareFlags::NEWPID)
+        })
+    }
+}
+
 /// `unshare(flags)` restricted to namespace flags (never `CLONE_FILES`/`CLONE_FS`).
 ///
 /// # Errors
