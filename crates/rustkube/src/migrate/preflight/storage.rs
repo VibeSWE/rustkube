@@ -33,6 +33,7 @@ use crate::migrate::plan::{
 };
 use crate::migrate::source::Source;
 
+use super::kernel_mounts::{self, KernelInterfaceMount};
 use super::registry::ImageUsage;
 use super::{Check, Status};
 
@@ -45,6 +46,7 @@ pub(super) struct SnapshotInventory {
     pub(super) pvs: Vec<PvInfo>,
     pub(super) storage_classes: Vec<StorageClassInfo>,
     pub(super) host_paths: Vec<HostPathInfo>,
+    pub(super) kernel_interface_mounts: Vec<KernelInterfaceMount>,
     pub(super) images: Vec<ImageUsage>,
     pub(super) provisioner_workloads: Vec<ProvisionerWorkload>,
     pub(super) legacy_sa_tokens: Vec<LegacySaTokenInfo>,
@@ -324,6 +326,7 @@ pub(super) fn extract_inventory(src: &Source, plan: &Plan) -> SnapshotInventory 
                 b.volume_name.as_str(),
             ))
     });
+    kernel_mounts::sort_mounts(&mut inv.kernel_interface_mounts);
     inv.images
         .sort_by(|a, b| (&a.workload, &a.image).cmp(&(&b.workload, &b.image)));
     inv.provisioner_workloads.sort_by(|a, b| {
@@ -574,6 +577,15 @@ fn record_pod_spec(
         }
     }
 
+    kernel_mounts::collect_pod_spec(
+        kind,
+        ns,
+        name,
+        spec,
+        active,
+        &mut inv.kernel_interface_mounts,
+    );
+
     if let Some(reason) =
         detect_provisioner_workload(name, labels, &spec.service_account_name, is_prov_image)
     {
@@ -713,6 +725,7 @@ pub(super) fn evaluate(input: &StorageInput<'_>) -> Vec<Check> {
         eval_pv_paths(input),
         eval_pv_ownership_handoff(input),
         eval_host_paths(input),
+        kernel_mounts::evaluate(&input.inv.kernel_interface_mounts),
     ];
     out.extend(eval_legacy_sa_tokens(input));
     out.push(eval_helm_charts(input));
@@ -738,6 +751,11 @@ pub(super) fn unverified_without_snapshot() -> Vec<Check> {
         mk("pv.paths", "storage", "PV host paths"),
         mk("pv.ownership_handoff", "storage", "PV ownership handoff"),
         mk("workloads.host_path", "workloads", "hostPath inventory"),
+        mk(
+            kernel_mounts::CHECK_ID,
+            "workloads",
+            "kernel-interface volume mounts",
+        ),
         mk(
             "secrets.legacy_sa_tokens",
             "secrets",
