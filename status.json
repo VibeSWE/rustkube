@@ -1,45 +1,51 @@
 {
  "gates": {
-  "iteration": "conformance-70: not yet (68 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 461/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
+  "iteration": "conformance-70: not yet (69 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 460/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
   "policy": "conformance-70: not yet (0 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 0/462, best 0/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)"
  },
  "last_complete": {
   "counts": {
-   "passed": 461,
+   "failed": 1,
+   "passed": 460,
    "timing-parallel": 1
   },
   "date": "2026-12-18",
   "flaky": [],
   "mode": "full",
-  "newly_passing": 1,
-  "pass": 461,
-  "regressed_specs": [],
-  "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/50205689047",
-  "sha": "bbef41779d756a8ff0582bca4f65c8ca1a096fa4",
-  "sha8": "bbef4177",
+  "newly_passing": 0,
+  "pass": 460,
+  "regressed_specs": [
+   "[sig-node] Pods should run through the lifecycle of Pods and PodStatus [Conformance]"
+  ],
+  "regressions": 1,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/50218761382",
+  "sha": "042a8c52422f6998288a24b3dae18745d83c9ea8",
+  "sha8": "042a8c52",
   "status": "complete",
   "total": 462
  },
  "latest": {
   "counts": {
-   "passed": 461,
+   "failed": 1,
+   "passed": 460,
    "timing-parallel": 1
   },
   "date": "2026-12-18",
   "flaky": [],
   "mode": "full",
-  "newly_passing": 1,
-  "pass": 461,
-  "regressed_specs": [],
-  "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/50205689047",
-  "sha": "bbef41779d756a8ff0582bca4f65c8ca1a096fa4",
-  "sha8": "bbef4177",
+  "newly_passing": 0,
+  "pass": 460,
+  "regressed_specs": [
+   "[sig-node] Pods should run through the lifecycle of Pods and PodStatus [Conformance]"
+  ],
+  "regressions": 1,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/50218761382",
+  "sha": "042a8c52422f6998288a24b3dae18745d83c9ea8",
+  "sha8": "042a8c52",
   "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-18T03:20:47Z"
+ "updated": "2026-12-18T04:35:20Z"
 }
