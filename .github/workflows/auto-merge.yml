@@ -65,7 +65,6 @@ jobs:
       ALLOWED_AUTHOR: VibeSWE
       CURRENT_RUN_ID: ${{ github.run_id }}
       EVENT_NAME: ${{ github.event_name }}
-      EVENT_PATH: ${{ github.event_path }}
       INPUT_PR: ${{ inputs.pr || '' }}
     steps:
       - name: Evaluate checks and squash-merge eligible PR
@@ -81,7 +80,7 @@ jobs:
           ALLOWED_AUTHOR = os.environ["ALLOWED_AUTHOR"]
           CURRENT_RUN_ID = int(os.environ["CURRENT_RUN_ID"])
           EVENT_NAME = os.environ["EVENT_NAME"]
-          EVENT_PATH = os.environ["EVENT_PATH"]
+          EVENT_PATH = os.environ["GITHUB_EVENT_PATH"]
           INPUT_PR = os.environ.get("INPUT_PR", "").strip()
           GREEN = {"success", "skipped", "neutral"}
           OPT_OUT_LABELS = {"do-not-merge", "no-auto-merge"}
