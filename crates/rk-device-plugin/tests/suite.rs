@@ -755,3 +755,197 @@ async fn unhealthy_healthy_transitions_and_plugin_stop_with_paused_time() {
     assert!(view(&m).is_none());
     m.shutdown().await;
 }
+
+fn spawn_own_socket_watcher(
+    dp_dir: PathBuf,
+    endpoint: &'static str,
+    resource: &'static str,
+    registrations: Arc<AtomicUsize>,
+    reg_errors: Arc<std::sync::Mutex<Vec<String>>>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let sock_task = dp_dir.join(endpoint);
+    tokio::spawn(async move {
+        while !*stop_rx.borrow_and_update() {
+            let (_p, srv) = plugin(&sock_task, vec![dev("card0-0", true)]);
+            // Single-shot Register without retry: kubelet.sock must already be
+            // bound and listening when the old plugin socket is removed.
+            match register(&dp_dir, VERSION, endpoint, resource).await {
+                Ok(_) => {
+                    registrations.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    reg_errors.lock().unwrap().push(e.to_string());
+                    return;
+                }
+            }
+            // Watch only our own socket (like Intel's watchFile).
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow_and_update() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if std::fs::symlink_metadata(&sock_task).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            srv.shutdown(Duration::from_secs(1)).await;
+        }
+    })
+}
+
+/// Upstream kubelet restart handshake (e.g. `intel-gpu-plugin:0.37.1`): the
+/// plugin watches only its *own* socket for removal (never `kubelet.sock`),
+/// ignores `ListAndWatch` closure while staying Ready, and re-binds + calls
+/// `Register` once when its own socket disappears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_removes_prior_plugin_socket_so_own_socket_watcher_reregisters() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::os::unix::net::UnixListener;
+
+    const INTEL_RES: &str = "gpu.intel.com/i915";
+    const INTEL_SOCK: &str = "gpu.intel.com-i915.sock";
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let dp_dir = dir.path().to_path_buf();
+    let plugin_sock = dp_dir.join(INTEL_SOCK);
+
+    let m1 = DevicePluginManager::start(config(&dp_dir).with_clear_plugin_sockets(true)).unwrap();
+
+    // Unrelated entries that must never be followed or removed on restart,
+    // plus a dead stale plugin socket that must be removed.
+    let stale_sock = dp_dir.join("stale-plugin.sock");
+    drop(UnixListener::bind(&stale_sock).unwrap());
+    let victim_sock = outside.path().join("victim.sock");
+    let _victim = UnixListener::bind(&victim_sock).unwrap();
+    let link_sock = dp_dir.join("link.sock");
+    symlink(&victim_sock, &link_sock).unwrap();
+    let checkpoint = dp_dir.join("kubelet_internal_checkpoint");
+    std::fs::write(&checkpoint, b"keep-checkpoint").unwrap();
+    let hidden_sock = dp_dir.join(".hidden.sock");
+    let _hidden = UnixListener::bind(&hidden_sock).unwrap();
+    let non_sock_ext = dp_dir.join("control");
+    let _control = UnixListener::bind(&non_sock_ext).unwrap();
+    let sub_dir = dp_dir.join("sub");
+    std::fs::create_dir(&sub_dir).unwrap();
+    let nested_sock = sub_dir.join("nested.sock");
+    let _nested = UnixListener::bind(&nested_sock).unwrap();
+    let preserved: Vec<_> = [
+        &link_sock,
+        &victim_sock,
+        &hidden_sock,
+        &non_sock_ext,
+        &nested_sock,
+    ]
+    .into_iter()
+    .map(|p| (p, std::fs::symlink_metadata(p).unwrap().ino()))
+    .collect();
+
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let reg_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let plugin_task = spawn_own_socket_watcher(
+        dp_dir.clone(),
+        INTEL_SOCK,
+        INTEL_RES,
+        Arc::clone(&registrations),
+        Arc::clone(&reg_errors),
+        stop_rx,
+    );
+
+    eventually("initial Intel plugin registration", || {
+        m1.resource(INTEL_RES)
+            .is_some_and(|v| v.capacity() == 1 && v.allocatable() == 1)
+    })
+    .await;
+    assert_eq!(registrations.load(Ordering::SeqCst), 1);
+    let old_ino = std::fs::symlink_metadata(&plugin_sock).unwrap().ino();
+
+    // Shutdown must unlink kubelet.sock but leave the plugin socket intact so
+    // the plugin does not wake up and fail Register while kubelet is down.
+    m1.shutdown().await;
+    assert!(!dp_dir.join(KUBELET_SOCKET).exists());
+    assert_eq!(
+        std::fs::symlink_metadata(&plugin_sock).unwrap().ino(),
+        old_ino
+    );
+
+    // Restart: kubelet binds kubelet.sock and removes the prior plugin socket.
+    let m2 = DevicePluginManager::start(config(&dp_dir).with_clear_plugin_sockets(true)).unwrap();
+
+    eventually("Intel plugin re-registered after restart", || {
+        registrations.load(Ordering::SeqCst) == 2
+            && m2
+                .resource(INTEL_RES)
+                .is_some_and(|v| v.capacity() == 1 && v.allocatable() == 1)
+    })
+    .await;
+    assert!(
+        reg_errors.lock().unwrap().is_empty(),
+        "unexpected single-shot Register errors: {:?}",
+        *reg_errors.lock().unwrap()
+    );
+    let new_ino = std::fs::symlink_metadata(&plugin_sock).unwrap().ino();
+
+    // Stale dead plugin socket was cleaned up; all scoped-out entries remain.
+    assert!(!stale_sock.exists());
+    assert_eq!(std::fs::read(&checkpoint).unwrap(), b"keep-checkpoint");
+    for (p, ino) in preserved {
+        assert_eq!(std::fs::symlink_metadata(p).unwrap().ino(), ino, "{p:?}");
+    }
+
+    // Single-active-manager guard: a second start while m2 is live fails with
+    // AddrInUse and leaves the active plugin's socket untouched.
+    let err =
+        DevicePluginManager::start(config(&dp_dir).with_clear_plugin_sockets(true)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+    assert_eq!(
+        std::fs::symlink_metadata(&plugin_sock).unwrap().ino(),
+        new_ino
+    );
+    assert_eq!(registrations.load(Ordering::SeqCst), 2);
+    assert!(
+        m2.resource(INTEL_RES)
+            .is_some_and(|v| v.capacity() == 1 && v.allocatable() == 1)
+    );
+
+    stop_tx.send_replace(true);
+    plugin_task.await.unwrap();
+    m2.shutdown().await;
+}
+
+/// Custom device-plugin directories (such as a shared `/run`) must never have
+/// unrelated `*.sock` listeners removed unless explicitly opted in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_dir_preserves_unrelated_sockets_without_opt_in() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    let shared = tempfile::tempdir().unwrap();
+    let unrelated = shared.path().join("unrelated.sock");
+    let _unrelated_srv = UnixListener::bind(&unrelated).unwrap();
+    let unrelated_ino = std::fs::symlink_metadata(&unrelated).unwrap().ino();
+    let stale_other = shared.path().join("stale-other.sock");
+    drop(UnixListener::bind(&stale_other).unwrap());
+    let stale_other_ino = std::fs::symlink_metadata(&stale_other).unwrap().ino();
+
+    let cfg = config(shared.path());
+    assert!(!cfg.clear_plugin_sockets);
+    let m = DevicePluginManager::start(cfg).unwrap();
+    assert!(m.socket_path().exists());
+    assert_eq!(
+        std::fs::symlink_metadata(&unrelated).unwrap().ino(),
+        unrelated_ino
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&stale_other).unwrap().ino(),
+        stale_other_ino
+    );
+    m.shutdown().await;
+}

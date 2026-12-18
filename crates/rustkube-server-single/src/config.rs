@@ -519,6 +519,12 @@ pub struct ServerConfig {
     /// plugins). The built-in runtime's kubelet serves `kubelet.sock` there
     /// while the runtime can create device nodes (F-300).
     pub device_plugin_dir: Option<PathBuf>,
+    /// Opt in to removing pre-existing non-hidden `*.sock` sockets on start in
+    /// a custom dedicated [`Self::device_plugin_dir`]
+    /// (`--clear-device-plugin-sockets`). Always enabled for the default
+    /// `/var/lib/kubelet/device-plugins`; never enable on a shared directory
+    /// such as `/run`.
+    pub clear_device_plugin_sockets: bool,
     /// Node-pressure eviction thresholds and timing (`--eviction-*`).
     pub eviction: rk_kubelet::eviction::EvictionConfig,
     /// Graceful node shutdown (`--shutdown-grace-period*`). Default ON
@@ -1196,6 +1202,7 @@ impl ServerConfig {
             insecure_registries: Vec::new(),
             allow_absolute_oci_tar_paths: false,
             device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
+            clear_device_plugin_sockets: false,
             eviction: rk_kubelet::eviction::EvictionConfig::default(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             managed_runtime: None,

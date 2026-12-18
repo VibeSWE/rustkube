@@ -232,7 +232,13 @@ Options:
   --allow-absolute-oci-tar-paths[=BOOL]  Strip leading `/` on regular/dir OCI tar paths (default: false).
   --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
                                runtime can create device nodes (default:
-                               /var/lib/kubelet/device-plugins; empty: no device plugins)
+                               /var/lib/kubelet/device-plugins; empty: no device plugins).
+                               Only the default dir clears pre-existing non-hidden *.sock
+                               sockets on start unless --clear-device-plugin-sockets is set.
+  --clear-device-plugin-sockets[=BOOL]
+                               Opt in to clearing pre-existing non-hidden *.sock sockets on
+                               start in a custom dedicated --device-plugin-dir (never use on
+                               a shared dir such as /run; default: false).
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
                                nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
@@ -1150,6 +1156,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--no-metrics-api" => |c, on| c.enable_metrics_api = !on,
         "--no-aggregation" => |c, on| c.enable_aggregation = !on,
         "--allow-absolute-oci-tar-paths" => |c, on| c.allow_absolute_oci_tar_paths = on,
+        "--clear-device-plugin-sockets" => |c, on| c.clear_device_plugin_sockets = on,
         "--allow-volatile-wal" => |c, on| c.wal.allow_volatile = on,
         "--anonymous-auth" => |c, on| c.anonymous_auth = on,
         "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,
@@ -2895,35 +2902,7 @@ mod tests {
         assert!(!parse("enable-metrics-api: true\n", &["--no-metrics-api"]));
     }
 
-    #[test]
-    fn device_plugin_dir_defaults_to_upstream_and_empty_turns_it_off() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let parse = |yaml: &str, extra: &[&str]| {
-            let path = dir.path().join("config.yaml");
-            std::fs::write(&path, yaml).unwrap();
-            let path = path.to_str().unwrap().to_owned();
-            let mut v = vec!["server", "--config", path.as_str(), "--single-node"];
-            v.extend_from_slice(extra);
-            match parse_args(v).unwrap() {
-                Command::RunSingleNode(cfg) => cfg.device_plugin_dir,
-                _ => panic!("expected RunSingleNode"),
-            }
-        };
-        let dp = |p: &str| Some(PathBuf::from(p));
-        assert_eq!(parse("", &[]), dp("/var/lib/kubelet/device-plugins"));
-        assert_eq!(
-            parse("", &["--device-plugin-dir", "/run/dp"]),
-            dp("/run/dp")
-        );
-        assert_eq!(parse("", &["--device-plugin-dir="]), None);
-        assert_eq!(parse("device-plugin-dir: /srv/dp\n", &[]), dp("/srv/dp"));
-        assert_eq!(parse("device-plugin-dir: \"\"\n", &[]), None);
-        // The command line comes after the file, so it wins.
-        assert_eq!(
-            parse("device-plugin-dir: \"\"\n", &["--device-plugin-dir=/x"]),
-            dp("/x")
-        );
-    }
+    mod device_plugin_tests;
 
     #[test]
     fn shutdown_grace_flags_default_on_and_resolve_like_upstream() {
