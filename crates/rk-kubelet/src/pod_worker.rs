@@ -7986,13 +7986,23 @@ impl<E: KubeletEnv> Worker<E> {
         &self,
         c: &v1::Container,
         image: &ImageRef,
+        sources: &VolumeSources,
     ) -> Result<crate::runtime::SecurityConfig> {
-        let sec = security_config_with_seccomp_default(
+        let mut sec = security_config_with_seccomp_default(
             &self.pod,
             c,
             image,
             self.sh.config.seccomp_default,
         )?;
+        for vol in &self.pod.spec.volumes {
+            if let Some((claim, _)) = crate::volumes::volume_claim(&self.pod, vol) {
+                if let Some(&gid) = sources.claim_gids.get(&claim) {
+                    if !sec.groups.contains(&gid) {
+                        sec.groups.push(gid);
+                    }
+                }
+            }
+        }
         self.check_apparmor(c, &sec.apparmor_profile)?;
         if !self
             .sh
@@ -8129,7 +8139,7 @@ impl<E: KubeletEnv> Worker<E> {
             env,
             mounts,
             devices: all_devices,
-            security: self.build_container_security(c, image)?,
+            security: self.build_container_security(c, image, sources)?,
             resources: container_resource_limits(c, pod.spec.resources.as_deref())?,
             log_path: log_path(&self.sh.config.log_root, pod, &c.name, attempt),
             stdin: c.stdin,

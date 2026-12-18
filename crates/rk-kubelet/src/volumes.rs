@@ -53,7 +53,8 @@ pub use crate::csi_claim::{
     CSI_ATTR_EPHEMERAL, CSI_ATTR_POD_NAME, CSI_ATTR_POD_NAMESPACE, CSI_ATTR_POD_UID,
     CSI_ATTR_SERVICE_ACCOUNT_NAME, CSI_ATTR_SERVICE_ACCOUNT_TOKENS,
     CSI_TOKEN_DEFAULT_EXPIRATION_SECONDS, CsiSecrets, LOCAL_VOLUME_FS_GROUP_POLICY, SecretRef,
-    driver_fs_group_policy, node_affinity_hold, node_secrets, operation_csi_volume,
+    VOLUME_GID_ANNOTATION, driver_fs_group_policy, node_affinity_hold, node_secrets,
+    operation_csi_volume, pv_volume_gid,
 };
 use crate::csi_claim::{check_claim_volume_mode, volume_used};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
@@ -868,6 +869,8 @@ pub struct VolumeSources {
     pub claims: BTreeMap<String, ClaimSource>,
     /// Resolved PV / PVC capacity in bytes by claim name (for volume stats).
     pub claim_capacity: BTreeMap<String, u64>,
+    /// Supplementary GID from a bound PV's `pv.beta.kubernetes.io/gid` annotation, keyed by claim.
+    pub claim_gids: BTreeMap<String, u32>,
     /// Inline `csi` ephemeral volume resolutions by volume name.
     pub inline_csi: BTreeMap<String, InlineCsiSource>,
     /// Monotonic refresh generation incremented on each refresh fetch so
@@ -943,6 +946,7 @@ impl core::fmt::Debug for VolumeSources {
             .field("token_lifetimes", &self.token_lifetimes)
             .field("claims", &self.claims)
             .field("claim_capacity", &self.claim_capacity)
+            .field("claim_gids", &self.claim_gids)
             .field("inline_csi", &self.inline_csi)
             .field("csi_republish_generation", &self.csi_republish_generation)
             .field(
@@ -1584,6 +1588,7 @@ async fn resolve_claim<C: RkClient>(
         return Ok(ClaimSource::Pending(why));
     }
     crate::volume_metrics::record_claim_capacity(&mut out.claim_capacity, claim, &pv, &pvc);
+    crate::csi_claim::record_claim_gid(&mut out.claim_gids, claim, &pv);
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,

@@ -8292,3 +8292,88 @@ fn nfs_volumes_plan_mount_options_read_only_and_subpath() {
         rk_kubelet::ErrorKind::Unsupported
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn pv_volume_gid_annotation_is_merged_into_supplemental_groups() {
+    use rk_kubelet::volumes::{VOLUME_GID_ANNOTATION, pv_volume_gid};
+
+    let pv_with = |val: Option<&str>| {
+        let mut pv = v1::PersistentVolume::default();
+        if let Some(v) = val {
+            pv.metadata.annotations = Some(BTreeMap::from([(
+                VOLUME_GID_ANNOTATION.to_owned(),
+                v.to_owned(),
+            )]));
+        }
+        pv
+    };
+    assert_eq!(pv_volume_gid(&pv_with(None)), None);
+    assert_eq!(pv_volume_gid(&pv_with(Some("777"))), Some(777));
+    assert_eq!(pv_volume_gid(&pv_with(Some("0"))), Some(0));
+    assert_eq!(pv_volume_gid(&pv_with(Some("-1"))), None);
+    assert_eq!(pv_volume_gid(&pv_with(Some("not-a-gid"))), None);
+    assert_eq!(pv_volume_gid(&pv_with(Some("999999999999"))), None);
+
+    let h = Harness::start().await;
+    let driver = "gid.csi.example.com";
+    no_attach_driver(&h, driver);
+    bound_csi_claim_with(&h, "gid777", None, driver, "h-777", |pv| {
+        pv.metadata.annotations = Some(BTreeMap::from([(
+            VOLUME_GID_ANNOTATION.to_owned(),
+            "777".to_owned(),
+        )]));
+    });
+    let mut p = claim_pod("gid-pod", "gid777", false);
+    p.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+        supplemental_groups: Some(vec![10, 777]),
+        ..v1::PodSecurityContext::default()
+    }));
+    h.create_pod(&p);
+    wait_until("gid pod running", Duration::from_secs(60), || {
+        h.pod("gid-pod")
+            .is_some_and(|pod| pod.status.phase == "Running")
+    })
+    .await;
+    let running = h.pod("gid-pod").expect("running pod");
+    let groups: Vec<i64> = running
+        .status
+        .container_statuses
+        .first()
+        .and_then(|s| s.user.as_deref())
+        .and_then(|u| u.linux.as_deref())
+        .map(|l| l.supplemental_groups.clone())
+        .unwrap_or_default();
+    assert!(groups.contains(&777), "expected gid 777 in {groups:?}");
+    assert_eq!(
+        groups.iter().filter(|&&g| g == 777).count(),
+        1,
+        "gid 777 must not be duplicated in {groups:?}"
+    );
+    assert!(groups.contains(&10), "expected gid 10 in {groups:?}");
+
+    // Also verify when pod.spec.securityContext has no supplementalGroups.
+    bound_csi_claim_with(&h, "gid888", None, driver, "h-888", |pv| {
+        pv.metadata.annotations = Some(BTreeMap::from([(
+            VOLUME_GID_ANNOTATION.to_owned(),
+            "888".to_owned(),
+        )]));
+    });
+    h.create_pod(&claim_pod("gid-pod-2", "gid888", false));
+    wait_until("gid pod 2 running", Duration::from_secs(60), || {
+        h.pod("gid-pod-2")
+            .is_some_and(|pod| pod.status.phase == "Running")
+    })
+    .await;
+    let running2 = h.pod("gid-pod-2").expect("running pod 2");
+    let groups2: Vec<i64> = running2
+        .status
+        .container_statuses
+        .first()
+        .and_then(|s| s.user.as_deref())
+        .and_then(|u| u.linux.as_deref())
+        .map(|l| l.supplemental_groups.clone())
+        .unwrap_or_default();
+    assert!(groups2.contains(&888), "expected gid 888 in {groups2:?}");
+
+    h.kubelet.shutdown().await;
+}
