@@ -9487,6 +9487,10 @@ impl<E: KubeletEnv> Worker<E> {
         self.sh
             .registry
             .set_stage(&self.uid, WorkerStage::Terminating);
+        // Drop VolumeSourceCache refs immediately when entering termination so a
+        // replacement pod scheduled during graceful shutdown (e.g. CoreDNS
+        // lameduck) does not inherit a stale unwatched ConfigMap/Secret.
+        self.sh.volume_cache.release_pod(&self.uid);
         let mut delay = defaults::CLEANUP_RETRY_INITIAL;
         let mut cleaned = false;
         loop {

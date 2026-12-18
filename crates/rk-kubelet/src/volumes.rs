@@ -2581,24 +2581,12 @@ impl VolumeSourceCache {
         ns: &str,
         name: &str,
     ) -> Result<Option<ConfigMapData>> {
-        self.get_config_map_tracked(client, ctx, ns, name, false)
-            .await
-    }
-
-    async fn get_config_map_tracked<C: RkClient + 'static>(
-        &self,
-        client: &Arc<C>,
-        ctx: &RequestContext,
-        ns: &str,
-        name: &str,
-        pod_tracked: bool,
-    ) -> Result<Option<ConfigMapData>> {
         let key = SourceKey {
             kind: SourceKind::ConfigMap,
             namespace: ns.to_owned(),
             name: name.to_owned(),
         };
-        match self.get_or_fetch(client, ctx, key, pod_tracked).await? {
+        match self.get_or_fetch(client, ctx, key, false, self.ttl).await? {
             Some(CachedPayload::ConfigMap(d)) => Ok(Some(d)),
             _ => Ok(None),
         }
@@ -2615,23 +2603,12 @@ impl VolumeSourceCache {
         ns: &str,
         name: &str,
     ) -> Result<Option<SecretData>> {
-        self.get_secret_tracked(client, ctx, ns, name, false).await
-    }
-
-    async fn get_secret_tracked<C: RkClient + 'static>(
-        &self,
-        client: &Arc<C>,
-        ctx: &RequestContext,
-        ns: &str,
-        name: &str,
-        pod_tracked: bool,
-    ) -> Result<Option<SecretData>> {
         let key = SourceKey {
             kind: SourceKind::Secret,
             namespace: ns.to_owned(),
             name: name.to_owned(),
         };
-        match self.get_or_fetch(client, ctx, key, pod_tracked).await? {
+        match self.get_or_fetch(client, ctx, key, false, self.ttl).await? {
             Some(CachedPayload::Secret(d)) => Ok(Some(d)),
             _ => Ok(None),
         }
@@ -2643,6 +2620,7 @@ impl VolumeSourceCache {
         ctx: &RequestContext,
         key: SourceKey,
         pod_tracked: bool,
+        max_age: Duration,
     ) -> Result<Option<CachedPayload>> {
         loop {
             let follower = {
@@ -2656,7 +2634,7 @@ impl VolumeSourceCache {
                         fetched_at,
                         watched,
                         ..
-                    }) if *watched || fetched_at.elapsed() < self.ttl => {
+                    }) if *watched || fetched_at.elapsed() < max_age => {
                         return Ok(Some(payload.clone()));
                     }
                     _ => {}
@@ -3405,7 +3383,7 @@ pub(crate) async fn fetch_cached_for_pod<C: RkClient + 'static>(
     let pod = fetch.pod;
     let prev = fetch.prev;
     let refresh_tokens = fetch.refresh_tokens;
-    if !pod.metadata.uid.is_empty() {
+    if !pod.metadata.uid.is_empty() && pod.metadata.deletion_timestamp.is_none() {
         cache.retain_pod(pod);
     }
     let mut out = VolumeSources::default();
@@ -3453,13 +3431,28 @@ impl PendingSources {
         cache: &VolumeSourceCache,
     ) -> Result<VolumeSources> {
         let pod = fetch.pod;
-        let tracked = !pod.metadata.uid.is_empty();
+        let tracked = !pod.metadata.uid.is_empty() && pod.metadata.deletion_timestamp.is_none();
+        // On a pod's initial fetch, cap unwatched mutable cache reuse to 1s so
+        // concurrent startup bursts still coalesce while rolling updates / pod
+        // replacements pick up recent ConfigMap/Secret edits without waiting 60s.
+        let max_age = if fetch.prev.is_none() {
+            cache.ttl.min(Duration::from_secs(1))
+        } else {
+            cache.ttl
+        };
         let (cms, secrets, tokens) = referenced(pod);
         let ns = pod.metadata.namespace.as_str();
+        let key = |kind, name: &str| SourceKey {
+            kind,
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+        };
         for name in cms {
-            let got = cache
-                .get_config_map_tracked(client, ctx, ns, &name, tracked)
-                .await?;
+            let k = key(SourceKind::ConfigMap, &name);
+            let got = match cache.get_or_fetch(client, ctx, k, tracked, max_age).await? {
+                Some(CachedPayload::ConfigMap(d)) => Some(d),
+                _ => None,
+            };
             self.sources.config_maps.insert(name, got);
         }
         for name in secrets {
@@ -3468,9 +3461,11 @@ impl PendingSources {
             if self.sources.secrets.contains_key(&name) {
                 continue;
             }
-            let got = cache
-                .get_secret_tracked(client, ctx, ns, &name, tracked)
-                .await?;
+            let k = key(SourceKind::Secret, &name);
+            let got = match cache.get_or_fetch(client, ctx, k, tracked, max_age).await? {
+                Some(CachedPayload::Secret(d)) => Some(d),
+                _ => None,
+            };
             self.sources.secrets.insert(name, got);
         }
 
