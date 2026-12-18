@@ -114,6 +114,20 @@ fn assert_summary_shape(v: &Value, pod_uid: &str) {
         "{v}"
     );
     assert!(node["rlimit"]["maxpid"].as_u64().is_some(), "{v}");
+    if std::path::Path::new("/proc/pressure/cpu").is_file() {
+        assert!(
+            cpu["psi"]["some"]["total"].as_u64().is_some(),
+            "node cpu psi: {v}"
+        );
+        assert!(
+            mem["psi"]["full"]["total"].as_u64().is_some(),
+            "node memory psi: {v}"
+        );
+        assert!(
+            node["io"]["psi"]["some"]["total"].as_u64().is_some(),
+            "node io psi: {v}"
+        );
+    }
     let pods = v["pods"].as_array().unwrap();
     let pod = pods
         .iter()
@@ -225,7 +239,9 @@ async fn stats_summary_served_and_authorized_as_nodes_stats() {
         "{body}"
     );
     assert!(
-        v["node"].get("fs").is_none() && v["node"].get("network").is_none(),
+        v["node"].get("fs").is_none()
+            && v["node"].get("network").is_none()
+            && v["node"].get("io").is_none(),
         "{body}"
     );
 

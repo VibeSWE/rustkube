@@ -106,10 +106,21 @@ class ListTest(unittest.TestCase):
         d = plan.build_plan(rows, "default", 3)
         s = plan.build_plan(rows, "slow", 3)
         a = plan.build_plan(rows, "all", 3)
+        ser = plan.build_plan(rows, "serial", 1)
         self.assertEqual(d["selected"], 438)
         self.assertEqual(d["selected"] + s["selected"], a["selected"])
+        self.assertEqual(ser["selected"], 9)
         names = {x for sh in d["shards"] for x in sh["names"]}
         self.assertFalse(any("[Slow]" in x or "[Serial]" in x for x in names))
+        ser_names = [x for sh in ser["shards"] for x in sh["names"]]
+        self.assertTrue(all("[Serial]" in x and "[NodeConformance]" in x for x in ser_names))
+        self.assertFalse(any("[Disruptive]" in x or "[Flaky]" in x or "[Alpha]" in x or "[Feature:" in x for x in ser_names))
+        self.assertEqual(sum(1 for x in ser_names if "KubeletPSI" in x), 3)
+        self.assertTrue(any("/configz" in x for x in ser_names))
+        self.assertTrue(any("MirrorPod" in x for x in ser_names))
+        self.assertEqual(sum(1 for x in ser_names if "Container Runtime blackbox test" in x), 4)
+        needs_by_name = dict(rows)
+        self.assertTrue(all(needs_by_name[x] == () for x in ser_names))
 
     def test_host_variants(self):
         # An AppArmor host registers the "with AppArmor" specs, not the "without" ones: the host's
@@ -185,6 +196,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(pin, wf)
         with open(os.path.join(HERE, "common.sh")) as f:
             self.assertIn(pin, f.read())
+        self.assertIn("options: [default, slow, all, serial]", wf)
+        self.assertIn('if [ "$TIER" = "serial" ]; then procs=1; fi', wf)
 
     def test_shell_syntax_and_help(self):
         for s in ("run-rustkube.sh", "run-upstream.sh", "common.sh"):
