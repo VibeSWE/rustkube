@@ -27,4 +27,4 @@ pub use eval::QueryScratch;
 pub use jsonpath::JsonPath;
 /// Re-export of [`kctl_dyndoc::ScratchBuf`] for callers that evaluate queries in place.
 pub use kctl_dyndoc::ScratchBuf;
-pub use sort::sort_list_indices;
+pub use sort::{parse_quantity_millis, sort_list_indices};

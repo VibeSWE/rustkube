@@ -12,7 +12,9 @@ use std::fs;
 use std::path::Path;
 
 use kctl_dyndoc::{DynDoc, DynNode, NodeId, ParseLimits, ScratchBuf, encode_node_json, parse_json};
-use kctl_query::{CustomColumns, JsonPath, QueryErrorKind, QueryScratch, sort_list_indices};
+use kctl_query::{
+    CustomColumns, JsonPath, QueryErrorKind, QueryScratch, parse_quantity_millis, sort_list_indices,
+};
 
 fn cases_doc() -> DynDoc {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/golden/query/cases.json");
@@ -462,11 +464,11 @@ fn sort_list_indices_handles_numbers_missing_values_and_ties() {
     let root = doc.root();
     assert_eq!(
         sort_list_indices(&doc, root, ".rank").expect("sort by rank"),
-        vec![5, 0, 3, 1, 4, 2]
+        vec![2, 5, 0, 3, 1, 4]
     );
     assert_eq!(
         sort_list_indices(&doc, root, ".score").expect("sort by score"),
-        vec![5, 1, 4, 0, 3, 2]
+        vec![2, 5, 1, 4, 0, 3]
     );
     assert_eq!(
         sort_list_indices(&doc, root, "{.name}").expect("sort braced path"),
@@ -475,7 +477,7 @@ fn sort_list_indices_handles_numbers_missing_values_and_ties() {
     let items_node = doc.get_field(root, "items").expect("items field");
     assert_eq!(
         sort_list_indices(&doc, items_node, ".rank").expect("sort by array node"),
-        vec![5, 0, 3, 1, 4, 2]
+        vec![2, 5, 0, 3, 1, 4]
     );
     let err = sort_list_indices(&doc, doc.get_field(root, "items").expect("items"), ".bad[")
         .expect_err("invalid sort path");
@@ -498,6 +500,128 @@ fn sort_list_indices_accepts_paths_without_leading_dot() {
             "expr `{expr}`"
         );
     }
+}
+
+#[test]
+fn sort_list_indices_orders_missing_resources_first_and_quantities_numerically() {
+    let doc = parse_json(
+        br#"{"items":[
+            {
+                "metadata":{"name":"sorted-pod1"},
+                "resources":{
+                    "limits":{"cpu":"250m","memory":"64Mi"},
+                    "requests":{"cpu":"500m","memory":"128Mi"}
+                }
+            },
+            {
+                "metadata":{"name":"sorted-pod2"},
+                "resources":{
+                    "limits":{"cpu":"0.5","memory":"1G"},
+                    "requests":{"cpu":"1","memory":"2G"}
+                }
+            },
+            {"metadata":{"name":"sorted-pod3"}}
+        ]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse sorted pods doc");
+    let root = doc.root();
+    let items_node = doc.get_field(root, "items").expect("items field");
+    for expr in [
+        ".resources.limits.cpu",
+        ".resources.limits.memory",
+        ".resources.requests.cpu",
+        ".resources.requests.memory",
+    ] {
+        let order = sort_list_indices(&doc, items_node, expr).expect("sort by resource quantity");
+        let names: Vec<&str> = order
+            .iter()
+            .map(|&index| {
+                doc.get_field(items_node_by_index(&doc, items_node, index), "metadata")
+                    .and_then(|metadata| doc.get_field(metadata, "name"))
+                    .and_then(|name| doc.as_str(name))
+                    .expect("pod name")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["sorted-pod3", "sorted-pod1", "sorted-pod2"],
+            "expr `{expr}`"
+        );
+    }
+}
+
+fn items_node_by_index(doc: &DynDoc, items_node: NodeId, index: usize) -> NodeId {
+    doc.array(items_node).expect("items array")[index]
+}
+
+#[test]
+fn parse_quantity_millis_handles_kubernetes_quantities() {
+    let left = parse_quantity_millis("64Mi").expect("64Mi");
+    let right = parse_quantity_millis("1G").expect("1G");
+    assert!(left < right, "64Mi < 1G");
+
+    let left = parse_quantity_millis("250m").expect("250m");
+    let right = parse_quantity_millis("0.5").expect("0.5");
+    assert!(left < right, "250m < 0.5");
+
+    let left = parse_quantity_millis("128Mi").expect("128Mi");
+    let right = parse_quantity_millis("2G").expect("2G");
+    assert!(left < right, "128Mi < 2G");
+
+    let left = parse_quantity_millis("500m").expect("500m");
+    let right = parse_quantity_millis("1").expect("1");
+    assert!(left < right, "500m < 1");
+
+    assert_eq!(parse_quantity_millis("1000m"), parse_quantity_millis("1"));
+    assert_eq!(
+        parse_quantity_millis("1024Ki"),
+        parse_quantity_millis("1Mi")
+    );
+    assert_eq!(parse_quantity_millis("1e3"), parse_quantity_millis("1k"));
+    assert_eq!(parse_quantity_millis("1E-3"), parse_quantity_millis("1m"));
+    assert_eq!(
+        parse_quantity_millis("-2Mi"),
+        Some(-(2_i128 * 1024 * 1024 * 1000))
+    );
+    assert_eq!(parse_quantity_millis("+1.5"), Some(1500));
+
+    for invalid in [
+        "sorted-pod1",
+        "1.2.3",
+        "",
+        " ",
+        "2026-01-01",
+        "1Gx",
+        "1e",
+        ".5.1",
+        ".",
+        "+",
+    ] {
+        assert_eq!(
+            parse_quantity_millis(invalid),
+            None,
+            "`{invalid}` must not parse as a quantity"
+        );
+    }
+}
+
+#[test]
+fn sort_list_indices_preserves_original_order_for_equal_quantities() {
+    let doc = parse_json(
+        br#"{"items":[
+            {"name":"first","q":"1000m"},
+            {"name":"second","q":"1"},
+            {"name":"third","q":"1.0"}
+        ]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse equal quantity doc");
+    let root = doc.root();
+    assert_eq!(
+        sort_list_indices(&doc, root, ".q").expect("sort equal quantities"),
+        vec![0, 1, 2]
+    );
 }
 
 #[test]

@@ -11,9 +11,9 @@ use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_yaml, field, field_i64, field_str, get_json, j_doc, map_pairs, node_j, now_rfc3339,
-    object_namespace, patch_object_with_options, path_node, path_str, singular, usage_error,
-    write_line, write_text,
+    J, doc_yaml, field, field_bool, field_i64, field_str, get_json, j_doc, map_pairs, node_j,
+    now_rfc3339, object_namespace, patch_object_with_options, path_node, path_str, singular,
+    usage_error, write_line, write_text,
 };
 
 /// Revision annotation set on Deployment ReplicaSets.
@@ -122,6 +122,14 @@ async fn run_rollout_one(
     let name = args.name.as_str();
     match args.action {
         RolloutAction::Restart => {
+            if resource.kind == "Deployment" {
+                let live = get_json(client, &gvr, namespace, name).await?;
+                if deployment_paused(&live) {
+                    return Err(usage_error(
+                        "can't restart paused deployment (run rollout resume first)",
+                    ));
+                }
+            }
             let patch = j_doc(&J::obj(vec![(
                 "spec",
                 J::obj(vec![(
@@ -439,10 +447,9 @@ async fn list_revision_entries(
     client: &kctl_client::KubeClient,
     resource: &kctl_discovery::ApiResource,
     namespace: Option<&str>,
-    name: &str,
+    target: &DynDoc,
 ) -> Result<Vec<RevisionEntry>, CmdError> {
-    let target = get_json(client, &resource.gvr(), namespace, name).await?;
-    let owner_uid = path_str(&target, &["metadata", "uid"])
+    let owner_uid = path_str(target, &["metadata", "uid"])
         .unwrap_or("")
         .to_owned();
     if resource.kind == "StatefulSet" || resource.kind == "DaemonSet" {
@@ -479,7 +486,7 @@ async fn list_revision_entries(
         return Ok(entries);
     }
     let replicasets = ctx.resolve_resource("replicaset").await?;
-    let selector = selector_from_workload(&target);
+    let selector = selector_from_workload(target);
     let options = ListOptions {
         label_selector: selector,
         accept: Some(MIME_JSON.to_owned()),
@@ -511,6 +518,10 @@ async fn list_revision_entries(
     }
     entries.sort_by_key(|entry| entry.revision);
     Ok(entries)
+}
+
+fn deployment_paused(doc: &DynDoc) -> bool {
+    path_node(doc, &["spec"]).and_then(|spec| field_bool(doc, spec, "paused")) == Some(true)
 }
 
 fn controller_revision_template(doc: &DynDoc) -> Option<kctl_dyndoc::NodeId> {
@@ -567,7 +578,8 @@ async fn print_revision_detail(
             resource.kind
         )));
     }
-    let entries = list_revision_entries(ctx, client, resource, namespace, name).await?;
+    let live = get_json(client, &resource.gvr(), namespace, name).await?;
+    let entries = list_revision_entries(ctx, client, resource, namespace, &live).await?;
     let target = i64::try_from(revision).ok();
     let Some(entry) = entries.iter().find(|entry| Some(entry.revision) == target) else {
         return Err(usage_error(format!(
@@ -606,7 +618,8 @@ async fn history_rows(
             resource.kind
         )));
     }
-    let entries = list_revision_entries(ctx, client, resource, namespace, name).await?;
+    let live = get_json(client, &resource.gvr(), namespace, name).await?;
+    let entries = list_revision_entries(ctx, client, resource, namespace, &live).await?;
     Ok(entries
         .into_iter()
         .map(|entry| vec![entry.revision.to_string(), entry.change_cause])
@@ -629,7 +642,13 @@ async fn undo_rollout(
             resource.kind
         )));
     }
-    let entries = list_revision_entries(ctx, client, resource, namespace, &args.name).await?;
+    let live = get_json(client, &resource.gvr(), namespace, &args.name).await?;
+    if resource.kind == "Deployment" && deployment_paused(&live) {
+        return Err(usage_error(
+            "you cannot rollback a paused deployment; resume it first with 'kubectl rollout resume' and try again",
+        ));
+    }
+    let entries = list_revision_entries(ctx, client, resource, namespace, &live).await?;
     if entries.is_empty() {
         return Err(usage_error("no rollout history found"));
     }
@@ -667,7 +686,6 @@ async fn undo_rollout(
     }
     let patch = j_doc(&J::Object(patch_pairs))?;
     if args.dry_run == DryRunMode::Client {
-        let live = get_json(client, &resource.gvr(), namespace, &args.name).await?;
         let updated = apply_merge_patch(&live, &patch)?;
         return Ok(Some(updated));
     }

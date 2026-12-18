@@ -1467,6 +1467,81 @@ async fn rollout_status_restart_pause_resume_history_and_undo() {
     );
 }
 
+#[tokio::test]
+async fn rollout_undo_and_restart_reject_paused_deployment() {
+    let (_server, mock, ctx) = harness().await;
+    seed_rollout_deployment(&mock).await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"Deployment",
+          "metadata":{"name":"roll","namespace":"default","uid":"roll-uid","generation":2},
+          "spec":{"replicas":2,"paused":true,"selector":{"matchLabels":{"app":"roll"}},"template":{"metadata":{"labels":{"app":"roll"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}},
+          "status":{"observedGeneration":2,"replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}
+        }"#,
+    );
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            to_revision: Some(1),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("rollout undo on paused deployment");
+    assert!(
+        error.to_string().contains(
+            "you cannot rollback a paused deployment; resume it first with 'kubectl rollout resume' and try again"
+        ),
+        "{error}"
+    );
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Restart,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("rollout restart on paused deployment");
+    assert!(
+        error
+            .to_string()
+            .contains("can't restart paused deployment (run rollout resume first)"),
+        "{error}"
+    );
+
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "roll");
+    assert_eq!(jbool(&dep, &["spec", "paused"]), Some(true));
+    let restarted = jstr(
+        &dep,
+        &[
+            "spec",
+            "template",
+            "metadata",
+            "annotations",
+            "kubectl.kubernetes.io/restartedAt",
+        ],
+    );
+    assert!(
+        restarted.is_none(),
+        "paused restart must not patch deployment"
+    );
+}
+
 fn jstr_pod<'a>(doc: &'a DynDoc, node: NodeId, key: &str) -> Option<&'a str> {
     doc.get_field(node, key).and_then(|id| doc.as_str(id))
 }
