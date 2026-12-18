@@ -92,8 +92,11 @@ fn reclaim_frees_pre_r6_orphans_and_keeps_live_reservations() {
     rewrite(&a, core::slice::from_ref(&legacy), "ns/live");
     // A pre-R6 process crashed after reserving a ClusterIP + NodePort and
     // before writing its Service; an R5 claim leaked one more NodePort.
-    rewrite(&a, &[ip_key("10.96.0.50"), port(30500)], "ns/ghost");
-    rewrite(&a, &[port(30501)], "v2:ns/gone|00000000000000ab|1700000000");
+    // Stay in the static-reserved NodePort band (30000..=30085), matching
+    // 10.96.0.50 in the static IP band, so `rewrite` cannot overwrite `live`'s
+    // dynamically allocated ports (30086..=32767).
+    rewrite(&a, &[ip_key("10.96.0.50"), port(30050)], "ns/ghost");
+    rewrite(&a, &[port(30051)], "v2:ns/gone|00000000000000ab|1700000000");
     assert_eq!(
         block_on(a.reclaim_legacy_orphan_service_reservations()).unwrap(),
         3
@@ -106,7 +109,7 @@ fn reclaim_frees_pre_r6_orphans_and_keeps_live_reservations() {
         block_on(a.reclaim_legacy_orphan_service_reservations()).unwrap(),
         0
     );
-    let (c, o) = req(&a, Method::Post, SVCS, node_port("n", 30500));
+    let (c, o) = req(&a, Method::Post, SVCS, node_port("n", 30050));
     assert_eq!(c, 201, "{o}");
     assert_consistent(&a);
 }
@@ -117,7 +120,9 @@ fn reclaim_is_race_free_against_concurrent_r6_writes() {
     let a = ApiPipeline::new(store.clone());
     let (c, live) = req(&a, Method::Post, SVCS, lb_local("live"));
     assert_eq!(c, 201, "{live}");
-    rewrite(&a, &[ip_key("10.96.0.50"), port(30500)], "ns/ghost");
+    // Keep the orphan port in the static-reserved band (30000..=30085) so it
+    // cannot collide with `live`'s dynamically allocated ports (30086..=32767).
+    rewrite(&a, &[ip_key("10.96.0.50"), port(30050)], "ns/ghost");
     // Right after the reservations were read at `r1`: `live` is deleted
     // (its values released in the same batch, so the reclaim's `Exact`
     // deletes conflict) and `late` reserves new values (after `r1`).
