@@ -1048,19 +1048,26 @@ fn evaluate_stale_pods(inv: &storage::SnapshotInventory) -> Check {
             Status::Pass,
             "snapshot.stale_pods",
             "snapshot",
-            "no stale or stuck Pods (Failed, Unknown, ContainerCreating, ContainerStatusUnknown) in snapshot",
+            "no Failed, Unknown, ContainerStatusUnknown, or ContainerCreating Pods in snapshot",
             "",
             json!({
                 "stale_count": 0,
+                "terminal_or_unknown_count": 0,
+                "in_progress_count": 0,
                 "by_reason": {},
                 "samples": [],
             }),
         );
     }
     let mut by_reason: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut in_progress_count = 0usize;
     for p in &inv.stale_pods {
         *by_reason.entry(p.reason.as_str()).or_insert(0) += 1;
+        if p.reason == "ContainerCreating" {
+            in_progress_count += 1;
+        }
     }
+    let terminal_or_unknown_count = inv.stale_pods.len().saturating_sub(in_progress_count);
     let mut sorted: Vec<&storage::StalePodInfo> = inv.stale_pods.iter().collect();
     sorted.sort_by(|a, b| a.namespace.cmp(&b.namespace).then(a.name.cmp(&b.name)));
     let samples: Vec<Value> = sorted
@@ -1073,6 +1080,9 @@ fn evaluate_stale_pods(inv: &storage::SnapshotInventory) -> Check {
                 "phase": p.phase,
                 "reason": p.reason,
                 "node_name": p.node_name,
+                "creation_timestamp": p.creation_timestamp,
+                "owner_kind": p.owner_kind,
+                "owner_name": p.owner_name,
             })
         })
         .collect();
@@ -1086,18 +1096,25 @@ fn evaluate_stale_pods(inv: &storage::SnapshotInventory) -> Check {
         "snapshot.stale_pods",
         "snapshot",
         format!(
-            "{} stale or stuck Pod(s) ({breakdown}) will be imported verbatim; \
-             RustKube preserves imported Pod objects and PodGC only sweeps terminal Pods \
-             above 12,500, while Pending/ContainerCreating Pods without \
-             activeDeadlineSeconds retry indefinitely",
+            "{} Pod(s) require attention ({breakdown}; {terminal_or_unknown_count} \
+             terminal/unknown, {in_progress_count} in-progress ContainerCreating — \
+             offline preflight inspects creationTimestamp and cannot prove live stuck \
+             duration). Imported Pods are kept verbatim; PodGC only sweeps terminal \
+             Pods above 12,500, orphaned Pods on deleted Nodes (not preserved verbatim \
+             Nodes), and terminating Pods on out-of-service NotReady Nodes, while \
+             Pending/ContainerCreating Pods without activeDeadlineSeconds retry \
+             indefinitely under Always/OnFailure",
             inv.stale_pods.len(),
         ),
-        "review and delete unwanted terminal (Failed/Error), ContainerStatusUnknown, or \
-         long-stuck ContainerCreating Pods before or after cutover (e.g. \
-         `kubectl delete pod -n <ns> <name>`); for Pods pinned to un-rejoined legacy \
-         Nodes, remove them explicitly once the replacement workload is verified",
+        "review and delete unwanted Failed/Error, ContainerStatusUnknown, or \
+         long-stuck ContainerCreating Pods (checking creationTimestamp and controller \
+         owner) before or after cutover (e.g. `kubectl delete pod -n <ns> <name>`); \
+         for Pods pinned to un-rejoined legacy Nodes, delete them explicitly once the \
+         replacement workload is verified",
         json!({
             "stale_count": inv.stale_pods.len(),
+            "terminal_or_unknown_count": terminal_or_unknown_count,
+            "in_progress_count": in_progress_count,
             "by_reason": by_reason,
             "samples": samples,
             "truncated": inv.stale_pods.len() > SAMPLE_LIMIT,
@@ -1937,43 +1954,4 @@ fn apply_single_flags(
 }
 
 #[cfg(test)]
-mod stale_pod_tests {
-    use super::*;
-
-    #[test]
-    fn evaluate_stale_pods_warns_and_breaks_down_reasons() {
-        let empty = storage::SnapshotInventory::default();
-        let pass = evaluate_stale_pods(&empty);
-        assert_eq!(pass.status, Status::Pass);
-        assert_eq!(pass.id, "snapshot.stale_pods");
-
-        let mut inv = storage::SnapshotInventory::default();
-        inv.stale_pods.push(storage::StalePodInfo {
-            namespace: "ns-a".to_owned(),
-            name: "pod-stuck".to_owned(),
-            phase: "Pending".to_owned(),
-            reason: "ContainerCreating".to_owned(),
-            node_name: "node-1".to_owned(),
-        });
-        inv.stale_pods.push(storage::StalePodInfo {
-            namespace: "ns-b".to_owned(),
-            name: "pod-unknown".to_owned(),
-            phase: "Unknown".to_owned(),
-            reason: "ContainerStatusUnknown".to_owned(),
-            node_name: "node-2".to_owned(),
-        });
-        inv.stale_pods.push(storage::StalePodInfo {
-            namespace: "ns-a".to_owned(),
-            name: "pod-failed".to_owned(),
-            phase: "Failed".to_owned(),
-            reason: "Failed".to_owned(),
-            node_name: "node-1".to_owned(),
-        });
-        let warn = evaluate_stale_pods(&inv);
-        assert_eq!(warn.status, Status::Warn);
-        assert_eq!(warn.details["stale_count"], 3);
-        assert_eq!(warn.details["by_reason"]["ContainerCreating"], 1);
-        assert_eq!(warn.details["by_reason"]["ContainerStatusUnknown"], 1);
-        assert_eq!(warn.details["by_reason"]["Failed"], 1);
-    }
-}
+mod stale_pods_tests;

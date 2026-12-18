@@ -2350,6 +2350,7 @@ where
 /// Only the opted-in public HTML shell is served before request audit and
 /// authentication. The console cannot dispatch API calls here. Each browser
 /// API request takes the usual authentication, APF, RBAC and audit path.
+#[allow(clippy::too_many_lines)]
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     peer: Arc<ConnPeer>,
@@ -2430,6 +2431,20 @@ where
                 dry_run,
                 excluded,
             );
+            if outcome.status_code == 403 {
+                let u = outcome
+                    .identity
+                    .as_deref()
+                    .map_or("", |i| i.username.as_str());
+                shared.audit.log_http_forbidden_disabled(
+                    Some(c),
+                    raw_method.as_ref(),
+                    target,
+                    path,
+                    u,
+                    &outcome.reason,
+                );
+            }
         } else {
             let fallback_target =
                 rk_apiserver::auth::request_target_from_http_method(raw_method.as_ref(), target);
@@ -2447,6 +2462,20 @@ where
                 dry_run,
                 excluded,
             );
+            if outcome.status_code == 403 {
+                let u = outcome
+                    .identity
+                    .as_deref()
+                    .map_or("", |i| i.username.as_str());
+                shared.audit.log_http_forbidden_disabled(
+                    None,
+                    raw_method.as_ref(),
+                    target,
+                    path,
+                    u,
+                    &outcome.reason,
+                );
+            }
         }
     } else {
         let completion = build_audit_completion(

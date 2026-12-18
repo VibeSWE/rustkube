@@ -55,10 +55,14 @@ pub mod names {
         "apiserver_storage_db_total_size_in_bytes";
     /// Total storage database size in bytes gauge (`storage_cluster_id`, K8s v1.37+).
     pub const APISERVER_STORAGE_SIZE_BYTES: &str = "apiserver_storage_size_bytes";
-    /// Histogram of HA Raft WAL slow-persist batch durations in seconds (`>= SLOW_PERSIST_MS`).
+    /// Histogram of HA Raft WAL slow-persist batches in seconds (`>= SLOW_PERSIST_MS`,
+    /// 200 ms default). Records only slow batches (quantiles reflect slow-batch
+    /// duration, not all batches) and measures full `drain_jobs` wall time
+    /// (writes, fsyncs, and sidecar publish), not isolated `fsync(2)` alone.
     pub const RUSTKUBE_RAFT_WAL_SLOW_PERSIST_DURATION_SECONDS: &str =
         "rustkube_raft_wal_slow_persist_duration_seconds";
-    /// Maximum observed HA Raft WAL slow-persist batch duration in milliseconds since startup.
+    /// Maximum observed HA Raft WAL slow-persist `drain_jobs` batch duration in
+    /// milliseconds since startup.
     pub const RUSTKUBE_RAFT_WAL_SLOW_PERSIST_MAX_MILLISECONDS: &str =
         "rustkube_raft_wal_slow_persist_max_milliseconds";
 
@@ -1783,7 +1787,7 @@ impl EtcdMetrics {
         if let Some(snap) = self.wal_slow_persist_duration_seconds.snapshot() {
             w.write_header(
                 names::RUSTKUBE_RAFT_WAL_SLOW_PERSIST_DURATION_SECONDS,
-                "Duration in seconds of HA Raft WAL persist batches exceeding the slow threshold.",
+                "Duration in seconds of HA Raft WAL slow-persist drain_jobs batches (>= SLOW_PERSIST_MS; includes writes, fsyncs, and sidecar publish; slow batches only).",
                 MetricType::Histogram,
             )?;
             w.write_histogram_sample(
@@ -1794,7 +1798,7 @@ impl EtcdMetrics {
             )?;
             w.write_header(
                 names::RUSTKUBE_RAFT_WAL_SLOW_PERSIST_MAX_MILLISECONDS,
-                "Maximum observed HA Raft WAL slow-persist batch duration in milliseconds.",
+                "Maximum observed HA Raft WAL slow-persist drain_jobs batch duration in milliseconds since startup.",
                 MetricType::Gauge,
             )?;
             w.write_gauge_sample(

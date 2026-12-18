@@ -71,8 +71,9 @@ pub(super) struct NodeInfo {
     pub(super) kubelet_version: String,
 }
 
-/// Non-secret metadata for one imported Pod in a stale/stuck state
-/// (`Failed`, `Unknown`, `ContainerCreating`, or `ContainerStatusUnknown`).
+/// Non-secret metadata for one imported Pod in a terminal, unknown, or
+/// in-progress creation state (`Failed`, `Unknown`, `ContainerStatusUnknown`,
+/// or `ContainerCreating`).
 #[derive(Clone, Debug)]
 pub(super) struct StalePodInfo {
     pub(super) namespace: String,
@@ -80,6 +81,9 @@ pub(super) struct StalePodInfo {
     pub(super) phase: String,
     pub(super) reason: String,
     pub(super) node_name: String,
+    pub(super) creation_timestamp: String,
+    pub(super) owner_kind: String,
+    pub(super) owner_name: String,
 }
 
 /// Non-secret metadata for one remote (service-backed) `APIService` in the snapshot.
@@ -420,7 +424,7 @@ fn scan_source_secrets_and_encrypted(src: &Source, inv: &mut SnapshotInventory) 
     }
 }
 
-fn record_stale_pod(pod: &Pod, inv: &mut SnapshotInventory) {
+pub(super) fn record_stale_pod(pod: &Pod, inv: &mut SnapshotInventory) {
     let phase = pod.status.phase.as_str();
     let container_reason = pod
         .status
@@ -451,12 +455,26 @@ fn record_stale_pod(pod: &Pod, inv: &mut SnapshotInventory) {
     } else {
         return;
     };
+    let (owner_kind, owner_name) = pod.metadata.owner_references.first().map_or_else(
+        || (String::new(), String::new()),
+        |o| (o.kind.clone(), o.name.clone()),
+    );
+    let creation_timestamp = if pod.metadata.creation_timestamp == rk_api_meta::Time::default() {
+        String::new()
+    } else {
+        let mut buf = Vec::with_capacity(32);
+        pod.metadata.creation_timestamp.write_rfc3339(&mut buf);
+        String::from_utf8(buf).unwrap_or_default()
+    };
     inv.stale_pods.push(StalePodInfo {
         namespace: pod.metadata.namespace.clone(),
         name: pod.metadata.name.clone(),
         phase: phase.to_owned(),
         reason: reason.to_owned(),
         node_name: pod.spec.node_name.clone(),
+        creation_timestamp,
+        owner_kind,
+        owner_name,
     });
 }
 

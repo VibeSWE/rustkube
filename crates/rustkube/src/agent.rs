@@ -4812,6 +4812,21 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
     };
     rt.block_on(async move {
         let _trim = rustkube_server_single::heap_trim::spawn_periodic_heap_trim();
+        // Acquire non-blocking exclusive ownership of `data_dir` BEFORE
+        // starting the kubelet/proxy/CSI managers, and keep `ownership_lock`
+        // alive until AFTER `handle.shutdown().await` completes so aborting
+        // `control_task` cannot let a second agent start mid-shutdown.
+        if let Err(e) = create_dir_all_fsync(&cfg.data_dir, rustix::fs::Mode::RWXU) {
+            drop(writeln!(err, "rustkube agent: create data dir: {e}"));
+            return 1;
+        }
+        let ownership_lock = match control::ControlServer::acquire_lock(&socket) {
+            Ok(lock) => std::sync::Arc::new(lock),
+            Err(e) => {
+                drop(writeln!(err, "rustkube agent: {e}"));
+                return 1;
+            }
+        };
         let handle = match Box::pin(start_agent(cfg)).await {
             Ok(h) => h,
             Err(e) => {
@@ -4826,8 +4841,11 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             handle.cert_path().display()
         ));
         // `rustkube agent drain|rejoin|status`. A bind failure only loses the
-        // commands, never the node.
-        let control_task = match control::ControlServer::bind(&socket) {
+        // commands, never the node; `ownership_lock` stays held either way.
+        let control_task = match control::ControlServer::bind_with_lock(
+            std::sync::Arc::clone(&ownership_lock),
+            &socket,
+        ) {
             Ok(server) => Some(tokio::spawn(
                 server.serve(handle.leave_ops(), drain_default),
             )),
@@ -4866,16 +4884,18 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             task.abort();
             drop(task.await);
         }
-        if let Some(e) = proxy_failed {
+        let exit = if let Some(e) = proxy_failed {
             drop(writeln!(err, "rustkube agent: proxy failed: {e}"));
             drop(handle.shutdown().await);
-            return 1;
-        }
-        if let Some(e) = handle.shutdown().await {
+            1
+        } else if let Some(e) = handle.shutdown().await {
             drop(writeln!(err, "rustkube agent: proxy: {e}"));
-            return 1;
-        }
-        0
+            1
+        } else {
+            0
+        };
+        drop(ownership_lock);
+        exit
     })
 }
 

@@ -295,5 +295,39 @@ fn wal_slow_persist_metrics_encode_count_and_max() {
 
     let after = enc.encode_to_string(&reg, &mut buf);
     assert!(after.contains("rustkube_raft_wal_slow_persist_duration_seconds_count 3"));
+    assert!(after.contains("rustkube_raft_wal_slow_persist_duration_seconds_sum 0.96"));
+    assert!(
+        after.contains("rustkube_raft_wal_slow_persist_duration_seconds_bucket{le=\"0.25\"} 1")
+    );
+    assert!(after.contains("rustkube_raft_wal_slow_persist_duration_seconds_bucket{le=\"0.4\"} 2"));
+    assert!(after.contains("rustkube_raft_wal_slow_persist_duration_seconds_bucket{le=\"0.6\"} 3"));
+    assert!(
+        after.contains("rustkube_raft_wal_slow_persist_duration_seconds_bucket{le=\"+Inf\"} 3")
+    );
     assert!(after.contains("rustkube_raft_wal_slow_persist_max_milliseconds 450"));
+}
+
+#[test]
+fn wal_slow_persist_concurrent_max_is_monotonic() {
+    use std::sync::Arc;
+    let reg = Arc::new(MetricsRegistry::new());
+    let mut handles = Vec::new();
+    for t in 0..4u64 {
+        let r = Arc::clone(&reg);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..50u64 {
+                r.etcd().observe_wal_slow_persist(200 + t * 100 + i);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(reg.etcd().wal_slow_persist_max_ms.get(), 549);
+    let snap = reg
+        .etcd()
+        .wal_slow_persist_duration_seconds
+        .snapshot()
+        .unwrap();
+    assert_eq!(snap.count, 200);
 }
