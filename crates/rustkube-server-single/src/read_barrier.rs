@@ -230,6 +230,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn list_reuse_confirmed_read_index_across_encodings_and_params() {
         use rk_apiserver::{ApiPipeline, RestReply, RestRequest};
         use rk_client_api::Identity;
@@ -296,13 +297,13 @@ mod tests {
                     if_none_match: "",
                     accept_encoding: "",
                 };
-                handle_preauth_with_barrier(
+                Box::pin(handle_preauth_with_barrier(
                     pipeline,
                     "GET",
                     &req,
                     &token,
                     barrier.map(|r| (store.inner(), r)),
-                )
+                ))
                 .await
             }
         };

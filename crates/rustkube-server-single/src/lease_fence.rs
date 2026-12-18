@@ -336,14 +336,17 @@ mod tests {
     /// compare-only op) pauses right before the store executes it: the
     /// mutation has passed [`AuditingLoopback`]'s lease-fence dispatch gate and
     /// the whole apiserver pipeline, but nothing is committed yet.
+    type PauseGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+    type RecordedBatch = Vec<(Bytes, ExpectRev, bool)>;
+
     #[derive(Clone)]
     struct PausingStore {
         inner: RaftStore,
         pause: Arc<StdMutex<PauseSlot>>,
-        extra_pauses: Arc<StdMutex<VecDeque<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
+        extra_pauses: Arc<StdMutex<VecDeque<PauseGate>>>,
         get_pause: Arc<StdMutex<GetPauseSlot>>,
         fenced_attempts: Arc<AtomicUsize>,
-        recorded_batches: Arc<StdMutex<Vec<Vec<(Bytes, ExpectRev, bool)>>>>,
+        recorded_batches: Arc<StdMutex<Vec<RecordedBatch>>>,
         next_err: Arc<StdMutex<Option<StoreError>>>,
     }
 

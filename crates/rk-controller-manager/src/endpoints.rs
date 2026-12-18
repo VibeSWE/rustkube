@@ -1599,6 +1599,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn create_and_update_classify_conflict_already_exists_and_non_409() {
         use std::sync::Mutex;
 
