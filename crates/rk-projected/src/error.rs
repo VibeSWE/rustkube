@@ -102,7 +102,14 @@ impl fmt::Display for Error {
                 expected,
                 reason,
             } => {
-                write!(f, "hostPath {path:?} (type {expected:?}): {reason}")
+                if *expected == HostPathType::Unset {
+                    write!(f, "hostPath {path:?} (type {expected:?}): {reason}")
+                } else {
+                    write!(
+                        f,
+                        "hostPath type check failed: {path:?} (type {expected:?}): {reason}"
+                    )
+                }
             }
             Self::InvalidState(s) => write!(f, "invalid volume state: {s}"),
         }

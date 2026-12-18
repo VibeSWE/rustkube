@@ -443,6 +443,111 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn host_path_device_types_setup_and_rejection() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    let root = scratch("hostdev");
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let plan = |path: &str, type_: &str| {
+        vec![VolumePlan {
+            name: "host".to_owned(),
+            kind: VolumeKind::HostPath {
+                path: path.to_owned(),
+                type_: type_.to_owned(),
+                read_only: false,
+            },
+        }]
+    };
+    let check_ok = |uid: &str, path: &str, type_: &str, expect_block: bool| {
+        let vols = mgr
+            .setup(uid, &plan(path, type_))
+            .unwrap_or_else(|e| panic!("{path} type={type_:?}: {e}"));
+        let mount = Mount {
+            host_path: std::path::PathBuf::from(path),
+            root: vols.handles.get("host").cloned(),
+            sub_path: String::new(),
+            container_path: "/mnt/test".to_owned(),
+            read_only: false,
+            non_recursive_read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: true,
+            is_host_path: true,
+            propagation: Default::default(),
+        };
+        let fd = mount.open_source().expect("pin hostPath device");
+        let got = std::fs::File::from(fd).metadata().expect("fstat device");
+        let want = std::fs::symlink_metadata(path).expect("lstat device");
+        assert_eq!(got.file_type().is_block_device(), expect_block);
+        assert_eq!(got.file_type().is_char_device(), !expect_block);
+        assert_eq!((got.dev(), got.ino()), (want.dev(), want.ino()));
+        mgr.teardown(uid).expect("teardown");
+    };
+    let check_err = |uid: &str, path: &str, type_: &str, needle: &str| {
+        let err = mgr
+            .setup(uid, &plan(path, type_))
+            .expect_err(&format!("{path} type={type_:?} must fail"));
+        assert_eq!(err.kind(), ErrorKind::Volume, "{path} {type_:?}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hostPath type check failed") && msg.contains(needle),
+            "{path} {type_:?}: {msg}"
+        );
+    };
+
+    check_ok("pod-hostdev-c1", "/dev/null", "CharDevice", false);
+    check_ok("pod-hostdev-c2", "/dev/null", "", false);
+    for (i, ty) in ["BlockDevice", "Directory", "File", "Socket"]
+        .iter()
+        .enumerate()
+    {
+        check_err(
+            &format!("pod-hostdev-cerr-{i}"),
+            "/dev/null",
+            ty,
+            "character device",
+        );
+    }
+
+    let blk = std::fs::read_dir("/dev").ok().and_then(|mut rd| {
+        rd.find_map(|entry| {
+            let p = entry.ok()?.path();
+            std::fs::symlink_metadata(&p)
+                .ok()?
+                .file_type()
+                .is_block_device()
+                .then(|| p.to_str().map(str::to_owned))
+                .flatten()
+        })
+    });
+    if let Some(blk) = blk.as_deref() {
+        check_ok("pod-hostdev-b1", blk, "BlockDevice", true);
+        check_ok("pod-hostdev-b2", blk, "", true);
+        for (i, ty) in ["CharDevice", "Directory", "File", "Socket"]
+            .iter()
+            .enumerate()
+        {
+            check_err(&format!("pod-hostdev-berr-{i}"), blk, ty, "block device");
+        }
+    }
+
+    for (uid, rel, ty) in [
+        ("pod-hostdev-m1", "does-not-exist-blk-dev", "BlockDevice"),
+        ("pod-hostdev-m2", "does-not-exist-char-dev", "CharDevice"),
+    ] {
+        let missing = root.join(rel);
+        check_err(uid, missing.to_str().expect("utf-8"), ty, "does not exist");
+        assert!(!missing.exists(), "missing device must not be created");
+    }
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Upstream `SetVolumeOwnership` on `emptyDir` (the `EmptyDir volumes when
 /// FSGroup is specified` e2e specs): the pod's `fsGroup` reaches every
 /// `emptyDir` plan, and setup gives the volume root that group, `setgid`
