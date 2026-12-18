@@ -619,7 +619,24 @@ def add_non_portable(fx: Fixture) -> None:
         ("/registry/services/endpoints/default/kubernetes", b"{}", 0),
         ("/registry/endpointslices/default/kubernetes", b"{}", 0),
         ("/registry/ranges/serviceips", b"{}", 0),
-        ("/registry/apiregistration.k8s.io/apiservices/v1.apps", b"{}", 0),
+        (
+            "/registry/apiregistration.k8s.io/apiservices/v1.apps",
+            json.dumps({
+                "apiVersion": "apiregistration.k8s.io/v1",
+                "kind": "APIService",
+                "metadata": {
+                    "name": "v1.apps",
+                    "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"},
+                },
+                "spec": {
+                    "group": "apps",
+                    "version": "v1",
+                    "groupPriorityMinimum": 1000,
+                    "versionPriority": 15,
+                },
+            }).encode(),
+            0,
+        ),
         ("/registry/health", b'{"health":"true"}', 0),
     ]
     for key, value, lease in skips:
