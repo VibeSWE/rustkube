@@ -1,0 +1,275 @@
+# Auto-merge: squash-merge open, non-draft, same-repo PRs authored by VibeSWE into `main`
+# once every triggered workflow run, check run, and commit status for the head SHA is green.
+#
+# Uses workflow_run + full check inspection instead of a static branch-protection list so
+# path-filtered workflows (Console, Supply chain, Dashboard, Mutation testing, Fuzz,
+# Conformance smoke) are always waited on when triggered without blocking PRs that skip them.
+#
+# Opt out on any PR by keeping it Draft or adding the `do-not-merge` / `no-auto-merge` label.
+# Note: merges made with the default `github.token` do not trigger downstream `on: push`
+# workflows (GitHub anti-recursion rule). Add a repository secret `AUTO_MERGE_TOKEN`
+# (fine-grained PAT with Contents: write and Pull requests: write) if post-merge `main`
+# workflows (such as Dashboard deploy) should fire automatically.
+name: Auto-merge
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - Console
+      - Supply chain
+      - Dashboard
+      - Mutation testing
+      - Fuzz
+      - Conformance smoke (PR, 2 slices, opt-in)
+    types: [completed]
+  pull_request:
+    branches: [main]
+    types: [ready_for_review, unlabeled, reopened]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to evaluate"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: read
+  statuses: read
+
+concurrency:
+  group: auto-merge-${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'workflow_run'
+          && github.event.workflow_run.event == 'pull_request'
+          && github.event.workflow_run.conclusion == 'success'
+          && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event_name == 'pull_request'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && github.event.pull_request.user.login == 'VibeSWE'
+          && !github.event.pull_request.draft)
+    env:
+      GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || github.token }}
+      REPO: ${{ github.repository }}
+      ALLOWED_AUTHOR: VibeSWE
+      CURRENT_RUN_ID: ${{ github.run_id }}
+      EVENT_NAME: ${{ github.event_name }}
+      EVENT_PATH: ${{ github.event_path }}
+      INPUT_PR: ${{ inputs.pr || '' }}
+    steps:
+      - name: Evaluate checks and squash-merge eligible PR
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+
+          REPO = os.environ["REPO"]
+          ALLOWED_AUTHOR = os.environ["ALLOWED_AUTHOR"]
+          CURRENT_RUN_ID = int(os.environ["CURRENT_RUN_ID"])
+          EVENT_NAME = os.environ["EVENT_NAME"]
+          EVENT_PATH = os.environ["EVENT_PATH"]
+          INPUT_PR = os.environ.get("INPUT_PR", "").strip()
+          GREEN = {"success", "skipped", "neutral"}
+          OPT_OUT_LABELS = {"do-not-merge", "no-auto-merge"}
+
+
+          def gh_json(endpoint: str, paginate: bool = False):
+              cmd = ["gh", "api", endpoint]
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              out = subprocess.check_output(cmd, text=True)
+              return json.loads(out)
+
+
+          def resolve_candidates(event: dict) -> tuple[list[int], str | None]:
+              if EVENT_NAME == "workflow_dispatch":
+                  return ([int(INPUT_PR)], None) if INPUT_PR.isdigit() else ([], None)
+              if EVENT_NAME == "pull_request":
+                  pr = event["pull_request"]
+                  return [int(pr["number"])], pr["head"]["sha"]
+              if EVENT_NAME == "workflow_run":
+                  wr = event["workflow_run"]
+                  sha = wr["head_sha"]
+                  nums = [int(p["number"]) for p in wr.get("pull_requests") or []]
+                  if not nums:
+                      pages = gh_json(f"repos/{REPO}/commits/{sha}/pulls?per_page=100", paginate=True)
+                      for page in pages:
+                          for p in page:
+                              nums.append(int(p["number"]))
+                  return sorted(set(nums)), sha
+              return [], None
+
+
+          def evaluate_and_merge(pr_num: int, expected_sha: str | None) -> bool:
+              pr = gh_json(f"repos/{REPO}/pulls/{pr_num}")
+              if pr.get("state") != "open":
+                  print(f"PR #{pr_num}: skip (state={pr.get('state')})")
+                  return False
+              if pr.get("draft"):
+                  print(f"PR #{pr_num}: skip (draft)")
+                  return False
+              if (pr.get("base") or {}).get("ref") != "main":
+                  print(f"PR #{pr_num}: skip (base != main)")
+                  return False
+              head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+              if head_repo != REPO:
+                  print(f"PR #{pr_num}: skip (fork head_repo={head_repo})")
+                  return False
+              author = (pr.get("user") or {}).get("login")
+              if author != ALLOWED_AUTHOR:
+                  print(f"PR #{pr_num}: skip (author={author})")
+                  return False
+              labels = {lbl["name"].lower() for lbl in pr.get("labels") or []}
+              blocked_labels = sorted(labels & OPT_OUT_LABELS)
+              if blocked_labels:
+                  print(f"PR #{pr_num}: skip (labels={blocked_labels})")
+                  return False
+              sha = pr["head"]["sha"]
+              if expected_sha and sha != expected_sha:
+                  print(f"PR #{pr_num}: skip (head moved {expected_sha[:9]} -> {sha[:9]})")
+                  return False
+
+              # Respect blocking review requests.
+              review_pages = gh_json(f"repos/{REPO}/pulls/{pr_num}/reviews?per_page=100", paginate=True)
+              latest_review: dict[str, str] = {}
+              for page in review_pages:
+                  for r in page:
+                      state = r.get("state")
+                      reviewer = (r.get("user") or {}).get("login")
+                      if reviewer and state in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+                          latest_review[reviewer] = state
+              requesting = sorted(u for u, s in latest_review.items() if s == "CHANGES_REQUESTED")
+              if requesting:
+                  print(f"PR #{pr_num}: skip (changes requested by {requesting})")
+                  return False
+
+              # Check all pull_request workflow runs for this SHA (latest run per workflow_id).
+              run_pages = gh_json(
+                  f"repos/{REPO}/actions/runs?head_sha={sha}&event=pull_request&per_page=100",
+                  paginate=True,
+              )
+              latest_runs: dict[int, dict] = {}
+              for page in run_pages:
+                  for run in page.get("workflow_runs") or []:
+                      if run.get("id") == CURRENT_RUN_ID or run.get("name") == "Auto-merge":
+                          continue
+                      wf_id = int(run["workflow_id"])
+                      prev = latest_runs.get(wf_id)
+                      if prev is None or int(run["id"]) > int(prev["id"]):
+                          latest_runs[wf_id] = run
+              if not latest_runs:
+                  print(f"PR #{pr_num}: skip (no PR workflow runs found for {sha[:9]})")
+                  return False
+              succeeded_workflows = 0
+              for run in latest_runs.values():
+                  if run.get("status") != "completed":
+                      print(f"PR #{pr_num}: wait (workflow {run.get('name')!r} status={run.get('status')})")
+                      return False
+                  concl = run.get("conclusion")
+                  if concl not in GREEN:
+                      print(f"PR #{pr_num}: skip (workflow {run.get('name')!r} conclusion={concl})")
+                      return False
+                  if concl == "success":
+                      succeeded_workflows += 1
+              if succeeded_workflows == 0:
+                  print(f"PR #{pr_num}: skip (no succeeded workflow run for {sha[:9]})")
+                  return False
+
+              # Check all check runs for this SHA (latest check run per name).
+              check_pages = gh_json(
+                  f"repos/{REPO}/commits/{sha}/check-runs?per_page=100",
+                  paginate=True,
+              )
+              latest_checks: dict[str, dict] = {}
+              for page in check_pages:
+                  for cr in page.get("check_runs") or []:
+                      details = cr.get("details_url") or ""
+                      if cr.get("name") == "Auto-merge" or f"/runs/{CURRENT_RUN_ID}/" in details:
+                          continue
+                      name = cr["name"]
+                      prev = latest_checks.get(name)
+                      if prev is None or int(cr["id"]) > int(prev["id"]):
+                          latest_checks[name] = cr
+              succeeded_checks = 0
+              for cr in latest_checks.values():
+                  if cr.get("status") != "completed":
+                      print(f"PR #{pr_num}: wait (check {cr.get('name')!r} status={cr.get('status')})")
+                      return False
+                  concl = cr.get("conclusion")
+                  if concl not in GREEN:
+                      print(f"PR #{pr_num}: skip (check {cr.get('name')!r} conclusion={concl})")
+                      return False
+                  if concl == "success":
+                      succeeded_checks += 1
+              if succeeded_checks == 0:
+                  print(f"PR #{pr_num}: skip (no succeeded check runs for {sha[:9]})")
+                  return False
+
+              # Check legacy commit statuses, if any.
+              combined = gh_json(f"repos/{REPO}/commits/{sha}/status")
+              if combined.get("statuses") and combined.get("state") != "success":
+                  print(f"PR #{pr_num}: skip (commit status={combined.get('state')})")
+                  return False
+
+              # Wait briefly if GitHub has not finished computing mergeability yet.
+              for _ in range(3):
+                  if pr.get("mergeable") is not None:
+                      break
+                  time.sleep(5)
+                  pr = gh_json(f"repos/{REPO}/pulls/{pr_num}")
+              if pr.get("mergeable") is not True or pr.get("mergeable_state") in {"dirty", "blocked", "draft", "behind"}:
+                  print(
+                      f"PR #{pr_num}: skip (mergeable={pr.get('mergeable')}, "
+                      f"mergeable_state={pr.get('mergeable_state')})"
+                  )
+                  return False
+
+              print(
+                  f"PR #{pr_num}: all checks green "
+                  f"({succeeded_workflows} workflows, {succeeded_checks} checks); "
+                  f"squash-merging {sha[:9]}"
+              )
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "pr",
+                      "merge",
+                      str(pr_num),
+                      "--repo",
+                      REPO,
+                      "--squash",
+                      "--match-head-commit",
+                      sha,
+                  ]
+              )
+              return True
+
+
+          def main() -> int:
+              with open(EVENT_PATH, "r", encoding="utf-8") as f:
+                  event = json.load(f)
+              candidates, expected_sha = resolve_candidates(event)
+              if not candidates:
+                  print(f"No candidate PRs for event={EVENT_NAME}")
+                  return 0
+              for pr_num in candidates:
+                  evaluate_and_merge(pr_num, expected_sha)
+              return 0
+
+
+          sys.exit(main())
+          PY
