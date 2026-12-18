@@ -868,6 +868,10 @@ pub struct VolumeSources {
     pub claims: BTreeMap<String, ClaimSource>,
     /// Resolved PV / PVC capacity in bytes by claim name (for volume stats).
     pub claim_capacity: BTreeMap<String, u64>,
+    /// Supplementary GID from a bound PV's `pv.beta.kubernetes.io/gid`
+    /// annotation, keyed by claim name (upstream
+    /// `pkg/volume/util/util.go:GetVolumeGidAnnotation`).
+    pub claim_gids: BTreeMap<String, u32>,
     /// Inline `csi` ephemeral volume resolutions by volume name.
     pub inline_csi: BTreeMap<String, InlineCsiSource>,
     /// Monotonic refresh generation incremented on each refresh fetch so
@@ -943,6 +947,7 @@ impl core::fmt::Debug for VolumeSources {
             .field("token_lifetimes", &self.token_lifetimes)
             .field("claims", &self.claims)
             .field("claim_capacity", &self.claim_capacity)
+            .field("claim_gids", &self.claim_gids)
             .field("inline_csi", &self.inline_csi)
             .field("csi_republish_generation", &self.csi_republish_generation)
             .field(
@@ -1584,6 +1589,9 @@ async fn resolve_claim<C: RkClient>(
         return Ok(ClaimSource::Pending(why));
     }
     crate::volume_metrics::record_claim_capacity(&mut out.claim_capacity, claim, &pv, &pvc);
+    if let Some(gid) = pv_volume_gid(&pv) {
+        out.claim_gids.insert(claim.to_owned(), gid);
+    }
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,
@@ -1807,6 +1815,23 @@ const CTX_LOCAL_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
 /// PV annotation and CSI volume-context key recording explicit operator
 /// ownership handoff of an adopted `rancher.io/local-path` directory (`"true"`).
 const OWNERSHIP_HANDOFF_ANNOTATION: &str = "local.csi.rustkube.io/ownership-handoff";
+
+/// Upstream `v1.BetaStorageAnnotation` / `util.VolumeGidAnnotationKey`:
+/// supplementary GID added to containers of pods using a bound PV.
+pub const VOLUME_GID_ANNOTATION: &str = "pv.beta.kubernetes.io/gid";
+
+/// Parses the bound PV's `pv.beta.kubernetes.io/gid` annotation into a POSIX
+/// supplementary GID, matching upstream `pkg/volume/util/util.go`.
+/// Malformed or out-of-range values return `None` (ignored with no pod abort).
+#[must_use]
+pub fn pv_volume_gid(pv: &v1::PersistentVolume) -> Option<u32> {
+    pv.metadata
+        .annotations
+        .as_ref()?
+        .get(VOLUME_GID_ANNOTATION)?
+        .parse::<u32>()
+        .ok()
+}
 
 fn pv_has_ownership_handoff(pv: &v1::PersistentVolume) -> bool {
     pv.metadata
