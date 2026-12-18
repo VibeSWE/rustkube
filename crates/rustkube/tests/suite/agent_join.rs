@@ -40,14 +40,14 @@ use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSp
 use rk_api_coordination::Lease;
 use rk_api_core::{
     CSIPersistentVolumeSource, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort,
-    LocalObjectReference, Node, ObjectReference, PersistentVolume, PersistentVolumeClaim,
-    PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PersistentVolumeSource,
-    PersistentVolumeSpec, Pod, PodSpec, Secret, SecretReference, SecretVolumeSource, Service,
-    ServiceAccount, ServicePort, ServiceSpec, Toleration, Volume, VolumeResourceRequirements,
-    VolumeSource,
+    LocalObjectReference, Node, NodeCondition, ObjectReference, PersistentVolume,
+    PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource,
+    PersistentVolumeSource, PersistentVolumeSpec, Pod, PodSpec, Secret, SecretReference,
+    SecretVolumeSource, Service, ServiceAccount, ServicePort, ServiceSpec, Toleration, Volume,
+    VolumeResourceRequirements, VolumeSource,
 };
 use rk_api_discovery::EndpointSlice;
-use rk_api_meta::wellknown::{Format, Quantity};
+use rk_api_meta::wellknown::{Format, Quantity, Time};
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_authn::csr::usages;
 use rk_authn::{
@@ -73,7 +73,7 @@ use rk_controller_manager::csr::{
     pin_installed_certificate, reconcile_csr_at, request_sha256,
 };
 use rk_controller_manager::resource::Kube;
-use rk_kubelet::config::TaintSpec;
+use rk_kubelet::config::{TaintSpec, default_kubelet_version, defaults::NODE_LEASE_NAMESPACE};
 use rk_proxy::rk_proxy_model::Protocol;
 use rk_proxy::rk_proxy_nft::{
     FakeNftBackend, FakeNftState, FakeTableState, NFPROTO_INET, NftExpr, RUSTKUBE_TABLE,
@@ -5352,20 +5352,29 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
 /// preserving both the `NodeIdentityAlreadyClaimed` bootstrap protection AND
 /// live `selfnodeclient` certificate rotation:
 ///
-/// 1. A bootstrap-token CSR for the pre-existing node name is still Denied
-///    with `NodeIdentityAlreadyClaimed` (identity protection preserved).
-/// 2. An operator (`system:masters`) submitting and approving a
+/// 1. A pre-existing imported `Node` with stale K3s status (`Ready=True` with
+///    an old `lastHeartbeatTime` and K3s `kubeletVersion`) already reports
+///    `Ready` before any RustKube worker joins, so `Ready` alone is NOT a valid
+///    join signal.
+/// 2. A bootstrap-token CSR for the pre-existing node name is still Denied
+///    with `NodeIdentityAlreadyClaimed` (identity protection preserved) and
+///    points operators at the CSR pre-seed path.
+/// 3. An operator (`system:masters`) submitting and approving a
 ///    `kubernetes.io/kube-apiserver-client-kubelet` CSR for that node gets a
 ///    signed certificate AND establishes the durable `rk-node-claim-*` record.
-/// 3. Pre-seeding `<data-dir>/pki/kubelet-client-current.pem` with that
+/// 4. Pre-seeding `<data-dir>/pki/kubelet-client-current.pem` with that
 ///    operator-approved certificate + key lets `rustkube agent` join with the
-///    preserved `Node` UID AND automatically rotate its certificate via
-///    `selfnodeclient`.
+///    preserved `Node` UID, publish a fresh post-join signal (strictly newer
+///    `Ready` `lastHeartbeatTime`, RustKube `kubeletVersion`, and a fresh
+///    `kube-node-lease/<node>` `renewTime`), AND automatically rotate its
+///    certificate via `selfnodeclient`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn imported_existing_node_operator_csr_preserves_identity_and_rotates() {
     use std::os::unix::fs::PermissionsExt as _;
 
     const NODE: &str = "imported-worker-1";
+    const STALE_KUBELET_VERSION: &str = "v1.31.4+k3s1";
+    const STALE_HEARTBEAT_SECS: i64 = 1_735_689_600; // 2025-01-01T00:00:00Z
     let dir = test_dir("imported-node-op-csr");
     let server = Box::pin(SingleNodeServer::start(join_config(
         &dir,
@@ -5379,19 +5388,74 @@ async fn imported_existing_node_operator_csr_preserves_identity_and_rotates() {
     let url = server.server_url().to_owned();
     let boot = bootstrap_client(&url, &ca, TOKEN);
 
-    // 1. Seed a pre-existing Node (as `migrate import-snapshot` leaves it).
+    // 1. Seed a pre-existing Node with stale K3s Ready=True status and old
+    //    heartbeat (as `migrate import-snapshot` leaves it verbatim).
     let mut pre = Node::default();
     NODE.clone_into(&mut pre.metadata.name);
     pre.spec.pod_cidr = "10.244.9.0/24".to_owned();
-    let created = admin
+    let mut created = admin
         .create_typed(&ctx(), &Kube::new(pre), &CreateOptions::default())
         .await
         .unwrap();
     let pre_uid = created.0.metadata.uid.clone();
     assert!(!pre_uid.is_empty());
 
+    let stale_time = Time::from_unix_seconds(STALE_HEARTBEAT_SECS);
+    created.0.status.conditions = vec![NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        last_heartbeat_time: stale_time,
+        last_transition_time: stale_time,
+        reason: "KubeletReady".to_owned(),
+        message: "stale k3s kubelet status".to_owned(),
+    }];
+    STALE_KUBELET_VERSION.clone_into(&mut created.0.status.node_info.kubelet_version);
+    let node_ref = ObjectRef::new(
+        Kube::<Node>::gvr(),
+        NamespaceScope::Cluster,
+        NODE.to_owned(),
+    );
+    admin
+        .update_subresource_typed(
+            &ctx(),
+            &node_ref,
+            &Subresource::Status,
+            &created,
+            &UpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // Immediately after seeding status, the Node already carries Ready=True with
+    // the stale K3s heartbeat and kubeletVersion even though no RustKube worker
+    // has joined and no claim exists yet.
+    let imported = get::<Kube<Node>>(&admin, None, NODE).await.unwrap();
+    let stale_ready = imported
+        .0
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .expect("seeded Ready condition");
+    assert_eq!(
+        stale_ready.status, "True",
+        "stale imported Ready=True should be visible before any worker joins"
+    );
+    assert_eq!(
+        stale_ready.last_heartbeat_time.unix_seconds(),
+        STALE_HEARTBEAT_SECS
+    );
+    assert_eq!(
+        imported.0.status.node_info.kubelet_version,
+        STALE_KUBELET_VERSION
+    );
+    assert!(
+        claim_of(&admin, NODE).await.is_none(),
+        "no durable node claim should exist before operator CSR issuance"
+    );
+
     // 2. Bootstrap-token CSR for the existing node name is still Denied with
-    //    `NodeIdentityAlreadyClaimed` (by design).
+    //    `NodeIdentityAlreadyClaimed` (by design) and includes the operator-CSR hint.
     let err = Box::pin(request_node_client_certificate(&boot, NODE, None))
         .await
         .unwrap_err()
@@ -5399,6 +5463,11 @@ async fn imported_existing_node_operator_csr_preserves_identity_and_rotates() {
     assert!(
         err.contains("Denied") && err.contains("NodeIdentityAlreadyClaimed"),
         "expected NodeIdentityAlreadyClaimed, got: {err}"
+    );
+    assert!(
+        err.contains(SIGNER_KUBE_APISERVER_CLIENT_KUBELET)
+            && err.contains("kubelet-client-current.pem"),
+        "expected actionable operator-CSR hint in denial error, got: {err}"
     );
 
     // 3. Operator (`system:masters`) submits and approves a kubelet-client CSR
@@ -5443,6 +5512,11 @@ async fn imported_existing_node_operator_csr_preserves_identity_and_rotates() {
     std::fs::write(&cert_path, &combined).unwrap();
     std::fs::set_permissions(&cert_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
+    let join_started_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed();
     let agent = Box::pin(start_agent(cfg)).await.unwrap();
     let serial0 = agent.rotation().current().unwrap().serial_hex;
     let expected_serial = inspect_client_cert(&issued_cert, NODE).unwrap().serial_hex;
@@ -5451,12 +5525,47 @@ async fn imported_existing_node_operator_csr_preserves_identity_and_rotates() {
         "agent must reuse the pre-seeded operator-approved cert without bootstrap CSR"
     );
 
-    eventually("imported-worker-1 Ready", WAIT, || node_ready(&admin, NODE)).await;
-    let live_node = get::<Kube<Node>>(&admin, None, NODE).await.unwrap();
+    // Wait for fresh post-join verification signals (never trusting stale Ready):
+    // strictly newer Ready lastHeartbeatTime, RustKube kubeletVersion, and preserved UID.
+    let want_version = default_kubelet_version();
+    let live_node = eventually("imported-worker-1 fresh post-join heartbeat", WAIT, || {
+        let admin = admin.clone();
+        let want_version = want_version.clone();
+        async move {
+            let n = node_ready(&admin, NODE).await?;
+            let fresh_hb = n.status.conditions.iter().any(|c| {
+                c.type_ == "Ready"
+                    && c.status == "True"
+                    && c.last_heartbeat_time.unix_seconds() > STALE_HEARTBEAT_SECS
+                    && c.last_heartbeat_time.unix_seconds() >= join_started_secs
+            });
+            (fresh_hb && n.status.node_info.kubelet_version == want_version).then_some(n)
+        }
+    })
+    .await;
     assert_eq!(
-        live_node.0.metadata.uid, pre_uid,
+        live_node.metadata.uid, pre_uid,
         "existing Node identity (UID) must be preserved"
     );
+    assert_ne!(
+        live_node.status.node_info.kubelet_version,
+        STALE_KUBELET_VERSION
+    );
+
+    // Verify fresh kube-node-lease/<node> renewTime for the joined worker.
+    let lease_renew_secs = eventually("imported-worker-1 fresh node lease", WAIT, || {
+        let admin = admin.clone();
+        async move {
+            let l: Kube<Lease> = get(&admin, Some(NODE_LEASE_NAMESPACE), NODE).await.ok()?;
+            if l.0.spec.holder_identity.as_deref() != Some(NODE) {
+                return None;
+            }
+            let secs = l.0.spec.renew_time.as_ref()?.unix_seconds();
+            (secs > STALE_HEARTBEAT_SECS && secs >= join_started_secs).then_some(secs)
+        }
+    })
+    .await;
+    assert!(lease_renew_secs >= join_started_secs);
 
     // 5. Verify live `selfnodeclient` certificate rotation succeeds!
     let serial1 = eventually("selfnodeclient rotation", Duration::from_secs(20), || {

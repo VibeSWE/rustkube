@@ -62,9 +62,9 @@ usage:
   rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [flags]
 
   `preflight` runs a strictly read-only, offline-capable cutover readiness check
-  (CNI, registries, local-path PVs, ownership handoff, hostPath inventory, legacy
-  SA tokens, K3s HelmCharts, duplicate provisioners, and backup coverage). Run
-  `rustkube migrate preflight --help` for details.
+  (preserved Node identities, CNI, registries, local-path PVs, ownership handoff,
+  hostPath inventory, legacy SA tokens, K3s HelmCharts, duplicate provisioners,
+  and backup coverage). Run `rustkube migrate preflight --help` for details.
 
   Imports a cluster snapshot into a fresh rustkube-server-single data dir
   (<DIR>/store plus a sealed <DIR>/rk-cluster.manifest binding its checkpoint), then
@@ -884,6 +884,20 @@ fn write_kept(out: &mut dyn Write, w: &write::Written) -> std::io::Result<()> {
     Ok(())
 }
 
+fn write_preserved_nodes_note(out: &mut dyn Write, r: &plan::Report) -> std::io::Result<()> {
+    let nodes = r.resources.get("nodes").copied().unwrap_or(0);
+    if nodes > 0 {
+        writeln!(
+            out,
+            "  note: {nodes} preserved Node(s) keep snapshot status/heartbeats verbatim (may show \
+             Ready before any RustKube worker joins); normal bootstrap-token enrollment for those \
+             names is denied with NodeIdentityAlreadyClaimed — run `rustkube migrate preflight` \
+             for the operator-approved CSR, rotation, and fresh post-join verification procedure"
+        )?;
+    }
+    Ok(())
+}
+
 fn print_outcome(
     out: &mut dyn Write,
     ctx: &OutputCtx<'_>,
@@ -947,6 +961,7 @@ fn print_outcome(
             }
         }
     }
+    write_preserved_nodes_note(out, r)?;
     let policies = network_policy_count(r);
     if policies > 0 {
         writeln!(

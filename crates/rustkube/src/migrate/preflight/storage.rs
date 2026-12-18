@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use rk_api_core::{Container, EphemeralContainer, PodSpec, VolumeMount};
 use rk_apiserver::kind::types::{
-    CronJob, DaemonSet, Deployment, Job, PersistentVolume, Pod, PodTemplate, ReplicaSet,
+    CronJob, DaemonSet, Deployment, Job, Node, PersistentVolume, Pod, PodTemplate, ReplicaSet,
     ReplicationController, Secret, StatefulSet, StorageClass,
 };
 use rk_apiserver::registry::{self, ResourceId};
@@ -41,6 +41,7 @@ const K3S_CATTLE_GROUP: &str = "k3s.cattle.io";
 /// Extracted, read-only, secret-free inventory of a loaded snapshot.
 #[derive(Default)]
 pub(super) struct SnapshotInventory {
+    pub(super) nodes: Vec<NodeInfo>,
     pub(super) pvs: Vec<PvInfo>,
     pub(super) storage_classes: Vec<StorageClassInfo>,
     pub(super) host_paths: Vec<HostPathInfo>,
@@ -51,6 +52,16 @@ pub(super) struct SnapshotInventory {
     pub(super) encrypted_secrets: u64,
     pub(super) k3s_extra_crds: Vec<String>,
     pub(super) helm_rejected_keys: Vec<String>,
+}
+
+/// Non-secret metadata for one preserved Node object in the snapshot.
+#[derive(Clone, Debug)]
+pub(super) struct NodeInfo {
+    pub(super) name: String,
+    pub(super) uid: String,
+    pub(super) ready_status: Option<String>,
+    pub(super) last_heartbeat_time: Option<String>,
+    pub(super) kubelet_version: String,
 }
 
 /// Non-secret metadata for one PersistentVolume.
@@ -140,6 +151,11 @@ pub(super) fn extract_inventory(src: &Source, plan: &Plan) -> SnapshotInventory 
             continue;
         };
         match def.id {
+            ResourceId::Nodes => {
+                if let Ok((node, _)) = decode_typed::<Node>(&entry.value) {
+                    record_node(&node, &mut inv);
+                }
+            }
             ResourceId::PersistentVolumes => {
                 if let Ok((pv, _)) = decode_typed::<PersistentVolume>(&entry.value) {
                     record_pv(&pv, &mut inv);
@@ -289,6 +305,7 @@ pub(super) fn extract_inventory(src: &Source, plan: &Plan) -> SnapshotInventory 
         }
     }
 
+    inv.nodes.sort_by(|a, b| a.name.cmp(&b.name));
     inv.pvs.sort_by(|a, b| a.name.cmp(&b.name));
     inv.storage_classes.sort_by(|a, b| a.name.cmp(&b.name));
     inv.host_paths.sort_by(|a, b| {
@@ -356,6 +373,21 @@ fn scan_source_secrets_and_encrypted(src: &Source, inv: &mut SnapshotInventory) 
             immutable: sec.immutable == Some(true),
         });
     }
+}
+
+fn record_node(node: &Node, inv: &mut SnapshotInventory) {
+    let ready = node.status.conditions.iter().find(|c| c.type_ == "Ready");
+    let ready_status = ready.map(|c| c.status.clone()).filter(|s| !s.is_empty());
+    let last_heartbeat_time = ready
+        .filter(|c| !c.last_heartbeat_time.is_zero())
+        .map(|c| c.last_heartbeat_time.to_string());
+    inv.nodes.push(NodeInfo {
+        name: node.metadata.name.clone(),
+        uid: node.metadata.uid.clone(),
+        ready_status,
+        last_heartbeat_time,
+        kubelet_version: redact_text(&node.status.node_info.kubelet_version).into_owned(),
+    });
 }
 
 fn record_pv(pv: &PersistentVolume, inv: &mut SnapshotInventory) {
