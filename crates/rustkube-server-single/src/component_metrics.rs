@@ -155,7 +155,10 @@ where
         ListenerKind::Metrics,
         None,
         None,
-        metrics_snapshot,
+        crate::https::ScrapeConfig {
+            storage_controller: metrics_snapshot,
+            storage_dir: None,
+        },
         anonymous_conditions,
     )
 }

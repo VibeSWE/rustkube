@@ -2183,6 +2183,7 @@ async fn node_watch_loop<E: KubeletEnv>(
         let opts = WatchOptions {
             field_selector: selector.clone(),
             resource_version: rv.clone(),
+            allow_watch_bookmarks: true,
             ..WatchOptions::default()
         };
         let Ok(mut stream) = sh

@@ -141,13 +141,19 @@ impl ListenerKind {
     }
 }
 
-pub(crate) use crate::scrape::MetricsSnapshotProvider;
+fn mvcc_ring_bytes<S: ControlPlaneStore>(store: &S) -> u64 {
+    store.mvcc_stats().ring_bytes as u64
+}
+
+pub(crate) use crate::scrape::{MetricsSnapshotProvider, ScrapeConfig, ScrapeStoreContext};
 
 struct Shared<S: KvStore> {
     /// Local applied view for authorized scrapes, including encrypted stores.
     storage_snapshot: fn(&S) -> Arc<rk_mvcc_cacher::Snapshot>,
-    /// Optional storage controller gauge snapshot producer.
-    metrics_snapshot: Option<MetricsSnapshotProvider>,
+    /// Local MVCC watch-history ring bytes for scrape-time memory accounting.
+    storage_ring_bytes: fn(&S) -> u64,
+    /// Scrape-time storage controller gauge provider + on-disk store directory.
+    scrape: ScrapeConfig,
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     authz: Arc<dyn Authorizer>,
@@ -408,7 +414,7 @@ pub(crate) fn serve_https<S>(
     kind: ListenerKind,
     node_proxy: Option<Arc<NodeProxy>>,
     apf: Option<Arc<ApfController>>,
-    metrics_snapshot: Option<MetricsSnapshotProvider>,
+    scrape: ScrapeConfig,
     anonymous_conditions: Option<Arc<[String]>>,
 ) -> Result<HttpsHandle, ServerError>
 where
@@ -423,7 +429,8 @@ where
     let single_store = pipeline.store().raft_store().cloned();
     let shared = Arc::new(Shared {
         storage_snapshot: S::mvcc_snapshot,
-        metrics_snapshot,
+        storage_ring_bytes: mvcc_ring_bytes::<S>,
+        scrape,
         pipeline,
         authn,
         authz,
@@ -980,6 +987,7 @@ async fn handle_metrics(
     snapshot: impl FnOnce() -> Arc<rk_mvcc_cacher::Snapshot>,
     apf: Option<Arc<ApfController>>,
     storage_controller: Option<rk_metrics::StorageSnapshot>,
+    store_ctx: ScrapeStoreContext,
     authz: &dyn Authorizer,
     identity: &Identity,
     raw_method: &str,
@@ -994,6 +1002,7 @@ async fn handle_metrics(
         snapshot,
         apf,
         storage_controller,
+        store_ctx,
         raw_method,
         &verb,
         accept,
@@ -1697,13 +1706,19 @@ where
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
         let accept_encoding = header_list_cow(&parts.headers, &http::header::ACCEPT_ENCODING);
         let storage_controller = shared
-            .metrics_snapshot
+            .scrape
+            .storage_controller
             .as_ref()
             .and_then(|provider| provider());
+        let store_ctx = ScrapeStoreContext {
+            ring_bytes: (shared.storage_ring_bytes)(shared.pipeline.store()),
+            storage_dir: shared.scrape.storage_dir.clone(),
+        };
         let (response, status_code, reason) = handle_metrics(
             || (shared.storage_snapshot)(shared.pipeline.store()),
             shared.apf.clone(),
             storage_controller,
+            store_ctx,
             &*shared.authz,
             &identity,
             raw_method,
@@ -3838,7 +3853,8 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(None);
         let shared = Arc::new(Shared {
             storage_snapshot: ControlPlaneStore::mvcc_snapshot,
-            metrics_snapshot: None,
+            storage_ring_bytes: mvcc_ring_bytes,
+            scrape: ScrapeConfig::default(),
             pipeline,
             authn: Arc::new(FixedTokenAuthn),
             authz: Arc::new(rk_apiserver::AlwaysAllow),
@@ -4706,7 +4722,8 @@ mod tests {
         // (F-072) the voter's `RbacFreshness`.
         let shared = Arc::new(Shared {
             storage_snapshot: ControlPlaneStore::mvcc_snapshot,
-            metrics_snapshot: None,
+            storage_ring_bytes: mvcc_ring_bytes,
+            scrape: ScrapeConfig::default(),
             pipeline,
             authn: Arc::new(FixedTokenAuthn),
             authz: Arc::new(rk_apiserver::AlwaysAllow),
@@ -4950,7 +4967,10 @@ mod tests {
         for kind in [ListenerKind::Api, ListenerKind::Metrics] {
             let shared = Arc::new(Shared {
                 storage_snapshot: |store: &FailListStore| store.inner.mvcc_snapshot(),
-                metrics_snapshot: None,
+                storage_ring_bytes: |store: &FailListStore| {
+                    store.inner.mvcc_stats().ring_bytes as u64
+                },
+                scrape: ScrapeConfig::default(),
                 pipeline: Arc::clone(&pipeline),
                 authn: Arc::new(FixedTokenAuthn),
                 authz: Arc::clone(&authz),

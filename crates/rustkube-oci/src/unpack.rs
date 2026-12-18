@@ -413,13 +413,21 @@ enum XattrClass {
     User,
     /// `security.capability` or `security.selinux`: applied AFTER `fchown` and `fchmod`.
     Security,
-    /// Forbidden overlayfs xattr (`trusted.overlay.*` or `user.overlay.*`): rejected!
+    /// Forbidden overlayfs xattr (`trusted.overlay.*` or `user.overlay.*`, except
+    /// benign `*.overlay.impure` copy-up markers which are stripped): rejected!
     ForbiddenOverlay,
-    /// Non-allowlisted attribute (e.g. macOS/system metadata): ignored safely.
+    /// Non-allowlisted attribute (e.g. macOS/system metadata or benign
+    /// `*.overlay.impure` build artifacts): stripped/ignored safely, never written.
     Ignored,
 }
 
 fn classify_tar_xattr(name: &str) -> XattrClass {
+    // Upstream OCI images built on overlayfs (e.g. `curlimages/curl:8.11.1`)
+    // frequently carry benign directory copy-up `*.overlay.impure` PAX headers.
+    // Strip them instead of aborting the pull, and never write them to disk.
+    if name == "user.overlay.impure" || name == "trusted.overlay.impure" {
+        return XattrClass::Ignored;
+    }
     if name.starts_with("trusted.overlay.") || name.starts_with("user.overlay.") {
         return XattrClass::ForbiddenOverlay;
     }
