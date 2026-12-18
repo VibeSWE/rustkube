@@ -577,3 +577,85 @@ async fn a_bridge_filter_hold_names_the_pods_attached_before_it() {
     );
     h.kubelet.shutdown().await;
 }
+
+/// Opening, closing, and re-opening [`CniAddGate`] must wake `node_status_loop`
+/// immediately rather than waiting for `node_status_update_frequency` (10 s
+/// default; set to 300 s here so the periodic poll timer cannot mask a missed
+/// wakeup).
+#[tokio::test(start_paused = true)]
+async fn cni_add_gate_open_and_close_update_node_ready_without_waiting_for_poll_interval() {
+    let mut cfg = config();
+    cfg.node_status_update_frequency = Duration::from_secs(300);
+    let h = Harness::build(cfg);
+    let gate = CniAddGate::closed();
+    h.net.set_add_gate(gate.clone());
+    h.kubelet.start().await.expect("start");
+
+    let ready_cond = || {
+        h.api
+            .get::<v1::Node>("", crate::harness::NODE)
+            .and_then(|n| n.status.conditions.into_iter().find(|c| c.type_ == "Ready"))
+    };
+    let initial = ready_cond().expect("registered");
+    assert_eq!(initial.status, "False");
+    assert!(
+        initial.message.contains("NetworkReady=false"),
+        "expected NetworkReady=false before gate opens: {initial:?}"
+    );
+
+    // Let node_status_loop settle into its 300 s select! sleep.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(ready_cond().expect("node").status, "False");
+
+    // 1. Open the gate: Ready=True must publish well below the 300 s poll interval.
+    let t_open = tokio::time::Instant::now();
+    gate.open();
+    wait_until("Ready=True after gate.open", Duration::from_secs(2), || {
+        ready_cond().is_some_and(|c| c.status == "True")
+    })
+    .await;
+    assert!(
+        t_open.elapsed() < Duration::from_secs(2),
+        "Ready=True waited on poll timer: {:?}",
+        t_open.elapsed()
+    );
+
+    // 2. Close the gate (e.g. CIDR collision / quiesce): Ready=False must publish immediately.
+    let t_close = tokio::time::Instant::now();
+    gate.close();
+    wait_until(
+        "Ready=False after gate.close",
+        Duration::from_secs(2),
+        || {
+            ready_cond()
+                .is_some_and(|c| c.status == "False" && c.message.contains("NetworkReady=false"))
+        },
+    )
+    .await;
+    assert!(
+        t_close.elapsed() < Duration::from_secs(2),
+        "Ready=False waited on poll timer: {:?}",
+        t_close.elapsed()
+    );
+
+    // 3. Re-open the gate: Ready=True recovers immediately and admits pods.
+    let t_reopen = tokio::time::Instant::now();
+    gate.open();
+    wait_until("Ready=True after reopen", Duration::from_secs(2), || {
+        ready_cond().is_some_and(|c| c.status == "True")
+    })
+    .await;
+    assert!(t_reopen.elapsed() < Duration::from_secs(2));
+
+    h.create_pod(&pod("after-reopen", vec![container("app")]));
+    wait_until(
+        "pod running after gate reopen",
+        Duration::from_secs(30),
+        || {
+            h.pod("after-reopen")
+                .is_some_and(|p| p.status.phase == "Running")
+        },
+    )
+    .await;
+    h.kubelet.shutdown().await;
+}

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_cni::{
@@ -98,18 +98,33 @@ pub struct CniNetwork {
 /// it again whenever a pass withholds the claim or fails to quiesce a stale
 /// conflist.
 #[derive(Clone, Debug)]
-pub struct CniAddGate(Arc<std::sync::atomic::AtomicBool>);
+pub struct CniAddGate(Arc<CniAddGateInner>);
+
+#[derive(Debug)]
+struct CniAddGateInner {
+    open: AtomicBool,
+    epoch: AtomicU64,
+    changed: tokio::sync::Notify,
+}
 
 impl CniAddGate {
     /// A gate that refuses `ADD` until [`Self::open`].
     #[must_use]
     pub fn closed() -> Self {
-        Self(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        Self(Arc::new(CniAddGateInner {
+            open: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            changed: tokio::sync::Notify::new(),
+        }))
     }
 
-    /// Opens (`true`) or closes (`false`) the gate.
+    /// Opens (`true`) or closes (`false`) the gate, bumping [`Self::epoch`]
+    /// and waking all [`Self::wait_changed`] waiters when the state changes.
     pub fn set(&self, open: bool) {
-        self.0.store(open, Ordering::Release);
+        if self.0.open.swap(open, Ordering::SeqCst) != open {
+            self.0.epoch.fetch_add(1, Ordering::SeqCst);
+            self.0.changed.notify_waiters();
+        }
     }
 
     /// Admits new `ADD`s.
@@ -125,7 +140,30 @@ impl CniAddGate {
     /// Whether new `ADD`s are admitted.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.open.load(Ordering::SeqCst)
+    }
+
+    /// Monotonic transition counter; bumps once on every open/close flip.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.0.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the gate has transitioned at least once since `seen`
+    /// (captured via [`Self::epoch`]).
+    ///
+    /// Registers the waiter *before* checking the epoch so a concurrent
+    /// [`Self::set`] cannot slip between the load and the sleep.
+    pub async fn wait_changed(&self, seen: u64) {
+        loop {
+            let notified = self.0.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.0.epoch.load(Ordering::SeqCst) != seen {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// The admission check every gated [`PodNetwork`] applies: no gate, or
@@ -919,6 +957,18 @@ impl PodNetwork for CniNetwork {
         tokio::task::spawn_blocking(move || cni.discover_default_network().is_ok())
             .await
             .unwrap_or(false)
+    }
+
+    fn ready_epoch(&self) -> u64 {
+        self.add_gate.as_ref().map_or(0, CniAddGate::epoch)
+    }
+
+    async fn wait_ready_changed(&self, seen: u64) {
+        if let Some(gate) = &self.add_gate {
+            gate.wait_changed(seen).await;
+        } else {
+            core::future::pending::<()>().await;
+        }
     }
 }
 

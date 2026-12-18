@@ -5691,3 +5691,236 @@ async fn install_service_emitted_agent_flags_join_with_ca_and_restart_without_to
 
     server.shutdown().await.unwrap();
 }
+
+/// End-to-end regression for the 10 s worker-join `Ready` delay:
+/// a real `Kubelet<UnifiedKubeletEnv>` using production `NodePodNetwork::Cni` +
+/// `CniAddGate::closed()` joins a real `SingleNodeServer` over mTLS with a 60 s
+/// `node_status_update_frequency` (so periodic polling cannot mask a missed
+/// wakeup). When `node_network::run` observes `node_ipam`'s `spec.podCIDR`,
+/// writes `10-rustkube.conflist`, and opens `CniAddGate`, the Node must flip
+/// `Ready=False -> True` within 3 s; a colliding Node claiming the same
+/// `podCIDR` must flip it back to `Ready=False (NetworkReady=false)` within
+/// 3 s; deleting the colliding Node must recover `Ready=True` within 3 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_with_closed_cni_add_gate_becomes_ready_immediately_when_node_network_opens_gate() {
+    use rk_cni::{CniRuntime, CniRuntimeConfig};
+    use rk_informer::ShutdownController;
+    use rk_kubelet::adapters::{CniAddGate, CniNetwork};
+    use rk_kubelet::fake::{FakeImages, FakeRuntime, FakeVolumes};
+    use rk_kubelet::{Deps, Kubelet, KubeletConfig, SystemClock};
+    use rustkube_server_single::NodeClient;
+    use rustkube_server_single::kubelet_env::{
+        NodeImageService, NodePodNetwork, NodePodRuntime, NodeVolumeManager, UnifiedKubeletEnv,
+    };
+    use rustkube_server_single::node_network::{
+        ConflistMode, Masquerade, NodeNetworkConfig, run as run_node_network,
+    };
+
+    let dir = test_dir("fast-cni-gate-ready");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+
+    // Enroll a real `system:node:<NODE>` mTLS client via CSR + admin approval
+    // (same identity `rustkube agent` uses after TLS bootstrap).
+    const NODE: &str = "fast-ready-w1";
+    let g = generate_node_client_csr(NODE).unwrap();
+    let csr = CertificateSigningRequest {
+        metadata: ObjectMeta {
+            name: format!("node-csr-{NODE}"),
+            ..ObjectMeta::default()
+        },
+        spec: CertificateSigningRequestSpec {
+            request: Some(g.csr_pem.into_bytes()),
+            signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+            usages: vec![
+                usages::DIGITAL_SIGNATURE.to_owned(),
+                usages::CLIENT_AUTH.to_owned(),
+            ],
+            expiration_seconds: Some(600),
+            ..CertificateSigningRequestSpec::default()
+        },
+        ..CertificateSigningRequest::default()
+    };
+    let submitted = admin
+        .create_typed(&ctx(), &Kube::new(csr), &CreateOptions::default())
+        .await
+        .unwrap();
+    approve(&admin, &submitted.0.metadata.name).await;
+    let issued_cert = eventually("worker client CSR signed", WAIT, || {
+        issued_pem(&admin, &submitted.0.metadata.name)
+    })
+    .await;
+    let worker_client = RemoteClient::from_config(
+        RemoteClientConfig::new(&url)
+            .unwrap()
+            .with_ca_pem(server.pki().ca_cert_pem())
+            .with_client_cert_pem(issued_cert, g.key_pem.as_str()),
+    )
+    .unwrap();
+
+    // Build production `NodePodNetwork::Cni(CniNetwork)` with a closed
+    // `CniAddGate` and a 60 s `node_status_update_frequency`.
+    let data = dir.join("worker-data");
+    let conf_dir = data.join("cni/net.d");
+    let bin_dir = dir.join("cni-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let gate = CniAddGate::closed();
+    let cni_net = Arc::new(
+        CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
+            conf_dir,
+            bin_dirs: vec![bin_dir],
+            state_dir: data.join("cni"),
+            ..CniRuntimeConfig::default()
+        }))
+        .with_add_gate(gate.clone()),
+    );
+
+    let clock: Arc<dyn rk_kubelet::Clock> = Arc::new(SystemClock);
+    let mut kcfg = KubeletConfig::new(NODE);
+    kcfg.root_dir = data.join("kubelet");
+    kcfg.log_root = data.join("logs");
+    kcfg.internal_ips = vec!["127.0.0.1".to_owned()];
+    kcfg.node_status_update_frequency = Duration::from_secs(60);
+    std::fs::create_dir_all(&kcfg.root_dir).unwrap();
+    std::fs::create_dir_all(&kcfg.log_root).unwrap();
+
+    let deps = Deps::<UnifiedKubeletEnv> {
+        client: Arc::new(NodeClient::Remote(worker_client.clone())),
+        runtime: Arc::new(NodePodRuntime::Fake(Arc::new(FakeRuntime::new(
+            Arc::clone(&clock),
+        )))),
+        images: Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default()))),
+        volumes: Arc::new(NodeVolumeManager::Fake(Arc::new(FakeVolumes::default()))),
+        network: Arc::new(NodePodNetwork::Cni(cni_net)),
+        clock,
+    };
+    let kubelet = Kubelet::new(deps, kcfg).unwrap();
+    Box::pin(kubelet.start()).await.unwrap();
+
+    // Confirm the Node registered as NotReady (NetworkReady=false) and let
+    // `node_status_loop` enter its 60 s sleep before spawning `node_network`.
+    let node_cond_ready = |admin: RemoteClient| async move {
+        let n: Kube<Node> = get(&admin, None, NODE).await.ok()?;
+        n.0.status
+            .conditions
+            .into_iter()
+            .find(|c| c.type_ == "Ready")
+    };
+    let initial = eventually("worker registered NotReady", WAIT, || {
+        let admin = admin.clone();
+        async move {
+            let c = node_cond_ready(admin).await?;
+            (c.status == "False" && c.message.contains("NetworkReady=false")).then_some(c)
+        }
+    })
+    .await;
+    assert_eq!(initial.status, "False");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 1. Spawn `node_network::run` with `add_gate`: once `node_ipam` assigns
+    //    `spec.podCIDR` and the conflist is written, `Ready=True` must appear
+    //    well under 3 s (nowhere near the 60 s poll interval).
+    let net_shutdown = ShutdownController::new();
+    let net_cfg = NodeNetworkConfig {
+        node_name: NODE.to_owned(),
+        data_dir: data.clone(),
+        conflist: ConflistMode::Follow,
+        routes: false,
+        masquerade: Masquerade::Off,
+        pod_network: Some(
+            rustkube_server_single::node_ipam::NodeCidrPolicy::new(
+                "10.244.0.0/16".parse().unwrap(),
+                24,
+            )
+            .unwrap(),
+        ),
+        component: "rustkube-agent",
+        backend: rustkube_server_single::pod_overlay::PodNetworkBackend::HostGw,
+        vxlan: rustkube_server_single::pod_overlay::VxlanSettings::default(),
+        add_gate: Some(gate),
+        underlay: None,
+        advert: None,
+    };
+    let t_spawn = Instant::now();
+    let net_task = tokio::spawn(Box::pin(run_node_network(
+        worker_client,
+        net_cfg,
+        net_shutdown.signal(),
+    )));
+
+    let fast_budget = Duration::from_secs(3);
+    let ready_node = eventually(
+        "worker Ready immediately after gate open",
+        fast_budget,
+        || node_ready(&admin, NODE),
+    )
+    .await;
+    let open_elapsed = t_spawn.elapsed();
+    assert!(
+        open_elapsed < fast_budget,
+        "worker Ready waited on poll timer instead of CniAddGate wakeup: {open_elapsed:?}"
+    );
+    let assigned_cidr = ready_node.spec.pod_cidr.clone();
+    assert!(!assigned_cidr.is_empty(), "node_ipam must assign podCIDR");
+
+    // 2. Inject a CIDR collision (`ghost` claiming the same podCIDR):
+    //    `node_network::run` closes `CniAddGate`, and the Node must report
+    //    `Ready=False (NetworkReady=false)` within 3 s (never waiting 60 s).
+    let mut ghost = Node::default();
+    ghost.metadata.name = "fast-ready-ghost".to_owned();
+    ghost.spec.pod_cidr = assigned_cidr.clone();
+    ghost.spec.pod_cidrs = vec![assigned_cidr];
+    let t_collide = Instant::now();
+    admin
+        .create_typed(&ctx(), &Kube::new(ghost), &CreateOptions::default())
+        .await
+        .unwrap();
+    eventually(
+        "worker NotReady immediately on CIDR collision",
+        fast_budget,
+        || {
+            let admin = admin.clone();
+            async move {
+                let c = node_cond_ready(admin).await?;
+                (c.status == "False" && c.message.contains("NetworkReady=false")).then_some(c)
+            }
+        },
+    )
+    .await;
+    assert!(t_collide.elapsed() < fast_budget);
+
+    // 3. Remove the colliding Node: `node_network::run` re-opens `CniAddGate`
+    //    and the Node recovers `Ready=True` within 3 s.
+    let t_recover = Instant::now();
+    admin
+        .delete(
+            &ctx(),
+            &ObjectRef::cluster(
+                GroupVersionResource::new("", "v1", "nodes"),
+                "fast-ready-ghost",
+            ),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    eventually(
+        "worker Ready immediately after collision clears",
+        fast_budget,
+        || node_ready(&admin, NODE),
+    )
+    .await;
+    assert!(t_recover.elapsed() < fast_budget);
+
+    net_shutdown.shutdown();
+    net_task.await.unwrap();
+    kubelet.shutdown().await;
+    server.shutdown().await.unwrap();
+}

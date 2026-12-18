@@ -2258,6 +2258,8 @@ async fn node_status_loop<E: KubeletEnv>(
         if node_deleted.swap(false, Ordering::AcqRel) {
             reporter.invalidate();
         }
+        // Snapshot network readiness epoch before `check_health` to catch concurrent gate flips.
+        let net_ready_epoch = sh.deps.network.ready_epoch();
         // A drain / rejoin cordon that could not be written yet (offline,
         // or right after a resume before the network is back).
         let _cordon = crate::node_drain::bounded_cordon(&sh).await;
@@ -2334,6 +2336,7 @@ async fn node_status_loop<E: KubeletEnv>(
         tokio::select! {
             () = tokio::time::sleep(sh.config.node_status_update_frequency) => {}
             () = health.changed() => {}
+            () = sh.deps.network.wait_ready_changed(net_ready_epoch) => {}
             () = sh.volumes_changed.notified() => {}
             () = node_deleted_notify.notified() => {}
             _ = stop.changed() => return,

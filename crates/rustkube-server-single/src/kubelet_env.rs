@@ -476,6 +476,17 @@ pub enum NodePodNetwork {
     Cri(Arc<crate::cri::CriRuntimeNetwork>),
 }
 
+macro_rules! dispatch_net {
+    ($self:expr, $n:ident => $body:expr) => {
+        match $self {
+            Self::Cni($n) => $body,
+            Self::Fake($n) => $body,
+            #[cfg(feature = "cri")]
+            Self::Cri($n) => $body,
+        }
+    };
+}
+
 macro_rules! dispatch_net_async {
     ($self:expr, $n:ident => $body:expr) => {
         match $self {
@@ -510,6 +521,14 @@ impl PodNetwork for NodePodNetwork {
 
     async fn ready(&self) -> bool {
         dispatch_net_async!(self, n => n.ready())
+    }
+
+    fn ready_epoch(&self) -> u64 {
+        dispatch_net!(self, n => n.ready_epoch())
+    }
+
+    async fn wait_ready_changed(&self, seen: u64) {
+        dispatch_net_async!(self, n => n.wait_ready_changed(seen));
     }
 }
 
