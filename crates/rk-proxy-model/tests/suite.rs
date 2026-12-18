@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use proptest::prelude::*;
 use rk_api_core::{
@@ -16,10 +17,12 @@ use rk_api_discovery::{
 };
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_proxy_model::{
-    BackendEndpoint, DEFAULT_CLIENT_IP_TIMEOUT_SECONDS, DispatchKey, IpCidr, IpFamily, Ipv4Cidr,
-    Ipv6Cidr, LABEL_SERVICE_NAME, LogicalNftState, Protocol, ProxyConfig, ProxyState,
-    RUSTKUBE_MASQ_MARK, SessionAffinity, TAILSCALE_RESERVED_MASK, TailscaleConfig, TrafficClass,
-    TrafficPolicy, diff, validate_host_port, validate_port,
+    BackendEndpoint, DEFAULT_CLIENT_IP_TIMEOUT_SECONDS, DispatchChange, DispatchKey,
+    DispatchTarget, IpCidr, IpFamily, Ipv4Cidr, Ipv6Cidr, LABEL_SERVICE_NAME, LogicalNftState,
+    ModelError, ModelErrorKind, Protocol, ProxyConfig, ProxyDiff, ProxyState, RUSTKUBE_MASQ_MARK,
+    ServicePortId, ServicePortRule, ServiceUpdate, SessionAffinity, TAILSCALE_RESERVED_MASK,
+    TailscaleConfig, TrafficClass, TrafficPolicy, UdpSliceDigest, diff, validate_host_port,
+    validate_port,
 };
 
 fn make_service(ns: &str, name: &str, spec: ServiceSpec) -> Service {
@@ -2715,4 +2718,984 @@ fn kep1669_two_node_terminating_fallback_all_policies_and_healthcheck() {
     assert!(rule.local_ready_ips.is_empty());
     assert_eq!(&*rule.external_endpoints, &expected);
     assert_eq!(&*rule.cluster_endpoints, &expected);
+}
+
+#[test]
+fn model_error_preserves_kind_and_detail() {
+    let err = ModelError::new(ModelErrorKind::InvalidPort, "port 0 out of range");
+    assert_eq!(err.kind(), ModelErrorKind::InvalidPort);
+    assert_eq!(err.detail(), "port 0 out of range");
+}
+
+#[test]
+fn cidr_prefix_len_and_tailscale_validation_boundaries() {
+    assert_eq!(
+        Ipv4Cidr::new(Ipv4Addr::new(10, 20, 30, 40), 24)
+            .unwrap()
+            .prefix_len(),
+        24
+    );
+    assert_eq!(Ipv4Cidr::tailscale_cgnat().prefix_len(), 10);
+    assert_eq!(
+        Ipv6Cidr::new(Ipv6Addr::LOCALHOST, 64).unwrap().prefix_len(),
+        64
+    );
+    assert_eq!(Ipv6Cidr::tailscale_ula().prefix_len(), 48);
+
+    // Default config is valid; test each TailscaleConfig::validate invariant independently.
+    TailscaleConfig::default().validate().unwrap();
+
+    // Interface name: 1..=15 bytes, no NUL or '/'.
+    let mut cfg = TailscaleConfig {
+        interface: "a".repeat(15),
+        ..TailscaleConfig::default()
+    };
+    cfg.validate().unwrap();
+
+    for bad_iface in [String::new(), "a".repeat(16), "ts\0x".into(), "ts/0".into()] {
+        cfg.interface = bad_iface;
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(err.kind(), ModelErrorKind::InvalidTailscaleConfig);
+    }
+
+    // IPv4 MSS boundary: >= 536.
+    let mut cfg = TailscaleConfig {
+        mss_v4: 536,
+        ..TailscaleConfig::default()
+    };
+    cfg.validate().unwrap();
+    cfg.mss_v4 = 535;
+    assert_eq!(
+        cfg.validate().unwrap_err().kind(),
+        ModelErrorKind::InvalidTailscaleConfig
+    );
+    cfg.mss_v4 = 1240;
+    cfg.validate().unwrap();
+
+    // IPv6 MSS boundary: >= 1220.
+    let mut cfg = TailscaleConfig {
+        mss_v6: 1220,
+        ..TailscaleConfig::default()
+    };
+    cfg.validate().unwrap();
+    cfg.mss_v6 = 1440;
+    cfg.validate().unwrap();
+    cfg.mss_v6 = 1219;
+    assert_eq!(
+        cfg.validate().unwrap_err().kind(),
+        ModelErrorKind::InvalidTailscaleConfig
+    );
+}
+
+#[test]
+fn core_type_accessors_and_short_id_contracts() {
+    assert_eq!(IpFamily::V4.suffix(), "v4");
+    assert_eq!(IpFamily::V6.suffix(), "v6");
+
+    assert_eq!(Protocol::Tcp.as_str(), "TCP");
+    assert_eq!(Protocol::Udp.as_str(), "UDP");
+    assert_eq!(Protocol::Sctp.as_str(), "SCTP");
+    assert_eq!(Protocol::Tcp.number(), 6);
+    assert_eq!(Protocol::Udp.number(), 17);
+    assert_eq!(Protocol::Sctp.number(), 132);
+
+    assert_eq!(Protocol::parse(""), Some(Protocol::Tcp));
+    assert_eq!(Protocol::parse("tcp"), Some(Protocol::Tcp));
+    assert_eq!(Protocol::parse("UDP"), Some(Protocol::Udp));
+    assert_eq!(Protocol::parse("udp"), Some(Protocol::Udp));
+    assert_eq!(Protocol::parse("SCTP"), Some(Protocol::Sctp));
+    assert_eq!(Protocol::parse("ICMP"), None);
+
+    assert_eq!(SessionAffinity::None.client_ip_timeout(), None);
+    assert_eq!(
+        SessionAffinity::ClientIp {
+            timeout_seconds: 300
+        }
+        .client_ip_timeout(),
+        Some(300)
+    );
+
+    let vip = DispatchKey::Vip {
+        ip: IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+        protocol: Protocol::Tcp,
+        port: 8080,
+    };
+    let np = DispatchKey::NodePort {
+        family: IpFamily::V6,
+        protocol: Protocol::Udp,
+        port: 30_080,
+    };
+    assert_eq!(vip.port(), 8080);
+    assert_eq!(np.port(), 30_080);
+
+    // ProxyState::empty must retain the caller's ProxyConfig (not Default::default()).
+    let cfg = ProxyConfig::for_node("worker-7").with_node_zone("az-1");
+    let mut empty = ProxyState::empty(cfg.clone());
+    assert_eq!(empty.config, cfg);
+    assert_eq!(empty.service_count(), 0);
+    assert_eq!(empty.dispatch_count(), 0);
+
+    // dispatch_count sums IPv4 and IPv6 entries (2 + 3 = 5, distinct from 2*3 and 2-3).
+    let sample_id = |ns: &str, name: &str, port: u16, family: IpFamily| ServicePortId {
+        namespace: Arc::from(ns),
+        name: Arc::from(name),
+        port_name: Arc::from("http"),
+        protocol: Protocol::Tcp,
+        port,
+        family,
+    };
+    let target = DispatchTarget {
+        service: sample_id("default", "web", 80, IpFamily::V4),
+        traffic_class: TrafficClass::Internal,
+        masquerade: false,
+        source_ranges: Vec::new(),
+        has_source_ranges: false,
+    };
+    for p in 1..=2u8 {
+        empty.dispatch_v4.insert(
+            DispatchKey::Vip {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 96, 0, p)),
+                protocol: Protocol::Tcp,
+                port: 80,
+            },
+            target.clone(),
+        );
+    }
+    assert_eq!(empty.dispatch_count(), 2);
+    for p in 1..=3u16 {
+        empty.dispatch_v6.insert(
+            DispatchKey::Vip {
+                ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, p)),
+                protocol: Protocol::Tcp,
+                port: 80,
+            },
+            target.clone(),
+        );
+    }
+    assert_eq!(empty.dispatch_count(), 5);
+
+    // short_id: deterministic 64-bit FNV-1a with family prefix, delimiter-separated across fields.
+    let id_v4 = sample_id("default", "web", 80, IpFamily::V4);
+    let sid = id_v4.short_id();
+    assert!(sid.starts_with("v4_"));
+    assert_eq!(sid.len(), 19);
+    assert_eq!(sid, id_v4.short_id());
+    assert_ne!(sid, "xyzzy");
+
+    // Verify exact FNV-1a stability and sensitivity to byte and delimiter XORs.
+    let mut expected_h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in [
+        b"default".as_slice(),
+        b"web".as_slice(),
+        b"http".as_slice(),
+        &[Protocol::Tcp.number()],
+        &80u16.to_be_bytes(),
+        &[IpFamily::V4 as u8],
+    ] {
+        for &b in chunk {
+            expected_h ^= u64::from(b);
+            expected_h = expected_h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        expected_h ^= 0xff;
+        expected_h = expected_h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    assert_eq!(sid, format!("v4_{expected_h:016x}"));
+
+    assert_ne!(
+        sample_id("a", "bc", 80, IpFamily::V4).short_id(),
+        sample_id("ab", "c", 80, IpFamily::V4).short_id()
+    );
+    assert!(
+        sample_id("default", "web", 80, IpFamily::V6)
+            .short_id()
+            .starts_with("v6_")
+    );
+
+    // endpoints_for & should_masquerade on ServicePortRule.
+    let ep_int = BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8080);
+    let ep_ext = BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 8080);
+    let mut rule = ServicePortRule {
+        id: id_v4,
+        cluster_ip: IpAddr::V4(Ipv4Addr::new(10, 96, 0, 10)),
+        node_port: None,
+        app_protocol: None,
+        external_ips: BTreeSet::new(),
+        load_balancer_ips: BTreeSet::new(),
+        load_balancer_source_ranges: Vec::new(),
+        has_load_balancer_source_ranges: false,
+        internal_traffic_policy: TrafficPolicy::Cluster,
+        external_traffic_policy: TrafficPolicy::Cluster,
+        session_affinity: SessionAffinity::None,
+        health_check_node_port: None,
+        internal_endpoints: Arc::from([ep_int]),
+        external_endpoints: Arc::from([ep_ext]),
+        cluster_endpoints: Arc::from([ep_int, ep_ext]),
+        serving_endpoints: Vec::new(),
+        local_ready_ips: BTreeSet::new(),
+        local_endpoint_count: 0,
+    };
+    assert_eq!(rule.endpoints_for(TrafficClass::Internal), &[ep_int]);
+    assert_eq!(rule.endpoints_for(TrafficClass::External), &[ep_ext]);
+    assert!(!rule.should_masquerade(TrafficClass::Internal));
+    assert!(rule.should_masquerade(TrafficClass::External));
+
+    rule.external_traffic_policy = TrafficPolicy::Local;
+    assert!(!rule.should_masquerade(TrafficClass::Internal));
+    assert!(!rule.should_masquerade(TrafficClass::External));
+}
+
+#[test]
+fn proxy_diff_is_empty_and_count_estimates() {
+    let mk_id = |port: u16| ServicePortId {
+        namespace: Arc::from("default"),
+        name: Arc::from("svc"),
+        port_name: Arc::from("p"),
+        protocol: Protocol::Tcp,
+        port,
+        family: IpFamily::V4,
+    };
+    let mk_ep = |last: u8| BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)), 80);
+    let mk_rule = |port: u16, internal: Vec<BackendEndpoint>, external: Vec<BackendEndpoint>| {
+        ServicePortRule {
+            id: mk_id(port),
+            cluster_ip: IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+            node_port: None,
+            app_protocol: None,
+            external_ips: BTreeSet::new(),
+            load_balancer_ips: BTreeSet::new(),
+            load_balancer_source_ranges: Vec::new(),
+            has_load_balancer_source_ranges: false,
+            internal_traffic_policy: TrafficPolicy::Cluster,
+            external_traffic_policy: TrafficPolicy::Cluster,
+            session_affinity: SessionAffinity::None,
+            health_check_node_port: None,
+            internal_endpoints: Arc::from(internal),
+            external_endpoints: Arc::from(external),
+            cluster_endpoints: Arc::from([]),
+            serving_endpoints: Vec::new(),
+            local_ready_ips: BTreeSet::new(),
+            local_endpoint_count: 0,
+        }
+    };
+    let mk_key = |port: u16| DispatchKey::Vip {
+        ip: IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+        protocol: Protocol::Tcp,
+        port,
+    };
+    let mk_target = |port: u16| DispatchTarget {
+        service: mk_id(port),
+        traffic_class: TrafficClass::Internal,
+        masquerade: false,
+        source_ranges: Vec::new(),
+        has_source_ranges: false,
+    };
+    let mk_update = |port: u16| ServiceUpdate {
+        id: mk_id(port),
+        old: mk_rule(port, vec![], vec![]),
+        new: mk_rule(port, vec![], vec![]),
+        added_internal_endpoints: vec![],
+        removed_internal_endpoints: vec![],
+        added_external_endpoints: vec![],
+        removed_external_endpoints: vec![],
+        affinity_changed: false,
+        policy_changed: false,
+    };
+
+    let empty = ProxyDiff::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.touched_service_count(), 0);
+    assert_eq!(empty.elements_added_estimate(), 0);
+    assert_eq!(empty.elements_removed_estimate(), 0);
+
+    // Setting any single field makes is_empty() return false.
+    let single_field_diffs = [
+        ProxyDiff {
+            added_services: vec![mk_rule(80, vec![], vec![])],
+            ..ProxyDiff::default()
+        },
+        ProxyDiff {
+            updated_services: vec![mk_update(80)],
+            ..ProxyDiff::default()
+        },
+        ProxyDiff {
+            deleted_services: vec![mk_id(80)],
+            ..ProxyDiff::default()
+        },
+        ProxyDiff {
+            dispatch_changes: vec![DispatchChange::Remove { key: mk_key(80) }],
+            ..ProxyDiff::default()
+        },
+        ProxyDiff {
+            hairpin_v4_added: vec![Ipv4Addr::new(10, 0, 0, 1)],
+            ..ProxyDiff::default()
+        },
+        ProxyDiff {
+            hairpin_v4_removed: vec![Ipv4Addr::new(10, 0, 0, 1)],
+            ..ProxyDiff::default()
+        },
+        ProxyDiff {
+            hairpin_v6_added: vec![Ipv6Addr::LOCALHOST],
+            ..ProxyDiff::default()
+        },
+        ProxyDiff {
+            hairpin_v6_removed: vec![Ipv6Addr::LOCALHOST],
+            ..ProxyDiff::default()
+        },
+    ];
+    for (idx, d) in single_field_diffs.iter().enumerate() {
+        assert!(!d.is_empty(), "single-field diff {idx} must not be empty");
+    }
+
+    // Distinct counts >= 2 (avoiding 2+2 == 2*2) distinguish +, -, and * everywhere.
+    let mut upd = mk_update(81);
+    upd.added_internal_endpoints = vec![mk_ep(1), mk_ep(2)];
+    upd.added_external_endpoints = vec![mk_ep(3), mk_ep(4), mk_ep(5), mk_ep(6)];
+    upd.removed_internal_endpoints = vec![mk_ep(7), mk_ep(8)];
+    upd.removed_external_endpoints = vec![mk_ep(9), mk_ep(10), mk_ep(11), mk_ep(12)];
+
+    let rich = ProxyDiff {
+        added_services: vec![
+            mk_rule(
+                80,
+                vec![mk_ep(1), mk_ep(2)],
+                vec![mk_ep(3), mk_ep(4), mk_ep(5)],
+            ),
+            mk_rule(82, vec![], vec![]),
+        ],
+        updated_services: vec![upd, mk_update(83), mk_update(84)],
+        deleted_services: vec![mk_id(90), mk_id(91), mk_id(92), mk_id(93)],
+        dispatch_changes: vec![
+            DispatchChange::Upsert {
+                key: mk_key(100),
+                target: mk_target(100),
+            },
+            DispatchChange::Upsert {
+                key: mk_key(101),
+                target: mk_target(101),
+            },
+            DispatchChange::Remove { key: mk_key(200) },
+            DispatchChange::Remove { key: mk_key(201) },
+            DispatchChange::Remove { key: mk_key(202) },
+        ],
+        hairpin_v4_added: vec![Ipv4Addr::new(10, 0, 1, 1), Ipv4Addr::new(10, 0, 1, 2)],
+        hairpin_v4_removed: vec![Ipv4Addr::new(10, 0, 2, 1), Ipv4Addr::new(10, 0, 2, 2)],
+        hairpin_v6_added: vec![
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2),
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3),
+        ],
+        hairpin_v6_removed: vec![
+            Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 2),
+            Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 3),
+        ],
+    };
+    assert_eq!(rich.touched_service_count(), 2 + 3 + 4);
+    // hairpin_v4_added(2) + hairpin_v6_added(3) + added_svc_eps(2+3) + upd_added_eps(2+4) + upserts(2)
+    assert_eq!(rich.elements_added_estimate(), 18);
+    // hairpin_v4_removed(2) + hairpin_v6_removed(3) + upd_removed_eps(2+4) + removes(3)
+    assert_eq!(rich.elements_removed_estimate(), 14);
+}
+
+#[test]
+fn compile_edge_cases_kinds_ports_ips_and_hints() {
+    let cfg = ProxyConfig::for_node("node-a").with_node_zone("zone-1");
+
+    // 1. ExternalName is skipped even when a stale ClusterIP and port are present.
+    let ext_with_ip = make_service(
+        "default",
+        "ext-with-ip",
+        ServiceSpec {
+            type_: "ExternalName".to_owned(),
+            external_name: "example.com".to_owned(),
+            cluster_ip: "10.96.0.99".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let st = ProxyState::from_snapshots(&cfg, &[ext_with_ip], &[]);
+    assert_eq!(st.service_count(), 0);
+
+    // 2. NodePort service exposes node_port; ClusterIP ignores an explicit node_port.
+    let np_svc = make_service(
+        "default",
+        "np-svc",
+        ServiceSpec {
+            type_: "NodePort".to_owned(),
+            cluster_ip: "10.96.0.50".to_owned(),
+            external_traffic_policy: "Local".to_owned(),
+            health_check_node_port: 31_000, // ignored because not LoadBalancer
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                node_port: 30_080,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let cip_with_np = make_service(
+        "default",
+        "cip-with-np",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.0.51".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                node_port: 30_081,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let lb_cluster_hc = make_service(
+        "default",
+        "lb-cluster-hc",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.0.52".to_owned(),
+            external_traffic_policy: "Cluster".to_owned(),
+            health_check_node_port: 31_001, // ignored because policy is Cluster
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let st = ProxyState::from_snapshots(&cfg, &[np_svc, cip_with_np, lb_cluster_hc], &[]);
+    let find_rule = |name: &str| {
+        st.services
+            .values()
+            .find(|r| r.id.name.as_ref() == name)
+            .unwrap()
+    };
+    assert_eq!(find_rule("np-svc").node_port, Some(30_080));
+    assert_eq!(find_rule("np-svc").health_check_node_port, None);
+    assert!(st.dispatch_v4.contains_key(&DispatchKey::NodePort {
+        family: IpFamily::V4,
+        protocol: Protocol::Tcp,
+        port: 30_080,
+    }));
+    assert_eq!(find_rule("cip-with-np").node_port, None);
+    assert_eq!(find_rule("lb-cluster-hc").health_check_node_port, None);
+
+    // 3. Empty sp.app_protocol falls back to slice app_protocol; non-empty overrides it.
+    //    Unspecified/duplicate-family cluster_ips and unspecified/wrong-family external_ips are dropped.
+    let svc_ips = make_service(
+        "default",
+        "ip-filter",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ips: vec![
+                "0.0.0.0".to_owned(),
+                "10.96.0.60".to_owned(),
+                "10.96.0.61".to_owned(),
+            ],
+            external_ips: vec![
+                "0.0.0.0".to_owned(),
+                "198.51.100.1".to_owned(),
+                "2001:db8::1".to_owned(),
+            ],
+            ports: vec![ServicePort {
+                name: "app".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                app_protocol: Some(String::new()),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    // Slice contains a UDP port with the same name (must not match TCP) plus the matching TCP port.
+    let slice_ips = make_slice(
+        "default",
+        "ip-filter-1",
+        "ip-filter",
+        "IPv4",
+        vec![
+            EndpointPort {
+                name: Some("app".to_owned()),
+                protocol: Some("UDP".to_owned()),
+                port: Some(8080),
+                app_protocol: Some("quic".to_owned()),
+            },
+            EndpointPort {
+                name: Some("app".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(9090),
+                app_protocol: Some("h2c".to_owned()),
+            },
+        ],
+        vec![ep_ready("10.0.0.10", Some("node-a"))],
+    );
+    let st = ProxyState::from_snapshots(&cfg, &[svc_ips], &[slice_ips]);
+    assert_eq!(st.service_count(), 1);
+    let rule = st.services.values().next().unwrap();
+    assert_eq!(rule.cluster_ip, IpAddr::V4(Ipv4Addr::new(10, 96, 0, 60)));
+    assert_eq!(
+        rule.external_ips,
+        BTreeSet::from([IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))])
+    );
+    assert_eq!(rule.app_protocol.as_deref(), Some("h2c"));
+    assert_eq!(
+        &*rule.internal_endpoints,
+        &[BackendEndpoint::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+            9090
+        )]
+    );
+
+    // 4. Empty node_name never matches as local, even when ep.node_name is Some("").
+    let cfg_no_node = ProxyConfig::default();
+    let local_svc = make_service(
+        "default",
+        "local-svc",
+        ServiceSpec {
+            cluster_ip: "10.96.0.70".to_owned(),
+            internal_traffic_policy: Some("Local".to_owned()),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let empty_node_slice = make_slice(
+        "default",
+        "local-svc-1",
+        "local-svc",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![ep_ready("10.0.0.20", Some(""))],
+    );
+    let st = ProxyState::from_snapshots(&cfg_no_node, &[local_svc], &[empty_node_slice]);
+    let rule = st.services.values().next().unwrap();
+    assert!(rule.internal_endpoints.is_empty());
+
+    // 5. Endpoint with Some(EndpointHints { for_zones: [] }) disables zone-hint filtering
+    //    and falls back to all ready endpoints.
+    let zone_svc = make_service(
+        "default",
+        "zone-svc",
+        ServiceSpec {
+            cluster_ip: "10.96.0.71".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let mut ep_z1 = ep_ready("10.0.0.31", Some("node-a"));
+    ep_z1.hints = Some(Box::new(EndpointHints {
+        for_zones: vec![ForZone {
+            name: "zone-1".to_owned(),
+        }],
+        ..EndpointHints::default()
+    }));
+    let mut ep_empty_hints = ep_ready("10.0.0.32", Some("node-b"));
+    ep_empty_hints.hints = Some(Box::new(EndpointHints::default()));
+    let zone_slice = make_slice(
+        "default",
+        "zone-svc-1",
+        "zone-svc",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![ep_z1, ep_empty_hints],
+    );
+    let st = ProxyState::from_snapshots(&cfg, &[zone_svc], &[zone_slice]);
+    let rule = st.services.values().next().unwrap();
+    assert_eq!(rule.internal_endpoints.len(), 2);
+
+    // 6. Not-ready, serving, non-terminating endpoint (e.g. startup) MUST NOT route as fallback.
+    let mut ep_starting = ep_ready("10.0.0.40", Some("node-a"));
+    ep_starting.conditions.ready = Some(false);
+    ep_starting.conditions.serving = Some(true);
+    ep_starting.conditions.terminating = Some(false);
+    let start_svc = make_service(
+        "default",
+        "starting-svc",
+        ServiceSpec {
+            cluster_ip: "10.96.0.72".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let start_slice = make_slice(
+        "default",
+        "starting-svc-1",
+        "starting-svc",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        vec![ep_starting],
+    );
+    let st = ProxyState::from_snapshots(&cfg, &[start_svc], &[start_slice]);
+    assert!(
+        st.services
+            .values()
+            .next()
+            .unwrap()
+            .internal_endpoints
+            .is_empty()
+    );
+}
+
+#[test]
+fn proxy_state_partial_eq_and_hairpin_collection() {
+    let base = ProxyState::empty(ProxyConfig::for_node("node-a"));
+    assert_eq!(base, base.clone());
+
+    let mk_id = |port: u16, family: IpFamily| ServicePortId {
+        namespace: Arc::from("default"),
+        name: Arc::from("svc"),
+        port_name: Arc::from("http"),
+        protocol: Protocol::Tcp,
+        port,
+        family,
+    };
+    let ep_v4 = |last: u8| BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)), 80);
+    let ep_v6 = |last: u16| {
+        BackendEndpoint::new(
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, last)),
+            80,
+        )
+    };
+    let rule = ServicePortRule {
+        id: mk_id(80, IpFamily::V4),
+        cluster_ip: IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+        node_port: None,
+        app_protocol: None,
+        external_ips: BTreeSet::new(),
+        load_balancer_ips: BTreeSet::new(),
+        load_balancer_source_ranges: Vec::new(),
+        has_load_balancer_source_ranges: false,
+        internal_traffic_policy: TrafficPolicy::Cluster,
+        external_traffic_policy: TrafficPolicy::Cluster,
+        session_affinity: SessionAffinity::None,
+        health_check_node_port: None,
+        internal_endpoints: Arc::from([ep_v4(1), ep_v6(1)]),
+        external_endpoints: Arc::from([ep_v4(2), ep_v6(2)]),
+        cluster_endpoints: Arc::from([ep_v4(3), ep_v6(3)]),
+        serving_endpoints: Vec::new(),
+        local_ready_ips: BTreeSet::new(),
+        local_endpoint_count: 0,
+    };
+
+    // collect_hairpin_v4/v6 gather IPs from all three distinct endpoint Arc slices.
+    let mut hv4 = BTreeSet::new();
+    rule.collect_hairpin_v4(&mut hv4);
+    assert_eq!(
+        hv4,
+        BTreeSet::from([
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::new(10, 0, 0, 3),
+        ])
+    );
+    let mut hv6 = BTreeSet::new();
+    rule.collect_hairpin_v6(&mut hv6);
+    assert_eq!(
+        hv6,
+        BTreeSet::from([
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2),
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 3),
+        ])
+    );
+
+    // Differing in any single field makes ProxyState::eq return false.
+    let mut s = base.clone();
+    s.config.node_name = "node-b".to_owned();
+    assert_ne!(base, s);
+
+    let mut s = base.clone();
+    s.services.insert(rule.id.clone(), rule.clone());
+    assert_ne!(base, s);
+
+    let target = DispatchTarget {
+        service: rule.id.clone(),
+        traffic_class: TrafficClass::Internal,
+        masquerade: false,
+        source_ranges: Vec::new(),
+        has_source_ranges: false,
+    };
+    let mut s = base.clone();
+    s.dispatch_v4.insert(
+        DispatchKey::Vip {
+            ip: IpAddr::V4(Ipv4Addr::new(10, 96, 0, 1)),
+            protocol: Protocol::Tcp,
+            port: 80,
+        },
+        target.clone(),
+    );
+    assert_ne!(base, s);
+
+    let mut s = base.clone();
+    s.dispatch_v6.insert(
+        DispatchKey::Vip {
+            ip: IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            protocol: Protocol::Tcp,
+            port: 80,
+        },
+        target,
+    );
+    assert_ne!(base, s);
+
+    let mut s = base.clone();
+    s.hairpin_v4.insert(Ipv4Addr::new(10, 0, 0, 1));
+    assert_ne!(base, s);
+
+    let mut s = base.clone();
+    s.hairpin_v6.insert(Ipv6Addr::LOCALHOST);
+    assert_ne!(base, s);
+
+    let mut s = base.clone();
+    s.udp_slices = UdpSliceDigest { v4: 1, v6: 0 };
+    assert_ne!(base, s);
+}
+
+#[test]
+fn apply_dirty_services_mismatched_key_and_hairpin_retention() {
+    let cfg = ProxyConfig::for_node("node-a");
+
+    // 1. Mismatched (namespace, name) on DirtyServiceInput ignores the supplied Service object.
+    let mut st = ProxyState::empty(cfg.clone());
+    let wrong_ns = make_service(
+        "other-ns",
+        "web",
+        ServiceSpec {
+            cluster_ip: "10.96.1.1".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let wrong_name = make_service(
+        "default",
+        "other-web",
+        ServiceSpec {
+            cluster_ip: "10.96.1.2".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let (d, _) = st.apply_dirty_services(&[
+        rk_proxy_model::DirtyServiceInput {
+            namespace: "default",
+            name: "web",
+            service: Some(&wrong_ns),
+            slices: &[],
+        },
+        rk_proxy_model::DirtyServiceInput {
+            namespace: "default",
+            name: "web-2",
+            service: Some(&wrong_name),
+            slices: &[],
+        },
+    ]);
+    assert!(d.is_empty());
+    assert_eq!(st.service_count(), 0);
+
+    // 2. Dual-stack shared hairpin retention: svc-a retains v4, svc-b retains v6.
+    //    Deleting svc-drop must not exit the scan early once rem_v4 drains before rem_v6.
+    let mk_port = || {
+        vec![ServicePort {
+            name: "http".to_owned(),
+            protocol: "TCP".to_owned(),
+            port: 80,
+            ..ServicePort::default()
+        }]
+    };
+    let mk_ep_port = || {
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }]
+    };
+    let svc_a = make_service(
+        "default",
+        "aaa-v4",
+        ServiceSpec {
+            cluster_ip: "10.96.2.1".to_owned(),
+            ports: mk_port(),
+            ..ServiceSpec::default()
+        },
+    );
+    let svc_b = make_service(
+        "default",
+        "bbb-v6",
+        ServiceSpec {
+            cluster_ip: "fd00:10::2".to_owned(),
+            ports: mk_port(),
+            ..ServiceSpec::default()
+        },
+    );
+    let svc_drop = make_service(
+        "default",
+        "zzz-drop",
+        ServiceSpec {
+            cluster_ips: vec!["10.96.2.3".to_owned(), "fd00:10::3".to_owned()],
+            ports: mk_port(),
+            ..ServiceSpec::default()
+        },
+    );
+    let sl_a = make_slice(
+        "default",
+        "aaa-1",
+        "aaa-v4",
+        "IPv4",
+        mk_ep_port(),
+        vec![ep_ready("10.0.5.1", Some("node-a"))],
+    );
+    let sl_b = make_slice(
+        "default",
+        "bbb-1",
+        "bbb-v6",
+        "IPv6",
+        mk_ep_port(),
+        vec![ep_ready("fd00:5::1", Some("node-a"))],
+    );
+    let sl_drop_v4 = make_slice(
+        "default",
+        "zzz-1",
+        "zzz-drop",
+        "IPv4",
+        mk_ep_port(),
+        vec![ep_ready("10.0.5.1", Some("node-a"))],
+    );
+    let sl_drop_v6 = make_slice(
+        "default",
+        "zzz-2",
+        "zzz-drop",
+        "IPv6",
+        mk_ep_port(),
+        vec![ep_ready("fd00:5::1", Some("node-a"))],
+    );
+    let mut st = ProxyState::from_snapshots(
+        &cfg,
+        &[svc_a, svc_b, svc_drop],
+        &[sl_a, sl_b, sl_drop_v4, sl_drop_v6],
+    );
+    let (d, _) = st.apply_dirty_services(&[rk_proxy_model::DirtyServiceInput {
+        namespace: "default",
+        name: "zzz-drop",
+        service: None,
+        slices: &[],
+    }]);
+    assert!(d.hairpin_v4_removed.is_empty());
+    assert!(d.hairpin_v6_removed.is_empty());
+    assert!(st.hairpin_v4.contains(&Ipv4Addr::new(10, 0, 5, 1)));
+    assert!(
+        st.hairpin_v6
+            .contains(&Ipv6Addr::new(0xfd00, 5, 0, 0, 0, 0, 0, 1))
+    );
+
+    // 3. Hairpin retention when a surviving service only lists the IP in internal_endpoints
+    //    or external_endpoints (local terminating fallback while a remote ready endpoint owns
+    //    cluster_endpoints).
+    let mut ep_local_term = ep_ready("10.0.6.1", Some("node-a"));
+    ep_local_term.conditions.ready = Some(false);
+    ep_local_term.conditions.serving = Some(true);
+    ep_local_term.conditions.terminating = Some(true);
+    let ep_remote_ready = ep_ready("10.0.6.2", Some("node-b"));
+
+    for (svc_name, internal_pol, external_pol) in [
+        ("keep-int", Some("Local".to_owned()), "Cluster".to_owned()),
+        ("keep-ext", None, "Local".to_owned()),
+    ] {
+        let keep = make_service(
+            "default",
+            svc_name,
+            ServiceSpec {
+                cluster_ip: "10.96.3.1".to_owned(),
+                internal_traffic_policy: internal_pol,
+                external_traffic_policy: external_pol,
+                ports: mk_port(),
+                ..ServiceSpec::default()
+            },
+        );
+        let drop_svc = make_service(
+            "default",
+            "drop-svc",
+            ServiceSpec {
+                cluster_ip: "10.96.3.2".to_owned(),
+                ports: mk_port(),
+                ..ServiceSpec::default()
+            },
+        );
+        let sl_keep = make_slice(
+            "default",
+            "keep-1",
+            svc_name,
+            "IPv4",
+            mk_ep_port(),
+            vec![ep_local_term.clone(), ep_remote_ready.clone()],
+        );
+        let sl_drop = make_slice(
+            "default",
+            "drop-1",
+            "drop-svc",
+            "IPv4",
+            mk_ep_port(),
+            vec![ep_ready("10.0.6.1", Some("node-a"))],
+        );
+        let mut st = ProxyState::from_snapshots(&cfg, &[keep, drop_svc], &[sl_keep, sl_drop]);
+        let (d, _) = st.apply_dirty_services(&[rk_proxy_model::DirtyServiceInput {
+            namespace: "default",
+            name: "drop-svc",
+            service: None,
+            slices: &[],
+        }]);
+        assert!(
+            d.hairpin_v4_removed.is_empty(),
+            "{svc_name} should retain 10.0.6.1 in hairpin_v4"
+        );
+        assert!(st.hairpin_v4.contains(&Ipv4Addr::new(10, 0, 6, 1)));
+    }
 }
