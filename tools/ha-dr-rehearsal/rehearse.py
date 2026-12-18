@@ -1559,6 +1559,20 @@ def main(argv: list[str] | None = None) -> int:
         report, rc = run_rehearsal(args)
     except h.RehearsalError as exc:
         log(f"REFUSED/USAGE: {exc}")
+        if args.report_out:
+            report, _ = h.evaluate_report(
+                checks=[],
+                k3s_rollback_mode="refused",
+                k3s_boot_executed=False,
+                volume_read_mode="none",
+                shutdown_issues=[],
+                allow_without_k3s=False,
+                error=str(exc),
+            )
+            try:
+                h.write_private(args.report_out, json.dumps(report, indent=2, sort_keys=True))
+            except OSError as write_exc:
+                log(f"WARNING: failed to write refusal report to {args.report_out}: {write_exc}")
         return h.EXIT_USAGE
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report_out:

@@ -231,6 +231,7 @@ def validate_k3s_mode(
     if k3s_bin:
         ensure_disposable_k3s_allowed(env)
         p = Path(k3s_bin)
+        check(not p.is_dir(), f"K3s binary path is a directory, not an executable file: {p}")
         check(p.is_file() and os.access(p, os.X_OK), f"K3s binary is not executable: {p}")
         return K3S_MODE_LIVE
     if require_k3s:
