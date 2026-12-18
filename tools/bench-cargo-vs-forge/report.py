@@ -16,6 +16,8 @@ import argparse
 import html
 import json
 import math
+import random
+import statistics
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,130 @@ from typing import Any
 
 # ---------------------------------------------------------------------------
 # Formatting & delta helpers
+
+
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    k = (len(sorted_vals) - 1) * p
+    lo = math.floor(k)
+    hi = math.ceil(k)
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
+
+
+def compare_samples_pct(
+    cargo_vals: list[float] | None,
+    forge_vals: list[float] | None,
+    *,
+    n_boot: int = 2000,
+) -> dict[str, Any] | None:
+    """Deterministic bootstrap 95% CI for (median(forge) - median(cargo)) / median(cargo) * 100."""
+    if not cargo_vals or not forge_vals or len(cargo_vals) < 3 or len(forge_vals) < 3:
+        return None
+    c = [float(v) for v in cargo_vals if math.isfinite(float(v))]
+    f = [float(v) for v in forge_vals if math.isfinite(float(v))]
+    if len(c) < 3 or len(f) < 3:
+        return None
+    cm = statistics.median(c)
+    fm = statistics.median(f)
+    if cm == 0:
+        return None
+    rng = random.Random(0)
+    nc, nf = len(c), len(f)
+    diffs: list[float] = []
+    for _ in range(n_boot):
+        bc = statistics.median(rng.choices(c, k=nc))
+        if bc == 0:
+            continue
+        bf = statistics.median(rng.choices(f, k=nf))
+        diffs.append((bf - bc) / bc * 100.0)
+    if not diffs:
+        return None
+    diffs.sort()
+    lo = _percentile(diffs, 0.025)
+    hi = _percentile(diffs, 0.975)
+    return {
+        "n_cargo": nc,
+        "n_forge": nf,
+        "pct": round((fm - cm) / cm * 100.0, 2),
+        "ci95_low": round(lo, 1),
+        "ci95_high": round(hi, 1),
+        "significant": lo > 0.0 or hi < 0.0,
+    }
+
+
+def fmt_delta_with_ci(
+    cargo_v: float,
+    forge_v: float,
+    *,
+    higher_is_better: bool,
+    cargo_samples: list[float] | None = None,
+    forge_samples: list[float] | None = None,
+) -> str:
+    d = delta_info(cargo_v, forge_v, higher_is_better=higher_is_better)
+    ci = compare_samples_pct(cargo_samples, forge_samples)
+    if ci is None:
+        return d["text"]
+    note = "" if (ci["significant"] or d["winner"] == "tie") else ", ~noise"
+    return f"{d['text']} (95% CI [{ci['ci95_low']:+.1f}%, {ci['ci95_high']:+.1f}%]{note})"
+
+
+def _single_line(val: Any) -> str:
+    return " · ".join(line.strip() for line in str(val or "").splitlines() if line.strip())
+
+
+def _render_three_way_html(data: dict[str, Any]) -> str:
+    builds_rel = data["builds"]["release"]
+    sizes_rel = data["binary_size"]["release"]
+    rt = data["runtime"]
+    if "cargo_pgo" not in builds_rel or "cargo_pgo" not in sizes_rel:
+        return ""
+    rc, rp, rf = builds_rel["cargo"], builds_rel["cargo_pgo"], builds_rel["forge"]
+    sc, sp, sf = sizes_rel["cargo"], sizes_rel["cargo_pgo"], sizes_rel["forge"]
+    ac, ap, af = rt["api_load"]["cargo"], rt["api_load"].get("cargo_pgo"), rt["api_load"]["forge"]
+    uc, up, uf = rt["api_untrained"]["cargo"], rt["api_untrained"].get("cargo_pgo"), rt["api_untrained"]["forge"]
+    snap = rt["snapshot_import"]
+    sp_snap = snap.get("cargo_pgo")
+    rows_html: list[str] = []
+
+    def add_row(label: str, c_s: str, p_s: str, f_s: str, p_v: float, f_v: float, higher: bool, ps: list[float] | None = None, fs: list[float] | None = None) -> None:
+        cmp_s = fmt_delta_with_ci(p_v, f_v, higher_is_better=higher, cargo_samples=ps, forge_samples=fs)
+        rows_html.append(
+            f'<tr><td>{esc(label)}</td><td class="num">{esc(c_s)}</td><td class="num">{esc(p_s)}</td>'
+            f'<td class="num">{esc(f_s)}</td><td class="num">{esc(cmp_s)}</td></tr>'
+        )
+
+    add_row("Release build wall time", f"{rc['wall_s']:.1f} s", f"{rp['wall_s']:.1f} s", f"{rf['wall_s']:.1f} s", rp["wall_s"], rf["wall_s"], False)
+    add_row("Release build peak RAM", f"{rc['peak_rss_mib']:.0f} MiB", f"{rp['peak_rss_mib']:.0f} MiB", f"{rf['peak_rss_mib']:.0f} MiB", rp["peak_rss_mib"], rf["peak_rss_mib"], False)
+    add_row("Release binary size (raw)", f"{sc['mib']:.2f} MiB", f"{sp['mib']:.2f} MiB", f"{sf['mib']:.2f} MiB", sp["mib"], sf["mib"], False)
+    add_row("Release binary size (xz -6)", f"{sc['xz_mib']:.2f} MiB", f"{sp['xz_mib']:.2f} MiB", f"{sf['xz_mib']:.2f} MiB", sp["xz_mib"], sf["xz_mib"], False)
+    if ap:
+        add_row("API throughput (CRUD, trained)", f"{ac['throughput_ops_s']:,.1f}/s", f"{ap['throughput_ops_s']:,.1f}/s", f"{af['throughput_ops_s']:,.1f}/s", ap["throughput_ops_s"], af["throughput_ops_s"], True, ap.get("throughput_rounds"), af.get("throughput_rounds"))
+        add_row("API worst p99 (CRUD, trained)", f"{ac['worst_p99_ms']:.2f} ms", f"{ap['worst_p99_ms']:.2f} ms", f"{af['worst_p99_ms']:.2f} ms", ap["worst_p99_ms"], af["worst_p99_ms"], False, ap.get("worst_p99_rounds"), af.get("worst_p99_rounds"))
+        add_row("Server peak RSS (CRUD)", f"{ac['peak_rss_mib']:.1f} MiB", f"{ap['peak_rss_mib']:.1f} MiB", f"{af['peak_rss_mib']:.1f} MiB", ap["peak_rss_mib"], af["peak_rss_mib"], False, ap.get("peak_rss_rounds"), af.get("peak_rss_rounds"))
+        add_row("Server CPU efficiency (CRUD)", f"{ac['ops_per_cpu_s']:,.1f}", f"{ap['ops_per_cpu_s']:,.1f}", f"{af['ops_per_cpu_s']:,.1f}", ap["ops_per_cpu_s"], af["ops_per_cpu_s"], True, ap.get("ops_per_cpu_rounds"), af.get("ops_per_cpu_rounds"))
+    if up:
+        add_row("API throughput (untrained)", f"{uc['throughput_ops_s']:,.1f}/s", f"{up['throughput_ops_s']:,.1f}/s", f"{uf['throughput_ops_s']:,.1f}/s", up["throughput_ops_s"], uf["throughput_ops_s"], True, up.get("throughput_rounds"), uf.get("throughput_rounds"))
+        add_row("API worst p99 (untrained)", f"{uc['worst_p99_ms']:.2f} ms", f"{up['worst_p99_ms']:.2f} ms", f"{uf['worst_p99_ms']:.2f} ms", up["worst_p99_ms"], uf["worst_p99_ms"], False, up.get("worst_p99_rounds"), uf.get("worst_p99_rounds"))
+    if sp_snap:
+        add_row(f"Snapshot import ({snap['objects']:,} obj)", f"{snap['cargo']['objects_per_s']:,.0f}/s", f"{sp_snap['objects_per_s']:,.0f}/s", f"{snap['forge']['objects_per_s']:,.0f}/s", sp_snap["objects_per_s"], snap["forge"]["objects_per_s"], True, sp_snap.get("objects_per_s_samples"), snap["forge"].get("objects_per_s_samples"))
+    return f"""
+  <section class="group">
+    <h2>3-Way Comparison: Cargo (no PGO) vs Cargo (LLVM PGO) vs Forge (PGO)</h2>
+    <article class="card">
+      <table class="data-table">
+        <thead>
+          <tr><th>Metric</th><th class="num">Cargo (no PGO)</th><th class="num">Cargo (LLVM PGO)</th><th class="num">Forge (PGO)</th><th class="num">Forge vs Cargo PGO</th></tr>
+        </thead>
+        <tbody>{''.join(rows_html)}</tbody>
+      </table>
+      <p class="desc"><b>What this isolates:</b> Both PGO builds use the exact same training workload (4,096-object dry snapshot import + 6 s ConfigMap API load). Comparing Forge PGO directly against Cargo LLVM PGO separates backend codegen differences from the PGO uplift alone.</p>
+    </article>
+  </section>"""
 
 
 def esc(val: Any) -> str:
@@ -1526,8 +1652,9 @@ def render_html(data: dict[str, Any]) -> str:
             <tr><th>CPU</th><td>{esc(env.get("cpu_model", "unknown"))} ({esc(env.get("cpu_cores", ""))} logical cores)</td></tr>
             <tr><th>OS / Kernel</th><td>{esc(env.get("os", ""))}</td></tr>
             <tr><th>Rustc</th><td class="mono">{esc(env.get("rustc_version", ""))}</td></tr>
-            <tr><th>Cargo / Profile</th><td class="mono">{esc(env.get("cargo_version", ""))} ({esc(cfg["cargo_release_profile"])})</td></tr>
-            <tr><th>Forge / Policy</th><td class="mono">{esc(env.get("forge_version", ""))} (native PGO, {esc(cfg["forge_policy"])})</td></tr>
+            <tr><th>Cargo / Profile</th><td class="mono">{esc(env.get("cargo_version", ""))} ({esc(cfg["cargo_release_profile"])}{esc(f', cpu={cfg["cargo_target_cpu"]}' if cfg.get("cargo_target_cpu") else '')})</td></tr>
+            <tr><th>Forge / Policy</th><td class="mono">{esc(_single_line(env.get("forge_version", "")))} (native PGO, {esc(cfg["forge_policy"])})</td></tr>
+            <tr><th>Isolation / Sampling</th><td class="mono">{esc(cfg["rounds"])}r × {esc(cfg["duration_s"])}s (warm {esc(cfg.get("warmup_s", 0))}s) · pin_cpus={esc((cfg.get("cpu_pinning") or {}).get("enabled", False))} · tmpfs={esc(cfg.get("use_tmpfs", False))}</td></tr>
             <tr><th>Cargo Binary SHA-256</th><td class="mono">{esc(sz_c["sha256"][:24])}&hellip;</td></tr>
             <tr><th>Forge Binary SHA-256</th><td class="mono">{esc(sz_f["sha256"][:24])}&hellip;</td></tr>
             <tr><th>Import Parity SHA-256</th><td class="mono">{esc(str(snap.get("checkpoint_sha256", ""))[:24])}&hellip;</td></tr>
@@ -1538,6 +1665,7 @@ def render_html(data: dict[str, Any]) -> str:
       </article>
     </div>
   </section>
+  {_render_three_way_html(data)}
   {section_7_html}
   <details class="raw-json">
     <summary>Copy-Ready Diagnostics Summary (Markdown) <button id="copy-diag-md" data-copy-target="diag-md-pre" class="btn" type="button" style="margin-left:10px;padding:3px 9px;font-size:12px">Copy Markdown</button></summary>
@@ -1574,16 +1702,39 @@ def render_markdown_summary(data: dict[str, Any]) -> str:
     snap = rt["snapshot_import"]
     cli = rt["cli_ops"]
 
-    def row(name: str, c_str: str, f_str: str, c_v: float, f_v: float, higher: bool) -> str:
-        d = delta_info(c_v, f_v, higher_is_better=higher)
-        return f"| {name} | {c_str} | {f_str} | {d['text']} |"
+    def row(
+        name: str,
+        c_str: str,
+        f_str: str,
+        c_v: float,
+        f_v: float,
+        higher: bool,
+        c_samples: list[float] | None = None,
+        f_samples: list[float] | None = None,
+    ) -> str:
+        delta_txt = fmt_delta_with_ci(c_v, f_v, higher_is_better=higher, cargo_samples=c_samples, forge_samples=f_samples)
+        return f"| {name} | {c_str} | {f_str} | {delta_txt} |"
+
+    cpu_pin = cfg.get("cpu_pinning") or {}
+    meth_parts = [
+        f"{cfg.get('rounds', '?')} interleaved rounds × {cfg.get('duration_s', '?')}s",
+    ]
+    if cfg.get("warmup_s"):
+        meth_parts[0] += f" (+{cfg['warmup_s']}s warmup)"
+    if cfg.get("cargo_target_cpu"):
+        meth_parts.append(f"Cargo `-Ctarget-cpu={cfg['cargo_target_cpu']}`")
+    if cpu_pin.get("enabled"):
+        meth_parts.append(f"CPU pin server={cpu_pin.get('server_cpus')} client={cpu_pin.get('client_cpus')}")
+    if cfg.get("use_tmpfs"):
+        meth_parts.append("`tmpfs` (`/dev/shm`)")
 
     lines = [
         "## Cargo/LLVM vs Forge Benchmark Report",
         "",
         f"- **Commit:** `{env.get('git_short_sha', 'unknown')}` (`{env.get('git_branch', '')}`)",
-        f"- **Toolchain:** `{env.get('rustc_version', '')}` · Forge `{env.get('forge_version', '')}` (policy `{cfg['forge_policy']}`) · Cargo profile `{cfg['cargo_release_profile']}` · `-j{cfg['build_jobs']}`",
+        f"- **Toolchain:** `{env.get('rustc_version', '')}` · Forge `{_single_line(env.get('forge_version', ''))}` (policy `{cfg['forge_policy']}`) · Cargo profile `{cfg['cargo_release_profile']}` · `-j{cfg['build_jobs']}`",
         f"- **Host:** `{env.get('cpu_model', 'unknown')}` ({env.get('cpu_cores', '')} cores, {env.get('ram_gib', '')} GiB RAM)",
+        f"- **Methodology:** {' · '.join(meth_parts)}",
         "",
         "| Metric | Cargo / LLVM | Forge | Forge vs Cargo |",
         "| --- | ---: | ---: | ---: |",
@@ -1600,14 +1751,18 @@ def render_markdown_summary(data: dict[str, Any]) -> str:
         lines.append(row(lbl, f"{ic['wall_s']:.2f} s", f"{inf['wall_s']:.2f} s", ic["wall_s"], inf["wall_s"], False))
     if "incremental_bin_warm" in builds:
         ic2, inf2 = builds["incremental_bin_warm"]["cargo"], builds["incremental_bin_warm"]["forge"]
-        lines.append(row("Incremental binary rebuild (edit #2 warm)", f"{ic2['wall_s']:.2f} s", f"{inf2['wall_s']:.2f} s", ic2["wall_s"], inf2["wall_s"], False))
+        n_inc = ic2.get("iterations")
+        lbl = f"Incremental binary rebuild (warm, {n_inc}x)" if n_inc and n_inc > 1 else "Incremental binary rebuild (edit #2 warm)"
+        lines.append(row(lbl, f"{ic2['wall_s']:.2f} s", f"{inf2['wall_s']:.2f} s", ic2["wall_s"], inf2["wall_s"], False, ic2.get("wall_s_samples"), inf2.get("wall_s_samples")))
     if "incremental_hot_lib" in builds:
         hc, hf = builds["incremental_hot_lib"]["cargo"], builds["incremental_hot_lib"]["forge"]
         lbl = "Incremental hot lib rebuild (edit #1)" if "incremental_hot_lib_warm" in builds else "Incremental hot lib rebuild"
         lines.append(row(lbl, f"{hc['wall_s']:.2f} s", f"{hf['wall_s']:.2f} s", hc["wall_s"], hf["wall_s"], False))
     if "incremental_hot_lib_warm" in builds:
         hc2, hf2 = builds["incremental_hot_lib_warm"]["cargo"], builds["incremental_hot_lib_warm"]["forge"]
-        lines.append(row("Incremental hot lib rebuild (edit #2 warm)", f"{hc2['wall_s']:.2f} s", f"{hf2['wall_s']:.2f} s", hc2["wall_s"], hf2["wall_s"], False))
+        n_inc = hc2.get("iterations")
+        lbl = f"Incremental hot lib rebuild (warm, {n_inc}x)" if n_inc and n_inc > 1 else "Incremental hot lib rebuild (edit #2 warm)"
+        lines.append(row(lbl, f"{hc2['wall_s']:.2f} s", f"{hf2['wall_s']:.2f} s", hc2["wall_s"], hf2["wall_s"], False, hc2.get("wall_s_samples"), hf2.get("wall_s_samples")))
 
     lines.extend([
         row("Release binary size (raw)", f"{sz_c['mib']:.2f} MiB", f"{sz_f['mib']:.2f} MiB", sz_c["mib"], sz_f["mib"], False),
@@ -1619,15 +1774,15 @@ def render_markdown_summary(data: dict[str, Any]) -> str:
         if "xz_mib" in dsc and "xz_mib" in dsf:
             lines.append(row("Debug binary size (xz -6)", f"{dsc['xz_mib']:.2f} MiB", f"{dsf['xz_mib']:.2f} MiB", dsc["xz_mib"], dsf["xz_mib"], False))
     lines.extend([
-        row("API throughput (CRUD, trained)", f"{api_c['throughput_ops_s']:,.1f} ops/s", f"{api_f['throughput_ops_s']:,.1f} ops/s", api_c["throughput_ops_s"], api_f["throughput_ops_s"], True),
-        row("API worst p99 (CRUD, trained)", f"{api_c['worst_p99_ms']:.2f} ms", f"{api_f['worst_p99_ms']:.2f} ms", api_c["worst_p99_ms"], api_f["worst_p99_ms"], False),
-        row("API throughput (untrained)", f"{unt_c['throughput_ops_s']:,.1f} ops/s", f"{unt_f['throughput_ops_s']:,.1f} ops/s", unt_c["throughput_ops_s"], unt_f["throughput_ops_s"], True),
-        row("API worst p99 (untrained)", f"{unt_c['worst_p99_ms']:.2f} ms", f"{unt_f['worst_p99_ms']:.2f} ms", unt_c["worst_p99_ms"], unt_f["worst_p99_ms"], False),
-        row("Server peak RSS (CRUD)", f"{api_c['peak_rss_mib']:.1f} MiB", f"{api_f['peak_rss_mib']:.1f} MiB", api_c["peak_rss_mib"], api_f["peak_rss_mib"], False),
-        row("Server CPU efficiency (CRUD)", f"{api_c['ops_per_cpu_s']:,.1f} ops/CPU-s", f"{api_f['ops_per_cpu_s']:,.1f} ops/CPU-s", api_c["ops_per_cpu_s"], api_f["ops_per_cpu_s"], True),
-        row(f"Snapshot import ({snap['objects']:,} obj)", f"{snap['cargo']['objects_per_s']:,.0f} obj/s", f"{snap['forge']['objects_per_s']:,.0f} obj/s", snap["cargo"]["objects_per_s"], snap["forge"]["objects_per_s"], True),
-        row("Server boot to /readyz", f"{api_c['startup_ready_ms']:.1f} ms", f"{api_f['startup_ready_ms']:.1f} ms", api_c["startup_ready_ms"], api_f["startup_ready_ms"], False),
-        row("3-voter PKI (ha-pki)", f"{cli['ha_pki_3voter']['cargo']['wall_ms']['median']:.1f} ms", f"{cli['ha_pki_3voter']['forge']['wall_ms']['median']:.1f} ms", cli["ha_pki_3voter"]["cargo"]["wall_ms"]["median"], cli["ha_pki_3voter"]["forge"]["wall_ms"]["median"], False),
+        row("API throughput (CRUD, trained)", f"{api_c['throughput_ops_s']:,.1f} ops/s", f"{api_f['throughput_ops_s']:,.1f} ops/s", api_c["throughput_ops_s"], api_f["throughput_ops_s"], True, api_c.get("throughput_rounds"), api_f.get("throughput_rounds")),
+        row("API worst p99 (CRUD, trained)", f"{api_c['worst_p99_ms']:.2f} ms", f"{api_f['worst_p99_ms']:.2f} ms", api_c["worst_p99_ms"], api_f["worst_p99_ms"], False, api_c.get("worst_p99_rounds"), api_f.get("worst_p99_rounds")),
+        row("API throughput (untrained)", f"{unt_c['throughput_ops_s']:,.1f} ops/s", f"{unt_f['throughput_ops_s']:,.1f} ops/s", unt_c["throughput_ops_s"], unt_f["throughput_ops_s"], True, unt_c.get("throughput_rounds"), unt_f.get("throughput_rounds")),
+        row("API worst p99 (untrained)", f"{unt_c['worst_p99_ms']:.2f} ms", f"{unt_f['worst_p99_ms']:.2f} ms", unt_c["worst_p99_ms"], unt_f["worst_p99_ms"], False, unt_c.get("worst_p99_rounds"), unt_f.get("worst_p99_rounds")),
+        row("Server peak RSS (CRUD)", f"{api_c['peak_rss_mib']:.1f} MiB", f"{api_f['peak_rss_mib']:.1f} MiB", api_c["peak_rss_mib"], api_f["peak_rss_mib"], False, api_c.get("peak_rss_rounds"), api_f.get("peak_rss_rounds")),
+        row("Server CPU efficiency (CRUD)", f"{api_c['ops_per_cpu_s']:,.1f} ops/CPU-s", f"{api_f['ops_per_cpu_s']:,.1f} ops/CPU-s", api_c["ops_per_cpu_s"], api_f["ops_per_cpu_s"], True, api_c.get("ops_per_cpu_rounds"), api_f.get("ops_per_cpu_rounds")),
+        row(f"Snapshot import ({snap['objects']:,} obj, {snap.get('iterations', 1)}x)", f"{snap['cargo']['objects_per_s']:,.0f} obj/s", f"{snap['forge']['objects_per_s']:,.0f} obj/s", snap["cargo"]["objects_per_s"], snap["forge"]["objects_per_s"], True, snap["cargo"].get("objects_per_s_samples"), snap["forge"].get("objects_per_s_samples")),
+        row("Server boot to /readyz", f"{api_c['startup_ready_ms']:.1f} ms", f"{api_f['startup_ready_ms']:.1f} ms", api_c["startup_ready_ms"], api_f["startup_ready_ms"], False, api_c.get("startup_ready_rounds"), api_f.get("startup_ready_rounds")),
+        row(f"3-voter PKI (ha-pki, {cli['ha_pki_3voter'].get('iterations', 1)}x)", f"{cli['ha_pki_3voter']['cargo']['wall_ms']['median']:.2f} ms", f"{cli['ha_pki_3voter']['forge']['wall_ms']['median']:.2f} ms", cli["ha_pki_3voter"]["cargo"]["wall_ms"]["median"], cli["ha_pki_3voter"]["forge"]["wall_ms"]["median"], False, cli["ha_pki_3voter"]["cargo"]["wall_ms"].get("samples"), cli["ha_pki_3voter"]["forge"]["wall_ms"].get("samples")),
     ])
     cg = (rt.get("instruction_counts") or {}).get("cachegrind") or {}
     if cg.get("available") and "snapshot_import" in cg:
@@ -1637,6 +1792,34 @@ def render_markdown_summary(data: dict[str, Any]) -> str:
         lines.append(row("Import L1i misses / 1k obj", f"{cgs_c['i1mr_per_1k_objects']:,.0f}", f"{cgs_f['i1mr_per_1k_objects']:,.0f}", cgs_c["i1mr_per_1k_objects"], cgs_f["i1mr_per_1k_objects"], False))
     if isinstance(api_c.get("os_ops"), dict) and isinstance(api_f.get("os_ops"), dict):
         lines.append(row("Server syscalls / 1k ops (CRUD)", f"{api_c['os_ops']['syscalls_per_1k_ops']:,.1f}", f"{api_f['os_ops']['syscalls_per_1k_ops']:,.1f}", api_c["os_ops"]["syscalls_per_1k_ops"], api_f["os_ops"]["syscalls_per_1k_ops"], False))
+    if "cargo_pgo" in builds["release"] and "cargo_pgo" in sizes["release"]:
+        rp, sp = builds["release"]["cargo_pgo"], sizes["release"]["cargo_pgo"]
+        ap, up = rt["api_load"].get("cargo_pgo"), rt["api_untrained"].get("cargo_pgo")
+        sp_snap = snap.get("cargo_pgo")
+
+        def row3(name: str, cs: str, ps: str, fs: str, pv: float, fv: float, higher: bool, psamp: list[float] | None = None, fsamp: list[float] | None = None) -> str:
+            return f"| {name} | {cs} | {ps} | {fs} | {fmt_delta_with_ci(pv, fv, higher_is_better=higher, cargo_samples=psamp, forge_samples=fsamp)} |"
+
+        lines.extend([
+            "",
+            "### 3-Way Comparison: Cargo (no PGO) vs Cargo (LLVM PGO) vs Forge (PGO)",
+            "",
+            "| Metric | Cargo (no PGO) | Cargo (LLVM PGO) | Forge (PGO) | Forge vs Cargo PGO |",
+            "| --- | ---: | ---: | ---: | ---: |",
+            row3("Release build wall time", f"{rel_c['wall_s']:.1f} s", f"{rp['wall_s']:.1f} s", f"{rel_f['wall_s']:.1f} s", rp["wall_s"], rel_f["wall_s"], False),
+            row3("Release build peak RAM", f"{rel_c['peak_rss_mib']:.0f} MiB", f"{rp['peak_rss_mib']:.0f} MiB", f"{rel_f['peak_rss_mib']:.0f} MiB", rp["peak_rss_mib"], rel_f["peak_rss_mib"], False),
+            row3("Release binary size (raw)", f"{sz_c['mib']:.2f} MiB", f"{sp['mib']:.2f} MiB", f"{sz_f['mib']:.2f} MiB", sp["mib"], sz_f["mib"], False),
+            row3("Release binary size (xz -6)", f"{sz_c['xz_mib']:.2f} MiB", f"{sp['xz_mib']:.2f} MiB", f"{sz_f['xz_mib']:.2f} MiB", sp["xz_mib"], sz_f["xz_mib"], False),
+        ])
+        if ap:
+            lines.append(row3("API throughput (CRUD, trained)", f"{api_c['throughput_ops_s']:,.1f}/s", f"{ap['throughput_ops_s']:,.1f}/s", f"{api_f['throughput_ops_s']:,.1f}/s", ap["throughput_ops_s"], api_f["throughput_ops_s"], True, ap.get("throughput_rounds"), api_f.get("throughput_rounds")))
+            lines.append(row3("API worst p99 (CRUD, trained)", f"{api_c['worst_p99_ms']:.2f} ms", f"{ap['worst_p99_ms']:.2f} ms", f"{api_f['worst_p99_ms']:.2f} ms", ap["worst_p99_ms"], api_f["worst_p99_ms"], False, ap.get("worst_p99_rounds"), api_f.get("worst_p99_rounds")))
+            lines.append(row3("Server CPU efficiency (CRUD)", f"{api_c['ops_per_cpu_s']:,.1f}", f"{ap['ops_per_cpu_s']:,.1f}", f"{api_f['ops_per_cpu_s']:,.1f}", ap["ops_per_cpu_s"], api_f["ops_per_cpu_s"], True, ap.get("ops_per_cpu_rounds"), api_f.get("ops_per_cpu_rounds")))
+        if up:
+            lines.append(row3("API throughput (untrained)", f"{unt_c['throughput_ops_s']:,.1f}/s", f"{up['throughput_ops_s']:,.1f}/s", f"{unt_f['throughput_ops_s']:,.1f}/s", up["throughput_ops_s"], unt_f["throughput_ops_s"], True, up.get("throughput_rounds"), unt_f.get("throughput_rounds")))
+            lines.append(row3("API worst p99 (untrained)", f"{unt_c['worst_p99_ms']:.2f} ms", f"{up['worst_p99_ms']:.2f} ms", f"{unt_f['worst_p99_ms']:.2f} ms", up["worst_p99_ms"], unt_f["worst_p99_ms"], False, up.get("worst_p99_rounds"), unt_f.get("worst_p99_rounds")))
+        if sp_snap:
+            lines.append(row3(f"Snapshot import ({snap['objects']:,} obj)", f"{snap['cargo']['objects_per_s']:,.0f}/s", f"{sp_snap['objects_per_s']:,.0f}/s", f"{snap['forge']['objects_per_s']:,.0f}/s", sp_snap["objects_per_s"], snap["forge"]["objects_per_s"], True, sp_snap.get("objects_per_s_samples"), snap["forge"].get("objects_per_s_samples")))
     lines.extend([
         "",
         f"Checkpoint parity: `{'PASS' if snap.get('checkpoint_parity_ok') else 'MISMATCH'}` (`{str(snap.get('checkpoint_sha256', ''))[:16]}...`).",

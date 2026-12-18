@@ -122,7 +122,7 @@ Both bundles include the package in `candidate/`, both original e2e reports, gat
 
 ## Development
 
-Use `./dev` for local and VM development. It runs [Forge v0.2.2](https://github.com/0xtlt/forge/releases/tag/v0.2.2) with the workspace lockfile for the default build. Its default output is `target/forge/debug/rustkube`.
+Use `./dev` for local and VM development. It runs [Forge v0.2.3](https://github.com/0xtlt/forge/releases/tag/v0.2.3) with the workspace lockfile for the default build. Its default output is `target/forge/debug/rustkube`.
 
 ```sh
 ./dev setup                     # once on a fresh host with rustup
@@ -135,9 +135,9 @@ Use `./dev` for local and VM development. It runs [Forge v0.2.2](https://github.
 ./scripts/verify-crate.sh rk-meta-soa
 ```
 
-Forge supports glibc Linux on [x86-64-v2](https://github.com/0xtlt/forge/blob/v0.2.2/docs/cross-compilation.md#linux-glibc-from-a-mac) and ARM64, and macOS on Apple Silicon. On older x86-64 CPUs, use `RUSTKUBE_DEV_TOOL=cargo ./dev`. The wrapper prefers installed Rust 1.100.1, then 1.99.1. With rustup, `./dev setup` adds a supported toolchain, Clippy and rustfmt if needed. Add `--msrv` for Rust 1.87.0 and `./scripts/verify-crate.sh rk-meta-soa --msrv`. Setup preserves existing defaults and directory overrides. On a new installation, rustup can select its first toolchain as the default.
+Forge supports glibc Linux on [x86-64-v2](https://github.com/0xtlt/forge/blob/v0.2.3/docs/cross-compilation.md#linux-glibc-from-a-mac) and ARM64, and macOS on Apple Silicon. On older x86-64 CPUs, use `RUSTKUBE_DEV_TOOL=cargo ./dev`. The wrapper prefers installed Rust 1.100.1, then 1.99.1. With rustup, `./dev setup` adds a supported toolchain, Clippy and rustfmt if needed. Add `--msrv` for Rust 1.87.0 and `./scripts/verify-crate.sh rk-meta-soa --msrv`. Setup preserves existing defaults and directory overrides. On a new installation, rustup can select its first toolchain as the default.
 
-The first Forge command downloads a pinned archive and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and either `sha256sum` or `shasum`. Worktrees share the installation, compiled store, and bounded solid-zstd incremental session packs under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`, with zero-config relative debug paths for LLDB, GDB and macOS `dsymutil`. To use an existing v0.2.2 installation, specify `RUSTKUBE_FORGE_HOME` or `FORGE_HOME`. Use `./dev store status` (or `gc` / `config`), `./dev doctor` and `./dev du` to inspect the pinned Forge setup, and `FORGE_VERBOSE=1 ./dev` to see cache hits. Cargo can download dependencies. Use `--offline` with a populated cache.
+The first Forge command downloads a pinned archive and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and either `sha256sum` or `shasum`. Worktrees share the installation, compiled store, and bounded solid-zstd incremental session packs under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`, with zero-config relative debug paths for LLDB, GDB and macOS `dsymutil`. To use an existing v0.2.3 installation, specify `RUSTKUBE_FORGE_HOME` or `FORGE_HOME`. Use `./dev store status` (or `gc` / `config`), `./dev doctor` and `./dev du` to inspect the pinned Forge setup, and `FORGE_VERBOSE=1 ./dev` to see cache hits. Cargo can download dependencies. Use `--offline` with a populated cache.
 
 If Forge cannot run, the command stops. For a Cargo/LLVM control, prefix the command with `RUSTKUBE_DEV_TOOL=cargo`. Bare Cargo, formatting, explicit `+toolchain`, `--release` or `--profile` arguments, MSRV, CI, release candidates, conformance and size gates keep their existing tools and profiles.
 

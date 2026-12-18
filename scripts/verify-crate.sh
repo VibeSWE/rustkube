@@ -105,7 +105,7 @@ configure_fast_linker() {
 configure_incremental_inner_loop() {
     # Ephemeral single-VM inner loops benefit more from Cargo incremental
     # compilation than a local-only sccache wrapper (which disables incremental).
-    # On Forge, leave CARGO_INCREMENTAL unset so Forge v0.2.2 keeps cold-target
+    # On Forge, leave CARGO_INCREMENTAL unset so Forge v0.2.3 keeps cold-target
     # store lookups and bounded solid-zstd incremental session packs active.
     local cargo_cfg="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
     if [[ "${RUSTC_WRAPPER:-}" == *sccache* || "${CARGO_BUILD_RUSTC_WRAPPER:-}" == *sccache* ]] \
