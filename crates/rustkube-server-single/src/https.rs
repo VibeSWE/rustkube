@@ -982,42 +982,6 @@ fn authorize_non_resource(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_metrics(
-    snapshot: impl FnOnce() -> Arc<rk_mvcc_cacher::Snapshot>,
-    apf: Option<Arc<ApfController>>,
-    storage_controller: Option<rk_metrics::StorageSnapshot>,
-    store_ctx: ScrapeStoreContext,
-    authz: &dyn Authorizer,
-    identity: &Identity,
-    raw_method: &str,
-    accept: &str,
-    accept_encoding: &str,
-) -> (Response<ResBody>, u16, String) {
-    let verb = rk_wire::non_resource_verb(raw_method);
-    if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
-        return *denied;
-    }
-    let r = crate::scrape::metrics_rest_response_async(
-        snapshot,
-        apf,
-        storage_controller,
-        store_ctx,
-        raw_method,
-        &verb,
-        accept,
-        accept_encoding,
-    )
-    .await;
-    let code = r.code;
-    let reason = if code >= 400 && r.is_status {
-        extract_status_message(&r)
-    } else {
-        String::new()
-    };
-    (full(r), code, reason)
-}
-
 fn readyz_degraded_reason<S: KvStore>(
     shared: &Shared<S>,
 ) -> Option<std::borrow::Cow<'static, str>> {
@@ -1704,28 +1668,45 @@ where
 
     if decoded_path == "/metrics" {
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
-        let accept_encoding = header_list_cow(&parts.headers, &http::header::ACCEPT_ENCODING);
-        let storage_controller = shared
-            .scrape
-            .storage_controller
-            .as_ref()
-            .and_then(|provider| provider());
-        let store_ctx = ScrapeStoreContext {
-            ring_bytes: (shared.storage_ring_bytes)(shared.pipeline.store()),
-            storage_dir: shared.scrape.storage_dir.clone(),
-        };
-        let (response, status_code, reason) = handle_metrics(
-            || (shared.storage_snapshot)(shared.pipeline.store()),
-            shared.apf.clone(),
-            storage_controller,
-            store_ctx,
+        let (response, status_code, reason) = if let Some(denied) = authorize_non_resource(
             &*shared.authz,
             &identity,
             raw_method,
+            "/metrics",
             accept.as_ref(),
-            accept_encoding.as_ref(),
-        )
-        .await;
+        ) {
+            *denied
+        } else {
+            let accept_encoding = header_list_cow(&parts.headers, &http::header::ACCEPT_ENCODING);
+            let storage_controller = shared
+                .scrape
+                .storage_controller
+                .as_ref()
+                .and_then(|provider| provider());
+            let store_ctx = ScrapeStoreContext {
+                ring_bytes: (shared.storage_ring_bytes)(shared.pipeline.store()),
+                storage_dir: shared.scrape.storage_dir.clone(),
+            };
+            let verb = rk_wire::non_resource_verb(raw_method);
+            let r = crate::scrape::metrics_rest_response_async(
+                || (shared.storage_snapshot)(shared.pipeline.store()),
+                shared.apf.clone(),
+                storage_controller,
+                store_ctx,
+                raw_method,
+                &verb,
+                accept.as_ref(),
+                accept_encoding.as_ref(),
+            )
+            .await;
+            let code = r.code;
+            let reason = if code >= 400 && r.is_status {
+                extract_status_message(&r)
+            } else {
+                String::new()
+            };
+            (full(r), code, reason)
+        };
         return HandleOutcome {
             response,
             identity: Some(identity),
