@@ -30,10 +30,12 @@
 //!    mutation sat in admission or a retry loop fails `409 Conflict` with
 //!    nothing proposed.
 //!
-//! A renewal by THIS term between dispatch and commit also moves the Lease
-//! `mod_rev`; the affected mutation then fails with `409` and the controller
-//! retries it under the refreshed token (never a false commit). Reads, lists,
-//! and watches pass through unfenced.
+//! A renewal by THIS exact term between dispatch and commit also moves the
+//! Lease `mod_rev`; the pipeline detects that the live [`LeaseTerm`] advanced
+//! to a strictly newer revision and retries the atomic batch under the
+//! refreshed token (bounded), while a takeover, release, expiry, or new term
+//! still aborts with `409 Conflict` (never a false commit). Reads, lists, and
+//! watches pass through unfenced.
 
 use core::fmt;
 use std::sync::Arc;
@@ -67,6 +69,17 @@ impl FenceLiveness for TermLiveness {
             .check_write_gate()
             .map(drop)
             .map_err(|e| ToString::to_string(&e))
+    }
+
+    fn current_mod_rev(&self) -> Result<Option<Revision>, String> {
+        let token = self
+            .0
+            .check_write_gate()
+            .map_err(|e| ToString::to_string(&e))?;
+        let rev = token.resource_version.parse::<u64>().map_err(|e| {
+            format!("the term's Lease resourceVersion is not a store revision: {e}")
+        })?;
+        Ok(Some(Revision(rev)))
     }
 }
 
@@ -847,5 +860,197 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.is_conflict(), "delete must fail closed: {err}");
+    }
+
+    #[tokio::test]
+    async fn delayed_mutation_after_same_term_self_renewal_retries_and_commits() {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (raft, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let pause: Arc<StdMutex<PauseSlot>> = Arc::new(StdMutex::new(None));
+        let store = PausingStore {
+            inner: raft,
+            pause: Arc::clone(&pause),
+            get_pause: Arc::default(),
+        };
+        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        client
+            .create_typed(&ctx, &namespace("default"), &CreateOptions::default())
+            .await
+            .unwrap();
+
+        let elector = LeaseElector::new(
+            client.clone(),
+            LeaderElectionConfig::kube_system("kube-controller-manager", "node-1-test"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire the controller-manager Lease");
+        };
+        let initial_rv = term.resource_version();
+        let sink = Arc::new(AuditSink::new(64, None).unwrap());
+        let fenced = AuditingLoopback::new(client.clone(), Arc::clone(&sink)).with_lease_fence(
+            term.clone(),
+            "kube-system",
+            "kube-controller-manager",
+        );
+        let pods = CollectionRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+        );
+
+        // 1. Pause the first fenced batch_txn while the term is live at `initial_rv`.
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause.lock().unwrap() = Some((reached_tx, release_rx));
+        let delayed = tokio::spawn({
+            let fenced = fenced.clone();
+            let ctx = ctx.clone();
+            let pods = pods.clone();
+            async move {
+                fenced
+                    .create(
+                        &ctx,
+                        &pods,
+                        EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
+                        &CreateOptions::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(core::time::Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the fenced write must reach the store")
+            .unwrap();
+
+        // 2. THIS same term renews its own Lease, advancing mod_rev while the
+        //    write is in flight (as happens under slow WAL fsyncs / restart bursts).
+        let ElectionStep::Renewed(renewed) = elector.try_acquire_or_renew().await else {
+            panic!("expected same-term renewal");
+        };
+        assert_ne!(
+            renewed.resource_version(),
+            initial_rv,
+            "renewal must advance Lease resourceVersion"
+        );
+
+        // 3. Resume the delayed write: the pipeline refreshes the fence to the
+        //    same term's newer mod_rev and commits without returning 409.
+        release_tx.send(()).unwrap();
+        delayed
+            .await
+            .unwrap()
+            .expect("same-term self-renewal must not abort an in-flight fenced write with 409");
+        assert!(
+            sink.any(|r| r.verb == "create" && r.resource == "pods" && r.status_code == 201),
+            "refreshed fenced mutation must succeed with 201"
+        );
+        let pod = ObjectRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+            "fenced-pod",
+        );
+        client
+            .get(&ctx, &pod, &GetOptions::default())
+            .await
+            .expect("created pod must exist after refreshed commit");
+    }
+
+    #[tokio::test]
+    async fn delayed_mutation_after_same_holder_new_term_is_still_refused() {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (raft, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let pause: Arc<StdMutex<PauseSlot>> = Arc::new(StdMutex::new(None));
+        let store = PausingStore {
+            inner: raft,
+            pause: Arc::clone(&pause),
+            get_pause: Arc::default(),
+        };
+        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        client
+            .create_typed(&ctx, &namespace("default"), &CreateOptions::default())
+            .await
+            .unwrap();
+
+        let elector = LeaseElector::new(
+            client.clone(),
+            LeaderElectionConfig::kube_system("kube-controller-manager", "node-1-test"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(old_term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire term 1");
+        };
+        let sink = Arc::new(AuditSink::new(64, None).unwrap());
+        let fenced_old = AuditingLoopback::new(client.clone(), sink).with_lease_fence(
+            old_term.clone(),
+            "kube-system",
+            "kube-controller-manager",
+        );
+        let pods = CollectionRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+        );
+
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause.lock().unwrap() = Some((reached_tx, release_rx));
+        let delayed = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                fenced_old
+                    .create(
+                        &ctx,
+                        &pods,
+                        EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
+                        &CreateOptions::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(core::time::Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the fenced write must reach the store")
+            .unwrap();
+
+        // Release and re-acquire as the SAME holderIdentity (a distinct new term).
+        assert!(elector.release().await.unwrap());
+        assert!(!old_term.is_valid());
+        let ElectionStep::Acquired(_new_term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire term 2");
+        };
+
+        release_tx.send(()).unwrap();
+        let err = delayed.await.unwrap().unwrap_err();
+        assert!(err.is_conflict(), "stale term must fail with 409: {err}");
+        let pod = ObjectRef::new(
+            GroupVersionResource::core_v1("pods"),
+            NamespaceScope::Namespaced("default".to_owned()),
+            "fenced-pod",
+        );
+        assert!(
+            client
+                .get(&ctx, &pod, &GetOptions::default())
+                .await
+                .unwrap_err()
+                .is_not_found(),
+            "stale term mutation must not be persisted"
+        );
     }
 }

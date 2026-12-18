@@ -45,9 +45,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rk_api_meta::GroupResource;
-use rk_store_api::{BatchOp, ExpectRev, Revision};
+use rk_store_api::{BatchOp, ExpectRev, KvStore, Revision, WriteOp};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ApiResult};
+use crate::pipeline::{ApiPipeline, StorageCommit};
+use crate::registry::ResourceDef;
 
 /// Live-term probe carried by a [`StorageFence`]: `Err(reason)` once the
 /// leadership term behind the fence is revoked or its monotonic deadline has
@@ -59,6 +61,23 @@ pub trait FenceLiveness: Send + Sync + 'static {
     ///
     /// Why the term is no longer live (expired or revoked).
     fn check_live(&self) -> Result<(), String>;
+
+    /// Returns the active term's latest committed Lease `mod_rev` while the
+    /// term is still live, or `Ok(None)` when the probe does not track a
+    /// live revision.
+    ///
+    /// Callers use this strictly to detect a **same-term** Lease self-renewal
+    /// (same `uid`, `holderIdentity`, `leaseTransitions`, and `acquireTime`)
+    /// after an atomic fence check aborted a write; a takeover, release, or
+    /// reacquisition of a new term MUST NOT return a newer revision here.
+    ///
+    /// # Errors
+    ///
+    /// Why the term is no longer live (expired or revoked).
+    fn current_mod_rev(&self) -> Result<Option<Revision>, String> {
+        self.check_live()?;
+        Ok(None)
+    }
 }
 
 /// Leader-election fence: the guarded write commits only while the Lease at
@@ -146,6 +165,40 @@ impl StorageFence {
     pub(crate) fn ensure_live(&self, qr: GroupResource<'_>, name: &str) -> Result<(), ApiError> {
         self.live().map_err(|why| fence_expired(qr, name, &why))
     }
+
+    /// Advances `self.mod_rev` when the underlying leadership term is still
+    /// live and has already extended itself to a strictly newer Lease revision
+    /// (a same-term self-renewal). Returns `Ok(true)` only when refreshed.
+    pub(crate) async fn refresh_if_self_renewed(
+        &mut self,
+        qr: GroupResource<'_>,
+        name: &str,
+    ) -> Result<bool, ApiError> {
+        if self.try_advance_mod_rev(qr, name)? {
+            return Ok(true);
+        }
+        // A same-term renewal may have committed in the store on this tick
+        // right before the elector task was polled to advance its `LeaseTerm`
+        // revision; yield once before surfacing `409 Conflict`.
+        tokio::task::yield_now().await;
+        self.try_advance_mod_rev(qr, name)
+    }
+
+    fn try_advance_mod_rev(&mut self, qr: GroupResource<'_>, name: &str) -> Result<bool, ApiError> {
+        let Some(live) = &self.live else {
+            return Ok(false);
+        };
+        match live
+            .current_mod_rev()
+            .map_err(|why| fence_expired(qr, name, &why))?
+        {
+            Some(rev) if rev.get() > self.mod_rev.get() => {
+                self.mod_rev = rev;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 tokio::task_local! {
@@ -163,6 +216,11 @@ pub async fn with_storage_fence<F: Future>(fence: StorageFence, fut: F) -> F::Ou
 pub fn current_storage_fence() -> Option<StorageFence> {
     STORAGE_FENCE.try_with(Clone::clone).ok()
 }
+
+/// Maximum number of atomic retries of one fenced write when the **same**
+/// active leadership term renews its Lease mid-flight (e.g. during a slow WAL
+/// fsync or restart burst). Takeovers, releases, and expiries never retry.
+pub(crate) const MAX_FENCE_REFRESHES: usize = 3;
 
 /// `409 Conflict` for a write aborted by a lost [`StorageFence`].
 #[cold]
@@ -189,4 +247,96 @@ pub(crate) fn fence_expired(qr: GroupResource<'_>, name: &str, why: &str) -> Api
             "leader election Lease fence lost: the fencing term is no longer live ({why}); the mutation was not proposed to the store"
         ),
     )
+}
+
+impl<S: KvStore> ApiPipeline<S> {
+    /// `true` when the Lease behind `fence` no longer has the fenced
+    /// `mod_rev` (renewed by another holder, taken over, or deleted).
+    pub(crate) async fn fence_lost(&self, fence: &StorageFence) -> ApiResult<bool> {
+        let (live, _) = self
+            .store
+            .get(&fence.key, None)
+            .await
+            .map_err(|e| ApiError::internal(format!("read leader-election fence: {e}")))?;
+        Ok(live.is_none_or(|e| e.mod_rev != fence.mod_rev))
+    }
+
+    /// Handles a failed precondition when a [`StorageFence`] is active:
+    /// returns `Ok(true)` if the same live term self-renewed (caller retries
+    /// with the refreshed fence), `Ok(false)` if the fence still matches (so
+    /// the conflict belongs to the target object), or `Err(409)` if the term
+    /// expired, was revoked, or was overtaken.
+    pub(crate) async fn check_or_refresh_fence(
+        &self,
+        fence: &mut StorageFence,
+        gr_k: GroupResource<'_>,
+        name: &str,
+        allow_refresh: bool,
+    ) -> ApiResult<bool> {
+        fence.ensure_live(gr_k, name)?;
+        if !self.fence_lost(fence).await? {
+            return Ok(false);
+        }
+        if allow_refresh && fence.refresh_if_self_renewed(gr_k, name).await? {
+            return Ok(true);
+        }
+        Err(fence_conflict(gr_k, name))
+    }
+
+    /// The batch body of `ApiPipeline::write_with_def` (optionally fenced),
+    /// retrying atomically up to [`MAX_FENCE_REFRESHES`] times when the same
+    /// active leadership term renews its Lease mid-flight.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn write_batch_def(
+        &self,
+        def: &'static ResourceDef,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+        op: WriteOp,
+        side: &[BatchOp],
+        mut fence: Option<StorageFence>,
+    ) -> ApiResult<Option<Revision>> {
+        let kind = StorageCommit::of_txn(expect, &op);
+        let gr_k = GroupResource::new(def.group, def.resource);
+        let mut ops = Vec::with_capacity(side.len() + 2);
+        ops.push(BatchOp {
+            key: Bytes::copy_from_slice(key.as_bytes()),
+            op,
+            expect,
+        });
+        ops.extend_from_slice(side);
+        if let Some(f) = &fence {
+            ops.push(f.check_op());
+        }
+        let mut refreshes = 0usize;
+        loop {
+            if let Some(f) = &fence {
+                f.ensure_live(gr_k, name)?;
+            }
+            let can_retry = fence.is_some() && refreshes < MAX_FENCE_REFRESHES;
+            let attempt = if can_retry {
+                ops.clone()
+            } else {
+                core::mem::take(&mut ops)
+            };
+            let res = self.commit_batch_def(def, name, kind, attempt).await?;
+            if res.is_some() {
+                return Ok(res);
+            }
+            let Some(f) = &mut fence else {
+                return Ok(None);
+            };
+            if !self
+                .check_or_refresh_fence(f, gr_k, name, can_retry)
+                .await?
+            {
+                return Ok(None);
+            }
+            refreshes += 1;
+            if let Some(last) = ops.last_mut() {
+                *last = f.check_op();
+            }
+        }
+    }
 }
