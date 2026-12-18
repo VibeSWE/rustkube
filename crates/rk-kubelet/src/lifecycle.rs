@@ -113,6 +113,14 @@ pub fn backoff_key(pod_uid: &str, container: &str) -> String {
     format!("{pod_uid}/{container}")
 }
 
+/// Back-off key of a container (upstream `kuberuntime.GetBackoffKey`):
+/// includes `image` so an image update starts with a fresh back-off while
+/// keeping the `{pod_uid}/` prefix so [`Backoff::forget_pod`] drops it.
+#[must_use]
+pub fn container_backoff_key(pod_uid: &str, container: &v1::Container) -> String {
+    format!("{pod_uid}/{}/{}", container.name, container.image)
+}
+
 /// Pull back-off key of a container.
 #[must_use]
 pub fn pull_backoff_key(pod_uid: &str, container: &str) -> String {
@@ -157,10 +165,9 @@ pub fn find_matching_container_restart_rule(
 /// `RestartAllContainers` first); without one the pod's policy decides.
 ///
 /// F340-R4-13: a matching `RestartAllContainers` rule is a restart here,
-/// never a final exit. [parity] RustKube does not implement upstream's
-/// whole-pod reset for it (`RestartingAllContainers`: every other
-/// container removed and the pod re-initialized); only the matching
-/// container restarts (filed separately).
+/// never a final exit; the pod worker performs the in-place whole-pod reset
+/// (`RestartingAllContainers`: every other init/app container killed and
+/// removed and the pod re-initialized without recreating the sandbox).
 #[must_use]
 pub fn container_should_restart(
     container: &v1::Container,

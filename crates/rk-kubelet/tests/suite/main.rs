@@ -59,6 +59,7 @@ mod regressions_r7;
 mod regressions_r8;
 mod regressions_r9;
 mod restart;
+mod restart_all;
 mod runtime_class;
 mod stale_sandbox;
 mod stale_status;

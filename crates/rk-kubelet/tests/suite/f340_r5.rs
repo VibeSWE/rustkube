@@ -779,8 +779,7 @@ async fn f340_r4_12_an_unknown_never_init_never_authorizes_the_app() {
 
 /// F340-R4-13: a pod-`Always` app overridden to `Never` with a
 /// `RestartAllContainers` rule for exit 42 exits 42: never a final exit —
-/// it runs again and the pod never fails. ([parity] the whole-pod reset is
-/// not implemented: filed separately.)
+/// it runs again and the pod never fails.
 #[tokio::test(start_paused = true)]
 async fn f340_r4_13_a_restart_all_rule_is_a_restart() {
     let h = Harness::start().await;
