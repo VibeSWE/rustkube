@@ -159,6 +159,53 @@ class Launcher(unittest.TestCase):
         self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'fork', 'RUSTKUBE_UNWIND_TABLES': '1'}, 'linux'))
         self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'upstream'}, 'linux'))
 
+    def test_two_tier_flock_guard(self):
+        self.assertEqual(forge_pgo.EXCLUSIVE_CRATES, ('rustkube_server_single',))
+        self.assertIn('rk_apiserver', forge_pgo.SHARED_HEAVY_CRATES)
+        self.assertIn('rustkube_server_single', forge_pgo.HEAVY_LIB_CRATES)
+        self.assertIn('rustkube', forge_pgo.HEAVY_LIB_CRATES)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            fake_bin = tmp / 'bin'
+            fake_bin.mkdir()
+            flock = fake_bin / 'flock'
+            flock.write_text('#!/bin/sh\necho "FLOCK:$1:$2"\nshift 2\nexec "$@"\n')
+            flock.chmod(0o700)
+            launcher = tmp / 'rustc'
+            launcher.write_text(forge_pgo.LAUNCHER)
+            launcher.chmod(0o700)
+            rustc = tmp / 'real-rustc'
+            rustc.write_text('#!/bin/sh\necho "RUSTC"\n')
+            rustc.chmod(0o700)
+            lock = str(tmp / 'heavy.lock')
+            env = dict(
+                PATH=f'{fake_bin}:{os.environ["PATH"]}',
+                RK_RUSTC=str(rustc),
+                RK_PROFILES='/p',
+                RK_PGO_PASS='gen',
+                RK_HEAVY_LOCK=lock,
+                RK_EXCLUSIVE_CRATES=' '.join(forge_pgo.EXCLUSIVE_CRATES),
+                RK_SHARED_HEAVY_CRATES=' '.join(forge_pgo.SHARED_HEAVY_CRATES),
+            )
+            cases = [
+                (['--crate-name', 'rustkube', '--crate-type', 'bin'], f'FLOCK:-x:{lock}\nRUSTC\n'),
+                (['--crate-name', 'rustkube_server_single', '--crate-type', 'lib'], f'FLOCK:-x:{lock}\nRUSTC\n'),
+                (['--crate-name', 'rk_apiserver', '--crate-type', 'lib'], f'FLOCK:-s:{lock}\nRUSTC\n'),
+                (['--crate-name', 'rustkube_server_controllers', '--crate-type', 'rlib'], f'FLOCK:-s:{lock}\nRUSTC\n'),
+                (['--crate-name', 'rustkube', '--crate-type', 'lib'], f'FLOCK:-s:{lock}\nRUSTC\n'),
+                (['--crate-name', 'rk_wire', '--crate-type', 'lib'], 'RUSTC\n'),
+            ]
+            for args, expected in cases:
+                with self.subTest(args=args):
+                    out = subprocess.check_output([str(launcher), *args], env=env, text=True)
+                    self.assertEqual(out, expected)
+            # Without RK_HEAVY_LOCK, flock is bypassed.
+            out = subprocess.check_output(
+                [str(launcher), '--crate-name', 'rustkube', '--crate-type', 'bin'],
+                env={**env, 'RK_HEAVY_LOCK': ''}, text=True,
+            )
+            self.assertEqual(out, 'RUSTC\n')
+
 
 class CargoOutputs(unittest.TestCase):
     def test_moves_only_the_instrumented_binary_in_both_layouts(self):

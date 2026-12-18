@@ -1,4 +1,4 @@
-//! [`SingleNodeServer`] and [`ServerHandle`]: orchestrates storage
+//! `SingleNodeServer`, [`ControlPlaneServer`], and [`ServerHandle`]: orchestrates storage
 //! (`rk-raft-store`), PKI, HTTPS API + metrics, `ApiPipeline` with full authn,
 //! RBAC + node-scoped authz, built-in admission, and complete request-outcome
 //! audit, cluster bootstrap, in-process controllers, `rk-scheduler`, and
@@ -29,13 +29,15 @@ use rk_informer::{
     FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
     ShutdownSignal,
 };
+#[cfg(feature = "single-node-server")]
+use rk_kubelet::KubeletEnv;
 use rk_kubelet::adapters::{CniAddGate, CniNetwork, OciImageService};
 use rk_kubelet::api::{NodeObj, ServiceObj};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::runtime::DEFAULT_RUN_DIR;
 use rk_kubelet::volumes::HostVolumeManager;
-use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
+use rk_kubelet::{Deps, Kubelet, KubeletConfig};
 #[cfg(test)]
 use rk_raft_store::OpenReport;
 use rk_raft_store::ha::HaRaftStore;
@@ -109,6 +111,7 @@ use rk_controller_manager::endpointslice::{
 /// In-process `RkClient` Loopback transport type used by single-node
 /// components (`bootstrap`, controllers, `rk-scheduler`, `rk-kubelet`),
 /// wrapped with complete request-outcome auditing and real latency metrics.
+#[cfg(feature = "single-node-server")]
 pub type SingleNodeLoopback = AuditingLoopback<RaftStore>;
 
 /// In-process `RkClient` Loopback transport type for [`ControlPlaneServer`]
@@ -116,9 +119,11 @@ pub type SingleNodeLoopback = AuditingLoopback<RaftStore>;
 pub type ControlPlaneLoopback = AuditingLoopback<ServerStore>;
 
 /// Production kubelet environment (`rustkube-rt` + `rustkube-oci` + `HostVolumeManager` + `rk-cni`).
+#[cfg(feature = "single-node-server")]
 #[derive(Debug)]
 pub struct RtKubeletEnv;
 
+#[cfg(feature = "single-node-server")]
 impl KubeletEnv for RtKubeletEnv {
     type Client = SingleNodeLoopback;
     type Runtime = RtPodRuntime;
@@ -128,9 +133,11 @@ impl KubeletEnv for RtKubeletEnv {
 }
 
 /// Hermetic in-memory kubelet environment (`FakeRuntime` + `FakeImages` + `FakeVolumes` + `FakeNetwork`).
+#[cfg(feature = "single-node-server")]
 #[derive(Debug)]
 pub struct FakeKubeletEnv;
 
+#[cfg(feature = "single-node-server")]
 impl KubeletEnv for FakeKubeletEnv {
     type Client = SingleNodeLoopback;
     type Runtime = FakeRuntime;
@@ -142,11 +149,11 @@ impl KubeletEnv for FakeKubeletEnv {
 /// Opt-in CRI kubelet environment (`--features cri`, [`RuntimeMode::Cri`]):
 /// `rustkube-cri-client`'s `CriPodRuntime` + `rustkube-oci` + `HostVolumeManager`
 /// + the runtime-owned pod network.
-#[cfg(feature = "cri")]
+#[cfg(all(feature = "cri", feature = "single-node-server"))]
 #[derive(Debug)]
 pub struct CriKubeletEnv;
 
-#[cfg(feature = "cri")]
+#[cfg(all(feature = "cri", feature = "single-node-server"))]
 impl KubeletEnv for CriKubeletEnv {
     type Client = SingleNodeLoopback;
     type Runtime = rustkube_cri_client::CriPodRuntime;
@@ -405,6 +412,7 @@ where
 }
 
 /// Single-node RustKube server entry point (plain [`RaftStore`]).
+#[cfg(feature = "single-node-server")]
 #[derive(Debug)]
 pub struct SingleNodeServer;
 
@@ -539,6 +547,7 @@ where
     }
 }
 
+#[cfg(feature = "single-node-server")]
 impl SingleNodeServer {
     /// Boots the complete single-node RustKube server (PKI, storage, persisted
     /// RBAC, bootstrap, HTTPS apiserver with CRDs, RBAC/node/SA controllers,
@@ -3273,6 +3282,7 @@ async fn prepare_pki_and_server_store(
     }
 }
 
+#[cfg(feature = "single-node-server")]
 async fn prepare_pki_and_storage(
     config: &ServerConfig,
     shutdown: &mut ShutdownSignal,

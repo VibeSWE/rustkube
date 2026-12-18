@@ -85,7 +85,15 @@ jobs:
     steps:
       - name: Free runner disk and add swap
         run: |
-          timeout 180 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          avail_gb() { df -BG --output=avail / | tail -n1 | tr -dc '0-9'; }
+          need_gb=40
+          if (( $(avail_gb) < need_gb )); then
+            for dir in /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/dotnet /opt/ghc /usr/local/.ghcup; do
+              (( $(avail_gb) >= need_gb )) && break
+              [[ -e "$dir" ]] || continue
+              timeout 120 sudo rm -rf "$dir" || true
+            done
+          fi
           if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
             timeout 60 sudo fallocate -l 16G /swapfile-ci \
               && timeout 60 sudo chmod 600 /swapfile-ci \
@@ -134,6 +142,17 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache Cargo crate sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-sources-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sources-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install pinned Forge (${{ env.FORGE_SOURCE }} ${{ env.FORGE_VERSION }})
         run: |
           set -euo pipefail
@@ -147,14 +166,20 @@ jobs:
       - name: Install linker tools (gnu)
         if: contains(matrix.target, 'gnu')
         run: |
-          sudo apt-get update
-          sudo apt-get install -y lld
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/*microsoft*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
 
       - name: Install linker tools (musl)
         if: contains(matrix.target, 'musl')
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
+          if ! command -v musl-gcc >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/*microsoft*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          fi
 
       # Rust's aarch64 musl target ships the static PIE startup objects but
       # selects the non-PIE ones by default. Use the matching objects and
@@ -194,6 +219,8 @@ jobs:
           RUSTKUBE_USE_LLD: ${{ contains(matrix.target, 'gnu') && '1' || '0' }}
           RUSTKUBE_USE_RELR: "0"
           CARGO_BUILD_JOBS: "2"
+          FORGE_MAX_MEMORY: "12G"
+          FORGE_CODEGEN_THREADS: "2"
         # The shipped set (tools/release-candidate SHIPPED_BINARIES): the multicall `rustkube` and the
         # rk-shadow-mirror soak tool. build-release.sh forwards these to `cargo build --workspace ...`.
         run: scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror

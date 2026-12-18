@@ -158,12 +158,14 @@ pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
 pub use node_stream::NodeRuntime;
 pub use pki::ClusterPki;
 pub use rk_apiserver::{CompactionConfig, CompactionStats};
-#[cfg(feature = "cri")]
+#[cfg(all(feature = "cri", feature = "single-node-server"))]
 pub use server::CriKubeletEnv;
 pub use server::{
-    ControlPlaneLoopback, ControlPlaneServer, FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv,
-    ServerHandle, SingleNodeLoopback, SingleNodeServer, build_rt_volume_manager,
+    ControlPlaneLoopback, ControlPlaneServer, FakeKubeletHandles, ServerHandle,
+    build_rt_volume_manager,
 };
 pub use server::{ControllerStarter, register_controller_starter};
+#[cfg(feature = "single-node-server")]
+pub use server::{FakeKubeletEnv, RtKubeletEnv, SingleNodeLoopback, SingleNodeServer};
 pub use store::{ControlPlaneStore, HaStoreHandle, KmsConfig, ServerStore};
 pub use store_repair::{DeleteKeyOutcome, StoreDeleteKeyConfig};

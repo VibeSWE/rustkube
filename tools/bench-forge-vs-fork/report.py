@@ -38,12 +38,25 @@ def render_markdown(data: dict[str, Any]) -> str:
         (".eh_frame (KiB)", f"{us['sections_bytes'].get('.eh_frame', 0)/1024:.1f}", f"{fs['sections_bytes'].get('.eh_frame', 0)/1024:.1f}", delta(us['sections_bytes'].get('.eh_frame', 0), fs['sections_bytes'].get('.eh_frame', 0), higher_is_better=False)[0]),
         ("Build wall time (s)", f"{ub['wall_s']:.1f}", f"{fb['wall_s']:.1f}", delta(ub["wall_s"], fb["wall_s"], higher_is_better=False)[0]),
         ("Build peak RSS (MiB)", f"{ub['peak_rss_mib']:.0f}", f"{fb['peak_rss_mib']:.0f}", delta(ub["peak_rss_mib"], fb["peak_rss_mib"], higher_is_better=False)[0]),
+    ]
+    u_hwm = ub.get("max_single_proc_hwm_mib")
+    f_hwm = fb.get("max_single_proc_hwm_mib")
+    if u_hwm is not None or f_hwm is not None:
+        uv = float(u_hwm or 0.0)
+        fv = float(f_hwm or 0.0)
+        rows.append((
+            "Build max single-proc HWM (MiB)",
+            f"{uv:.0f}" if u_hwm is not None else "n/a",
+            f"{fv:.0f}" if f_hwm is not None else "n/a",
+            delta(uv, fv, higher_is_better=False)[0] if (u_hwm is not None and f_hwm is not None) else "n/a",
+        ))
+    rows.extend([
         ("Cold start (ms)", f"{uc['median_ms']:.2f}", f"{fc['median_ms']:.2f}", delta(uc["median_ms"], fc["median_ms"], higher_is_better=False)[0]),
         (f"Snapshot import {data['import']['objects']} (obj/s)", f"{ui['obj_s']:,.0f}", f"{fi['obj_s']:,.0f}", delta(ui["obj_s"], fi["obj_s"], higher_is_better=True)[0]),
         ("API CRUD throughput (ops/s)", f"{ua['ops_s']:,.1f}", f"{fa['ops_s']:,.1f}", delta(ua["ops_s"], fa["ops_s"], higher_is_better=True)[0]),
         ("API get p99 (ms)", f"{ua['p99_get_ms']:.3f}", f"{fa['p99_get_ms']:.3f}", delta(ua["p99_get_ms"], fa["p99_get_ms"], higher_is_better=False)[0]),
         ("Server peak HWM (MiB)", f"{ua['hwm_mib']:.1f}", f"{fa['hwm_mib']:.1f}", delta(ua["hwm_mib"], fa["hwm_mib"], higher_is_better=False)[0]),
-    ]
+    ])
     lines = [
         f"## Forge Upstream ({ub['version']}) vs Fork ({fb['version']})",
         "",
@@ -55,6 +68,33 @@ def render_markdown(data: dict[str, Any]) -> str:
     for label, u_val, f_val, d in rows:
         lines.append(f"| {label} | {u_val} | {f_val} | {d} |")
     lines.append("")
+    if ub.get("peak_procs") or fb.get("peak_procs"):
+        lines.extend(["### Peak Build RSS Attribution", ""])
+        for variant, title in (("upstream", "Upstream"), ("fork", "Fork")):
+            b = data["builds"].get(variant, {})
+            procs = b.get("peak_procs") or []
+            if not procs:
+                continue
+            t_s = b.get("peak_t_s")
+            t_str = f" at `t={float(t_s):.1f}s`" if t_s is not None else ""
+            extras = []
+            if b.get("peak_rss_anon_mib") is not None:
+                extras.append(f"anon {float(b['peak_rss_anon_mib']):.0f} MiB")
+            if b.get("peak_swap_mib"):
+                extras.append(f"swap {float(b['peak_swap_mib']):.0f} MiB")
+            extra_str = f" ({', '.join(extras)})" if extras else ""
+            lines.extend([
+                f"**{title}**{t_str}{extra_str}",
+                "",
+                "| Process | PID | RSS (MiB) | Anon (MiB) |",
+                "|---|---:|---:|---:|",
+            ])
+            for p in procs:
+                lines.append(
+                    f"| `{p.get('label', 'unknown')}` | {p.get('pid', '')} | "
+                    f"{float(p.get('rss_mib', 0.0)):.1f} | {float(p.get('anon_mib', 0.0)):.1f} |"
+                )
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -123,6 +163,54 @@ def render_html(data: dict[str, Any]) -> str:
             f"<tr><td>{verb} p99</td><td>{uv:.3f} ms</td><td>{fv:.3f} ms</td>"
             f"<td><span class='badge {d_cls}'>{esc(d_txt)}</span></td></tr>"
         )
+
+    u_hwm = ub.get("max_single_proc_hwm_mib")
+    f_hwm = fb.get("max_single_proc_hwm_mib")
+    build_hwm_row = ""
+    if u_hwm is not None or f_hwm is not None:
+        uv = float(u_hwm or 0.0)
+        fv = float(f_hwm or 0.0)
+        d_txt, d_cls = delta(uv, fv, higher_is_better=False) if (u_hwm is not None and f_hwm is not None) else ("n/a", "neutral")
+        u_txt = f"{uv:,.0f} MiB" if u_hwm is not None else "n/a"
+        f_txt = f"{fv:,.0f} MiB" if f_hwm is not None else "n/a"
+        build_hwm_row = (
+            f'<tr><td>Build max single-proc HWM</td><td>{u_txt}</td><td>{f_txt}</td>'
+            f'<td><span class="badge {d_cls}">{esc(d_txt)}</span></td></tr>'
+        )
+
+    rss_panels = []
+    for variant, title in (("upstream", "Upstream"), ("fork", "Fork")):
+        b = data["builds"].get(variant, {})
+        procs = b.get("peak_procs") or []
+        if not procs:
+            continue
+        t_s = b.get("peak_t_s")
+        t_str = f" at t={float(t_s):.1f}s" if t_s is not None else ""
+        extras = [f"peak {float(b.get('peak_rss_mib', 0.0)):,.0f} MiB"]
+        if b.get("peak_rss_anon_mib") is not None:
+            extras.append(f"anon {float(b['peak_rss_anon_mib']):,.0f} MiB")
+        if b.get("peak_swap_mib"):
+            extras.append(f"swap {float(b['peak_swap_mib']):,.0f} MiB")
+        if b.get("max_single_proc_hwm_mib") is not None:
+            extras.append(f"max single HWM {float(b['max_single_proc_hwm_mib']):,.0f} MiB")
+        p_rows = "".join(
+            f"<tr><td><code>{esc(p.get('label', 'unknown'))}</code></td>"
+            f"<td>{esc(p.get('pid', ''))}</td>"
+            f"<td>{float(p.get('rss_mib', 0.0)):,.1f} MiB</td>"
+            f"<td>{float(p.get('anon_mib', 0.0)):,.1f} MiB</td></tr>"
+            for p in procs
+        )
+        rss_panels.append(
+            f'<div class="panel">'
+            f'<div class="metric-head"><span class="metric-name">{esc(title)}{esc(t_str)}</span>'
+            f'<span class="tag">{esc(" · ".join(extras))}</span></div>'
+            f'<table><thead><tr><th>Process</th><th>PID</th><th>RSS</th><th>Anon</th></tr></thead>'
+            f'<tbody>{p_rows}</tbody></table></div>'
+        )
+    rss_section = (
+        f'<h2>Peak Build RSS Attribution</h2>'
+        f'<div class="grid2">{"".join(rss_panels)}</div>'
+    ) if rss_panels else ""
 
     api_meta = data.get("api", {})
     api_note = f"{api_meta.get('rounds', len(ua.get('runs', [])))} rounds &middot; {api_meta.get('aggregation', 'median')} &middot; {api_meta.get('storage', 'default')}"
@@ -235,10 +323,12 @@ def render_html(data: dict[str, Any]) -> str:
           {''.join(verb_rows)}
           <tr><td>Cold start</td><td>{uc['median_ms']:.2f} ms</td><td>{fc['median_ms']:.2f} ms</td><td><span class="badge {delta(uc['median_ms'], fc['median_ms'], higher_is_better=False)[1]}">{delta(uc['median_ms'], fc['median_ms'], higher_is_better=False)[0]}</span></td></tr>
           <tr><td>Server HWM</td><td>{ua['hwm_mib']:.1f} MiB</td><td>{fa['hwm_mib']:.1f} MiB</td><td><span class="badge {delta(ua['hwm_mib'], fa['hwm_mib'], higher_is_better=False)[1]}">{delta(ua['hwm_mib'], fa['hwm_mib'], higher_is_better=False)[0]}</span></td></tr>
+          {build_hwm_row}
         </tbody>
       </table>
     </div>
   </div>
+  {rss_section}
   {rounds_section}
 </div>
 </body>
