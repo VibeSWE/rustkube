@@ -252,7 +252,7 @@ if [ "$MODE" = server ]; then
 # pod-cidr: 10.244.0.0/16
 # disable: [metrics-api]
 # insecure-registry:
-#   - 10.0.0.5:5000
+#   - 127.0.0.1:5000
 CONFIG_EOF
     chmod 0644 "$CONFIG"
   fi

@@ -1077,3 +1077,606 @@ async fn n1_r3_unknown_crit_ext_cert_and_malformed_intermediate() {
 
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_auth_and_audit_flags_fail_closed_on_missing_or_conflicting_files() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("does-not-exist.yaml");
+
+    for (label, configure) in [
+        (
+            "authentication_config",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.auth_audit_files.authentication_config = Some(p);
+            }) as Box<dyn Fn(&mut ServerConfig, PathBuf)>,
+        ),
+        (
+            "authentication_token_webhook_config_file",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.auth_audit_files.authentication_token_webhook_config_file = Some(p);
+            }),
+        ),
+        (
+            "audit_webhook_config_file",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.auth_audit_files.audit_webhook_config_file = Some(p);
+            }),
+        ),
+        (
+            "audit_policy_file",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.auth_audit_files.audit_policy_file = Some(p);
+            }),
+        ),
+        (
+            "authorization_config",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.auth_audit_files.authorization_config = Some(p);
+            }),
+        ),
+        (
+            "authorization_webhook_config_file",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.authorization_modes =
+                    vec![rustkube_server_single::config::AuthorizationMode::Webhook];
+                c.auth_audit_files.authorization_webhook_config_file = Some(p);
+            }),
+        ),
+        (
+            "token_auth_file",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.token_auth_file = Some(p);
+            }),
+        ),
+        (
+            "extra_client_ca_files",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.extra_client_ca_files = vec![p];
+            }),
+        ),
+        (
+            "admission_webhook_client_cert",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.admission_webhook_client_cert = Some(p);
+            }),
+        ),
+        (
+            "proxy_backend_ca",
+            Box::new(|c: &mut ServerConfig, p: PathBuf| {
+                c.proxy_backend_ca = Some(p);
+            }),
+        ),
+    ] {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Ephemeral;
+        configure(&mut cfg, missing.clone());
+        assert!(
+            SingleNodeServer::start(cfg).await.is_err(),
+            "missing {label} must fail server startup closed instead of being ignored"
+        );
+    }
+
+    // Upstream rejects combining explicit --anonymous-auth with `anonymous` in AuthenticationConfiguration.
+    let auth_cfg_path = dir.path().join("auth.yaml");
+    std::fs::write(
+        &auth_cfg_path,
+        "apiVersion: apiserver.config.k8s.io/v1\nkind: AuthenticationConfiguration\nanonymous:\n  enabled: false\n",
+    )
+    .unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.anonymous_auth = true;
+    cfg.auth_audit_files.anonymous_auth_explicit = true;
+    cfg.auth_audit_files.authentication_config = Some(auth_cfg_path);
+    let err = SingleNodeServer::start(cfg).await.unwrap_err().to_string();
+    assert!(
+        err.contains("--anonymous-auth"),
+        "expected conflict error, got: {err}"
+    );
+
+    // Invalid anonymous.conditions[].path (traversal / relative) must fail startup closed.
+    for bad_path in ["relative", "/healthz/../api", "/healthz?v=1", "//healthz"] {
+        let bad_cfg_path = dir.path().join("bad-anon-cond.yaml");
+        std::fs::write(
+            &bad_cfg_path,
+            format!(
+                "apiVersion: apiserver.config.k8s.io/v1\nkind: AuthenticationConfiguration\nanonymous:\n  enabled: true\n  conditions:\n  - path: {bad_path:?}\n"
+            ),
+        )
+        .unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Ephemeral;
+        cfg.auth_audit_files.authentication_config = Some(bad_cfg_path);
+        assert!(
+            SingleNodeServer::start(cfg).await.is_err(),
+            "invalid anonymous condition path {bad_path:?} must be rejected at startup"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_webhook_audit_webhook_and_anonymous_conditions_work_end_to_end() {
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::body::Bytes;
+    use hyper::server::conn::http1 as srv_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    // 1. Mock TokenReview webhook.
+    let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_addr = token_listener.local_addr().unwrap();
+    let token_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = token_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: http::Request<hyper::body::Incoming>| async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let tok = val["spec"]["token"].as_str().unwrap_or("");
+                    let resp_json = if tok == "good-webhook-token" {
+                        serde_json::json!({
+                            "apiVersion": "authentication.k8s.io/v1",
+                            "kind": "TokenReview",
+                            "status": {
+                                "authenticated": true,
+                                "user": {
+                                    "username": "alice-wh",
+                                    "groups": ["system:masters"]
+                                }
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "apiVersion": "authentication.k8s.io/v1",
+                            "kind": "TokenReview",
+                            "status": { "authenticated": false }
+                        })
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(resp_json.to_string())))
+                            .unwrap(),
+                    )
+                });
+                drop(
+                    srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    // 2. Mock Audit webhook (returns 204 No Content).
+    let audit_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let audit_addr = audit_listener.local_addr().unwrap();
+    let audit_events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let audit_bg = Arc::clone(&audit_events);
+    let audit_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = audit_listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&audit_bg);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let rec = Arc::clone(&rec);
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        if let Some(items) = val["items"].as_array() {
+                            rec.lock().unwrap().extend(items.iter().cloned());
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(204)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                drop(
+                    srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let token_kc = dir.path().join("token-webhook.kubeconfig");
+    std::fs::write(
+        &token_kc,
+        format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: wh\n  cluster:\n    server: http://{token_addr}/review\n"
+        ),
+    )
+    .unwrap();
+    let audit_kc = dir.path().join("audit-webhook.kubeconfig");
+    std::fs::write(
+        &audit_kc,
+        format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: wh\n  cluster:\n    server: http://{audit_addr}/audit\n"
+        ),
+    )
+    .unwrap();
+    let auth_cfg = dir.path().join("auth-config.yaml");
+    std::fs::write(
+        &auth_cfg,
+        "apiVersion: apiserver.config.k8s.io/v1\nkind: AuthenticationConfiguration\nanonymous:\n  enabled: true\n  conditions:\n  - path: /healthz\n",
+    )
+    .unwrap();
+
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.audit_ring = false;
+    cfg.auth_audit_files.authentication_config = Some(auth_cfg);
+    cfg.auth_audit_files
+        .authentication_token_webhook_config_file = Some(token_kc);
+    cfg.auth_audit_files.audit_webhook_config_file = Some(audit_kc);
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ca = handle.pki().ca_cert_pem();
+    let api = handle.local_addr();
+
+    // Anonymous condition permits /healthz, denies /readyz and /api/v1/namespaces.
+    assert_eq!(raw_https_get(api, "/healthz", ca, None).await.0, 200);
+    assert_eq!(raw_https_get(api, "/readyz", ca, None).await.0, 401);
+    assert_eq!(
+        raw_https_get(api, "/api/v1/namespaces", ca, None).await.0,
+        401
+    );
+
+    // Bearer token accepted via TokenReview webhook.
+    let (status, _) = raw_https_request(
+        api,
+        "GET",
+        "/api/v1/namespaces",
+        ca,
+        None,
+        &[("Authorization", "Bearer good-webhook-token")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200);
+
+    // Unknown bearer token rejected via TokenReview webhook.
+    let (status, _) = raw_https_request(
+        api,
+        "GET",
+        "/api/v1/namespaces",
+        ca,
+        None,
+        &[("Authorization", "Bearer bad-webhook-token")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 401);
+
+    // TokenReview API delegates to the webhook too.
+    let kc = handle
+        .pki()
+        .admin_kubeconfig(&format!("https://127.0.0.1:{}", api.port()));
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (status, body) = raw_https_post_json(
+        api,
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        ca,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":"good-webhook-token"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "body={body}");
+    let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tr["status"]["authenticated"], true);
+    assert_eq!(tr["status"]["user"]["username"], "alice-wh");
+
+    let (status, body) = raw_https_post_json(
+        api,
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        ca,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":"bad-webhook-token"}}"#,
+    )
+    .await;
+    assert_eq!(status, 201, "body={body}");
+    let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    // Upstream `TokenReviewStatus.authenticated` uses `omitempty` (omitted when false).
+    assert!(
+        !tr["status"]["authenticated"].as_bool().unwrap_or(false),
+        "expected unauthenticated TokenReview, got: {body}"
+    );
+
+    // Shut down to flush remaining audit webhook events.
+    handle.shutdown().await.unwrap();
+    token_srv.abort();
+    audit_srv.abort();
+
+    let events = audit_events.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev["kind"] == "Event" && ev["user"]["username"] == "alice-wh"),
+        "expected audit webhook to receive Event for alice-wh, got {} events",
+        events.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oidc_jwt_end_to_end_with_single_node_server() {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use hyper::server::conn::http1 as srv_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+    use rk_authn::{CaBootstrapConfig, Clock as _, ClusterCa, LeafCertSpec, SystemClock};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    fn b64url(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut chunks = input.chunks_exact(3);
+        for c in &mut chunks {
+            let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+        }
+        let rem = chunks.remainder();
+        if rem.len() == 1 {
+            let n = u32::from(rem[0]) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        } else if rem.len() == 2 {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        out
+    }
+
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let other_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let other_kp =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, other_pkcs8.as_ref(), &rng)
+            .unwrap();
+    let pub_bytes = kp.public_key().as_ref();
+    let jwks_body = serde_json::json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "alg": "ES256",
+            "use": "sig",
+            "kid": "oidc-k1",
+            "x": b64url(&pub_bytes[1..33]),
+            "y": b64url(&pub_bytes[33..65]),
+        }]
+    })
+    .to_string();
+
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let leaf = ca
+        .sign_leaf(
+            &LeafCertSpec::server(
+                "localhost",
+                vec!["localhost".into()],
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ),
+            &SystemClock,
+        )
+        .unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf.cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("https://localhost:{}/idp", addr.port());
+    let disc_body = serde_json::json!({
+        "issuer": issuer,
+        "jwks_uri": format!("https://localhost:{}/jwks", addr.port()),
+    })
+    .to_string();
+
+    let oidc_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let disc = disc_body.clone();
+            let jwks = jwks_body.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let disc = disc.clone();
+                    let jwks = jwks.clone();
+                    async move {
+                        let body = if req.uri().path().ends_with("/openid-configuration") {
+                            disc
+                        } else {
+                            jwks
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                drop(
+                    srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let auth_cfg = dir.path().join("oidc-auth.json");
+    std::fs::write(
+        &auth_cfg,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "AuthenticationConfiguration",
+            "anonymous": { "enabled": false },
+            "jwt": [{
+                "issuer": {
+                    "url": issuer,
+                    "certificateAuthority": ca.cert_pem(),
+                    "audiences": ["k8s-test"],
+                },
+                "claimMappings": {
+                    "username": { "claim": "email", "prefix": "oidc:" },
+                    "groups": { "claim": "groups" },
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.auth_audit_files.authentication_config = Some(auth_cfg);
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let srv_ca = handle.pki().ca_cert_pem();
+    let api = handle.local_addr();
+
+    let sign = |key: &EcdsaKeyPair, claims: serde_json::Value| -> String {
+        let hdr = b64url(r#"{"alg":"ES256","typ":"JWT","kid":"oidc-k1"}"#.as_bytes());
+        let pay = b64url(claims.to_string().as_bytes());
+        let input = format!("{hdr}.{pay}");
+        let sig = key.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
+        format!("{input}.{}", b64url(sig.as_ref()))
+    };
+
+    let now = SystemClock.now_unix_secs();
+    let good_jwt = sign(
+        &kp,
+        serde_json::json!({
+            "iss": issuer,
+            "sub": "u-42",
+            "email": "bob@example.com",
+            "groups": ["system:masters"],
+            "aud": ["k8s-test"],
+            "iat": now - 10,
+            "exp": now + 300,
+        }),
+    );
+
+    // Wait for the background JWKS refresher to load the key.
+    let mut authed = false;
+    for _ in 0..40 {
+        let (status, _) = raw_https_request(
+            api,
+            "GET",
+            "/api/v1/namespaces",
+            srv_ca,
+            None,
+            &[("Authorization", &format!("Bearer {good_jwt}"))],
+        )
+        .await
+        .unwrap();
+        if status == 200 {
+            authed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(authed, "OIDC JWT never authenticated after JWKS refresh");
+
+    // Wrong audience, wrong signing key, and expired JWT must all fail closed with 401.
+    let bad_jwts = [
+        sign(
+            &kp,
+            serde_json::json!({
+                "iss": issuer, "email": "bob@example.com", "groups": ["system:masters"],
+                "aud": ["wrong-aud"], "iat": now - 10, "exp": now + 300,
+            }),
+        ),
+        sign(
+            &other_kp,
+            serde_json::json!({
+                "iss": issuer, "email": "bob@example.com", "groups": ["system:masters"],
+                "aud": ["k8s-test"], "iat": now - 10, "exp": now + 300,
+            }),
+        ),
+        sign(
+            &kp,
+            serde_json::json!({
+                "iss": issuer, "email": "bob@example.com", "groups": ["system:masters"],
+                "aud": ["k8s-test"], "iat": now - 600, "exp": now - 300,
+            }),
+        ),
+    ];
+    for (idx, bad) in bad_jwts.iter().enumerate() {
+        let (status, _) = raw_https_request(
+            api,
+            "GET",
+            "/api/v1/namespaces",
+            srv_ca,
+            None,
+            &[("Authorization", &format!("Bearer {bad}"))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 401, "bad OIDC JWT #{idx} must return 401");
+    }
+
+    // TokenReview API verifies the OIDC JWT and returns the prefixed username.
+    let kc = handle
+        .pki()
+        .admin_kubeconfig(&format!("https://127.0.0.1:{}", api.port()));
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let (status, body) = raw_https_post_json(
+        api,
+        "/apis/authentication.k8s.io/v1/tokenreviews",
+        srv_ca,
+        admin,
+        &serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "spec": { "token": good_jwt, "audiences": ["k8s-test"] }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "body={body}");
+    let tr: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tr["status"]["authenticated"], true);
+    assert_eq!(tr["status"]["user"]["username"], "oidc:bob@example.com");
+
+    handle.shutdown().await.unwrap();
+    oidc_srv.abort();
+}

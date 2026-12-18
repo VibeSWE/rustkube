@@ -131,6 +131,7 @@ fn serve_component_metrics_listener<S>(
     rbac_fresh: Option<Arc<RbacFreshness>>,
     startup_status: Option<Arc<StartupStatus>>,
     metrics_snapshot: Option<MetricsSnapshotProvider>,
+    anonymous_conditions: Option<Arc<[String]>>,
 ) -> Result<HttpsHandle, ServerError>
 where
     S: ControlPlaneStore,
@@ -155,6 +156,7 @@ where
         None,
         None,
         metrics_snapshot,
+        anonymous_conditions,
     )
 }
 
@@ -169,6 +171,7 @@ pub(crate) struct ComponentMetricsContext<'a, S: ControlPlaneStore> {
     pub(crate) rbac_syncer_healthy: &'a Arc<AtomicBool>,
     pub(crate) admission_syncer_healthy: &'a Arc<AtomicBool>,
     pub(crate) storage_snapshot: &'a StorageSnapshotSlot,
+    pub(crate) anonymous_conditions: Option<Arc<[String]>>,
 }
 
 pub(crate) async fn serve_component_listeners<S>(
@@ -202,6 +205,7 @@ where
             rbac_fresh.clone(),
             startup_status.clone(),
             snapshot_provider(ctx.storage_snapshot),
+            ctx.anonymous_conditions.clone(),
         )?),
         None => None,
     };
@@ -220,6 +224,7 @@ where
             rbac_fresh,
             startup_status,
             None,
+            ctx.anonymous_conditions.clone(),
         ) {
             Ok(handle) => Some(handle),
             Err(e) => {

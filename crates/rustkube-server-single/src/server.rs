@@ -735,19 +735,9 @@ where
             return Err(e);
         }
     };
-    let audit = match AuditSink::new(
-        config.audit_ring_capacity(),
-        config.audit_log_path.as_deref(),
-    )
-    .and_then(|sink| {
-        if let Some(policy_path) = config.auth_audit_files.audit_policy_file.as_deref() {
-            let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
-            Ok(sink.with_policy(Arc::new(policy)))
-        } else {
-            Ok(sink)
-        }
-    }) {
-        Ok(a) => Arc::new(a),
+    let (audit, audit_webhook) = match crate::external_auth::build_audit_sink_with_webhook(&config)
+    {
+        Ok(pair) => pair,
         Err(e) => {
             shutdown_store(store).await;
             return Err(e);
@@ -1165,11 +1155,23 @@ where
                 return Err(e);
             }
         };
+    let crate::external_auth::ExternalAuthSetup {
+        authn_chain,
+        oidc_chain,
+        token_webhook,
+        anonymous_conditions,
+    } = match crate::external_auth::apply_external_auth_config(&config, authn_chain) {
+        Ok(setup) => setup,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
     pipeline.set_token_authenticator(chain_authn.authenticator_chain());
-    let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
+    let authn = crate::external_auth::wrap_authenticator(chain_authn, token_webhook);
     pipeline.set_token_reviewer(Arc::downgrade(&authn));
 
     // Connect subresources (`pods/{log,exec,attach,portforward,proxy}`,
@@ -1237,6 +1239,7 @@ where
         Some(node_proxy),
         Some(Arc::clone(&apf)),
         None,
+        anonymous_conditions.clone(),
     ) {
         Ok(h) => {
             log::info("apiserver", "started", format!("addr={actual_addr}"));
@@ -1272,6 +1275,7 @@ where
             None,
             None,
             None,
+            anonymous_conditions.clone(),
         ) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -1344,6 +1348,12 @@ where
         Some(rbac_ready_tx),
         bg_shutdown.signal(),
     ))];
+    crate::external_auth::spawn_background_tasks(
+        &mut bg_tasks,
+        audit_webhook,
+        oidc_chain,
+        &bg_shutdown,
+    );
     bg_tasks.push(tokio::spawn(run_admission_config_sync_with_mask(
         store.clone(),
         Arc::clone(&pipeline),
@@ -1582,6 +1592,7 @@ where
             rbac_syncer_healthy: &rbac_syncer_healthy,
             admission_syncer_healthy: &admission_syncer_healthy,
             storage_snapshot: &storage_snapshot,
+            anonymous_conditions: anonymous_conditions.clone(),
         };
         let (controller_manager_https, scheduler_https) = match serve_component_listeners(
             &component_ctx,
@@ -2130,6 +2141,7 @@ where
         rbac_syncer_healthy: &rbac_syncer_healthy,
         admission_syncer_healthy: &admission_syncer_healthy,
         storage_snapshot: &storage_snapshot,
+        anonymous_conditions: anonymous_conditions.clone(),
     };
     let (controller_manager_https, scheduler_https) = match serve_component_listeners(
         &component_ctx,
@@ -2756,19 +2768,9 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
-    let audit = match AuditSink::new(
-        config.audit_ring_capacity(),
-        config.audit_log_path.as_deref(),
-    )
-    .and_then(|sink| {
-        if let Some(policy_path) = config.auth_audit_files.audit_policy_file.as_deref() {
-            let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
-            Ok(sink.with_policy(Arc::new(policy)))
-        } else {
-            Ok(sink)
-        }
-    }) {
-        Ok(a) => Arc::new(a),
+    let (audit, audit_webhook) = match crate::external_auth::build_audit_sink_with_webhook(&config)
+    {
+        Ok(pair) => pair,
         Err(e) => {
             shutdown_store(store).await;
             return Err(e);
@@ -2984,11 +2986,23 @@ async fn start_ha_control_plane(
                 return Err(e);
             }
         };
+    let crate::external_auth::ExternalAuthSetup {
+        authn_chain,
+        oidc_chain,
+        token_webhook,
+        anonymous_conditions,
+    } = match crate::external_auth::apply_external_auth_config(&config, authn_chain) {
+        Ok(setup) => setup,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
     pipeline.set_token_authenticator(chain_authn.authenticator_chain());
-    let authn: Arc<dyn rk_apiserver::Authenticator> = chain_authn;
+    let authn = crate::external_auth::wrap_authenticator(chain_authn, token_webhook);
     pipeline.set_token_reviewer(Arc::downgrade(&authn));
 
     let node_proxy = match crate::node_proxy::build_node_proxy(&pki, &config) {
@@ -3033,6 +3047,7 @@ async fn start_ha_control_plane(
         Some(node_proxy),
         Some(Arc::clone(&apf)),
         None,
+        anonymous_conditions.clone(),
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -3062,6 +3077,7 @@ async fn start_ha_control_plane(
             None,
             None,
             None,
+            anonymous_conditions.clone(),
         ) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -3092,6 +3108,12 @@ async fn start_ha_control_plane(
         node_graph,
         bg_shutdown.signal(),
     )];
+    crate::external_auth::spawn_background_tasks(
+        &mut bg_tasks,
+        audit_webhook,
+        oidc_chain,
+        &bg_shutdown,
+    );
     if config.compaction.is_enabled() {
         bg_tasks.push(spawn_compactor(
             store.clone(),
@@ -3167,6 +3189,7 @@ async fn start_ha_control_plane(
         rbac_syncer_healthy: &rbac_syncer_healthy,
         admission_syncer_healthy: &admission_syncer_healthy,
         storage_snapshot: &storage_snapshot,
+        anonymous_conditions: anonymous_conditions.clone(),
     };
     let (controller_manager_https, scheduler_https) = match serve_component_listeners(
         &component_ctx,

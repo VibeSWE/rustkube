@@ -113,6 +113,7 @@ pub mod redact;
 pub mod reseal;
 mod restore_gate;
 pub use restore_gate::IMPORT_PENDING_FILE;
+pub mod external_auth;
 pub mod rlimit;
 mod scrape;
 pub mod server;
@@ -122,6 +123,7 @@ pub mod store_repair;
 mod vap_schema;
 pub mod volume_controllers;
 pub mod webhook_auth;
+mod webhook_kubeconfig;
 
 pub use crate::snapshot_scheduler::{DEFAULT_SNAPSHOT_RETENTION, SnapshotScheduleConfig};
 #[cfg(target_os = "linux")]

@@ -833,12 +833,14 @@ pub(crate) use forbidden::ForbiddenContext;
 pub struct AuditSink {
     seq: AtomicU64,
     write_errors: AtomicU64,
-    /// `true` when a ring or a file consumes records (fixed at construction).
+    webhook_dropped: AtomicU64,
+    /// `true` when a ring, a file, or a webhook consumes records (fixed at construction).
     enabled: bool,
     /// `true` to include sanitized username/namespace/name/path/reason in
     /// operational `request_forbidden` logs even when the audit sink is disabled.
     log_forbidden_identity: bool,
     policy: Option<Arc<crate::audit_policy::AuditPolicy>>,
+    webhook: Option<tokio::sync::mpsc::Sender<String>>,
     inner: Mutex<SinkInner>,
 }
 
@@ -895,9 +897,11 @@ impl AuditSink {
         Self {
             seq: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
+            webhook_dropped: AtomicU64::new(0),
             enabled: capacity > 0 || file.is_some(),
             log_forbidden_identity: false,
             policy: None,
+            webhook: None,
             inner: Mutex::new(SinkInner {
                 ring: VecDeque::with_capacity(capacity.min(1024)),
                 capacity,
@@ -914,6 +918,21 @@ impl AuditSink {
     pub fn with_policy(mut self, policy: Arc<crate::audit_policy::AuditPolicy>) -> Self {
         self.policy = Some(policy);
         self
+    }
+
+    /// Attaches a bounded channel carrying `audit.k8s.io/v1` `Event` JSON to an
+    /// external audit webhook (`--audit-webhook-config-file`), enabling the sink.
+    #[must_use]
+    pub fn with_webhook(mut self, tx: tokio::sync::mpsc::Sender<String>) -> Self {
+        self.webhook = Some(tx);
+        self.enabled = true;
+        self
+    }
+
+    /// Total audit events dropped because the webhook queue was full or closed.
+    #[must_use]
+    pub fn webhook_dropped(&self) -> u64 {
+        self.webhook_dropped.load(Ordering::Acquire)
     }
 
     /// `true` when records are consumed (an in-memory ring or an audit log
@@ -1020,13 +1039,11 @@ impl AuditSink {
             impersonation_constraint: intern_verb(&item.impersonation_constraint),
         };
 
-        let policy_line = if let Some(policy) = &self.policy {
-            policy
-                .evaluate(&rec)
-                .map(|lvl| crate::audit_policy::format_k8s_audit_event(&rec, lvl))
-        } else {
-            Some(rec.to_json_line())
-        };
+        let (policy_line, webhook_event) = crate::external_auth::format_audit_outputs(
+            &rec,
+            self.policy.as_deref(),
+            self.webhook.is_some(),
+        );
 
         let mut write_err_msg: Option<String> = None;
         {
@@ -1051,6 +1068,9 @@ impl AuditSink {
                 }
                 guard.ring.push_back(rec);
             }
+        }
+        if let (Some(tx), Some(event_json)) = (&self.webhook, webhook_event) {
+            crate::external_auth::enqueue_audit_webhook(tx, &self.webhook_dropped, event_json);
         }
         if let Some(msg) = write_err_msg {
             let mut stderr = io::stderr().lock();

@@ -171,6 +171,8 @@ struct Shared<S: KvStore> {
     apf: Option<Arc<ApfController>>,
     /// Per-request body read deadline (`408 Request Timeout`).
     body_read_timeout: Duration,
+    /// Optional path allowlist from `AuthenticationConfiguration.anonymous.conditions`.
+    anonymous_conditions: Option<Arc<[String]>>,
     stop: watch::Receiver<Option<Instant>>,
 }
 
@@ -407,6 +409,7 @@ pub(crate) fn serve_https<S>(
     node_proxy: Option<Arc<NodeProxy>>,
     apf: Option<Arc<ApfController>>,
     metrics_snapshot: Option<MetricsSnapshotProvider>,
+    anonymous_conditions: Option<Arc<[String]>>,
 ) -> Result<HttpsHandle, ServerError>
 where
     S: ControlPlaneStore,
@@ -437,6 +440,7 @@ where
         node_proxy,
         apf,
         body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+        anonymous_conditions,
         stop: stop_rx,
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_cfg));
@@ -1136,7 +1140,13 @@ where
         &Arc<rk_raft_store::ha::HaRaftStore>,
         rk_store_api::Revision,
     )> = None;
-    let identity: Arc<Identity> = match shared.authn.authenticate_arc(peer, authorization).await {
+    let identity: Arc<Identity> = match shared
+        .authn
+        .authenticate_arc(peer, authorization)
+        .await
+        .and_then(|c| {
+            crate::external_auth::guard_anonymous(c, path, shared.anonymous_conditions.as_deref())
+        }) {
         Ok(caller) => {
             crate::audit::capture_caller(&caller);
             if let Err(e) = Received::check_active() {
@@ -3845,6 +3855,7 @@ mod tests {
             node_proxy: None,
             apf: Some(apf),
             body_read_timeout,
+            anonymous_conditions: None,
             stop: stop_rx,
         });
         let task = tokio::spawn(async move {
@@ -4712,6 +4723,7 @@ mod tests {
             node_proxy: None,
             apf: None,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            anonymous_conditions: None,
             stop: stop_rx,
         });
         let task = tokio::spawn(async move {
@@ -4955,6 +4967,7 @@ mod tests {
                 node_proxy: None,
                 apf: None,
                 body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+                anonymous_conditions: None,
                 stop: stop_rx.clone(),
             });
             let (addr, task) = serve_test_listener(shared).await;
