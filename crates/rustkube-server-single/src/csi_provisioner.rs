@@ -123,15 +123,18 @@ const PARAM_FS_TYPE: &str = "csi.storage.k8s.io/fstype";
 
 /// Resync of a quiet controller (level-triggered safety net).
 pub const RESYNC: Duration = Duration::from_secs(30);
-/// Periodic `CSINode` registration reconciliation interval.
-const CSI_NODE_RESYNC: Duration = Duration::from_secs(5);
+/// Periodic `CSINode` registration reconciliation interval. Matches [`RESYNC`]
+/// because `CsiNodeSync` already reconciles the built-in driver entry every
+/// 10 s; a tighter 5 s timer here only duplicated `GET csinodes` and forced
+/// extra full `pass` runs (including `LIST nodes` on pending Immediate PVCs).
+const CSI_NODE_RESYNC: Duration = Duration::from_secs(30);
 /// First retry after a failed operation.
 const RETRY_INITIAL: Duration = Duration::from_millis(500);
 /// Retry cap.
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const _: () = assert!(RETRY_INITIAL.as_millis() < RETRY_MAX.as_millis());
 const _: () = assert!(RETRY_MAX.as_millis() < RESYNC.as_millis());
-const _: () = assert!(CSI_NODE_RESYNC.as_millis() < RESYNC.as_millis());
+const _: () = assert!(CSI_NODE_RESYNC.as_millis() <= RESYNC.as_millis());
 
 /// Least-privilege identity of the in-process provisioner.
 #[must_use]
@@ -2761,9 +2764,11 @@ where
         retries: Retries::default(),
         csi_node_next_check: None,
     };
-    let mut timer_woke = true;
     loop {
-        let (_, csi_next) = p.ensure_csi_node(timer_woke).await;
+        // Respect `csi_node_next_check` (initially `None`, and reset to `now`
+        // immediately after removing immutable drift) so retry-timer wakeups
+        // do not force premature `GET csinodes` polls.
+        let (_, csi_next) = p.ensure_csi_node(false).await;
         p.pass(
             &sc_inf.lister().snapshot().list_all(),
             &pv_inf.lister().snapshot().list_all(),
@@ -2778,16 +2783,15 @@ where
         }
         let woke = tokio::select! {
             () = shutdown.cancelled() => None,
-            () = tokio::time::sleep_until(wait) => Some(true),
-            ev = pvc_sub.recv() => ev.map(|_| false),
-            ev = pv_sub.recv() => ev.map(|_| false),
-            ev = sc_sub.recv() => ev.map(|_| false),
+            () = tokio::time::sleep_until(wait) => Some(()),
+            ev = pvc_sub.recv() => ev.map(|_| ()),
+            ev = pv_sub.recv() => ev.map(|_| ()),
+            ev = sc_sub.recv() => ev.map(|_| ()),
         };
-        let Some(from_timer) = woke else {
+        if woke.is_none() {
             handle.shutdown_and_join().await;
             return shutdown.is_triggered();
-        };
-        timer_woke = from_timer;
+        }
         // Coalesce a burst of informer events into one pass.
         while pvc_sub.try_recv().is_ok() || pv_sub.try_recv().is_ok() || sc_sub.try_recv().is_ok() {
         }
@@ -5079,60 +5083,7 @@ mod tests {
         );
     }
 
-    /// Astra R1 P1-12: `ensure_csi_node` does not permanently skip after one
-    /// success; a deleted or stripped `CSINode` is automatically healed.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ensure_csi_node_heals_deleted_or_modified_csi_node() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (client, mut p) = mock_provisioner(&tmp);
-        assert!(p.ensure_csi_node(true).await.0);
-        let got = client
-            .get_typed::<Kube<CSINode>>(
-                &p.ctx,
-                NamespaceScope::Cluster,
-                "n1",
-                &GetOptions::default(),
-            )
-            .await
-            .expect("CSINode created");
-        assert!(
-            got.0
-                .spec
-                .drivers
-                .iter()
-                .flatten()
-                .any(|d| d.name == DRIVER_NAME)
-        );
-        // Delete CSINode out of band, then re-verify: must be recreated without restart.
-        client
-            .delete_typed::<Kube<CSINode>>(
-                &p.ctx,
-                NamespaceScope::Cluster,
-                "n1",
-                &DeleteOptions::default(),
-            )
-            .await
-            .expect("delete csinode");
-        assert!(p.ensure_csi_node(true).await.0);
-        let healed = client
-            .get_typed::<Kube<CSINode>>(
-                &p.ctx,
-                NamespaceScope::Cluster,
-                "n1",
-                &GetOptions::default(),
-            )
-            .await
-            .expect("CSINode healed after deletion");
-        assert!(
-            healed
-                .0
-                .spec
-                .drivers
-                .iter()
-                .flatten()
-                .any(|d| d.name == DRIVER_NAME && d.node_id == "n1")
-        );
-    }
+    mod resync_tests;
 
     fn node_req(key: &str, op: &str, values: &[&str]) -> NodeSelectorRequirement {
         NodeSelectorRequirement {

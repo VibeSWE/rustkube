@@ -74,8 +74,10 @@ const PASS_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const REPLANS: usize = 3;
 /// The `Node` watch reconnects after this many resyncs without an event
 /// (a stuck or silently dead stream), and in any case after
-/// [`WATCH_LIFETIME`].
-const WATCH_IDLE_RESYNCS: u32 = 3;
+/// [`WATCH_LIFETIME`]. At the default 10 s [`RESYNC`] this is 120 s (2× the
+/// server's 60 s `BOOKMARK_INTERVAL`), so quiet nodes stay connected on
+/// bookmarks instead of reconnecting every 30 s.
+const WATCH_IDLE_RESYNCS: u32 = 12;
 /// Longest lifetime of one `Node` watch.
 const WATCH_LIFETIME: Duration = Duration::from_secs(300);
 /// What an exhausted conflict loop reports ([`CsiNodeSync::run`] throttles
@@ -1093,30 +1095,58 @@ where
     /// after [`WATCH_LIFETIME`], so a stuck open or a silently dead stream
     /// only delays event-driven repairs; periodic passes run regardless.
     async fn watch_node(self) {
-        let opts = WatchOptions::default()
-            .with_field_selector(format!("metadata.name={}", self.inner.node));
+        let selector = format!("metadata.name={}", self.inner.node);
         let idle = self.inner.timing.resync * WATCH_IDLE_RESYNCS;
         let mut retry = PASS_RETRY_INITIAL;
+        let mut rv = String::new();
         loop {
+            let mut opts = WatchOptions::new().with_field_selector(selector.clone());
+            if !rv.is_empty() {
+                opts = opts.with_resource_version(rv.clone());
+            }
             let open = self.inner.client.watch_typed::<Kube<Node>>(
                 &self.inner.ctx,
                 NamespaceScope::Cluster,
                 &opts,
             );
-            let opened = tokio::time::timeout(self.inner.timing.call, Box::pin(open)).await;
-            if let Ok(Ok(mut stream)) = opened {
-                retry = PASS_RETRY_INITIAL;
-                let end = tokio::time::Instant::now() + WATCH_LIFETIME;
-                loop {
-                    let until = end.min(tokio::time::Instant::now() + idle);
-                    match tokio::time::timeout_at(until, stream.next_event()).await {
-                        Ok(Some(Ok(ClientWatchEvent::Bookmark { .. }))) => {}
-                        Ok(Some(Ok(ClientWatchEvent::Error(_)) | Err(_)) | None) | Err(_) => {
-                            break;
+            match tokio::time::timeout(self.inner.timing.call, Box::pin(open)).await {
+                Ok(Ok(mut stream)) => {
+                    retry = PASS_RETRY_INITIAL;
+                    let end = tokio::time::Instant::now() + WATCH_LIFETIME;
+                    loop {
+                        let until = end.min(tokio::time::Instant::now() + idle);
+                        match tokio::time::timeout_at(until, stream.next_event()).await {
+                            Ok(Some(Ok(ClientWatchEvent::Bookmark {
+                                resource_version, ..
+                            }))) => {
+                                if !resource_version.is_empty() {
+                                    rv = resource_version;
+                                }
+                            }
+                            Ok(Some(Ok(ClientWatchEvent::Error(_)))) => {
+                                rv.clear();
+                                break;
+                            }
+                            Ok(Some(Ok(event))) => {
+                                if let Some(obj) = event.object() {
+                                    if !obj.0.metadata.resource_version.is_empty() {
+                                        rv.clone_from(&obj.0.metadata.resource_version);
+                                    }
+                                }
+                                self.inner.wake.notify_one();
+                            }
+                            Ok(Some(Err(e))) => {
+                                if e.is_gone() {
+                                    rv.clear();
+                                }
+                                break;
+                            }
+                            Ok(None) | Err(_) => break,
                         }
-                        Ok(Some(Ok(_))) => self.inner.wake.notify_one(),
                     }
                 }
+                Ok(Err(e)) if e.is_gone() => rv.clear(),
+                Ok(Err(_)) | Err(_) => {}
             }
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(self.inner.timing.resync);

@@ -167,8 +167,16 @@ const DISAGREE_GRACE: Duration = Duration::from_secs(2 * MASTER_LEASE_RENEW_INTE
 pub(crate) const VTEP_PEERS_PREFIX: &[u8] = b"/registry/masterleases-vtep-peers/";
 /// Storage TTL of one lease record (upstream `DefaultEndpointReconcilerTTL`).
 pub(crate) const MASTER_LEASE_TTL: Duration = Duration::from_secs(15);
-/// Renew + full reconcile period (upstream `DefaultEndpointReconcilerInterval`).
+/// Renew period for this voter's raw master lease (upstream `DefaultEndpointReconcilerInterval`).
 pub(crate) const MASTER_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+/// Periodic drift-repair interval for forcing re-read/re-publish of
+/// `default/kubernetes` `Endpoints` and `EndpointSlice`s even when the observed
+/// lease union matches `self.published`. Startup, lease/VTEP changes, and prior
+/// reconcile errors still publish immediately on the watch/renew path.
+pub(crate) const MASTER_LEASE_FULL_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+const _: () = assert!(
+    MASTER_LEASE_FULL_RECONCILE_INTERVAL.as_secs() >= MASTER_LEASE_RENEW_INTERVAL.as_secs()
+);
 /// Extra local-observation age beyond [`MASTER_LEASE_TTL`] before the
 /// backstop treats an unchanged record as expired (see the module docs).
 const STALE_GRACE: Duration = Duration::from_secs(5);
@@ -776,6 +784,11 @@ pub(crate) struct ApiserverLeaseReconciler<S, C> {
     /// F-240: the disagreement being watched, since when, and when its
     /// Event was last posted.
     disagree: Option<(SettingsDisagreement, Instant, Option<Instant>)>,
+    /// True when the last publish hit a foreign-managed slice, pending
+    /// finalization, active conflict tracking, or an error, so unforced
+    /// reconciles keep retrying promptly instead of waiting for the 60 s
+    /// full drift-repair interval.
+    needs_repair: bool,
 }
 
 impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
@@ -797,6 +810,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             peers_written: std::sync::Mutex::new(None),
             fingerprint: None,
             disagree: None,
+            needs_repair: false,
         }
     }
 
@@ -952,22 +966,33 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             .map_err(|e| err_storage(format!("list vxlan vtep peers: {e}")))?;
         desired.vtep_peers = vtep_peers_of(&peers.entries, &desired.vteps);
         Box::pin(self.report_disagreement(&observed.fingerprints, now)).await;
-        if !force && self.published.as_ref() == Some(&desired) {
+        if !force && !self.needs_repair && self.published.as_ref() == Some(&desired) {
             self.mark_published(&desired);
             return Ok(Some(desired));
         }
         // Every voter sees the same lease change and converges on the same set
         // at once, so losing a write race (409) is expected: re-read and
         // compare (usually a no-op now) a bounded number of times.
-        let mut res: Result<Vec<(String, u16)>, ServerError> = Ok(Vec::new());
+        let mut res: Result<(Vec<(String, u16)>, bool), ServerError> = Ok((Vec::new(), false));
         for _ in 0..PUBLISH_ATTEMPTS {
             res = Box::pin(self.publish(&desired)).await;
             if res.is_ok() {
                 break;
             }
         }
-        let blocked = res?;
+        let (blocked, pending_finalization) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                // Invalidate cached success so a partial publication failure
+                // or rollback is retried promptly on the next pass.
+                self.published = None;
+                self.needs_repair = true;
+                return Err(e);
+            }
+        };
         Box::pin(self.report_conflicts(&desired, &blocked, now)).await;
+        self.needs_repair =
+            pending_finalization || !blocked.is_empty() || !self.conflicts.is_empty();
         if self.published.as_ref() != Some(&desired) {
             crate::log::info(
                 "apiserver-leases",
@@ -1010,7 +1035,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     /// that changes slice is never in none. Returns `(slice name, port)` of
     /// every slice name held by a foreign-managed slice: a per-port
     /// `kubernetes-<port>`, or `kubernetes` itself (F-234).
-    async fn publish(&self, desired: &Backends) -> Result<Vec<(String, u16)>, ServerError> {
+    async fn publish(&self, desired: &Backends) -> Result<(Vec<(String, u16)>, bool), ServerError> {
         let groups: Vec<(u16, &[Ipv4Addr])> = desired
             .groups
             .iter()
@@ -1036,6 +1061,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         // retried on the next pass.
         let mut extra_ports = Vec::with_capacity(desired.groups.len());
         let mut blocked = Vec::new();
+        let mut pending_finalization = false;
         let mut common: &[Ipv4Addr] = &[];
         for g in &desired.groups {
             if g.port == desired.common_port {
@@ -1054,6 +1080,8 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             .await?;
             if outcome == KubernetesSliceOutcome::ForeignManaged {
                 blocked.push((name, g.port));
+            } else if outcome == KubernetesSliceOutcome::PendingFinalization {
+                pending_finalization = true;
             }
         }
         let outcome = Box::pin(ensure_kubernetes_endpoint_slice_for(
@@ -1066,6 +1094,8 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         if outcome == KubernetesSliceOutcome::ForeignManaged {
             // F-234: the common-port backends are in no EndpointSlice either.
             blocked.push((KUBERNETES_SLICE_NAME.to_owned(), desired.common_port));
+        } else if outcome == KubernetesSliceOutcome::PendingFinalization {
+            pending_finalization = true;
         }
         Box::pin(delete_stale_kubernetes_port_slices(
             &self.client,
@@ -1073,7 +1103,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             &extra_ports,
         ))
         .await?;
-        Ok(blocked)
+        Ok((blocked, pending_finalization))
     }
 
     /// F-221: reports each foreign slice blocking one of our slice names
@@ -1392,6 +1422,7 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
     let mut watch: Option<S::Watch> = None;
     let mut changes = reconciler.advert.as_ref().map(VtepAdvert::subscribe);
     let mut next_tick = tokio::time::Instant::now();
+    let mut next_full_reconcile = next_tick + MASTER_LEASE_FULL_RECONCILE_INTERVAL;
     let mut renewed = false;
     // The VTEP record the last renewal attempt carried (a failed attempt is
     // retried by the next tick, never in a busy loop).
@@ -1400,13 +1431,15 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
     // write is retried by the next tick).
     let mut renewed_peers: Option<Option<Vec<Ipv4Addr>>> = None;
     loop {
-        let force = tokio::time::Instant::now() >= next_tick;
+        let now_inst = tokio::time::Instant::now();
+        let tick_due = now_inst >= next_tick;
+        let force_reconcile = now_inst >= next_full_reconcile;
         let want = reconciler.wanted_vtep();
         let want_peers = reconciler.wanted_peers();
-        if force {
-            next_tick = tokio::time::Instant::now() + MASTER_LEASE_RENEW_INTERVAL;
+        if tick_due {
+            next_tick = now_inst + MASTER_LEASE_RENEW_INTERVAL;
         }
-        if force || renewed_with != Some(want) || renewed_peers.as_ref() != Some(&want_peers) {
+        if tick_due || renewed_with != Some(want) || renewed_peers.as_ref() != Some(&want_peers) {
             let res = tokio::select! {
                 () = shutdown.cancelled() => break,
                 r = reconciler.renew_logged() => r,
@@ -1417,7 +1450,7 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
         }
         // (Re-)subscribe only on a tick: a watch that keeps failing at once
         // never turns this into a busy loop.
-        if force && watch.is_none() {
+        if tick_due && watch.is_none() {
             let rev = tokio::select! {
                 () = shutdown.cancelled() => break,
                 r = reconciler.store.read_index() => r,
@@ -1431,7 +1464,7 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
         if renewed {
             let res = tokio::select! {
                 () = shutdown.cancelled() => break,
-                r = reconciler.reconcile_once(Instant::now(), force) => r,
+                r = reconciler.reconcile_once(Instant::now(), force_reconcile) => r,
             };
             if let Err(e) = res {
                 crate::log::warn(
@@ -1439,11 +1472,28 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
                     "reconcile_failed",
                     format!("error={}", crate::log::quote_value(&e.to_string())),
                 );
+                // Avoid busy-spinning if `next_full_reconcile` is already past.
+                next_full_reconcile = next_tick;
+            } else if reconciler.needs_repair {
+                let repair_interval = reconciler
+                    .event_refresh
+                    .map_or(MASTER_LEASE_RENEW_INTERVAL, |r| {
+                        r.clamp(Duration::from_secs(1), MASTER_LEASE_RENEW_INTERVAL)
+                    });
+                next_full_reconcile = tokio::time::Instant::now() + repair_interval;
+            } else if force_reconcile {
+                next_full_reconcile =
+                    tokio::time::Instant::now() + MASTER_LEASE_FULL_RECONCILE_INTERVAL;
             }
         }
+        let next_wake = if renewed {
+            next_tick.min(next_full_reconcile)
+        } else {
+            next_tick
+        };
         tokio::select! {
             () = shutdown.cancelled() => break,
-            () = tokio::time::sleep_until(next_tick) => {}
+            () = tokio::time::sleep_until(next_wake) => {}
             () = next_lease_change(&mut watch) => {}
             () = next_advert_change(&mut changes) => {}
         }
@@ -3070,6 +3120,57 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reconcile_once_unforced_skips_republish_when_unchanged() {
+        let (store, client, _clock) = cluster().await;
+        let mut v = voter(&store, &client, 11);
+        let t0 = Instant::now();
+        v.renew().await.unwrap();
+        v.reconcile_once(t0, false).await.unwrap();
+        assert_eq!(ips_of(&client).await, ips(&[11]));
+
+        // Simulate out-of-band deletion of `Endpoints/default/kubernetes`.
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        client
+            .delete_typed::<Kube<rk_api_core::Endpoints>>(
+                &ctx,
+                ns.clone(),
+                "kubernetes",
+                &rk_client_api::DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // Unforced reconcile on an unchanged lease set skips publish (no GET/PUT/LIST).
+        v.renew().await.unwrap();
+        v.reconcile_once(t0 + MASTER_LEASE_RENEW_INTERVAL, false)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .get_typed::<Kube<rk_api_core::Endpoints>>(
+                    &ctx,
+                    ns,
+                    "kubernetes",
+                    &rk_client_api::GetOptions::default(),
+                )
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+
+        // Forced periodic drift-repair reconcile heals it (keeping the lease
+        // within its TTL via a fresh renewal before advancing to `t0 + 60s`).
+        v.renew().await.unwrap();
+        v.reconcile_once(t0 + MASTER_LEASE_FULL_RECONCILE_INTERVAL, true)
+            .await
+            .unwrap();
+        assert_eq!(ips_of(&client).await, ips(&[11]));
+        assert!(MASTER_LEASE_FULL_RECONCILE_INTERVAL > MASTER_LEASE_RENEW_INTERVAL);
+    }
+
     /// F-252: the standalone per-port slice clean-up retry.
     mod port_slice_cleanup;
+    mod repair_tests;
 }

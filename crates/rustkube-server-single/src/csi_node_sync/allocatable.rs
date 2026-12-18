@@ -154,52 +154,91 @@ pub(crate) async fn watch_csi_drivers<C>(
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    const WATCH_IDLE_RESYNCS: u32 = 3;
+    // 12 × 10 s default resync = 120 s (2× the server's 60 s bookmark interval),
+    // so quiet clusters stay connected on bookmarks instead of re-listing every 30 s.
+    const WATCH_IDLE_RESYNCS: u32 = 12;
     const WATCH_LIFETIME: Duration = Duration::from_secs(300);
     const RETRY_INITIAL: Duration = Duration::from_secs(1);
     let idle = resync * WATCH_IDLE_RESYNCS;
-    let mut retry = RETRY_INITIAL;
+    let retry_initial = RETRY_INITIAL.min(resync.max(Duration::from_millis(1)));
+    let mut retry = retry_initial;
+    // Confirmed revision watermark: populated ONLY from a successful `LIST` or
+    // a `Bookmark` event (never from individual object events, which can sit
+    // mid-batch while `WatchCursor::rev_has_more()` is true). `None` forces a
+    // full authoritative `LIST` before opening a watch.
+    let mut confirmed_rv: Option<String> = None;
     loop {
-        let list_opts = ListOptions::default();
-        let list = client.list_typed::<Kube<CSIDriver>>(&ctx, NamespaceScope::Cluster, &list_opts);
-        if let Ok(Ok(list)) = tokio::time::timeout(call_timeout, list).await {
-            let periods = list
-                .items
-                .into_iter()
-                .map(|d| (d.0.metadata.name.clone(), period_seconds(&d.0)))
-                .collect();
-            refresh.set_periods(periods);
-        }
-        let watch_opts = WatchOptions::default();
-        let watch =
-            client.watch_typed::<Kube<CSIDriver>>(&ctx, NamespaceScope::Cluster, &watch_opts);
-        if let Ok(Ok(mut stream)) = tokio::time::timeout(call_timeout, watch).await {
-            retry = RETRY_INITIAL;
-            let end = tokio::time::Instant::now() + WATCH_LIFETIME;
-            loop {
-                let until = end.min(tokio::time::Instant::now() + idle);
-                match tokio::time::timeout_at(until, stream.next_event()).await {
-                    Ok(Some(Ok(ClientWatchEvent::Bookmark { .. }))) => {}
-                    Ok(Some(Ok(event))) => {
-                        if let Some(obj) = event.object() {
-                            let name = obj.0.metadata.name.clone();
-                            let mut periods = refresh
-                                .inner
-                                .periods
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if matches!(event, ClientWatchEvent::Deleted(_)) {
-                                periods.remove(&name);
-                            } else {
-                                periods.insert(name, period_seconds(&obj.0));
-                            }
-                            drop(periods);
-                            refresh.inner.wake.notify_one();
-                        }
-                    }
-                    Ok(Some(Err(_)) | None) | Err(_) => break,
+        if confirmed_rv.is_none() {
+            let list_opts = ListOptions::default();
+            let list =
+                client.list_typed::<Kube<CSIDriver>>(&ctx, NamespaceScope::Cluster, &list_opts);
+            match tokio::time::timeout(call_timeout, list).await {
+                Ok(Ok(list)) if !list.metadata.resource_version.is_empty() => {
+                    confirmed_rv = Some(list.metadata.resource_version);
+                    let periods = list
+                        .items
+                        .into_iter()
+                        .map(|d| (d.0.metadata.name.clone(), period_seconds(&d.0)))
+                        .collect();
+                    refresh.set_periods(periods);
+                }
+                _ => {
+                    // Never open an incremental watch without an authoritative
+                    // baseline `LIST` (otherwise a driver deleted while
+                    // disconnected could stay cached indefinitely).
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(resync);
+                    continue;
                 }
             }
+        }
+        let Some(rv) = confirmed_rv.as_deref() else {
+            continue;
+        };
+        let watch_opts = WatchOptions::from_resource_version(rv);
+        let watch =
+            client.watch_typed::<Kube<CSIDriver>>(&ctx, NamespaceScope::Cluster, &watch_opts);
+        match tokio::time::timeout(call_timeout, watch).await {
+            Ok(Ok(mut stream)) => {
+                retry = retry_initial;
+                let end = tokio::time::Instant::now() + WATCH_LIFETIME;
+                loop {
+                    let until = end.min(tokio::time::Instant::now() + idle);
+                    match tokio::time::timeout_at(until, stream.next_event()).await {
+                        Ok(Some(Ok(ClientWatchEvent::Bookmark {
+                            resource_version, ..
+                        }))) => {
+                            if !resource_version.is_empty() {
+                                confirmed_rv = Some(resource_version);
+                            }
+                        }
+                        Ok(Some(Ok(ClientWatchEvent::Error(_)) | Err(_))) => {
+                            confirmed_rv = None;
+                            break;
+                        }
+                        Ok(Some(Ok(event))) => {
+                            if let Some(obj) = event.object() {
+                                let name = obj.0.metadata.name.clone();
+                                let mut periods = refresh
+                                    .inner
+                                    .periods
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if matches!(event, ClientWatchEvent::Deleted(_)) {
+                                    periods.remove(&name);
+                                } else {
+                                    periods.insert(name, period_seconds(&obj.0));
+                                }
+                                drop(periods);
+                                refresh.inner.wake.notify_one();
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+            Ok(Err(e)) if e.is_gone() => confirmed_rv = None,
+            Ok(Err(_)) | Err(_) => {}
         }
         tokio::time::sleep(retry).await;
         retry = (retry * 2).min(resync);
@@ -332,3 +371,7 @@ fn log_allocatable_failure(driver: &str, error: &str) {
         ),
     );
 }
+
+#[cfg(test)]
+#[path = "allocatable_watch_tests.rs"]
+mod watch_tests;
