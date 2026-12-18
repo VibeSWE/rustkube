@@ -1479,7 +1479,7 @@ impl Rt {
         let unset = crate::cgroup::UnsetShares::BestEffortFloor;
         crate::cgroup::update_limits(&leaf, limits, unset).map_err(|e| {
             let code = match e.kind() {
-                std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
+                std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
                 std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
                 _ => ErrorCode::Internal,
             };
@@ -1522,7 +1522,7 @@ impl Rt {
         let unset = crate::cgroup::UnsetShares::Keep;
         crate::cgroup::update_limits(&pod_cg, limits, unset).map_err(|e| {
             let code = match e.kind() {
-                std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
+                std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
                 std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
                 _ => ErrorCode::Internal,
             };

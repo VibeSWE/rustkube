@@ -3481,6 +3481,7 @@ fn resize_in_place() {
     // Below current usage: refused, nothing written, container untouched.
     let e = c.update_container_resources(a, 4096, 0, 0, 0).unwrap_err();
     assert!(e.to_string().contains("below current usage"), "{e}");
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
     assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
     assert_eq!(c.container_status(a).unwrap().pid, pid);
 
