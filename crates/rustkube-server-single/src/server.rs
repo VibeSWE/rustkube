@@ -5172,7 +5172,7 @@ static CONTROLLER_STARTER: std::sync::OnceLock<ControllerStarter> = std::sync::O
 /// Registers the external `rk-controller-manager` starter (used by the `rustkube`
 /// multicall binary when built without `embedded-controllers`).
 pub fn register_controller_starter(starter: ControllerStarter) {
-    let _ = CONTROLLER_STARTER.set(starter);
+    CONTROLLER_STARTER.get_or_init(|| starter);
 }
 
 /// NodeLifecycle tuning: upstream v1.37 defaults, except that
