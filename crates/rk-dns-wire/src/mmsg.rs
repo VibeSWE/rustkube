@@ -370,6 +370,12 @@ impl UdpBatchSlab {
         }
 
         let batch_vlen = libc::c_uint::try_from(UDP_BATCH_SIZE).unwrap_or(32);
+        // `libc::recvmmsg` takes `c_uint` on musl and `c_int` on glibc, while
+        // `libc::MSG_WAITFORONE` is always `c_int` (0x10000).
+        #[cfg(target_env = "musl")]
+        let flags: libc::c_uint = libc::MSG_WAITFORONE.cast_unsigned();
+        #[cfg(not(target_env = "musl"))]
+        let flags: libc::c_int = libc::MSG_WAITFORONE;
         // SAFETY: `socket.as_raw_fd()` is a live UDP socket owned by the caller;
         // `rx_msgs` holds `UDP_BATCH_SIZE` valid `mmsghdr` entries pointing into
         // disjoint slices of `rx_bufs` and `rx_addrs` exclusively borrowed by `&mut self`.
@@ -378,7 +384,7 @@ impl UdpBatchSlab {
                 socket.as_raw_fd(),
                 self.linux.rx_msgs.as_mut_ptr(),
                 batch_vlen,
-                libc::MSG_WAITFORONE,
+                flags,
                 core::ptr::null_mut(),
             )
         };
