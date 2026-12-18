@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Independent Rust kubectl (`kctl`) development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge v0.2.3 for dev, clippy, xtask, checks and tests
-#   ./dev --print-dev-tool      show the builder selected for development tests
-#   ./dev release               build compact release binary (Forge release or Cargo/LLVM control)
+#   ./dev [cargo-command ...]   Forge (fork v0.2.3-rk1 by default) for dev, release, clippy, xtask, checks and tests
+#   ./dev --print-dev-tool      show the builder selected (forge)
+#   ./dev --print-forge-source  show the Forge source (fork or upstream)
+#   ./dev --print-forge-version show the pinned Forge release tag for the active source
+#   ./dev release               build compact release binary with Forge (or Cargo/LLVM with KCTL_DEV_TOOL=cargo)
 #   ./dev setup [--msrv] [--offline]
 #                               prepare Rust, Clippy, rustfmt and Forge on a host or VM
 #
@@ -14,7 +16,12 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$root/.." && pwd)
 cd "$root"
-forge_version=v0.2.3
+forge_source=${KCTL_FORGE_SOURCE:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
+case "$forge_source" in
+    fork)     forge_version=v0.2.3-rk1 ;;
+    upstream) forge_version=v0.2.3 ;;
+    *) echo "kubectl/dev: FORGE_SOURCE must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
+esac
 # Rust toolchains with a bundled backend in this Forge release, preferred first.
 toolchains=(1.100.1 1.99.1)
 
@@ -48,10 +55,11 @@ esac
 if [[ ${KCTL_RELEASE_PIPELINE:-0} != 0 && ${KCTL_RELEASE_PIPELINE:-false} != false ]]; then
     tool=cargo
 fi
-if [[ $1 == --print-dev-tool ]]; then
-    printf '%s\n' "$tool"
-    exit 0
-fi
+case "$1" in
+    --print-dev-tool)      printf '%s\n' "$tool"; exit 0 ;;
+    --print-forge-source)  printf '%s\n' "$forge_source"; exit 0 ;;
+    --print-forge-version) printf '%s\n' "$forge_version"; exit 0 ;;
+esac
 
 setup=0
 msrv=0
@@ -98,13 +106,15 @@ rustup_install() {
     rustup toolchain install "$toolchain" --profile minimal --no-self-update "$@" >&2
 }
 
+release_mode=0
 if [[ $1 == release ]]; then
     shift
+    release_mode=1
     if [[ $tool == cargo ]]; then
         note "building Cargo/LLVM release control in ${CARGO_TARGET_DIR:-$root/target}/release/kctl"
         exec cargo build --release --locked -p kctl --bin kctl "$@"
     fi
-    set -- build --release --locked -p kctl --bin kctl "$@"
+    set -- rustc --release --locked -p kctl --bin kctl "$@"
 elif [[ $tool == cargo ]]; then
     exec cargo "$@"
 elif [[ $setup == 0 ]]; then
@@ -192,16 +202,18 @@ elif [[ -n ${FORGE_HOME:-} ]] && pinned "$FORGE_HOME"; then
 else
     cache=${XDG_CACHE_HOME:-$HOME/.cache}
     if [[ $cache != /* ]]; then cache=$HOME/.cache; fi
-    # Share the verified host Forge cache directory with root RustKube.
-    forge_home="$cache/rustkube/forge/$forge_version/$host"
+    # Share the verified host Forge cache directory with root RustKube, isolated by source.
+    forge_home="$cache/rustkube/forge/$forge_source/$forge_version/$host"
     if ! pinned "$forge_home"; then
         if offline; then
             die "Forge $forge_version is not cached and offline mode was requested. Run ./dev setup online, or use KCTL_DEV_TOOL=cargo."
         fi
-        for need in curl ssh-keygen tar; do
+        needs=(curl tar)
+        [[ $forge_source == upstream ]] && needs+=(ssh-keygen)
+        for need in "${needs[@]}"; do
             command -v "$need" >/dev/null 2>&1 || die "installing Forge needs $need on PATH"
         done
-        FORGE_HOME="$forge_home" bash "$repo_root/scripts/install-forge.sh" "$forge_version" "$host"
+        FORGE_HOME="$forge_home" bash "$repo_root/scripts/install-forge.sh" "$forge_version" "$host" "$forge_source"
     fi
 fi
 forge=$forge_home/bin/forge
@@ -226,15 +238,79 @@ unset FORGE_ALLOW_UNTRUSTED_BACKEND FORGE_STORE FORGE_LLVM FORGE_PGO_GEN FORGE_P
     FORGE_PGO_ATOMIC FORGE_PGO_USE FORGE_OPT
 for name in "${!FORGE_STORE_S3_@}"; do unset "$name"; done
 export FORGE_HOME="$forge_home" FORGE_BACKEND="$backend"
+export KCTL_FORGE_SOURCE="$forge_source" KCTL_FORGE_VERSION="$forge_version"
 export FORGE_OFFLINE=1 FORGE_NO_LLVM_FALLBACK=1 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}"
 sysroot=$(rustc --print sysroot)
 export FORGE_CARGO="$sysroot/bin/cargo" FORGE_RUSTC="$sysroot/bin/rustc"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/forge}"
+
+link_args=()
+if (( release_mode == 1 )); then
+    export MALLOC_CONF="${MALLOC_CONF:-dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2}"
+    append_rustflag() { export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }$1"; }
+    default_unwind=1
+    if [[ $forge_source == fork || $forge_version == *-rk* ]]; then
+        default_unwind=0
+    fi
+    if [[ ${RUSTKUBE_UNWIND_TABLES:-$default_unwind} == 0 ]]; then
+        append_rustflag "-Cforce-unwind-tables=no"
+    fi
+    if [[ ${RUSTKUBE_REMAP_PATHS:-1} != 0 ]]; then
+        reg_src="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+        if [[ -d $reg_src ]]; then
+            for d in "$reg_src"/*; do
+                [[ -d $d && $d != *" "* ]] && append_rustflag "--remap-path-prefix=${d}=/cargo"
+            done
+        fi
+        rust_src="$sysroot/lib/rustlib/src/rust"
+        if [[ -d $rust_src && $rust_src != *" "* ]]; then
+            append_rustflag "--remap-path-prefix=${rust_src}=/rustc"
+        fi
+    fi
+    # Scope linker flags to the final `kctl` binary via `forge rustc -- ...` so
+    # toggling RUSTKUBE_USE_RELR / linker flags does not invalidate dependency rlibs.
+    if [[ $host == *-linux-gnu ]]; then
+        link_args+=("-Clink-arg=-Wl,--gc-sections")
+        if [[ ${RUSTKUBE_USE_LLD:-1} != 0 ]]; then
+            gcc_ld="$sysroot/lib/rustlib/$host/bin/gcc-ld"
+            if command -v ld.lld >/dev/null 2>&1; then
+                link_args+=("-Clink-arg=-fuse-ld=lld")
+                use_lld=1
+            elif [[ -x "$gcc_ld/ld.lld" ]]; then
+                link_args+=("-Clink-arg=-B$gcc_ld" "-Clink-arg=-fuse-ld=lld")
+                use_lld=1
+            else
+                use_lld=0
+            fi
+            if (( use_lld == 1 )); then
+                link_args+=("-Clink-arg=-Wl,--icf=safe" "-Clink-arg=-Wl,-z,keep-text-section-prefix")
+                if [[ ${RUSTKUBE_USE_RELR:-1} != 0 ]]; then
+                    link_args+=("-Clink-arg=-Wl,-z,pack-relative-relocs")
+                fi
+            fi
+        fi
+        if [[ ${RUSTKUBE_NO_EH_FRAME_HDR:-1} != 0 ]]; then
+            link_args+=("-Clink-arg=-Wl,--no-eh-frame-hdr")
+        fi
+    elif [[ $host == *-darwin ]]; then
+        link_args+=("-Clink-arg=-Wl,-dead_strip")
+    fi
+fi
 
 if [[ $1 == nextest ]]; then
     export CARGO="$forge"
     if [[ -x "$cargo_bin/cargo-nextest" ]]; then exec "$cargo_bin/cargo-nextest" "$@"; fi
     command -v cargo-nextest >/dev/null 2>&1 || die "Forge needs a cargo-nextest executable. Use KCTL_DEV_TOOL=cargo for a Cargo-only nextest command."
     exec cargo-nextest "$@"
+fi
+if (( ${#link_args[@]} > 0 )); then
+    has_dd=0
+    for arg in "$@"; do
+        [[ $arg == -- ]] && { has_dd=1; break; }
+    done
+    if (( has_dd == 1 )); then
+        exec "$forge" "$@" "${link_args[@]}"
+    fi
+    exec "$forge" "$@" -- "${link_args[@]}"
 fi
 exec "$forge" "$@"
