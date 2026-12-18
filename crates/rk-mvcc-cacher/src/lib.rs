@@ -1088,6 +1088,12 @@ impl MvccCacher {
         self.core.current.load_full()
     }
 
+    /// Reports to the process-wide watch observer (if installed) that this
+    /// watch cache initialized or replaced an earlier live instance.
+    pub fn record_initialized(&self) {
+        watch::observe(&[], WatchActivity::Initialized);
+    }
+
     fn now(&self) -> u64 {
         self.core.clock.now_monotonic_ns()
     }

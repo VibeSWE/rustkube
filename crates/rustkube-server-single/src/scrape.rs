@@ -29,34 +29,53 @@ static WATCH: [CacheCounters; ALL.len()] = [const {
     }
 }; ALL.len()];
 
+// Unified MVCC watch cache initialization count (startup plus any HA snapshot
+// replacement). Reported across every deduplicated resource prefix to match
+// upstream `apiserver_watch_cache_initializations_total{group,resource}`.
+static WATCH_INITIALIZATIONS: Counter = Counter::new();
+
 pub(crate) fn install_watch_metrics() {
     let _installed = rk_mvcc_cacher::set_watch_observer(on_watch_activity);
 }
 
 pub(crate) fn reset_watch_metrics() {
+    WATCH_INITIALIZATIONS.reset();
     for counters in &WATCH {
         counters.initial.reset();
         counters.terminated.reset();
     }
 }
 
-fn on_watch_activity(prefixes: &[bytes::Bytes], activity: WatchActivity) {
+fn find_watch_counters(prefixes: &[bytes::Bytes]) -> Option<&'static CacheCounters> {
     if prefixes.is_empty() {
-        return;
+        return None;
     }
-    let Some((_, counters)) = ALL.iter().zip(&WATCH).find(|(def, _)| {
-        prefixes.iter().all(|p| {
-            p.starts_with(def.prefix.as_bytes())
-                || def
-                    .legacy_prefix()
-                    .is_some_and(|old| p.starts_with(old.as_bytes()))
+    ALL.iter()
+        .zip(&WATCH)
+        .find(|(def, _)| {
+            prefixes.iter().all(|p| {
+                p.starts_with(def.prefix.as_bytes())
+                    || def
+                        .legacy_prefix()
+                        .is_some_and(|old| p.starts_with(old.as_bytes()))
+            })
         })
-    }) else {
-        return;
-    };
+        .map(|(_, counters)| counters)
+}
+
+fn on_watch_activity(prefixes: &[bytes::Bytes], activity: WatchActivity) {
     match activity {
-        WatchActivity::InitialEvents(n) => counters.initial.inc_by(n as u64),
-        WatchActivity::QueueFull => counters.terminated.inc(),
+        WatchActivity::Initialized => WATCH_INITIALIZATIONS.inc(),
+        WatchActivity::InitialEvents(n) => {
+            if let Some(counters) = find_watch_counters(prefixes) {
+                counters.initial.inc_by(n as u64);
+            }
+        }
+        WatchActivity::QueueFull => {
+            if let Some(counters) = find_watch_counters(prefixes) {
+                counters.terminated.inc();
+            }
+        }
     }
 }
 
@@ -354,6 +373,20 @@ fn storage_gauges<S: FlushSink>(
             counters.terminated.get(),
         )?;
     }
+    let initializations = "apiserver_watch_cache_initializations_total";
+    let init_count = WATCH_INITIALIZATIONS.get();
+    w.write_header(
+        initializations,
+        "Counter of watch cache initializations broken by resource type.",
+        MetricType::Counter,
+    )?;
+    for (def, _, _, _) in &rows {
+        w.write_counter_sample(
+            initializations,
+            &[("group", def.group), ("resource", def.resource)],
+            init_count,
+        )?;
+    }
     Ok(())
 }
 
@@ -582,6 +615,7 @@ mod tests {
                 .filter(|l| {
                     !l.starts_with("process_cpu_seconds_total ")
                         && !l.starts_with("process_resident_memory_bytes ")
+                        && !l.starts_with("apiserver_watch_cache_initializations_total{")
                 })
                 .map(str::to_owned)
                 .collect()
@@ -625,6 +659,92 @@ mod tests {
         assert!(
             WATCH[0].initial.get() >= before + 5,
             "406 DELETE /metrics must not reset counters"
+        );
+    }
+
+    #[test]
+    fn watch_cache_initializations_increments_and_exposes_per_resource() {
+        install_watch_metrics();
+        let snap = rk_mvcc_cacher::MvccCacher::new().snapshot();
+        let scrape = |accept: &str| {
+            let resp =
+                metrics_rest_response(|| Arc::clone(&snap), None, None, "GET", "get", accept);
+            assert_eq!(resp.code, 200);
+            String::from_utf8(resp.body).unwrap()
+        };
+        let parse_all = |body: &str| -> u64 {
+            assert!(
+                body.lines().any(|l| {
+                    l == "# HELP apiserver_watch_cache_initializations_total \
+                          Counter of watch cache initializations broken by resource type."
+                }),
+                "missing HELP header"
+            );
+            assert!(
+                body.lines()
+                    .any(|l| l == "# TYPE apiserver_watch_cache_initializations_total counter"),
+                "missing TYPE header"
+            );
+            let mut expected = None;
+            for (group, resource) in [
+                ("", "pods"),
+                ("apps", "deployments"),
+                ("", "events"),
+                ("autoscaling", "horizontalpodautoscalers"),
+            ] {
+                let prefix = format!(
+                    r#"apiserver_watch_cache_initializations_total{{group="{group}",resource="{resource}"}} "#
+                );
+                let mut matches = body.lines().filter_map(|l| l.strip_prefix(&prefix));
+                let val: u64 = matches
+                    .next()
+                    .unwrap_or_else(|| panic!("missing sample for {prefix}"))
+                    .parse()
+                    .unwrap();
+                assert!(matches.next().is_none(), "duplicate sample for {prefix}");
+                if let Some(prev) = expected {
+                    assert_eq!(val, prev, "scrape must report one consistent count");
+                } else {
+                    expected = Some(val);
+                }
+            }
+            expected.unwrap()
+        };
+
+        let before = parse_all(&scrape("text/plain"));
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (raft, _) = rk_raft_store::RaftStore::open(
+            rk_wal::MemStore::new(geo).unwrap(),
+            rk_raft_store::MemCheckpointStore::default(),
+            rk_raft_store::RaftConfig::default(),
+        )
+        .unwrap();
+        let after_open = parse_all(&scrape("text/plain"));
+        assert!(
+            after_open > before,
+            "RaftStore::open must increment watch cache initializations: {before} -> {after_open}"
+        );
+        raft.shutdown();
+
+        let replacement = rk_mvcc_cacher::MvccCacher::new();
+        replacement.record_initialized();
+        let after_reinit = parse_all(&scrape("text/plain"));
+        assert!(
+            after_reinit > after_open,
+            "re-initialization must increment watch cache initializations: {after_open} -> {after_reinit}"
+        );
+
+        let om = scrape("application/openmetrics-text; version=1.0.0");
+        assert!(
+            om.lines().any(|l| {
+                l.starts_with(
+                    r#"apiserver_watch_cache_initializations_total{group="",resource="pods"} "#,
+                )
+            }),
+            "OpenMetrics scrape missing sample"
         );
     }
 }

@@ -1156,6 +1156,7 @@ impl Replica {
         let base = Self::clamp_replay_floor(&cfg, base, writer.wal().durable_index(), ckpts)?;
         let r = Self::assemble(cfg, base, rec, limits)?;
         ckpts.bind(r.owner);
+        r.mvcc.record_initialized();
         Ok((r, writer))
     }
 
@@ -1288,16 +1289,13 @@ impl Replica {
                     origin,
                     membership: Membership::default(),
                     mvcc: {
-                        let builder = MvccCacher::builder().config(cfg.mvcc);
-                        let builder = match cfg.secondary_index.clone() {
-                            Some(idx) => builder.index_config(idx),
-                            None => builder,
-                        };
-                        builder
-                            .restore(ck.meta.current_rev, ck.entries)
-                            .map_err(|_bad| {
-                                err(ErrorKind::CheckpointCorrupt, "snapshot refused by restore")
-                            })?
+                        let mut b = MvccCacher::builder().config(cfg.mvcc);
+                        if let Some(idx) = cfg.secondary_index.clone() {
+                            b = b.index_config(idx);
+                        }
+                        b.restore(ck.meta.current_rev, ck.entries).map_err(|_bad| {
+                            err(ErrorKind::CheckpointCorrupt, "snapshot refused by restore")
+                        })?
                     },
                     ttls,
                     compacted_rev: ck.meta.compacted_rev,
@@ -1868,6 +1866,7 @@ impl Replica {
         let old = core::mem::replace(&mut self.mvcc, mvcc);
         *self.slot.write().unwrap_or_else(PoisonError::into_inner) = self.mvcc.clone();
         drop(old);
+        self.mvcc.record_initialized();
     }
 
     /// Applied index.

@@ -832,6 +832,7 @@ impl<S: BlockStore> RaftCore<S> {
         core.append_noop(&mut *bound.ckpts)?;
         // Open succeeded: the new binding stays.
         bound.disarm();
+        core.mvcc.record_initialized();
         let report = OpenReport {
             checkpoint_index: (base.index > 0).then_some(base.index),
             skipped_checkpoints: loaded.skipped,

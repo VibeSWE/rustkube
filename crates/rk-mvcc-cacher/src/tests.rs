@@ -58,19 +58,33 @@ impl Wake for CountingWaker {
 
 #[test]
 fn watch_observer_counts_replay_and_full_queues_but_not_live_delivery_or_shared_pressure() {
+    static INIT: AtomicUsize = AtomicUsize::new(0);
     static INITIAL: AtomicUsize = AtomicUsize::new(0);
     static FULL: AtomicUsize = AtomicUsize::new(0);
     const PREFIX: &[u8] = b"/observer/";
     fn record(prefixes: &[Bytes], activity: WatchActivity) {
-        if prefixes.first().is_some_and(|p| p.as_ref() == PREFIX) {
-            match activity {
-                WatchActivity::InitialEvents(n) => INITIAL.fetch_add(n, Ordering::Relaxed),
-                WatchActivity::QueueFull => FULL.fetch_add(1, Ordering::Relaxed),
-            };
+        match activity {
+            WatchActivity::Initialized if prefixes.is_empty() => {
+                INIT.fetch_add(1, Ordering::Relaxed);
+            }
+            WatchActivity::InitialEvents(n)
+                if prefixes.first().is_some_and(|p| p.as_ref() == PREFIX) =>
+            {
+                INITIAL.fetch_add(n, Ordering::Relaxed);
+            }
+            WatchActivity::QueueFull if prefixes.first().is_some_and(|p| p.as_ref() == PREFIX) => {
+                FULL.fetch_add(1, Ordering::Relaxed);
+            }
+            WatchActivity::Initialized
+            | WatchActivity::InitialEvents(_)
+            | WatchActivity::QueueFull => {}
         }
     }
     assert!(set_watch_observer(record));
     let s = MvccCacher::new();
+    assert_eq!(INIT.load(Ordering::Relaxed), 0);
+    s.record_initialized();
+    assert_eq!(INIT.load(Ordering::Relaxed), 1);
     let before = s.current_revision();
     for i in 0..70 {
         put(&s, &format!("/observer/{i}"), "v");
@@ -108,6 +122,9 @@ fn watch_observer_counts_replay_and_full_queues_but_not_live_delivery_or_shared_
     put(&limited, "/observer/a", "v");
     assert!(cursor.probe().is_dead());
     assert_eq!(FULL.load(Ordering::Relaxed), 1);
+    assert_eq!(INIT.load(Ordering::Relaxed), 1);
+    limited.record_initialized();
+    assert_eq!(INIT.load(Ordering::Relaxed), 2);
 }
 
 #[test]
