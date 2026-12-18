@@ -179,3 +179,88 @@ fn invalid_responses_are_refused() {
     m.add_response(GPU, same, &mut out).unwrap();
     assert_eq!(out.devices.len(), 1);
 }
+
+#[test]
+fn intel_gpu_plugin_allocation_shape_maps_card_render_and_by_path() {
+    const INTEL_GPU: &str = "gpu.intel.com/i915";
+    let dir = std::env::temp_dir().join(format!("rk-intel-gpu-{}", std::process::id()));
+    let _rm = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let card_link = dir.join("pci-0000:00:02.0-card");
+    let render_link = dir.join("pci-0000:00:02.0-render");
+    std::os::unix::fs::symlink("/dev/null", &card_link).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &render_link).unwrap();
+
+    let m = mgr(&Fake::with(&[]), &Arc::new(CheckpointDir::in_memory()));
+    let resp = ContainerAllocateResponse {
+        devices: vec![
+            DeviceSpec {
+                container_path: "/dev/dri/card0".to_owned(),
+                host_path: "/dev/null".to_owned(),
+                permissions: "rw".to_owned(),
+            },
+            DeviceSpec {
+                container_path: "/dev/dri/renderD128".to_owned(),
+                host_path: "/dev/zero".to_owned(),
+                permissions: "rw".to_owned(),
+            },
+        ],
+        mounts: vec![
+            Mount {
+                container_path: "/dev/dri/by-path/pci-0000:00:02.0-card".to_owned(),
+                host_path: card_link.to_string_lossy().into_owned(),
+                read_only: true,
+            },
+            Mount {
+                container_path: "/dev/dri/by-path/pci-0000:00:02.0-render".to_owned(),
+                host_path: render_link.to_string_lossy().into_owned(),
+                read_only: true,
+            },
+        ],
+        cdi_devices: vec![CdiDevice {
+            name: "intel.com/gpu=card0".to_owned(),
+        }],
+        ..ContainerAllocateResponse::default()
+    };
+
+    let mut out = DeviceRunOptions::default();
+    let res = m.add_response(INTEL_GPU, resp.clone(), &mut out);
+    let mut second = DeviceRunOptions::default();
+    let res2 = m.add_response(INTEL_GPU, resp, &mut second);
+    let cdi_only = ContainerAllocateResponse {
+        cdi_devices: vec![CdiDevice {
+            name: "intel.com/gpu=card0".to_owned(),
+        }],
+        ..ContainerAllocateResponse::default()
+    };
+    let cdi_err = m
+        .add_response(INTEL_GPU, cdi_only, &mut DeviceRunOptions::default())
+        .unwrap_err();
+    let _cleanup = std::fs::remove_dir_all(&dir);
+
+    res.unwrap();
+    res2.unwrap();
+    let map = |h: &str, c: &str, perm: &str| DeviceMapping {
+        host_path: h.to_owned(),
+        container_path: c.to_owned(),
+        permissions: perm.to_owned(),
+    };
+    assert_eq!(
+        out.devices,
+        [
+            map("/dev/null", "/dev/dri/card0", "rw"),
+            map("/dev/zero", "/dev/dri/renderD128", "rw"),
+            map("/dev/null", "/dev/dri/by-path/pci-0000:00:02.0-card", "r"),
+            map("/dev/zero", "/dev/dri/by-path/pci-0000:00:02.0-render", "r"),
+        ]
+    );
+    assert!(out.mounts.is_empty(), "{:?}", out.mounts);
+    assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+    assert!(
+        out.warnings[0].contains("CDI devices"),
+        "{:?}",
+        out.warnings
+    );
+    assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+    assert!(cdi_err.contains("CDI-only response"), "{cdi_err}");
+}

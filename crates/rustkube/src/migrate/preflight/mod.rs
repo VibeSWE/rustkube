@@ -26,6 +26,7 @@
 
 mod backup;
 mod cni;
+mod kernel_mounts;
 mod registry;
 mod storage;
 

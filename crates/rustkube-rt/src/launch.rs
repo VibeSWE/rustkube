@@ -3193,16 +3193,20 @@ pub fn check_container_cgroup2(
 /// # Errors
 /// The target lies on sysfs or cgroup2.
 pub fn check_bind_target_fs(f_type: i64, dst: &Path) -> io::Result<()> {
-    let fs = match f_type {
-        CGROUP2_SUPER_MAGIC => "cgroup2 (/sys/fs/cgroup)",
-        SYSFS_MAGIC => "sysfs (/sys)",
+    let (fs, hint) = match f_type {
+        CGROUP2_SUPER_MAGIC => ("cgroup2 (/sys/fs/cgroup)", ""),
+        SYSFS_MAGIC => (
+            "sysfs (/sys)",
+            " (RustKube already mounts /sys read-only; remove redundant identical read-only \
+             /sys hostPath mounts such as /sys/class/drm)",
+        ),
         _ => return Ok(()),
     };
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
             "mount destination {} lies on the container's {fs}: volumes never cover \
-             kernel interfaces",
+             kernel interfaces{hint}",
             dst.display()
         ),
     ))
@@ -13677,8 +13681,14 @@ mod tests {
         let e = check_bind_target_fs(CGROUP2_SUPER_MAGIC, dst).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         assert!(e.to_string().contains("cgroup2"), "{e}");
-        let e = check_bind_target_fs(SYSFS_MAGIC, Path::new("/sys/kernel")).unwrap_err();
-        assert!(e.to_string().contains("sysfs"), "{e}");
+        let e = check_bind_target_fs(SYSFS_MAGIC, Path::new("/sys/class/drm")).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("mount destination /sys/class/drm lies on the container's sysfs (/sys): volumes never cover kernel interfaces"),
+            "{msg}"
+        );
+        assert!(msg.contains("read-only"), "{msg}");
+        assert!(!DEFAULT_SYS_MASKED_PATHS.contains(&"class/drm"));
         for ok in [rk_mount::TMPFS_MAGIC, PROC_SUPER_MAGIC, 0x794C_7630, 0xEF53] {
             check_bind_target_fs(ok, Path::new("/data")).unwrap();
         }

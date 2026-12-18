@@ -2423,6 +2423,33 @@ mod tests {
             validate_container_spec(&s, Isolation::Full).unwrap_err()
         };
         assert!(e.1.contains("/sys/fs/cgroup"), "{}", e.1);
+
+        // Intel GPU plugin allocation shape: card + render nodes plus colon-bearing
+        // `/dev/dri/by-path/...` aliases pass device validation alongside a rootfs.
+        s.mounts.clear();
+        s.devices = vec![
+            crate::api::DeviceSpec {
+                container_path: "/dev/dri/card0".into(),
+                access: crate::api::DEVICE_ACCESS_READ | crate::api::DEVICE_ACCESS_WRITE,
+                ..crate::api::DeviceSpec::default()
+            },
+            crate::api::DeviceSpec {
+                container_path: "/dev/dri/renderD128".into(),
+                access: crate::api::DEVICE_ACCESS_READ | crate::api::DEVICE_ACCESS_WRITE,
+                ..crate::api::DeviceSpec::default()
+            },
+            crate::api::DeviceSpec {
+                container_path: "/dev/dri/by-path/pci-0000:00:02.0-card".into(),
+                access: crate::api::DEVICE_ACCESS_READ,
+                ..crate::api::DeviceSpec::default()
+            },
+            crate::api::DeviceSpec {
+                container_path: "/dev/dri/by-path/pci-0000:00:02.0-render".into(),
+                access: crate::api::DEVICE_ACCESS_READ,
+                ..crate::api::DeviceSpec::default()
+            },
+        ];
+        check_devices(&s).unwrap();
     }
 
     /// rt refuses an unauthorized propagating bind at create (before

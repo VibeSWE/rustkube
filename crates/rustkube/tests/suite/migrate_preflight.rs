@@ -320,6 +320,7 @@ fn missing_inputs_usage_errors_redaction_and_real_binary_exit_codes() {
         "cni.config",
         "cni.plugins",
         "pv.adoption_guard",
+        "workloads.kernel_interface_mounts",
         "backup.control_plane",
         "backup.offline_evidence",
     ] {
@@ -1604,4 +1605,295 @@ fn preserved_nodes_warn_with_operator_csr_and_fresh_post_join_signals() {
     assert!(agent_help.contains("NodeIdentityAlreadyClaimed"));
     assert!(agent_help.contains("kubelet-client-current.pem"));
     assert!(agent_help.contains("selfnodeclient"));
+}
+
+fn intel_gpu_ds(include_sys_drm: bool) -> Value {
+    let mut mounts = vec![
+        json!({ "name": "devfs", "mountPath": "/dev/dri", "readOnly": true }),
+        json!({ "name": "kubeletsockets", "mountPath": "/var/lib/kubelet/device-plugins" }),
+        json!({ "name": "cdipath", "mountPath": "/var/run/cdi" }),
+    ];
+    let mut volumes = vec![
+        json!({ "name": "devfs", "hostPath": { "path": "/dev/dri", "type": "Directory" } }),
+        json!({ "name": "kubeletsockets", "hostPath": { "path": "/var/lib/kubelet/device-plugins", "type": "Directory" } }),
+        json!({ "name": "cdipath", "hostPath": { "path": "/var/run/cdi", "type": "DirectoryOrCreate" } }),
+    ];
+    if include_sys_drm {
+        mounts.push(json!({ "name": "sysfs", "mountPath": "/sys/class/drm", "readOnly": true }));
+        volumes.push(json!({ "name": "sysfs", "hostPath": { "path": "/sys/class/drm", "type": "Directory" } }));
+    }
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": { "name": "intel-gpu-plugin", "namespace": "kube-system", "uid": "uid-ds-intel-gpu" },
+        "spec": {
+            "selector": { "matchLabels": { "app": "intel-gpu-plugin" } },
+            "template": {
+                "metadata": { "labels": { "app": "intel-gpu-plugin" } },
+                "spec": {
+                    "containers": [{
+                        "name": "intel-gpu-plugin",
+                        "image": "intel/intel-gpu-plugin:0.37.1",
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true
+                        },
+                        "volumeMounts": mounts
+                    }],
+                    "volumes": volumes
+                }
+            }
+        }
+    })
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn kernel_interface_mounts_and_intel_gpu_plugin_preflight() {
+    let root = test_dir("preflight-intel-gpu");
+
+    // 1. Standard upstream-shaped Intel GPU plugin DS blocks on /sys/class/drm with guidance.
+    let bad_snap = root.join("intel-gpu-standard.json");
+    write_bundle(&bad_snap, vec![intel_gpu_ds(true)]);
+    let before = snapshot_tree(&root);
+    let o1 = cli(&["migrate", "preflight", s(&bad_snap), "-o", "json"]);
+    let o2 = cli(&["migrate", "preflight", s(&bad_snap), "-o", "json"]);
+    assert_eq!(o1.code, 6, "{}", o1.stdout);
+    assert_eq!(o1.stdout, o2.stdout, "JSON output must be deterministic");
+    assert_eq!(before, snapshot_tree(&root));
+    let v = parse_json(&o1.stdout);
+    let km = find_check(&v, "workloads.kernel_interface_mounts");
+    assert_eq!(km["status"], "block");
+    assert_eq!(km["details"]["total"], 1);
+    assert_eq!(km["details"]["active_count"], 1);
+    assert_eq!(km["details"]["redundant_ro_sysfs_count"], 1);
+    let item = &km["details"]["items"][0];
+    assert_eq!(item["kind"], "DaemonSet");
+    assert_eq!(item["name"], "intel-gpu-plugin");
+    assert_eq!(item["mount_path"], "/sys/class/drm");
+    assert_eq!(item["host_path"], "/sys/class/drm");
+    assert_eq!(item["volume_name"], "sysfs");
+    assert_eq!(item["read_only"], true);
+    assert_eq!(item["target_fs"], "sysfs");
+    assert_eq!(item["redundant_ro_sysfs"], true);
+    assert_eq!(item["device_plugin_workload"], true);
+    let guidance = item["guidance"].as_str().unwrap();
+    assert!(guidance.contains("read-only sysfs at /sys"), "{guidance}");
+    assert!(guidance.contains("/dev/dri"), "{guidance}");
+    assert!(
+        guidance.contains("/var/lib/kubelet/device-plugins"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("DeviceSpecs"), "{guidance}");
+    let rem = km["remediation"].as_str().unwrap();
+    assert!(rem.contains("/dev/dri"), "{rem}");
+    assert!(rem.contains("DeviceSpecs"), "{rem}");
+
+    // 2. Compatible DS (redundant /sys/class/drm removed, /dev/dri + device-plugins + cdi kept) passes.
+    let ok_snap = root.join("intel-gpu-compatible.json");
+    write_bundle(&ok_snap, vec![intel_gpu_ds(false)]);
+    let o = cli(&["migrate", "preflight", s(&ok_snap), "-o", "json"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    let km = find_check(&v, "workloads.kernel_interface_mounts");
+    assert_eq!(km["status"], "pass");
+    assert_eq!(km["details"]["total"], 0);
+
+    // 3. Inactive workload (replicas=0) warns instead of blocking.
+    let inactive_snap = root.join("inactive.json");
+    write_bundle(
+        &inactive_snap,
+        vec![json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": { "name": "scaled-down", "namespace": "default", "uid": "uid-dep-0" },
+            "spec": {
+                "replicas": 0,
+                "selector": { "matchLabels": { "app": "sd" } },
+                "template": {
+                    "metadata": { "labels": { "app": "sd" } },
+                    "spec": {
+                        "containers": [{
+                            "name": "c",
+                            "image": "busybox:1.36",
+                            "volumeMounts": [{ "name": "drm", "mountPath": "/sys/class/drm", "readOnly": true }]
+                        }],
+                        "volumes": [{ "name": "drm", "hostPath": { "path": "/sys/class/drm", "type": "Directory" } }]
+                    }
+                }
+            }
+        })],
+    );
+    let o = cli(&["migrate", "preflight", s(&inactive_snap), "-o", "json"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    let km = find_check(&v, "workloads.kernel_interface_mounts");
+    assert_eq!(km["status"], "warn");
+    assert_eq!(km["details"]["active_count"], 0);
+    assert_eq!(km["details"]["inactive_count"], 1);
+
+    // 4. Classification edge cases: normalization, non-redundant sysfs, netns, userns, proc, cgroup2.
+    let edge_snap = root.join("edges.json");
+    write_bundle(
+        &edge_snap,
+        vec![
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "edges", "namespace": "default", "uid": "uid-pod-edges" },
+                "spec": {
+                    "containers": [{
+                        "name": "main",
+                        "image": "busybox:1.36",
+                        "volumeMounts": [
+                            // Ignored (not under /sys or /proc)
+                            { "name": "drm", "mountPath": "/host-sys/class/drm", "readOnly": true },
+                            { "name": "drm", "mountPath": "/sysfs-x", "readOnly": true },
+                            { "name": "drm", "mountPath": "/procfoo", "readOnly": true },
+                            // Redundant via normalization + subPath
+                            { "name": "drm", "mountPath": "/sys/class/../class/drm/", "readOnly": true },
+                            { "name": "sysclass", "mountPath": "/sys/class/backlight", "subPath": "backlight", "readOnly": true },
+                            // Non-redundant: writable, mismatched host, emptyDir, subPathExpr
+                            { "name": "drm", "mountPath": "/sys/class/drm-rw", "readOnly": false },
+                            { "name": "drm", "mountPath": "/sys/class/other", "readOnly": true },
+                            { "name": "empty", "mountPath": "/sys/class/empty", "readOnly": true },
+                            { "name": "sysclass", "mountPath": "/sys/class/expr", "subPathExpr": "$(X)", "readOnly": true },
+                            // Non-redundant: cgroup view, masked paths, netns without hostNetwork, procfs
+                            { "name": "sysroot", "mountPath": "/sys", "readOnly": true },
+                            { "name": "cgroup", "mountPath": "/sys/fs/cgroup", "readOnly": true },
+                            { "name": "firmware", "mountPath": "/sys/firmware", "readOnly": true },
+                            { "name": "powercap", "mountPath": "/sys/devices/virtual/powercap", "readOnly": true },
+                            { "name": "thermal", "mountPath": "/sys/devices/system/cpu/cpu0/thermal_throttle", "readOnly": true },
+                            { "name": "devices", "mountPath": "/sys/devices", "readOnly": true },
+                            { "name": "net", "mountPath": "/sys/class/net", "readOnly": true },
+                            { "name": "sysclass", "mountPath": "/sys/class", "readOnly": true },
+                            { "name": "procsys", "mountPath": "/proc/sys", "readOnly": true }
+                        ]
+                    }],
+                    "initContainers": [{
+                        "name": "init",
+                        "image": "busybox:1.36",
+                        "volumeMounts": [
+                            { "name": "drm", "mountPath": "/sys/class/drm", "readOnly": true }
+                        ]
+                    }],
+                    "volumes": [
+                        { "name": "drm", "hostPath": { "path": "/sys/class/drm", "type": "Directory" } },
+                        { "name": "sysclass", "hostPath": { "path": "/sys/class", "type": "Directory" } },
+                        { "name": "sysroot", "hostPath": { "path": "/sys", "type": "Directory" } },
+                        { "name": "cgroup", "hostPath": { "path": "/sys/fs/cgroup", "type": "Directory" } },
+                        { "name": "firmware", "hostPath": { "path": "/sys/firmware", "type": "Directory" } },
+                        { "name": "powercap", "hostPath": { "path": "/sys/devices/virtual/powercap", "type": "Directory" } },
+                        { "name": "thermal", "hostPath": { "path": "/sys/devices/system/cpu/cpu0/thermal_throttle", "type": "Directory" } },
+                        { "name": "devices", "hostPath": { "path": "/sys/devices", "type": "Directory" } },
+                        { "name": "net", "hostPath": { "path": "/sys/class/net", "type": "Directory" } },
+                        { "name": "procsys", "hostPath": { "path": "/proc/sys", "type": "Directory" } },
+                        { "name": "empty", "emptyDir": {} }
+                    ]
+                }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "hostnet", "namespace": "default", "uid": "uid-pod-hn" },
+                "spec": {
+                    "hostNetwork": true,
+                    "containers": [{
+                        "name": "c",
+                        "image": "busybox:1.36",
+                        "volumeMounts": [
+                            { "name": "net", "mountPath": "/sys/class/net", "readOnly": true }
+                        ]
+                    }],
+                    "volumes": [
+                        { "name": "net", "hostPath": { "path": "/sys/class/net", "type": "Directory" } }
+                    ]
+                }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "userns", "namespace": "default", "uid": "uid-pod-un" },
+                "spec": {
+                    "hostUsers": false,
+                    "containers": [{
+                        "name": "c",
+                        "image": "busybox:1.36",
+                        "volumeMounts": [
+                            { "name": "drm", "mountPath": "/sys/class/drm", "readOnly": true }
+                        ]
+                    }],
+                    "volumes": [
+                        { "name": "drm", "hostPath": { "path": "/sys/class/drm", "type": "Directory" } }
+                    ]
+                }
+            }),
+        ],
+    );
+    let o = cli(&["migrate", "preflight", s(&edge_snap), "-o", "json"]);
+    assert_eq!(o.code, 6, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    let km = find_check(&v, "workloads.kernel_interface_mounts");
+    assert_eq!(km["status"], "block");
+    let items = km["details"]["items"].as_array().unwrap();
+    let find_item = |pod_name: &str, ctr: &str, dst: &str| -> &Value {
+        items
+            .iter()
+            .find(|i| i["name"] == pod_name && i["container"] == ctr && i["mount_path"] == dst)
+            .unwrap_or_else(|| panic!("missing item {pod_name}/{ctr}:{dst} in {items:#?}"))
+    };
+    assert!(
+        !items
+            .iter()
+            .any(|i| i["mount_path"] == "/host-sys/class/drm")
+    );
+    assert!(!items.iter().any(|i| i["mount_path"] == "/sysfs-x"));
+    assert!(!items.iter().any(|i| i["mount_path"] == "/procfoo"));
+
+    assert_eq!(
+        find_item("edges", "main", "/sys/class/drm")["redundant_ro_sysfs"],
+        true
+    );
+    assert_eq!(
+        find_item("edges", "init", "/sys/class/drm")["redundant_ro_sysfs"],
+        true
+    );
+    assert_eq!(
+        find_item("edges", "init", "/sys/class/drm")["container_kind"],
+        "initContainer"
+    );
+    assert_eq!(
+        find_item("edges", "main", "/sys/class/backlight")["redundant_ro_sysfs"],
+        true
+    );
+    assert_eq!(
+        find_item("hostnet", "c", "/sys/class/net")["redundant_ro_sysfs"],
+        true
+    );
+
+    for (pod, dst, fs) in [
+        ("edges", "/sys/class/drm-rw", "sysfs"),
+        ("edges", "/sys/class/other", "sysfs"),
+        ("edges", "/sys/class/empty", "sysfs"),
+        ("edges", "/sys/class/expr", "sysfs"),
+        ("edges", "/sys", "sysfs"),
+        ("edges", "/sys/fs/cgroup", "cgroup2"),
+        ("edges", "/sys/firmware", "sysfs"),
+        ("edges", "/sys/devices/virtual/powercap", "sysfs"),
+        (
+            "edges",
+            "/sys/devices/system/cpu/cpu0/thermal_throttle",
+            "sysfs",
+        ),
+        ("edges", "/sys/devices", "sysfs"),
+        ("edges", "/sys/class/net", "sysfs"),
+        ("edges", "/sys/class", "sysfs"),
+        ("edges", "/proc/sys", "procfs"),
+        ("userns", "/sys/class/drm", "sysfs"),
+    ] {
+        let ctr = if pod == "edges" { "main" } else { "c" };
+        let it = find_item(pod, ctr, dst);
+        assert_eq!(it["target_fs"], fs, "{it:#}");
+        assert_eq!(it["redundant_ro_sysfs"], false, "{it:#}");
+    }
 }
