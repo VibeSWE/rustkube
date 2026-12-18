@@ -284,6 +284,10 @@ class Plan:
     # server node that also hosts K3s never touches its local-path storage). Only for venues without
     # K3s (the nspawn storage e2e venue).
     local_csi: bool = False
+    # Pass `--allow-insecure-apiservice-tls` so aggregated APIServices setting
+    # `insecureSkipTLSVerify: true` (e.g. upstream HPA external-metrics e2e) are dialed like
+    # upstream `kube-aggregator` (default off: preserves RustKube's strict TLS default).
+    allow_insecure_apiservice_tls: bool = False
     image: str = DEFAULT_IMAGE
     e2e_test: str | None = None
     resolv_conf: str | None = None
@@ -678,6 +682,7 @@ def server_argv(p: Plan) -> list[str]:
         "server",
         "--single-node",
         *([] if p.local_csi else ["--no-local-csi"]),
+        *(["--allow-insecure-apiservice-tls"] if p.allow_insecure_apiservice_tls else []),
         "--spawn-runtime", "--stop-runtime-on-exit",
         "--no-coredns",  # nightly-2n applies its own coredns-2n.json
         "--enable-agent-join",
@@ -2471,6 +2476,11 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="keep node A's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
         )
+        sp.add_argument(
+            "--allow-insecure-apiservice-tls",
+            action="store_true",
+            help="pass --allow-insecure-apiservice-tls to node A's server (for e2e venues matching upstream kube-aggregator)",
+        )
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
         sp.add_argument(
@@ -2533,6 +2543,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         k3s_node_port_range=a.k3s_node_port_range,
         agent_proxy=not a.no_agent_proxy,
         local_csi=getattr(a, "local_csi", False),
+        allow_insecure_apiservice_tls=getattr(a, "allow_insecure_apiservice_tls", False),
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,

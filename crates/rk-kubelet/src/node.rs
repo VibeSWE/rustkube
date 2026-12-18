@@ -15,6 +15,10 @@ use rk_client_api::{
 };
 use tokio::sync::Notify;
 
+mod extended;
+pub(crate) use extended::has_unsynced_extended_resources;
+use extended::merge_extended_allocatable;
+
 use crate::api::{NodeObj, Typed, to_time};
 use crate::config::KubeletConfig;
 use crate::error::{Error, Result};
@@ -906,6 +910,7 @@ fn build_node_status_patch(
     volumes_in_use: &[String],
     cap: BTreeMap<String, Quantity>,
     alloc: BTreeMap<String, Quantity>,
+    removed_alloc: &[String],
     runtime_handlers: Option<&[v1::NodeRuntimeHandler]>,
 ) -> Result<PatchBody> {
     let foreign_net = existing_conditions.iter().any(|c| {
@@ -938,9 +943,14 @@ fn build_node_status_patch(
     } else {
         (Vec::new(), conditions)
     };
+    let (patch_alloc, extra_alloc) = if removed_alloc.is_empty() {
+        (Some(alloc), BTreeMap::new())
+    } else {
+        (None, alloc)
+    };
     let patch_status = v1::NodeStatus {
         capacity: Some(cap),
-        allocatable: Some(alloc),
+        allocatable: patch_alloc,
         conditions: patch_conditions,
         addresses: addresses(cfg),
         daemon_endpoints: v1::NodeDaemonEndpoints {
@@ -976,6 +986,27 @@ fn build_node_status_patch(
         }
         cond_buf.push(b']');
         crate::api::append_json_field(&mut status_json, "conditions", &cond_buf);
+    }
+    if !removed_alloc.is_empty() {
+        let mut alloc_buf = Vec::new();
+        alloc_buf.push(b'{');
+        for (k, v) in &extra_alloc {
+            if alloc_buf.len() > 1 {
+                alloc_buf.push(b',');
+            }
+            crate::api::write_json_str(k, &mut alloc_buf);
+            alloc_buf.push(b':');
+            crate::api::write_json_str(v.as_str(), &mut alloc_buf);
+        }
+        for k in removed_alloc {
+            if alloc_buf.len() > 1 {
+                alloc_buf.push(b',');
+            }
+            crate::api::write_json_str(k, &mut alloc_buf);
+            alloc_buf.extend_from_slice(b":null");
+        }
+        alloc_buf.push(b'}');
+        crate::api::append_json_field(&mut status_json, "allocatable", &alloc_buf);
     }
     if volumes_in_use.is_empty() {
         crate::api::append_json_field(&mut status_json, "volumesInUse", b"[]");
@@ -1029,6 +1060,11 @@ fn monotonic_heartbeat_time(existing: &[v1::NodeCondition], now: SystemTime) -> 
         }
     }
     now
+}
+
+struct StoredNodeStatus {
+    resource_version: String,
+    status: v1::NodeStatus,
 }
 
 impl NodeStatusReporter {
@@ -1155,6 +1191,34 @@ impl NodeStatusReporter {
         .await
     }
 
+    async fn load_stored_status<C: RkClient>(
+        &self,
+        client: &C,
+        ctx: &RequestContext,
+        node_name: &str,
+        optimistic: bool,
+    ) -> Result<StoredNodeStatus> {
+        if let Some(last) = self.last.as_ref().filter(|_| optimistic) {
+            return Ok(StoredNodeStatus {
+                resource_version: last.resource_version.clone(),
+                status: last.status.clone(),
+            });
+        }
+        let node: NodeObj = client
+            .get_typed(
+                ctx,
+                NamespaceScope::Cluster,
+                node_name,
+                &GetOptions::default(),
+            )
+            .await
+            .map_err(|e| Error::api("get node", e))?;
+        Ok(StoredNodeStatus {
+            resource_version: node.0.metadata.resource_version,
+            status: node.0.status,
+        })
+    }
+
     /// Writes node status with `volumes_in_use` merged by `retain` against
     /// the stored Node's `volumesInUse`. `allow_cached` enables the
     /// zero-request skip and the optimistic cached-RV first patch, except
@@ -1194,29 +1258,14 @@ impl NodeStatusReporter {
         let mut last_err = None;
         for attempt in 0..5 {
             let optimistic = allow_cached && attempt == 0 && self.last.is_some();
-            let (prior_rv, existing_conditions, stored_volumes) =
-                if let Some(last) = self.last.as_ref().filter(|_| optimistic) {
-                    (
-                        last.resource_version.clone(),
-                        last.status.conditions.clone(),
-                        last.status.volumes_in_use.clone(),
-                    )
-                } else {
-                    let node: NodeObj = client
-                        .get_typed(
-                            ctx,
-                            NamespaceScope::Cluster,
-                            &cfg.node_name,
-                            &GetOptions::default(),
-                        )
-                        .await
-                        .map_err(|e| Error::api("get node", e))?;
-                    (
-                        node.0.metadata.resource_version,
-                        node.0.status.conditions,
-                        node.0.status.volumes_in_use,
-                    )
-                };
+            let stored = self
+                .load_stored_status(client, ctx, &cfg.node_name, optimistic)
+                .await?;
+            let prior_rv = stored.resource_version;
+            let existing_conditions = stored.status.conditions;
+            let stored_volumes = stored.status.volumes_in_use;
+            let stored_cap = stored.status.capacity;
+            let stored_alloc = stored.status.allocatable;
             let in_use = merge_volumes_in_use(volumes_in_use, &stored_volumes, &retain);
             let inputs = LocalNodeInputs::capture(
                 cfg,
@@ -1225,7 +1274,17 @@ impl NodeStatusReporter {
                 self.runtime_handlers.clone(),
                 self.device_resources.clone(),
             );
+            let (cap, mut alloc) = self.resources(cfg);
+            let base_alloc_len = alloc.len();
+            let removed_alloc = merge_extended_allocatable(
+                stored_cap.as_ref(),
+                stored_alloc.as_ref(),
+                &self.device_resources,
+                &mut alloc,
+            );
+            let extended_dirty = !removed_alloc.is_empty() || alloc.len() != base_alloc_len;
             if !allow_cached
+                && !extended_dirty
                 && self.last.as_ref().is_some_and(|last| {
                     last.resource_version == prior_rv
                         && stored_volumes == inputs.volumes_in_use
@@ -1235,7 +1294,6 @@ impl NodeStatusReporter {
                 return Ok((NodeStatusOutcome::Skipped, stored_volumes));
             }
             let effective_now = monotonic_heartbeat_time(&existing_conditions, now);
-            let (cap, alloc) = self.resources(cfg);
             let patch = build_node_status_patch(
                 cfg,
                 &prior_rv,
@@ -1245,6 +1303,7 @@ impl NodeStatusReporter {
                 &inputs.volumes_in_use,
                 cap,
                 alloc,
+                &removed_alloc,
                 self.runtime_handlers.as_deref(),
             )?;
             match Box::pin(client.patch_status::<NodeObj>(
