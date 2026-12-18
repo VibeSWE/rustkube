@@ -1911,6 +1911,37 @@ async fn csi_bridge_refuses_a_second_pv_for_a_volume_handle_in_use() {
     b.stop().await;
 }
 
+/// Upstream `MultiplePVMountSingleNodeCheck`: two distinct PVs with identical
+/// CSI source pointing to the same `(driver, volumeHandle)` may mount
+/// simultaneously on the same node, sharing one stage, while teardown of both
+/// pods unstages cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_allows_identical_source_alias_pv_on_same_node() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv) in [("alias-x", "pv-alias-x"), ("alias-y", "pv-alias-y")] {
+        b.bind(claim, pv, REC, "h-alias-e2e", |_| {}).await;
+    }
+    let px = b.create_pod(pod("alias-a", NODE, "alias-x", false)).await;
+    let py = b.create_pod(pod("alias-b", NODE, "alias-y", false)).await;
+    b.mount(&px).await.expect("first PV mounts");
+    b.mount(&py)
+        .await
+        .expect("identical-source alias PV mounts");
+    let pubs = b
+        .rec
+        .mock
+        .publish_requests()
+        .iter()
+        .filter(|r| r.volume_id == "h-alias-e2e")
+        .count();
+    assert_eq!(pubs, 2);
+    b.teardown(&py.metadata.uid).await;
+    assert_eq!(called(&b.rec.mock, "NodeUnstageVolume", "h-alias-e2e"), 0);
+    b.teardown(&px.metadata.uid).await;
+    unstaged_eventually(&b.rec.mock, "h-alias-e2e").await;
+    b.stop().await;
+}
+
 /// Sets `CSIDriver/<name>.spec.fsGroupPolicy` to `policy`.
 async fn set_fs_group_policy(b: &Bridge, name: &str, policy: &str) {
     let mut d = b
@@ -3790,9 +3821,12 @@ async fn csi_bridge_overlapping_removals_release_both_pods_and_keep_the_stage_re
     })
     .await;
     assert_eq!(applied(mock, "h-ov"), (1, 0), "the stage left");
+    // `REC` sets `attachRequired: false`, so the stage is omitted from
+    // `volumesInUse` (attachable stages are covered by `r10`), while the gate
+    // still holds the reservation for `pv-ov` until unstage finishes.
     assert!(
-        in_use(&b.node_csi, REC, "h-ov"),
-        "volumesInUse cleared early"
+        !in_use(&b.node_csi, REC, "h-ov"),
+        "non-attachable volume must not stay in volumesInUse"
     );
     let err = Bridge::publish_direct(&b.node_csi, &uc, &cc)
         .await

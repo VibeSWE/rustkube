@@ -13404,3 +13404,183 @@ async fn external_directory_only_driver_publishes_pins_and_unpublishes() {
         1
     );
 }
+
+/// Upstream `CSI NodeStage error cases`: a final error (`InvalidArgument`) on a
+/// first `NodeStageVolume` rolls back the pending stage record so deleting the
+/// pod never calls `NodeUnstageVolume`, while an ephemeral error
+/// (`DeadlineExceeded`) keeps the stage uncertain and DOES call
+/// `NodeUnstageVolume`. Both retry while the pod remains desired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_stage_final_error_skips_unstage_and_ephemeral_calls_unstage() {
+    for (code, expect_unstage) in [(Code::InvalidArgument, 0), (Code::DeadlineExceeded, 1)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("stage-err.csi", true, &mounts);
+        let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+        let p = uid("pod-stage-err");
+        let key = UniqueVolumeName::csi(d.name(), "h-err");
+        let gdir = mgr.paths().csi_global_dir(d.name(), "h-err");
+        d.fail_next(NODE_STAGE_VOLUME, code, "fake error", 100);
+        mgr.add_pod(&pod("pod-stage-err").with_volume("data", pv(d.name(), "h-err")))
+            .unwrap();
+        wait_until("NodeStageVolume attempted at least twice", || {
+            d.call_count(NODE_STAGE_VOLUME) >= 2
+        })
+        .await;
+        mgr.remove_pod(&p);
+        assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+        wait_volume_gone(&mgr, &key).await;
+        assert_eq!(
+            d.call_count(NODE_UNSTAGE_VOLUME),
+            expect_unstage,
+            "code={code:?}"
+        );
+        assert!(!gdir.exists(), "global dir cleaned up for {code:?}");
+        assert!(mgr.csi_volumes_in_use().is_empty(), "code={code:?}");
+    }
+}
+
+/// Upstream `CSI NodeStage error cases`: `NodeStageVolume` retries after 3
+/// final (`InvalidArgument`) or ephemeral (`DeadlineExceeded`) errors, succeeds
+/// on the 4th, mounts the pod, and calls `NodeUnstageVolume` once on removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_stage_retries_after_final_and_ephemeral_errors_then_unstages() {
+    for code in [Code::InvalidArgument, Code::DeadlineExceeded] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("stage-retry.csi", true, &mounts);
+        let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+        let p = uid("pod-retry");
+        let key = UniqueVolumeName::csi(d.name(), "h-retry");
+        d.fail_next(NODE_STAGE_VOLUME, code, "fake error", 3);
+        mgr.add_pod(&pod("pod-retry").with_volume("data", pv(d.name(), "h-retry")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 4, "code={code:?}");
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "code={code:?}");
+        mgr.remove_pod(&p);
+        assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+        wait_volume_gone(&mgr, &key).await;
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1, "code={code:?}");
+    }
+}
+
+/// Upstream `CSI NodeUnstage error cases`: when pod 1's `NodeUnstageVolume`
+/// fails with a final (`InvalidArgument`) or transient (`DeadlineExceeded`)
+/// error, pod 2 using the same volume calls `NodeStageVolume` again, mounts,
+/// and cleanly unstages once deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_stage_called_for_second_pod_after_unstage_error() {
+    for code in [Code::InvalidArgument, Code::DeadlineExceeded] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("unstage-err.csi", true, &mounts);
+        let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+        let key = UniqueVolumeName::csi(d.name(), "h-u");
+        let p1 = uid("pod-1");
+        let p2 = uid("pod-2");
+        mgr.add_pod(&pod("pod-1").with_volume("data", pv(d.name(), "h-u")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p1, T).await.unwrap();
+        d.fail_next(NODE_UNSTAGE_VOLUME, code, "fake unstage error", 100);
+        mgr.remove_pod(&p1);
+        assert!(mgr.wait_for_pod_volumes_torn_down(&p1, T).await);
+        wait_until("NodeUnstageVolume failed at least once", || {
+            d.call_count(NODE_UNSTAGE_VOLUME) >= 1
+        })
+        .await;
+        let failed_unstages = d.call_count(NODE_UNSTAGE_VOLUME);
+        mgr.add_pod(&pod("pod-2").with_volume("data", pv(d.name(), "h-u")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p2, T).await.unwrap();
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 2, "code={code:?}");
+        d.clear_faults();
+        mgr.remove_pod(&p2);
+        assert!(mgr.wait_for_pod_volumes_torn_down(&p2, T).await);
+        wait_volume_gone(&mgr, &key).await;
+        assert!(
+            d.call_count(NODE_UNSTAGE_VOLUME) > failed_unstages,
+            "code={code:?}"
+        );
+    }
+}
+
+/// When `CSIDriver.spec.attachRequired` flips from `true` to `false` on a
+/// mounted CSI volume, `csi_volumes_in_use` stops reporting the volume so the
+/// attach/detach controller can delete the stale `VolumeAttachment`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attachable_transition_to_false_drops_volume_from_in_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("flip.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let key = UniqueVolumeName::csi(d.name(), "h-flip");
+    let p = uid("pod-flip");
+    let make_spec = |attachable: bool| {
+        VolumeSpec::Csi(Box::new(CsiVolumeSpec {
+            driver: d.name().to_owned(),
+            volume_handle: "h-flip".to_owned(),
+            pv_name: Some("pv-flip".to_owned()),
+            attachable: Some(attachable),
+            ..CsiVolumeSpec::default()
+        }))
+    };
+    mgr.add_pod(&pod("pod-flip").with_volume("data", make_spec(true)))
+        .unwrap();
+    assert!(mgr.csi_volumes_in_use().iter().any(|k| k == key.as_str()));
+    mgr.mark_volumes_reported_in_use(&[key.as_str().to_owned()]);
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert!(mgr.csi_volumes_in_use().iter().any(|k| k == key.as_str()));
+
+    mgr.add_pod(&pod("pod-flip").with_volume("data", make_spec(false)))
+        .unwrap();
+    assert!(
+        !mgr.csi_volumes_in_use().iter().any(|k| k == key.as_str()),
+        "non-attachable volume must leave volumesInUse"
+    );
+}
+
+/// Two pods referencing distinct PV names pointing to the same live staged
+/// `(driver, volumeHandle)` publish simultaneously through the single stage
+/// without overwriting the stage's `pv_name`, and unstage cleanly once both
+/// pods depart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distinct_alias_pv_publishes_through_live_stage_and_unstages_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("alias.csi", true, &mounts);
+    let mgr = manager(&tmp.path().join("kubelet"), in_process(&[&d]), &mounts);
+    let key = UniqueVolumeName::csi(d.name(), "h-alias");
+    let gdir = mgr.paths().csi_global_dir(d.name(), "h-alias");
+    let make_pv = |name: &str, uid_str: &str| {
+        VolumeSpec::Csi(Box::new(CsiVolumeSpec {
+            driver: d.name().to_owned(),
+            volume_handle: "h-alias".to_owned(),
+            pv_name: Some(name.to_owned()),
+            pv_uid: Some(uid_str.to_owned()),
+            ..CsiVolumeSpec::default()
+        }))
+    };
+    let (p1, p2) = (uid("pod-a"), uid("pod-b"));
+    mgr.add_pod(&pod("pod-a").with_volume("data", make_pv("pv-1", "u-1")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p1, T).await.unwrap();
+    mgr.add_pod(&pod("pod-b").with_volume("data", make_pv("pv-2", "u-2")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p2, T).await.unwrap();
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2);
+    let g_rec = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(g_rec.pv_name, "pv-1");
+    assert_eq!(g_rec.pv_uid, "u-1");
+
+    // Removing pod 1 (the staging PV's pod) first keeps the stage alive for pod 2.
+    mgr.remove_pod(&p1);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p1, T).await);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+
+    mgr.remove_pod(&p2);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p2, T).await);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+}

@@ -1086,6 +1086,7 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         ephemeral: v.ephemeral,
         requires_republish: v.requires_republish,
         republish_generation: v.republish_generation,
+        attachable: v.attachable,
         ..CsiVolumeSpec::default()
     }))
 }
