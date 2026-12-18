@@ -7975,3 +7975,63 @@ async fn rollout_recursive_replication_controllers_report_upstream_errors() {
     assert!(message.contains("Object 'Kind' is missing"), "{message}");
     if let Err(_error) = fs::remove_dir_all(&dir) {}
 }
+
+#[tokio::test]
+async fn run_interactive_flags_emit_expected_container_fields() {
+    let (_server, _mock, ctx) = harness().await;
+
+    async fn run_container(
+        ctx: &CommandContext,
+        stdin: bool,
+        tty: bool,
+        leave_stdin_open: bool,
+    ) -> (Option<bool>, Option<bool>, Option<bool>) {
+        let mut out = Vec::new();
+        run_run(
+            ctx,
+            &RunArgs {
+                name: "shell".to_owned(),
+                image: "busybox:1.36".to_owned(),
+                dry_run: kctl_cmd_core::DryRunMode::Client,
+                output: Some("json".to_owned()),
+                stdin,
+                tty,
+                leave_stdin_open,
+                ..RunArgs::default()
+            },
+            &mut out,
+        )
+        .await
+        .expect("run dry-run json");
+        let doc = parse_json(&out, ParseLimits::default()).expect("parse pod json");
+        let spec = doc.get_field(doc.root(), "spec").expect("spec");
+        let containers = doc
+            .get_field(spec, "containers")
+            .and_then(|id| doc.array(id))
+            .expect("containers");
+        let container = containers[0];
+        let has_stdin = doc
+            .get_field(container, "stdin")
+            .and_then(|id| doc.as_bool(id));
+        let has_stdin_once = doc
+            .get_field(container, "stdinOnce")
+            .and_then(|id| doc.as_bool(id));
+        let has_tty = doc
+            .get_field(container, "tty")
+            .and_then(|id| doc.as_bool(id));
+        (has_stdin, has_stdin_once, has_tty)
+    }
+
+    assert_eq!(
+        run_container(&ctx, true, true, false).await,
+        (Some(true), Some(true), Some(true))
+    );
+    assert_eq!(
+        run_container(&ctx, true, false, true).await,
+        (Some(true), None, None)
+    );
+    assert_eq!(
+        run_container(&ctx, false, false, false).await,
+        (None, None, None)
+    );
+}

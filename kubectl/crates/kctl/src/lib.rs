@@ -12,6 +12,7 @@ mod dispatch;
 mod kuberc;
 mod parser;
 pub mod plugin;
+mod tty;
 
 use std::fmt;
 use std::io::Write;

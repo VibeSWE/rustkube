@@ -1,14 +1,18 @@
 //! Synchronous/offline dispatch and lazy Tokio runtime execution for networked commands.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::future::Future;
 use std::io::{self, Read as _, Write};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::Duration;
 
 use kctl_cmd_core::{
-    ApplyArgs, CommandContext, CreateArgs, DeleteArgs, DiffArgs, GetArgs, GlobalFlags, MetaArgs,
-    PatchArgs, ReplaceArgs, VersionArgs, WaitArgs,
+    ApplyArgs, CmdError, CommandContext, CreateArgs, DeleteArgs, DiffArgs, DryRunMode, GetArgs,
+    GlobalFlags, MetaArgs, PatchArgs, ReplaceArgs, VersionArgs, WaitArgs,
 };
 use kctl_cmd_stream::{
     AttachArgs, CpArgs, DebugArgs, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
@@ -22,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::completion::run_complete;
 use crate::parser::InvocationKind;
+use crate::tty::{self, Select2, select2};
 use crate::{CLIENT_VERSION, CompleteRequest, KctlError, err_cold, err_silent};
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, KctlError> {
@@ -94,7 +99,7 @@ pub(crate) fn execute_invocation<W: Write, E: Write>(
         InvocationKind::Autoscale { flags, args } => run_autoscale(flags, args, out),
         InvocationKind::Set { flags, args } => run_set(flags, args, out),
         InvocationKind::Expose { flags, args } => run_expose(flags, args, out),
-        InvocationKind::Run { flags, args } => run_run(flags, args, out),
+        InvocationKind::Run { flags, args } => run_run(flags, args, out, err),
         InvocationKind::Top { flags, args } => run_top(flags, args, out),
         InvocationKind::Events { flags, args } => run_events(flags, args, out),
         InvocationKind::AuthCanI { flags, args } => run_auth_can_i(flags, args, out),
@@ -112,7 +117,7 @@ pub(crate) fn execute_invocation<W: Write, E: Write>(
         InvocationKind::Attach { flags, args } => run_attach(flags, args, out, err),
         InvocationKind::PortForward { flags, args } => run_port_forward(flags, args, out),
         InvocationKind::Cp { flags, args } => run_cp(flags, args, out),
-        InvocationKind::Debug { flags, args } => run_debug(flags, args, out),
+        InvocationKind::Debug { flags, args } => run_debug(flags, args, out, err),
         InvocationKind::Proxy { flags, args } => run_proxy(flags, args, out),
     }
 }
@@ -432,14 +437,174 @@ fn run_expose<W: Write>(
     })
 }
 
-fn run_run<W: Write>(flags: &GlobalFlags, args: &RunArgs, out: &mut W) -> Result<(), KctlError> {
-    let runtime = build_runtime()?;
-    runtime.block_on(async {
-        let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_workloads::run_run(&ctx, args, out).await?;
-        ensure_clean_warnings(&ctx)?;
+fn exit_code_result(exit_code: u8) -> Result<(), KctlError> {
+    if exit_code == 0 {
         Ok(())
-    })
+    } else {
+        Err(err_silent(exit_code))
+    }
+}
+
+async fn race_with_signal<F>(future: F, in_raw_mode: bool) -> Result<u8, KctlError>
+where
+    F: Future<Output = Result<u8, CmdError>>,
+{
+    match select2(
+        Box::pin(future),
+        tty::wait_for_terminate_signal(in_raw_mode),
+    )
+    .await
+    {
+        Select2::First(result) => result.map_err(KctlError::from),
+        Select2::Second(code) => {
+            tty::restore_global();
+            Ok(code)
+        }
+    }
+}
+
+fn run_run<W: Write, E: Write>(
+    flags: &GlobalFlags,
+    args: &RunArgs,
+    out: &mut W,
+    err: &mut E,
+) -> Result<(), KctlError> {
+    let runtime = build_runtime()?;
+    let exit_code = runtime.block_on(async {
+        let ctx = CommandContext::connect(flags).await?;
+        let wants_attach = args.attach.unwrap_or(args.stdin) && args.dry_run == DryRunMode::None;
+        if !wants_attach {
+            kctl_cmd_workloads::run_run(&ctx, args, out).await?;
+            ensure_clean_warnings(&ctx)?;
+            return Ok::<u8, KctlError>(0);
+        }
+        Box::pin(run_run_attached(&ctx, args, out, err)).await
+    })?;
+    exit_code_result(exit_code)
+}
+
+async fn run_run_attached<W: Write, E: Write>(
+    ctx: &CommandContext,
+    args: &RunArgs,
+    out: &mut W,
+    err: &mut E,
+) -> Result<u8, KctlError> {
+    let tty_session = tty::TerminalSession::enter(args.tty, err);
+    let effective_tty = tty_session.is_some();
+    let effective_args = if effective_tty == args.tty {
+        Cow::Borrowed(args)
+    } else {
+        let mut adjusted = args.clone();
+        adjusted.tty = effective_tty;
+        Cow::Owned(adjusted)
+    };
+    let create_result = if args.quiet {
+        let mut sink = io::sink();
+        kctl_cmd_workloads::run_run(ctx, effective_args.as_ref(), &mut sink).await
+    } else {
+        kctl_cmd_workloads::run_run(ctx, effective_args.as_ref(), out).await
+    };
+    if let Err(error) = create_result {
+        drop(tty_session);
+        return Err(error.into());
+    }
+    let namespace = ctx.effective_namespace(args.namespace.as_deref());
+    let pod_name = args.name.trim();
+    let attach_result = wait_and_attach_run_pod(
+        ctx,
+        &namespace,
+        args,
+        effective_tty,
+        tty_session.as_ref(),
+        out,
+        err,
+    )
+    .await;
+    drop(tty_session);
+    if args.rm && args.dry_run == DryRunMode::None {
+        delete_run_pod_best_effort(ctx, &namespace, pod_name, args.quiet, out, err).await;
+    }
+    let code = attach_result?;
+    ensure_clean_warnings(ctx)?;
+    Ok(code)
+}
+
+async fn wait_and_attach_run_pod<W: Write, E: Write>(
+    ctx: &CommandContext,
+    namespace: &str,
+    args: &RunArgs,
+    effective_tty: bool,
+    tty_session: Option<&tty::TerminalSession>,
+    out: &mut W,
+    err: &mut E,
+) -> Result<u8, KctlError> {
+    let pod_name = args.name.trim();
+    let timeout_secs = args.pod_running_timeout_secs.unwrap_or(60);
+    kctl_cmd_stream::wait_for_container_running(
+        ctx,
+        namespace,
+        pod_name,
+        Some(pod_name),
+        false,
+        Duration::from_secs(timeout_secs),
+    )
+    .await?;
+    if effective_tty && !args.quiet {
+        drop(out.write_all(b"If you don't see a command prompt, try pressing enter.\n"));
+        drop(out.flush());
+    }
+    let attach_args = AttachArgs {
+        pod: pod_name.to_owned(),
+        namespace: Some(namespace.to_owned()),
+        container: Some(pod_name.to_owned()),
+        stdin: args.stdin,
+        stdout: true,
+        stderr: !effective_tty,
+        tty: effective_tty,
+        quiet: args.quiet,
+        pod_running_timeout_secs: args.pod_running_timeout_secs,
+    };
+    let resize = tty_session.map(tty::TerminalSession::spawn_resize_stream);
+    let stdin = StdinStream::new(args.stdin);
+    let stdout = BlockingWriter(out);
+    let stderr = BlockingWriter(err);
+    race_with_signal(
+        kctl_cmd_stream::run_attach_with_resize(ctx, &attach_args, stdin, stdout, stderr, resize),
+        effective_tty,
+    )
+    .await
+}
+
+async fn delete_run_pod_best_effort<W: Write, E: Write>(
+    ctx: &CommandContext,
+    namespace: &str,
+    pod_name: &str,
+    quiet: bool,
+    out: &mut W,
+    err: &mut E,
+) {
+    let delete_args = DeleteArgs {
+        resources: vec!["pod".to_owned()],
+        names: vec![pod_name.to_owned()],
+        namespace: Some(namespace.to_owned()),
+        wait: false,
+        ..DeleteArgs::default()
+    };
+    let mut sink = io::sink();
+    match kctl_cmd_core::run_delete(ctx, &delete_args, &mut sink).await {
+        Ok(()) => {
+            if !quiet {
+                drop(writeln!(out, "pod \"{pod_name}\" deleted"));
+                drop(out.flush());
+            }
+        }
+        Err(error) => {
+            drop(writeln!(
+                err,
+                "warning: failed to delete pod \"{pod_name}\": {error}"
+            ));
+        }
+    }
 }
 
 fn run_top<W: Write>(flags: &GlobalFlags, args: &TopArgs, out: &mut W) -> Result<(), KctlError> {
@@ -616,9 +781,22 @@ fn run_port_forward<W: Write>(
     let runtime = build_runtime()?;
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        let _mappings = kctl_cmd_stream::run_port_forward(&ctx, args, out, None).await?;
-        ensure_clean_warnings(&ctx)?;
-        Ok(())
+        match select2(
+            Box::pin(kctl_cmd_stream::run_port_forward(&ctx, args, out, None)),
+            tty::wait_for_terminate_signal(false),
+        )
+        .await
+        {
+            Select2::First(result) => {
+                let _mappings = result?;
+                ensure_clean_warnings(&ctx)?;
+                Ok(())
+            }
+            Select2::Second(_) => {
+                tty::restore_global();
+                Ok(())
+            }
+        }
     })
 }
 
@@ -632,18 +810,56 @@ fn run_cp<W: Write>(flags: &GlobalFlags, args: &CpArgs, out: &mut W) -> Result<(
     })
 }
 
-fn run_debug<W: Write>(
+fn run_debug<W: Write, E: Write>(
     flags: &GlobalFlags,
     args: &DebugArgs,
     out: &mut W,
+    err: &mut E,
 ) -> Result<(), KctlError> {
     let runtime = build_runtime()?;
-    runtime.block_on(async {
+    let exit_code = runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_stream::run_debug(&ctx, args, out).await?;
+        if !args.attach {
+            kctl_cmd_stream::run_debug(&ctx, args, out).await?;
+            ensure_clean_warnings(&ctx)?;
+            return Ok::<u8, KctlError>(0);
+        }
+        let tty_session = tty::TerminalSession::enter(args.tty, err);
+        let effective_tty = tty_session.is_some();
+        let effective_args = if effective_tty == args.tty {
+            Cow::Borrowed(args)
+        } else {
+            let mut adjusted = args.clone();
+            adjusted.tty = effective_tty;
+            Cow::Owned(adjusted)
+        };
+        let resize = tty_session
+            .as_ref()
+            .map(tty::TerminalSession::spawn_resize_stream);
+        let stdin = StdinStream::new(effective_args.stdin || effective_args.attach);
+        let shared_out = RefCell::new(out);
+        let stdout = SharedWriter(&shared_out);
+        let mut status_out = SharedWriter(&shared_out);
+        let stderr = BlockingWriter(err);
+        let result = Box::pin(race_with_signal(
+            kctl_cmd_stream::run_debug_with_attach(
+                &ctx,
+                effective_args.as_ref(),
+                stdin,
+                stdout,
+                stderr,
+                &mut status_out,
+                resize,
+            ),
+            effective_tty,
+        ))
+        .await;
+        drop(tty_session);
+        let code = result?;
         ensure_clean_warnings(&ctx)?;
-        Ok(())
-    })
+        Ok(code)
+    })?;
+    exit_code_result(exit_code)
 }
 
 fn run_proxy<W: Write>(
@@ -654,9 +870,22 @@ fn run_proxy<W: Write>(
     let runtime = build_runtime()?;
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        let _addr = kctl_cmd_stream::run_proxy(&ctx, args, out, None).await?;
-        ensure_clean_warnings(&ctx)?;
-        Ok(())
+        match select2(
+            Box::pin(kctl_cmd_stream::run_proxy(&ctx, args, out, None)),
+            tty::wait_for_terminate_signal(false),
+        )
+        .await
+        {
+            Select2::First(result) => {
+                let _addr = result?;
+                ensure_clean_warnings(&ctx)?;
+                Ok(())
+            }
+            Select2::Second(_) => {
+                tty::restore_global();
+                Ok(())
+            }
+        }
     })
 }
 
@@ -669,18 +898,40 @@ fn run_exec<W: Write, E: Write>(
     let runtime = build_runtime()?;
     let exit_code = runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        let stdin = StdinStream::new();
+        let tty_session = tty::TerminalSession::enter(args.tty, err);
+        let effective_tty = tty_session.is_some();
+        let effective_args = if effective_tty == args.tty {
+            Cow::Borrowed(args)
+        } else {
+            let mut adjusted = args.clone();
+            adjusted.tty = effective_tty;
+            adjusted.stderr = !effective_tty;
+            Cow::Owned(adjusted)
+        };
+        let resize = tty_session
+            .as_ref()
+            .map(tty::TerminalSession::spawn_resize_stream);
+        let stdin = StdinStream::new(effective_args.stdin);
         let stdout = BlockingWriter(out);
         let stderr = BlockingWriter(err);
-        let code = kctl_cmd_stream::run_exec(&ctx, args, stdin, stdout, stderr).await?;
+        let result = race_with_signal(
+            kctl_cmd_stream::run_exec_with_resize(
+                &ctx,
+                effective_args.as_ref(),
+                stdin,
+                stdout,
+                stderr,
+                resize,
+            ),
+            effective_tty,
+        )
+        .await;
+        drop(tty_session);
+        let code = result?;
         ensure_clean_warnings(&ctx)?;
         Ok::<u8, KctlError>(code)
     })?;
-    if exit_code == 0 {
-        Ok(())
-    } else {
-        Err(err_silent(exit_code))
-    }
+    exit_code_result(exit_code)
 }
 
 fn run_attach<W: Write, E: Write>(
@@ -692,17 +943,76 @@ fn run_attach<W: Write, E: Write>(
     let runtime = build_runtime()?;
     let exit_code = runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        let stdin = StdinStream::new();
+        let tty_session = tty::TerminalSession::enter(args.tty, err);
+        let effective_tty = tty_session.is_some();
+        let effective_args = if effective_tty == args.tty {
+            Cow::Borrowed(args)
+        } else {
+            let mut adjusted = args.clone();
+            adjusted.tty = effective_tty;
+            adjusted.stderr = !effective_tty;
+            Cow::Owned(adjusted)
+        };
+        let resize = tty_session
+            .as_ref()
+            .map(tty::TerminalSession::spawn_resize_stream);
+        let stdin = StdinStream::new(effective_args.stdin);
         let stdout = BlockingWriter(out);
         let stderr = BlockingWriter(err);
-        let code = kctl_cmd_stream::run_attach(&ctx, args, stdin, stdout, stderr).await?;
+        let result = race_with_signal(
+            kctl_cmd_stream::run_attach_with_resize(
+                &ctx,
+                effective_args.as_ref(),
+                stdin,
+                stdout,
+                stderr,
+                resize,
+            ),
+            effective_tty,
+        )
+        .await;
+        drop(tty_session);
+        let code = result?;
         ensure_clean_warnings(&ctx)?;
         Ok::<u8, KctlError>(code)
     })?;
-    if exit_code == 0 {
-        Ok(())
-    } else {
-        Err(err_silent(exit_code))
+    exit_code_result(exit_code)
+}
+
+struct SharedWriter<'a, W>(&'a RefCell<&'a mut W>);
+
+impl<W: io::Write> SharedWriter<'_, W> {
+    fn with_writer<R>(&self, f: impl FnOnce(&mut W) -> io::Result<R>) -> io::Result<R> {
+        let mut guard = self.0.try_borrow_mut().map_err(io::Error::other)?;
+        f(&mut guard)
+    }
+}
+
+impl<W: io::Write> io::Write for SharedWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.with_writer(|writer| writer.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.with_writer(io::Write::flush)
+    }
+}
+
+impl<W: io::Write> AsyncWrite for SharedWriter<'_, W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(self.with_writer(|writer| writer.write(buf)))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.with_writer(io::Write::flush))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.with_writer(io::Write::flush))
     }
 }
 
@@ -729,7 +1039,12 @@ impl<W: io::Write + Unpin> AsyncWrite for BlockingWriter<W> {
     }
 }
 
-struct StdinStream {
+enum StdinStream {
+    Empty,
+    Live(LiveStdinStream),
+}
+
+struct LiveStdinStream {
     receiver: std::sync::mpsc::Receiver<Vec<u8>>,
     pending: Option<(Vec<u8>, usize)>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -737,7 +1052,16 @@ struct StdinStream {
 }
 
 impl StdinStream {
-    fn new() -> Self {
+    fn new(enabled: bool) -> Self {
+        if !enabled {
+            return Self::Empty;
+        }
+        Self::Live(LiveStdinStream::spawn())
+    }
+}
+
+impl LiveStdinStream {
+    fn spawn() -> Self {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let thread_waker = Arc::clone(&waker);
@@ -783,7 +1107,9 @@ impl AsyncRead for StdinStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
+        let Self::Live(this) = self.get_mut() else {
+            return Poll::Ready(Ok(()));
+        };
         if let Some((chunk, offset)) = this.pending.take() {
             let remaining = chunk.get(offset..).unwrap_or(&[]);
             let take = remaining.len().min(buf.remaining());

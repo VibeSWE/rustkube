@@ -415,7 +415,8 @@ async fn upgrade_spdy_connection(
 /// Opens a SPDY/3.1 exec/attach connection and its named sub-streams.
 ///
 /// Opens `error` (stream 1) unconditionally, plus `stdin` (3), `stdout` (5),
-/// `stderr` (7), and `resize` (9) when requested.
+/// `stderr` (7, skipped when `tty` is `true` because stderr merges into the
+/// PTY), and `resize` (9) when requested.
 ///
 /// # Errors
 /// Returns a command error when the SPDY upgrade or initial stream setup fails.
@@ -444,7 +445,7 @@ pub async fn open_spdy_exec_stream(
             false,
         );
     }
-    if stderr {
+    if stderr && !tty {
         stream.add_stream(
             EXEC_STDERR_STREAM_ID,
             "stderr",

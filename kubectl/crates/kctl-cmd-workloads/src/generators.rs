@@ -190,6 +190,7 @@ pub struct ExposeArgs {
 }
 
 /// Arguments for `run`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default)]
 pub struct RunArgs {
     /// Pod name.
@@ -216,6 +217,23 @@ pub struct RunArgs {
     pub output: Option<String>,
     /// Also create a Service exposing the pod (`--expose`).
     pub expose: bool,
+    /// Keep stdin open on the container, even if nothing is attached (`-i` / `--stdin`).
+    pub stdin: bool,
+    /// Allocate a pseudo-TTY for the container (`-t` / `--tty`).
+    pub tty: bool,
+    /// Attach to the created pod once running (`--attach`).
+    ///
+    /// `Some(true)` forces attach, `Some(false)` disables attach, and `None`
+    /// defers to `stdin` when the caller resolves effective attach.
+    pub attach: Option<bool>,
+    /// Delete the pod after it exits (`--rm`).
+    pub rm: bool,
+    /// Leave stdin open after the first attach completes (`--leave-stdin-open`).
+    pub leave_stdin_open: bool,
+    /// Suppress non-essential prompt messages (`-q` / `--quiet`).
+    pub quiet: bool,
+    /// Optional timeout in seconds to wait for the pod to be running (`--pod-running-timeout`).
+    pub pod_running_timeout_secs: Option<u64>,
 }
 
 fn pod_spec_path(kind: &str) -> Option<Vec<&'static str>> {
@@ -2713,6 +2731,15 @@ pub async fn run_run(
     }
     if !env_items.is_empty() {
         container_pairs.push(("env".to_owned(), J::arr(env_items)));
+    }
+    if args.stdin {
+        container_pairs.push(("stdin".to_owned(), J::Bool(true)));
+        if !args.leave_stdin_open {
+            container_pairs.push(("stdinOnce".to_owned(), J::Bool(true)));
+        }
+    }
+    if args.tty {
+        container_pairs.push(("tty".to_owned(), J::Bool(true)));
     }
     if !args.command_args.is_empty() {
         container_pairs.push((

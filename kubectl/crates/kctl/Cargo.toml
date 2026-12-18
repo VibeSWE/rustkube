@@ -15,7 +15,13 @@ kctl-discovery.workspace = true
 kctl-dyndoc.workspace = true
 kctl-kubeconfig.workspace = true
 kctl-kustomize.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "signal", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+crossterm = { version = "0.28", default-features = false, features = ["windows"] }
 
 [dev-dependencies]
 bytes.workspace = true

@@ -2539,3 +2539,399 @@ fn offline_local_patch_label_and_set_dispatch_without_kubeconfig() {
     assert!(output.status.success(), "{}", stderr_of(&output));
     assert!(stdout_of(&output).contains("app: web"));
 }
+
+#[cfg(unix)]
+async fn read_ws_client_frame<R>(io: &mut R) -> std::io::Result<Option<(u8, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut header = [0u8; 2];
+    match tokio::io::AsyncReadExt::read_exact(io, &mut header).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let opcode = header[0] & 0x0f;
+    let masked = (header[1] & 0x80) != 0;
+    let short_len = header[1] & 0x7f;
+    let payload_len = if short_len < 126 {
+        usize::from(short_len)
+    } else if short_len == 126 {
+        let mut ext = [0u8; 2];
+        tokio::io::AsyncReadExt::read_exact(io, &mut ext).await?;
+        usize::from(u16::from_be_bytes(ext))
+    } else {
+        let mut ext = [0u8; 8];
+        tokio::io::AsyncReadExt::read_exact(io, &mut ext).await?;
+        usize::try_from(u64::from_be_bytes(ext)).unwrap_or(0)
+    };
+    let mask = if masked {
+        let mut key = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(io, &mut key).await?;
+        Some(key)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len];
+    tokio::io::AsyncReadExt::read_exact(io, &mut payload).await?;
+    if let Some(key) = mask {
+        for (idx, byte) in payload.iter_mut().enumerate() {
+            *byte ^= key[idx % 4];
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
+
+#[derive(Default)]
+struct ExecProbeState {
+    queries: Vec<String>,
+    #[cfg(unix)]
+    resizes: Vec<String>,
+    #[cfg(unix)]
+    stdin_bytes: Vec<u8>,
+}
+
+fn start_exec_probe_server(interactive: bool) -> (String, Arc<Mutex<ExecProbeState>>) {
+    let state = Arc::new(Mutex::new(ExecProbeState::default()));
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(1);
+    let server_state = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("probe runtime");
+        runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind probe server");
+            let addr = listener.local_addr().expect("probe addr");
+            sender
+                .send(format!("http://{addr}"))
+                .expect("send probe url");
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let conn_state = Arc::clone(&server_state);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = service_fn(move |mut req: Request<Incoming>| {
+                        let req_state = Arc::clone(&conn_state);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let query = req.uri().query().unwrap_or_default().to_owned();
+                            let is_upgrade = req
+                                .headers()
+                                .get("upgrade")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                            if !is_upgrade || !path.ends_with("/exec") {
+                                let (parts, body) = req.into_parts();
+                                let method = parts.method.as_str().to_owned();
+                                let body_bytes = body
+                                    .collect()
+                                    .await
+                                    .map(http_body_util::Collected::to_bytes)
+                                    .unwrap_or_default();
+                                let empty_store: Store = Arc::new(Mutex::new(BTreeMap::new()));
+                                return Ok::<_, Infallible>(handle_method(
+                                    &method,
+                                    &path,
+                                    &body_bytes,
+                                    &empty_store,
+                                ));
+                            }
+                            req_state.lock().expect("state lock").queries.push(query);
+                            let key = req
+                                .headers()
+                                .get("sec-websocket-key")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned();
+                            let offered = req
+                                .headers()
+                                .get("sec-websocket-protocol")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned();
+                            let selected = if offered.contains("v5.channel.k8s.io") {
+                                "v5.channel.k8s.io"
+                            } else if offered.contains("v4.channel.k8s.io") {
+                                "v4.channel.k8s.io"
+                            } else {
+                                "channel.k8s.io"
+                            };
+                            let accept = compute_ws_accept(&key);
+                            let on_upgrade = hyper::upgrade::on(&mut req);
+                            #[cfg(unix)]
+                            let ws_state = Arc::clone(&req_state);
+                            tokio::spawn(async move {
+                                let Ok(upgraded) = on_upgrade.await else {
+                                    return;
+                                };
+                                let mut io = TokioIo::new(upgraded);
+                                if !interactive {
+                                    let _sent = send_ws_channel(&mut io, 1, b"ok\n").await;
+                                    let _sent = send_ws_channel(
+                                        &mut io,
+                                        3,
+                                        br#"{"metadata":{},"status":"Success"}"#,
+                                    )
+                                    .await;
+                                    let _closed = send_ws_frame(&mut io, 8, &[]).await;
+                                    return;
+                                }
+                                #[cfg(unix)]
+                                drive_interactive_probe(&mut io, &ws_state).await;
+                            });
+                            let mut response = Response::new(Full::new(Bytes::new()));
+                            *response.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;
+                            let headers = response.headers_mut();
+                            headers.insert(
+                                http::header::CONNECTION,
+                                http::HeaderValue::from_static("Upgrade"),
+                            );
+                            headers.insert(
+                                http::header::UPGRADE,
+                                http::HeaderValue::from_static("websocket"),
+                            );
+                            headers.insert(
+                                http::header::HeaderName::from_static("sec-websocket-accept"),
+                                http::HeaderValue::from_str(&accept).expect("accept"),
+                            );
+                            headers.insert(
+                                http::header::HeaderName::from_static("sec-websocket-protocol"),
+                                http::HeaderValue::from_static(selected),
+                            );
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let _serve = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(io, service)
+                        .await;
+                });
+            }
+        });
+    });
+    let base_url = receiver.recv().expect("probe base url");
+    (base_url, state)
+}
+
+#[cfg(unix)]
+async fn drive_interactive_probe<IO>(io: &mut IO, state: &Arc<Mutex<ExecProbeState>>)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut saw_initial = false;
+    let mut saw_ctrl_c = false;
+    while let Ok(Some((opcode, payload))) = read_ws_client_frame(io).await {
+        match opcode {
+            8 => break,
+            9 => {
+                let _pong = send_ws_frame(io, 10, &payload).await;
+            }
+            2 => {
+                let Some((&channel, body)) = payload.split_first() else {
+                    continue;
+                };
+                if channel == 4 {
+                    let text = String::from_utf8_lossy(body).into_owned();
+                    state.lock().expect("state lock").resizes.push(text.clone());
+                    if !saw_initial && text == r#"{"Width":100,"Height":35}"# {
+                        saw_initial = true;
+                        let _sent = send_ws_channel(io, 1, b"STEP1").await;
+                    } else if saw_ctrl_c && text == r#"{"Width":120,"Height":40}"# {
+                        let _sent =
+                            send_ws_channel(io, 3, br#"{"metadata":{},"status":"Success"}"#).await;
+                        let _closed = send_ws_frame(io, 8, &[]).await;
+                        break;
+                    }
+                } else if channel == 0 {
+                    state
+                        .lock()
+                        .expect("state lock")
+                        .stdin_bytes
+                        .extend_from_slice(body);
+                    if saw_initial && !saw_ctrl_c && body.contains(&0x03) {
+                        saw_ctrl_c = true;
+                        let _sent = send_ws_channel(io, 1, b"STEP2").await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn cli_exec_non_tty_piped_stdin_downgrades_tty() {
+    let (base_url, state) = start_exec_probe_server(false);
+    let temp = TempDir::new("exec-non-tty");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let output = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "exec",
+            "-it",
+            "pod/p",
+            "--",
+            "echo",
+            "hi",
+        ],
+        temp.path(),
+        Some(""),
+    );
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("Unable to use a TTY - input is not a terminal or the right kind of file"),
+        "expected TTY downgrade warning in stderr, got: {stderr:?}"
+    );
+    let guard = state.lock().expect("state lock");
+    let query = guard.queries.first().expect("recorded exec query");
+    assert!(
+        query.contains("stderr=true"),
+        "expected stderr=true in query, got: {query:?}"
+    );
+    assert!(
+        !query.contains("tty=true"),
+        "expected tty disabled in query (build_request omits tty when false), got: {query:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_exec_pty_raw_mode_resize_ctrl_c_and_restore() {
+    if Command::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        return;
+    }
+
+    let (base_url, state) = start_exec_probe_server(true);
+    let temp = TempDir::new("exec-pty");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let script = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+kctl, kc = sys.argv[1], sys.argv[2]
+master, slave = pty.openpty()
+try:
+    attrs = termios.tcgetattr(slave)
+    attrs[3] |= termios.ECHO | termios.ICANON
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 100, 0, 0))
+    proc = subprocess.Popen(
+        [kctl, "--kubeconfig", kc, "exec", "-it", "pod/p", "--", "/bin/sh"],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        start_new_session=True,
+    )
+
+    buf = b""
+    def wait_for(marker, timeout=10.0):
+        global buf
+        deadline = time.monotonic() + timeout
+        while marker not in buf:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise RuntimeError(f"timed out waiting for {marker!r}; buf={buf!r}; poll={proc.poll()}")
+            r, _, _ = select.select([master], [], [], min(rem, 0.05))
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+            elif proc.poll() is not None:
+                raise RuntimeError(f"kctl exited early waiting for {marker!r}; rc={proc.poll()}; buf={buf!r}")
+
+    wait_for(b"STEP1")
+    os.write(master, b"\x03")
+    wait_for(b"STEP2")
+    if proc.poll() is not None:
+        raise RuntimeError(f"kctl exited after Ctrl-C: {proc.poll()}")
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    os.kill(proc.pid, signal.SIGWINCH)
+
+    deadline = time.monotonic() + 10.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                buf += os.read(master, 4096)
+            except OSError:
+                break
+    rc = proc.wait(timeout=2.0)
+    after = termios.tcgetattr(slave)
+    echo_on = bool(after[3] & termios.ECHO)
+    icanon_on = bool(after[3] & termios.ICANON)
+    if rc != 0 or not echo_on or not icanon_on:
+        raise RuntimeError(f"rc={rc} echo={echo_on} icanon={icanon_on} buf={buf!r}")
+    print("OK")
+finally:
+    os.close(master)
+    os.close(slave)
+"#;
+
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_kctl"))
+        .arg(&kubeconfig_arg)
+        .output()
+        .expect("run python3 pty harness");
+    assert!(
+        output.status.success(),
+        "pty harness failed: stdout={:?} stderr={:?}",
+        stdout_of(&output),
+        stderr_of(&output)
+    );
+    assert!(stdout_of(&output).contains("OK"));
+
+    let guard = state.lock().expect("state lock");
+    let query = guard.queries.first().expect("recorded exec query");
+    assert!(
+        query.contains("tty=true"),
+        "expected tty=true in query, got: {query:?}"
+    );
+    assert!(
+        query.contains("stderr=false"),
+        "expected stderr=false in query, got: {query:?}"
+    );
+    assert!(
+        guard
+            .resizes
+            .iter()
+            .any(|r| r == r#"{"Width":100,"Height":35}"#),
+        "missing initial resize event: {:?}",
+        guard.resizes
+    );
+    assert!(
+        guard.stdin_bytes.contains(&0x03),
+        "missing literal 0x03 on stdin channel: {:?}",
+        guard.stdin_bytes
+    );
+    assert!(
+        guard
+            .resizes
+            .iter()
+            .any(|r| r == r#"{"Width":120,"Height":40}"#),
+        "missing updated resize event: {:?}",
+        guard.resizes
+    );
+}

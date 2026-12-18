@@ -2,15 +2,22 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use http::Method;
 use kctl_client::{CreateOptions, DeleteOptions, Gvr, percent_encode_path_segment};
 use kctl_cmd_core::{CmdError, CommandContext};
 use kctl_dyndoc::{DocBuilder, DynDoc, DynNode, NodeId, ParseLimits, parse_json};
+use kctl_stream::ResizeEvent;
 use kctl_wire::MIME_JSON;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc::Receiver;
 
+use crate::exec::{AttachArgs, run_attach_with_resize, wait_for_container_running};
 use crate::util::{cmd_error, get_json, push_json_string, write_text};
 use crate::ws_transport::{RawHttpRequest, collect_body_limited, send_raw_http};
+
+const DEFAULT_DEBUG_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MAX_DEBUG_ERROR_BODY: usize = 64 * 1024;
 const DEFAULT_DEBUG_IMAGE: &str = "busybox:latest";
@@ -155,6 +162,19 @@ impl Default for DebugArgs {
     }
 }
 
+/// Target container produced by `kctl debug` for optional interactive attachment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DebugTarget {
+    /// Namespace of the pod containing the debug container.
+    pub namespace: String,
+    /// Name of the pod containing the debug container.
+    pub pod_name: String,
+    /// Name of the debug container.
+    pub container_name: String,
+    /// Whether the target is an ephemeral container on an existing pod.
+    pub is_ephemeral: bool,
+}
+
 #[derive(Clone, Copy)]
 struct DebugProfileSpec<'a> {
     profile: DebugProfile,
@@ -170,6 +190,72 @@ pub async fn run_debug(
     args: &DebugArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    let _target = create_debug_target(ctx, args, out).await?;
+    Ok(())
+}
+
+/// Executes `kctl debug` and optionally attaches to the created debug container.
+///
+/// Returns the attached container exit code when `args.attach` is `true`, or
+/// `0` when attachment is not requested.
+///
+/// # Errors
+/// Returns a command error for argument, API, wait, attach, or output I/O failures.
+pub async fn run_debug_with_attach<R, W, E, Out>(
+    ctx: &CommandContext,
+    args: &DebugArgs,
+    stdin: R,
+    stdout: W,
+    stderr: E,
+    out: &mut Out,
+    resize: Option<Receiver<ResizeEvent>>,
+) -> Result<u8, CmdError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+    Out: std::io::Write,
+{
+    let target = create_debug_target(ctx, args, out).await?;
+    if !args.attach {
+        return Ok(0);
+    }
+    wait_for_container_running(
+        ctx,
+        &target.namespace,
+        &target.pod_name,
+        Some(&target.container_name),
+        target.is_ephemeral,
+        DEFAULT_DEBUG_WAIT_TIMEOUT,
+    )
+    .await?;
+    if args.tty && !args.quiet {
+        write_text(
+            out,
+            "If you don't see a command prompt, try pressing enter.\n",
+        )?;
+        out.flush()
+            .map_err(|error| cmd_error(format!("failed to flush output: {error}")))?;
+    }
+    let attach_args = AttachArgs {
+        pod: target.pod_name,
+        namespace: Some(target.namespace),
+        container: Some(target.container_name),
+        stdin: args.stdin || args.attach,
+        stdout: true,
+        stderr: !args.tty,
+        tty: args.tty,
+        quiet: args.quiet,
+        pod_running_timeout_secs: None,
+    };
+    run_attach_with_resize(ctx, &attach_args, stdin, stdout, stderr, resize).await
+}
+
+async fn create_debug_target(
+    ctx: &CommandContext,
+    args: &DebugArgs,
+    out: &mut impl std::io::Write,
+) -> Result<DebugTarget, CmdError> {
     let client = ctx.require_client()?;
     let profile = match args.profile.as_deref() {
         Some(raw) => DebugProfile::parse(raw)?,
@@ -273,7 +359,7 @@ async fn debug_pod_ephemeral(
     pod: &str,
     spec: &DebugProfileSpec<'_>,
     out: &mut impl std::io::Write,
-) -> Result<(), CmdError> {
+) -> Result<DebugTarget, CmdError> {
     let namespace = ctx.effective_namespace(args.namespace.as_deref());
     let container_name = debug_container_name(args);
     let image = debug_image(args);
@@ -353,7 +439,12 @@ async fn debug_pod_ephemeral(
         );
         write_text(out, &line)?;
     }
-    Ok(())
+    Ok(DebugTarget {
+        namespace,
+        pod_name: pod.to_owned(),
+        container_name: container_name.to_owned(),
+        is_ephemeral: true,
+    })
 }
 
 async fn debug_pod_copy(
@@ -364,7 +455,7 @@ async fn debug_pod_copy(
     copy_to: &str,
     spec: &DebugProfileSpec<'_>,
     out: &mut impl std::io::Write,
-) -> Result<(), CmdError> {
+) -> Result<DebugTarget, CmdError> {
     let source = get_json(client, &Gvr::core("pods"), namespace, pod).await?;
     debug_pod_copy_from_source(client, args, namespace, pod, &source, copy_to, spec, out).await
 }
@@ -379,7 +470,7 @@ async fn debug_pod_copy_from_source(
     copy_to: &str,
     spec: &DebugProfileSpec<'_>,
     out: &mut impl std::io::Write,
-) -> Result<(), CmdError> {
+) -> Result<DebugTarget, CmdError> {
     let set_images = parse_set_images(&args.set_image)?;
     let requested_image = args
         .image
@@ -452,7 +543,26 @@ async fn debug_pod_copy_from_source(
         let line = format!("Created debugging pod {namespace}/{copy_to} from pod/{pod}\n");
         write_text(out, &line)?;
     }
-    Ok(())
+    let target_container = if explicit_container || debug_container.is_some() {
+        container_name.to_owned()
+    } else {
+        first_pod_container_name(&copied)
+            .unwrap_or(container_name)
+            .to_owned()
+    };
+    Ok(DebugTarget {
+        namespace: namespace.to_owned(),
+        pod_name: copy_to.to_owned(),
+        container_name: target_container,
+        is_ephemeral: false,
+    })
+}
+
+fn first_pod_container_name(doc: &DynDoc) -> Option<&str> {
+    let spec = doc.get_field(doc.root(), "spec")?;
+    let containers = doc.get_field(spec, "containers")?;
+    let &first = doc.array(containers)?.first()?;
+    container_name(doc, first).filter(|value| !value.is_empty())
 }
 
 fn debug_container_name(args: &DebugArgs) -> &str {
@@ -685,7 +795,7 @@ async fn debug_node(
     node: &str,
     spec: &DebugProfileSpec<'_>,
     out: &mut impl std::io::Write,
-) -> Result<(), CmdError> {
+) -> Result<DebugTarget, CmdError> {
     let namespace = ctx.effective_namespace(args.namespace.as_deref());
     let container_name = debug_container_name(args);
     let image = debug_image(args);
@@ -718,7 +828,12 @@ async fn debug_node(
         let line = format!("Created debugging pod {namespace}/{pod_name} on node {node}\n");
         write_text(out, &line)?;
     }
-    Ok(())
+    Ok(DebugTarget {
+        namespace,
+        pod_name,
+        container_name: container_name.to_owned(),
+        is_ephemeral: false,
+    })
 }
 
 fn node_debug_pod_name(node: &str) -> String {

@@ -3974,6 +3974,56 @@ fn parse_expose(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
     })
 }
 
+fn try_parse_run_interactive_flag(
+    rest: &[&str],
+    idx: &mut usize,
+    arg: &str,
+    args: &mut RunArgs,
+) -> Result<bool, KctlError> {
+    if let Some(cluster) = short_bool_cluster(arg) {
+        for ch in cluster.chars() {
+            match ch {
+                'i' => args.stdin = true,
+                't' => args.tty = true,
+                'q' => args.quiet = true,
+                _ => {}
+            }
+        }
+        *idx += 1;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--stdin").or_else(|| match_short_bool(arg, "-i")) {
+        args.stdin = take_bool(idx, inline, "--stdin")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
+        args.tty = take_bool(idx, inline, "--tty")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--attach") {
+        args.attach = Some(take_bool(idx, inline, "--attach")?);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--rm") {
+        args.rm = take_bool(idx, inline, "--rm")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--leave-stdin-open") {
+        args.leave_stdin_open = take_bool(idx, inline, "--leave-stdin-open")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--quiet").or_else(|| match_short_bool(arg, "-q")) {
+        args.quiet = take_bool(idx, inline, "--quiet")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--pod-running-timeout") {
+        let value = take_value(rest, idx, inline, "--pod-running-timeout")?;
+        args.pod_running_timeout_secs = parse_request_timeout(value)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_run(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = RunArgs {
@@ -3990,12 +4040,7 @@ fn parse_run(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             }
             break;
         }
-        if let Some(inline) = match_long(arg, "--stdin").or_else(|| match_short_bool(arg, "-i")) {
-            let _ = take_bool(&mut idx, inline, "--stdin")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--tty").or_else(|| match_short_bool(arg, "-t")) {
-            let _ = take_bool(&mut idx, inline, "--tty")?;
+        if try_parse_run_interactive_flag(rest, &mut idx, arg, &mut args)? {
             continue;
         }
         if let Some(inline) = match_long(arg, "--image") {
@@ -6064,5 +6109,59 @@ mod tests {
             error.to_string(),
             "unknown command \"list\" for \"kubectl\"\n\nDid you mean this?\n\tget"
         );
+    }
+
+    #[test]
+    fn parses_run_interactive_flags() {
+        let invocation = parse_invocation(&[
+            "run",
+            "demo",
+            "--image=busybox",
+            "-it",
+            "--rm",
+            "--attach",
+            "--leave-stdin-open",
+            "-q",
+            "--pod-running-timeout=30s",
+            "--",
+            "sh",
+        ]);
+        let InvocationKind::Run { flags, args } = invocation.kind() else {
+            panic!("expected run");
+        };
+        assert!(flags.stdin_unavailable_reason.is_none());
+        assert_eq!(args.name, "demo");
+        assert_eq!(args.image, "busybox");
+        assert!(args.stdin);
+        assert!(args.tty);
+        assert!(args.rm);
+        assert_eq!(args.attach, Some(true));
+        assert!(args.leave_stdin_open);
+        assert!(args.quiet);
+        assert_eq!(args.pod_running_timeout_secs, Some(30));
+        assert_eq!(args.command_args, vec!["sh"]);
+    }
+
+    #[test]
+    fn parses_run_explicit_false_interactive_flags() {
+        let invocation = parse_invocation(&[
+            "run",
+            "demo",
+            "--image=busybox",
+            "-i",
+            "--attach=false",
+            "--rm=false",
+            "--leave-stdin-open=false",
+        ]);
+        let InvocationKind::Run { args, .. } = invocation.kind() else {
+            panic!("expected run");
+        };
+        assert!(args.stdin);
+        assert!(!args.tty);
+        assert_eq!(args.attach, Some(false));
+        assert!(!args.rm);
+        assert!(!args.leave_stdin_open);
+        assert!(!args.quiet);
+        assert_eq!(args.pod_running_timeout_secs, None);
     }
 }

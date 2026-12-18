@@ -20,10 +20,12 @@ mod util;
 pub mod ws_transport;
 
 pub use cp::{CpArgs, CpSpec, run_cp};
-pub use debug::{DebugArgs, DebugProfile, run_debug};
+pub use debug::{DebugArgs, DebugProfile, DebugTarget, run_debug, run_debug_with_attach};
 pub use exec::{
     AttachArgs, ExecArgs, run_attach, run_attach_with_resize, run_exec, run_exec_with_resize,
+    wait_for_container_running,
 };
+pub use kctl_stream::ResizeEvent;
 pub use logs::LogsArgs;
 pub use port_forward::{PortForwardArgs, PortMapping, parse_port_mapping, run_port_forward};
 pub use proxy::{ProxyArgs, run_proxy};
