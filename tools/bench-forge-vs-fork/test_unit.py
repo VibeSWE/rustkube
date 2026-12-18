@@ -32,7 +32,7 @@ SAMPLE = {
     "build_jobs": 4,
     "builds": {
         "upstream": {"source": "upstream", "version": "v0.2.3", "unwind_tables": "1", "wall_s": 148.8, "peak_rss_mib": 3711.0},
-        "fork": {"source": "fork", "version": "v0.2.3-rk1", "unwind_tables": "0", "wall_s": 139.2, "peak_rss_mib": 3883.0},
+        "fork": {"source": "fork", "version": "v0.2.3-rk2", "unwind_tables": "0", "wall_s": 139.2, "peak_rss_mib": 3883.0},
     },
     "size": {
         "upstream": {"raw_mib": 40.47, "xz_mib": 12.35, "sections_bytes": {".text": 33637 * 1024, ".eh_frame": 5004 * 1024}},
@@ -70,7 +70,7 @@ class ReportTests(unittest.TestCase):
             report.write_report(SAMPLE, html_out, md_out)
             h = html_out.read_text(encoding="utf-8")
             m = md_out.read_text(encoding="utf-8")
-            self.assertIn("Forge Upstream (v0.2.3) vs Fork (v0.2.3-rk1)", h)
+            self.assertIn("Forge Upstream (v0.2.3) vs Fork (v0.2.3-rk2)", h)
             self.assertIn("35.63 MiB", h)
             self.assertIn("data-theme=\"dark\"", h)
             self.assertIn("Per-Round API Results", h)

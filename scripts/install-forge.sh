@@ -5,7 +5,7 @@
 #   FORGE_HOME=/path scripts/install-forge.sh <version> <host> [fork|upstream]
 #
 # Source defaults to RUSTKUBE_FORGE_SOURCE, then FORGE_SOURCE, then "fork":
-#   fork     VibeSWE/forge v0.2.3-rk1 (built on ubuntu-22.04(-arm) for glibc <= 2.35, SHA-256 pinned)
+#   fork     VibeSWE/forge v0.2.3-rk2 (Stage 2 PGO on ubuntu-22.04(-arm), glibc <= 2.35; macOS v0.2.3-rk1)
 #   upstream 0xtlt/forge v0.2.3       (requires glibc >= 2.39 on Linux, SHA-256 + SSH signature)
 set -euo pipefail
 umask 077
@@ -16,16 +16,24 @@ source=${3:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
 case "$source" in
     fork)
         case "$version" in
-            v0.2.3|v0.2.3-rk1) version=v0.2.3-rk1 ;;
-            *) echo "install-forge.sh (fork) only knows the digests for v0.2.3-rk1" >&2; exit 2 ;;
+            v0.2.3|v0.2.3-rk2) version=v0.2.3-rk2 ;;
+            v0.2.3-rk1) version=v0.2.3-rk1 ;;
+            *) echo "install-forge.sh (fork) only knows the digests for v0.2.3-rk2 (and v0.2.3-rk1 on macOS)" >&2; exit 2 ;;
         esac
         repo=VibeSWE/forge
         verify_sig=0
-        # SHA-256 digests for VibeSWE/forge v0.2.3-rk1 (49afef94, rustkube-opt-v0.2.3).
+        # SHA-256 digests for VibeSWE/forge v0.2.3-rk2 (d0470118, Stage 2 PGO on Linux);
+        # macOS falls back to v0.2.3-rk1 (49afef94) until macos-15 runner pool completes rk2.
         case "$host" in
-            x86_64-unknown-linux-gnu)  digest=e42332a4a80504e4e88dd4698d09c23302f778e404bf2cdeae242122d51f2dc3 ;;
-            aarch64-unknown-linux-gnu) digest=832d39ca469a8ca2ad5f61f0399ea65a955a235de4936d03c74da10ba5f749a8 ;;
-            aarch64-apple-darwin)      digest=0ed36c91d6ac84b62573cf5eb12f83b8358171ba2047b005f91875b4622bf62d ;;
+            x86_64-unknown-linux-gnu)
+                version=v0.2.3-rk2
+                digest=110f626fbcf73d3e96c692c4d32b114046245f18567c1ba86eaf30b4ff668c37 ;;
+            aarch64-unknown-linux-gnu)
+                version=v0.2.3-rk2
+                digest=8dafd08747aed105ad5e7f710fd804aea627b45a6fe6d87b55ff3fcf675e194f ;;
+            aarch64-apple-darwin)
+                version=v0.2.3-rk1
+                digest=0ed36c91d6ac84b62573cf5eb12f83b8358171ba2047b005f91875b4622bf62d ;;
             *) echo "install-forge.sh (fork) has no pinned build for $host" >&2; exit 2 ;;
         esac
         ;;

@@ -1,5 +1,5 @@
 # Public manual benchmark: upstream Forge (0xtlt/forge v0.2.3) vs the RustKube
-# fork (VibeSWE/forge v0.2.3-rk1) across build time, peak RAM, binary size, ELF
+# fork (VibeSWE/forge v0.2.3-rk2) across build time, peak RAM, binary size, ELF
 # sections, snapshot import, API throughput, tail latency, and server HWM.
 name: Benchmark (Forge vs Fork)
 
@@ -51,11 +51,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   UPSTREAM_VERSION: v0.2.3
-  FORK_VERSION: v0.2.3-rk1
+  FORK_VERSION: v0.2.3-rk2
 
 jobs:
   benchmark:
-    name: Forge vs Fork (v0.2.3 vs v0.2.3-rk1, ${{ inputs.forge_policy || 'z' }})
+    name: Forge vs Fork (v0.2.3 vs v0.2.3-rk2, ${{ inputs.forge_policy || 'z' }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

@@ -12,7 +12,7 @@ Measures:
 Usage:
     python3 -B tools/bench-forge-vs-fork/bench.py \
         --upstream-home ~/.forge-upstream --upstream-version v0.2.3 \
-        --fork-home ~/.forge-fork --fork-version v0.2.3-rk1 \
+        --fork-home ~/.forge-fork --fork-version v0.2.3-rk2 \
         --out-dir bench-fork-out
 """
 from __future__ import annotations
@@ -452,7 +452,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--upstream-home", type=Path, required=True)
     p.add_argument("--upstream-version", default="v0.2.3")
     p.add_argument("--fork-home", type=Path, required=True)
-    p.add_argument("--fork-version", default="v0.2.3-rk1")
+    p.add_argument("--fork-version", default="v0.2.3-rk2")
     p.add_argument("--fork-unwind-tables", choices=("0", "1"), default="0")
     p.add_argument("--forge-policy", choices=("z", "mixed"), default="z")
     p.add_argument("--build-jobs", type=int, default=4)
