@@ -353,3 +353,78 @@ async fn volume_source_cache_retries_watch_after_transient_error_or_aborted_prob
     assert_eq!(server.count(FakeVerb::Watch, "configmaps"), 3);
     assert_eq!(cache.watch_count(), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn initial_fetch_refreshes_unwatched_mutable_configmap_after_coalesce_window() {
+    use crate::clock::{SharedClock, SystemClock};
+    use crate::fake::{FakeApiServer, FakeVerb};
+    use rk_api_meta::Status;
+    use rk_client_api::{ClientError, Identity};
+
+    let clock: SharedClock = Arc::new(SystemClock);
+    let server = FakeApiServer::new(clock);
+    let api = Arc::new(server.clone());
+    let ctx = RequestContext::new(Identity::node("n1").expect("id"));
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let cache = VolumeSourceCache::with_ttl(Duration::from_secs(60)).with_shutdown(stop_rx);
+
+    server.create(&test_cm("cm-1", "v1", false)).expect("cm-1");
+    server.inject_fault(
+        FakeVerb::Watch,
+        "configmaps",
+        ClientError::from_status(Status::failure(403, "Forbidden", "get only")),
+    );
+
+    let p1 = test_source_pod("u1", &["cm-1"], &[]);
+    let p2 = test_source_pod("u2", &["cm-1"], &[]);
+    let p3 = test_source_pod("u3", &["cm-1"], &[]);
+
+    let s1 = fetch_cached(&api, &ctx, &p1, &cache).await;
+    yield_tasks().await;
+    assert_eq!(server.count(FakeVerb::Get, "configmaps"), 1);
+
+    // Within 1s burst window, a new pod still coalesces with 0 extra GETs.
+    let _ = fetch_cached(&api, &ctx, &p2, &cache).await;
+    assert_eq!(server.count(FakeVerb::Get, "configmaps"), 1);
+
+    // Mutate cm-1 and advance 2s (well inside the 60s periodic TTL).
+    let mut updated = server.get::<v1::ConfigMap>("default", "cm-1").expect("get");
+    updated.data = Some(BTreeMap::from([("k".to_owned(), "v2".to_owned())]));
+    server.force_update(&updated).expect("update");
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    // Periodic refresh of an already-started pod (`prev = Some`) keeps 60s TTL (0 GETs).
+    let periodic = Box::pin(fetch_volume_sources_cached(
+        &api,
+        &ctx,
+        &p1,
+        Some(&s1),
+        SystemTime::now(),
+        false,
+        &cache,
+    ))
+    .await
+    .expect("periodic");
+    assert_eq!(server.count(FakeVerb::Get, "configmaps"), 1);
+    assert_eq!(
+        periodic
+            .config_maps
+            .get("cm-1")
+            .and_then(|o| o.as_ref())
+            .and_then(|d| d.data.get("k"))
+            .map(String::as_str),
+        Some("v1")
+    );
+
+    // Initial fetch of a newly started replacement pod (`prev = None`) re-fetches `v2`.
+    let s3 = fetch_cached(&api, &ctx, &p3, &cache).await;
+    assert_eq!(server.count(FakeVerb::Get, "configmaps"), 2);
+    assert_eq!(
+        s3.config_maps
+            .get("cm-1")
+            .and_then(|o| o.as_ref())
+            .and_then(|d| d.data.get("k"))
+            .map(String::as_str),
+        Some("v2")
+    );
+}
