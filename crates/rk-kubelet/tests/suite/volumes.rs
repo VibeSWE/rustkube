@@ -366,19 +366,15 @@ async fn invalid_sub_path_and_unsupported_volume_types_are_reported() {
     )];
     h.create_pod(&p);
 
-    let mut nfs = pod("nfs", vec![container("app")]);
-    nfs.spec.volumes = vec![vol(
+    let mut unsupported = pod("unsupported", vec![container("app")]);
+    unsupported.spec.volumes = vec![vol(
         "remote",
         v1::VolumeSource {
-            nfs: Some(Box::new(v1::NFSVolumeSource {
-                server: "nfs.local".to_owned(),
-                path: "/export".to_owned(),
-                ..v1::NFSVolumeSource::default()
-            })),
+            fc: Some(Box::default()),
             ..v1::VolumeSource::default()
         },
     )];
-    h.create_pod(&nfs);
+    h.create_pod(&unsupported);
 
     wait_until("subPath rejected", Duration::from_secs(10), || {
         h.pod("escape").is_some_and(|p| {
@@ -387,7 +383,7 @@ async fn invalid_sub_path_and_unsupported_volume_types_are_reported() {
     })
     .await;
     assert!(h.has_event("Failed", "invalid subPath \"../escape\""));
-    wait_until("nfs unsupported", Duration::from_secs(10), || {
+    wait_until("fc unsupported", Duration::from_secs(10), || {
         h.has_event("FailedMount", "not supported by the Phase-1 kubelet")
     })
     .await;
@@ -890,13 +886,32 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
         }
     );
     let mut nfs = v1::PersistentVolume::default();
+    nfs.spec.mount_options = vec!["vers=3".to_owned()];
     nfs.spec.persistent_volume_source.nfs = Some(Box::new(v1::NFSVolumeSource {
         server: "10.0.0.1".to_owned(),
         path: "/export".to_owned(),
-        ..v1::NFSVolumeSource::default()
+        read_only: false,
     }));
-    assert!(matches!(
+    assert_eq!(
         claim_source("nfs-pv", &nfs),
+        ClaimSource::Nfs(Box::new(rk_kubelet::volumes::NfsVolume {
+            pv_name: "nfs-pv".to_owned(),
+            server: "10.0.0.1".to_owned(),
+            path: "/export".to_owned(),
+            read_only: false,
+            mount_options: vec!["vers=3".to_owned()],
+        }))
+    );
+    let mut nfs_block = nfs;
+    nfs_block.spec.volume_mode = Some("Block".to_owned());
+    assert!(matches!(
+        claim_source("nfs-block-pv", &nfs_block),
+        ClaimSource::Unsupported(_)
+    ));
+    let mut fc = v1::PersistentVolume::default();
+    fc.spec.persistent_volume_source.fc = Some(Box::default());
+    assert!(matches!(
+        claim_source("fc-pv", &fc),
         ClaimSource::Unsupported(_)
     ));
 
@@ -8006,4 +8021,169 @@ async fn pr52_a2_05_adopted_local_refresh_rechecks_binding_and_directory() {
     );
     assert_eq!(api.count(FakeVerb::Get, "csidrivers"), 0);
     assert_eq!(api.count(FakeVerb::CreateSubresource, "serviceaccounts"), 0);
+}
+
+#[test]
+fn nfs_volumes_plan_mount_options_read_only_and_subpath() {
+    use rk_kubelet::volumes::{
+        NfsVolume, VolumeKind, VolumeSources, claim_source, container_mounts,
+    };
+
+    let mut pv_rw = v1::PersistentVolume::default();
+    pv_rw.spec.mount_options = vec!["vers=3".to_owned(), "hard".to_owned()];
+    pv_rw.spec.persistent_volume_source.nfs = Some(Box::new(v1::NFSVolumeSource {
+        server: "10.244.1.10".to_owned(),
+        path: "/exports/rw".to_owned(),
+        read_only: false,
+    }));
+
+    let mut pv_opt_ro = v1::PersistentVolume::default();
+    pv_opt_ro.spec.mount_options = vec!["vers=3".to_owned(), "ro".to_owned()];
+    pv_opt_ro.spec.persistent_volume_source.nfs = Some(Box::new(v1::NFSVolumeSource {
+        server: "10.244.1.10".to_owned(),
+        path: "/exports/opt-ro".to_owned(),
+        read_only: false,
+    }));
+
+    let mut pv_src_ro = v1::PersistentVolume::default();
+    pv_src_ro.spec.persistent_volume_source.nfs = Some(Box::new(v1::NFSVolumeSource {
+        server: "2001:db8::5".to_owned(),
+        path: "/exports/src-ro".to_owned(),
+        read_only: true,
+    }));
+
+    let claim = |name: &str, ro: bool| v1::VolumeSource {
+        persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+            claim_name: name.to_owned(),
+            read_only: ro,
+        })),
+        ..v1::VolumeSource::default()
+    };
+    let inline = |path: &str, ro: bool| v1::VolumeSource {
+        nfs: Some(Box::new(v1::NFSVolumeSource {
+            server: "nfs.default.svc".to_owned(),
+            path: path.to_owned(),
+            read_only: ro,
+        })),
+        ..v1::VolumeSource::default()
+    };
+
+    let mut c = container("app");
+    let vm = |name: &str, path: &str, sub: &str, ro: bool| v1::VolumeMount {
+        name: name.to_owned(),
+        mount_path: path.to_owned(),
+        sub_path: sub.to_owned(),
+        read_only: ro,
+        ..v1::VolumeMount::default()
+    };
+    c.volume_mounts = vec![
+        vm("pvc-rw", "/rw", "sub", false),
+        vm("pvc-ro-claim", "/ro-claim", "sub", false),
+        vm("pvc-opt-ro", "/opt-ro", "sub", false),
+        vm("pvc-src-ro", "/src-ro", "", false),
+        vm("inline-rw", "/inline-rw", "dir", false),
+        vm("inline-ro", "/inline-ro", "dir", false),
+    ];
+
+    let mut p = pod("nfs-pod", vec![c]);
+    p.metadata.uid = "uid-nfs-pod".to_owned();
+    p.spec.volumes = vec![
+        vol("pvc-rw", claim("c-rw", false)),
+        vol("pvc-ro-claim", claim("c-rw", true)),
+        vol("pvc-opt-ro", claim("c-opt-ro", false)),
+        vol("pvc-src-ro", claim("c-src-ro", false)),
+        vol("pvc-unused", claim("c-rw", false)),
+        vol("inline-rw", inline("/in/rw", false)),
+        vol("inline-ro", inline("/in/ro", true)),
+        vol("inline-unused", inline("/in/unused", false)),
+    ];
+
+    let mut sources = VolumeSources::default();
+    sources
+        .claims
+        .insert("c-rw".to_owned(), claim_source("pv-rw", &pv_rw));
+    sources
+        .claims
+        .insert("c-opt-ro".to_owned(), claim_source("pv-opt-ro", &pv_opt_ro));
+    sources
+        .claims
+        .insert("c-src-ro".to_owned(), claim_source("pv-src-ro", &pv_src_ro));
+
+    assert!(rk_kubelet::volume_expansion::claim_volumes(&p, &sources).is_empty());
+
+    let plans = plan_volumes(&p, &sources, &PodRuntimeFacts::default()).expect("plans");
+    let names: Vec<&str> = plans.iter().map(|pl| pl.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "pvc-rw",
+            "pvc-ro-claim",
+            "pvc-opt-ro",
+            "pvc-src-ro",
+            "inline-rw",
+            "inline-ro",
+        ],
+        "unused NFS volumes (claim and inline) must not be planned"
+    );
+    let plan_of = |name: &str| -> &NfsVolume {
+        let pl = plans.iter().find(|pl| pl.name == name).expect("plan");
+        assert!(pl.kubelet_managed());
+        let VolumeKind::Nfs(nv) = &pl.kind else {
+            panic!("expected VolumeKind::Nfs for {name}, got {:?}", pl.kind);
+        };
+        nv
+    };
+    assert!(!plan_of("pvc-rw").read_only);
+    assert_eq!(plan_of("pvc-rw").mount_options, vec!["vers=3", "hard"]);
+    assert!(plan_of("pvc-ro-claim").read_only);
+    assert!(plan_of("pvc-opt-ro").read_only);
+    assert!(plan_of("pvc-src-ro").read_only);
+    assert!(!plan_of("inline-rw").read_only);
+    assert!(plan_of("inline-rw").pv_name.is_empty());
+    assert!(plan_of("inline-ro").read_only);
+
+    let fake_vols = rk_kubelet::fake::FakeVolumes::default();
+    let vols = fake_vols.setup("uid-nfs-pod", &plans).expect("fake setup");
+    let app = &p.spec.containers.as_ref().expect("containers")[0];
+    let mounts = container_mounts(
+        app,
+        &vols,
+        &std::collections::BTreeSet::new(),
+        false,
+        true,
+        &str::to_owned,
+    )
+    .expect("container_mounts");
+    let by_path = |mp: &str| {
+        mounts
+            .iter()
+            .find(|m| m.container_path == mp)
+            .expect("mount")
+    };
+    assert!(!by_path("/rw").read_only);
+    assert!(by_path("/rw").create_missing_sub_path);
+    assert!(by_path("/ro-claim").read_only);
+    assert!(!by_path("/ro-claim").create_missing_sub_path);
+    assert!(by_path("/opt-ro").read_only);
+    assert!(!by_path("/opt-ro").create_missing_sub_path);
+    assert!(by_path("/src-ro").read_only);
+    assert!(!by_path("/inline-rw").read_only);
+    assert!(by_path("/inline-rw").create_missing_sub_path);
+    assert!(by_path("/inline-ro").read_only);
+    assert!(!by_path("/inline-ro").create_missing_sub_path);
+
+    // Raw block `volumeDevices` must be rejected for both inline and PVC NFS.
+    let mut blk_c = container("blk");
+    blk_c.volume_devices = vec![v1::VolumeDevice {
+        name: "inline-rw".to_owned(),
+        device_path: "/dev/xvda".to_owned(),
+    }];
+    let mut blk_pod = pod("nfs-blk", vec![blk_c]);
+    blk_pod.spec.volumes = vec![vol("inline-rw", inline("/in/rw", false))];
+    assert_eq!(
+        plan_volumes(&blk_pod, &sources, &PodRuntimeFacts::default())
+            .unwrap_err()
+            .kind(),
+        rk_kubelet::ErrorKind::Unsupported
+    );
 }

@@ -178,7 +178,7 @@ fn local_err(what: impl Into<String>) -> Error {
     err(ErrorKind::Volume, what.into())
 }
 
-fn valid_component(s: &str) -> bool {
+pub(crate) fn valid_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains('\0')
 }
 
@@ -270,7 +270,7 @@ fn open_dir_at(parent: impl AsFd, name: &str) -> Result<OwnedFd> {
     .map_err(|e| local_err(format!("open directory {name:?}: {e}")))
 }
 
-fn ensure_staging_dir(parent: &File, name: &str) -> Result<OwnedFd> {
+pub(crate) fn ensure_staging_dir(parent: &File, name: &str) -> Result<OwnedFd> {
     match openat(
         parent,
         name,
@@ -298,7 +298,7 @@ fn ensure_staging_dir(parent: &File, name: &str) -> Result<OwnedFd> {
     }
 }
 
-fn pin_staging(parent: &File, name: &str) -> Result<OwnedFd> {
+pub(crate) fn pin_staging(parent: &File, name: &str) -> Result<OwnedFd> {
     openat(
         parent,
         name,
@@ -500,7 +500,7 @@ pub(crate) fn select_block_fs(existing: Option<&str>, configured: &str) -> (Stri
 const PROBE_FS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MKFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn command_output_with_timeout(
+pub(crate) fn command_output_with_timeout(
     cmd: &mut Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<std::process::Output> {
@@ -605,7 +605,7 @@ pub(crate) fn format_block_device(device: &str, fs_type: &str) -> Result<()> {
     Ok(())
 }
 
-fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
+pub(crate) fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
     format!("/proc/self/fd/{}", fd.as_raw_fd())
 }
 
@@ -1024,7 +1024,7 @@ pub(crate) fn host_path_claim(pv_name: &str, pv: &v1::PersistentVolume) -> Claim
     }
     let Some(hp) = src.host_path.as_deref() else {
         return ClaimSource::Unsupported(format!(
-            "persistentvolume {pv_name} is not a CSI, hostPath, local or local-path volume"
+            "persistentvolume {pv_name} is not a CSI, hostPath, local, nfs or local-path volume"
         ));
     };
     if pv.spec.volume_mode.as_deref() == Some("Block") {

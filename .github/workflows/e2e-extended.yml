@@ -225,8 +225,9 @@ jobs:
         env:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
           RK_NSPAWN_LOOP: "16"      # csi-hostpath block / local blockfs tests need losetup inside the nodes
+          RK_NSPAWN_NFS: "1"        # in-tree NFS / NFSv3 volume tests need mount.nfs (nfs-common) inside the nodes
         # sudo -E is ignored on GitHub runners (env_reset), so pass the variables explicitly.
-        run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" RK_NSPAWN_LOOP="$RK_NSPAWN_LOOP" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+        run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" RK_NSPAWN_LOOP="$RK_NSPAWN_LOOP" RK_NSPAWN_NFS="$RK_NSPAWN_NFS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
       - name: Run the shard
         env:

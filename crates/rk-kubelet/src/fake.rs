@@ -5129,6 +5129,7 @@ impl VolumeManager for FakeVolumes {
                             ..
                         }
                     ) || matches!(&p.kind, VolumeKind::Local(lv) if lv.read_only)
+                        || matches!(&p.kind, VolumeKind::Nfs(nv) if nv.read_only)
                 })
                 .map(|p| p.name.clone())
                 .collect(),

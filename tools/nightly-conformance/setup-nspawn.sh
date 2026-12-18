@@ -7,7 +7,8 @@
 # GCE metadata resolver, so set it off GCE, e.g. "1.1.1.1 8.8.8.8" on GitHub runners), RK_NSPAWN_NET (the
 # bridge /24 as its first three octets; default 10.77.0: bridge .1, rkA .11, rkB .12), RK_NSPAWN_LOOP (default 0:
 # the number of host loop devices /dev/loop0..N-1 bound into both nodes with /dev/loop-control, for the storage
-# e2e venue's local block volumes; off for the conformance venue).
+# e2e venue's local block volumes; off for the conformance venue), RK_NSPAWN_NFS (default 0: set to 1 to install
+# nfs-common and load NFS kernel modules for in-tree NFS / NFSv3 volume e2e tests; off for conformance).
 set -euo pipefail
 exec 9>/var/tmp/setup-nspawn.lock; flock -n 9 || { echo "another setup-nspawn.sh is running"; exit 75; }
 DRV=${1:?driver user}
@@ -25,21 +26,28 @@ DNS=${RK_NSPAWN_DNS:-169.254.169.254}
 [[ "$DNS" =~ ^[0-9a-fA-F:.\ ]+$ ]] || { echo "bad RK_NSPAWN_DNS '$DNS'"; exit 2; }
 LOOPS=${RK_NSPAWN_LOOP:-0}
 [[ "$LOOPS" =~ ^[0-9]{1,2}$ ]] || { echo "bad RK_NSPAWN_LOOP '$LOOPS' (0..99)"; exit 2; }
+NFS=${RK_NSPAWN_NFS:-0}
+[[ "$NFS" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_NFS '$NFS' (0 or 1)"; exit 2; }
 NET=${RK_NSPAWN_NET:-10.77.0}
 [[ "$NET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "bad RK_NSPAWN_NET '$NET'"; exit 2; }
 apt-get update -q >/dev/null
 apt-get install -y -q systemd-container debootstrap >/dev/null
 modprobe -a overlay br_netfilter nf_tables nf_conntrack veth ip_tables iptable_nat iptable_filter xt_MASQUERADE \
   xt_conntrack xt_comment xt_mark nft_chain_nat nft_masq nft_ct nft_compat 2>/dev/null || true
+if [ "$NFS" = "1" ]; then
+  modprobe -a nfs nfsv3 nfsv4 nfsd 2>/dev/null || true
+fi
 sysctl -qw net.ipv4.ip_forward=1
 # Bridged node<->node frames must not traverse the HOST's iptables.
 sysctl -qw net.bridge.bridge-nf-call-iptables=0 net.bridge.bridge-nf-call-ip6tables=0 || true
 
 B=/var/lib/machines/rkbase
-if [ ! -x "$B/usr/bin/python3" ] || [ ! -e "$B/.rk-debootstrap-ok" ]; then
+PKGS=systemd,systemd-sysv,systemd-resolved,dbus,openssh-server,sudo,python3,iptables,nftables,iproute2,curl,ca-certificates,kmod,procps,util-linux,conntrack,tar,xz-utils,less,iputils-ping
+if [ "$NFS" = "1" ]; then PKGS="$PKGS,nfs-common"; fi
+if [ ! -x "$B/usr/bin/python3" ] || [ ! -e "$B/.rk-debootstrap-ok" ] || { [ "$NFS" = "1" ] && [ ! -x "$B/sbin/mount.nfs" ]; }; then
   rm -rf "$B"
   debootstrap --variant=minbase --components=main,universe \
-    --include=systemd,systemd-sysv,systemd-resolved,dbus,openssh-server,sudo,python3,iptables,nftables,iproute2,curl,ca-certificates,kmod,procps,util-linux,conntrack,tar,xz-utils,less,iputils-ping \
+    --include="$PKGS" \
     noble "$B" "$MIRROR" >/var/tmp/debootstrap.log 2>&1 || { tail -20 /var/tmp/debootstrap.log; exit 1; }
   touch "$B/.rk-debootstrap-ok"
 fi
@@ -148,6 +156,11 @@ for M in rkA rkB; do
     sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'cat /sys/fs/cgroup/cgroup.controllers /sys/fs/cgroup/cgroup.subtree_control; grep " /proc/sys " /proc/self/mounts; grep "^Seccomp:" /proc/self/status' || true
     cat /sys/fs/cgroup/cgroup.subtree_control /sys/fs/cgroup/machine.slice/cgroup.subtree_control 2>&1 || true
     exit 1; }
+  if [ "$NFS" = "1" ]; then
+    sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'test -x /sbin/mount.nfs' || {
+      echo "VENUE_BROKEN $M: RK_NSPAWN_NFS=1 but /sbin/mount.nfs is missing"
+      exit 1; }
+  fi
   sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'echo "$(hostname) up: $(sudo -n id -u) $(stat -fc %T /sys/fs/cgroup) $(systemctl is-system-running)"; ip -4 -o addr show host0 | awk "{print \$4}"; curl -sS -o /dev/null -w "egress %{http_code}\n" https://dl.k8s.io/'
 done
 echo SETUP_NSPAWN_OK

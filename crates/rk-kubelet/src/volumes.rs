@@ -50,8 +50,10 @@ use crate::api::{
     time_to_system,
 };
 pub use crate::csi_claim::{
-    CsiSecrets, LOCAL_VOLUME_FS_GROUP_POLICY, SecretRef, driver_fs_group_policy,
-    node_affinity_hold, node_secrets, operation_csi_volume,
+    CSI_ATTR_EPHEMERAL, CSI_ATTR_POD_NAME, CSI_ATTR_POD_NAMESPACE, CSI_ATTR_POD_UID,
+    CSI_ATTR_SERVICE_ACCOUNT_NAME, CSI_ATTR_SERVICE_ACCOUNT_TOKENS,
+    CSI_TOKEN_DEFAULT_EXPIRATION_SECONDS, CsiSecrets, LOCAL_VOLUME_FS_GROUP_POLICY, SecretRef,
+    driver_fs_group_policy, node_affinity_hold, node_secrets, operation_csi_volume,
 };
 use crate::csi_claim::{check_claim_volume_mode, volume_used};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
@@ -60,6 +62,8 @@ pub use crate::image_volume::ImageVolume;
 use crate::runtime::{Mount, PrivateDir, VolumeHandle};
 pub use crate::volumes_local::LocalVolume;
 use crate::volumes_local::{LOCAL_MARKERS_DIR, LocalVolumes};
+use crate::volumes_nfs::NFS_MARKERS_DIR;
+pub use crate::volumes_nfs::NfsVolume;
 
 /// What to materialise for one pod volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +113,9 @@ pub enum VolumeKind {
     /// `persistentVolumeClaim` bound to a `local` PV (`spec.local`): staged
     /// by the kubelet's local-volume support ([`crate::volumes_local`]).
     Local(Box<LocalVolume>),
+    /// Inline `spec.volumes[].nfs` or `persistentVolumeClaim` bound to an
+    /// `nfs` PV (`spec.nfs`): mounted by [`crate::volumes_nfs`].
+    Nfs(Box<NfsVolume>),
 }
 
 /// Whether a pod's containers may be using its volumes, as the pod worker
@@ -125,22 +132,6 @@ pub enum RuntimeUse {
     /// No sandbox of the pod exists.
     NotInUse,
 }
-
-/// `NodePublishVolume` context key: pod name (`CSIDriver.spec.podInfoOnMount`).
-pub const CSI_ATTR_POD_NAME: &str = "csi.storage.k8s.io/pod.name";
-/// `NodePublishVolume` context key: pod namespace (`CSIDriver.spec.podInfoOnMount`).
-pub const CSI_ATTR_POD_NAMESPACE: &str = "csi.storage.k8s.io/pod.namespace";
-/// `NodePublishVolume` context key: pod UID (`CSIDriver.spec.podInfoOnMount`).
-pub const CSI_ATTR_POD_UID: &str = "csi.storage.k8s.io/pod.uid";
-/// `NodePublishVolume` context key: pod ServiceAccount name (`CSIDriver.spec.podInfoOnMount`).
-pub const CSI_ATTR_SERVICE_ACCOUNT_NAME: &str = "csi.storage.k8s.io/serviceAccount.name";
-/// `NodePublishVolume` context key: `"true"` for inline ephemeral, `"false"` for persistent.
-pub const CSI_ATTR_EPHEMERAL: &str = "csi.storage.k8s.io/ephemeral";
-/// `NodePublishVolume` context (or secrets when `serviceAccountTokenInSecrets: true`) key
-/// carrying JSON-encoded bound ServiceAccount tokens (`CSIDriver.spec.tokenRequests`).
-pub const CSI_ATTR_SERVICE_ACCOUNT_TOKENS: &str = "csi.storage.k8s.io/serviceAccount.tokens";
-/// Upstream default `expirationSeconds` for `CSIDriver.spec.tokenRequests` (1 hour).
-pub const CSI_TOKEN_DEFAULT_EXPIRATION_SECONDS: i64 = 3600;
 
 /// A CSI volume (PV-backed or inline ephemeral).
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -229,55 +220,6 @@ pub struct CsiVolume {
     pub adopted_local: bool,
 }
 
-impl core::fmt::Debug for CsiVolume {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        struct RedactedAttrs<'a>(&'a BTreeMap<String, String>);
-        impl core::fmt::Debug for RedactedAttrs<'_> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                let mut m = f.debug_map();
-                for (k, v) in self.0 {
-                    if k == CSI_ATTR_SERVICE_ACCOUNT_TOKENS {
-                        m.entry(k, &"[REDACTED]");
-                    } else {
-                        m.entry(k, v);
-                    }
-                }
-                m.finish()
-            }
-        }
-        f.debug_struct("CsiVolume")
-            .field("pv_name", &self.pv_name)
-            .field("driver", &self.driver)
-            .field("volume_handle", &self.volume_handle)
-            .field("read_only", &self.read_only)
-            .field("fs_type", &self.fs_type)
-            .field("volume_attributes", &RedactedAttrs(&self.volume_attributes))
-            .field(
-                "publish_attributes",
-                &RedactedAttrs(&self.publish_attributes),
-            )
-            .field("access_modes", &self.access_modes)
-            .field("mount_options", &self.mount_options)
-            .field("publish_context", &self.publish_context)
-            .field("block", &self.block)
-            .field("pvc_uid", &self.pvc_uid)
-            .field("pv_uid", &self.pv_uid)
-            .field("ephemeral", &self.ephemeral)
-            .field("publish_secrets_len", &self.publish_secrets.len())
-            .field("node_stage_secret_ref", &self.node_stage_secret_ref)
-            .field("node_publish_secret_ref", &self.node_publish_secret_ref)
-            .field("fs_group_policy", &self.fs_group_policy)
-            .field("fs_group", &self.fs_group)
-            .field("fs_group_change_policy", &self.fs_group_change_policy)
-            .field("requires_republish", &self.requires_republish)
-            .field("republish_generation", &self.republish_generation)
-            .field("refresh_held", &self.refresh_held)
-            .field("adopted_local", &self.adopted_local)
-            .field("runtime_use", &self.runtime_use)
-            .finish()
-    }
-}
-
 /// How a pod's inline `csi` ephemeral volume (`pod.spec.volumes[].csi`) resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InlineCsiSource {
@@ -323,6 +265,8 @@ pub enum ClaimSource {
         /// `spec.volumeMode == "Block"`.
         block: bool,
     },
+    /// Bound to an `nfs` PV (`spec.nfs`).
+    Nfs(Box<NfsVolume>),
 }
 
 /// Publishes PVC-bound CSI volumes for [`HostVolumeManager`]. Synchronous:
@@ -521,7 +465,7 @@ impl VolumePlan {
     #[must_use]
     pub fn kubelet_managed(&self) -> bool {
         match &self.kind {
-            VolumeKind::EmptyDir { .. } | VolumeKind::Payload { .. } => true,
+            VolumeKind::EmptyDir { .. } | VolumeKind::Payload { .. } | VolumeKind::Nfs(_) => true,
             VolumeKind::Local(lv) => !lv.block,
             _ => false,
         }
@@ -1643,17 +1587,24 @@ async fn resolve_claim<C: RkClient>(
         // CSI claims: the CSI host checks nodeAffinity inside every new
         // stage / publish (upstream `checkNodeAffinity` is part of the mount
         // operation), never in planning, so drift never stalls a running pod.
-        host @ (ClaimSource::HostPath { .. } | ClaimSource::Local { .. }) => {
+        non_csi @ (ClaimSource::HostPath { .. }
+        | ClaimSource::Local { .. }
+        | ClaimSource::Nfs(_)) => {
             if expected_identity.is_some() {
+                let kind = if matches!(non_csi, ClaimSource::Nfs(_)) {
+                    "nfs"
+                } else {
+                    "hostPath"
+                };
                 return Ok(ClaimSource::Pending(format!(
-                    "PV {pv_name} (claim {ns}/{claim}) changed source kind from CSI to hostPath; refusing to retarget established CSI publication"
+                    "PV {pv_name} (claim {ns}/{claim}) changed source kind from CSI to {kind}; refusing to retarget established CSI publication"
                 )));
             }
             let node_name = fetch.pod.spec.node_name.as_str();
             if let Some(why) = node_affinity_hold(client, ctx, &pv_name, &pv, node_name).await? {
                 return Ok(ClaimSource::Pending(why));
             }
-            return Ok(host);
+            return Ok(non_csi);
         }
         other => {
             if expected_identity.is_some() {
@@ -2028,6 +1979,9 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             node_publish_secret_ref: csi.node_publish_secret_ref.as_deref().map(SecretRef::of),
             ..CsiVolume::default()
         }));
+    }
+    if let Some(nfs) = pv.spec.persistent_volume_source.nfs.as_deref() {
+        return crate::volumes_nfs::nfs_claim(pv_name, pv, nfs);
     }
     match local_path_csi_volume(pv_name, pv) {
         Ok(Some(adopted)) => ClaimSource::Csi(Box::new(adopted)),
@@ -4421,6 +4375,9 @@ pub fn plan_volumes(
                     fsg,
                     fs_group_change_policy(pod),
                 )?,
+                Some(ClaimSource::Nfs(nv)) => {
+                    crate::volumes_nfs::plan_claim(pod, name, nv, read_only)?
+                }
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
                         ErrorKind::Unsupported,
@@ -4460,6 +4417,11 @@ pub fn plan_volumes(
                     ));
                 }
             }
+        } else if let Some(nfs) = src.nfs.as_deref() {
+            if !volume_used(pod, name) {
+                continue;
+            }
+            crate::volumes_nfs::plan_inline(pod, name, nfs)?
         } else if let Some(iv) = &src.image {
             match sources.images.get(name) {
                 Some(img) if img.reference == iv.reference => {
@@ -4780,6 +4742,7 @@ enum Prepared {
         existing: Option<std::os::fd::OwnedFd>,
     },
     Local(crate::volumes_local::LocalPrepared),
+    Nfs(crate::volumes_nfs::NfsPrepared),
 }
 
 /// Production [`VolumeManager`] over `rk-projected` / `rk-mount`:
@@ -4919,6 +4882,8 @@ struct KindMarkers<'a> {
     payload: Option<&'a std::fs::File>,
     /// [`LOCAL_MARKERS_DIR`].
     local: Option<&'a std::fs::File>,
+    /// [`NFS_MARKERS_DIR`].
+    nfs: Option<&'a std::fs::File>,
     /// [`EMPTY_DIR_MARKERS_DIR`].
     empty_dir: Option<&'a std::fs::File>,
     /// [`EMPTY_DIR_READY_DIR`] (setup only).
@@ -5522,6 +5487,11 @@ impl HostVolumeManager {
                     pod_uid, name, lv,
                 )?));
             }
+            VolumeKind::Nfs(nv) => {
+                return Ok(Prepared::Nfs(crate::volumes_nfs::prepare(
+                    pod_uid, name, nv,
+                )?));
+            }
             VolumeKind::Csi(_) => {
                 return Err(err(
                     ErrorKind::Volume,
@@ -5695,6 +5665,7 @@ impl HostVolumeManager {
     fn setup_locked(
         &self,
         parent: &std::fs::File,
+        volumes_dir: &Path,
         markers: KindMarkers<'_>,
         pod_uid: &str,
         plans: &[VolumePlan],
@@ -5717,6 +5688,19 @@ impl HostVolumeManager {
                             name: &plan.name,
                         },
                         lv,
+                        prep,
+                    )?,
+                    _ => None,
+                },
+                Prepared::Nfs(prep) => match &plan.kind {
+                    VolumeKind::Nfs(nv) => crate::volumes_nfs::setup_locked(
+                        crate::volumes_nfs::SetupCtx {
+                            parent,
+                            volumes_dir,
+                            marker_dir: markers.nfs,
+                            name: &plan.name,
+                        },
+                        nv,
                         prep,
                     )?,
                     _ => None,
@@ -6272,6 +6256,11 @@ impl HostVolumeManager {
                 .iter()
                 .any(|p| matches!(&p.kind, VolumeKind::Local(lv) if !lv.block)),
         )?;
+        let nfs_markers = marker_dir(
+            &pod,
+            NFS_MARKERS_DIR,
+            plans.iter().any(|p| matches!(p.kind, VolumeKind::Nfs(_))),
+        )?;
         // `image` volumes: the pod's empty base layer, its kubelet-private
         // mount records and the pinned image store.
         let (image_base, image_records, image_store, image_mounts) =
@@ -6304,6 +6293,7 @@ impl HostVolumeManager {
             payload: payload_markers.as_ref(),
             empty_dir: empty_dir_markers.as_ref(),
             local: local_markers.as_ref(),
+            nfs: nfs_markers.as_ref(),
             empty_dir_ready: empty_dir_ready.as_ref(),
             image_base: image_base.as_ref(),
             image_records: image_records.as_ref(),
@@ -6330,7 +6320,7 @@ impl HostVolumeManager {
         let mut fds: Vec<Option<std::os::fd::OwnedFd>> = Vec::with_capacity(plans.len());
         let mut state = self.stripe(pod_uid);
         let res = self.setup_locked(
-            &parent, markers, pod_uid, plans, prepared, &mut state, &mut fds,
+            &parent, &dir, markers, pod_uid, plans, prepared, &mut state, &mut fds,
         );
         drop(state);
         res?;
@@ -6353,6 +6343,7 @@ impl HostVolumeManager {
                     ..
                 }
             ) || matches!(&plan.kind, VolumeKind::Local(lv) if lv.read_only)
+                || matches!(&plan.kind, VolumeKind::Nfs(nv) if nv.read_only)
             {
                 out.read_only.insert(name.clone());
             }
