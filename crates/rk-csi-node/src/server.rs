@@ -1265,10 +1265,15 @@ mod tests {
 
         // Replace `replaced.sock` with a fresh socket inode (simulating a
         // plugin that recreated its socket after `kubelet.sock` was bound).
-        drop(old_srv);
-        std::fs::remove_file(&replaced).unwrap();
+        // Keep the old inode referenced (and `old_srv` open) so the filesystem
+        // cannot immediately recycle `old_ino` to `_new_srv`.
+        let old_ino = std::fs::symlink_metadata(&replaced).unwrap().ino();
+        let old_pinned = dir.join(".replaced.old");
+        std::fs::rename(&replaced, &old_pinned).unwrap();
         let _new_srv = std::os::unix::net::UnixListener::bind(&replaced).unwrap();
         let new_ino = std::fs::symlink_metadata(&replaced).unwrap().ino();
+        assert_ne!(new_ino, old_ino);
+        let _keep_old = old_srv;
 
         // Only pass `replaced.sock` first to verify inode-mismatch preservation.
         let only_replaced: Vec<_> = snap
