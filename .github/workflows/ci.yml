@@ -43,13 +43,22 @@ jobs:
     # Preserve required status check names, including the historical target.
     name: Tier-1 PR Gate (< 90s) (${{ matrix.part }}${{ matrix.part == 'test' && format('-{0}', matrix.shard) || '' }})
     runs-on: ubuntu-latest
-    # PRs shard the test part across 4 runners; main/pushes keep one test job so
-    # the Forge store is saved once (cache-budget and R2 cost control). Harness
-    # runs apart from lint because the offline Python/shell suite is slower.
+    # Shard the test part across 4 runners on all events: a single runner's test
+    # execution (~828s) + doctests (~70s) alone (~3277 CPU-s) exceeds the 900s
+    # budget before counting compilation. Only shard 0 saves the Forge store on
+    # main to avoid duplicate keys and cache-budget churn; saving per-shard
+    # test-cache keys on main also lets PR shards 1..3 hit instead of re-saving.
+    # Harness runs apart from lint because the offline Python/shell suite is slower.
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"part":"lint","shard":"0"},{"part":"harness","shard":"0"},{"part":"test","shard":"0"},{"part":"test","shard":"1"},{"part":"test","shard":"2"},{"part":"test","shard":"3"}]') || fromJSON('[{"part":"lint","shard":"0"},{"part":"harness","shard":"0"},{"part":"test","shard":"0"}]') }}
+        include:
+          - { part: lint, shard: "0" }
+          - { part: harness, shard: "0" }
+          - { part: test, shard: "0" }
+          - { part: test, shard: "1" }
+          - { part: test, shard: "2" }
+          - { part: test, shard: "3" }
     # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
     # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
     # Wave 5 outgrew 30 min, then 60 min: run 48430717416 was cancelled at the 60 min
@@ -200,9 +209,9 @@ jobs:
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
           CI_TIER1_PART: ${{ matrix.part }}
-          # Test sharding: PRs only (main saves one complete Forge store).
+          # Test sharding: 4 balanced shards on all events (matches matrix above).
           CI_TIER1_SHARD: ${{ matrix.part == 'test' && matrix.shard || '' }}
-          CI_TIER1_SHARDS: ${{ github.event_name == 'pull_request' && '4' || '1' }}
+          CI_TIER1_SHARDS: "4"
           # Post-#54 de-monomorphization + crate splits + DEBUG=0 keep 2 parallel
           # rustc jobs within test shard RAM+swap; lint uses all 4 vCPUs.
           CARGO_BUILD_JOBS: ${{ matrix.part == 'test' && '2' || '4' }}
@@ -231,11 +240,11 @@ jobs:
       # Save only from trusted runs: a store written by pull-request code must
       # never be restored (Forge docs, CI).
       - name: Trim the Forge store
-        if: matrix.part == 'test' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: matrix.part == 'test' && matrix.shard == '0' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: forge store gc --max-size 2G
 
       - name: Save the Forge store
-        if: matrix.part == 'test' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: matrix.part == 'test' && matrix.shard == '0' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v4
         with:
           path: |
