@@ -133,18 +133,16 @@ impl RkClient for FakeClient {
         core::future::ready(res)
     }
 
-    fn watch_typed<T: ResourceObject>(
+    async fn watch_typed<T: ResourceObject>(
         &self,
         ctx: &RequestContext,
         namespace: NamespaceScope,
         opts: &WatchOptions,
-    ) -> impl core::future::Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
-        async move {
-            let col = CollectionRef::new(T::gvr(), namespace);
-            Ok(rk_client_api::MappedWatchStream::new(
-                self.watch(ctx, &col, opts).await?,
-            ))
-        }
+    ) -> Result<Self::TypedWatch<T>, ClientError> {
+        let col = CollectionRef::new(T::gvr(), namespace);
+        Ok(rk_client_api::MappedWatchStream::new(
+            self.watch(ctx, &col, opts).await?,
+        ))
     }
 
     fn create_subresource(
@@ -249,7 +247,7 @@ async fn failed_list_blocks_watch_until_authoritative_list_succeeds() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     task.abort();
-    let _ = task.await;
+    drop(task.await);
     drop(hold_h);
     let s = client.state.lock().unwrap();
     assert_eq!(s.list_calls, 3, "must retry LIST until non-empty RV");
@@ -310,7 +308,7 @@ async fn object_event_does_not_advance_confirmed_rv_but_bookmark_does_and_410_re
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     task.abort();
-    let _ = task.await;
+    drop(task.await);
     drop(hold_h);
     let s = client.state.lock().unwrap();
     assert_eq!(s.list_calls, 2, "must re-LIST only after 410");
