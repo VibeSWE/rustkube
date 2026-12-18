@@ -78,10 +78,14 @@ mkdir -p /etc/systemd/nspawn
 # (3) Disable nspawn's inherited seccomp filter (SYSTEMD_SECCOMP=0) so node PID 1 and unconfined pods run with
 #     Seccomp: 0 (matching a real Linux node) while allowing bpf(2) for rustkube-rt device cgroups (F-301);
 #     RuntimeDefault/Localhost pods still get Seccomp: 2 from rustkube-rt's own container seccomp filter.
+# (4) Allow mknod-only (`m`, never `r`/`w`) for arbitrary character and block devices (`c *:* m`, `b *:* m`)
+#     under systemd-nspawn@.service's `DevicePolicy=closed`, matching a real Linux node and rustkube-rt's
+#     `RUNC_DEFAULT_ALLOW`. Upstream HostPathType Block/Character Device e2e specs run `mknod ... b/c 89 1`
+#     inside a non-privileged test pod; without this, the ancestor nspawn device cgroup rejects mknod (EPERM).
 mkdir -p /etc/systemd/system/systemd-nspawn@.service.d
-printf '[Service]\nDelegate=yes\nCPUWeight=100\nEnvironment=SYSTEMD_NSPAWN_API_VFS_WRITABLE=yes\nEnvironment=SYSTEMD_SECCOMP=0\n' \
+printf '[Service]\nDelegate=yes\nCPUWeight=100\nEnvironment=SYSTEMD_NSPAWN_API_VFS_WRITABLE=yes\nEnvironment=SYSTEMD_SECCOMP=0\nDeviceAllow=char-* m\nDeviceAllow=block-* m\n' \
   > /etc/systemd/system/systemd-nspawn@.service.d/10-rk-venue.conf
-# (3) Opt-in loop devices (storage venue): the upstream local-volume e2e driver runs `losetup -f` on the
+# (5) Opt-in loop devices (storage venue): the upstream local-volume e2e driver runs `losetup -f` on the
 # node, so the node needs /dev/loop-control plus device nodes for whatever index the kernel hands out.
 LOOP_BINDS=""
 if [ "$LOOPS" -gt 0 ]; then
@@ -155,6 +159,10 @@ for M in rkA rkB; do
     echo "VENUE_BROKEN $M: cpu not in container root subtree_control, /proc/sys read-only, or Seccomp != 0"
     sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'cat /sys/fs/cgroup/cgroup.controllers /sys/fs/cgroup/cgroup.subtree_control; grep " /proc/sys " /proc/self/mounts; grep "^Seccomp:" /proc/self/status' || true
     cat /sys/fs/cgroup/cgroup.subtree_control /sys/fs/cgroup/machine.slice/cgroup.subtree_control 2>&1 || true
+    exit 1; }
+  # Fail closed: verify mknod of arbitrary char/block device nodes works under DeviceAllow=char-*/block-* m.
+  sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'd=$(mktemp -d) && trap "rm -rf \"\$d\"" EXIT && sudo -n mknod "$d/c" c 89 1 && sudo -n mknod "$d/b" b 89 1' || {
+    echo "VENUE_BROKEN $M: mknod c/b 89 1 denied (check DeviceAllow=char-*/block-* m)"
     exit 1; }
   if [ "$NFS" = "1" ]; then
     sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'test -x /sbin/mount.nfs' || {

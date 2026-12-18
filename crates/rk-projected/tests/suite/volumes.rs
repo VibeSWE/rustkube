@@ -190,6 +190,120 @@ fn host_path_types() {
     assert_eq!(HostPathType::parse("Bogus"), None);
 }
 
+fn first_host_block_device() -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+
+    std::fs::read_dir("/dev").ok()?.find_map(|entry| {
+        let path = entry.ok()?.path();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        meta.file_type()
+            .is_block_device()
+            .then(|| path.to_str().map(str::to_owned))
+            .flatten()
+    })
+}
+
+fn assert_device_host_path(
+    path: &str,
+    match_ty: HostPathType,
+    file_ty: rfs::FileType,
+    found_label: &str,
+    mismatch_tys: [HostPathType; 4],
+) {
+    let strict_nodev = rk_mount::MountAttrs::hardened();
+    for ty in [match_ty, HostPathType::Unset] {
+        let resolved = prepare_host_path(path, ty).unwrap();
+        assert_eq!(resolved.file_type(), file_ty);
+        assert!(!resolved.is_dir());
+        assert!(!host_path_mount_attrs(&resolved, strict_nodev).nodev);
+    }
+    for ty in mismatch_tys {
+        let err = prepare_host_path(path, ty).unwrap_err();
+        assert!(matches!(err, Error::HostPath { expected, .. } if expected == ty));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hostPath type check failed") && msg.contains(found_label),
+            "{path} {ty:?}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn host_path_block_and_char_device_types() {
+    let t = TempDir::new("hostpath-dev");
+    let p = |rel: &str| t.join(rel).to_str().unwrap().to_owned();
+    std::fs::create_dir(t.join("dir")).unwrap();
+    std::fs::write(t.join("file"), b"x").unwrap();
+    let _sock = std::os::unix::net::UnixListener::bind(t.join("sock")).unwrap();
+
+    assert_eq!(
+        HostPathType::parse("BlockDevice"),
+        Some(HostPathType::BlockDevice)
+    );
+    assert_eq!(
+        HostPathType::parse("CharDevice"),
+        Some(HostPathType::CharDevice)
+    );
+
+    assert_device_host_path(
+        "/dev/null",
+        HostPathType::CharDevice,
+        rfs::FileType::CharacterDevice,
+        "character device",
+        [
+            HostPathType::BlockDevice,
+            HostPathType::Directory,
+            HostPathType::File,
+            HostPathType::Socket,
+        ],
+    );
+
+    // Existing block device (opened O_PATH without requiring rw permission) when present.
+    if let Some(blk) = first_host_block_device() {
+        assert_device_host_path(
+            &blk,
+            HostPathType::BlockDevice,
+            rfs::FileType::BlockDevice,
+            "block device",
+            [
+                HostPathType::CharDevice,
+                HostPathType::Directory,
+                HostPathType::File,
+                HostPathType::Socket,
+            ],
+        );
+    }
+
+    // Non-existent device paths are rejected and never created.
+    for (rel, ty) in [
+        ("does-not-exist-blk-dev", HostPathType::BlockDevice),
+        ("does-not-exist-char-dev", HostPathType::CharDevice),
+    ] {
+        let missing = p(rel);
+        let err = prepare_host_path(&missing, ty).unwrap_err();
+        assert!(matches!(err, Error::HostPath { expected, .. } if expected == ty));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hostPath type check failed") && msg.contains("does not exist"),
+            "{rel} {ty:?}: {msg}"
+        );
+        assert!(!std::path::Path::new(&missing).exists());
+    }
+
+    // Non-device entries fail for both BlockDevice and CharDevice.
+    for rel in ["dir", "file", "sock"] {
+        for ty in [HostPathType::BlockDevice, HostPathType::CharDevice] {
+            let err = prepare_host_path(&p(rel), ty).unwrap_err();
+            assert!(matches!(err, Error::HostPath { expected, .. } if expected == ty));
+            assert!(err.to_string().contains("hostPath type check failed"));
+        }
+    }
+
+    // Unset syntactic validation errors remain plain validation messages.
+    let rel_err = prepare_host_path("relative/dev", HostPathType::Unset).unwrap_err();
+    assert!(!rel_err.to_string().contains("hostPath type check failed"));
+}
+
 /// Number of `/proc/self/mountinfo` entries whose mount point is `path`.
 fn mount_count(path: &std::path::Path) -> usize {
     let want = path.to_str().unwrap();
