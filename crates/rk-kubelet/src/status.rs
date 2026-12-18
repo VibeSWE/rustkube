@@ -427,7 +427,10 @@ fn restartable(
         .map_or_else(
             || crate::lifecycle::should_restart(policy, exit.exit_code),
             |c| {
-                if source == PhaseSource::Reconciled && exit.reason == REASON_STATUS_UNKNOWN {
+                if exit.reason == REASON_RESTARTING_ALL {
+                    true
+                } else if source == PhaseSource::Reconciled && exit.reason == REASON_STATUS_UNKNOWN
+                {
                     crate::lifecycle::restarts_on_failure(c, policy)
                 } else {
                     crate::lifecycle::container_should_restart(c, &pod.spec, exit.exit_code)
@@ -727,6 +730,12 @@ pub fn volume_mount_statuses(
 
 /// Upstream `kubecontainer.ContainerReasonStatusUnknown`.
 pub const REASON_STATUS_UNKNOWN: &str = "ContainerStatusUnknown";
+
+/// Upstream container termination / waiting reason for `RestartAllContainersOnContainerExits`.
+pub const REASON_RESTARTING_ALL: &str = "RestartingAllContainers";
+
+/// Upstream `v1.AllContainersRestarting` pod condition type.
+pub const ALL_CONTAINERS_RESTARTING_CONDITION: &str = "AllContainersRestarting";
 
 /// Upstream `lastState.terminated.message` of a container the runtime no
 /// longer lists although its previous status was `running`
@@ -1090,7 +1099,10 @@ const LINEAR_READINESS_GATES: usize = 4;
 /// scheduler, readiness gates, controllers): the upstream ones, resize, and
 /// F-340's [`HISTORY_CONDITION`].
 pub(crate) fn kubelet_owned_condition(ty: &str) -> bool {
-    KUBELET_CONDITIONS.contains(&ty) || RESIZE_CONDITIONS.contains(&ty) || ty == HISTORY_CONDITION
+    KUBELET_CONDITIONS.contains(&ty)
+        || RESIZE_CONDITIONS.contains(&ty)
+        || ty == HISTORY_CONDITION
+        || ty == ALL_CONTAINERS_RESTARTING_CONDITION
 }
 
 /// `ContainersReady` and `Ready` of a non-terminal pod from the container
@@ -1402,6 +1414,7 @@ fn pod_conditions(
         let ty = c.type_.as_str();
         if KUBELET_CONDITIONS.contains(&ty)
             || ty == "PodScheduled"
+            || ty == ALL_CONTAINERS_RESTARTING_CONDITION
             || (owns_disruption && ty == "DisruptionTarget")
         {
             c.observed_generation = pod.metadata.generation;
@@ -1833,7 +1846,7 @@ struct LastWritten {
 }
 
 /// Upstream `AllContainersCouldRestart` (`pkg/api/v1/pod/util.go:494-513`).
-fn all_containers_could_restart(spec: &v1::PodSpec) -> bool {
+pub(crate) fn all_containers_could_restart(spec: &v1::PodSpec) -> bool {
     spec.init_containers
         .iter()
         .chain(spec.containers.as_deref().unwrap_or_default())

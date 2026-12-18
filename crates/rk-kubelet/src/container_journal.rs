@@ -437,6 +437,20 @@ impl Entry {
         true
     }
 
+    /// Marks the current attempt (even if already exited) for a forced
+    /// replacement, used by `RestartAllContainersOnContainerExits` so every
+    /// init and regular container restarts regardless of its restart policy
+    /// and survives a kubelet restart mid-reset.
+    pub fn mark_forced_restart(&mut self) -> bool {
+        if self.replace && self.forced && !self.decided {
+            return false;
+        }
+        self.replace = true;
+        self.forced = true;
+        self.decided = false;
+        true
+    }
+
     /// The current attempt as a runtime-shaped record (decisions and
     /// status).
     #[must_use]

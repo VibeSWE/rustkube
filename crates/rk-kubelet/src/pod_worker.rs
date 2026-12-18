@@ -52,12 +52,14 @@ use crate::dns::{
     read_host_etc_hosts, read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_hosts,
     render_pod_resolv_conf,
 };
+mod restart_all;
+
 use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
-    backoff_key, container_argv, container_oom_score_adj, container_resource_limits,
+    container_argv, container_backoff_key, container_oom_score_adj, container_resource_limits,
     has_privileged_container, kubernetes_service_env, log_path, log_rel_path, pod_grace,
     pod_resource_limits, pod_service_env, probe_kill_grace, pull_backoff_key, pull_policy,
     resolve_env_with_service_and_volumes, resolve_stop_signal, restart_after_exit,
@@ -1073,6 +1075,8 @@ struct PodState {
     /// by name ([`RetryGate`]).
     container_retry: HashMap<String, RetryGate>,
     initialized: bool,
+    /// `true` while an in-place `RestartAllContainers` reset is draining containers.
+    restarting_all: bool,
     adopted: bool,
     /// F-330: the adoption evidence (images, owed restarts) was read from
     /// the API status before this worker published any status
@@ -1460,6 +1464,11 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(pod) = u.pod {
             let ephemeral_appended =
                 pod.spec.ephemeral_containers.len() > self.api_pod.spec.ephemeral_containers.len();
+            restart_all::clear_retry_on_image_change(
+                &self.api_pod,
+                &pod,
+                &mut self.st.container_retry,
+            );
             self.api_pod = pod;
             self.reproject();
             if ephemeral_appended {
@@ -2533,6 +2542,10 @@ impl<E: KubeletEnv> Worker<E> {
         if Box::pin(self.publish_observed_generation(Some(&groups))).await {
             return Ok(Outcome::Continue);
         }
+        if Box::pin(self.maybe_restart_all(&groups)).await? {
+            let _ = Box::pin(self.write_status_with_groups(false, None)).await?;
+            return Ok(Outcome::Continue);
+        }
         let (groups, restart_killed) = Box::pin(self.restart_kills(groups, resize.killed)).await?;
         self.st.containers_mutated = false;
         if !self.pod_work_done(&groups) {
@@ -3527,7 +3540,10 @@ impl<E: KubeletEnv> Worker<E> {
     /// reset after `10 min` without a failure), never sooner.
     fn gate_container(&mut self, c: &v1::Container, report_backoff: bool) {
         let now = Instant::now();
-        let d = self.sh.backoff.next(&backoff_key(&self.uid, &c.name), now);
+        let d = self
+            .sh
+            .backoff
+            .next(&container_backoff_key(&self.uid, c), now);
         self.st.container_retry.insert(
             c.name.clone(),
             RetryGate {
@@ -3557,7 +3573,7 @@ impl<E: KubeletEnv> Worker<E> {
             let delay = self
                 .sh
                 .backoff
-                .delay(&backoff_key(&self.uid, &c.name))
+                .delay(&container_backoff_key(&self.uid, c))
                 .unwrap_or(rem);
             self.report_backoff(c, init, delay, first).await;
         }
@@ -7452,7 +7468,7 @@ impl<E: KubeletEnv> Worker<E> {
         if self.retry_gated(c, init).await {
             return Ok(false);
         }
-        let key = backoff_key(&self.uid, &c.name);
+        let key = container_backoff_key(&self.uid, c);
         let since = self.instant_of(exited.exit.as_ref().map_or(0, |e| e.finished_ns));
         let now = Instant::now();
         if let Some(rem) = self.sh.backoff.remaining(&key, since, now) {
@@ -9402,6 +9418,12 @@ impl<E: KubeletEnv> Worker<E> {
             .owned_conditions
             .extend(self.st.resize_in_progress.iter().cloned());
         input.owned_conditions.extend(self.history_condition());
+        if crate::status::all_containers_could_restart(&pod.spec) {
+            let phase = crate::status::compute_phase(&pod, &input);
+            input
+                .owned_conditions
+                .push(restart_all::condition(phase, self.st.restarting_all));
+        }
         if let Some((message, _)) = self.kubelet_disruption() {
             // Upstream `evictPod` / node shutdown: `DisruptionTarget` /
             // `TerminationByKubelet`.
