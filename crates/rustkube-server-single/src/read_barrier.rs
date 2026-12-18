@@ -228,4 +228,186 @@ mod tests {
         .await;
         other.inner().shutdown();
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn list_reuse_confirmed_read_index_across_encodings_and_params() {
+        use rk_apiserver::{ApiPipeline, RestReply, RestRequest};
+        use rk_client_api::Identity;
+        use rk_wire::Method;
+
+        let store = crate::store::tests::mem_ha();
+        let pipeline = ApiPipeline::new(store.clone());
+        let admin = Identity::new("test-admin").with_group("system:masters");
+
+        // Seed 2 ConfigMaps so `limit=1` yields a continuation token.
+        let seed_cm = |name: &str| {
+            format!(
+                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"{name}","namespace":"default"}},"data":{{"k":"v"}}}}"#
+            )
+        };
+        for name in ["cm-a", "cm-b"] {
+            let body = seed_cm(name);
+            let req = RestRequest {
+                method: Method::Post,
+                target: "/api/v1/namespaces/default/configmaps",
+                accept: "application/json",
+                content_type: "application/json",
+                body: body.as_bytes(),
+                identity: &admin,
+                user_agent: "test",
+                raw_items: false,
+                if_none_match: "",
+                accept_encoding: "",
+            };
+            let _ = pipeline.handle_with_method_shared("POST", &req).await;
+        }
+
+        let rev = store.read_index().await.unwrap();
+        let reads = || {
+            store
+                .inner()
+                .status()
+                .expect("status")
+                .stats
+                .node
+                .reads_confirmed
+        };
+
+        let do_list = |target: &str, accept: &str, barrier: Option<Revision>| {
+            let pipeline = &pipeline;
+            let admin = &admin;
+            let store = &store;
+            let target = target.to_owned();
+            let accept = accept.to_owned();
+            async move {
+                let token = pipeline
+                    .authorize_request_token("GET", &target, admin)
+                    .await
+                    .expect("preauth");
+                let req = RestRequest {
+                    method: Method::Get,
+                    target: &target,
+                    accept: &accept,
+                    content_type: "",
+                    body: &[],
+                    identity: admin,
+                    user_agent: "test",
+                    raw_items: false,
+                    if_none_match: "",
+                    accept_encoding: "",
+                };
+                Box::pin(handle_preauth_with_barrier(
+                    pipeline,
+                    "GET",
+                    &req,
+                    &token,
+                    barrier.map(|r| (store.inner(), r)),
+                ))
+                .await
+            }
+        };
+
+        let accepts = [
+            "application/json",
+            "application/vnd.kubernetes.protobuf",
+            "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io",
+        ];
+
+        for accept in accepts {
+            let b = reads();
+            for target in [
+                "/api/v1/namespaces/default/configmaps",
+                "/api/v1/namespaces/default/configmaps?resourceVersion=0",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?resourceVersion={}&resourceVersionMatch=Exact",
+                    rev.0
+                ),
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?resourceVersion={}&resourceVersionMatch=NotOlderThan",
+                    rev.0
+                ),
+            ] {
+                let reply = do_list(target, accept, Some(rev)).await;
+                let RestReply::Response(resp) = reply else {
+                    panic!("expected Response for {target} ({accept})");
+                };
+                assert_eq!(resp.code, 200, "{target} ({accept})");
+            }
+            assert_eq!(
+                reads(),
+                b,
+                "confirmed barrier must suppress extra ReadIndex for {accept}"
+            );
+        }
+
+        // Consistent continuation (`limit=1`).
+        let RestReply::Response(page1) = do_list(
+            "/api/v1/namespaces/default/configmaps?limit=1",
+            "application/json",
+            Some(rev),
+        )
+        .await
+        else {
+            panic!("expected page1 response");
+        };
+        let v: serde_json::Value = serde_json::from_slice(&page1.body).unwrap();
+        let cont = v["metadata"]["continue"].as_str().expect("continue token");
+        let b = reads();
+        let RestReply::Response(page2) = do_list(
+            &format!("/api/v1/namespaces/default/configmaps?limit=1&continue={cont}"),
+            "application/json",
+            Some(rev),
+        )
+        .await
+        else {
+            panic!("expected page2 response");
+        };
+        assert_eq!(page2.code, 200);
+        assert_eq!(reads(), b, "consistent continuation must reuse barrier");
+
+        // Inconsistent continuation (`rv: -1`): base64url(`{"v":"meta.k8s.io/v1","rv":-1,"start":"default/cm-b"}`).
+        let neg_tok = "eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6LTEsInN0YXJ0IjoiZGVmYXVsdC9jbS1iIn0";
+        let b = reads();
+        let RestReply::Response(neg_resp) = do_list(
+            &format!("/api/v1/namespaces/default/configmaps?continue={neg_tok}"),
+            "application/json",
+            Some(rev),
+        )
+        .await
+        else {
+            panic!("expected inconsistent continuation response");
+        };
+        assert_eq!(neg_resp.code, 200);
+        assert_eq!(
+            reads(),
+            b,
+            "inconsistent continuation must reuse confirmed barrier"
+        );
+
+        // Insufficient confirmed revision (`rev + 100`) must issue a real ReadIndex.
+        let b = reads();
+        let _ = do_list(
+            "/api/v1/namespaces/default/configmaps",
+            "application/json",
+            Some(Revision(rev.0 + 100)),
+        )
+        .await;
+        assert!(
+            reads() > b,
+            "insufficient confirmed revision must run ReadIndex"
+        );
+
+        // No barrier (`None`) must issue a real ReadIndex.
+        let b = reads();
+        let _ = do_list(
+            "/api/v1/namespaces/default/configmaps",
+            "application/json",
+            None,
+        )
+        .await;
+        assert!(reads() > b, "missing barrier must run ReadIndex");
+
+        store.inner().shutdown();
+    }
 }

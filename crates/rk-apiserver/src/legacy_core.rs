@@ -478,7 +478,7 @@ mod tests {
             if_none_match: "",
             accept_encoding: "",
         };
-        pipe.handle(&req)
+        Box::pin(pipe.handle(&req))
             .await
             .into_response()
             .expect("expected non-streaming response")

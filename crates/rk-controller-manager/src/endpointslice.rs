@@ -912,7 +912,7 @@ where
                     updated.endpoints = Some(want.endpoints.clone());
                     updated.ports = Some(want.ports.clone());
                     // Upstream controller bootstrap RBAC grants `update` without `patch`.
-                    let written = self
+                    let written = match self
                         .ctx
                         .sink
                         .update_typed(
@@ -920,7 +920,12 @@ where
                             &updated,
                             &rk_client_api::UpdateOptions::default(),
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(w) => w,
+                        Err(e) if is_conflict(&e) => return Ok(ReconcileAction::Requeue),
+                        Err(e) => return Err(e),
+                    };
                     self.tracker.wrote(key, &written);
                 }
                 None => to_create.push(want),
@@ -929,11 +934,16 @@ where
         // 3. Create missing slices, then delete stale ones.
         for want in to_create {
             let slice = Kube::new(self.build_slice(&svc, want, &labels));
-            let written = self
+            let written = match self
                 .ctx
                 .sink
                 .create_typed(&self.ctx.request, &slice, &CreateOptions::default())
-                .await?;
+                .await
+            {
+                Ok(w) => w,
+                Err(e) if is_conflict(&e) => return Ok(ReconcileAction::Requeue),
+                Err(e) => return Err(e),
+            };
             self.tracker.wrote(key, &written);
         }
         let mut action = ReconcileAction::Done;

@@ -556,6 +556,20 @@ impl core::fmt::Debug for EndpointsInformers {
     }
 }
 
+/// Cap on tracked per-key conflict streaks so transient cardinality spikes
+/// cannot grow controller memory unboundedly.
+const MAX_CONFLICT_STREAKS: usize = 1024;
+/// First consecutive 409 conflict that emits a bounded diagnostic Warning event.
+const PERSISTENT_CONFLICT_FIRST_WARN: u32 = 5;
+/// Repeat cadence for diagnostic Warning events while conflicts persist.
+const PERSISTENT_CONFLICT_WARN_EVERY: u32 = 16;
+
+fn should_warn_conflict_streak(streak: u32) -> bool {
+    streak == PERSISTENT_CONFLICT_FIRST_WARN
+        || (streak > PERSISTENT_CONFLICT_FIRST_WARN
+            && streak.is_multiple_of(PERSISTENT_CONFLICT_WARN_EVERY))
+}
+
 /// Legacy selector-backed `v1/Endpoints` reconciler.
 pub struct EndpointsController<C, S> {
     ctx: ControllerContext<C, S>,
@@ -563,6 +577,7 @@ pub struct EndpointsController<C, S> {
     pod_lister: Lister<PodObj>,
     ep_lister: Lister<EpObj>,
     max_capacity: usize,
+    conflict_streaks: std::sync::Mutex<BTreeMap<ObjectKey, u32>>,
 }
 
 impl<C, S> core::fmt::Debug for EndpointsController<C, S> {
@@ -625,7 +640,29 @@ where
             pod_lister: informers.pods.lister(),
             ep_lister: informers.endpoints.lister(),
             max_capacity: MAX_CAPACITY,
+            conflict_streaks: std::sync::Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn note_conflict(&self, key: &ObjectKey) -> u32 {
+        let mut map = self
+            .conflict_streaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !map.contains_key(key) && map.len() >= MAX_CONFLICT_STREAKS {
+            return 1;
+        }
+        let entry = map.entry(key.clone()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    fn clear_conflict(&self, key: &ObjectKey) {
+        let mut map = self
+            .conflict_streaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(key);
     }
 
     /// Overrides the over-capacity truncation limit (default [`MAX_CAPACITY`]).
@@ -650,7 +687,20 @@ where
     }
 
     /// Reconciles one `namespace/name` Service/Endpoints key.
+    /// Reconciles one Service key, clearing any recorded conflict streak on
+    /// every non-conflict outcome (success, no-op convergence, deletion,
+    /// selector removal, or non-conflict error) without holding the lock across
+    /// `.await`.
     pub async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
+        let res = self.sync_inner(key).await;
+        if !matches!(res, Ok(ReconcileAction::Requeue)) {
+            self.clear_conflict(key);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn sync_inner(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let Some(svc) = self.svc_lister.get(key.namespace(), key.name()) else {
             // Service deleted: delete ONLY an observed controller-managed
             // Endpoints object in cache (never issue a blind DELETE when cache
@@ -766,6 +816,35 @@ where
         match res {
             Ok(_) => Ok(ReconcileAction::Done),
             Err(e) if create && is_namespace_terminating(&e) => Ok(ReconcileAction::Done),
+            // A 409 Conflict comes either from a concurrent object-RV update
+            // or from an HA leader-election Lease fence check while the
+            // refreshed revision is still propagating (`409 AlreadyExists` is
+            // excluded by `is_conflict` and stays an error). Requeue without
+            // inflating `stats.errors` (matching the delete path), and emit a
+            // bounded Warning event only if conflicts persist.
+            Err(e) if is_conflict(&e) => {
+                let streak = self.note_conflict(key);
+                if should_warn_conflict_streak(streak) {
+                    let reason = if create {
+                        "FailedToCreateEndpoint"
+                    } else {
+                        "FailedToUpdateEndpoint"
+                    };
+                    self.ctx.emit_event(
+                        CONTROLLER_NAME,
+                        object_ref(&next.0),
+                        "Warning",
+                        reason,
+                        format!(
+                            "Persistent conflict ({streak} consecutive) while {} endpoint {}/{}: {e}",
+                            if create { "creating" } else { "updating" },
+                            svc.metadata.namespace,
+                            svc.metadata.name
+                        ),
+                    );
+                }
+                Ok(ReconcileAction::Requeue)
+            }
             Err(e) => {
                 let reason = if create {
                     "FailedToCreateEndpoint"
@@ -1509,5 +1588,228 @@ mod tests {
             stats.requeued >= 2,
             "both 409 Conflicts must have requeued through the controller workqueue: {stats:?}"
         );
+    }
+
+    #[test]
+    fn persistent_conflict_warning_cadence_is_bounded() {
+        let warned: Vec<u32> = (1..=40)
+            .filter(|&s| should_warn_conflict_streak(s))
+            .collect();
+        assert_eq!(warned, vec![5, 16, 32]);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn create_and_update_classify_conflict_already_exists_and_non_409() {
+        use std::sync::Mutex;
+
+        use rk_api_meta::Status;
+        use rk_client_api::mock::MockClient;
+        use rk_client_api::{
+            ClientError, CollectionRef, ContentFormat, DeleteResult, EncodedBody, ObjectRef,
+            PatchBody, PatchOptions, RawObject, RequestContext, ResourceObject, Subresource,
+        };
+        use rk_controller_runtime::RuntimeClock;
+        use rk_informer::SharedInformerFactory;
+
+        #[derive(Clone)]
+        struct ScriptedSink {
+            next: Arc<Mutex<std::collections::VecDeque<Result<RawObject, ControllerError>>>>,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl WriteSink for ScriptedSink {
+            fn preferred_format(&self) -> ContentFormat {
+                ContentFormat::Json
+            }
+            fn create(
+                &self,
+                _ctx: &RequestContext,
+                collection: &CollectionRef,
+                body: EncodedBody,
+                _opts: &CreateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                if collection.gvr.resource == "events" {
+                    let s = String::from_utf8_lossy(&body.bytes).into_owned();
+                    self.events.lock().unwrap().push(s);
+                    return core::future::ready(Ok(RawObject::from_body(body)));
+                }
+                core::future::ready(self.next.lock().unwrap().pop_front().unwrap())
+            }
+            fn update(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _body: EncodedBody,
+                _opts: &UpdateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                core::future::ready(self.next.lock().unwrap().pop_front().unwrap())
+            }
+            fn patch(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _patch: PatchBody,
+                _opts: &PatchOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                core::future::ready(Err(ControllerError::from_client(ClientError::from(
+                    Status::failure(501, "NotImplemented", "unused"),
+                ))))
+            }
+            fn delete(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _opts: &DeleteOptions,
+            ) -> impl core::future::Future<
+                Output = Result<DeleteResult<RawObject>, ControllerError>,
+            > + Send {
+                core::future::ready(Err(ControllerError::from_client(ClientError::from(
+                    Status::failure(501, "NotImplemented", "unused"),
+                ))))
+            }
+            fn create_subresource(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _subresource: &Subresource,
+                _body: EncodedBody,
+                _opts: &CreateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                core::future::ready(Err(ControllerError::from_client(ClientError::from(
+                    Status::failure(501, "NotImplemented", "unused"),
+                ))))
+            }
+            fn update_subresource(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _subresource: &Subresource,
+                _body: EncodedBody,
+                _opts: &UpdateOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                core::future::ready(Err(ControllerError::from_client(ClientError::from(
+                    Status::failure(501, "NotImplemented", "unused"),
+                ))))
+            }
+            fn patch_subresource(
+                &self,
+                _ctx: &RequestContext,
+                _target: &ObjectRef,
+                _subresource: &Subresource,
+                _patch: PatchBody,
+                _opts: &PatchOptions,
+            ) -> impl core::future::Future<Output = Result<RawObject, ControllerError>> + Send
+            {
+                core::future::ready(Err(ControllerError::from_client(ClientError::from(
+                    Status::failure(501, "NotImplemented", "unused"),
+                ))))
+            }
+        }
+
+        let err = |code: i32, reason: &str, msg: &str| {
+            Err(ControllerError::from_client(ClientError::from(
+                Status::failure(code, reason, msg.to_owned()),
+            )))
+        };
+
+        let mock = MockClient::new();
+        let mut svc = Service::default();
+        svc.metadata.name = "web".to_owned();
+        svc.metadata.namespace = "default".to_owned();
+        svc.spec.selector = Some(BTreeMap::from([("app".to_owned(), "web".to_owned())]));
+        let svc_obj = Kube::new(svc);
+        mock.seed_object(
+            &ObjectRef::new(SvcObj::gvr(), NamespaceScope::namespaced("default"), "web"),
+            RawObject::from_body(svc_obj.encode(ContentFormat::Json).unwrap()),
+        )
+        .unwrap();
+
+        let factory = SharedInformerFactory::new(mock.clone());
+        let informers = EndpointsInformers {
+            services: factory.informer::<SvcObj>().unwrap(),
+            pods: factory.informer::<PodObj>().unwrap(),
+            endpoints: factory.informer::<EpObj>().unwrap(),
+        };
+        let handle = factory.start().unwrap();
+        handle.wait_for_cache_sync().await.unwrap();
+
+        let ok_ep = Ok(RawObject::from_body(EncodedBody::new(
+            ContentFormat::Json,
+            rk_client_api::Bytes::from_static(br#"{"apiVersion":"v1","kind":"Endpoints","metadata":{"name":"web","namespace":"default"}}"#),
+        )));
+        let queue = std::collections::VecDeque::from([
+            // 1. Object RV conflict -> Requeue
+            err(409, "Conflict", "object RV changed"),
+            // 2. Lease fence conflict -> Requeue
+            err(409, "Conflict", "leader election Lease fence lost"),
+            // 3-5. Persistent conflicts up to 5 -> Requeue
+            err(409, "Conflict", "still conflicting"),
+            err(409, "Conflict", "still conflicting"),
+            err(409, "Conflict", "still conflicting"),
+            // 6. Success clears streak
+            ok_ep,
+            // 7. AlreadyExists (409, reason=AlreadyExists) stays Err
+            err(409, "AlreadyExists", "already exists"),
+            // 8. Fresh conflict after error starts at 1, then non-409 clears it
+            err(409, "Conflict", "intermittent"),
+            // 9. Non-409 (500) stays Err and clears streak
+            err(500, "InternalError", "boom"),
+            // 10. Conflict on a key that then becomes selectorless/missing clears streak
+            err(409, "Conflict", "before no-op convergence"),
+        ]);
+        let sink = ScriptedSink {
+            next: Arc::new(Mutex::new(queue)),
+            events: Arc::new(Mutex::new(Vec::new())),
+        };
+        let ctx =
+            ControllerContext::new(mock, sink, RequestContext::default(), RuntimeClock::System);
+        let ctrl = EndpointsController::new(ctx, &informers);
+        let key = ObjectKey::namespaced("default", "web");
+
+        for i in 1..=5 {
+            let act = ctrl.sync(&key).await.expect("409 must requeue");
+            assert_eq!(act, ReconcileAction::Requeue, "attempt {i}");
+            assert_eq!(
+                ctrl.conflict_streaks.lock().unwrap().get(&key).copied(),
+                Some(i)
+            );
+        }
+        assert_eq!(ctrl.sync(&key).await.unwrap(), ReconcileAction::Done);
+        assert!(!ctrl.conflict_streaks.lock().unwrap().contains_key(&key));
+        assert!(ctrl.sync(&key).await.is_err(), "AlreadyExists must error");
+        assert_eq!(ctrl.sync(&key).await.unwrap(), ReconcileAction::Requeue);
+        assert_eq!(
+            ctrl.conflict_streaks.lock().unwrap().get(&key).copied(),
+            Some(1)
+        );
+        assert!(ctrl.sync(&key).await.is_err(), "500 must error");
+        assert!(!ctrl.conflict_streaks.lock().unwrap().contains_key(&key));
+
+        // Conflict -> no-op convergence (deleted Service -> Done) clears streak.
+        assert_eq!(ctrl.sync(&key).await.unwrap(), ReconcileAction::Requeue);
+        assert_eq!(
+            ctrl.conflict_streaks.lock().unwrap().get(&key).copied(),
+            Some(1)
+        );
+        let gone_key = ObjectKey::namespaced("default", "gone");
+        ctrl.conflict_streaks
+            .lock()
+            .unwrap()
+            .insert(gone_key.clone(), 4);
+        assert_eq!(ctrl.sync(&gone_key).await.unwrap(), ReconcileAction::Done);
+        assert!(
+            !ctrl
+                .conflict_streaks
+                .lock()
+                .unwrap()
+                .contains_key(&gone_key)
+        );
+        handle.shutdown_and_join().await;
     }
 }

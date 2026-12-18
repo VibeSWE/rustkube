@@ -4164,10 +4164,14 @@ where
             }
         }
         if n.target == Target::PartialObjectMetadataList && !c.req.raw_items {
-            let (meta, metas) = self.list_metadata_erased(ops, ns, &lp).await?;
+            let (meta, metas) = self
+                .list_metadata_erased_with_confirmed(ops, ns, &lp, c.confirmed_read_index)
+                .await?;
             return self.partial_metas_reply(c, n, meta, metas);
         }
-        let (meta, items) = self.list_erased(ops, ns, &lp).await?;
+        let (meta, items) = self
+            .list_erased_with_confirmed(ops, ns, &lp, c.confirmed_read_index)
+            .await?;
         self.items_reply_erased(ops, c, n, meta, items)
     }
 
