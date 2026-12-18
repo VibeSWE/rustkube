@@ -55,11 +55,12 @@ if [[ -n "$cflag" ]]; then
     done
 fi
 
-# Linux ELF linker hygiene: section GC, safe ICF, optional RELR compact relative
+# Linux GNU ELF linker hygiene: section GC, safe ICF, optional RELR compact relative
 # relocs (decoupled from lld via RUSTKUBE_USE_RELR so glibc 2.35 builds still
 # get lld + safe ICF + text-section-prefix ordering), and hot/cold .text prefix
-# preservation for minimal RssFile page working sets.
-if [[ "$target" == *-linux-* ]]; then
+# preservation for minimal RssFile page working sets. Skip `-Wl,` flags on musl
+# where rustc invokes rust-lld directly (and already passes --gc-sections).
+if [[ "$target" == *-linux-gnu ]]; then
     append_rustflag "-Clink-arg=-Wl,--gc-sections"
     if [[ "${RUSTKUBE_USE_LLD:-1}" == "1" ]] && command -v ld.lld >/dev/null 2>&1; then
         append_rustflag "-Clink-arg=-fuse-ld=lld"
