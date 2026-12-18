@@ -228,6 +228,30 @@ impl ContainerAlloc {
         r
     }
 
+    /// Effective container allocation for cgroup actuation and resize-restart
+    /// comparison (upstream `kuberuntime_manager.go`
+    /// `containerResourcesFromRequirements` + `kubeutil.GetLimits`): an absent
+    /// or zero container CPU/memory limit inherits the pod-level limit.
+    #[must_use]
+    pub fn effective_with_pod(&self, pod: Option<&Self>) -> Self {
+        let pick_limit = |c: Option<&Quantity>, p: Option<&Quantity>| match c {
+            Some(q) if !q.is_zero() => Some(q.clone()),
+            _ => p.filter(|q| !q.is_zero()).cloned(),
+        };
+        Self {
+            cpu_request: self.cpu_request.clone(),
+            memory_request: self.memory_request.clone(),
+            cpu_limit: pick_limit(
+                self.cpu_limit.as_ref(),
+                pod.and_then(|p| p.cpu_limit.as_ref()),
+            ),
+            memory_limit: pick_limit(
+                self.memory_limit.as_ref(),
+                pod.and_then(|p| p.memory_limit.as_ref()),
+            ),
+        }
+    }
+
     /// `true` when none of the four resizable cpu/memory fields are set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -411,6 +435,11 @@ pub fn try_pod_requests(pod: &v1::Pod) -> std::result::Result<(i64, i64), Reject
 pub fn pod_requests(pod: &v1::Pod) -> (i64, i64) {
     try_pod_requests(pod).unwrap_or((i64::MAX, i64::MAX))
 }
+
+pub use crate::pod_resources::{
+    aggregate_container_memory_requests, is_pod_level_requests_set, is_pod_level_requirements_set,
+    is_pod_level_resources_set, pod_requests_list,
+};
 
 /// A pod the node cannot admit (upstream `PodAdmitResult{Admit: false}`).
 #[derive(Clone, Debug, Eq, PartialEq)]

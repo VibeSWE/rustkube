@@ -407,6 +407,8 @@ pub struct LaunchSpec {
     /// assert it. Gates a non-privileged [`LaunchMount::devices`] bind
     /// ([`check_launch_devcg`]).
     pub devcg_attached: bool,
+    /// `--oom-score-adj <score>` (`-1000..=1000`, `container` mode).
+    pub oom_score_adj: Option<i32>,
     /// `--device`, F-300: device-plugin devices ([`crate::api::ContainerSpec::devices`]),
     /// each allowed by the leaf's device program and bind-mounted from its
     /// passed fd ([`bind_allocated_devices`]); `--isolation full`, a rootfs
@@ -775,6 +777,9 @@ impl LaunchSpec {
             "--cpu-quota-us" => self.limits.cpu_quota_us = num(it.next(), "--cpu-quota-us")?,
             "--cpu-period-us" => self.limits.cpu_period_us = num(it.next(), "--cpu-period-us")?,
             "--cpu-shares" => self.limits.cpu_shares = num(it.next(), "--cpu-shares")?,
+            "--oom-score-adj" => {
+                self.oom_score_adj = Some(crate::oom::parse(num(it.next(), "--oom-score-adj")?)?);
+            }
             "--uid" => self.uid = Some(num(it.next(), "--uid")?),
             "--gid" => self.gid = Some(num(it.next(), "--gid")?),
             "--group" => self.groups.push(num(it.next(), "--group")?),
@@ -899,6 +904,7 @@ impl LaunchSpec {
             ("--uid", self.uid.map(|u| u.to_string())),
             ("--gid", self.gid.map(|g| g.to_string())),
             ("--caps", self.caps.map(|c| format!("{c:x}"))),
+            ("--oom-score-adj", self.oom_score_adj.map(|s| s.to_string())),
             ("--tty-size", self.tty_size.map(|(r, c)| format!("{r}x{c}"))),
             (
                 "--volume-root-ident",
@@ -1699,16 +1705,22 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
         }
         None => None,
     };
-    let res = launch_payload(
-        sock,
-        spec,
-        id,
-        full,
-        f,
-        vroot.as_ref(),
-        (mount_fds, device_fds),
-        pid_target.as_ref(),
-    );
+    let res = match spec.oom_score_adj {
+        Some(score) => step("set oom_score_adj", crate::oom::apply(score)),
+        None => Ok(()),
+    }
+    .and_then(|()| {
+        launch_payload(
+            sock,
+            spec,
+            id,
+            full,
+            f,
+            vroot.as_ref(),
+            (mount_fds, device_fds),
+            pid_target.as_ref(),
+        )
+    });
     if res.is_err() {
         if let Some(g) = &leaf {
             g.rollback();
@@ -2794,6 +2806,7 @@ fn launch_payload(
     // from the launcher's own applied bits, never from rt's argv.
     let init_spec = LaunchSpec {
         devcg_attached: f & cgroup::applied::DEVICES != 0,
+        oom_score_adj: None,
         ..spec.clone()
     };
     cmd.arg("init")

@@ -2358,6 +2358,7 @@ fn container_spec_inner(cfg: &ContainerConfig, open_mounts: bool) -> Result<Cont
         apparmor_profile,
         devices: device_specs(cfg)?,
         stop_signal: rustkube_rt::api::canonical_stop_signal(cfg.stop_signal).map(i32::from),
+        oom_score_adj: rustkube_rt::api::canonical_oom_score_adj(cfg.oom_score_adj),
     })
 }
 

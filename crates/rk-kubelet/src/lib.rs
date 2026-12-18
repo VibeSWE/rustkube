@@ -78,6 +78,7 @@ pub mod node;
 pub mod node_drain;
 pub mod node_shutdown;
 pub mod pod_lookup;
+pub mod pod_resources;
 pub(crate) mod pod_worker;
 pub mod prior_checkpoint;
 pub mod probes;

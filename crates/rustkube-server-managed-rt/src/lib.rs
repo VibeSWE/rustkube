@@ -1730,6 +1730,18 @@ impl OwnedCgroup {
                             path.display()
                         ))
                     })?;
+                    // After `validate_fresh_dir` proved the pinned inode is our
+                    // fresh, empty, private directory (catching any 0755 swap in
+                    // the `mkdirat`..`openat` window), grant read+traverse (`0755`,
+                    // never group/other write) to match `kubepods.slice` and
+                    // `pod-<uid>` so non-root restricted pods mounting
+                    // `/sys/fs/cgroup` can traverse to their own pod cgroup.
+                    rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o755)).map_err(|e| {
+                        err_server(format!(
+                            "chmod verified owned cgroup {} to 0755: {e}",
+                            path.display()
+                        ))
+                    })?;
                     return Ok(Self {
                         path,
                         parent_fd,
@@ -6159,10 +6171,15 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("cg");
-        // A normal create is private (0700) and passes validation.
+        // A normal create is verified private (0700) during creation, then
+        // widened to non-writable 0755 so non-root pods can traverse cgroupfs.
         let ok = OwnedCgroup::create(&parent).unwrap();
         let mode = std::fs::metadata(ok.path()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "created private: {mode:o}");
+        assert_eq!(
+            mode & 0o777,
+            0o755,
+            "created 0755 after verification: {mode:o}"
+        );
         let name = ok.path().file_name().unwrap().to_str().unwrap();
         assert_eq!(
             name.len(),

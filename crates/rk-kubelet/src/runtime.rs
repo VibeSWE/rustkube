@@ -1996,6 +1996,8 @@ pub struct ContainerConfig {
     pub pod_namespaces: Option<PodNamespaceModes>,
     /// Graceful stop signal (`lifecycle.stopSignal` > OCI image `StopSignal` > `SIGTERM`).
     pub stop_signal: Option<i32>,
+    /// Linux `oom_score_adj` (`-1000..=1000`, upstream `qos.GetContainerOOMScoreAdjust`).
+    pub oom_score_adj: Option<i32>,
 }
 
 /// `ExecSync` result.

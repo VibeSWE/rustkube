@@ -154,6 +154,11 @@ pub struct PodStatusInput {
     /// `PodResizeInProgress`, `DisruptionTarget`): they replace any
     /// same-typed condition of the previous status.
     pub owned_conditions: Vec<v1::PodCondition>,
+    /// Pod-level allocated requests (`status.allocatedResources`, KEP-2837 /
+    /// `InPlacePodLevelResourcesVerticalScaling`).
+    pub allocated_resources: Option<BTreeMap<String, rk_api_meta::Quantity>>,
+    /// Pod-level actuated/effective resources (`status.resources`).
+    pub resources: Option<Box<v1::ResourceRequirements>>,
 }
 
 /// F340-R3-7: pod condition type reporting containers held because their
@@ -1514,6 +1519,8 @@ fn compute_pod_status_tracked(
             .status
             .node_allocatable_resource_claim_statuses
             .clone(),
+        allocated_resources: input.allocated_resources.clone(),
+        resources: input.resources.clone(),
         ..v1::PodStatus::default()
     };
     crate::termination::truncate_messages(pod, &mut status);
@@ -1620,6 +1627,8 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         message,
         ephemeral,
         owned_conditions,
+        allocated_resources,
+        resources,
     } = a;
     *sandbox_ready == b.sandbox_ready
         && *terminating == b.terminating
@@ -1630,6 +1639,12 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         && *message == b.message
         // `PodCondition` holds only strings, integers and `Time`s: exact.
         && *owned_conditions == b.owned_conditions
+        && same_quantities(allocated_resources.as_ref(), b.allocated_resources.as_ref())
+        && match (resources.as_deref(), b.resources.as_deref()) {
+            (None, None) => true,
+            (Some(x), Some(y)) => same_resources(x, y),
+            _ => false,
+        }
         && same_views(init, &b.init)
         && same_views(app, &b.app)
         && same_views(ephemeral, &b.ephemeral)
