@@ -156,8 +156,8 @@ mod tests {
     use rk_controller_runtime::{ElectionStep, LeaderElectionConfig, LeaseElector};
     use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
     use rk_store_api::{
-        BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
-        TxnOutcome, TxnRequest,
+        BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, KvStore, ListPage, Revision,
+        StoreError, TxnOutcome, TxnRequest,
     };
     use rk_wal::{Geometry, MemStore};
     use tokio::sync::oneshot;
@@ -343,6 +343,7 @@ mod tests {
         extra_pauses: Arc<StdMutex<VecDeque<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
         get_pause: Arc<StdMutex<GetPauseSlot>>,
         fenced_attempts: Arc<AtomicUsize>,
+        recorded_batches: Arc<StdMutex<Vec<Vec<(Bytes, ExpectRev, bool)>>>>,
         next_err: Arc<StdMutex<Option<StoreError>>>,
     }
 
@@ -414,6 +415,15 @@ mod tests {
                 let fenced = req.ops.iter().any(|op| op.op.is_check());
                 let slot = if fenced {
                     this.fenced_attempts.fetch_add(1, Ordering::SeqCst);
+                    let sig: Vec<(Bytes, ExpectRev, bool)> = req
+                        .ops
+                        .iter()
+                        .map(|op| (op.key.clone(), op.expect, op.op.is_check()))
+                        .collect();
+                    this.recorded_batches
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(sig);
                     let first = this
                         .pause
                         .lock()
@@ -506,6 +516,7 @@ mod tests {
             extra_pauses: Arc::default(),
             get_pause: Arc::default(),
             fenced_attempts: Arc::default(),
+            recorded_batches: Arc::default(),
             next_err: Arc::default(),
         };
         let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
@@ -655,6 +666,7 @@ mod tests {
             extra_pauses: Arc::default(),
             get_pause: Arc::clone(&get_pause),
             fenced_attempts: Arc::default(),
+            recorded_batches: Arc::default(),
             next_err: Arc::default(),
         };
         let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
@@ -915,6 +927,7 @@ mod tests {
             extra_pauses: Arc::default(),
             get_pause: Arc::default(),
             fenced_attempts: Arc::default(),
+            recorded_batches: Arc::default(),
             next_err: Arc::default(),
         };
         let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store.clone())));
@@ -999,6 +1012,16 @@ mod tests {
             .unwrap()
             .expect("self-renewed write must succeed");
         assert_eq!(h.attempts(), 2);
+        // Verify primary mutation + all side-op keys/preconditions are identical
+        // across attempts and only the trailing Lease fence revision advanced.
+        let batches = h.store.recorded_batches.lock().unwrap().clone();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), batches[1].len());
+        let fence_idx = batches[0].len() - 1;
+        assert_eq!(&batches[0][..fence_idx], &batches[1][..fence_idx]);
+        assert_eq!(batches[0][fence_idx].0, batches[1][fence_idx].0);
+        assert!(batches[0][fence_idx].2 && batches[1][fence_idx].2);
+        assert_ne!(batches[0][fence_idx].1, batches[1][fence_idx].1);
         let pod_ref = ObjectRef::new(
             GroupVersionResource::core_v1("pods"),
             NamespaceScope::Namespaced("default".to_owned()),

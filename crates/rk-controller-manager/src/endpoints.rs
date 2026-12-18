@@ -687,8 +687,20 @@ where
     }
 
     /// Reconciles one `namespace/name` Service/Endpoints key.
-    #[allow(clippy::too_many_lines)]
+    /// Reconciles one Service key, clearing any recorded conflict streak on
+    /// every non-conflict outcome (success, no-op convergence, deletion,
+    /// selector removal, or non-conflict error) without holding the lock across
+    /// `.await`.
     pub async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
+        let res = self.sync_inner(key).await;
+        if !matches!(res, Ok(ReconcileAction::Requeue)) {
+            self.clear_conflict(key);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn sync_inner(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let Some(svc) = self.svc_lister.get(key.namespace(), key.name()) else {
             // Service deleted: delete ONLY an observed controller-managed
             // Endpoints object in cache (never issue a blind DELETE when cache
@@ -802,14 +814,8 @@ where
         };
 
         match res {
-            Ok(_) => {
-                self.clear_conflict(key);
-                Ok(ReconcileAction::Done)
-            }
-            Err(e) if create && is_namespace_terminating(&e) => {
-                self.clear_conflict(key);
-                Ok(ReconcileAction::Done)
-            }
+            Ok(_) => Ok(ReconcileAction::Done),
+            Err(e) if create && is_namespace_terminating(&e) => Ok(ReconcileAction::Done),
             // A 409 Conflict comes either from a concurrent object-RV update
             // or from an HA leader-election Lease fence check while the
             // refreshed revision is still propagating (`409 AlreadyExists` is
@@ -1749,8 +1755,12 @@ mod tests {
             ok_ep,
             // 7. AlreadyExists (409, reason=AlreadyExists) stays Err
             err(409, "AlreadyExists", "already exists"),
-            // 8. Non-409 (500) stays Err
+            // 8. Fresh conflict after error starts at 1, then non-409 clears it
+            err(409, "Conflict", "intermittent"),
+            // 9. Non-409 (500) stays Err and clears streak
             err(500, "InternalError", "boom"),
+            // 10. Conflict on a key that then becomes selectorless/missing clears streak
+            err(409, "Conflict", "before no-op convergence"),
         ]);
         let sink = ScriptedSink {
             next: Arc::new(Mutex::new(queue)),
@@ -1772,7 +1782,33 @@ mod tests {
         assert_eq!(ctrl.sync(&key).await.unwrap(), ReconcileAction::Done);
         assert!(!ctrl.conflict_streaks.lock().unwrap().contains_key(&key));
         assert!(ctrl.sync(&key).await.is_err(), "AlreadyExists must error");
+        assert_eq!(ctrl.sync(&key).await.unwrap(), ReconcileAction::Requeue);
+        assert_eq!(
+            ctrl.conflict_streaks.lock().unwrap().get(&key).copied(),
+            Some(1)
+        );
         assert!(ctrl.sync(&key).await.is_err(), "500 must error");
+        assert!(!ctrl.conflict_streaks.lock().unwrap().contains_key(&key));
+
+        // Conflict -> no-op convergence (deleted Service -> Done) clears streak.
+        assert_eq!(ctrl.sync(&key).await.unwrap(), ReconcileAction::Requeue);
+        assert_eq!(
+            ctrl.conflict_streaks.lock().unwrap().get(&key).copied(),
+            Some(1)
+        );
+        let gone_key = ObjectKey::namespaced("default", "gone");
+        ctrl.conflict_streaks
+            .lock()
+            .unwrap()
+            .insert(gone_key.clone(), 4);
+        assert_eq!(ctrl.sync(&gone_key).await.unwrap(), ReconcileAction::Done);
+        assert!(
+            !ctrl
+                .conflict_streaks
+                .lock()
+                .unwrap()
+                .contains_key(&gone_key)
+        );
         handle.shutdown_and_join().await;
     }
 }
