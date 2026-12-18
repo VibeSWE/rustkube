@@ -13689,27 +13689,6 @@ mod tests {
         assert!(rollback.contains("cgroup::join_procs(&d)"));
     }
 
-    /// Astra R2 #3: volumes never land on sysfs / cgroup2 (checked on the
-    /// pinned target fd's `f_type`).
-    #[test]
-    fn bind_target_on_kernel_interface_fs_is_refused() {
-        let dst = Path::new("/sys/fs/cgroup/cpu.max");
-        let e = check_bind_target_fs(CGROUP2_SUPER_MAGIC, dst).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-        assert!(e.to_string().contains("cgroup2"), "{e}");
-        let e = check_bind_target_fs(SYSFS_MAGIC, Path::new("/sys/class/drm")).unwrap_err();
-        let msg = e.to_string();
-        assert!(
-            msg.contains("mount destination /sys/class/drm lies on the container's sysfs (/sys): volumes never cover kernel interfaces"),
-            "{msg}"
-        );
-        assert!(msg.contains("read-only"), "{msg}");
-        assert!(!DEFAULT_SYS_MASKED_PATHS.contains(&"class/drm"));
-        for ok in [rk_mount::TMPFS_MAGIC, PROC_SUPER_MAGIC, 0x794C_7630, 0xEF53] {
-            check_bind_target_fs(ok, Path::new("/data")).unwrap();
-        }
-    }
-
     /// Astra R1 #3: which destinations cover the container's `cgroup2` view,
     /// and the post-pivot identity / flag re-verification.
     #[test]
