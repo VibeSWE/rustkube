@@ -213,6 +213,9 @@ pub struct CsiVolume {
     /// (PR52-A2-04-R4-01): the CSI host must hold its target without
     /// republishing cached inputs while keeping its pinned mount intact.
     pub refresh_held: bool,
+    /// `CSIDriver.spec.attachRequired` (`Some(false)` for non-attachable
+    /// drivers and adopted local-path PVs).
+    pub attachable: Option<bool>,
     /// `true` when this [`CsiVolume`] was synthesized from an adopted
     /// `rancher.io/local-path` `hostPath` or `local` PV lacking `spec.csi`
     /// (PR52-A2-05-R4-02): preserves non-CSI local semantics and does not
@@ -1630,6 +1633,7 @@ async fn resolve_claim<C: RkClient>(
         // `pkg/volume/local`) and must never wait on a CSI `VolumeAttachment`,
         // even if the cluster-wide `local.csi.rustkube.io` `CSIDriver` object
         // is deleted while the node plugin stays registered.
+        csi.attachable = Some(false);
         return Ok(ClaimSource::Csi(Box::new(csi)));
     }
     resolve_csi_attachment(client, ctx, fetch, csi, driver_cache, out).await
@@ -1666,7 +1670,9 @@ async fn resolve_csi_attachment<C: RkClient>(
             )));
         }
     }
-    if rk_volume_binding::attach_required(driver) {
+    let attach = rk_volume_binding::attach_required(driver);
+    csi.attachable = Some(attach);
+    if attach {
         if node_name.is_empty() {
             return Ok(ClaimSource::Pending(format!(
                 "persistentvolume {} ({}): pod has no nodeName yet for VolumeAttachment lookup",

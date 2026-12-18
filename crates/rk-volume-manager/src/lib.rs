@@ -53,6 +53,7 @@ mod mountinfo;
 mod observe;
 mod paths;
 mod reconstruct;
+mod stage_policy;
 mod state;
 mod types;
 

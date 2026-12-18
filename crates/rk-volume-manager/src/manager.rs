@@ -1492,22 +1492,7 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>, hold
         // place, no RPC) and had no earlier intent rolls back to absent,
         // with nothing scheduled. Any other failure leaves it staging
         // (uncertain), reported until it is unstaged.
-        (Op::Stage { verify: false, .. }, Err(e)) => {
-            if e.is_pre_dispatch() && !v.stage_dispatched {
-                if v.stage_layout != StageLayout::Retry {
-                    v.global = GlobalMountState::NotStaged;
-                    v.stage_layout = StageLayout::Sweep;
-                }
-                if v.reconstructed {
-                    v.stage_pv.clear();
-                    v.stage_pv_uid.clear();
-                    v.stage_pv_uid_durable = false;
-                }
-            } else {
-                v.stage_dispatched = true;
-                v.stage_layout = StageLayout::Clean;
-            }
-        }
+        (Op::Stage { verify: false, .. }, Err(e)) => crate::stage_policy::apply_stage_error(v, e),
         // A teardown superseded by a newer desire before its intent was
         // written (r9 R9-2): the stage was never touched, and is staged
         // again first (an idempotent `NodeStageVolume`) before any publish.
@@ -2651,6 +2636,7 @@ fn desires_changed<B: VolumeBackend>(
         let desired = st.dsw.volume(key).is_some_and(|d| !d.pods.is_empty());
         if desired {
             adopt_unrecorded(shared, st, key);
+            crate::stage_policy::sync_desired_attachable_key(&st.dsw, &mut st.asw, key);
         }
         let Some(v) = st.asw.volume_mut(key) else {
             continue;
@@ -3032,6 +3018,12 @@ async fn preflight<B: VolumeBackend>(
                     Some(Preflight::Replan)
                 } else {
                     let guard = begin(&mut st, key, &op);
+                    if let (Some(a), Some(v)) = (
+                        r.as_ref().and_then(|s| s.attachable),
+                        st.asw.volume_mut(key),
+                    ) {
+                        v.attachable = Some(a);
+                    }
                     st.exclusive.insert(key.clone());
                     Some(Preflight::Begun(
                         Box::new(op),
@@ -3672,14 +3664,24 @@ async fn stage<B: VolumeBackend>(
         };
         return Ok(cancelled_stage(intent, guard));
     }
-    shared
-        .backend
-        .node_stage_volume(&spec.driver, req)
-        .await
-        .map_err(|s| {
-            let s = scrub_csi_status(s, &spec.stage_secrets, None);
-            csi_op_error("NodeStageVolume", s, secret_bearing)
-        })?;
+    if let Err(s) = shared.backend.node_stage_volume(&spec.driver, req).await {
+        let final_err = crate::error::is_final_csi_code(s.code());
+        let e = csi_op_error(
+            "NodeStageVolume",
+            scrub_csi_status(s, &spec.stage_secrets, None),
+            secret_bearing,
+        );
+        if final_err && !verify && !proven && !guard.stage_was_dispatched {
+            let intent =
+                cancel_prepared(shared, &dir, crate::paths::CSI_GLOBAL_MOUNT_DIR, created).await;
+            return Err(match intent {
+                CancelledIntent::Absent => e.before_dispatch(),
+                CancelledIntent::Layout => e.with_layout_retry(),
+                CancelledIntent::Retained => e,
+            });
+        }
+        return Err(e);
+    }
     let want = record_identity(
         &csi_identity(spec),
         spec.pv_name.as_deref().unwrap_or(""),
@@ -5510,25 +5512,6 @@ fn publish_volume_context(spec: &CsiVolumeSpec) -> BTreeMap<String, String> {
     context
 }
 
-fn check_stage_in_memory_compat(
-    dir: &Path,
-    v: &ActualVolume,
-    spec_pv: &str,
-    spec_uid: &str,
-    live: bool,
-) -> Result<()> {
-    if v.stage_uid_conflict && !(live && v.stage_pv.is_empty()) {
-        return Err(record_held(dir, "conflicting stage PV UID evidence"));
-    }
-    if !spec_pv.is_empty() && !v.stage_pv.is_empty() && v.stage_pv != spec_pv {
-        return Err(record_held(dir, "stage PV name mismatch"));
-    }
-    if !spec_uid.is_empty() && !v.stage_pv_uid.is_empty() && v.stage_pv_uid != spec_uid {
-        return Err(record_held(dir, "stage PV UID mismatch"));
-    }
-    Ok(())
-}
-
 fn check_publish_preflight_stage(
     paths: &KubeletPaths,
     st: &State,
@@ -5555,13 +5538,15 @@ fn check_publish_preflight_stage(
         return Ok(());
     };
     let dir = paths.csi_global_dir(&spec.driver, &spec.volume_handle);
-    check_stage_in_memory_compat(
-        &dir,
+    crate::stage_policy::check_publish_stage_compat(
         v,
         spec.pv_name.as_deref().unwrap_or(""),
         spec.pv_uid.as_deref().unwrap_or(""),
         *live == Live::Yes,
+        st.holds.is_empty(),
     )
+    .map(drop)
+    .map_err(|why| record_held(&dir, why))
 }
 
 async fn check_stage_record<B: VolumeBackend>(
@@ -5577,20 +5562,19 @@ async fn check_stage_record<B: VolumeBackend>(
     let spec_pv = spec.pv_name.as_deref().unwrap_or("");
     let spec_uid = spec.pv_uid.as_deref().unwrap_or("");
     let key = UniqueVolumeName::csi(&spec.driver, &spec.volume_handle);
-    let promote = {
+    let (promote, rec_pv, rec_uid) = {
         let st = shared.lock();
-        if let Some(v) = st.asw.volume(&key) {
-            check_stage_in_memory_compat(&dir, v, spec_pv, spec_uid, live)?;
-            promote
-                && !v.stage_uid_conflict
-                && st.holds.is_empty()
-                && !v.stage_pv.is_empty()
-                && v.stage_pv == spec_pv
-        } else {
-            promote && st.holds.is_empty()
-        }
+        crate::stage_policy::stage_record_target(
+            st.asw.volume(&key),
+            spec_pv,
+            spec_uid,
+            promote,
+            live,
+            st.holds.is_empty(),
+        )
+        .map_err(|why| record_held(&dir, why))?
     };
-    let want = record_identity(&csi_identity(spec), spec_pv, spec_uid);
+    let want = record_identity(&csi_identity(spec), &rec_pv, &rec_uid);
     blocking(move || {
         if promote {
             VolData::check_and_promote_uid(&dir, &want, false, true, s.paths.root(), &s.durable)
@@ -8081,8 +8065,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// to be unattachable, from the start of desire (before its stage), and
     /// every volume with anything actually on the node (staged, published,
     /// uncertain, held or mid-teardown) until its unstage and cleanup
-    /// succeed. [parity] Actual volumes are reported whether attachable or
-    /// not (stricter: an extra entry never permits a detach).
+    /// succeed, excluding volumes confirmed non-attachable (`attachable ==
+    /// Some(false)`) so stale `VolumeAttachment`s can be cleaned up when
+    /// `CSIDriver.spec.attachRequired` changes to `false`.
     #[must_use]
     pub fn csi_volumes_in_use(&self) -> Vec<String> {
         let st = self.shared.lock();
@@ -8092,6 +8077,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .filter(|(_, vol)| {
                 vol.plugin == VolumePlugin::Csi
                     && !vol.is_empty()
+                    && vol.attachable != Some(false)
                     && vol.csi.as_ref().is_some_and(|c| !c.ephemeral)
             })
             .map(|(key, _)| key.as_str().to_owned())

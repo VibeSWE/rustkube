@@ -34,6 +34,9 @@ struct Inner {
     /// Proven to have failed before anything was dispatched: no record was
     /// renamed into place and no CSI RPC was sent (rc17 audit2 r9 R9-1).
     pre_dispatch: bool,
+    /// Pending journal was discarded after a final error, leaving only an
+    /// empty staging directory that `unstage` must sweep without an RPC.
+    layout_retry: bool,
 }
 
 /// Volume-manager error (8 bytes; details boxed on the cold path).
@@ -56,6 +59,7 @@ impl Error {
             detail: detail.into(),
             status: None,
             pre_dispatch: false,
+            layout_retry: false,
         }))
     }
 
@@ -69,6 +73,7 @@ impl Error {
             detail: format!("{op}: {status}"),
             status: Some(status),
             pre_dispatch: false,
+            layout_retry: false,
         }))
     }
 
@@ -110,11 +115,42 @@ impl Error {
         self.0.pre_dispatch
     }
 
+    /// Marks a first-stage failure whose pending journal was discarded with no
+    /// mount present, leaving only an empty directory to sweep without calling
+    /// `NodeUnstageVolume`.
+    #[must_use]
+    pub(crate) fn with_layout_retry(mut self) -> Self {
+        self.0.layout_retry = true;
+        self
+    }
+
+    /// Whether [`Self::with_layout_retry`] marked this failure.
+    #[must_use]
+    pub(crate) fn is_layout_retry(&self) -> bool {
+        self.0.layout_retry
+    }
+
     /// The gRPC status of a [`ErrorKind::Csi`] error.
     #[must_use]
     pub fn grpc_status(&self) -> Option<&Status> {
         self.0.status.as_ref()
     }
+}
+
+/// Whether a gRPC status code from a CSI node RPC is final (upstream
+/// `pkg/volume/csi/csi_client.go` `isFinalError`): the driver confirms the
+/// operation did not start or definitely failed, so no `NodeUnstageVolume`
+/// cleanup is required for an otherwise un-dispatched first stage.
+#[must_use]
+pub(crate) const fn is_final_csi_code(code: rk_csi_node::Code) -> bool {
+    !matches!(
+        code,
+        rk_csi_node::Code::Cancelled
+            | rk_csi_node::Code::DeadlineExceeded
+            | rk_csi_node::Code::Unavailable
+            | rk_csi_node::Code::ResourceExhausted
+            | rk_csi_node::Code::Aborted
+    )
 }
 
 /// `status` with its message replaced by a fixed, secret-free text (the

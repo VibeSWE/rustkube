@@ -71,6 +71,7 @@ pub(crate) struct GateEntry {
     pv_uid: String,
     stage_ref: Option<SecretRef>,
     publish_ref: Option<SecretRef>,
+    source: crate::csi_gate_alias::CsiSourceKey,
 }
 
 impl GateEntry {
@@ -80,13 +81,17 @@ impl GateEntry {
             pv_uid: volume.pv_uid.clone(),
             stage_ref: volume.node_stage_secret_ref.clone(),
             publish_ref: volume.node_publish_secret_ref.clone(),
+            source: crate::csi_gate_alias::CsiSourceKey::of(volume),
         }
     }
 
-    /// Same PV identity (name, and UID when both are known).
     fn same_pv(&self, other: &Self) -> bool {
         self.pv_name == other.pv_name
             && (self.pv_uid.is_empty() || other.pv_uid.is_empty() || self.pv_uid == other.pv_uid)
+    }
+
+    fn compatible_with(&self, other: &Self) -> bool {
+        self.same_pv(other) || (self.pv_name != other.pv_name && self.source == other.source)
     }
 }
 
@@ -417,8 +422,16 @@ impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
             Err(e) => return Err(hold(op, format!("read volumeattachment {name}: {e}"))),
         };
         let spec_pv = va.spec.source.persistent_volume_name.as_deref();
-        if va.spec.attacher != driver || va.spec.node_name != self.node || spec_pv != Some(pv_name)
-        {
+        let pv_ok = spec_pv == Some(pv_name)
+            || crate::csi_gate_alias::va_pv_matches_handle(
+                &self.client,
+                &self.ctx,
+                spec_pv,
+                driver,
+                volume_id,
+            )
+            .await;
+        if va.spec.attacher != driver || va.spec.node_name != self.node || !pv_ok {
             return Err(hold(
                 op,
                 format!("volumeattachment {name} does not attach persistentvolume {pv_name} here"),
@@ -672,6 +685,7 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
                 pv_uid: pv_uid.to_owned(),
                 stage_ref: None,
                 publish_ref: None,
+                source: crate::csi_gate_alias::CsiSourceKey::default(),
             };
             got.is_ok_and(|pv| identity_mismatch(&entry, driver, volume_id, &pv.0).is_none())
         })
@@ -1052,7 +1066,7 @@ impl Gate {
     }
 
     #[cfg(test)]
-    fn sync_reservations(&self, holders: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
+    pub(crate) fn sync_reservations(&self, holders: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
         self.reconcile(None, || holders.clone());
     }
 
@@ -1194,7 +1208,7 @@ impl Gate {
                 }
             }
             let conflict = entries.iter().find(|((p, d, h), e)| {
-                p != pod && *d == v.driver && *h == v.volume_handle && !e.same_pv(&entry)
+                p != pod && *d == v.driver && *h == v.volume_handle && !e.compatible_with(&entry)
             });
             if let Some(((other, _, _), e)) = conflict {
                 return Err(format!(
@@ -1252,7 +1266,7 @@ impl Gate {
     /// only that PV may use its handle until the stage is unstaged and
     /// cleaned up.
     #[cfg(test)]
-    fn retire(&self, pod: &str, held: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
+    pub(crate) fn retire(&self, pod: &str, held: &BTreeMap<(String, String), BTreeSet<PodUid>>) {
         self.reconcile(Some(pod), || held.clone());
     }
 
@@ -1307,9 +1321,33 @@ impl Gate {
         Ok(())
     }
 
-    /// The entry `op` runs for: the publishing pod's, or (stage) the first
-    /// consumer's (one PV per handle, see [`Self::register`]).
-    fn entry_for(&self, op: &CsiOperation, driver: &str, handle: &str) -> Option<GateEntry> {
+    #[cfg(test)]
+    pub(crate) fn entry_pv_name(
+        &self,
+        op: &CsiOperation,
+        driver: &str,
+        handle: &str,
+    ) -> Option<String> {
+        self.entry_for(op, driver, handle).map(|e| e.pv_name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_for(
+        &self,
+        op: &CsiOperation,
+        driver: &str,
+        handle: &str,
+    ) -> Option<GateEntry> {
+        self.entry_for_pv(op, driver, handle, None)
+    }
+
+    pub(crate) fn entry_for_pv(
+        &self,
+        op: &CsiOperation,
+        driver: &str,
+        handle: &str,
+        pv: Option<&str>,
+    ) -> Option<GateEntry> {
         let st = self.lock();
         if st.scanning
             || st
@@ -1331,7 +1369,14 @@ impl Gate {
         };
         match op {
             CsiOperation::Publish { pod, .. } => get(pod),
-            CsiOperation::Stage { consumers } => consumers.iter().find_map(get),
+            CsiOperation::Stage { consumers } => pv
+                .and_then(|name| {
+                    consumers
+                        .iter()
+                        .filter_map(&get)
+                        .find(|e| e.pv_name == name)
+                })
+                .or_else(|| consumers.iter().find_map(&get)),
         }
     }
 
@@ -1352,7 +1397,7 @@ impl Gate {
         };
         let (driver, handle) = (spec.driver.as_str(), spec.volume_handle.as_str());
         let generation = self.lock().generation;
-        let Some(entry) = self.entry_for(op, driver, handle) else {
+        let Some(entry) = self.entry_for_pv(op, driver, handle, spec.pv_name.as_deref()) else {
             return Err(hold(
                 kind,
                 format!("volume {driver}/{handle} has no current kubelet publication"),
@@ -1381,7 +1426,7 @@ impl Gate {
         let fresh = resolver.resolve(driver, handle, &entry, kind).await?;
         if self.lock().generation != generation
             || !self
-                .entry_for(op, driver, handle)
+                .entry_for_pv(op, driver, handle, spec.pv_name.as_deref())
                 .is_some_and(|current| current.same_pv(&entry))
         {
             return Err(hold(kind, "publication changed during lookup".to_owned()));
@@ -1608,6 +1653,7 @@ mod tests {
             pv_uid: "uid-1".into(),
             stage_ref: None,
             publish_ref: None,
+            source: crate::csi_gate_alias::CsiSourceKey::default(),
         }
     }
 
@@ -1844,60 +1890,6 @@ mod tests {
         let mut inline = spec("", "inline");
         inline.pv_name = None;
         assert_eq!(gate.refresh(&stage, &inline).await.unwrap(), None);
-    }
-
-    /// rc17 audit2 RC16FC-02-C: entries are per pod; a second PV naming a
-    /// handle already registered by another pod is refused without
-    /// changing anything, and an unregistered pod's operation holds.
-    #[tokio::test]
-    async fn entries_are_per_pod_and_conflicting_pvs_are_refused() {
-        let gate = Gate::new(None);
-        let a = volume("pv-a", "uid-a", "h");
-        let b = volume("pv-b", "uid-b", "h");
-        gate.register("pod-a", &[("data", &a)]).unwrap();
-        let err = gate.register("pod-b", &[("data", &b)]).unwrap_err();
-        assert!(err.contains("pv-a"), "{err}");
-        assert!(gate.entry_for(&publish("pod-b"), "d", "h").is_none());
-        assert_eq!(
-            gate.entry_for(&publish("pod-a"), "d", "h").unwrap().pv_name,
-            "pv-a"
-        );
-        let held = gate
-            .refresh(&publish("pod-b"), &spec("pv-b", "h"))
-            .await
-            .unwrap_err();
-        assert_eq!(held.code(), Code::Unavailable);
-        // The same PV may serve a second pod; retiring pod-a frees the
-        // handle for another PV.
-        gate.register("pod-c", &[("data", &a)]).unwrap();
-        let none = BTreeMap::new();
-        gate.retire("pod-a", &none);
-        gate.retire("pod-c", &none);
-        let prev = gate.register("pod-b", &[("data", &b)]).unwrap();
-        assert!(prev.is_empty());
-        gate.restore("pod-b", prev);
-        assert!(gate.entry_for(&publish("pod-b"), "d", "h").is_none());
-    }
-
-    /// rc17 audit2 r9 R9-1: a pod retired while its stage is still held
-    /// leaves the stage reserved for its PV: another PV of the handle is
-    /// refused, the same PV is accepted, until the stage is gone.
-    #[tokio::test]
-    async fn a_retired_pod_leaves_its_held_stage_reserved_for_its_pv() {
-        let gate = Gate::new(None);
-        let a = volume("pv-a", "uid-a", "h");
-        let b = volume("pv-b", "uid-b", "h");
-        gate.register("pod-a", &[("data", &a)]).unwrap();
-        let mut held = BTreeMap::new();
-        held.insert(("d".to_owned(), "h".to_owned()), BTreeSet::new());
-        gate.retire("pod-a", &held);
-        gate.sync_reservations(&held);
-        let err = gate.register("pod-b", &[("data", &b)]).unwrap_err();
-        assert!(err.contains("persistentvolume pv-a"), "{err}");
-        let prev = gate.register("pod-c", &[("data", &a)]).unwrap();
-        gate.restore("pod-c", prev);
-        gate.sync_reservations(&BTreeMap::new());
-        gate.register("pod-b", &[("data", &b)]).unwrap();
     }
 
     fn r14_volume(pv: &str, pod: &str) -> RecoveredVolume {

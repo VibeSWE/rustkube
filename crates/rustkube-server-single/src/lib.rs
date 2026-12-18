@@ -55,6 +55,7 @@ mod coredns;
 pub mod cri;
 pub mod csi;
 mod csi_gate;
+mod csi_gate_alias;
 pub mod csi_node_sync;
 pub mod csi_provisioner;
 pub mod default_cni;
