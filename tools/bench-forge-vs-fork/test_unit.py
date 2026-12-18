@@ -33,8 +33,17 @@ SAMPLE = {
     "cold_start": {"upstream": {"median_ms": 1.80}, "fork": {"median_ms": 1.90}},
     "import": {"objects": 8192, "upstream": {"obj_s": 115244.0}, "fork": {"obj_s": 116264.0}},
     "api": {
-        "upstream": {"ops_s": 6515.0, "p99_get_ms": 2.404, "p99_create_ms": 3.286, "p99_list_ms": 2.489, "p99_update_ms": 3.29, "p99_delete_ms": 2.51, "hwm_mib": 105.9},
-        "fork": {"ops_s": 6660.0, "p99_get_ms": 2.410, "p99_create_ms": 3.373, "p99_list_ms": 2.428, "p99_update_ms": 3.28, "p99_delete_ms": 2.49, "hwm_mib": 98.9},
+        "rounds": 2,
+        "storage": "tmpfs (/dev/shm)",
+        "aggregation": "median",
+        "upstream": {
+            "ops_s": 6515.0, "p99_get_ms": 2.404, "p99_create_ms": 3.286, "p99_list_ms": 2.489, "p99_update_ms": 3.29, "p99_delete_ms": 2.51, "hwm_mib": 105.9,
+            "runs": [{"order": 1, "round": 1, "ops_s": 6515.0, "p99_get_ms": 2.404, "p99_list_ms": 2.489, "p99_create_ms": 3.286, "p99_update_ms": 3.29, "p99_delete_ms": 2.51, "hwm_mib": 105.9}],
+        },
+        "fork": {
+            "ops_s": 6660.0, "p99_get_ms": 2.410, "p99_create_ms": 3.373, "p99_list_ms": 2.428, "p99_update_ms": 3.28, "p99_delete_ms": 2.49, "hwm_mib": 98.9,
+            "runs": [{"order": 2, "round": 1, "ops_s": 6660.0, "p99_get_ms": 2.410, "p99_list_ms": 2.428, "p99_create_ms": 3.373, "p99_update_ms": 3.28, "p99_delete_ms": 2.49, "hwm_mib": 98.9}],
+        },
     },
 }
 
@@ -56,6 +65,8 @@ class ReportTests(unittest.TestCase):
             self.assertIn("Forge Upstream (v0.2.3) vs Fork (v0.2.3-rk1)", h)
             self.assertIn("35.63 MiB", h)
             self.assertIn("data-theme=\"dark\"", h)
+            self.assertIn("Per-Round API Results", h)
+            self.assertIn("tmpfs (/dev/shm)", h)
             self.assertIn("| Raw binary (MiB) | 40.47 | 35.63 |", m)
 
 

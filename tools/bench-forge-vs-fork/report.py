@@ -124,6 +124,32 @@ def render_html(data: dict[str, Any]) -> str:
             f"<td><span class='badge {d_cls}'>{esc(d_txt)}</span></td></tr>"
         )
 
+    api_meta = data.get("api", {})
+    api_note = f"{api_meta.get('rounds', len(ua.get('runs', [])))} rounds &middot; {api_meta.get('aggregation', 'median')} &middot; {api_meta.get('storage', 'default')}"
+
+    chron_runs = []
+    for variant, label in (("upstream", "Upstream"), ("fork", "Fork")):
+        for idx, run in enumerate(api_meta.get(variant, {}).get("runs", []), start=1):
+            chron_runs.append((run.get("order", idx * 2 + (0 if variant == "upstream" else 1)), run.get("round", idx), label, run))
+    chron_runs.sort(key=lambda t: t[0])
+    round_rows = "".join(
+        f"<tr><td>#{order} (r{rnd}) {esc(label)}</td>"
+        f"<td>{r.get('ops_s', 0.0):,.1f}</td>"
+        f"<td>{r.get('p99_get_ms', 0.0):.3f} ms</td>"
+        f"<td>{r.get('p99_list_ms', 0.0):.3f} ms</td>"
+        f"<td>{r.get('p99_create_ms', 0.0):.3f} ms</td>"
+        f"<td>{r.get('p99_update_ms', 0.0):.3f} ms</td>"
+        f"<td>{r.get('p99_delete_ms', 0.0):.3f} ms</td>"
+        f"<td>{r.get('hwm_mib', 0.0):.1f} MiB</td></tr>"
+        for order, rnd, label, r in chron_runs
+    )
+    rounds_section = (
+        f'<h2>Per-Round API Results (chronological)</h2>'
+        f'<div class="panel"><table>'
+        f'<thead><tr><th>Run</th><th>ops/s</th><th>GET p99</th><th>LIST p99</th><th>CREATE p99</th><th>UPDATE p99</th><th>DELETE p99</th><th>HWM</th></tr></thead>'
+        f'<tbody>{round_rows}</tbody></table></div>'
+    ) if round_rows else ""
+
     return f"""<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -188,6 +214,7 @@ def render_html(data: dict[str, Any]) -> str:
     <code>{esc(data['rustc'])}</code> &middot;
     {esc(data['platform'])} &middot;
     Fork unwind tables: <code>{esc(fb['unwind_tables'])}</code> &middot;
+    API: {api_note} &middot;
     Generated {esc(data['generated_at'])}
   </div>
   <div class="kpis">{kpi_html}</div>
@@ -212,6 +239,7 @@ def render_html(data: dict[str, Any]) -> str:
       </table>
     </div>
   </div>
+  {rounds_section}
 </div>
 </body>
 </html>

@@ -314,7 +314,13 @@ def bench_import_interleaved(bins: dict[str, Path], fixture: Path, count: int, r
     return out_res
 
 
-def bench_api_once(bin_path: Path, duration: int, concurrency: int) -> dict[str, Any]:
+def resolve_api_tmpdir(use_tmpfs: bool) -> tuple[str | None, str]:
+    if use_tmpfs and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        return "/dev/shm", "tmpfs (/dev/shm)"
+    return None, "disk (/tmp)"
+
+
+def bench_api_once(bin_path: Path, duration: int, concurrency: int, *, tmp_base: str | None = None) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="rk-api-") as td_s:
         td = Path(td_s)
         bdir = td / "bin"
@@ -325,13 +331,16 @@ def bench_api_once(bin_path: Path, duration: int, concurrency: int) -> dict[str,
         stop_ev = threading.Event()
         mon = threading.Thread(target=_sample_marker_rss, args=(td.name, stop_ev, rss_out), daemon=True)
         mon.start()
+        run_env = os.environ.copy()
+        if tmp_base:
+            run_env["TMPDIR"] = tmp_base
         try:
             subprocess.run(
                 [sys.executable, "-B", str(REPO_ROOT / "tools" / "load-test" / "load_test.py"),
                  "--bin-dir", str(bdir), "--concurrency", str(concurrency),
                  "--duration", str(duration), "--list-every", "3",
                  "--max-error-rate", "0", "--report-out", str(rep)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                env=run_env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             )
         finally:
             stop_ev.set()
@@ -363,7 +372,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--build-jobs", type=int, default=4)
     p.add_argument("--duration", type=int, default=20)
     p.add_argument("--concurrency", type=int, default=8)
-    p.add_argument("--rounds", type=int, default=2)
+    p.add_argument("--rounds", type=int, default=6)
+    p.add_argument("--no-tmpfs", action="store_true", help="Keep load_test.py WAL data on default /tmp instead of /dev/shm")
     p.add_argument("--import-objects", type=int, default=8192)
     p.add_argument("--out-dir", type=Path, required=True)
     return p.parse_args(argv)
@@ -413,24 +423,37 @@ def main(argv: list[str] | None = None) -> int:
         make_fixture(fixture, args.import_objects)
         imp = bench_import_interleaved({"upstream": up_bin, "fork": fk_bin}, fixture, args.import_objects, rounds=5)
 
+        tmp_base, api_storage = resolve_api_tmpdir(not args.no_tmpfs)
+        print(f"==> [API] storage={api_storage}, rounds={args.rounds}, duration={args.duration}s, c={args.concurrency}", flush=True)
         api_runs: dict[str, list[dict[str, Any]]] = {"upstream": [], "fork": []}
         bins = {"upstream": up_bin, "fork": fk_bin}
+        seq = 0
         for r in range(args.rounds):
             order = ("upstream", "fork") if r % 2 == 0 else ("fork", "upstream")
             for name in order:
-                print(f"==> [API] round {r + 1}/{args.rounds} {name} ({args.duration}s, c={args.concurrency})", flush=True)
-                api_runs[name].append(bench_api_once(bins[name], args.duration, args.concurrency))
+                seq += 1
+                print(f"==> [API] #{seq} (round {r + 1}/{args.rounds}) {name} ({args.duration}s, c={args.concurrency}, {api_storage})", flush=True)
+                sample = bench_api_once(bins[name], args.duration, args.concurrency, tmp_base=tmp_base)
+                sample["order"] = seq
+                sample["round"] = r + 1
+                api_runs[name].append(sample)
 
-        api: dict[str, Any] = {"duration_s": args.duration, "concurrency": args.concurrency, "rounds": args.rounds}
+        api: dict[str, Any] = {
+            "duration_s": args.duration,
+            "concurrency": args.concurrency,
+            "rounds": args.rounds,
+            "storage": api_storage,
+            "aggregation": "median",
+        }
         for name in ("upstream", "fork"):
             rs = api_runs[name]
             api[name] = {
-                "ops_s": round(statistics.mean(x["ops_s"] for x in rs), 1),
-                "p99_get_ms": round(statistics.mean(x["p99_get_ms"] for x in rs), 3),
-                "p99_create_ms": round(statistics.mean(x["p99_create_ms"] for x in rs), 3),
-                "p99_list_ms": round(statistics.mean(x["p99_list_ms"] for x in rs), 3),
-                "p99_update_ms": round(statistics.mean(x["p99_update_ms"] for x in rs), 3),
-                "p99_delete_ms": round(statistics.mean(x["p99_delete_ms"] for x in rs), 3),
+                "ops_s": round(statistics.median(x["ops_s"] for x in rs), 1),
+                "p99_get_ms": round(statistics.median(x["p99_get_ms"] for x in rs), 3),
+                "p99_create_ms": round(statistics.median(x["p99_create_ms"] for x in rs), 3),
+                "p99_list_ms": round(statistics.median(x["p99_list_ms"] for x in rs), 3),
+                "p99_update_ms": round(statistics.median(x["p99_update_ms"] for x in rs), 3),
+                "p99_delete_ms": round(statistics.median(x["p99_delete_ms"] for x in rs), 3),
                 "hwm_mib": round(max(x["hwm_mib"] for x in rs), 1),
                 "runs": rs,
             }

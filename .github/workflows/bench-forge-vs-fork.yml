@@ -35,7 +35,7 @@ on:
       rounds:
         description: "Interleaved ABBA rounds for API workload"
         type: string
-        default: "2"
+        default: "6"
       import_objects:
         description: "ConfigMaps in offline snapshot import benchmark"
         type: string
