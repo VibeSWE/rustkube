@@ -946,28 +946,40 @@ fn clamp_routes_mtu_respects_egress_link_mtu_in_userns() {
 
     const INNER_ENV: &str = "RK_CNI_TEST_MTU_USERNS_INNER";
     if std::env::var_os(INNER_ENV).is_none() {
-        let probe = Command::new("unshare")
-            .args(["-Urn", "sh", "-c", "command -v ip >/dev/null"])
-            .output();
-        match probe {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                eprintln!(
-                    "SKIP clamp_routes_mtu_respects_egress_link_mtu_in_userns: unshare -Urn / ip unavailable ({})",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                return;
-            }
-            Err(e) => {
-                eprintln!(
-                    "SKIP clamp_routes_mtu_respects_egress_link_mtu_in_userns: cannot spawn unshare ({e})"
-                );
-                return;
+        // Prefer plain `unshare -n` when already privileged so `execve` keeps
+        // DAC_OVERRIDE on test binaries owned by another UID (e.g. `sudo` in CI);
+        // otherwise fall back to an unprivileged user+net namespace (`-Urn`).
+        let mut selected_flag = None;
+        let mut last_err = String::new();
+        for flag in ["-n", "-Urn"] {
+            match Command::new("unshare")
+                .args([flag, "sh", "-c", "command -v ip >/dev/null"])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    selected_flag = Some(flag);
+                    break;
+                }
+                Ok(out) => {
+                    last_err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                }
+                Err(e) => {
+                    eprintln!(
+                        "SKIP clamp_routes_mtu_respects_egress_link_mtu_in_userns: cannot spawn unshare ({e})"
+                    );
+                    return;
+                }
             }
         }
+        let Some(flag) = selected_flag else {
+            eprintln!(
+                "SKIP clamp_routes_mtu_respects_egress_link_mtu_in_userns: unshare / ip unavailable ({last_err})"
+            );
+            return;
+        };
         let exe = std::env::current_exe().expect("current_exe");
         let out = Command::new("unshare")
-            .args(["-Urn"])
+            .arg(flag)
             .arg(&exe)
             .args([
                 "--exact",
@@ -976,7 +988,7 @@ fn clamp_routes_mtu_respects_egress_link_mtu_in_userns() {
             ])
             .env(INNER_ENV, "1")
             .output()
-            .expect("re-exec under unshare -Urn");
+            .expect("re-exec under unshare");
         assert!(
             out.status.success(),
             "inner userns test failed:\nstdout:\n{}\nstderr:\n{}",
