@@ -1483,10 +1483,10 @@ where
                 Err(StoreError::Conflict { .. }) => {}
                 Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
             }
-            if let Some(f) = &mut lease_fence
-                && self.check_or_refresh_fence(f, r.gr(), name, true).await?
-            {
-                continue;
+            if let Some(f) = &mut lease_fence {
+                if self.check_or_refresh_fence(f, r.gr(), name, true).await? {
+                    continue;
+                }
             }
             if let Some(f) = ns_fence {
                 if !self.cr_namespace_unchanged(r, name, f).await? {
