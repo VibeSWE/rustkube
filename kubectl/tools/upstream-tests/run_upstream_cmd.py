@@ -734,7 +734,7 @@ class UpstreamCluster:
 
         On failed/timed-out suites, also delete leftover cluster state so
         subsequent suites are not poisoned: namespaced objects in ``default``,
-        non-system namespaces, and CRDs. All errors are swallowed.
+        non-system namespaces, CRDs, and CSRs. All errors are swallowed.
         """
         kubectl = self._cleanup_kubectl(kctl_path)
         if not kubectl:
@@ -832,6 +832,16 @@ class UpstreamCluster:
             [
                 "delete",
                 "customresourcedefinitions",
+                "--all",
+                "--ignore-not-found=true",
+                "--wait=true",
+                "--timeout=15s",
+            ]
+        )
+        _run(
+            [
+                "delete",
+                "certificatesigningrequests",
                 "--all",
                 "--ignore-not-found=true",
                 "--wait=true",

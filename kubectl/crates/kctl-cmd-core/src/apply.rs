@@ -216,6 +216,27 @@ impl SmpResolver for RegistryResolver<'_> {
     }
 }
 
+/// Resolver that treats every field with plain RFC 7386 merge-patch semantics.
+#[derive(Copy, Clone, Debug, Default)]
+struct PlainMergeResolver;
+
+impl SmpResolver for PlainMergeResolver {
+    fn field_strategy(&self, _field: &str, _path: &[&str]) -> SmpFieldStrategy {
+        SmpFieldStrategy::Replace
+    }
+
+    fn field_retain_keys(&self, _field: &str, _path: &[&str]) -> bool {
+        false
+    }
+}
+
+fn is_builtin_group(group: &str) -> bool {
+    matches!(
+        group,
+        "" | "apps" | "batch" | "autoscaling" | "policy" | "extensions"
+    ) || group.ends_with(".k8s.io")
+}
+
 async fn prepare_docs_collect(
     ctx: &CommandContext,
     docs: Vec<DynDoc>,
@@ -898,6 +919,22 @@ fn create_body_without_nulls(doc: &DynDoc) -> Result<Vec<u8>, CmdError> {
     doc_to_json_bytes(&value.to_doc()?)
 }
 
+fn build_apply_delta(
+    original: &DynDoc,
+    desired: &DynDoc,
+    live: &DynDoc,
+    resolver: &impl SmpResolver,
+    previous_json: Option<&str>,
+    desired_json: &str,
+) -> Result<DynDoc, CmdError> {
+    let _merged = apply_three_way_merge(original, desired, live, resolver)?;
+    let mut delta = compute_three_way_patch(original, desired, live, resolver)?;
+    if previous_json != Some(desired_json) {
+        delta = set_annotation(&delta, LAST_APPLIED_ANNOTATION, desired_json)?;
+    }
+    Ok(delta)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_client_side_apply(
     ctx: &CommandContext,
@@ -1027,11 +1064,26 @@ async fn apply_one_client_side(
             schema: ctx.schema(),
             gvk: GvkRef::new(group, version, kind),
         };
-        let _merged = apply_three_way_merge(&original, &item.desired, &live_doc, &resolver)?;
-        let mut delta = compute_three_way_patch(&original, &item.desired, &live_doc, &resolver)?;
-        if previous_json != Some(desired_json.as_str()) {
-            delta = set_annotation(&delta, LAST_APPLIED_ANNOTATION, &desired_json)?;
-        }
+        let strategic = is_builtin_group(&item.resource.group);
+        let delta = if strategic {
+            build_apply_delta(
+                &original,
+                &item.desired,
+                &live_doc,
+                &resolver,
+                previous_json,
+                &desired_json,
+            )?
+        } else {
+            build_apply_delta(
+                &original,
+                &item.desired,
+                &live_doc,
+                &PlainMergeResolver,
+                previous_json,
+                &desired_json,
+            )?
+        };
         let mut rendered_doc: Option<DynDoc> = None;
         let action = if is_empty_object(&delta) {
             if output_format.is_some() {
@@ -1040,10 +1092,15 @@ async fn apply_one_client_side(
             "unchanged"
         } else {
             if args.dry_run != DryRunMode::Client {
+                let patch_type = if strategic {
+                    PatchType::StrategicMerge
+                } else {
+                    PatchType::Merge
+                };
                 let body = doc_to_json_bytes(&delta)?;
                 let opts = PatchOptions {
                     subresource: args.subresource.clone(),
-                    patch_type: PatchType::StrategicMerge,
+                    patch_type,
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     field_manager: Some(field_manager.to_owned()),
                     field_validation: field_validation.map(str::to_owned),
@@ -1055,6 +1112,34 @@ async fn apply_one_client_side(
                     .await
                 {
                     Ok(response) => response,
+                    Err(error)
+                        if patch_type == PatchType::StrategicMerge
+                            && error.status_code() == Some(415) =>
+                    {
+                        let merge_delta = build_apply_delta(
+                            &original,
+                            &item.desired,
+                            &live_doc,
+                            &PlainMergeResolver,
+                            previous_json,
+                            &desired_json,
+                        )?;
+                        let merge_body = doc_to_json_bytes(&merge_delta)?;
+                        let merge_opts = PatchOptions {
+                            patch_type: PatchType::Merge,
+                            ..opts
+                        };
+                        client
+                            .patch(
+                                &gvr,
+                                item.namespace.as_deref(),
+                                &item.name,
+                                &merge_body,
+                                &merge_opts,
+                            )
+                            .await
+                            .map_err(CmdError::from)?
+                    }
                     Err(error) if args.force && matches!(error.status_code(), Some(409 | 422)) => {
                         let delete_options = DeleteOptions {
                             dry_run: args.dry_run.api_value().map(str::to_owned),

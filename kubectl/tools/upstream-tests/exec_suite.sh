@@ -142,9 +142,10 @@ export image_field0="(index .spec.template.spec.containers 0).image"
 export image_field1="(index .spec.template.spec.containers 1).image"
 
 CONTEXT="test"
-kube_flags=( '--kubeconfig' "${KUBECONFIG:?KUBECONFIG is required}" )
+export KUBECONFIG="${KUBECONFIG:?KUBECONFIG is required}"
+kube_flags=()
 if [[ -n "${KUBE_MASTER_URL:-}" ]]; then
-  kube_flags=( '-s' "${KUBE_MASTER_URL}" '--insecure-skip-tls-verify' "${kube_flags[@]}" )
+  kube_flags=( '-s' "${KUBE_MASTER_URL}" '--insecure-skip-tls-verify' )
 fi
 if [[ -z "${ALLOW_SKEW:-}" ]]; then
   kube_flags+=('--match-server-version')

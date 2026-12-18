@@ -1501,6 +1501,19 @@ fn exec_plugin_policy_deny_allowlist_and_misconfiguration_errors() {
         error.detail()
     );
 
+    let allow_all = ExecConfig {
+        plugin_policy: Some("AllowAll".to_owned()),
+        ..base_exec.clone()
+    };
+    assert!(auth.credential(&allow_all, None).is_ok());
+
+    let unset_policy = ExecConfig {
+        plugin_policy: None,
+        plugin_allowlist: Vec::new(),
+        ..base_exec.clone()
+    };
+    assert!(auth.credential(&unset_policy, None).is_ok());
+
     let misconfigured = ExecConfig {
         plugin_policy: Some("AllowAll".to_owned()),
         plugin_allowlist: vec![command],

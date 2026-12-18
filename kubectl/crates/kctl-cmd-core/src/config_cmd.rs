@@ -179,6 +179,17 @@ fn read_cert_bytes(path: &str) -> Result<Vec<u8>, CmdError> {
     Ok(buf)
 }
 
+fn absolutize_path(value: &str) -> String {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return value.to_owned();
+    }
+    match std::path::absolute(path) {
+        Ok(absolute) => absolute.to_string_lossy().into_owned(),
+        Err(_error) => value.to_owned(),
+    }
+}
+
 fn write_kubeconfig(path: &Path, config: &KubeConfig) -> Result<(), CmdError> {
     let yaml = serialize_kubeconfig_yaml(config, false)?;
     if let Some(parent) = path
@@ -474,7 +485,7 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
                     cluster.certificate_authority_data = Some(SecretBytes::new(bytes));
                     cluster.certificate_authority = None;
                 } else {
-                    cluster.certificate_authority = Some(path.clone());
+                    cluster.certificate_authority = Some(absolutize_path(path));
                     cluster.certificate_authority_data = None;
                 }
             }
@@ -528,7 +539,7 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
                     user.client_certificate_data = Some(SecretBytes::new(bytes));
                     user.client_certificate = None;
                 } else {
-                    user.client_certificate = Some(path.clone());
+                    user.client_certificate = Some(absolutize_path(path));
                     user.client_certificate_data = None;
                 }
             }
@@ -540,7 +551,7 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
                     user.client_key_data = Some(SecretBytes::new(bytes));
                     user.client_key = None;
                 } else {
-                    user.client_key = Some(path.clone());
+                    user.client_key = Some(absolutize_path(path));
                     user.client_key_data = None;
                 }
             }

@@ -269,6 +269,7 @@ struct MockState {
     next_rv: u64,
     requests: Vec<(String, String)>,
     request_bodies: Vec<(String, String, String)>,
+    request_content_types: Vec<(String, String, String)>,
     watch_events: BTreeMap<ObjKey, Vec<String>>,
     server_defaults: Option<String>,
     foo_discovery: bool,
@@ -294,6 +295,7 @@ impl MockServer {
                 next_rv: 1,
                 requests: Vec::new(),
                 request_bodies: Vec::new(),
+                request_content_types: Vec::new(),
                 watch_events: BTreeMap::new(),
                 server_defaults: None,
                 foo_discovery: false,
@@ -459,6 +461,10 @@ impl MockServer {
 
     fn request_body_log(&self) -> Vec<(String, String, String)> {
         self.inner.lock().unwrap().request_bodies.clone()
+    }
+
+    fn request_content_type_log(&self) -> Vec<(String, String, String)> {
+        self.inner.lock().unwrap().request_content_types.clone()
     }
 
     fn clear_log(&self) {
@@ -885,6 +891,13 @@ fn build_table_json(resource: &str, raw_objects: &[String]) -> String {
     )
 }
 
+fn is_builtin_mock_group(group: &str) -> bool {
+    matches!(
+        group,
+        "" | "apps" | "batch" | "autoscaling" | "policy" | "extensions"
+    ) || group.ends_with(".k8s.io")
+}
+
 fn apply_mock_patch(
     content_type: &str,
     existing: Option<&str>,
@@ -1033,6 +1046,11 @@ async fn handle_request(
             method.clone(),
             request_target.clone(),
             String::from_utf8_lossy(&body_bytes).into_owned(),
+        ));
+        state.request_content_types.push((
+            method.clone(),
+            request_target.clone(),
+            content_type.clone(),
         ));
         state.request_headers.push((
             method.clone(),
@@ -1312,6 +1330,17 @@ fn handle_resource(
             });
             if let Some((code, reason, message)) = injected_failure {
                 return status_error(code, &reason, &message);
+            }
+            if content_type.contains("strategic-merge-patch")
+                && !is_builtin_mock_group(&route.group)
+            {
+                return status_error(
+                    415,
+                    "UnsupportedMediaType",
+                    "the body of the request was in an unknown format - accepted media \
+                     types include: application/json-patch+json, application/merge-patch+json, \
+                     application/apply-patch+yaml",
+                );
             }
             let existing_json = state.store.get(&key).map(|object| object.json.clone());
             let Ok(patch_doc) = parse_object_bytes(body_bytes) else {
@@ -10502,4 +10531,336 @@ async fn config_set_credentials_exec_fields_and_validation() {
     )
     .expect_err("invalid exec env");
     assert!(error.to_string().contains("invalid exec env"), "{error}");
+}
+
+#[tokio::test]
+async fn config_set_credentials_and_cluster_absolutize_relative_paths() {
+    let tmp = TempDir::new("config-relative");
+    let kubeconfig = tmp.path().join("config");
+    fs::write(
+        &kubeconfig,
+        "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n",
+    )
+    .unwrap();
+    let cwd = std::env::current_dir().expect("current dir");
+    let expected_cert = cwd.join("hack/testdata/auth/testuser.crt");
+    let expected_key = cwd.join("hack/testdata/auth/testuser.key");
+    let expected_ca = cwd.join("hack/testdata/ca/apiserver.crt");
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCredentials {
+                name: "relative-user".to_owned(),
+                token: None,
+                username: None,
+                password: None,
+                client_certificate: Some("hack/testdata/auth/testuser.crt".to_owned()),
+                client_key: Some("hack/testdata/auth/testuser.key".to_owned()),
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-credentials relative paths");
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCluster {
+                name: "relative-cluster".to_owned(),
+                server: Some("https://example.invalid:6443".to_owned()),
+                certificate_authority: Some("hack/testdata/ca/apiserver.crt".to_owned()),
+                insecure_skip_tls_verify: None,
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-cluster relative path");
+
+    let loaded = load_from_paths([&kubeconfig]).expect("reload config");
+    let user = loaded.users.get("relative-user").expect("relative-user");
+    let cert = Path::new(user.client_certificate.as_deref().unwrap());
+    let key = Path::new(user.client_key.as_deref().unwrap());
+    assert!(cert.is_absolute(), "{}", cert.display());
+    assert!(key.is_absolute(), "{}", key.display());
+    assert_eq!(cert, expected_cert);
+    assert_eq!(key, expected_key);
+    let cluster = loaded.clusters.get("relative-cluster").expect("cluster");
+    let ca = Path::new(cluster.certificate_authority.as_deref().unwrap());
+    assert!(ca.is_absolute(), "{}", ca.display());
+    assert_eq!(ca, expected_ca);
+}
+
+fn patch_request_logs(server: &MockServer, target_prefix: &str) -> (Vec<String>, Vec<String>) {
+    let content_types = server
+        .request_content_type_log()
+        .into_iter()
+        .filter(|(method, target, _)| method == "PATCH" && target.starts_with(target_prefix))
+        .map(|(_, _, content_type)| content_type)
+        .collect();
+    let bodies = server
+        .request_body_log()
+        .into_iter()
+        .filter(|(method, target, _)| method == "PATCH" && target.starts_with(target_prefix))
+        .map(|(_, _, body)| body)
+        .collect();
+    (content_types, bodies)
+}
+
+#[tokio::test]
+async fn apply_custom_resource_uses_json_merge_patch_three_way() {
+    let env = setup_env().await;
+    env.server.enable_foo_discovery();
+    let tmp = TempDir::new("apply-cr");
+    let foo = tmp.path().join("foo.yaml");
+    let updated = tmp.path().join("foo-updated.yaml");
+    let deleted = tmp.path().join("foo-deleted.yaml");
+    let added = tmp.path().join("foo-added.yaml");
+    fs::write(
+        &foo,
+        "apiVersion: foo.example.com/v1\nkind: Foo\nmetadata:\n  name: test\n  labels:\n    pruneGroup: \"true\"\nsomeField: field1\notherField: field2\nnestedField:\n  someSubfield: subfield1\n  otherSubfield: subfield2\n",
+    )
+    .unwrap();
+    fs::write(
+        &updated,
+        "apiVersion: foo.example.com/v1\nkind: Foo\nmetadata:\n  name: test\n  labels:\n    pruneGroup: \"true\"\nsomeField: field1\notherField: field2\nnestedField:\n  someSubfield: modifiedSubfield\n  otherSubfield: subfield2\n",
+    )
+    .unwrap();
+    fs::write(
+        &deleted,
+        "apiVersion: foo.example.com/v1\nkind: Foo\nmetadata:\n  name: test\n  labels:\n    pruneGroup: \"true\"\nsomeField: field1\notherField: field2\nnestedField:\n  someSubfield: modifiedSubfield\n",
+    )
+    .unwrap();
+    fs::write(
+        &added,
+        "apiVersion: foo.example.com/v1\nkind: Foo\nmetadata:\n  name: test\n  labels:\n    pruneGroup: \"true\"\nsomeField: field1\notherField: field2\nnestedField:\n  someSubfield: modifiedSubfield\n  newSubfield: subfield3\n",
+    )
+    .unwrap();
+    let target = "/apis/foo.example.com/v1/namespaces/default/foos/test";
+
+    let mut out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(foo.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create custom resource");
+    assert_eq!(text_of(&out), "foo/test created\n");
+    assert!(
+        patch_request_logs(&env.server, target).0.is_empty(),
+        "create must not PATCH"
+    );
+
+    out.clear();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(updated.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("update custom resource subfield");
+    assert_eq!(text_of(&out), "foo/test configured\n");
+    let (content_types, bodies) = patch_request_logs(&env.server, target);
+    assert_eq!(
+        content_types,
+        vec!["application/merge-patch+json".to_owned()],
+        "custom resources must use JSON merge patch"
+    );
+    let body = bodies.first().expect("update patch body");
+    assert!(!body.contains("$retainKeys"), "{body}");
+    assert!(!body.contains("$patch"), "{body}");
+    let stored = stored_doc(&env.server, "foos", "test");
+    assert_eq!(
+        str_at(&stored, &["nestedField", "someSubfield"]).as_deref(),
+        Some("modifiedSubfield")
+    );
+    assert_eq!(
+        str_at(&stored, &["nestedField", "otherSubfield"]).as_deref(),
+        Some("subfield2"),
+        "merge patch must preserve untouched nested fields"
+    );
+
+    out.clear();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(deleted.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("delete custom resource subfield");
+    assert_eq!(text_of(&out), "foo/test configured\n");
+    let (content_types, bodies) = patch_request_logs(&env.server, target);
+    assert_eq!(
+        content_types,
+        vec![
+            "application/merge-patch+json".to_owned(),
+            "application/merge-patch+json".to_owned()
+        ]
+    );
+    assert!(
+        bodies[1].contains("\"otherSubfield\":null"),
+        "merge patch deletion must emit null: {}",
+        bodies[1]
+    );
+    let stored = stored_doc(&env.server, "foos", "test");
+    let nested = node_at(&stored, stored.root(), &["nestedField"]);
+    assert!(
+        stored.get_field(nested, "otherSubfield").is_none(),
+        "deleted subfield must be removed"
+    );
+
+    out.clear();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(added.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("add custom resource subfield");
+    assert_eq!(text_of(&out), "foo/test configured\n");
+    let stored = stored_doc(&env.server, "foos", "test");
+    assert_eq!(
+        str_at(&stored, &["nestedField", "newSubfield"]).as_deref(),
+        Some("subfield3")
+    );
+
+    let list = tmp.path().join("list.yaml");
+    fs::write(
+        &list,
+        "apiVersion: v1\nkind: List\nitems:\n- apiVersion: foo.example.com/v1\n  kind: Foo\n  metadata:\n    name: list-a\n  someField: field1\n- apiVersion: foo.example.com/v1\n  kind: Foo\n  metadata:\n    name: list-b\n  someField: field1\n",
+    )
+    .unwrap();
+    out.clear();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(list.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("apply custom resource List");
+    assert_eq!(text_of(&out), "foo/list-a created\nfoo/list-b created\n");
+    assert_eq!(
+        str_at(&stored_doc(&env.server, "foos", "list-a"), &["someField"]).as_deref(),
+        Some("field1")
+    );
+    assert_eq!(
+        str_at(&stored_doc(&env.server, "foos", "list-b"), &["someField"]).as_deref(),
+        Some("field1")
+    );
+
+    out.clear();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(list),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("re-apply custom resource List");
+    assert_eq!(
+        text_of(&out),
+        "foo/list-a unchanged\nfoo/list-b unchanged\n"
+    );
+}
+
+#[tokio::test]
+async fn apply_retries_json_merge_patch_after_415_strategic_merge() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("apply-415");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-415\n  namespace: default\ndata:\n  A: one\n  B: keep\n",
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create configmap");
+    assert_eq!(text_of(&out), "configmap/cfg-415 created\n");
+
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg-415\n  namespace: default\ndata:\n  A: two\n  B: keep\n",
+    )
+    .unwrap();
+    env.server.fail_next_patch(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cfg-415",
+        415,
+        "UnsupportedMediaType",
+        "the body of the request was in an unknown format",
+    );
+    out.clear();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("apply should fall back to merge patch after 415");
+    assert_eq!(text_of(&out), "configmap/cfg-415 configured\n");
+
+    let target = "/api/v1/namespaces/default/configmaps/cfg-415";
+    let (content_types, bodies) = patch_request_logs(&env.server, target);
+    assert_eq!(
+        content_types,
+        vec![
+            "application/strategic-merge-patch+json".to_owned(),
+            "application/merge-patch+json".to_owned()
+        ],
+        "415 must retry with JSON merge patch"
+    );
+    let retry_body = bodies.last().expect("retry body");
+    assert!(!retry_body.contains("$retainKeys"), "{retry_body}");
+    assert!(!retry_body.contains("$patch"), "{retry_body}");
+    let stored = stored_doc(&env.server, "configmaps", "cfg-415");
+    assert_eq!(str_at(&stored, &["data", "A"]).as_deref(), Some("two"));
+    assert_eq!(str_at(&stored, &["data", "B"]).as_deref(), Some("keep"));
 }

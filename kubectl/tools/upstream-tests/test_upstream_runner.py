@@ -225,6 +225,13 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
             self.assertIn("--ignore-not-found=true", commands[6])
             self.assertIn("--wait=true", commands[6])
             self.assertIn("--timeout=15s", commands[6])
+            self.assertEqual(commands[7][1:3], [
+                "delete", "certificatesigningrequests"
+            ])
+            self.assertIn("--all", commands[7])
+            self.assertIn("--ignore-not-found=true", commands[7])
+            self.assertIn("--wait=true", commands[7])
+            self.assertIn("--timeout=15s", commands[7])
             for call in run.call_args_list:
                 kwargs = call.kwargs
                 self.assertEqual(kwargs["env"]["KUBECONFIG"], str(kubeconfig))
@@ -260,6 +267,7 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
                 ),
                 subprocess.CompletedProcess(["kubectl"], 0),
                 subprocess.CompletedProcess(["kubectl"], 0),
+                subprocess.CompletedProcess(["kubectl"], 0),
             ]
             with mock.patch.object(
                 runner.subprocess, "run", side_effect=responses
@@ -268,7 +276,7 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
                     kubeconfig, failed=True, kctl_path=str(kctl), timeout=4.0
                 )
             commands = [call.args[0] for call in run.call_args_list]
-            self.assertEqual(len(commands), 8)
+            self.assertEqual(len(commands), 9)
             ns_delete = commands[6]
             self.assertEqual(ns_delete[1:4], ["delete", "namespaces", "nsb"])
             self.assertIn("test-events", ns_delete)
@@ -280,6 +288,13 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
             self.assertEqual(commands[7][1:3], [
                 "delete", "customresourcedefinitions"
             ])
+            self.assertEqual(commands[8][1:3], [
+                "delete", "certificatesigningrequests"
+            ])
+            self.assertIn("--all", commands[8])
+            self.assertIn("--ignore-not-found=true", commands[8])
+            self.assertIn("--wait=true", commands[8])
+            self.assertIn("--timeout=15s", commands[8])
             # The namespace lookup must capture stdout with text mode.
             get_kwargs = run.call_args_list[5].kwargs
             self.assertEqual(get_kwargs["stdout"], subprocess.PIPE)
