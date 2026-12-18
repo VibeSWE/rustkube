@@ -434,10 +434,19 @@ fn parse_contexts(
     Ok(out)
 }
 
-pub(crate) fn parse_config_str(
-    input: &str,
-    base_dir: Option<&Path>,
-) -> Result<KubeConfig, KubeconfigError> {
+fn wrap_load_error(source: Option<&Path>, err: &KubeconfigError) -> KubeconfigError {
+    let detail = match source {
+        Some(path) => format!(
+            "error loading config file \"{}\": {}",
+            path.display(),
+            err.detail()
+        ),
+        None => format!("error loading config file: {}", err.detail()),
+    };
+    err_cold(err.kind(), detail)
+}
+
+fn parse_config_body(input: &str, base_dir: Option<&Path>) -> Result<KubeConfig, KubeconfigError> {
     let doc = parse_yaml(input, YamlLimits::default()).map_err(|err| {
         err_cold(
             KubeconfigErrorKind::InvalidYaml,
@@ -450,6 +459,13 @@ pub(crate) fn parse_config_str(
     }
     if doc.object(root).is_none() {
         return Err(invalid_structure("kubeconfig root must be a mapping"));
+    }
+    if let Some(api_version) = optional_string(&doc, root, "apiVersion")? {
+        if !api_version.is_empty() && api_version != "v1" {
+            return Err(invalid_structure(format!(
+                "unsupported kubeconfig apiVersion `{api_version}` (expected `v1`)"
+            )));
+        }
     }
     let current_context =
         optional_string(&doc, root, "current-context")?.filter(|value| !value.is_empty());
@@ -464,6 +480,17 @@ pub(crate) fn parse_config_str(
         users,
         preferences,
     })
+}
+
+pub(crate) fn parse_config_str(
+    input: &str,
+    base_dir: Option<&Path>,
+) -> Result<KubeConfig, KubeconfigError> {
+    parse_config_body(input, base_dir).map_err(|err| wrap_load_error(None, &err))
+}
+
+fn parse_config_at_path(input: &str, path: &Path) -> Result<KubeConfig, KubeconfigError> {
+    parse_config_body(input, path.parent()).map_err(|err| wrap_load_error(Some(path), &err))
 }
 
 /// Parses a single kubeconfig YAML document.
@@ -483,7 +510,7 @@ pub fn parse_kubeconfig_yaml(input: &str) -> Result<KubeConfig, KubeconfigError>
 pub fn parse_kubeconfig_file(path: &Path) -> Result<KubeConfig, KubeconfigError> {
     let text = fs::read_to_string(path)
         .map_err(|err| io_error("failed to read kubeconfig", path, &err))?;
-    parse_config_str(&text, path.parent())
+    parse_config_at_path(&text, path)
 }
 
 /// Loads and merges kubeconfig files in precedence order using client-go merge rules.
@@ -505,9 +532,14 @@ where
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == IoErrorKind::NotFound => continue,
-            Err(err) => return Err(io_error("failed to read kubeconfig", path, &err)),
+            Err(err) => {
+                return Err(err_cold(
+                    KubeconfigErrorKind::Io,
+                    format!("error loading config file \"{}\": {err}", path.display()),
+                ));
+            }
         };
-        let config = parse_config_str(&text, path.parent())?;
+        let config = parse_config_at_path(&text, path)?;
         merged.merge(config);
     }
     Ok(merged)
@@ -551,7 +583,24 @@ pub fn load_default() -> Result<KubeConfig, KubeconfigError> {
 /// Returns a cold boxed [`KubeconfigError`] if loading fails.
 pub fn load_with_explicit(explicit: Option<&Path>) -> Result<KubeConfig, KubeconfigError> {
     match explicit {
-        Some(path) => load_from_paths([path]),
+        Some(path) => {
+            let text = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == IoErrorKind::NotFound => {
+                    return Err(err_cold(
+                        KubeconfigErrorKind::Io,
+                        format!("stat {}: no such file or directory", path.display()),
+                    ));
+                }
+                Err(err) => {
+                    return Err(err_cold(
+                        KubeconfigErrorKind::Io,
+                        format!("error loading config file \"{}\": {err}", path.display()),
+                    ));
+                }
+            };
+            parse_config_at_path(&text, path)
+        }
         None => load_default(),
     }
 }
@@ -643,7 +692,7 @@ fn resolve_context_inner(
             None => {
                 return Err(err_cold(
                     KubeconfigErrorKind::MissingContext,
-                    format!("context `{name}` does not exist"),
+                    format!("context was not found for specified context: {name}"),
                 ));
             }
         },
@@ -690,7 +739,7 @@ fn resolve_context_inner(
             None => {
                 return Err(err_cold(
                     KubeconfigErrorKind::MissingCluster,
-                    format!("cluster `{name}` does not exist"),
+                    format!("no server found for cluster \"{name}\""),
                 ));
             }
         },
@@ -728,7 +777,7 @@ fn resolve_context_inner(
             None => {
                 return Err(err_cold(
                     KubeconfigErrorKind::MissingUser,
-                    format!("user `{name}` does not exist"),
+                    format!("auth info \"{name}\" does not exist"),
                 ));
             }
         },
@@ -770,6 +819,19 @@ fn resolve_context_inner(
         user.token = Some(token.clone());
     }
     apply_impersonation_overrides(&mut user, overrides);
+    let has_uid = user
+        .impersonate_uid
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    let has_impersonate = user
+        .impersonate
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    if has_uid && !has_impersonate {
+        return Err(invalid_structure(
+            "requesting uid impersonation without impersonating a user",
+        ));
+    }
 
     let server = cluster.server.trim();
     if server.is_empty() {

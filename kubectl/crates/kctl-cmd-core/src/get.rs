@@ -121,6 +121,10 @@ fn resolve_names(inline: Option<String>, explicit: &[String]) -> Vec<String> {
     }
 }
 
+fn normalized_chunk_size(chunk_size: Option<u32>) -> Option<u32> {
+    chunk_size.filter(|value| *value > 0)
+}
+
 fn table_result_is_empty(docs: &[DynDoc], table: Option<&Table>) -> bool {
     if !docs.is_empty() {
         return false;
@@ -439,7 +443,7 @@ pub async fn run_get(
                 let opts = ListOptions {
                     label_selector: args.selector.clone(),
                     field_selector: args.field_selector.clone(),
-                    chunk_size: args.chunk_size,
+                    chunk_size: normalized_chunk_size(args.chunk_size),
                     ..ListOptions::default()
                 };
                 let mut listed = client
@@ -562,7 +566,7 @@ pub async fn run_get(
                     let opts = ListOptions {
                         label_selector: args.selector.clone(),
                         field_selector: args.field_selector.clone(),
-                        chunk_size: args.chunk_size,
+                        chunk_size: normalized_chunk_size(args.chunk_size),
                         ..ListOptions::default()
                     };
                     docs = client
@@ -613,7 +617,7 @@ pub async fn run_get(
                 let opts = ListOptions {
                     label_selector: args.selector.clone(),
                     field_selector: args.field_selector.clone(),
-                    chunk_size: args.chunk_size,
+                    chunk_size: normalized_chunk_size(args.chunk_size),
                     ..ListOptions::default()
                 };
                 docs = client
@@ -861,7 +865,7 @@ async fn try_render_table_fast(
     let first_opts = ListOptions {
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
-        chunk_size: args.chunk_size,
+        chunk_size: normalized_chunk_size(args.chunk_size),
         as_table: true,
         ..ListOptions::default()
     };
@@ -927,7 +931,7 @@ async fn try_render_jsonpath_fast(
     let first_opts = ListOptions {
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
-        chunk_size: args.chunk_size,
+        chunk_size: normalized_chunk_size(args.chunk_size),
         accept: Some(MIME_JSON.to_owned()),
         ..ListOptions::default()
     };
@@ -955,7 +959,7 @@ async fn try_render_jsonpath_fast(
         let opts = ListOptions {
             label_selector: args.selector.clone(),
             field_selector: args.field_selector.clone(),
-            chunk_size: args.chunk_size,
+            chunk_size: normalized_chunk_size(args.chunk_size),
             continue_token: Some(token),
             accept: Some(MIME_JSON.to_owned()),
             ..ListOptions::default()
@@ -1001,7 +1005,7 @@ async fn fetch_table_pages_from(
         let opts = ListOptions {
             label_selector: args.selector.clone(),
             field_selector: args.field_selector.clone(),
-            chunk_size: args.chunk_size,
+            chunk_size: normalized_chunk_size(args.chunk_size),
             continue_token: continue_token.clone(),
             as_table: true,
             ..ListOptions::default()

@@ -128,7 +128,7 @@ suite = "core"
 
 [[tests]]
 id = "upstream-cmd/core/run_nodes_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "core"
 
@@ -284,7 +284,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/delete/run_kubectl_delete_allnamespaces_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "delete"
 
@@ -566,6 +566,6 @@ suite = "version"
 
 [[tests]]
 id = "upstream-cmd/wait/run_wait_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "wait"

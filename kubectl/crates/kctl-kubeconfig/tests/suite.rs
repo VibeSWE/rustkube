@@ -20,8 +20,8 @@ use kctl_kubeconfig::{
     ClusterConfig, ContextConfig, EXEC_API_VERSION_V1, EXEC_API_VERSION_V1BETA1, ExecAuth,
     ExecConfig, ExecEnvVar, KubeConfig, Overrides, ProxyScheme, REDACTED_VALUE, SecretBytes,
     SecretString, UserConfig, decode_base64, encode_base64, in_cluster_config_from,
-    load_from_paths, no_proxy_matches, parse_kubeconfig_yaml, parse_rfc3339, resolve_context,
-    resolve_context_with_auth, resolve_proxy_with_env, serialize_kubeconfig_yaml,
+    load_from_paths, load_with_explicit, no_proxy_matches, parse_kubeconfig_yaml, parse_rfc3339,
+    resolve_context, resolve_context_with_auth, resolve_proxy_with_env, serialize_kubeconfig_yaml,
     serialize_kubeconfig_yaml_redacted, set_cluster, set_context, set_credentials, use_context,
 };
 
@@ -173,6 +173,7 @@ fn overrides_impersonate_uid_replaces_user_uid() {
     config.users.insert(
         "u".to_owned(),
         UserConfig {
+            impersonate: Some("as-user".to_owned()),
             impersonate_uid: Some("uid-old".to_owned()),
             ..Default::default()
         },
@@ -208,6 +209,252 @@ fn overrides_impersonate_uid_replaces_user_uid() {
     assert_eq!(
         unresolved_override.impersonate_uid.as_deref(),
         Some("uid-old")
+    );
+}
+
+#[test]
+fn explicit_kubeconfig_missing_file_and_invalid_api_version_errors() {
+    let tmp = TempDir::new("explicit-errors");
+    let missing = tmp.path().join("missing");
+    let missing_error = load_with_explicit(Some(&missing)).unwrap_err();
+    assert_eq!(
+        missing_error.kind(),
+        kctl_kubeconfig::KubeconfigErrorKind::Io
+    );
+    assert!(
+        missing_error
+            .to_string()
+            .contains(&format!("{}: no such file or directory", missing.display())),
+        "unexpected error: {missing_error}"
+    );
+
+    let invalid_path = tmp.path().join("newconfig.yaml");
+    fs::write(&invalid_path, "apiVersion: v-1\nkind: Config\n").unwrap();
+    let explicit_error = load_with_explicit(Some(&invalid_path)).unwrap_err();
+    let rendered = explicit_error.to_string();
+    assert!(rendered.contains("error loading config file"), "{rendered}");
+    assert!(
+        rendered.contains(&invalid_path.display().to_string()),
+        "{rendered}"
+    );
+
+    let paths_error = load_from_paths([&invalid_path]).unwrap_err();
+    let rendered = paths_error.to_string();
+    assert!(rendered.contains("error loading config file"), "{rendered}");
+    assert!(
+        rendered.contains(&invalid_path.display().to_string()),
+        "{rendered}"
+    );
+
+    let yaml_error = parse_kubeconfig_yaml("apiVersion: v-1\nkind: Config\n").unwrap_err();
+    assert!(
+        yaml_error.to_string().contains("error loading config file"),
+        "{yaml_error}"
+    );
+}
+
+#[test]
+fn resolve_context_missing_entities_match_upstream_wording() {
+    let yaml = "\
+apiVersion: v1
+kind: Config
+current-context: ctx
+clusters:
+- name: c
+  cluster:
+    server: https://example.invalid:6443
+users:
+- name: u
+  user:
+    token: test-token
+contexts:
+- name: ctx
+  context:
+    cluster: c
+    user: u
+";
+    let config = parse_kubeconfig_yaml(yaml).unwrap();
+
+    let missing_context = resolve_context(
+        &config,
+        &Overrides {
+            context: Some("missing-context".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        missing_context.kind(),
+        kctl_kubeconfig::KubeconfigErrorKind::MissingContext
+    );
+    assert_eq!(
+        missing_context.detail(),
+        "context was not found for specified context: missing-context"
+    );
+
+    let missing_cluster = resolve_context(
+        &config,
+        &Overrides {
+            cluster: Some("missing-cluster".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        missing_cluster.kind(),
+        kctl_kubeconfig::KubeconfigErrorKind::MissingCluster
+    );
+    assert_eq!(
+        missing_cluster.detail(),
+        "no server found for cluster \"missing-cluster\""
+    );
+
+    let missing_user = resolve_context(
+        &config,
+        &Overrides {
+            user: Some("missing-user".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        missing_user.kind(),
+        kctl_kubeconfig::KubeconfigErrorKind::MissingUser
+    );
+    assert_eq!(
+        missing_user.detail(),
+        "auth info \"missing-user\" does not exist"
+    );
+}
+
+#[test]
+fn user_override_bypasses_missing_context_user() {
+    let yaml = "\
+apiVersion: v1
+kind: Config
+current-context: test
+clusters:
+- name: test-cluster
+  cluster:
+    server: https://example.invalid:6443
+users:
+- name: admin-as-userb
+  user:
+    token: admin-token
+    as: userb
+    as-uid: abc123
+contexts:
+- name: test
+  context:
+    cluster: test-cluster
+    user: test-admin
+";
+    let config = parse_kubeconfig_yaml(yaml).unwrap();
+    assert!(!config.users.contains_key("test-admin"));
+
+    let resolved = resolve_context(
+        &config,
+        &Overrides {
+            user: Some("admin-as-userb".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(resolved.user_name.as_deref(), Some("admin-as-userb"));
+    assert_eq!(
+        resolved.token.as_ref().unwrap().expose_secret(),
+        "admin-token"
+    );
+    assert_eq!(resolved.impersonate.as_deref(), Some("userb"));
+    assert_eq!(resolved.impersonate_uid.as_deref(), Some("abc123"));
+}
+
+#[test]
+fn duplicate_users_block_replaces_earlier_block() {
+    let yaml = "\
+apiVersion: v1
+kind: Config
+current-context: test
+clusters:
+- name: test-cluster
+  cluster:
+    server: https://example.invalid:6443
+users:
+- name: test-admin
+  user:
+    token: test-admin-token
+- name: admin-as-userb
+  user:
+    token: admin-token
+    as: userb
+    as-uid: abc123
+users:
+- name: admin-as-userb
+  user:
+    token: admin-token
+    as: userb
+    as-uid: abc123
+- name: as-uid-without-as
+  user:
+    token: admin-token
+    as-uid: abc123
+contexts:
+- name: test
+  context:
+    cluster: test-cluster
+    user: test-admin
+";
+    let config = parse_kubeconfig_yaml(yaml).unwrap();
+    assert!(!config.users.contains_key("test-admin"));
+
+    let uid_without_as = resolve_context(
+        &config,
+        &Overrides {
+            user: Some("as-uid-without-as".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        uid_without_as
+            .to_string()
+            .contains("without impersonating a user"),
+        "unexpected error: {uid_without_as}"
+    );
+}
+
+#[test]
+fn as_uid_override_without_impersonation_errors() {
+    let yaml = "\
+apiVersion: v1
+kind: Config
+current-context: ctx
+clusters:
+- name: c
+  cluster:
+    server: https://example.invalid:6443
+users:
+- name: u
+  user:
+    token: test-token
+contexts:
+- name: ctx
+  context:
+    cluster: c
+    user: u
+";
+    let config = parse_kubeconfig_yaml(yaml).unwrap();
+    let error = resolve_context(
+        &config,
+        &Overrides {
+            impersonate_uid: Some("abc123".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("without impersonating a user"),
+        "unexpected error: {error}"
     );
 }
 

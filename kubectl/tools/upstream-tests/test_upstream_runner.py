@@ -137,6 +137,9 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
         self.assertIn("--cluster-signing-cert-file", source)
         self.assertIn("--cluster-signing-key-file", source)
         self.assertIn("--kubeconfig=", source)
+        self.assertIn(
+            "--controllers=*,-root-ca-certificate-publisher-controller", source
+        )
 
     def test_reset_default_namespace_on_pass_only_resets_context(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:

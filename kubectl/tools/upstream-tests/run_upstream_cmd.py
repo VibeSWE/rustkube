@@ -642,9 +642,10 @@ class UpstreamCluster:
             f"--client-ca-file={certs['ca_crt']}",
             f"--cluster-signing-cert-file={certs['ca_crt']}",
             f"--cluster-signing-key-file={certs['ca_key']}",
-            # Upstream hack/make-rules/test-cmd.sh omits the root CA file flag
-            # so root-ca-cert-publisher does not auto-create kube-root-ca.crt
-            # in every namespace (tests expect 0 ConfigMaps in fresh namespaces).
+            # Explicitly disable root-ca-certificate-publisher-controller: omitting the
+            # root CA flag is not enough, the controller still publishes
+            # kube-root-ca.crt in fresh namespaces (tests expect 0 ConfigMaps).
+            "--controllers=*,-root-ca-certificate-publisher-controller",
             f"--service-account-private-key-file={certs['sa_key']}",
         ]
         ctrlmgr_proc = self._spawn(

@@ -1046,6 +1046,58 @@ async fn describe_pod_deployment_service_secret_node_and_events() {
 }
 
 #[tokio::test]
+async fn describe_resource_list_without_item_kind_uses_resource_printer() {
+    let (_server, mock, ctx) = harness().await;
+    // Kubernetes `*List` items omit `kind` and `apiVersion`; only the list envelope
+    // carries `kind`. Describe must still dispatch to the kind-specific printer.
+    mock.seed(
+        "",
+        "services",
+        Some("default"),
+        r#"{
+          "metadata":{"name":"billing","namespace":"default","labels":{"app":"billing"}},
+          "spec":{"type":"ClusterIP","clusterIP":"10.0.0.20","selector":{"app":"billing"},"ports":[{"port":8080,"targetPort":8080,"protocol":"TCP"}],"sessionAffinity":"None"}
+        }"#,
+    );
+    mock.seed(
+        "",
+        "endpoints",
+        Some("default"),
+        r#"{"metadata":{"name":"billing","namespace":"default"},"subsets":[{"addresses":[{"ip":"10.2.2.2"}],"ports":[{"port":8080,"protocol":"TCP"}]}]}"#,
+    );
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["services".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe services");
+    let text = String::from_utf8(out).expect("utf8");
+    for needle in [
+        "Name:",
+        "billing",
+        "IP:",
+        "10.0.0.20",
+        "Port:",
+        "8080/TCP",
+        "Endpoints:",
+        "10.2.2.2:8080/TCP",
+        "Session Affinity:",
+        "None",
+        "Events:  <none>",
+    ] {
+        assert!(
+            text.contains(needle),
+            "describe services missing `{needle}` in:\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn explain_deployment_spec_template() {
     let (_server, _mock, ctx) = harness().await;
     let mut out = Vec::new();

@@ -327,11 +327,16 @@ async fn delete_resource(
         let Some(name) = doc_name(&doc) else {
             continue;
         };
+        let item_ns = if resource.is_namespaced() {
+            doc_namespace(&doc).or(namespace.as_deref())
+        } else {
+            None
+        };
         delete_one(
             ctx,
             client,
             resource,
-            namespace.as_deref(),
+            item_ns,
             name,
             delete_options,
             output_format,

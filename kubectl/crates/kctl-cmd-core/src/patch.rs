@@ -3,16 +3,17 @@
 use std::fs;
 use std::path::PathBuf;
 
-use kctl_client::{PatchOptions, PatchType};
+use kctl_client::{GetOptions, PatchOptions, PatchType};
 use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
+use kctl_patch::{apply_json_patch, apply_merge_patch};
 use kctl_wire::MIME_JSON;
 use kctl_yaml::{YamlLimits, parse_yaml};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, copy_doc, doc_to_json_bytes, normalize_field_validation,
-    qualified_singular_name, set_annotation, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, doc_to_json_bytes, normalize_field_validation,
+    qualified_singular_name, set_annotation, strategic_merge_docs, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -189,9 +190,25 @@ pub async fn run_patch(
             return render_doc_output(&rendered, &resource_name, format, out);
         }
     } else if let Some(format) = output_format {
-        let rendered = match annotated_doc {
-            Some(doc) => doc,
-            None => copy_doc(&doc)?,
+        let get_options = GetOptions {
+            accept: Some(MIME_JSON.to_owned()),
+            subresource: args.subresource.clone(),
+            ..GetOptions::default()
+        };
+        let response = client
+            .get(
+                &resource.gvr(),
+                namespace.as_deref(),
+                &args.name,
+                &get_options,
+            )
+            .await?;
+        let live = response.json_doc()?;
+        let patch_doc = annotated_doc.as_ref().unwrap_or(&doc);
+        let rendered = match args.patch_type {
+            PatchKind::Merge => apply_merge_patch(&live, patch_doc)?,
+            PatchKind::Json => apply_json_patch(&live, patch_doc)?,
+            PatchKind::Strategic => strategic_merge_docs(&live, patch_doc)?,
         };
         return render_doc_output(&rendered, &resource_name, format, out);
     }

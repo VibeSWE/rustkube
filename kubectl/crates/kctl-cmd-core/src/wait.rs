@@ -398,8 +398,8 @@ pub async fn run_wait(
     let client = ctx.require_client()?;
     let condition = WaitCondition::parse(&args.condition)?;
     let mut targets = parse_targets(ctx, args).await?;
-    let wait_for_selector_create =
-        matches!(condition, WaitCondition::Create) && (args.all || args.selector.is_some());
+    let wait_for_selector_targets =
+        (args.all || args.selector.is_some()) && !matches!(condition, WaitCondition::Delete);
     let compiled_jsonpath = match &condition {
         WaitCondition::JsonPath { expr, .. } => Some(JsonPath::compile(expr)?),
         _ => None,
@@ -411,10 +411,10 @@ pub async fn run_wait(
     let timeout = args.timeout.unwrap_or_else(|| Duration::from_secs(30));
     let start = tokio::time::Instant::now();
     loop {
-        if targets.is_empty() && wait_for_selector_create {
+        if targets.is_empty() && wait_for_selector_targets {
             targets = parse_targets(ctx, args).await?;
         }
-        let mut all_ready = !(targets.is_empty() && wait_for_selector_create);
+        let mut all_ready = !(targets.is_empty() && wait_for_selector_targets);
         for target in &targets {
             let ready =
                 target_satisfied(client, target, &condition, compiled_jsonpath.as_ref()).await?;

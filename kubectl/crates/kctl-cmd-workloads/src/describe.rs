@@ -223,7 +223,7 @@ pub async fn run_describe(
                         .await
                         .unwrap_or_default();
                 }
-                print_description(&doc, &extras, out)?;
+                print_description(&doc, &kind, &extras, out)?;
             }
         }
     }
@@ -729,10 +729,10 @@ fn event_section(extras: &Extras, out: &mut impl std::io::Write) -> Result<(), C
 
 fn print_description(
     doc: &DynDoc,
+    kind: &str,
     extras: &Extras,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let kind = doc_kind(doc).unwrap_or("");
     match kind {
         "Pod" => print_pod(doc, extras, out),
         "Deployment"
@@ -760,7 +760,7 @@ fn print_description(
         "HorizontalPodAutoscaler" => print_hpa(doc, extras, out),
         "PodDisruptionBudget" => print_pdb(doc, extras, out),
         "Event" => print_event(doc, out),
-        _ => print_generic(doc, extras, out),
+        _ => print_generic(doc, kind, extras, out),
     }
 }
 
@@ -2235,6 +2235,7 @@ fn print_indented_yaml(
 
 fn print_generic(
     doc: &DynDoc,
+    kind: &str,
     extras: &Extras,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
@@ -2248,8 +2249,8 @@ fn print_generic(
         print_indented_yaml(doc, status, "Status:", out)?;
     }
     if path_node(doc, &["spec"]).is_none() && path_node(doc, &["status"]).is_none() {
-        let kind = doc_kind(doc).unwrap_or("Resource");
-        dline(out, 0, "Resource", kind)?;
+        let resource_kind = if kind.is_empty() { "Resource" } else { kind };
+        dline(out, 0, "Resource", resource_kind)?;
         let root = doc.root();
         let yaml = node_yaml(doc, root)?;
         for line in yaml.lines() {

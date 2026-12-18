@@ -6983,3 +6983,221 @@ async fn get_watch_request_timeout_exits_cleanly_when_stream_stays_open() {
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("watch server thread");
 }
+
+#[tokio::test]
+async fn get_zero_chunk_size_omits_limit_query() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            chunk_size: Some(0),
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get with chunk-size 0");
+    assert_eq!(text_of(&out), "pod/pod-a\n");
+    let log = env.server.request_log();
+    let list_targets: Vec<&str> = log
+        .iter()
+        .filter(|(method, target)| {
+            method == "GET" && target.starts_with("/api/v1/namespaces/default/pods")
+        })
+        .map(|(_, target)| target.as_str())
+        .collect();
+    assert!(!list_targets.is_empty(), "missing list request: {log:?}");
+    for target in &list_targets {
+        assert!(
+            !target.contains("limit="),
+            "chunk-size=0 must omit limit query: {target}"
+        );
+    }
+
+    env.server.clear_log();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            chunk_size: Some(2),
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("get with positive chunk-size");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "GET" && target_has_query_param(target, "limit=2")
+        }),
+        "positive chunk-size must send limit query: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn delete_selector_all_namespaces_uses_item_namespace() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("ns-a"),
+        "cm-a",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-a","namespace":"ns-a","labels":{"app":"web"}},"data":{"A":"a"}}"#,
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("ns-b"),
+        "cm-b",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-b","namespace":"ns-b","labels":{"app":"web"}},"data":{"B":"b"}}"#,
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["configmaps".to_owned()],
+            selector: Some("app=web".to_owned()),
+            all_namespaces: true,
+            ..DeleteArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("delete selector across namespaces");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "DELETE" && target.starts_with("/api/v1/namespaces/ns-a/configmaps/cm-a")
+        }),
+        "missing ns-a DELETE request: {log:?}"
+    );
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "DELETE" && target.starts_with("/api/v1/namespaces/ns-b/configmaps/cm-b")
+        }),
+        "missing ns-b DELETE request: {log:?}"
+    );
+    assert!(env.server.stored_json("configmaps", "cm-a").is_none());
+    assert!(env.server.stored_json("configmaps", "cm-b").is_none());
+}
+
+#[tokio::test]
+async fn patch_client_dry_run_output_fetches_and_merges_live_object() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "valid-pod",
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"valid-pod","namespace":"default"},"spec":{"containers":[{"name":"web","image":"nginx:1.27"}]}}"#,
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "pod".to_owned(),
+            name: "valid-pod".to_owned(),
+            patch_type: PatchKind::Merge,
+            patch: Some(r#"{"patched":"value3"}"#.to_owned()),
+            dry_run: DryRunMode::Client,
+            output: Some("go-template={{ .metadata.name }}:".to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("patch dry-run client template output");
+    assert_eq!(text_of(&out), "valid-pod:");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "GET" && target.starts_with("/api/v1/namespaces/default/pods/valid-pod")
+        }),
+        "missing live GET request for dry-run patch output: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|(method, _target)| method == "PATCH"),
+        "client dry-run must not PATCH: {log:?}"
+    );
+    assert!(
+        !env.server
+            .stored_json("pods", "valid-pod")
+            .expect("stored pod")
+            .contains("\"patched\"")
+    );
+}
+
+#[tokio::test]
+async fn wait_selector_without_matches_polls_until_timeout() {
+    let env = setup_env().await;
+    env.server.clear_log();
+    let started = std::time::Instant::now();
+    let error = run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            selector: Some("app=missing".to_owned()),
+            condition: "condition=InvalidCondition".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(50)),
+            ..WaitArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("selector wait with no matches must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind(), CmdErrorKind::Timeout);
+    assert!(
+        error
+            .detail()
+            .contains("timed out waiting for the condition"),
+        "unexpected error detail: {}",
+        error.detail()
+    );
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "selector wait returned too early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "selector wait took too long: {elapsed:?}"
+    );
+    let list_requests = env
+        .server
+        .request_log()
+        .iter()
+        .filter(|(method, target)| {
+            method == "GET" && target.starts_with("/api/v1/namespaces/default/pods")
+        })
+        .count();
+    assert!(
+        list_requests >= 2,
+        "selector wait must keep polling for targets: {list_requests}"
+    );
+}
