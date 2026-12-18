@@ -50,6 +50,7 @@ jobs:
       - name: Build rustkube
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           cache-key: upgrade-migration
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
           s3-endpoint: ${{ vars.FORGE_S3_ENDPOINT }}

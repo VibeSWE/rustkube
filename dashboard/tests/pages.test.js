@@ -28,13 +28,13 @@ for (const file of new Bun.Glob('**/index.html').scanSync(dist)) inspect(file)
 inspect('404.html')
 
 test('the dashboard, benchmarks and all guides share project navigation', () => {
-  const routes = ['', 'bench/', 'docs/', 'docs/requirements/', 'docs/quickstart/', 'docs/operations/', 'docs/recovery/']
+  const routes = ['', 'bench/', 'bench-fork/', 'docs/', 'docs/requirements/', 'docs/quickstart/', 'docs/operations/', 'docs/recovery/']
   for (const route of routes) {
     const path = site.pathname + route
     const page = pages.get(path)
     expect(page, path).toBeDefined()
     expect(page.headings, path).toBe(1)
-    for (const item of ['', 'docs/', 'bench/']) expect(page.nav, path).toContain(site.pathname + item)
+    for (const item of ['', 'docs/', 'bench/', 'bench-fork/']) expect(page.nav, path).toContain(site.pathname + item)
   }
   const dashboard = pages.get(site.pathname)
   for (const id of ['subtitle', 'workflows', 'conformance', 'error']) expect(dashboard.ids.has(id)).toBe(true)
@@ -55,21 +55,23 @@ test('all internal links, section targets and assets resolve under /rustkube/', 
 })
 
 test('the build preserves the dashboard snapshot and benchmark files when supplied', () => {
-  for (const file of ['data.json', 'bench/meta.json']) {
+  for (const file of ['data.json', 'bench/meta.json', 'bench-fork/meta.json']) {
     const source = resolve(dist, '../public', file)
     if (existsSync(source)) {
       expect(readFileSync(resolve(dist, file))).toEqual(readFileSync(source))
     }
   }
-  const bench = readFileSync(resolve(dist, 'bench/index.html'), 'utf8')
-  const metadata = resolve(dist, 'bench/meta.json')
-  const report = existsSync(metadata) && JSON.parse(readFileSync(metadata, 'utf8'))
-  if (report?.published) {
-    expect(bench).toContain('src="cargo-vs-forge-report.html"')
-    for (const file of report.files) expect(existsSync(resolve(dist, 'bench', file)), file).toBe(true)
-  } else {
-    expect(bench).toContain('Report not yet published')
-    expect(bench).not.toContain('<iframe')
+  for (const [dir, htmlFile] of [['bench', 'cargo-vs-forge-report.html'], ['bench-fork', 'forge-vs-fork-report.html']]) {
+    const bench = readFileSync(resolve(dist, dir, 'index.html'), 'utf8')
+    const metadata = resolve(dist, dir, 'meta.json')
+    const report = existsSync(metadata) && JSON.parse(readFileSync(metadata, 'utf8'))
+    if (report?.published) {
+      expect(bench).toContain(`src="${htmlFile}"`)
+      for (const file of report.files) expect(existsSync(resolve(dist, dir, file)), file).toBe(true)
+    } else {
+      expect(bench).toContain('Report not yet published')
+      expect(bench).not.toContain('<iframe')
+    }
   }
 })
 

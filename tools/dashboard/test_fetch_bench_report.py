@@ -166,6 +166,36 @@ class FetchBenchReportTests(unittest.TestCase):
         assert same_host is not None
         self.assertEqual(same_host.get_header("Authorization"), "Bearer secret")
 
+    def test_custom_workflow_and_artifact_for_forge_vs_fork(self) -> None:
+        runs = {"workflow_runs": [{"id": 301, "run_number": 1, "conclusion": "success", "head_branch": "main", "html_url": "https://example.invalid/301"}]}
+        arts = {"artifacts": [{"id": 9, "name": "forge-vs-fork-report", "expired": False, "archive_download_url": "https://api.github.com/fvf"}]}
+        seen_urls: list[str] = []
+
+        def fake_fetch(url: str, token: str | None) -> dict:
+            seen_urls.append(url)
+            return runs if "/runs?" in url else arts
+
+        archive = make_zip({
+            "forge-vs-fork-report.html": b"<!doctype html><html><body>fvf</body></html>",
+            "cargo-vs-forge-report.html": b"should be skipped",
+            "benchmark-results.json": b'{"ok":true}\n',
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "bench-fork"
+            meta = fetch_bench.publish_latest_bench_report(
+                "o/r", out_dir, "tok",
+                workflow_file="bench-forge-vs-fork.yml",
+                artifact_name="forge-vs-fork-report",
+                html_file="forge-vs-fork-report.html",
+                fetch=fake_fetch,
+                download=lambda u, t: archive,
+            )
+            self.assertTrue(meta["published"])
+            self.assertEqual(meta["workflow"], "bench-forge-vs-fork.yml")
+            self.assertIn("bench-forge-vs-fork.yml", seen_urls[0])
+            self.assertTrue((out_dir / "forge-vs-fork-report.html").is_file())
+            self.assertFalse((out_dir / "cargo-vs-forge-report.html").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

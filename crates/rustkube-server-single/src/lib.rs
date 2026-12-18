@@ -163,5 +163,6 @@ pub use server::{
     ControlPlaneLoopback, ControlPlaneServer, FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv,
     ServerHandle, SingleNodeLoopback, SingleNodeServer, build_rt_volume_manager,
 };
+pub use server::{ControllerStarter, register_controller_starter};
 pub use store::{ControlPlaneStore, HaStoreHandle, KmsConfig, ServerStore};
 pub use store_repair::{DeleteKeyOutcome, StoreDeleteKeyConfig};

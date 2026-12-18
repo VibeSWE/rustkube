@@ -59,6 +59,7 @@ pub fn run_server_argv(argv: Vec<OsString>) -> ExitCode {
     if let Ok(exe) = std::env::current_exe() {
         rustkube_server_single::managed_rt::use_self_exe_runtime(exe);
     }
+    rustkube_server_single::register_controller_starter(rustkube_server_controllers::start);
     rustkube_server_single::entry::run(&utf8)
 }
 

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # RustKube Tier-1 PR gate. CI sets the per-shard budget with CI_TIER1_MAX_SECS.
 #
-# Runs (Forge-first everywhere; Cargo only as explicit last-resort fallback via
-# RUSTKUBE_DEV_TOOL=cargo or RUSTKUBE_RELEASE_PIPELINE=1):
+# Runs Forge exclusively (manual Cargo fallback only via RUSTKUBE_DEV_TOOL=cargo):
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
 #   2. Single-process parallel xtask Tier-1 guardrails (`xtask ci-fast`:
 #      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check,
@@ -45,9 +44,6 @@ if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
 fi
 
 tier1_tool=${RUSTKUBE_DEV_TOOL:-forge}
-if [[ "${RUSTKUBE_RELEASE_PIPELINE:-0}" != "0" && "${RUSTKUBE_RELEASE_PIPELINE:-false}" != "false" ]]; then
-    tier1_tool=cargo
-fi
 case "$tier1_tool" in
     forge|cargo) ;;
     *) echo "ERROR: RUSTKUBE_DEV_TOOL must be forge or cargo (got '$tier1_tool')" >&2; exit 2 ;;

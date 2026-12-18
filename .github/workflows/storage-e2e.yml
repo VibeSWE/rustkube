@@ -170,6 +170,7 @@ jobs:
       - name: Build rustkube + csi-sanity-serve
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: ${{ env.PROFILE }}
           extra-build-args: "-p rk-csi-local --example csi-sanity-serve"
           cache-key: conformance

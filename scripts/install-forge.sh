@@ -1,20 +1,63 @@
 #!/usr/bin/env bash
-# Invoked by ./dev on the first build. No global install or shell changes.
+# Invoked by ./dev on the first build and by CI workflows. No global install or shell changes.
+#
+# Usage:
+#   FORGE_HOME=/path scripts/install-forge.sh <version> <host> [fork|upstream]
+#
+# Source defaults to RUSTKUBE_FORGE_SOURCE, then FORGE_SOURCE, then "fork":
+#   fork     VibeSWE/forge v0.2.3-rk1 (built on ubuntu-22.04(-arm) for glibc <= 2.35, SHA-256 pinned)
+#   upstream 0xtlt/forge v0.2.3       (requires glibc >= 2.39 on Linux, SHA-256 + SSH signature)
 set -euo pipefail
 umask 077
 version=$1
 host=$2
-[[ $version == v0.2.3 ]] || { echo "install-forge.sh only knows the digests for v0.2.3" >&2; exit 2; }
-# Signed release manifest for 0xtlt/forge at 1a743bd24ca2e8a974fd0e7007f985ef19d27873.
-case "$host" in
-    x86_64-unknown-linux-gnu) digest=6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432 ;;
-    aarch64-unknown-linux-gnu) digest=4d71e975668f456607d8bfdfdc415598e4633df59abc3fd3dbc0e37a62ea125a ;;
-    aarch64-apple-darwin) digest=9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6 ;;
-    *) exit 2 ;;
+source=${3:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
+
+case "$source" in
+    fork)
+        case "$version" in
+            v0.2.3|v0.2.3-rk1) version=v0.2.3-rk1 ;;
+            *) echo "install-forge.sh (fork) only knows the digests for v0.2.3-rk1" >&2; exit 2 ;;
+        esac
+        repo=VibeSWE/forge
+        verify_sig=0
+        # SHA-256 digests for VibeSWE/forge v0.2.3-rk1 (49afef94, rustkube-opt-v0.2.3).
+        case "$host" in
+            x86_64-unknown-linux-gnu)  digest=e42332a4a80504e4e88dd4698d09c23302f778e404bf2cdeae242122d51f2dc3 ;;
+            aarch64-unknown-linux-gnu) digest=832d39ca469a8ca2ad5f61f0399ea65a955a235de4936d03c74da10ba5f749a8 ;;
+            aarch64-apple-darwin)      digest=0ed36c91d6ac84b62573cf5eb12f83b8358171ba2047b005f91875b4622bf62d ;;
+            *) echo "install-forge.sh (fork) has no pinned build for $host" >&2; exit 2 ;;
+        esac
+        ;;
+    upstream)
+        [[ $version == v0.2.3 ]] || { echo "install-forge.sh (upstream) only knows the digests for v0.2.3" >&2; exit 2; }
+        # Upstream 0xtlt/forge v0.2.3 bin/forge links against GLIBC_2.39.
+        if [[ $host == *-linux-gnu ]] && command -v ldd >/dev/null 2>&1; then
+            glibc=$(ldd --version 2>&1 | head -n1 | grep -oE '[0-9]+\.[0-9]+$' || true)
+            if [[ -n $glibc && $(printf '%s\n2.39\n' "$glibc" | sort -V | head -n1) != "2.39" ]]; then
+                echo "Upstream Forge $version requires glibc >= 2.39 (host has glibc $glibc). Use FORGE_SOURCE=fork on Ubuntu 22.04 / glibc 2.35." >&2
+                exit 2
+            fi
+        fi
+        repo=0xtlt/forge
+        verify_sig=1
+        # Signed release manifest for 0xtlt/forge at 1a743bd24ca2e8a974fd0e7007f985ef19d27873.
+        case "$host" in
+            x86_64-unknown-linux-gnu)  digest=6939a0acb84feeb51ce298de09a2f07b8b926da27bd9021d62ca0ac027f6b432 ;;
+            aarch64-unknown-linux-gnu) digest=4d71e975668f456607d8bfdfdc415598e4633df59abc3fd3dbc0e37a62ea125a ;;
+            aarch64-apple-darwin)      digest=9fd8a1cf9aa30a39a19396dcbc19ee9ab36ffb41aff7a52450598f945d1fffb6 ;;
+            *) echo "install-forge.sh (upstream) has no pinned build for $host" >&2; exit 2 ;;
+        esac
+        ;;
+    *)
+        echo "install-forge.sh: source must be fork or upstream (got '$source')" >&2
+        exit 2
+        ;;
 esac
+
 archive=forge-$version-$host.tar.gz
-url=https://github.com/0xtlt/forge/releases/download/$version/$archive
-echo "Installing RustKube's pinned Forge $version for $host in ${FORGE_HOME:?}" >&2
+url=https://github.com/$repo/releases/download/$version/$archive
+echo "Installing RustKube's pinned Forge $version ($source: $repo) for $host in ${FORGE_HOME:?}" >&2
 mkdir -p "$FORGE_HOME"
 stage=$(mktemp -d "$FORGE_HOME/.install.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -32,9 +75,11 @@ if [[ ${actual%% *} != "$digest" ]]; then
     echo "Forge checksum mismatch. Refusing to install." >&2
     exit 1
 fi
-fetch "$url.sig" "$archive.sig"
-echo 'releases@forge.prismsdk.dev namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxKcLxTyESB03w5BRvfMhwcy0bmDVygSPo6IH/Ulu2f' > allowed_signers
-ssh-keygen -Y verify -f allowed_signers -I releases@forge.prismsdk.dev -n file -s "$archive.sig" < "$archive" >&2
+if [[ $verify_sig == 1 ]]; then
+    fetch "$url.sig" "$archive.sig"
+    echo 'releases@forge.prismsdk.dev namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxKcLxTyESB03w5BRvfMhwcy0bmDVygSPo6IH/Ulu2f' > allowed_signers
+    ssh-keygen -Y verify -f allowed_signers -I releases@forge.prismsdk.dev -n file -s "$archive.sig" < "$archive" >&2
+fi
 
 ext=so
 if [[ $host == *-darwin ]]; then ext=dylib; fi

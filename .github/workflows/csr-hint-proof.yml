@@ -48,14 +48,16 @@ jobs:
           [ -z "$RC_COMMIT" ] || [ "$EXPECT" = pass ] || { echo "::error::RC mode is never a negative control"; exit 1; }
           cat inputs.env >> "$GITHUB_ENV"
 
-      - name: Iteration build (gate profile)
+      - name: Iteration build (gate profile, Forge)
         if: env.RC_COMMIT == ''
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
           set -euo pipefail
           [ -z "$BUILD_COMMIT" ] || git -c advice.detachedHead=false checkout -q --detach "$BUILD_COMMIT"
           git log --oneline -1
           rustup toolchain install 1.100.1 --profile minimal
-          cargo +1.100.1 build --locked --profile gate -p rustkube --bin rustkube
+          CARGO_TARGET_DIR="$PWD/target" ./dev build --locked --profile gate -p rustkube --bin rustkube
           echo "BIN=target/gate/rustkube" >> "$GITHUB_ENV"
 
       - name: RC build (release as root, CARGO_HOME=/root/.cargo, like the RC builder)

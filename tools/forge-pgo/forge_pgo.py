@@ -38,10 +38,29 @@ PUBLISH_DIR = Path('target') / 'forge-pgo' / 'release'
 # A dry import doesn't exercise the archive reader. Both profiles optimize
 # it explicitly, in addition to the hot kernels in Cargo.toml.
 Z_PACKAGES = ('rk-raft-store-snapshot',)
+# Bulky non-kernel crates that Cargo.toml compiles at opt-level 2/3 for
+# non-PGO LLVM. Under Forge native PGO, whole-program profiling already
+# optimizes hot paths, so pre-LTO -O3/-O2 on these 22 crates adds ~2.85 MiB
+# of .text bloat without helping throughput. Root Cargo.toml stays untouched
+# for `cargo xtask dep-lint` and Cargo/LLVM releases.
+Z_COMPACT_PACKAGES = (
+    'flate2', 'h2', 'http', 'http-body', 'http-body-util', 'hyper', 'hyper-util',
+    'miniz_oxide', 'mio', 'regex-automata', 'rk-apf', 'rk-api-meta', 'rk-raft-store',
+    'rk-schema', 'rk-ssa', 'rustls', 'rustls-webpki', 'tokio', 'tokio-rustls',
+    'zstd', 'zstd-safe', 'zstd-sys',
+)
 PROFILE_PACKAGES = {
     'z': Z_PACKAGES,
     'mixed': Z_PACKAGES + ('rustkube', 'serde_json', 'rk-api-meta', 'bytes', 'rk-ssa'),
 }
+# Flush freed jemalloc pages promptly inside rustc during whole-program LTO
+# (cuts rustkube(bin) gen/use peak RSS by ~425/~264 MiB for <1 s wall time).
+DEFAULT_MALLOC_CONF = 'dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2'
+# Crates whose concurrent Cargo-pipelined lib compiles drive the gen-pass RAM
+# spike (~4.05 + ~1.33 GiB). Cargo 1.100 ignores build.pipelining=false, and
+# Forge's scheduler uses static 256 MiB estimates on a cold FORGE_HOME, so
+# serialize these via flock when available.
+HEAVY_LIB_CRATES = ('rustkube', 'rustkube_server_controllers', 'rustkube_server_single')
 # Settings that would make the passes differ or leave the private build.
 CLEARED_ENV = ('FORGE_PGO_GEN', 'FORGE_PGO_GEN_OUT', 'FORGE_PGO_ATOMIC', 'FORGE_PGO_USE',
                'FORGE_OPT', 'FORGE_LTO', 'FORGE_LAZY_LIBS', 'FORGE_LLVM', 'CARGO_TARGET_DIR',
@@ -51,24 +70,43 @@ CLEARED_ENV = ('FORGE_PGO_GEN', 'FORGE_PGO_GEN_OUT', 'FORGE_PGO_ATOMIC', 'FORGE_
 # whole-program LTO the final compiler invocation sees every linked module.
 LAUNCHER = '''#!/usr/bin/env bash
 set -eu
-app=no
+crate=''
 binary=no
 previous=''
 for option in "$@"; do
     case "$previous:$option" in
-        --crate-name:rustkube) app=yes ;;
+        --crate-name:*) crate="$option" ;;
         --crate-type:bin) binary=yes ;;
     esac
     previous="$option"
 done
-if [[ $app == yes && $binary == yes ]]; then
+extra=()
+if [[ -n $crate && "${RUSTC_BOOTSTRAP:-}" == "1" ]]; then
+    if [[ -n "${RK_LOCATION_DETAIL:-}" && "${RK_LOCATION_DETAIL}" != "full" ]]; then
+        extra+=("-Zlocation-detail=${RK_LOCATION_DETAIL}")
+    fi
+fi
+if [[ $crate == rustkube && $binary == yes ]]; then
     case "$RK_PGO_PASS" in
         gen) export FORGE_PGO_GEN="$RK_PROFILES" FORGE_PGO_ATOMIC=1 ;;
-        use) export FORGE_PGO_USE="$RK_PROFILES" ;;
+        use)
+            export FORGE_PGO_USE="$RK_PROFILES"
+            if [[ -n "${RK_USE_ARGS:-}" ]]; then
+                read -r -a _use_args <<<"$RK_USE_ARGS"
+                extra+=("${_use_args[@]}")
+            fi ;;
         *) exit 2 ;;
     esac
 fi
-exec "$RK_RUSTC" "$@"
+if [[ -n $crate && $binary == no && -n "${RK_HEAVY_LOCK:-}" && -n "${RK_HEAVY_CRATES:-}" ]]; then
+    case " $RK_HEAVY_CRATES " in
+        *" $crate "*)
+            if command -v flock >/dev/null 2>&1; then
+                exec flock "$RK_HEAVY_LOCK" "$RK_RUSTC" "$@" ${extra[@]+"${extra[@]}"}
+            fi ;;
+    esac
+fi
+exec "$RK_RUSTC" "$@" ${extra[@]+"${extra[@]}"}
 '''
 
 MATCHED = re.compile(r'pgo: matched (\d+)/(\d+) fns \((\d+) hot, (\d+) cold, (\d+) mismatched\)')
@@ -83,9 +121,30 @@ def build_flags(forge, policy, jobs, target_dir, frozen):
         raise ValueError(policy)
     for package in PROFILE_PACKAGES[policy]:
         flags += ['--config', f'profile.release.package.{package}.opt-level=3']
+    if policy == 'z':
+        for package in Z_COMPACT_PACKAGES:
+            flags += ['--config', f'profile.release.package.{package}.opt-level="z"']
     if policy == 'mixed':
         flags += ['--config', 'profile.release.package.rustkube.strip="symbols"']
     return flags
+
+
+def use_pass_args(env, platform=sys.platform):
+    """Extra rustc flags for the final PGO-use binary link (matches build-release.sh)."""
+    args = []
+    if platform.startswith('linux'):
+        args.append('-Clink-arg=-Wl,--icf=safe')
+        if env.get('RUSTKUBE_USE_RELR', '1') != '0':
+            args.append('-Clink-arg=-Wl,-z,pack-relative-relocs')
+        if env.get('RUSTKUBE_NO_EH_FRAME_HDR', '1') != '0':
+            args.append('-Clink-arg=-Wl,--no-eh-frame-hdr')
+    default_unwind = '0' if (
+        env.get('RUSTKUBE_FORGE_SOURCE') == 'fork'
+        or '-rk' in env.get('RUSTKUBE_FORGE_VERSION', '')
+    ) else '1'
+    if env.get('RUSTKUBE_UNWIND_TABLES', default_unwind) == '0':
+        args.append('-Cforce-unwind-tables=no')
+    return args
 
 
 def profile_description(policy):
@@ -222,7 +281,11 @@ def main(argv=None):
     launcher.chmod(0o700)
     trace = out / 'timings.tsv'
     env = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
+    env.setdefault('MALLOC_CONF', DEFAULT_MALLOC_CONF)
     env.update(RK_RUSTC=os.environ['FORGE_RUSTC'], FORGE_RUSTC=str(launcher), RK_PROFILES=str(profiles),
+               RK_HEAVY_LOCK=str(out / 'heavy.lock'), RK_HEAVY_CRATES=' '.join(HEAVY_LIB_CRATES),
+               RK_USE_ARGS=' '.join(use_pass_args(env)),
+               RK_LOCATION_DETAIL=env.get('RUSTKUBE_LOCATION_DETAIL', 'none'),
                FORGE_TIME='1', FORGE_TIMINGS_LOG=str(trace), CARGO_PROFILE_RELEASE_OPT_LEVEL='z')
     frozen = opts.offline or env.get('CARGO_NET_OFFLINE') in ('true', '1')
     binary = out / 'build' / 'release' / 'rustkube'

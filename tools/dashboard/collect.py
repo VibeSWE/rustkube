@@ -37,6 +37,7 @@ WORKFLOWS: list[tuple[str, str]] = [
     ("load-test.yml", "Load test"),
     ("coverage.yml", "Coverage"),
     ("bench-cargo-vs-forge.yml", "Benchmark (Cargo vs Forge)"),
+    ("bench-forge-vs-fork.yml", "Benchmark (Forge vs Fork)"),
     ("dashboard.yml", "Dashboard"),
 ]
 

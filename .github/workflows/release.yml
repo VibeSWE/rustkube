@@ -56,6 +56,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk1' || 'v0.2.3' }}
   TAG: ${{ inputs.tag || github.ref_name }}
   # 'true' only for a workflow_dispatch dry run (inputs are empty on a tag push).
   DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
@@ -131,6 +133,16 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
+
+      - name: Install pinned Forge (${{ env.FORGE_SOURCE }} ${{ env.FORGE_VERSION }})
+        run: |
+          set -euo pipefail
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"
+          echo "FORGE_NO_LLVM_FALLBACK=1" >> "$GITHUB_ENV"
 
       - name: Install linker tools (gnu)
         if: contains(matrix.target, 'gnu')

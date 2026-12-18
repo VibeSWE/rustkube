@@ -272,7 +272,7 @@ shim_bin="$repo_root/target/release/rk-etcd-shim"
 if [[ "$SKIP_BUILD" != "1" ]]; then
     log "building release rk-etcd-shim"
     t0=$(ts)
-    cargo build --release --locked -p rk-etcd-shim --bin rk-etcd-shim
+    CARGO_TARGET_DIR="$repo_root/target" "$repo_root/dev" build --release --locked -p rk-etcd-shim --bin rk-etcd-shim
     log "build done ($(( $(ts) - t0 ))s)"
 fi
 [[ -x "$shim_bin" ]] || { echo "ERROR: $shim_bin missing (drop --skip-build)" >&2; exit 1; }

@@ -52,7 +52,7 @@ jobs:
         uses: ./.github/actions/build-rustkube
         with:
           target: ${{ matrix.target }}
-          use-forge: "false"
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           cache-key: portability-${{ matrix.libc }}
 
       - name: Pack binaries (upload-artifact drops symlinks)

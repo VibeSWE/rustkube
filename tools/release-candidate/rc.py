@@ -600,7 +600,7 @@ def build_via_gboat(
             'export PATH="$HOME/.cargo/bin:$PATH"\n'
             f"export CARGO_TARGET_DIR=/home/user/target-rc-{commit[:8]}\n"
             f"cd /home/user/rustkube-rc-{commit[:8]}\n"
-            f"cargo build --release --locked {' '.join(pkg_flags)}\n"
+            f"./dev build --release --locked {' '.join(pkg_flags)}\n"
             f"rm -rf /tmp/out-rc-{commit[:8]} && mkdir -p /tmp/out-rc-{commit[:8]}/bin\n"
             f"for b in {' '.join(bin_names)}; do\n"
             f'  cp "$CARGO_TARGET_DIR/release/$b" "/tmp/out-rc-{commit[:8]}/bin/$b"\n'

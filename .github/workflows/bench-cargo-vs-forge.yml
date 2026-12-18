@@ -7,6 +7,14 @@ name: Benchmark (Cargo vs Forge)
 on:
   workflow_dispatch:
     inputs:
+      forge_source:
+        description: "Forge source (default uses repository variable FORGE_SOURCE, defaulting to fork)"
+        type: choice
+        options:
+          - default
+          - fork
+          - upstream
+        default: default
       forge_policy:
         description: "Forge native PGO release policy"
         type: choice
@@ -91,7 +99,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  FORGE_VERSION: v0.2.3
+  FORGE_SOURCE: ${{ (inputs.forge_source && inputs.forge_source != 'default') && inputs.forge_source || (vars.FORGE_SOURCE || 'fork') }}
+  FORGE_VERSION: ${{ ((inputs.forge_source && inputs.forge_source != 'default') && inputs.forge_source || (vars.FORGE_SOURCE || 'fork')) == 'fork' && 'v0.2.3-rk1' || 'v0.2.3' }}
 
 jobs:
   benchmark:
@@ -123,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
 
       - name: Install Valgrind (for deterministic instruction & cache counts)

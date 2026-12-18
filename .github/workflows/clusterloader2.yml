@@ -177,6 +177,7 @@ jobs:
       - name: Build rustkube
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: ${{ env.PROFILE }}
           strip: ${{ env.STRIP }}
           cache-key: conformance

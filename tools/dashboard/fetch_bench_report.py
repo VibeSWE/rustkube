@@ -23,6 +23,7 @@ from typing import Any, Callable
 REPO_DEFAULT = "VibeSWE/rustkube"
 WORKFLOW_FILE = "bench-cargo-vs-forge.yml"
 ARTIFACT_NAME = "cargo-vs-forge-report"
+HTML_FILE = "cargo-vs-forge-report.html"
 ALLOWED_FILES = frozenset({
     "cargo-vs-forge-report.html",
     "benchmark-results.json",
@@ -82,7 +83,7 @@ def download_bytes(url: str, token: str | None, timeout: float = 60.0) -> bytes:
     return data
 
 
-def _extract_allowlisted(archive_bytes: bytes) -> dict[str, bytes]:
+def _extract_allowlisted(archive_bytes: bytes, allowed: frozenset[str] = ALLOWED_FILES) -> dict[str, bytes]:
     extracted: dict[str, bytes] = {}
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
         for info in zf.infolist():
@@ -92,7 +93,7 @@ def _extract_allowlisted(archive_bytes: bytes) -> dict[str, bytes]:
             if pure.is_absolute() or ".." in pure.parts or len(pure.parts) != 1:
                 continue
             name = pure.name
-            if name not in ALLOWED_FILES:
+            if name not in allowed:
                 continue
             if info.file_size > MAX_MEMBER_BYTES:
                 raise ValueError(f"artifact member {name} exceeds {MAX_MEMBER_BYTES} bytes")
@@ -115,22 +116,27 @@ def publish_latest_bench_report(
     out_dir: pathlib.Path,
     token: str | None,
     *,
+    workflow_file: str = WORKFLOW_FILE,
+    artifact_name: str = ARTIFACT_NAME,
+    html_file: str = HTML_FILE,
     preferred_branch: str | None = None,
     fetch: Callable[[str, str | None], Any] = fetch_json,
     download: Callable[[str, str | None], bytes] = download_bytes,
 ) -> dict[str, Any]:
-    """Download the newest non-expired Cargo vs Forge report artifact into `out_dir`."""
+    """Download the newest non-expired benchmark report artifact into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    allowed = frozenset({html_file, "benchmark-results.json", "step-summary.md"})
     meta: dict[str, Any] = {
         "published": False,
         "repo": repo,
-        "workflow": WORKFLOW_FILE,
-        "artifact_name": ARTIFACT_NAME,
+        "workflow": workflow_file,
+        "artifact_name": artifact_name,
+        "html_file": html_file,
         "checked_at": now_utc(),
         "reason": "",
     }
     try:
-        runs_url = f"{API}/repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?status=completed&per_page=15"
+        runs_url = f"{API}/repos/{repo}/actions/workflows/{workflow_file}/runs?status=completed&per_page=15"
         runs_payload = fetch(runs_url, token)
         runs = [r for r in runs_payload.get("workflow_runs", []) if r.get("conclusion") == "success"]
         # GitHub returns runs newest-first. Only reorder when a branch is preferred.
@@ -147,7 +153,7 @@ def publish_latest_bench_report(
                 continue
             art_payload = fetch(f"{API}/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=30", token)
             for art in art_payload.get("artifacts", []):
-                if art.get("name") == ARTIFACT_NAME and not art.get("expired") and art.get("archive_download_url"):
+                if art.get("name") == artifact_name and not art.get("expired") and art.get("archive_download_url"):
                     chosen_run = run
                     chosen_artifact = art
                     break
@@ -155,15 +161,15 @@ def publish_latest_bench_report(
                 break
 
         if chosen_run is None or chosen_artifact is None:
-            meta["reason"] = f"No non-expired '{ARTIFACT_NAME}' artifact found in recent successful runs."
+            meta["reason"] = f"No non-expired '{artifact_name}' artifact found in recent successful runs."
             _write_atomic(out_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
             return meta
 
         blob = download(str(chosen_artifact["archive_download_url"]), token)
-        extracted = _extract_allowlisted(blob)
-        html_bytes = extracted.get("cargo-vs-forge-report.html")
+        extracted = _extract_allowlisted(blob, allowed)
+        html_bytes = extracted.get(html_file)
         if not html_bytes:
-            meta["reason"] = f"Artifact '{ARTIFACT_NAME}' on run #{chosen_run.get('run_number')} did not contain cargo-vs-forge-report.html."
+            meta["reason"] = f"Artifact '{artifact_name}' on run #{chosen_run.get('run_number')} did not contain {html_file}."
             _write_atomic(out_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
             return meta
 
@@ -193,14 +199,25 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=REPO_DEFAULT)
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("dashboard/public/bench"))
+    parser.add_argument("--workflow", default=WORKFLOW_FILE, help="Workflow filename to inspect")
+    parser.add_argument("--artifact", default=ARTIFACT_NAME, help="Artifact name to download")
+    parser.add_argument("--html-file", default=HTML_FILE, help="Primary HTML filename inside artifact")
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     parser.add_argument("--branch", default=None, help="Optional branch to prefer over newer runs")
     args = parser.parse_args(argv)
 
-    meta = publish_latest_bench_report(args.repo, args.out_dir, args.token, preferred_branch=args.branch)
+    meta = publish_latest_bench_report(
+        args.repo,
+        args.out_dir,
+        args.token,
+        workflow_file=args.workflow,
+        artifact_name=args.artifact,
+        html_file=args.html_file,
+        preferred_branch=args.branch,
+    )
     if meta["published"]:
         print(
-            f"downloaded {args.out_dir / 'cargo-vs-forge-report.html'} from run #{meta['run_number']} "
+            f"downloaded {args.out_dir / args.html_file} from run #{meta['run_number']} "
             f"({meta['head_branch']}@{str(meta.get('head_sha') or '')[:7]})"
         )
     else:

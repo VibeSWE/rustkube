@@ -2798,6 +2798,7 @@ dependencies = [
  "rustkube-kubelet-rt",
  "rustkube-oci",
  "rustkube-rt",
+ "rustkube-server-controllers",
  "rustkube-server-single",
  "rustls",
  "rustls-pki-types",
@@ -2885,6 +2886,14 @@ dependencies = [
 [[package]]
 name = "rustkube-server-base"
 version = "0.0.1"
+
+[[package]]
+name = "rustkube-server-controllers"
+version = "0.0.1"
+dependencies = [
+ "rk-controller-manager",
+ "rustkube-server-single",
+]
 
 [[package]]
 name = "rustkube-server-managed-rt"
