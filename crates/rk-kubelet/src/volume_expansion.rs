@@ -49,9 +49,10 @@
 //!   published with (pinned from the first snapshot when unknown), so a
 //!   recreated or rebound pair is never touched; anything else is skipped
 //!   untouched.
-//! * **Raw block** (`volumeMode: Block`) volumes are skipped: raw block
-//!   publication is not wired on this node, and a filesystem
-//!   `NodeExpandVolume` is never sent for one.
+//! * **Raw block** (`volumeMode: Block`) volumes are expanded for native CSI
+//!   volumes whose published mode matches (`VolumeCapability::block`), matching
+//!   upstream `csiPlugin.NodeExpand`. Adopted `local-path` PVs, in-tree `local`
+//!   raw block PVs, and volume-mode mismatches are skipped.
 //! * **Capability, then secrets** (upstream `csiPlugin.NodeExpand`): the
 //!   published driver's node `EXPAND_VOLUME` capability is checked first;
 //!   only a driver that expands gets its PV `spec.csi.nodeExpandSecretRef`
@@ -769,12 +770,6 @@ impl<C: RkClient> Job<'_, C> {
                 pv.metadata.uid, self.pv_uid
             )));
         }
-        if pv.spec.volume_mode.as_deref() == Some("Block") {
-            return Ok(Err(format!(
-                "persistentvolume {pv_name} is a raw block volume: only filesystem \
-                 volumes are expanded on this node"
-            )));
-        }
         match self.check_source(pv_name, &pv) {
             Ok(()) => Ok(Ok((pvc, pv))),
             Err(why) => Ok(Err(why)),
@@ -790,16 +785,19 @@ impl<C: RkClient> Job<'_, C> {
     ) -> core::result::Result<(), String> {
         match &self.vol.source {
             ExpansionSource::Csi(csi) => {
-                if csi.block {
+                if pv.spec.persistent_volume_source.csi.is_none()
+                    && pv.spec.volume_mode.as_deref() == Some("Block")
+                {
                     return Err(format!(
-                        "persistentvolume {pv_name} is a raw block volume: only filesystem \
-                         volumes are expanded on this node"
+                        "persistentvolume {pv_name} is a raw block volume: only native CSI \
+                         raw block volumes are expanded on this node"
                     ));
                 }
                 match claim_source(pv_name, pv) {
-                    ClaimSource::Csi(c) if c.block => Err(format!(
-                        "persistentvolume {pv_name} is a raw block volume: only filesystem \
-                         volumes are expanded on this node"
+                    ClaimSource::Csi(c) if c.block != csi.block => Err(format!(
+                        "persistentvolume {pv_name} volumeMode block={} does not match \
+                         published block={}",
+                        c.block, csi.block
                     )),
                     ClaimSource::Csi(c)
                         if c.driver == csi.driver && c.volume_handle == csi.volume_handle =>
@@ -822,6 +820,12 @@ impl<C: RkClient> Job<'_, C> {
                 }
             }
             ExpansionSource::Local { path } => {
+                if pv.spec.volume_mode.as_deref() == Some("Block") {
+                    return Err(format!(
+                        "persistentvolume {pv_name} is a raw block volume: only filesystem \
+                         local volumes are expanded on this node"
+                    ));
+                }
                 let Some(local) = pv.spec.persistent_volume_source.local.as_deref() else {
                     return Err(format!(
                         "persistentvolume {pv_name} is not an in-tree local volume: not expanded on the node"

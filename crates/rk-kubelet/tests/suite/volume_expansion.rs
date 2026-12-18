@@ -993,13 +993,28 @@ async fn expand_capability_is_checked_before_the_secret_ref() {
 }
 
 #[tokio::test]
-async fn raw_block_volumes_are_skipped() {
+async fn raw_block_csi_volumes_expand_and_mismatches_or_adopted_are_skipped() {
     let block = |pv: &mut v1::PersistentVolume| pv.spec.volume_mode = Some("Block".to_owned());
+
+    // A native CSI raw block volume with a matching block publication expands.
+    let mut f = Fixture::with("1Gi", "2Gi", |_| {}, block);
+    csi_mut(&mut f.vol).expect("csi source").block = true;
+    let (report, calls) = f.run(expanded).await;
+    assert_eq!(
+        report.expect("expanded"),
+        ExpansionReport::Expanded {
+            target_bytes: 2 * GI,
+            status_updated: true,
+        }
+    );
+    assert_eq!(calls.len(), 1);
+
+    // VolumeMode mismatch (PV Block vs published Filesystem) is skipped.
     let mut f = Fixture::with("1Gi", "2Gi", |_| {}, block);
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 
-    // A publication recorded as raw block is skipped as well.
+    // VolumeMode mismatch (PV Filesystem vs published Block) is skipped.
     let mut f = Fixture::new("1Gi", "2Gi", |_| {});
     csi_mut(&mut f.vol).expect("csi source").block = true;
     let (report, calls) = f.run(expanded).await;
@@ -1020,6 +1035,7 @@ async fn raw_block_volumes_are_skipped() {
     let c = csi_mut(&mut f.vol).expect("csi source");
     c.driver = "local.csi.rustkube.io".to_owned();
     c.volume_handle = pv_name;
+    c.block = true;
     let (report, calls) = f.run(expanded).await;
     f.assert_skipped(&report, &calls);
 }
