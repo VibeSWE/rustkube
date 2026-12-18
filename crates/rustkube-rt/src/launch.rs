@@ -129,6 +129,9 @@ use rustix::process::{Pid, PidfdFlags};
 use rustix::thread::{CapabilitySet, CapabilitySets, LinkNameSpaceType, UnshareFlags};
 
 use crate::cgroup::{self, LeafLimits};
+pub use crate::home_env::{
+    DEFAULT_HOME, default_home_beneath, default_home_for_rootfs, has_home_env,
+};
 use crate::ids::ContainerId;
 use crate::sys;
 use crate::wire::{self, Msg, Op};
@@ -7101,10 +7104,17 @@ impl IdentityPlan {
 }
 
 fn payload_command(spec: &LaunchSpec) -> io::Result<Command> {
+    payload_command_with_home(spec, DEFAULT_HOME)
+}
+
+pub(crate) fn payload_command_with_home(
+    spec: &LaunchSpec,
+    default_home: &str,
+) -> io::Result<Command> {
     let (prog, rest) = spec.argv.split_first().ok_or_else(|| bad("empty argv"))?;
     let mut cmd = Command::new(prog);
     cmd.args(rest).env_clear();
-    let mut has_path = false;
+    let (mut has_path, mut has_home) = (false, false);
     for e in &spec.env {
         let b = e.as_encoded_bytes();
         let Some(eq) = b.iter().position(|&c| c == b'=') else {
@@ -7117,10 +7127,14 @@ fn payload_command(spec: &LaunchSpec) -> io::Result<Command> {
             return Err(bad("env entry not UTF-8"));
         };
         has_path |= k == "PATH";
+        has_home |= k == "HOME";
         cmd.env(k, v);
     }
     if !has_path {
         cmd.env("PATH", DEFAULT_PATH);
+    }
+    if !has_home {
+        cmd.env("HOME", default_home);
     }
     Ok(cmd)
 }
@@ -7365,7 +7379,8 @@ fn prepare_init(
     if let Some(w) = &spec.workdir {
         step("chdir workdir", rustix::process::chdir(w))?;
     }
-    let cmd = payload_command(spec)?;
+    let home = crate::home_env::init_default_home(spec);
+    let cmd = payload_command_with_home(spec, home.as_deref().unwrap_or(DEFAULT_HOME))?;
     Ok((identity, cmd, proc_task))
 }
 
@@ -11683,6 +11698,7 @@ mod tests {
         assert!(envs.contains(&("A".into(), Some("1".into()))));
         assert!(envs.contains(&("B".into(), Some("=2".into()))));
         assert!(envs.contains(&("PATH".into(), Some(DEFAULT_PATH.into()))));
+        assert!(envs.contains(&("HOME".into(), Some(DEFAULT_HOME.into()))));
         let bad_env = LaunchSpec {
             env: os(&["NOEQ"]),
             ..spec

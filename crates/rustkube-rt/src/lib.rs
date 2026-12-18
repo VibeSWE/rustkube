@@ -109,6 +109,7 @@ pub mod devcg;
 pub mod exetrim;
 pub mod exitinfo;
 pub mod handlers;
+mod home_env;
 pub mod ids;
 pub mod isoledger;
 pub mod journal;
