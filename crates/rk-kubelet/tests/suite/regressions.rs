@@ -605,6 +605,88 @@ async fn spec_image_change_restarts_the_container_with_the_new_image() {
     h.kubelet.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn spec_image_change_keeps_ready_true_between_stop_and_start() {
+    let h = Harness::start().await;
+    let uid = h
+        .create_pod(&pod("web", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("Ready", Duration::from_secs(10), || ready(&h, "web")).await;
+
+    // Pause container creation so the pod worker sits between `kill_for_restart`
+    // and starting the replacement — matching the window where conformance
+    // `Pods should run through the lifecycle of Pods and PodStatus` retries
+    // `UpdateStatus` after patching the container image.
+    h.rt.delay_successful_creates(Duration::from_secs(5));
+    let mut p = h.pod("web").expect("pod");
+    if let Some(c) = p.spec.containers.as_mut().and_then(|c| c.first_mut()) {
+        c.image = "registry.local/app:2.0".to_owned();
+    }
+    h.api.force_update(&p).expect("update");
+    wait_until("attempt #0 stopped", Duration::from_secs(10), || {
+        !h.ops_matching("stop app#0").is_empty()
+    })
+    .await;
+
+    let until = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < until {
+        let cur = h.pod("web").expect("pod");
+        assert_eq!(
+            condition(&cur, "Ready").as_deref(),
+            Some("True"),
+            "in-place restart must not publish transient Ready=False before replacement starts"
+        );
+        assert_eq!(
+            condition(&cur, "ContainersReady").as_deref(),
+            Some("True"),
+            "in-place restart must not publish transient ContainersReady=False before replacement starts"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    wait_until(
+        "restarted attempt #1 ready",
+        Duration::from_secs(30),
+        || {
+            h.containers_named(&uid, "app")
+                .iter()
+                .any(|c| c.attempt == 1 && c.is_running())
+                && h.pod("web")
+                    .and_then(|p| status_of(&p, "app").cloned())
+                    .is_some_and(|s| s.restart_count == 1 && s.ready)
+        },
+    )
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn spec_image_change_marks_unready_when_replacement_fails_to_start() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("web", vec![container("app")]));
+    wait_until("Ready", Duration::from_secs(10), || ready(&h, "web")).await;
+
+    h.rt.fail_starts("app", 5);
+    let mut p = h.pod("web").expect("pod");
+    if let Some(c) = p.spec.containers.as_mut().and_then(|c| c.first_mut()) {
+        c.image = "registry.local/app:2.0".to_owned();
+    }
+    h.api.force_update(&p).expect("update");
+    wait_until(
+        "Ready=False after failed restart",
+        Duration::from_secs(15),
+        || {
+            h.pod("web").is_some_and(|cur| {
+                condition(&cur, "Ready").as_deref() == Some("False")
+                    && condition(&cur, "ContainersReady").as_deref() == Some("False")
+            })
+        },
+    )
+    .await;
+    h.kubelet.shutdown().await;
+}
+
 // ---------------------------------------------------------------- P2 #3
 
 #[tokio::test(start_paused = true)]

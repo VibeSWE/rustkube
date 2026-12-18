@@ -2510,7 +2510,7 @@ impl<E: KubeletEnv> Worker<E> {
         if self.shutting_down() {
             return Ok(Outcome::Continue);
         }
-        let mut groups = self.observe(true).await?;
+        let groups = self.observe(true).await?;
         self.st.containers_mutated = false;
         Box::pin(self.adopt_and_verify(&groups)).await?;
         self.confirm_lost_starts(&groups).await;
@@ -2527,14 +2527,14 @@ impl<E: KubeletEnv> Worker<E> {
         if Box::pin(self.publish_observed_generation(Some(&groups))).await {
             return Ok(Outcome::Continue);
         }
-        groups = Box::pin(self.restart_kills(groups, resize.killed)).await?;
+        let (groups, restart_killed) = Box::pin(self.restart_kills(groups, resize.killed)).await?;
         self.st.containers_mutated = false;
         if !self.pod_work_done(&groups) {
-            // Upstream `SyncPod` step 5: ephemeral containers are started before
-            // the init containers, so a pod stuck in init can still be debugged.
-            Box::pin(self.sync_ephemeral(&groups)).await?;
-            if Box::pin(self.sync_init(&groups)).await? {
-                Box::pin(self.sync_app(&groups)).await?;
+            if let Err(err) = Box::pin(self.sync_containers(&groups)).await {
+                if restart_killed {
+                    Box::pin(self.write_status(false)).await.ok();
+                }
+                return Err(err);
             }
         }
         self.finish_completed_resize().await;
@@ -2565,23 +2565,34 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(Outcome::Continue)
     }
 
+    /// Upstream `SyncPod` step 5: ephemeral containers start before init
+    /// containers so a pod stuck in init can still be debugged.
+    async fn sync_containers(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
+        Box::pin(self.sync_ephemeral(groups)).await?;
+        if Box::pin(self.sync_init(groups)).await? {
+            Box::pin(self.sync_app(groups)).await?;
+        }
+        Ok(())
+    }
+
     /// The kills for restart, each followed by a fresh listing: returns the
-    /// listing the start paths decide from. F340-R4-11: a container a resize
-    /// just stopped (`resize_killed`: its `preStop` ran) is never stopped
-    /// again from the stale snapshot: the runtime is listed afresh before
-    /// any other restart kill.
+    /// listing the start paths decide from and whether `kill_for_restart`
+    /// stopped a container. F340-R4-11: a container a resize just stopped
+    /// (`resize_killed`: its `preStop` ran) is never stopped again from the
+    /// stale snapshot: the runtime is listed afresh before any other restart kill.
     async fn restart_kills(
         &mut self,
         mut groups: HashMap<String, Incarnations>,
         resize_killed: bool,
-    ) -> Result<HashMap<String, Incarnations>> {
+    ) -> Result<(HashMap<String, Incarnations>, bool)> {
         if resize_killed {
             groups = self.observe(true).await?;
         }
-        if Box::pin(self.kill_for_restart(&groups)).await {
+        let restart_killed = Box::pin(self.kill_for_restart(&groups)).await;
+        if restart_killed {
             groups = self.observe(true).await?;
         }
-        Ok(groups)
+        Ok((groups, restart_killed))
     }
 
     /// Upstream `SyncPod` publishes the status (`SetPodStatus` stamps
@@ -5171,6 +5182,7 @@ impl<E: KubeletEnv> Worker<E> {
                 stop: Stop::graceful(pod_grace(pod), false),
                 ordering: None,
                 marks: Some(&self.st.kill_marks),
+                mark_unready: true,
             },
         )
         .await
@@ -5260,6 +5272,7 @@ impl<E: KubeletEnv> Worker<E> {
                     stop: Stop::graceful(grace, true),
                     ordering: None,
                     marks: Some(&self.st.kill_marks),
+                    mark_unready: false,
                 },
             )
             .await;
@@ -5677,6 +5690,7 @@ impl<E: KubeletEnv> Worker<E> {
                     stop: Stop::graceful(pod_grace(pod), true),
                     ordering: None,
                     marks: Some(&self.st.kill_marks),
+                    mark_unready: true,
                 };
                 let _stopped = kill_container(&self.sh, pod, cur, &msg, &host, how).await;
                 killed = true;
@@ -10152,6 +10166,13 @@ struct Kill<'a> {
     /// F-349: the termination's per-container hook / stop state
     /// ([`KillMarks`]); `None` runs the hook whenever `hooks` says so.
     marks: Option<&'a KillMarks>,
+    /// Mark the stopped container unready immediately in `StatusManager`
+    /// (F-334 pod termination, while sibling containers may still drain).
+    /// In-place restarts inside `sync_pod` pass `false` (matching upstream
+    /// `killContainer`, which never calls `SetContainerReadiness`) so the pod
+    /// does not emit a transient `Ready=False` between stopping the old
+    /// container and starting its replacement in the same sync pass.
+    mark_unready: bool,
 }
 
 /// Stops one container (upstream `killContainer`): `Killing` event, then per
@@ -10172,6 +10193,7 @@ async fn kill_container<E: KubeletEnv>(
         stop,
         ordering,
         marks,
+        mark_unready,
     } = how;
     let spec = find_spec(pod, &info.name);
     let fp = spec
@@ -10293,9 +10315,11 @@ async fn kill_container<E: KubeletEnv>(
             // stop first, so no queued readiness update re-applies `true`
             // (`ProbeManager::apply_readiness`).
             sh.probes.stop(&info.id);
-            let _changed = sh
-                .status
-                .set_container_readiness(&pod.metadata.uid, &info.id, false);
+            if mark_unready {
+                let _changed =
+                    sh.status
+                        .set_container_readiness(&pod.metadata.uid, &info.id, false);
+            }
             true
         }
         Err(e) => {
@@ -10362,6 +10386,7 @@ async fn kill_listed<E: KubeletEnv>(
                 stop,
                 ordering: ordering.as_deref(),
                 marks: marks.as_deref(),
+                mark_unready: true,
             };
             kill_container(&sh, &pod, &info, &msg, &host, how).await
         });
