@@ -2674,34 +2674,39 @@ impl<S: KvStore> ApiPipeline<S> {
         let can_retry = fence
             .as_ref()
             .is_some_and(crate::fence::StorageFence::has_liveness);
-        let mut ops = Vec::with_capacity(side.len() + 2);
-        ops.push(BatchOp {
-            key: Bytes::copy_from_slice(key.as_bytes()),
-            op,
-            expect,
-        });
-        ops.extend_from_slice(side);
-        if let Some(f) = &fence {
-            ops.push(f.check_op());
-        }
+        let retry_op = can_retry.then(|| op.clone());
+        let mut first_op = Some(op);
         for attempt in 0..2u8 {
             if let Some(f) = &fence {
                 f.ensure_live(gr_k, name)?;
             }
-            let batch = if attempt == 0 && can_retry {
-                ops.clone()
+            let current_op = if attempt == 0 {
+                match first_op.take() {
+                    Some(op) => op,
+                    None => return Ok(None),
+                }
             } else {
-                core::mem::take(&mut ops)
+                match retry_op.as_ref() {
+                    Some(op) => op.clone(),
+                    None => return Ok(None),
+                }
             };
+            let mut batch = Vec::with_capacity(side.len() + 2);
+            batch.push(BatchOp {
+                key: Bytes::copy_from_slice(key.as_bytes()),
+                op: current_op,
+                expect,
+            });
+            batch.extend_from_slice(side);
+            if let Some(f) = &fence {
+                batch.push(f.check_op());
+            }
             let res = self.commit_batch_def(def, name, kind, batch).await?;
             if res.is_none() {
                 if let Some(f) = fence.as_mut() {
                     f.ensure_live(gr_k, name)?;
                     if self.fence_lost(f).await? {
                         if attempt == 0 && f.refresh() {
-                            if let Some(last) = ops.last_mut() {
-                                *last = f.check_op();
-                            }
                             continue;
                         }
                         return Err(crate::fence::fence_conflict(gr_k, name));
