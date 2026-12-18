@@ -934,6 +934,7 @@ fn strip_unused_node_fields(node: &mut NodeObj) {
 
 /// One Node watch: `Ok` on shutdown, `Err` when the watch broke.
 #[allow(clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
 async fn watch_once<C>(
     client: &C,
     ctx: &RequestContext,
@@ -987,6 +988,13 @@ where
     let mut force = true;
     // F-158: a failed quiesce is retried soon, not at the next resync.
     let mut retry_quiesce = false;
+    // Retry a failed `GET endpoints/default/kubernetes` promptly rather than
+    // waiting a full 30 s `RESYNC`.
+    let mut retry_api_servers = false;
+    // Persistent deadline so a continuous stream of Node informer events cannot
+    // reset and starve the 5 s retry timer (or spam failed fetches per event).
+    let mut retry_deadline: Option<tokio::time::Instant> = None;
+    let mut retry_due = false;
     let result = loop {
         let mut peers: Vec<PeerNode> = inf
             .lister()
@@ -1002,13 +1010,18 @@ where
         let nodes_unchanged = last
             .as_ref()
             .is_some_and(|(c, p, _)| *c == own_cidr && *p == peers);
+        let wants_api_servers = !cfg.node_name.is_empty() && cfg.backend.uses_overlay();
         // Skip fetching `default/kubernetes` Endpoints on routine Node status
         // heartbeats that did not alter `own_cidr` or `peers`; startup, peer
-        // changes, retries, and the periodic `RESYNC` tick still refresh it.
-        if force || !nodes_unchanged {
+        // changes, due failed-fetch retries, and the periodic `RESYNC` tick
+        // still refresh it.
+        if wants_api_servers && (force || !nodes_unchanged || (retry_api_servers && retry_due)) {
             let read = api_servers::fetch_api_servers(client, ctx, cfg, own_ip);
             if let Some(read) = Box::pin(read).await {
                 api_servers = read;
+                retry_api_servers = false;
+            } else {
+                retry_api_servers = true;
             }
         }
         let unchanged = nodes_unchanged && last.as_ref().is_some_and(|(_, _, a)| *a == api_servers);
@@ -1052,16 +1065,40 @@ where
             }
         }
         force = gated;
+        retry_due = false;
+        let need_retry = retry_quiesce || gated || retry_api_servers;
+        if need_retry {
+            if retry_deadline.is_none() {
+                retry_deadline = Some(tokio::time::Instant::now() + RETRY);
+            }
+        } else {
+            retry_deadline = None;
+        }
+        let sleep_retry = async {
+            match retry_deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
+            biased;
             () = shutdown.cancelled() => break Ok(()),
+            () = sleep_retry, if need_retry => {
+                force = true;
+                retry_due = true;
+                retry_deadline = None;
+            }
+            _ = resync.tick() => {
+                force = true;
+                retry_due = true;
+                retry_deadline = None;
+            }
             ev = sub.recv() => {
                 if ev.is_none() {
                     break Err("node watch closed".to_owned());
                 }
                 while sub.try_recv().is_ok() {}
             },
-            _ = resync.tick() => force = true,
-            () = tokio::time::sleep(RETRY), if retry_quiesce || gated => force = true,
         }
     };
     handle.shutdown_and_join().await;

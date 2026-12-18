@@ -2560,6 +2560,7 @@ async fn watch_a_stuck_open_reconnects_and_passes_continue() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     run.abort();
+    let _ = run.await;
     assert_eq!(registry.names().len(), 1);
 
     handle.shutdown().await.unwrap();
@@ -2584,6 +2585,7 @@ async fn backoff_conflicts_are_throttled_against_a_competing_node_writer() {
     let run = tokio::spawn(sync.clone().run());
     tokio::time::sleep(Duration::from_secs(6)).await;
     run.abort();
+    let _ = run.await;
     let patches = faults.node_patches();
     println!(
         "F-321-R6-BACKOFF: {patches} Node patches in 6 s against a competing writer \
@@ -3361,6 +3363,7 @@ async fn r9_backoff_label_restore_conflicts_are_throttled_per_driver() {
     })
     .await;
     run.abort();
+    let _ = run.await;
 
     handle.shutdown().await.unwrap();
 }
@@ -3497,6 +3500,7 @@ async fn watch_node_enables_bookmarks_and_resumes_resource_version() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     run.abort();
+    let _ = run.await;
     assert!(
         node_opts[0].allow_watch_bookmarks,
         "initial watch must request bookmarks: {:?}",
