@@ -24,7 +24,12 @@ path = "src/main.rs"
 # `--cri-endpoint <socket>` (`RuntimeMode::Cri`). Never a default feature:
 # the default `rustkube-server-single` build does not contain it.
 [features]
-default = ["mimalloc"]
+default = ["mimalloc", "embedded-controllers"]
+# Monomorphize `rk_controller_manager::ControllerManager` inside this crate
+# (default for standalone `rustkube-server-single` and tests). The `rustkube`
+# multicall binary disables it and injects `rustkube-server-controllers::start`
+# via `register_controller_starter` to reduce peak release-build RAM.
+embedded-controllers = []
 # Use `mimalloc` as the process global allocator (default). Disable via
 # `--no-default-features` to fall back to the system allocator (glibc +
 # adaptive `malloc_trim(0)`).

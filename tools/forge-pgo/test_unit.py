@@ -12,21 +12,22 @@ import forge_pgo  # noqa: E402
 
 
 class Flags(unittest.TestCase):
-    def check_overrides(self, flags, policy, packages, *, strip=False):
+    def check_overrides(self, flags, policy, packages, *, strip=False, compact=()):
         configs = [flags[i + 1] for i, flag in enumerate(flags) if flag == '--config']
         wanted = [f'profile.release.package.{name}.opt-level=3' for name in packages]
+        wanted += [f'profile.release.package.{name}.opt-level="z"' for name in compact]
         if strip:
             wanted.append('profile.release.package.rustkube.strip="symbols"')
         self.assertCountEqual(configs, wanted)
         self.assertTrue(forge_pgo.profile_description(policy).endswith('opt-level 3 for ' + ' '.join(packages)))
 
-    def test_z_keeps_checked_in_overrides(self):
+    def test_z_keeps_hot_overrides_and_compacts_bulky_crates(self):
         flags = forge_pgo.build_flags('/f/forge', 'z', 4, '/t', frozen=True)
         self.assertEqual(flags[:4], ['/f/forge', 'build', '--release', '--frozen'])
         for required in ('--no-store', '--no-llvm-fallback', '-j4', '--timings'):
             self.assertIn(required, flags)
         self.assertEqual(flags[flags.index('--target-dir') + 1], '/t')
-        self.check_overrides(flags, 'z', ('rk-raft-store-snapshot',))
+        self.check_overrides(flags, 'z', ('rk-raft-store-snapshot',), compact=forge_pgo.Z_COMPACT_PACKAGES)
 
     def test_mixed_optimizes_imports_and_snapshot_verification(self):
         flags = forge_pgo.build_flags('forge', 'mixed', 2, '/t', frozen=False)
@@ -38,6 +39,22 @@ class Flags(unittest.TestCase):
     def test_unknown_policy(self):
         with self.assertRaises(ValueError):
             forge_pgo.build_flags('forge', 'split', 4, '/t', frozen=True)
+
+    def test_use_pass_args_defaults_and_opt_outs(self):
+        self.assertEqual(forge_pgo.use_pass_args({}, platform='linux'), [
+            '-Clink-arg=-Wl,--icf=safe',
+            '-Clink-arg=-Wl,-z,pack-relative-relocs',
+            '-Clink-arg=-Wl,--no-eh-frame-hdr',
+        ])
+        self.assertEqual(forge_pgo.use_pass_args({
+            'RUSTKUBE_USE_RELR': '0',
+            'RUSTKUBE_NO_EH_FRAME_HDR': '0',
+            'RUSTKUBE_UNWIND_TABLES': '0',
+        }, platform='linux'), [
+            '-Clink-arg=-Wl,--icf=safe',
+            '-Cforce-unwind-tables=no',
+        ])
+        self.assertEqual(forge_pgo.use_pass_args({}, platform='darwin'), [])
 
 
 class Checks(unittest.TestCase):
@@ -110,6 +127,31 @@ class Launcher(unittest.TestCase):
         code, out = self.run_launcher(['--crate-name', 'rk_wire', '--crate-type', 'bin'], 'gen')
         self.assertNotIn('FORGE_PGO', out)
         self.assertEqual(self.run_launcher(app, 'other')[0], 2)
+
+    def test_launcher_forwards_use_args_and_location_detail_only_with_bootstrap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp) / 'rustc'
+            launcher.write_text(forge_pgo.LAUNCHER)
+            launcher.chmod(0o700)
+            rustc = Path(tmp) / 'real-rustc'
+            rustc.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            rustc.chmod(0o700)
+            base_env = dict(
+                PATH=os.environ['PATH'], RK_RUSTC=str(rustc), RK_PROFILES='/p',
+                RK_PGO_PASS='use', RK_USE_ARGS='-Clink-arg=-Wl,--icf=safe',
+                RK_LOCATION_DETAIL='none',
+            )
+            # Without RUSTC_BOOTSTRAP, -Zlocation-detail is not appended (safe for -vV / host).
+            out = subprocess.check_output([str(launcher), '-vV'], env=base_env, text=True)
+            self.assertNotIn('-Zlocation-detail=none', out)
+            self.assertNotIn('--icf=safe', out)
+            # With RUSTC_BOOTSTRAP and rustkube bin in use pass, both are appended.
+            out = subprocess.check_output(
+                [str(launcher), '--crate-name', 'rustkube', '--crate-type', 'bin'],
+                env={**base_env, 'RUSTC_BOOTSTRAP': '1'}, text=True,
+            )
+            self.assertIn('-Zlocation-detail=none', out)
+            self.assertIn('-Clink-arg=-Wl,--icf=safe', out)
 
 
 class CargoOutputs(unittest.TestCase):

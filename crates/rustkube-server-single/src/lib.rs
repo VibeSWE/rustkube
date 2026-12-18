@@ -155,6 +155,7 @@ pub use kubelet_env::{
 pub use kubelet_env::{NodeNftBackend, open_node_netlink_proxy};
 pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
 pub use node_stream::NodeRuntime;
+pub use server::{ControllerStarter, register_controller_starter};
 pub use pki::ClusterPki;
 pub use rk_apiserver::{CompactionConfig, CompactionStats};
 #[cfg(feature = "cri")]

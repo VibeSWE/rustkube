@@ -63,6 +63,7 @@ rustkube-rt.workspace = true
 # (`node_kubelet_server`: runtime streaming seam, `/metrics/resource`,
 # `/stats/summary`), not a copy.
 mimalloc = { workspace = true, optional = true }
+rustkube-server-controllers.workspace = true
 rustkube-server-single.workspace = true
 # The kubelet endpoint verifies its own serving chain (WebPKI, `serverAuth`,
 # node IP) against the cluster CA before installing / serving it.
@@ -95,6 +96,7 @@ export-fault-hook = []
 # The shipped-binary publication tests (`CARGO_BIN_EXE_rustkube`) need the
 # fault hook; dev-dependency features never reach a release build.
 rustkube = { path = ".", features = ["export-fault-hook"] }
+rustkube-server-single = { workspace = true, features = ["embedded-controllers"] }
 rk-api-coordination.workspace = true
 rk-api-discovery.workspace = true
 # `MockClient`: the serving-CSR wait's transient-error / 404 handling.

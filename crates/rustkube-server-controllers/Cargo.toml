@@ -1,0 +1,15 @@
+[package]
+name = "rustkube-server-controllers"
+description = "Tier 3: out-of-crate `rk_controller_manager::ControllerManager` monomorphization for `rustkube-server-single` so peak release-build RAM stays below the single-crate ceiling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-controller-manager.workspace = true
+rustkube-server-single.workspace = true
+
+[lints]
+workspace = true

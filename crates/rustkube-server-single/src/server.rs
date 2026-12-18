@@ -22,7 +22,9 @@ use rk_client_api::{
     USER_AGENT_KUBE_CONTROLLER_MANAGER,
 };
 use rk_cni::{CniRuntime, CniRuntimeConfig};
-use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
+#[cfg(feature = "embedded-controllers")]
+use rk_controller_manager::ControllerManager;
+use rk_controller_manager::{ControllerManagerConfig, ManagerHandle};
 use rk_informer::{
     FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
     ShutdownSignal,
@@ -5141,9 +5143,36 @@ where
         vap_schema: Some(vap_schema),
         ..ControllerManagerConfig::default()
     };
-    ControllerManager::new(loopback.clone(), cfg)
-        .start()
-        .map_err(|e| err_server(format!("start rk-controller-manager: {e}")))
+    #[cfg(feature = "embedded-controllers")]
+    {
+        ControllerManager::new(loopback.clone(), cfg)
+            .start()
+            .map_err(|e| err_server(format!("start rk-controller-manager: {e}")))
+    }
+    #[cfg(not(feature = "embedded-controllers"))]
+    {
+        let starter = CONTROLLER_STARTER
+            .get()
+            .copied()
+            .ok_or_else(|| err_server("controller starter not registered"))?;
+        let client = (loopback as &dyn std::any::Any)
+            .downcast_ref::<crate::NodeClient>()
+            .ok_or_else(|| err_server("external controller starter requires NodeClient"))?;
+        starter(client.clone(), cfg)
+            .map_err(|e| err_server(format!("start rk-controller-manager: {e}")))
+    }
+}
+
+/// Callback that starts `rk-controller-manager` when `embedded-controllers` is disabled.
+pub type ControllerStarter =
+    fn(crate::NodeClient, ControllerManagerConfig) -> Result<ManagerHandle, String>;
+
+static CONTROLLER_STARTER: std::sync::OnceLock<ControllerStarter> = std::sync::OnceLock::new();
+
+/// Registers the external `rk-controller-manager` starter (used by the `rustkube`
+/// multicall binary when built without `embedded-controllers`).
+pub fn register_controller_starter(starter: ControllerStarter) {
+    let _ = CONTROLLER_STARTER.set(starter);
 }
 
 /// NodeLifecycle tuning: upstream v1.37 defaults, except that

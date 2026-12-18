@@ -180,6 +180,7 @@ members = [
     "crates/rustkube-server-managed-rt",
     "crates/rustkube-server-node-stream",
     "crates/rustkube-server-podnet",
+    "crates/rustkube-server-controllers",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
@@ -281,6 +282,7 @@ default-members = [
     "crates/rustkube-server-managed-rt",
     "crates/rustkube-server-node-stream",
     "crates/rustkube-server-podnet",
+    "crates/rustkube-server-controllers",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
@@ -380,6 +382,7 @@ rustkube-server-base = { path = "crates/rustkube-server-base" }
 rustkube-server-managed-rt = { path = "crates/rustkube-server-managed-rt" }
 rustkube-server-node-stream = { path = "crates/rustkube-server-node-stream" }
 rustkube-server-podnet = { path = "crates/rustkube-server-podnet" }
+rustkube-server-controllers = { path = "crates/rustkube-server-controllers" }
 rustkube-server-single = { path = "crates/rustkube-server-single", default-features = false }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-device-plugin = { path = "crates/rk-device-plugin" }
