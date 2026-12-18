@@ -37,7 +37,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rk_apiserver::ApiPipeline;
 use rk_authn::ClusterCa;
@@ -56,7 +56,7 @@ use rk_scheduler::{
     DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
 };
 use rk_store_api::{KvStore as _, Revision};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::admission_sync::run_admission_config_sync_with_mask;
@@ -481,6 +481,101 @@ impl RbacSnapshotSource for HaRbacSource {
     }
 }
 
+/// Number of HA Lease electors coordinated during shutdown
+/// (`kube-controller-manager` and `kube-scheduler`).
+const HA_ELECTOR_COUNT: u8 = 2;
+
+/// Bound on waiting for the stopping HA leader's controller-manager and
+/// scheduler electors to drain and release their Leases locally before Raft
+/// leadership is transferred. Fits inside
+/// `rk_kubelet::logind::RUNTIME_STOP_ALLOWANCE` alongside `HA_STEP_DOWN_TIMEOUT`,
+/// `STOP_GRACE`, and `KILL_CONFIRM` (const-asserted in `server.rs`).
+pub(crate) const HA_LEADER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Shutdown handle for the HA controller-manager and scheduler Lease electors.
+///
+/// Triggered **before** [`crate::server::step_down_ha_leader`] so the stopping
+/// leader revokes both `LeaseTerm`s immediately (no `RAFT_LEADER_POLL` lag) and
+/// commits both Lease releases locally on the Raft leader rather than
+/// forwarding them after handoff, allowing the successor Raft leader to acquire
+/// both Leases on its first attempt instead of sleeping a `retry_period`.
+pub(crate) struct HaLeadersShutdown {
+    controller: ShutdownController,
+    started: Arc<AtomicBool>,
+    done: watch::Receiver<u8>,
+}
+
+/// Companion passed into [`run_ha_bringup`] for the two Lease electors.
+pub(crate) struct HaLeadersTracker {
+    signal: ShutdownSignal,
+    started: Arc<AtomicBool>,
+    done: watch::Sender<u8>,
+}
+
+struct ElectorDoneGuard(watch::Sender<u8>);
+
+impl Drop for ElectorDoneGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_add(1));
+    }
+}
+
+impl HaLeadersShutdown {
+    pub(crate) fn new() -> (Self, HaLeadersTracker) {
+        let controller = ShutdownController::new();
+        let signal = controller.signal();
+        let started = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = watch::channel(0u8);
+        (
+            Self {
+                controller,
+                started: Arc::clone(&started),
+                done: done_rx,
+            },
+            HaLeadersTracker {
+                signal,
+                started,
+                done: done_tx,
+            },
+        )
+    }
+
+    /// Cancels both HA Lease electors and, when `wait_for_release` is `true`
+    /// (this voter is currently the live Raft leader) and Phase 3 has started
+    /// them, waits up to [`HA_LEADER_RELEASE_TIMEOUT`] for both to finish
+    /// draining and releasing their Leases.
+    pub(crate) async fn shutdown_and_wait(mut self, wait_for_release: bool) {
+        self.controller.shutdown();
+        if !wait_for_release || !self.started.load(Ordering::Acquire) {
+            return;
+        }
+        let started = Instant::now();
+        match tokio::time::timeout(
+            HA_LEADER_RELEASE_TIMEOUT,
+            self.done.wait_for(|&finished| finished >= HA_ELECTOR_COUNT),
+        )
+        .await
+        {
+            Ok(_) => crate::log::info(
+                "raft-ha",
+                "leaders_released",
+                format!("elapsed_ms={}", started.elapsed().as_millis()),
+            ),
+            Err(_elapsed) => crate::log::warn(
+                "raft-ha",
+                "leaders_release_timeout",
+                format!("timeout_ms={}", HA_LEADER_RELEASE_TIMEOUT.as_millis()),
+            ),
+        }
+    }
+}
+
+impl Drop for HaLeadersShutdown {
+    fn drop(&mut self) {
+        self.controller.shutdown();
+    }
+}
+
 /// Inputs for [`run_ha_bringup`].
 pub(crate) struct HaBringupArgs {
     pub(crate) config: ServerConfig,
@@ -509,6 +604,7 @@ pub(crate) struct HaBringupArgs {
     pub(crate) electors: HaElectors,
     pub(crate) storage_snapshot: StorageSnapshotSlot,
     pub(crate) bg_signal: ShutdownSignal,
+    pub(crate) leaders: HaLeadersTracker,
 }
 
 /// Coordinates HA cluster bootstrap, RBAC snapshot sync, `/readyz` readiness,
@@ -540,6 +636,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         electors,
         storage_snapshot,
         mut bg_signal,
+        leaders,
     } = *args;
 
     let mut tasks: JoinSet<()> = JoinSet::new();
@@ -968,43 +1065,53 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         leading_flag: Arc::clone(&controllers_leading),
         storage_snapshot,
     });
-    let cm_sig = bg_signal.clone();
-    let cm_raft = Arc::clone(&ha_store);
-    tasks.spawn(async move {
-        campaign_while_raft_leader(&cm_elector, &cm_raft, cm_sig, move |term| {
-            let args = Arc::clone(&cm_args);
-            async move {
-                Box::pin(run_controller_manager_term(term, args)).await;
-            }
-        })
-        .await;
-    });
-
-    let sched_sig = bg_signal.clone();
-    let sched_raft = Arc::clone(&ha_store);
-    tasks.spawn(async move {
-        campaign_while_raft_leader(&sched_elector, &sched_raft, sched_sig, move |term| {
-            let fenced =
-                loopback.with_lease_fence(term.clone(), LEASE_NAMESPACE, SCHEDULER_LEASE_NAME);
-            let opts = scheduler_options.clone();
-            let leading_flag = Arc::clone(&scheduler_leading);
-            let health = Arc::clone(&component_health);
-            async move {
-                let _guard = LeadingGuard::enter(leading_flag);
-                let sched_alive = health.start_scheduler();
-                let _health_guard = ComponentTaskGuard(sched_alive);
-                match Scheduler::new(NodeClient::Loopback(fenced), opts) {
-                    Ok(scheduler) => {
-                        let _stats = scheduler.run(term.shutdown_signal()).await;
-                    }
-                    // Options were validated before startup; never hold the
-                    // Lease without scheduling.
-                    Err(_invalid) => term.revoke(),
+    let cm_sig = leaders.signal.clone();
+    let sched_sig = leaders.signal;
+    let cm_done = leaders.done.clone();
+    let sched_done = leaders.done;
+    leaders.started.store(true, Ordering::Release);
+    if !cm_sig.is_triggered() {
+        let cm_raft = Arc::clone(&ha_store);
+        tasks.spawn(async move {
+            let _done = ElectorDoneGuard(cm_done);
+            campaign_while_raft_leader(&cm_elector, &cm_raft, cm_sig, move |term| {
+                let args = Arc::clone(&cm_args);
+                async move {
+                    Box::pin(run_controller_manager_term(term, args)).await;
                 }
-            }
-        })
-        .await;
-    });
+            })
+            .await;
+        });
+
+        let sched_raft = Arc::clone(&ha_store);
+        tasks.spawn(async move {
+            let _done = ElectorDoneGuard(sched_done);
+            campaign_while_raft_leader(&sched_elector, &sched_raft, sched_sig, move |term| {
+                let fenced =
+                    loopback.with_lease_fence(term.clone(), LEASE_NAMESPACE, SCHEDULER_LEASE_NAME);
+                let opts = scheduler_options.clone();
+                let leading_flag = Arc::clone(&scheduler_leading);
+                let health = Arc::clone(&component_health);
+                async move {
+                    let _guard = LeadingGuard::enter(leading_flag);
+                    let sched_alive = health.start_scheduler();
+                    let _health_guard = ComponentTaskGuard(sched_alive);
+                    match Scheduler::new(NodeClient::Loopback(fenced), opts) {
+                        Ok(scheduler) => {
+                            let _stats = scheduler.run(term.shutdown_signal()).await;
+                        }
+                        // Options were validated before startup; never hold the
+                        // Lease without scheduling.
+                        Err(_invalid) => term.revoke(),
+                    }
+                }
+            })
+            .await;
+        });
+    } else {
+        drop(cm_done);
+        drop(sched_done);
+    }
 
     bg_signal.cancelled().await;
     drain_join_set(&mut tasks).await;
@@ -1038,6 +1145,9 @@ async fn campaign_while_raft_leader<F, Fut>(
     Fut: Future<Output = ()> + Send,
 {
     loop {
+        if shutdown.is_triggered() {
+            return;
+        }
         while ha.leader_hint() != ha.id() {
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -1670,5 +1780,54 @@ mod freshness_tests {
         assert!(!throttle.should_log("wait-a", t0 + Duration::from_secs(10)));
         assert!(throttle.should_log("wait-a", t0 + Duration::from_secs(30)));
         assert!(throttle.should_log("wait-b", t0 + Duration::from_secs(31)));
+    }
+
+    #[tokio::test]
+    async fn ha_leaders_shutdown_coordinates_release_before_step_down() {
+        // 1. Follower (`wait_for_release = false`): cancels immediately without waiting.
+        let (handle, tracker) = HaLeadersShutdown::new();
+        tracker.started.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_millis(200), handle.shutdown_and_wait(false))
+            .await
+            .expect("follower shutdown must not block on elector completion");
+        assert!(tracker.signal.is_triggered());
+
+        // 2. Leader before Phase 3 (`started = false`): cancels immediately without waiting.
+        let (handle, tracker) = HaLeadersShutdown::new();
+        tokio::time::timeout(Duration::from_millis(200), handle.shutdown_and_wait(true))
+            .await
+            .expect("pre-phase-3 leader shutdown must not block");
+        assert!(tracker.signal.is_triggered());
+
+        // 3. Active leader: waits until both elector guards finish releasing, then returns.
+        let (handle, tracker) = HaLeadersShutdown::new();
+        tracker.started.store(true, Ordering::Release);
+        let sig = tracker.signal;
+        let g1 = ElectorDoneGuard(tracker.done.clone());
+        let g2 = ElectorDoneGuard(tracker.done);
+        let released = Arc::new(AtomicBool::new(false));
+        let released_bg = Arc::clone(&released);
+        let worker = tokio::spawn(async move {
+            let mut sig = sig;
+            sig.cancelled().await;
+            drop(g1);
+            tokio::task::yield_now().await;
+            released_bg.store(true, Ordering::Release);
+            drop(g2);
+        });
+        tokio::time::timeout(Duration::from_secs(1), handle.shutdown_and_wait(true))
+            .await
+            .expect("leader shutdown must wake once both electors finish");
+        assert!(
+            released.load(Ordering::Acquire),
+            "shutdown_and_wait must not return until both electors complete"
+        );
+        worker.await.unwrap();
+
+        // 4. Dropping the handle (e.g. startup failure) cancels the electors.
+        let (handle, tracker) = HaLeadersShutdown::new();
+        assert!(!tracker.signal.is_triggered());
+        drop(handle);
+        assert!(tracker.signal.is_triggered());
     }
 }

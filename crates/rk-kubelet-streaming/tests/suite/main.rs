@@ -1158,6 +1158,27 @@ async fn https_authn_authz_routing_and_limits() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // Authorization runs before HTTP method filtering (upstream `InstallAuthFilter`):
+    // unauthorized callers probing `HEAD /metrics` (e.g. `curl -I`) get 403, never 405.
+    let (status, _, _) = rig
+        .request(Some(&rig.pki.nobody_client), Method::HEAD, "/metrics", None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = rig
+        .request(
+            None,
+            Method::HEAD,
+            "/containerLogs/default/web/app",
+            Some(&rig.pki.metrics_reader_jwt),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, headers, _) = rig
+        .request(Some(&rig.pki.admin_client), Method::HEAD, "/metrics", None)
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(headers.get(http::header::ALLOW).unwrap(), "GET");
+
     rig.pki
         .bound_store
         .remove_by_name(BoundObjectKind::Pod, "monitoring", "prom-scraper-0");

@@ -2643,84 +2643,9 @@ impl<S: KvStore> ApiPipeline<S> {
             .await
     }
 
-    /// `true` when the Lease behind `fence` no longer has the fenced
-    /// `mod_rev` (renewed by another holder, taken over, or deleted).
-    pub(crate) async fn fence_lost(&self, fence: &crate::fence::StorageFence) -> ApiResult<bool> {
-        let (live, _) = self
-            .store
-            .get(&fence.key, None)
-            .await
-            .map_err(|e| ApiError::internal(format!("read leader-election fence: {e}")))?;
-        Ok(live.is_none_or(|e| e.mod_rev != fence.mod_rev))
-    }
-
-    /// The batch body of [`Self::write_with_def`] (optionally fenced).
-    #[allow(clippy::too_many_arguments)]
-    async fn write_batch_def(
-        &self,
-        def: &'static ResourceDef,
-        name: &str,
-        key: &str,
-        expect: ExpectRev,
-        op: WriteOp,
-        side: &[BatchOp],
-        mut fence: Option<crate::fence::StorageFence>,
-    ) -> ApiResult<Option<Revision>> {
-        let kind = StorageCommit::of_txn(expect, &op);
-        let gr_k = gr(def.group, def.resource);
-        if let Some(f) = fence.as_mut() {
-            f.refresh();
-        }
-        let can_retry = fence
-            .as_ref()
-            .is_some_and(crate::fence::StorageFence::has_liveness);
-        let retry_op = can_retry.then(|| op.clone());
-        let mut first_op = Some(op);
-        for attempt in 0..2u8 {
-            if let Some(f) = &fence {
-                f.ensure_live(gr_k, name)?;
-            }
-            let current_op = if attempt == 0 {
-                match first_op.take() {
-                    Some(op) => op,
-                    None => return Ok(None),
-                }
-            } else {
-                match retry_op.as_ref() {
-                    Some(op) => op.clone(),
-                    None => return Ok(None),
-                }
-            };
-            let mut batch = Vec::with_capacity(side.len() + 2);
-            batch.push(BatchOp {
-                key: Bytes::copy_from_slice(key.as_bytes()),
-                op: current_op,
-                expect,
-            });
-            batch.extend_from_slice(side);
-            if let Some(f) = &fence {
-                batch.push(f.check_op());
-            }
-            let res = self.commit_batch_def(def, name, kind, batch).await?;
-            if res.is_none() {
-                if let Some(f) = fence.as_mut() {
-                    f.ensure_live(gr_k, name)?;
-                    if self.fence_lost(f).await? {
-                        if attempt == 0 && f.refresh() {
-                            continue;
-                        }
-                        return Err(crate::fence::fence_conflict(gr_k, name));
-                    }
-                }
-            }
-            return Ok(res);
-        }
-        Ok(None)
-    }
-
     /// One atomic batch with RBAC-snapshot bookkeeping; `Ok(None)` on any
     /// failed precondition.
-    async fn commit_batch_def(
+    pub(crate) async fn commit_batch_def(
         &self,
         def: &'static ResourceDef,
         name: &str,

@@ -389,6 +389,8 @@ pub struct ContainerSpec {
     /// Optional non-default graceful stop signal (`1..=64`, excluding default
     /// `SIGTERM = 15`). Carried via [`STOP_SIGNAL_WIRE_TAG`].
     pub stop_signal: Option<i32>,
+    /// Optional Linux `oom_score_adj` (`-1000..=1000`).
+    pub oom_score_adj: Option<i32>,
 }
 
 /// F-300: one device node a device plugin allocated to a container
@@ -1207,6 +1209,9 @@ pub const DEVICES_WIRE_TAG: u8 = 0xC7;
 /// Absent = default `SIGTERM`, so every released layout is unchanged.
 /// Follows [`UNMASKED_PROC_MOUNT_WIRE_TAG`].
 pub const STOP_SIGNAL_WIRE_TAG: u8 = 0xC8;
+/// Optional trailing extension tag for [`ContainerSpec::oom_score_adj`] (`i32` in `-1000..=1000`).
+pub const OOM_SCORE_ADJ_WIRE_TAG: u8 = 0xC9;
+pub use crate::oom::canonical_oom_score_adj;
 
 /// Returns the canonical non-default stop signal (`1..=64`, excluding `15 = SIGTERM`).
 #[must_use]
@@ -1250,6 +1255,7 @@ pub fn has_container_ext_tags(s: &ContainerSpec) -> bool {
         || s.apparmor_profile.is_some()
         || !s.devices.is_empty()
         || canonical_stop_signal(s.stop_signal).is_some()
+        || canonical_oom_score_adj(s.oom_score_adj).is_some()
 }
 
 /// The optional extension tags of `s` (`cpu_shares`, `seccomp_profile`,
@@ -1322,6 +1328,10 @@ fn enc_ext_tags(
         w.u8(STOP_SIGNAL_WIRE_TAG);
         w.u8(sig);
     }
+    if let Some(score) = canonical_oom_score_adj(s.oom_score_adj) {
+        w.u8(OOM_SCORE_ADJ_WIRE_TAG);
+        w.i32(score);
+    }
 }
 
 fn enc_devices(w: &mut Writer<'_>, devices: &[DeviceSpec]) {
@@ -1379,6 +1389,7 @@ pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile
         || t.apparmor_profile.is_some()
         || !t.devices.is_empty()
         || t.stop_signal.is_some()
+        || t.oom_score_adj.is_some()
     {
         return Err(DecodeError("security ext tag in a legacy tail"));
     }
@@ -1405,6 +1416,8 @@ pub struct ExtTags {
     pub devices: Vec<DeviceSpec>,
     /// [`STOP_SIGNAL_WIRE_TAG`].
     pub stop_signal: Option<i32>,
+    /// [`OOM_SCORE_ADJ_WIRE_TAG`].
+    pub oom_score_adj: Option<i32>,
 }
 
 /// Decodes the optional extension tags of a [`MOUNTS_WIRE_V1`] /
@@ -1426,12 +1439,23 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
     let mut apparmor: Option<String> = None;
     let mut devices: Vec<DeviceSpec> = Vec::new();
     let mut stop_signal: Option<i32> = None;
+    let mut oom_score_adj: Option<i32> = None;
     let mut saw_shares = false;
     let mut saw_seccomp = false;
     let mut saw_stdio = false;
     while r.remaining() > 0 {
         match r.u8()? {
-            // Always the last tag; payload `1..=64` excluding default `15 = SIGTERM`.
+            // Always the last tag; payload `i32` in `-1000..=1000`.
+            OOM_SCORE_ADJ_WIRE_TAG if oom_score_adj.is_none() => {
+                let score = r.i32()?;
+                if !(-1000..=1000).contains(&score) {
+                    return Err(DecodeError("oom_score_adj ext"));
+                }
+                oom_score_adj = Some(score);
+            }
+            _ if oom_score_adj.is_some() => {
+                return Err(DecodeError("container ext tag after oom_score_adj"));
+            }
             STOP_SIGNAL_WIRE_TAG if stop_signal.is_none() => {
                 let sig = i32::from(r.u8()?);
                 if !(1..=64).contains(&sig) || sig == 15 {
@@ -1504,6 +1528,7 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
         apparmor_profile: apparmor,
         devices,
         stop_signal,
+        oom_score_adj,
     })
 }
 
@@ -1633,6 +1658,8 @@ pub struct SpecTail {
     pub devices: Vec<DeviceSpec>,
     /// [`ContainerSpec::stop_signal`] ([`STOP_SIGNAL_WIRE_TAG`]).
     pub stop_signal: Option<i32>,
+    /// [`ContainerSpec::oom_score_adj`] ([`OOM_SCORE_ADJ_WIRE_TAG`]).
+    pub oom_score_adj: Option<i32>,
 }
 
 /// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
@@ -2379,6 +2406,7 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.apparmor_profile = tail.apparmor_profile;
     spec.devices = tail.devices;
     spec.stop_signal = tail.stop_signal;
+    spec.oom_score_adj = tail.oom_score_adj;
     Ok(spec)
 }
 
@@ -2415,6 +2443,7 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
                     apparmor_profile: t.apparmor_profile,
                     devices: t.devices,
                     stop_signal: t.stop_signal,
+                    oom_score_adj: t.oom_score_adj,
                     ..SpecTail::default()
                 })
             });
@@ -2466,6 +2495,7 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         apparmor_profile: t.apparmor_profile,
         devices: t.devices,
         stop_signal: t.stop_signal,
+        oom_score_adj: t.oom_score_adj,
     })
 }
 
@@ -2497,6 +2527,7 @@ pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeErro
         apparmor_profile: t.apparmor_profile,
         devices: t.devices,
         stop_signal: t.stop_signal,
+        oom_score_adj: t.oom_score_adj,
     })
 }
 
@@ -2647,6 +2678,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         apparmor_profile: None,
         devices: Vec::new(),
         stop_signal: None,
+        oom_score_adj: None,
     })
 }
 
@@ -3115,6 +3147,7 @@ pub(crate) mod strategies {
                     apparmor_profile: None,
                     devices: Vec::new(),
                     stop_signal: None,
+                    oom_score_adj: None,
                 },
             )
     }
@@ -3482,6 +3515,7 @@ pub(crate) mod pre_mount_fixtures {
             apparmor_profile: None,
             devices: Vec::new(),
             stop_signal: None,
+            oom_score_adj: None,
         }
     }
 }

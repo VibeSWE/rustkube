@@ -68,6 +68,10 @@ use crate::{Core, Snapshot, lock, read};
 /// Work performed by the watch cache outside ordinary live delivery.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum WatchActivity {
+    /// The watch cache became ready (initial startup or snapshot replacement).
+    /// Reported with an empty prefix slice because one unified cache serves all
+    /// resources.
+    Initialized,
     /// Records loaded into the initial snapshot or history replay buffer.
     InitialEvents(usize),
     /// A subscriber exhausted its own queue. Shared byte pressure and
@@ -78,17 +82,19 @@ pub enum WatchActivity {
 type WatchObserver = fn(&[Bytes], WatchActivity);
 static WATCH_OBSERVER: std::sync::OnceLock<WatchObserver> = std::sync::OnceLock::new();
 
-/// Install a process-wide observer for batched replay and slow consumers.
-/// Its arguments are normalized storage prefixes and the observed activity.
-/// The callback must never block, retain keys or re-enter the store. A queue
-/// overflow is reported under the writer lock. Only the first install wins.
+/// Install a process-wide observer for cache initialization, batched replay and
+/// slow consumers. Its arguments are normalized storage prefixes (empty for
+/// [`WatchActivity::Initialized`], which covers the whole keyspace) and the
+/// observed activity. The callback must never block, retain keys or re-enter
+/// the store. A queue overflow is reported under the writer lock. Only the
+/// first install wins.
 pub fn set_watch_observer(observer: fn(&[Bytes], WatchActivity)) -> bool {
     WATCH_OBSERVER.set(observer).is_ok()
 }
 
 #[cold]
 #[inline(never)]
-fn observe(prefixes: &[Bytes], activity: WatchActivity) {
+pub(crate) fn observe(prefixes: &[Bytes], activity: WatchActivity) {
     if let Some(observer) = WATCH_OBSERVER.get() {
         observer(prefixes, activity);
     }

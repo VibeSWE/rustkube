@@ -1539,7 +1539,11 @@ async fn metrics_head_body_suppression_follows_authz_verb_classifier() {
             "GET /metrics on {listener} for get-only SA must return 200: {body}"
         );
         assert!(
-            body.contains("# HELP") && body.contains("apiserver_request_total"),
+            body.contains("# HELP")
+                && body.contains("apiserver_request_total")
+                && body.contains(
+                    r#"apiserver_watch_cache_initializations_total{group="",resource="pods"} "#
+                ),
             "expected Prometheus samples on {listener}, got: {body}"
         );
         for spelling in ["HEAD", "head"] {

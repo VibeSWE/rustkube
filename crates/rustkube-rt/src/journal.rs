@@ -1052,6 +1052,7 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
                 apparmor_profile: t.apparmor_profile,
                 devices: t.devices,
                 stop_signal: t.stop_signal,
+                oom_score_adj: t.oom_score_adj,
                 ..api::SpecTail::default()
             }
         };
@@ -1162,6 +1163,7 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.apparmor_profile = tail.apparmor_profile;
             spec.devices = tail.devices;
             spec.stop_signal = tail.stop_signal;
+            spec.oom_score_adj = tail.oom_score_adj;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,

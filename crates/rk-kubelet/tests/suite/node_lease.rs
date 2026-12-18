@@ -603,3 +603,57 @@ async fn lease_steady_state_renewal_uses_compact_patch_and_falls_back_on_owner_c
     );
     assert_eq!(api.count(FakeVerb::Patch, "leases"), patches_before + 4);
 }
+
+#[tokio::test(start_paused = true)]
+async fn extended_resource_added_to_capacity_propagates_to_allocatable_via_watch() {
+    use rk_api_meta::wellknown::{Format, Quantity};
+
+    let h = Harness::build(config());
+    h.kubelet.start().await.expect("start");
+    wait_until("initial status", Duration::from_secs(30), || {
+        h.kubelet.stats().node_status_updates >= 1
+    })
+    .await;
+
+    // External writer adds an extended resource to status.capacity only
+    // (as upstream e2e SchedulerPredicates pod-overhead test does).
+    let mut node = h.api.get::<v1::Node>("", NODE).expect("node");
+    node.status
+        .capacity
+        .get_or_insert_with(Default::default)
+        .insert(
+            "example.com/beardsecond".to_owned(),
+            Quantity::new(1000, Format::DecimalSI),
+        );
+    h.api.force_update_status(&node).expect("set capacity");
+
+    // Must propagate promptly via node watch (well under the 300s report frequency).
+    wait_until("allocatable populated", Duration::from_secs(15), || {
+        h.api
+            .get::<v1::Node>("", NODE)
+            .and_then(|n| n.status.allocatable)
+            .and_then(|a| a.get("example.com/beardsecond").cloned())
+            .and_then(|q| q.as_milli_i64())
+            == Some(1_000_000)
+    })
+    .await;
+
+    // Removing the extended resource from capacity clears it from allocatable.
+    let mut node = h.api.get::<v1::Node>("", NODE).expect("node");
+    node.status
+        .capacity
+        .as_mut()
+        .expect("capacity")
+        .remove("example.com/beardsecond");
+    h.api.force_update_status(&node).expect("remove capacity");
+
+    wait_until("allocatable cleared", Duration::from_secs(15), || {
+        !h.api
+            .get::<v1::Node>("", NODE)
+            .and_then(|n| n.status.allocatable)
+            .is_some_and(|a| a.contains_key("example.com/beardsecond"))
+    })
+    .await;
+
+    h.kubelet.shutdown().await;
+}

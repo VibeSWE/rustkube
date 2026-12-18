@@ -3898,3 +3898,245 @@ async fn f340_r4_11_a_resize_stop_is_never_repeated() {
     );
     h.kubelet.shutdown().await;
 }
+
+/// PLR (`InPlacePodLevelResourcesVerticalScaling`): `pod.status.allocatedResources`
+/// and `pod.status.resources`, container cgroup inheritance of `spec.resources.limits`,
+/// `oom_score_adj` for Guaranteed pods (`-997`), in-place propagation when
+/// `spec.resources` grows/shrinks, no `ResizeCompleted` on initial creation, and
+/// single restart when `RestartContainer` is set on an inheriting container.
+#[tokio::test(start_paused = true)]
+async fn pod_level_resize_status_inherited_limits_oom_and_restart() {
+    let h = Harness::start().await;
+    let mut p = pod("plr-inplace", vec![container("c1")]);
+    p.spec.resources = Some(Box::new(v1::ResourceRequirements {
+        requests: list("80m", "95Mi"),
+        limits: list("80m", "95Mi"),
+        ..v1::ResourceRequirements::default()
+    }));
+    let uid = h.create_pod(&p).metadata.uid;
+    ready(&h, "plr-inplace").await;
+
+    let live = h.pod("plr-inplace").expect("pod");
+    let alloc = live
+        .status
+        .allocated_resources
+        .as_ref()
+        .expect("pod.status.allocatedResources");
+    assert_eq!(
+        alloc.get("cpu").map(rk_api_meta::Quantity::as_str),
+        Some("80m")
+    );
+    assert_eq!(
+        alloc.get("memory").map(rk_api_meta::Quantity::as_str),
+        Some("95Mi")
+    );
+    let st_res = live
+        .status
+        .resources
+        .as_deref()
+        .expect("pod.status.resources");
+    assert_eq!(
+        st_res
+            .limits
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("80m")
+    );
+
+    let cid = runtime_id(&h, "plr-inplace", "c1");
+    let init_lim = h.rt.container_resources(&cid).expect("c1 limits");
+    assert_eq!(init_lim.cpu_quota_us, 8_000);
+    assert_eq!(init_lim.memory_max, u64::try_from(95 * MI).unwrap());
+    assert_eq!(h.rt.container_oom_score_adj(&cid), Some(-997));
+    // Container status resources must remain empty (no inherited limits leaked).
+    let cs = status_of(&live, "c1").expect("c1 status");
+    assert!(
+        cs.resources
+            .as_deref()
+            .and_then(|r| r.limits.as_ref())
+            .is_none_or(std::collections::BTreeMap::is_empty)
+    );
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| e.involved_object.name == "plr-inplace" && e.reason == "ResizeCompleted"),
+        "must not emit ResizeCompleted on initial creation"
+    );
+
+    // Grow pod-level resources: inheriting container cgroup updates in place.
+    update_spec(&h, "plr-inplace", |spec| {
+        spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list("100m", "120Mi"),
+            limits: list("100m", "120Mi"),
+            ..v1::ResourceRequirements::default()
+        }));
+    });
+    wait_until("plr grown", Duration::from_secs(30), || {
+        h.pod("plr-inplace").is_some_and(|p| {
+            p.status
+                .allocated_resources
+                .as_ref()
+                .and_then(|m| m.get("cpu"))
+                .map(rk_api_meta::Quantity::as_str)
+                == Some("100m")
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    let grown_lim = h.rt.container_resources(&cid).expect("c1 grown limits");
+    assert_eq!(grown_lim.cpu_quota_us, 10_000);
+    assert_eq!(grown_lim.memory_max, u64::try_from(120 * MI).unwrap());
+    assert_eq!(
+        status_of(&h.pod("plr-inplace").unwrap(), "c1")
+            .unwrap()
+            .restart_count,
+        0
+    );
+
+    // Shrink pod-level resources: inheriting container shrinks in place too.
+    update_spec(&h, "plr-inplace", |spec| {
+        spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list("60m", "64Mi"),
+            limits: list("60m", "64Mi"),
+            ..v1::ResourceRequirements::default()
+        }));
+    });
+    wait_until("plr shrunk", Duration::from_secs(30), || {
+        h.pod("plr-inplace").is_some_and(|p| {
+            p.status
+                .resources
+                .as_deref()
+                .and_then(|r| r.limits.as_ref())
+                .and_then(|m| m.get("cpu"))
+                .map(rk_api_meta::Quantity::as_str)
+                == Some("60m")
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    let shrunk_lim = h.rt.container_resources(&cid).expect("c1 shrunk limits");
+    assert_eq!(shrunk_lim.cpu_quota_us, 6_000);
+    assert_eq!(shrunk_lim.memory_max, u64::try_from(64 * MI).unwrap());
+    assert_eq!(h.rt.pod_resources(&uid).unwrap().cpu_quota_us, 6_000);
+
+    // RestartContainer policy on an inheriting container restarts it exactly once.
+    let mut c_restart = container("c1");
+    c_restart.resize_policy = vec![v1::ContainerResizePolicy {
+        resource_name: "cpu".to_owned(),
+        restart_policy: "RestartContainer".to_owned(),
+    }];
+    let mut pr = pod("plr-restart", vec![c_restart]);
+    pr.spec.resources = Some(Box::new(v1::ResourceRequirements {
+        requests: list("80m", "95Mi"),
+        limits: list("80m", "95Mi"),
+        ..v1::ResourceRequirements::default()
+    }));
+    h.create_pod(&pr);
+    ready(&h, "plr-restart").await;
+    update_spec(&h, "plr-restart", |spec| {
+        spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list("100m", "95Mi"),
+            limits: list("100m", "95Mi"),
+            ..v1::ResourceRequirements::default()
+        }));
+    });
+    wait_until("plr restarted once", Duration::from_secs(60), || {
+        h.pod("plr-restart").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    let new_cid = runtime_id(&h, "plr-restart", "c1");
+    assert_eq!(
+        h.rt.container_resources(&new_cid).unwrap().cpu_quota_us,
+        10_000
+    );
+    assert_eq!(h.rt.container_oom_score_adj(&new_cid), Some(-997));
+    h.kubelet.shutdown().await;
+}
+
+/// Adding `spec.resources` to a pod updates `pod.status.allocatedResources` from
+/// aggregated container requests to the pod-level requests, and a deferred
+/// pod-level resize keeps the prior `allocatedResources` until admitted.
+#[tokio::test(start_paused = true)]
+async fn pod_level_resize_adds_resources_and_preserves_allocated_when_deferred() {
+    let mut cfg = config();
+    cfg.resources.cpu_millis = 2000;
+    cfg.resources.memory_bytes = 2 * GI;
+    cfg.resources.reserved_cpu_millis = 0;
+    cfg.resources.reserved_memory_bytes = 0;
+    let h = Harness::start_with(cfg).await;
+    let mut c1 = container("c1");
+    c1.resources.requests = list("2m", "");
+    c1.resources.limits = list("10m", "");
+    h.create_pod(&pod("plr-add", vec![c1]));
+    ready(&h, "plr-add").await;
+
+    let initial = h.pod("plr-add").expect("pod");
+    assert_eq!(
+        initial
+            .status
+            .allocated_resources
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("2m")
+    );
+    assert!(initial.status.resources.is_none());
+
+    update_spec(&h, "plr-add", |spec| {
+        spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list("5m", ""),
+            limits: list("25m", ""),
+            ..v1::ResourceRequirements::default()
+        }));
+    });
+    wait_until("plr added", Duration::from_secs(30), || {
+        h.pod("plr-add").is_some_and(|p| {
+            p.status
+                .allocated_resources
+                .as_ref()
+                .and_then(|m| m.get("cpu"))
+                .map(rk_api_meta::Quantity::as_str)
+                == Some("5m")
+                && p.status
+                    .resources
+                    .as_deref()
+                    .and_then(|r| r.limits.as_ref())
+                    .and_then(|m| m.get("cpu"))
+                    .map(rk_api_meta::Quantity::as_str)
+                    == Some("25m")
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+
+    // Request more than node capacity -> PodResizePending (Deferred), allocatedResources stays 5m.
+    update_spec(&h, "plr-add", |spec| {
+        spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list("4", ""),
+            limits: list("4", ""),
+            ..v1::ResourceRequirements::default()
+        }));
+    });
+    wait_until("plr pending", Duration::from_secs(30), || {
+        h.pod("plr-add").is_some_and(|p| {
+            cond(&p, "PodResizePending")
+                .is_some_and(|c| matches!(c.reason.as_str(), "Deferred" | "Infeasible"))
+        })
+    })
+    .await;
+    assert_eq!(
+        h.pod("plr-add")
+            .unwrap()
+            .status
+            .allocated_resources
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("5m")
+    );
+    h.kubelet.shutdown().await;
+}

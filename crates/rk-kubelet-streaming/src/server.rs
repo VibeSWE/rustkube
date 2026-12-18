@@ -835,13 +835,10 @@ async fn handle_request(
         Err(err) => return body::from_route_error(&err),
     };
 
-    // 3. HTTP method check (`405 Method Not Allowed` with `Allow`).
-    let allowed = route.methods();
-    if !allowed.allows(req.method()) {
-        return body::method_not_allowed(allowed);
-    }
-
-    // 4. Kubelet `nodes/<subresource>` authorization (`403 Forbidden`).
+    // 3. Kubelet `nodes/<subresource>` authorization (`403 Forbidden`) before method
+    //    filtering, matching upstream `pkg/kubelet/server/server.go:InstallAuthFilter`
+    //    so unauthorized callers (e.g. `HEAD /metrics` from `curl -I`) receive `403`
+    //    rather than `405`.
     if !authorize_route_async(
         &*state.authz,
         &identity,
@@ -852,6 +849,12 @@ async fn handle_request(
     .await
     {
         return body::forbidden("not authorized for kubelet endpoint");
+    }
+
+    // 4. HTTP method check (`405 Method Not Allowed` with `Allow`).
+    let allowed = route.methods();
+    if !allowed.allows(req.method()) {
+        return body::method_not_allowed(allowed);
     }
 
     // 5. Bounded query parsing.

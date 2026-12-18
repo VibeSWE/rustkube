@@ -1415,7 +1415,7 @@ where
         let mut redone: Option<Redone> = None;
         // Lease-fenced controller writes: the leader-election fence joins the
         // same atomic batch (see `crate::fence`).
-        let lease_fence = crate::fence::current_storage_fence();
+        let mut lease_fence = crate::fence::current_storage_fence();
         for _ in 0..FENCE_RETRIES {
             // Storage encoding may call a conversion webhook: never under
             // the quota lock (taken just below, released after the commit).
@@ -1483,10 +1483,9 @@ where
                 Err(StoreError::Conflict { .. }) => {}
                 Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
             }
-            if let Some(f) = &lease_fence {
-                f.ensure_live(r.gr(), name)?;
-                if self.fence_lost(f).await? {
-                    return Err(crate::fence::fence_conflict(r.gr(), name));
+            if let Some(f) = &mut lease_fence {
+                if self.check_or_refresh_fence(f, r.gr(), name, true).await? {
+                    continue;
                 }
             }
             if let Some(f) = ns_fence {

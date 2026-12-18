@@ -268,7 +268,8 @@ pub async fn operation_csi_volume<C: RkClient>(
         | crate::volumes::ClaimSource::Unsupported(why)
         | crate::volumes::ClaimSource::AttachLimitExceeded(why) => return Ok(Err(why)),
         crate::volumes::ClaimSource::HostPath { .. }
-        | crate::volumes::ClaimSource::Local { .. } => {
+        | crate::volumes::ClaimSource::Local { .. }
+        | crate::volumes::ClaimSource::Nfs(_) => {
             return Ok(Err(format!(
                 "persistentvolume {pv_name} is no longer a CSI or adopted local-path volume"
             )));
@@ -382,7 +383,9 @@ pub fn held_csi_volume_names(
                 Some(ClaimSource::Csi(v)) if !v.refresh_held
             ) || matches!(
                 sources.claims.get(&claim),
-                Some(ClaimSource::HostPath { .. } | ClaimSource::Local { .. })
+                Some(
+                    ClaimSource::HostPath { .. } | ClaimSource::Local { .. } | ClaimSource::Nfs(_)
+                )
             );
             if !ready {
                 held.insert(vol.name.clone());
@@ -440,6 +443,71 @@ pub fn waiting_claims(
             None
         })
         .collect()
+}
+
+/// `NodePublishVolume` context key: pod name (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_POD_NAME: &str = "csi.storage.k8s.io/pod.name";
+/// `NodePublishVolume` context key: pod namespace (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_POD_NAMESPACE: &str = "csi.storage.k8s.io/pod.namespace";
+/// `NodePublishVolume` context key: pod UID (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_POD_UID: &str = "csi.storage.k8s.io/pod.uid";
+/// `NodePublishVolume` context key: pod ServiceAccount name (`CSIDriver.spec.podInfoOnMount`).
+pub const CSI_ATTR_SERVICE_ACCOUNT_NAME: &str = "csi.storage.k8s.io/serviceAccount.name";
+/// `NodePublishVolume` context key: `"true"` for inline ephemeral, `"false"` for persistent.
+pub const CSI_ATTR_EPHEMERAL: &str = "csi.storage.k8s.io/ephemeral";
+/// `NodePublishVolume` context (or secrets when `serviceAccountTokenInSecrets: true`) key
+/// carrying JSON-encoded bound ServiceAccount tokens (`CSIDriver.spec.tokenRequests`).
+pub const CSI_ATTR_SERVICE_ACCOUNT_TOKENS: &str = "csi.storage.k8s.io/serviceAccount.tokens";
+/// Upstream default `expirationSeconds` for `CSIDriver.spec.tokenRequests` (1 hour).
+pub const CSI_TOKEN_DEFAULT_EXPIRATION_SECONDS: i64 = 3600;
+
+impl core::fmt::Debug for crate::volumes::CsiVolume {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        struct RedactedAttrs<'a>(&'a BTreeMap<String, String>);
+        impl core::fmt::Debug for RedactedAttrs<'_> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                let mut m = f.debug_map();
+                for (k, v) in self.0 {
+                    if k == CSI_ATTR_SERVICE_ACCOUNT_TOKENS {
+                        m.entry(k, &"[REDACTED]");
+                    } else {
+                        m.entry(k, v);
+                    }
+                }
+                m.finish()
+            }
+        }
+        f.debug_struct("CsiVolume")
+            .field("pv_name", &self.pv_name)
+            .field("driver", &self.driver)
+            .field("volume_handle", &self.volume_handle)
+            .field("read_only", &self.read_only)
+            .field("fs_type", &self.fs_type)
+            .field("volume_attributes", &RedactedAttrs(&self.volume_attributes))
+            .field(
+                "publish_attributes",
+                &RedactedAttrs(&self.publish_attributes),
+            )
+            .field("access_modes", &self.access_modes)
+            .field("mount_options", &self.mount_options)
+            .field("publish_context", &self.publish_context)
+            .field("block", &self.block)
+            .field("pvc_uid", &self.pvc_uid)
+            .field("pv_uid", &self.pv_uid)
+            .field("ephemeral", &self.ephemeral)
+            .field("publish_secrets_len", &self.publish_secrets.len())
+            .field("node_stage_secret_ref", &self.node_stage_secret_ref)
+            .field("node_publish_secret_ref", &self.node_publish_secret_ref)
+            .field("fs_group_policy", &self.fs_group_policy)
+            .field("fs_group", &self.fs_group)
+            .field("fs_group_change_policy", &self.fs_group_change_policy)
+            .field("requires_republish", &self.requires_republish)
+            .field("republish_generation", &self.republish_generation)
+            .field("refresh_held", &self.refresh_held)
+            .field("adopted_local", &self.adopted_local)
+            .field("runtime_use", &self.runtime_use)
+            .finish()
+    }
 }
 
 #[cfg(test)]

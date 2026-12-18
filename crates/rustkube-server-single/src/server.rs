@@ -82,8 +82,8 @@ use crate::error::{
     err_server, err_storage,
 };
 use crate::ha_server::{
-    HaBringupArgs, RbacFreshness, StartupStatus, admit_encryption_marker, build_ha_electors,
-    run_ha_bringup,
+    HA_LEADER_RELEASE_TIMEOUT, HaBringupArgs, HaLeadersShutdown, RbacFreshness, StartupStatus,
+    admit_encryption_marker, build_ha_electors, run_ha_bringup,
 };
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, ListenerKind, bind_tcp_listener, serve_https};
@@ -468,6 +468,9 @@ where
     /// runtime only; F-179).
     host_shutdown: Option<crate::host_shutdown::HostShutdownWatch>,
     bg_shutdown: ShutdownController,
+    /// HA-only shutdown handle for the controller-manager and scheduler Lease
+    /// electors, cancelled before [`step_down_ha_leader`].
+    ha_leaders: Option<HaLeadersShutdown>,
     bg_tasks: Vec<JoinHandle<()>>,
     /// In-process add-ons (`rk-controller-manager`, `rk-proxy`).
     addons: Addons<S>,
@@ -1624,6 +1627,7 @@ where
             node_shutdown,
             host_shutdown,
             bg_shutdown,
+            ha_leaders: None,
             bg_tasks,
             addons: Addons::none(),
             local_csi,
@@ -2176,6 +2180,7 @@ where
         node_shutdown,
         host_shutdown,
         bg_shutdown,
+        ha_leaders: None,
         bg_tasks,
         addons,
         local_csi,
@@ -2430,13 +2435,16 @@ where
 
     /// Coordinated graceful shutdown: enters the TERMINAL `SHUTTING_DOWN`
     /// readiness state FIRST (`/readyz` `503` forever: a degraded bringup that
-    /// finishes concurrently can no longer flip it back to `200`), hands Raft
-    /// leadership of an HA leader to the most caught-up reachable voter (bounded
-    /// by `HA_STEP_DOWN_TIMEOUT`; writes still arriving on this voter follow the
-    /// new leader through write forwarding until its listeners close), then ends
-    /// every kubelet-endpoint stream (exec'd processes are killed), drains
-    /// kubelet, scheduler, and controllers (releasing HA Leases), closes HTTPS
-    /// listeners, and flushes/closes the backing Raft store (releasing the WAL lock).
+    /// finishes concurrently can no longer flip it back to `200`), cancels and
+    /// drains HA controller-manager and scheduler Lease electors so their
+    /// Leases release locally on the Raft leader (bounded by
+    /// `HA_LEADER_RELEASE_TIMEOUT`), hands Raft leadership of an HA leader to
+    /// the most caught-up reachable voter (bounded by `HA_STEP_DOWN_TIMEOUT`;
+    /// writes still arriving on this voter follow the new leader through write
+    /// forwarding until its listeners close), then ends every kubelet-endpoint
+    /// stream (exec'd processes are killed), drains kubelet and any remaining
+    /// controllers, closes HTTPS listeners, and flushes/closes the backing
+    /// Raft store (releasing the WAL lock).
     ///
     /// # Errors
     /// [`ServerError`] if storage or kubelet/addon shutdown fails.
@@ -2490,9 +2498,20 @@ where
     async fn shutdown_inner(mut self) -> Result<(), ServerError> {
         self.pipeline.begin_shutdown();
 
-        // HA: hand Raft leadership over BEFORE anything else stops, so the
-        // quorum never waits out an election timeout for this voter and the
-        // Lease releases below commit through the new leader.
+        // HA: cancel and drain the controller-manager and scheduler Lease
+        // electors FIRST (bounded) so their Leases release locally while this
+        // voter is still the Raft leader — avoiding post-handoff forwarded
+        // writes and letting the successor acquire both Leases on its first
+        // attempt instead of sleeping a `retry_period` — then hand Raft
+        // leadership over BEFORE anything else stops so the quorum never waits
+        // out an election timeout.
+        if let Some(ha_leaders) = self.ha_leaders.take() {
+            let is_raft_leader = self
+                .store
+                .ha_store()
+                .is_some_and(|ha| !ha.is_closed() && ha.leader_hint() == ha.id());
+            ha_leaders.shutdown_and_wait(is_raft_leader).await;
+        }
         if let Some(ha) = self.store.ha_store() {
             step_down_ha_leader(ha).await;
         }
@@ -3104,6 +3123,7 @@ async fn start_ha_control_plane(
             bg_shutdown.signal(),
         ));
     }
+    let (ha_leaders, ha_leaders_tracker) = HaLeadersShutdown::new();
     bg_tasks.push(tokio::spawn(Box::pin(run_ha_bringup(Box::new(
         HaBringupArgs {
             config: ha_config,
@@ -3129,6 +3149,7 @@ async fn start_ha_control_plane(
             electors,
             storage_snapshot: storage_snapshot.clone(),
             bg_signal: bg_shutdown.signal(),
+            leaders: ha_leaders_tracker,
         },
     )))));
 
@@ -3157,6 +3178,7 @@ async fn start_ha_control_plane(
     {
         Ok(pair) => pair,
         Err(e) => {
+            drop(ha_leaders);
             cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
             return Err(e);
         }
@@ -3192,6 +3214,7 @@ async fn start_ha_control_plane(
         node_shutdown: None,
         host_shutdown: None,
         bg_shutdown,
+        ha_leaders: Some(ha_leaders),
         bg_tasks,
         addons: Addons::none(),
         local_csi: LocalCsi::Disabled,
@@ -4722,7 +4745,8 @@ pub(crate) const HA_STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(3);
 // managed_rt when it became its own crate.)
 #[cfg(target_os = "linux")]
 const _: () = assert!(
-    HA_STEP_DOWN_TIMEOUT.as_secs()
+    HA_LEADER_RELEASE_TIMEOUT.as_secs()
+        + HA_STEP_DOWN_TIMEOUT.as_secs()
         + crate::managed_rt::STOP_GRACE.as_secs()
         + crate::managed_rt::KILL_CONFIRM.as_secs()
         <= rk_kubelet::logind::RUNTIME_STOP_ALLOWANCE.as_secs()

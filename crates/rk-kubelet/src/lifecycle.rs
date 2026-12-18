@@ -1479,6 +1479,8 @@ pub fn resource_limits(c: &v1::Container) -> Result<ResourceLimits> {
     requirements_limits(&c.resources)
 }
 
+pub use crate::pod_resources::{container_oom_score_adj, container_resource_limits};
+
 /// Pod-level parent-cgroup limits from `spec.resources`.
 ///
 /// # Errors

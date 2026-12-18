@@ -178,7 +178,7 @@ fn local_err(what: impl Into<String>) -> Error {
     err(ErrorKind::Volume, what.into())
 }
 
-fn valid_component(s: &str) -> bool {
+pub(crate) fn valid_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains('\0')
 }
 
@@ -270,7 +270,7 @@ fn open_dir_at(parent: impl AsFd, name: &str) -> Result<OwnedFd> {
     .map_err(|e| local_err(format!("open directory {name:?}: {e}")))
 }
 
-fn ensure_staging_dir(parent: &File, name: &str) -> Result<OwnedFd> {
+pub(crate) fn ensure_staging_dir(parent: &File, name: &str) -> Result<OwnedFd> {
     match openat(
         parent,
         name,
@@ -298,7 +298,7 @@ fn ensure_staging_dir(parent: &File, name: &str) -> Result<OwnedFd> {
     }
 }
 
-fn pin_staging(parent: &File, name: &str) -> Result<OwnedFd> {
+pub(crate) fn pin_staging(parent: &File, name: &str) -> Result<OwnedFd> {
     openat(
         parent,
         name,
@@ -500,7 +500,7 @@ pub(crate) fn select_block_fs(existing: Option<&str>, configured: &str) -> (Stri
 const PROBE_FS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MKFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn command_output_with_timeout(
+pub(crate) fn command_output_with_timeout(
     cmd: &mut Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<std::process::Output> {
@@ -586,7 +586,13 @@ pub(crate) fn probe_block_fs(device: &str) -> Result<Option<String>> {
 
 pub(crate) fn format_block_device(device: &str, fs_type: &str) -> Result<()> {
     let mut cmd = Command::new("mkfs");
-    cmd.args(["-t", fs_type, device]);
+    cmd.args(["-t", fs_type]);
+    if matches!(fs_type, "ext2" | "ext3" | "ext4") {
+        // Avoid interactive prompts on whole block devices (e.g. loop devices)
+        // when stdin is closed, matching upstream mount-utils.
+        cmd.arg("-F");
+    }
+    cmd.arg(device);
     let output = command_output_with_timeout(&mut cmd, MKFS_TIMEOUT)
         .map_err(|e| local_err(format!("format block device {device}: run mkfs: {e}")))?;
     if !output.status.success() {
@@ -599,8 +605,23 @@ pub(crate) fn format_block_device(device: &str, fs_type: &str) -> Result<()> {
     Ok(())
 }
 
-fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
+pub(crate) fn proc_fd_path(fd: std::os::fd::BorrowedFd<'_>) -> String {
     format!("/proc/self/fd/{}", fd.as_raw_fd())
+}
+
+fn ensure_global_mount_dir(
+    kubelet_root: &Path,
+    pv_name: &str,
+) -> Result<(PathBuf, OwnedFd, OwnedFd)> {
+    let path = global_mount_path(kubelet_root, pv_name)?;
+    crate::volumes::create_kubelet_dirs(&path)
+        .map_err(|e| local_err(format!("mkdir {}: {e}", path.display())))?;
+    let parent = open_dir_path(
+        path.parent()
+            .ok_or_else(|| local_err("global mount has no parent"))?,
+    )?;
+    let child = open_dir_at(&parent, pv_name)?;
+    Ok((path, parent, child))
 }
 
 fn ensure_global_mount(
@@ -608,19 +629,11 @@ fn ensure_global_mount(
     source_fd: &OwnedFd,
     kubelet_root: &Path,
 ) -> Result<(PathBuf, bool)> {
-    let path = global_mount_path(kubelet_root, &lv.pv_name)?;
-    if let Some(parent) = path.parent() {
-        crate::volumes::create_kubelet_dirs(parent)
-            .map_err(|e| local_err(format!("mkdir {}: {e}", parent.display())))?;
-    }
-    let parent = open_dir_path(
-        path.parent()
-            .ok_or_else(|| local_err("global mount has no parent"))?,
-    )?;
-    let child = open_dir_path(&path)?;
+    let (path, parent, child) = ensure_global_mount_dir(kubelet_root, &lv.pv_name)?;
     if rk_mount::is_mount_root(&parent, &child).unwrap_or(false) {
         return Ok((path, false));
     }
+    drop(child);
     let existing = probe_block_fs(&lv.path)?;
     let (fs_type, format) = select_block_fs(existing.as_deref(), &lv.fs_type);
     if format {
@@ -668,6 +681,16 @@ fn unmount_global_mount(kubelet_root: &Path, pv_name: &str) -> Result<()> {
     if rk_mount::is_mount_root(&parent, &child).unwrap_or(false) {
         crate::image_volume::detach_fd(child.as_fd())
             .map_err(|e| local_err(format!("unmount global mount {}: {e}", path.display())))?;
+    }
+    drop(child);
+    match unlinkat(&parent, pv_name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT | Errno::BUSY | Errno::NOTEMPTY) => {}
+        Err(e) => {
+            return Err(local_err(format!(
+                "rmdir global mount {}: {e}",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -1001,7 +1024,7 @@ pub(crate) fn host_path_claim(pv_name: &str, pv: &v1::PersistentVolume) -> Claim
     }
     let Some(hp) = src.host_path.as_deref() else {
         return ClaimSource::Unsupported(format!(
-            "persistentvolume {pv_name} is not a CSI, hostPath, local or local-path volume"
+            "persistentvolume {pv_name} is not a CSI, hostPath, local, nfs or local-path volume"
         ));
     };
     if pv.spec.volume_mode.as_deref() == Some("Block") {
@@ -1375,5 +1398,23 @@ mod tests {
         assert_eq!(mappings[0].container_path, "/dev/xvda");
         assert_eq!(mappings[0].permissions, "rwm");
         mgr.teardown("uid-raw").expect("teardown");
+    }
+
+    #[test]
+    fn ensure_and_unmount_global_mount_dir_creates_and_cleans_pv_leaf() {
+        let tmp = scratch("global-dir");
+        let root = tmp.path().join("kubelet-root");
+        std::fs::create_dir_all(&root).expect("root");
+        let (path, parent, child) = ensure_global_mount_dir(&root, "local-pv-1").expect("create");
+        assert!(path.is_dir(), "expected global mount leaf at {path:?}");
+        assert!(!rk_mount::is_mount_root(&parent, &child).unwrap_or(false));
+        drop((parent, child));
+        // Idempotent when the leaf already exists.
+        let (path2, _, _) = ensure_global_mount_dir(&root, "local-pv-1").expect("idempotent");
+        assert_eq!(path2, path);
+        // Unmounting an unmounted leaf removes the empty directory and is idempotent.
+        unmount_global_mount(&root, "local-pv-1").expect("cleanup");
+        assert!(!path.exists(), "empty global mount leaf should be removed");
+        unmount_global_mount(&root, "local-pv-1").expect("cleanup idempotent");
     }
 }

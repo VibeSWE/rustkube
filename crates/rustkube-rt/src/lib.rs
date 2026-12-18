@@ -114,6 +114,7 @@ pub mod ids;
 pub mod isoledger;
 pub mod journal;
 pub mod launch;
+pub mod oom;
 pub mod pleg;
 #[cfg(test)]
 mod rro_tests;

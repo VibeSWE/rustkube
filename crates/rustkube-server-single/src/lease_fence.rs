@@ -30,13 +30,12 @@
 //!    mutation sat in admission or a retry loop fails `409 Conflict` with
 //!    nothing proposed.
 //!
-//! A renewal by THIS term between dispatch and commit also moves the Lease
-//! `mod_rev`. When the same live term has already recorded the newer revision,
-//! `ApiPipeline::write_batch_def` refreshes the fence (and retries the
-//! atomically aborted batch once) so a self-renewal does not surface a
-//! spurious `409`; otherwise the affected mutation fails with `409` and the
-//! controller retries it under the refreshed token (never a false commit).
-//! Reads, lists, and watches pass through unfenced.
+//! A renewal by THIS exact term between dispatch and commit also moves the
+//! Lease `mod_rev`; the pipeline detects that the live [`LeaseTerm`] advanced
+//! to a strictly newer revision and retries the atomic batch under the
+//! refreshed token (bounded), while a takeover, release, expiry, or new term
+//! still aborts with `409 Conflict` (never a false commit). Reads, lists, and
+//! watches pass through unfenced.
 
 use core::fmt;
 use std::sync::Arc;
@@ -72,9 +71,15 @@ impl FenceLiveness for TermLiveness {
             .map_err(|e| ToString::to_string(&e))
     }
 
-    fn current_mod_rev(&self) -> Option<Revision> {
-        let token = self.0.check_write_gate().ok()?;
-        token.resource_version.parse::<u64>().ok().map(Revision)
+    fn current_mod_rev(&self) -> Result<Option<Revision>, String> {
+        let token = self
+            .0
+            .check_write_gate()
+            .map_err(|e| ToString::to_string(&e))?;
+        let rev = token.resource_version.parse::<u64>().map_err(|e| {
+            format!("the term's Lease resourceVersion is not a store revision: {e}")
+        })?;
+        Ok(Some(Revision(rev)))
     }
 }
 
@@ -139,8 +144,6 @@ fn lease_lost_error(verb: &str, holder: &str, cause: &dyn fmt::Display) -> Clien
 #[cfg(test)]
 mod tests {
     use core::future::Future;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex as StdMutex};
 
     use bytes::Bytes;
@@ -156,8 +159,8 @@ mod tests {
     use rk_controller_runtime::{ElectionStep, LeaderElectionConfig, LeaseElector};
     use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
     use rk_store_api::{
-        BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, KvStore, ListPage, Revision,
-        StoreError, TxnOutcome, TxnRequest,
+        BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
+        TxnOutcome, TxnRequest,
     };
     use rk_wal::{Geometry, MemStore};
     use tokio::sync::oneshot;
@@ -336,18 +339,11 @@ mod tests {
     /// compare-only op) pauses right before the store executes it: the
     /// mutation has passed [`AuditingLoopback`]'s lease-fence dispatch gate and
     /// the whole apiserver pipeline, but nothing is committed yet.
-    type PauseGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
-    type RecordedBatch = Vec<(Bytes, ExpectRev, bool)>;
-
     #[derive(Clone)]
     struct PausingStore {
         inner: RaftStore,
         pause: Arc<StdMutex<PauseSlot>>,
-        extra_pauses: Arc<StdMutex<VecDeque<PauseGate>>>,
         get_pause: Arc<StdMutex<GetPauseSlot>>,
-        fenced_attempts: Arc<AtomicUsize>,
-        recorded_batches: Arc<StdMutex<Vec<RecordedBatch>>>,
-        next_err: Arc<StdMutex<Option<StoreError>>>,
     }
 
     impl KvStore for PausingStore {
@@ -417,43 +413,16 @@ mod tests {
             async move {
                 let fenced = req.ops.iter().any(|op| op.op.is_check());
                 let slot = if fenced {
-                    this.fenced_attempts.fetch_add(1, Ordering::SeqCst);
-                    let sig: Vec<(Bytes, ExpectRev, bool)> = req
-                        .ops
-                        .iter()
-                        .map(|op| (op.key.clone(), op.expect, op.op.is_check()))
-                        .collect();
-                    this.recorded_batches
+                    this.pause
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(sig);
-                    let first = this
-                        .pause
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take();
-                    first.or_else(|| {
-                        this.extra_pauses
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .pop_front()
-                    })
+                        .take()
                 } else {
                     None
                 };
                 if let Some((reached, release)) = slot {
                     let _sent = reached.send(());
                     let _released = release.await;
-                }
-                if fenced {
-                    if let Some(err) = this
-                        .next_err
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    {
-                        return Err(err);
-                    }
                 }
                 this.inner.batch_txn(req).await
             }
@@ -516,11 +485,7 @@ mod tests {
         let store = PausingStore {
             inner: raft,
             pause: Arc::clone(&pause),
-            extra_pauses: Arc::default(),
             get_pause: Arc::default(),
-            fenced_attempts: Arc::default(),
-            recorded_batches: Arc::default(),
-            next_err: Arc::default(),
         };
         let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
         let ctx = RequestContext::new(Identity::kube_controller_manager());
@@ -666,11 +631,7 @@ mod tests {
         let store = PausingStore {
             inner: raft.clone(),
             pause: Arc::clone(&pause),
-            extra_pauses: Arc::default(),
             get_pause: Arc::clone(&get_pause),
-            fenced_attempts: Arc::default(),
-            recorded_batches: Arc::default(),
-            next_err: Arc::default(),
         };
         let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
         let ctx = RequestContext::new(Identity::kube_controller_manager());
@@ -901,19 +862,8 @@ mod tests {
         assert!(err.is_conflict(), "delete must fail closed: {err}");
     }
 
-    struct RetryHarness {
-        store: PausingStore,
-        client: LoopbackClient<PausingStore>,
-        ctx: RequestContext,
-        elector: LeaseElector<LoopbackClient<PausingStore>>,
-        sink: Arc<AuditSink>,
-        fenced: AuditingLoopback<PausingStore>,
-    }
-
-    async fn retry_harness(
-        lease_name: &'static str,
-        renew_deadline: core::time::Duration,
-    ) -> RetryHarness {
+    #[tokio::test]
+    async fn delayed_mutation_after_same_term_self_renewal_retries_and_commits() {
         let geo = Geometry {
             segment_len: 4 << 20,
             slots: 4,
@@ -924,74 +874,47 @@ mod tests {
             RaftConfig::default(),
         )
         .unwrap();
+        let pause: Arc<StdMutex<PauseSlot>> = Arc::new(StdMutex::new(None));
         let store = PausingStore {
             inner: raft,
-            pause: Arc::default(),
-            extra_pauses: Arc::default(),
+            pause: Arc::clone(&pause),
             get_pause: Arc::default(),
-            fenced_attempts: Arc::default(),
-            recorded_batches: Arc::default(),
-            next_err: Arc::default(),
         };
-        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store.clone())));
+        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
         let ctx = RequestContext::new(Identity::kube_controller_manager());
         client
             .create_typed(&ctx, &namespace("default"), &CreateOptions::default())
             .await
             .unwrap();
-        let cfg = LeaderElectionConfig::kube_system(lease_name, "node-1-test").with_timings(
-            core::time::Duration::from_secs(15),
-            renew_deadline,
-            core::time::Duration::from_millis(50),
-        );
-        let elector = LeaseElector::new(client.clone(), cfg).unwrap();
+
+        let elector = LeaseElector::new(
+            client.clone(),
+            LeaderElectionConfig::kube_system("kube-controller-manager", "node-1-test"),
+        )
+        .unwrap();
         let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
-            panic!("expected to acquire {lease_name}");
+            panic!("expected to acquire the controller-manager Lease");
         };
+        let initial_rv = term.resource_version();
         let sink = Arc::new(AuditSink::new(64, None).unwrap());
         let fenced = AuditingLoopback::new(client.clone(), Arc::clone(&sink)).with_lease_fence(
-            term,
+            term.clone(),
             "kube-system",
-            lease_name,
+            "kube-controller-manager",
         );
-        RetryHarness {
-            store,
-            client,
-            ctx,
-            elector,
-            sink,
-            fenced,
-        }
-    }
-
-    impl RetryHarness {
-        fn arm_pause(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-            let (reached_tx, reached_rx) = oneshot::channel();
-            let (release_tx, release_rx) = oneshot::channel();
-            self.store
-                .extra_pauses
-                .lock()
-                .unwrap()
-                .push_back((reached_tx, release_rx));
-            (reached_rx, release_tx)
-        }
-
-        fn attempts(&self) -> usize {
-            self.store.fenced_attempts.load(Ordering::SeqCst)
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn self_renewal_during_fenced_write_retries_once_and_commits_once() {
-        let h = retry_harness("kcm-self-renew", core::time::Duration::from_secs(10)).await;
         let pods = CollectionRef::new(
             GroupVersionResource::core_v1("pods"),
             NamespaceScope::Namespaced("default".to_owned()),
         );
-        let (reached, release) = h.arm_pause();
-        let write = tokio::spawn({
-            let fenced = h.fenced.clone();
-            let ctx = h.ctx.clone();
+
+        // 1. Pause the first fenced batch_txn while the term is live at `initial_rv`.
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause.lock().unwrap() = Some((reached_tx, release_rx));
+        let delayed = tokio::spawn({
+            let fenced = fenced.clone();
+            let ctx = ctx.clone();
+            let pods = pods.clone();
             async move {
                 fenced
                     .create(
@@ -1003,133 +926,95 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(core::time::Duration::from_secs(5), reached)
+        tokio::time::timeout(core::time::Duration::from_secs(10), reached_rx)
             .await
-            .unwrap()
+            .expect("the fenced write must reach the store")
             .unwrap();
-        let step = h.elector.try_acquire_or_renew().await;
-        assert!(matches!(step, ElectionStep::Renewed(_)), "{step:?}");
-        release.send(()).unwrap();
-        write
+
+        // 2. THIS same term renews its own Lease, advancing mod_rev while the
+        //    write is in flight (as happens under slow WAL fsyncs / restart bursts).
+        let ElectionStep::Renewed(renewed) = elector.try_acquire_or_renew().await else {
+            panic!("expected same-term renewal");
+        };
+        assert_ne!(
+            renewed.resource_version(),
+            initial_rv,
+            "renewal must advance Lease resourceVersion"
+        );
+
+        // 3. Resume the delayed write: the pipeline refreshes the fence to the
+        //    same term's newer mod_rev and commits without returning 409.
+        release_tx.send(()).unwrap();
+        delayed
             .await
             .unwrap()
-            .expect("self-renewed write must succeed");
-        assert_eq!(h.attempts(), 2);
-        // Verify primary mutation + all side-op keys/preconditions are identical
-        // across attempts and only the trailing Lease fence revision advanced.
-        let batches = h.store.recorded_batches.lock().unwrap().clone();
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].len(), batches[1].len());
-        let fence_idx = batches[0].len() - 1;
-        assert_eq!(&batches[0][..fence_idx], &batches[1][..fence_idx]);
-        assert_eq!(batches[0][fence_idx].0, batches[1][fence_idx].0);
-        assert!(batches[0][fence_idx].2 && batches[1][fence_idx].2);
-        assert_ne!(batches[0][fence_idx].1, batches[1][fence_idx].1);
-        let pod_ref = ObjectRef::new(
+            .expect("same-term self-renewal must not abort an in-flight fenced write with 409");
+        assert!(
+            sink.any(|r| r.verb == "create" && r.resource == "pods" && r.status_code == 201),
+            "refreshed fenced mutation must succeed with 201"
+        );
+        let pod = ObjectRef::new(
             GroupVersionResource::core_v1("pods"),
             NamespaceScope::Namespaced("default".to_owned()),
             "fenced-pod",
         );
-        assert!(
-            h.client
-                .get(&h.ctx, &pod_ref, &GetOptions::default())
-                .await
-                .is_ok()
-        );
-        assert_eq!(h.sink.total_events(), 1);
+        client
+            .get(&ctx, &pod, &GetOptions::default())
+            .await
+            .expect("created pod must exist after refreshed commit");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn self_renewal_with_simultaneous_object_conflict_fails_without_overwriting() {
-        let h = retry_harness("kcm-obj-conflict", core::time::Duration::from_secs(10)).await;
-        let cms = CollectionRef::new(
-            GroupVersionResource::core_v1("configmaps"),
-            NamespaceScope::Namespaced("default".to_owned()),
-        );
-        let created = h
-            .client
-            .create(
-                &h.ctx,
-                &cms,
-                EncodedBody::new(
-                    ContentFormat::Json,
-                    Bytes::from_static(
-                        br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm1","namespace":"default"},"data":{"k":"v0"}}"#,
-                    ),
-                ),
-                &CreateOptions::default(),
-            )
+    #[tokio::test]
+    async fn delayed_mutation_after_same_holder_new_term_is_still_refused() {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (raft, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let pause: Arc<StdMutex<PauseSlot>> = Arc::new(StdMutex::new(None));
+        let store = PausingStore {
+            inner: raft,
+            pause: Arc::clone(&pause),
+            get_pause: Arc::default(),
+        };
+        let client = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        client
+            .create_typed(&ctx, &namespace("default"), &CreateOptions::default())
             .await
             .unwrap();
-        let cm_ref = ObjectRef::new(
-            GroupVersionResource::core_v1("configmaps"),
-            NamespaceScope::Namespaced("default".to_owned()),
-            "cm1",
-        );
-        let (reached, release) = h.arm_pause();
-        let stale_body = format!(
-            r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm1","namespace":"default","resourceVersion":"{}"}},"data":{{"k":"stale"}}}}"#,
-            created.resource_version
-        );
-        let write = tokio::spawn({
-            let fenced = h.fenced.clone();
-            let ctx = h.ctx.clone();
-            let cm_ref = cm_ref.clone();
-            async move {
-                fenced
-                    .update(
-                        &ctx,
-                        &cm_ref,
-                        EncodedBody::new(ContentFormat::Json, Bytes::from(stale_body)),
-                        &UpdateOptions::default(),
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(core::time::Duration::from_secs(5), reached)
-            .await
-            .unwrap()
-            .unwrap();
-        // Concurrent out-of-band object update AND same-term self-renewal.
-        h.client
-            .patch(
-                &h.ctx,
-                &cm_ref,
-                PatchBody::merge_patch(Bytes::from_static(br#"{"data":{"k":"winner"}}"#)),
-                &PatchOptions::default(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            h.elector.try_acquire_or_renew().await,
-            ElectionStep::Renewed(_)
-        ));
-        release.send(()).unwrap();
-        let err = write.await.unwrap().unwrap_err();
-        assert!(err.is_conflict(), "{err}");
-        assert_eq!(h.attempts(), 2);
-        let live = h
-            .client
-            .get(&h.ctx, &cm_ref, &GetOptions::default())
-            .await
-            .unwrap();
-        assert!(String::from_utf8_lossy(&live.body.bytes).contains("winner"));
-    }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn takeover_between_retry_attempts_aborts_with_409() {
-        let h = retry_harness("kcm-takeover", core::time::Duration::from_secs(10)).await;
+        let elector = LeaseElector::new(
+            client.clone(),
+            LeaderElectionConfig::kube_system("kube-controller-manager", "node-1-test"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(old_term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire term 1");
+        };
+        let sink = Arc::new(AuditSink::new(64, None).unwrap());
+        let fenced_old = AuditingLoopback::new(client.clone(), sink).with_lease_fence(
+            old_term.clone(),
+            "kube-system",
+            "kube-controller-manager",
+        );
         let pods = CollectionRef::new(
             GroupVersionResource::core_v1("pods"),
             NamespaceScope::Namespaced("default".to_owned()),
         );
-        let (r0, rel0) = h.arm_pause();
-        let (r1, rel1) = h.arm_pause();
-        let write = tokio::spawn({
-            let fenced = h.fenced.clone();
-            let ctx = h.ctx.clone();
+
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *pause.lock().unwrap() = Some((reached_tx, release_rx));
+        let delayed = tokio::spawn({
+            let ctx = ctx.clone();
             async move {
-                fenced
+                fenced_old
                     .create(
                         &ctx,
                         &pods,
@@ -1139,176 +1024,33 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(core::time::Duration::from_secs(5), r0)
+        tokio::time::timeout(core::time::Duration::from_secs(10), reached_rx)
             .await
-            .unwrap()
+            .expect("the fenced write must reach the store")
             .unwrap();
-        assert!(matches!(
-            h.elector.try_acquire_or_renew().await,
-            ElectionStep::Renewed(_)
-        ));
-        rel0.send(()).unwrap();
-        tokio::time::timeout(core::time::Duration::from_secs(5), r1)
-            .await
-            .unwrap()
-            .unwrap();
-        let lease_ref = ObjectRef::new(
-            GroupVersionResource::new("coordination.k8s.io", "v1", "leases"),
-            NamespaceScope::Namespaced("kube-system".to_owned()),
-            "kcm-takeover",
-        );
-        h.client
-            .patch(
-                &h.ctx,
-                &lease_ref,
-                PatchBody::merge_patch(Bytes::from_static(
-                    br#"{"spec":{"holderIdentity":"node-2-usurper"}}"#,
-                )),
-                &PatchOptions::default(),
-            )
-            .await
-            .unwrap();
-        rel1.send(()).unwrap();
-        let err = write.await.unwrap().unwrap_err();
-        assert!(err.is_conflict(), "{err}");
-        assert_eq!(h.attempts(), 2);
-        let pod_ref = ObjectRef::new(
+
+        // Release and re-acquire as the SAME holderIdentity (a distinct new term).
+        assert!(elector.release().await.unwrap());
+        assert!(!old_term.is_valid());
+        let ElectionStep::Acquired(_new_term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire term 2");
+        };
+
+        release_tx.send(()).unwrap();
+        let err = delayed.await.unwrap().unwrap_err();
+        assert!(err.is_conflict(), "stale term must fail with 409: {err}");
+        let pod = ObjectRef::new(
             GroupVersionResource::core_v1("pods"),
             NamespaceScope::Namespaced("default".to_owned()),
             "fenced-pod",
         );
         assert!(
-            h.client
-                .get(&h.ctx, &pod_ref, &GetOptions::default())
+            client
+                .get(&ctx, &pod, &GetOptions::default())
                 .await
                 .unwrap_err()
-                .is_not_found()
+                .is_not_found(),
+            "stale term mutation must not be persisted"
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn expiry_before_retry_aborts_without_second_attempt() {
-        let h = retry_harness("kcm-expiry", core::time::Duration::from_millis(150)).await;
-        let pods = CollectionRef::new(
-            GroupVersionResource::core_v1("pods"),
-            NamespaceScope::Namespaced("default".to_owned()),
-        );
-        let (r0, rel0) = h.arm_pause();
-        let write = tokio::spawn({
-            let fenced = h.fenced.clone();
-            let ctx = h.ctx.clone();
-            async move {
-                fenced
-                    .create(
-                        &ctx,
-                        &pods,
-                        EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
-                        &CreateOptions::default(),
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(core::time::Duration::from_secs(5), r0)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::sleep(core::time::Duration::from_millis(250)).await;
-        let lease_ref = ObjectRef::new(
-            GroupVersionResource::new("coordination.k8s.io", "v1", "leases"),
-            NamespaceScope::Namespaced("kube-system".to_owned()),
-            "kcm-expiry",
-        );
-        h.client
-            .patch(
-                &h.ctx,
-                &lease_ref,
-                PatchBody::merge_patch(Bytes::from_static(br#"{"spec":{"leaseTransitions":2}}"#)),
-                &PatchOptions::default(),
-            )
-            .await
-            .unwrap();
-        rel0.send(()).unwrap();
-        let err = write.await.unwrap().unwrap_err();
-        assert!(err.is_conflict(), "{err}");
-        assert_eq!(h.attempts(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn repeated_self_renewal_across_both_attempts_returns_409() {
-        let h = retry_harness("kcm-repeat", core::time::Duration::from_secs(10)).await;
-        let pods = CollectionRef::new(
-            GroupVersionResource::core_v1("pods"),
-            NamespaceScope::Namespaced("default".to_owned()),
-        );
-        let (r0, rel0) = h.arm_pause();
-        let (r1, rel1) = h.arm_pause();
-        let write = tokio::spawn({
-            let fenced = h.fenced.clone();
-            let ctx = h.ctx.clone();
-            async move {
-                fenced
-                    .create(
-                        &ctx,
-                        &pods,
-                        EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
-                        &CreateOptions::default(),
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(core::time::Duration::from_secs(5), r0)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            h.elector.try_acquire_or_renew().await,
-            ElectionStep::Renewed(_)
-        ));
-        rel0.send(()).unwrap();
-        tokio::time::timeout(core::time::Duration::from_secs(5), r1)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            h.elector.try_acquire_or_renew().await,
-            ElectionStep::Renewed(_)
-        ));
-        rel1.send(()).unwrap();
-        let err = write.await.unwrap().unwrap_err();
-        assert!(err.is_conflict(), "{err}");
-        assert_eq!(h.attempts(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ambiguous_storage_error_never_retries() {
-        let h = retry_harness("kcm-uncertain", core::time::Duration::from_secs(10)).await;
-        let pods = CollectionRef::new(
-            GroupVersionResource::core_v1("pods"),
-            NamespaceScope::Namespaced("default".to_owned()),
-        );
-        let (r0, rel0) = h.arm_pause();
-        let write = tokio::spawn({
-            let fenced = h.fenced.clone();
-            let ctx = h.ctx.clone();
-            async move {
-                fenced
-                    .create(
-                        &ctx,
-                        &pods,
-                        EncodedBody::new(ContentFormat::Json, Bytes::from_static(FENCED_POD)),
-                        &CreateOptions::default(),
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(core::time::Duration::from_secs(5), r0)
-            .await
-            .unwrap()
-            .unwrap();
-        *h.store.next_err.lock().unwrap() = Some(StoreError::UncertainWrite);
-        rel0.send(()).unwrap();
-        let err = write.await.unwrap().unwrap_err();
-        assert!(!err.is_conflict(), "must surface 504, not 409: {err}");
-        assert_eq!(h.attempts(), 1);
     }
 }

@@ -465,6 +465,9 @@ pub fn launch_spec(
         },
         // Only the launcher sets it, for `init` (F-298(a)).
         devcg_attached: false,
+        oom_score_adj: full
+            .then_some(crate::api::canonical_oom_score_adj(spec.oom_score_adj))
+            .flatten(),
         devices: if full {
             spec.devices
                 .iter()

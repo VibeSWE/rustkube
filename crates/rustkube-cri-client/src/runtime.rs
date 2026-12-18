@@ -2316,7 +2316,10 @@ impl CriPodRuntime {
             stdin_once: cfg.stdin_once,
             tty: cfg.tty,
             linux: Some(LinuxContainerConfig {
-                resources: Some(linux_resources(&cfg.resources)),
+                resources: Some(LinuxContainerResources {
+                    oom_score_adj: i64::from(cfg.oom_score_adj.unwrap_or(0)),
+                    ..linux_resources(&cfg.resources)
+                }),
                 security_context: Some(security_context(&cfg.security, ctr_ns)),
             }),
             ..crate::proto::ContainerConfig::default()

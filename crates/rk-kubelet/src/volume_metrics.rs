@@ -142,6 +142,11 @@ impl VolumeMetricsState {
                             cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
                         entry.host_path = Some(path.clone());
                     }
+                    Some((ClaimSource::Nfs(_), cap)) => {
+                        "kubernetes.io/nfs".clone_into(&mut entry.plugin_name);
+                        entry.capacity_bytes =
+                            cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
+                    }
                     _ => {
                         if let Some(p) = prev {
                             entry.plugin_name.clone_from(&p.plugin_name);

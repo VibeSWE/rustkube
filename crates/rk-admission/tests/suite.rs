@@ -24,6 +24,8 @@ mod cert_and_ingress;
 mod policy;
 #[path = "suite/psa_quota.rs"]
 mod psa_quota;
+#[path = "suite/security_mutants.rs"]
+mod security_mutants;
 #[path = "suite/state_needs.rs"]
 mod state_needs;
 
