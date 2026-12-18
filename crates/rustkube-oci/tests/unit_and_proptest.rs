@@ -1607,7 +1607,29 @@ fn tar_xattr_allowlist_rejects_overlay_xattrs_and_preserves_whitespace_names() {
     assert!(matches!(err.kind(), ErrorKind::UnsafeTarEntry { .. }));
     drop(std::fs::remove_dir_all(&dst));
 
-    // 3. Preserve leading/trailing whitespace in tar filenames (do NOT trim!).
+    // 3. Strip benign overlayfs copy-up `*.overlay.impure` PAX xattrs without failing
+    //    (real upstream images like `curlimages/curl:8.11.1` carry `user.overlay.impure`),
+    //    and ensure the xattr is never written to the unpacked filesystem.
+    for xattr in ["user.overlay.impure", "trusted.overlay.impure"] {
+        let mut tb = TarBuilder::new();
+        let pax_key = format!("SCHILY.xattr.{xattr}");
+        tb.add_entry_with_pax("dir", b'5', 0o755, "", b"", &[(&pax_key, b"y")]);
+        tb.add_file("dir/hello.txt", 0o644, b"ok");
+        let tar = tb.finish();
+        let dst = make_temp_dir("strip-overlay-impure");
+        let stats = unpack_tar_reader(&tar[..], None, &dst, &UnpackOptions::default())
+            .expect("benign overlay.impure xattr must be stripped, not rejected");
+        assert_eq!(stats.xattrs_applied, 0);
+        assert_eq!(std::fs::read(dst.join("dir/hello.txt")).unwrap(), b"ok");
+        #[cfg(target_os = "linux")]
+        assert!(
+            rustix::fs::getxattr(dst.join("dir"), xattr, &mut [0u8; 8]).is_err(),
+            "{xattr} must never be written to the unpacked directory"
+        );
+        drop(std::fs::remove_dir_all(&dst));
+    }
+
+    // 4. Preserve leading/trailing whitespace in tar filenames (do NOT trim!).
     let mut tb = TarBuilder::new();
     tb.add_file(" spaced name ", 0o644, b"exact");
     let tar = tb.finish();

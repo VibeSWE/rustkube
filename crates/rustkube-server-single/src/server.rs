@@ -1247,7 +1247,7 @@ where
         ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
-        None,
+        crate::https::ScrapeConfig::with_storage_dir(config.store_dir()),
         anonymous_conditions.clone(),
     ) {
         Ok(h) => {
@@ -1283,7 +1283,7 @@ where
             ListenerKind::Metrics,
             None,
             None,
-            None,
+            crate::https::ScrapeConfig::with_storage_dir(config.store_dir()),
             anonymous_conditions.clone(),
         ) {
             Ok(h) => Some(h),
@@ -3055,7 +3055,7 @@ async fn start_ha_control_plane(
         ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
-        None,
+        crate::https::ScrapeConfig::with_storage_dir(config.data_dir.join("ha")),
         anonymous_conditions.clone(),
     ) {
         Ok(h) => h,
@@ -3085,7 +3085,7 @@ async fn start_ha_control_plane(
             ListenerKind::Metrics,
             None,
             None,
-            None,
+            crate::https::ScrapeConfig::with_storage_dir(config.data_dir.join("ha")),
             anonymous_conditions.clone(),
         ) {
             Ok(h) => Some(h),

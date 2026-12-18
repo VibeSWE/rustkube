@@ -2163,9 +2163,8 @@ async fn report_unfiltered_pods<E: KubeletEnv>(sh: &Shared<E>, node_uid: &str) {
         .await;
 }
 
-/// Watches this node's own `v1/Node` object (`fieldSelector=metadata.name=<node>`)
-/// so a deletion or external extended-resource `capacity` update wakes
-/// `node_status_loop` immediately without 10 s polling `GET`s.
+/// Watches this node's `v1/Node` (`fieldSelector=metadata.name=<node>`) so deletions
+/// or external extended-resource `capacity` updates wake `node_status_loop` immediately.
 async fn node_watch_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
     initial_rv: String,
@@ -2183,6 +2182,7 @@ async fn node_watch_loop<E: KubeletEnv>(
         let opts = WatchOptions {
             field_selector: selector.clone(),
             resource_version: rv.clone(),
+            allow_watch_bookmarks: true,
             ..WatchOptions::default()
         };
         let Ok(mut stream) = sh

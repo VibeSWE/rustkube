@@ -1,18 +1,49 @@
 //! Scrape-only collectors for the HTTPS metrics endpoint. Host I/O never
 //! runs in the request counter or in the synchronous metrics kernel.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rk_apiserver::RestResponse;
 use rk_apiserver::registry::{ALL, ResourceDef};
 use rk_metrics::{
     Counter, FlushSink, Format, MetricType, MetricWriter, MetricsEncoder, PROMETHEUS_CONTENT_TYPE,
+    Subsystem,
 };
 use rk_mvcc_cacher::{Snapshot, WatchActivity};
 
 /// Producer of scrape-time storage controller gauges (controller-manager listener).
 pub(crate) type MetricsSnapshotProvider =
     Arc<dyn Fn() -> Option<rk_metrics::StorageSnapshot> + Send + Sync>;
+
+/// Scrape-time configuration passed from HTTPS listeners to `/metrics`.
+#[derive(Clone, Default)]
+pub(crate) struct ScrapeConfig {
+    /// Optional storage controller gauge snapshot producer.
+    pub(crate) storage_controller: Option<MetricsSnapshotProvider>,
+    /// Optional on-disk storage directory (`<data-dir>/store` or `<data-dir>/ha`)
+    /// containing `wal/` and `checkpoints/` subdirectories.
+    pub(crate) storage_dir: Option<PathBuf>,
+}
+
+impl ScrapeConfig {
+    #[must_use]
+    pub(crate) fn with_storage_dir(storage_dir: PathBuf) -> Self {
+        Self {
+            storage_controller: None,
+            storage_dir: Some(storage_dir),
+        }
+    }
+}
+
+/// Per-scrape storage sizing inputs collected on the blocking pool.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScrapeStoreContext {
+    /// Charged MVCC watch-history ring bytes (`MvccStats::ring_bytes`).
+    pub(crate) ring_bytes: u64,
+    /// Optional on-disk storage root (`wal/` + `checkpoints/`).
+    pub(crate) storage_dir: Option<PathBuf>,
+}
 
 struct CacheCounters {
     initial: Counter,
@@ -94,7 +125,7 @@ pub(crate) fn encode_with_apf(
     snapshot: &Snapshot,
     apf: Option<&rk_apf::ApfController>,
 ) -> Vec<u8> {
-    encode_with_apf_and_storage(format, snapshot, apf, None)
+    encode_with_apf_and_storage(format, snapshot, apf, None, &ScrapeStoreContext::default())
 }
 
 /// Builds the HTTP `/metrics` response payload for an authorized request.
@@ -102,10 +133,12 @@ pub(crate) fn encode_with_apf(
 /// On `delete`, resets the metrics registry and returns `"metrics reset\n"`.
 /// Any other authorized method serves the Prometheus/OpenMetrics scrape
 /// (non-canonical `head` spellings skip encoding altogether).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn metrics_rest_response(
     snapshot: impl FnOnce() -> Arc<Snapshot>,
     apf: Option<&rk_apf::ApfController>,
     storage_controller: Option<&rk_metrics::StorageSnapshot>,
+    store_ctx: &ScrapeStoreContext,
     raw_method: &str,
     verb: &str,
     accept: &str,
@@ -136,7 +169,8 @@ pub(crate) fn metrics_rest_response(
     let body = if verb == "head" && raw_method != "HEAD" {
         Vec::new()
     } else {
-        let rendered = encode_with_apf_and_storage(format, &snapshot(), apf, storage_controller);
+        let rendered =
+            encode_with_apf_and_storage(format, &snapshot(), apf, storage_controller, store_ctx);
         if want_proto {
             crate::metrics_proto::prometheus_text_to_proto(&rendered)
         } else {
@@ -154,10 +188,12 @@ pub(crate) fn metrics_rest_response(
 /// Asynchronous `/metrics` builder that offloads Prometheus/OpenMetrics
 /// exposition and `Accept-Encoding` (`zstd` / `gzip`) compression onto Tokio's
 /// blocking pool so large scrapes never stall the async runtime worker.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn metrics_rest_response_async(
     snapshot: impl FnOnce() -> Arc<Snapshot>,
     apf: Option<Arc<rk_apf::ApfController>>,
     storage_controller: Option<rk_metrics::StorageSnapshot>,
+    store_ctx: ScrapeStoreContext,
     raw_method: &str,
     verb: &str,
     accept: &str,
@@ -178,6 +214,7 @@ pub(crate) async fn metrics_rest_response_async(
             snapshot,
             apf.as_deref(),
             storage_controller.as_ref(),
+            &store_ctx,
             raw_method,
             verb,
             accept,
@@ -195,6 +232,7 @@ pub(crate) async fn metrics_rest_response_async(
             || snap,
             apf.as_deref(),
             storage_controller.as_ref(),
+            &store_ctx,
             &raw_method,
             &verb,
             &accept_owned,
@@ -257,17 +295,48 @@ pub(crate) fn encode_with_apf_and_storage(
     snapshot: &Snapshot,
     apf: Option<&rk_apf::ApfController>,
     storage_controller: Option<&rk_metrics::StorageSnapshot>,
+    store_ctx: &ScrapeStoreContext,
 ) -> Vec<u8> {
+    let rows = collect_storage_rows(snapshot);
+    let live_bytes = rows
+        .iter()
+        .fold(0u64, |acc, (_, _, bytes, _)| acc.saturating_add(*bytes));
+    let cacher_bytes = live_bytes.saturating_add(store_ctx.ring_bytes);
+    let disk_bytes = store_ctx
+        .storage_dir
+        .as_deref()
+        .map_or(0, storage_dir_bytes);
+    let db_bytes = if disk_bytes > 0 {
+        disk_bytes
+    } else {
+        cacher_bytes
+    };
+
+    let reg = rk_metrics::global();
+    reg.etcd()
+        .set_db_size_bytes(i64::try_from(db_bytes).unwrap_or(i64::MAX));
+    let cacher_i64 = i64::try_from(cacher_bytes).unwrap_or(i64::MAX);
+    reg.rustkube()
+        .set_memory_bytes(Subsystem::Cacher, cacher_i64);
+
+    #[cfg(target_os = "linux")]
+    let proc_sample = process_sample();
+    #[cfg(target_os = "linux")]
+    if let Some((_, rss)) = proc_sample {
+        reg.rustkube()
+            .set_memory_bytes(Subsystem::Apiserver, rss.saturating_sub(cacher_i64).max(0));
+    }
+
     let mut body = Vec::new();
     let mut encoder = MetricsEncoder::new().with_format(format);
     #[allow(clippy::expect_used)] // writing to Vec<u8> is infallible
     encoder
         .encode_custom_to_io(&mut body, |w| {
-            rk_metrics::global().encode(w)?;
+            reg.encode(w)?;
             if let Some(storage_controller) = storage_controller {
                 rk_metrics::encode_storage_snapshot(w, storage_controller)?;
             }
-            storage_gauges(w, snapshot)?;
+            write_storage_gauges(w, &rows)?;
             flowcontrol_gauges(w, apf)?;
             let version = rk_apiserver::KUBE_VERSION;
             let mut parts = version.trim_start_matches('v').split('.');
@@ -288,7 +357,7 @@ pub(crate) fn encode_with_apf_and_storage(
                 1,
             )?;
             #[cfg(target_os = "linux")]
-            if let Some((cpu, rss)) = process_sample() {
+            if let Some((cpu, rss)) = proc_sample {
                 w.write_header(
                     "process_cpu_seconds_total",
                     "Total user and system CPU time in seconds.",
@@ -309,14 +378,35 @@ pub(crate) fn encode_with_apf_and_storage(
     body
 }
 
-/// Report each built-in storage prefix once, even when discovery serves
+/// Sums regular file sizes in `<storage_dir>/wal` and `<storage_dir>/checkpoints`
+/// without following symlinks. Runs only during scrape on the blocking pool.
+fn storage_dir_bytes(storage_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for sub in ["wal", "checkpoints"] {
+        let dir = storage_dir.join(sub);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Collect each built-in storage prefix once, even when discovery serves
 /// multiple versions (HPA) or groups (Events) for the same objects. Include
 /// pre-upgrade keys in the canonical collection, without decoding any values.
-fn storage_gauges<S: FlushSink>(
-    w: &mut MetricWriter<'_, S>,
+fn collect_storage_rows(
     snapshot: &Snapshot,
-) -> Result<(), S::Error> {
-    let mut rows: Vec<(&ResourceDef, usize, u64, &CacheCounters)> = Vec::with_capacity(ALL.len());
+) -> Vec<(&'static ResourceDef, usize, u64, &'static CacheCounters)> {
+    let mut rows: Vec<(&'static ResourceDef, usize, u64, &'static CacheCounters)> =
+        Vec::with_capacity(ALL.len());
     for (def, counters) in ALL.iter().zip(&WATCH) {
         if rows.iter().any(|(prev, ..)| prev.prefix == def.prefix) {
             continue;
@@ -329,13 +419,20 @@ fn storage_gauges<S: FlushSink>(
         }
         rows.push((def, count, bytes, counters));
     }
+    rows
+}
+
+fn write_storage_gauges<S: FlushSink>(
+    w: &mut MetricWriter<'_, S>,
+    rows: &[(&ResourceDef, usize, u64, &CacheCounters)],
+) -> Result<(), S::Error> {
     let objects = "apiserver_resource_objects";
     w.write_header(
         objects,
         "Number of stored objects by API group and resource.",
         MetricType::Gauge,
     )?;
-    for (def, count, _, _) in &rows {
+    for (def, count, _, _) in rows {
         w.write_gauge_sample(
             objects,
             &[("group", def.group), ("resource", def.resource)],
@@ -348,7 +445,7 @@ fn storage_gauges<S: FlushSink>(
         "Estimated stored value bytes by API group and resource.",
         MetricType::Gauge,
     )?;
-    for (def, _, bytes, _) in &rows {
+    for (def, _, bytes, _) in rows {
         w.write_gauge_sample(
             size,
             &[("group", def.group), ("resource", def.resource)],
@@ -361,7 +458,7 @@ fn storage_gauges<S: FlushSink>(
         "Events processed during watch snapshot and history replay.",
         MetricType::Counter,
     )?;
-    for (def, _, _, counters) in &rows {
+    for (def, _, _, counters) in rows {
         w.write_counter_sample(
             initial,
             &[("group", def.group), ("resource", def.resource)],
@@ -374,7 +471,7 @@ fn storage_gauges<S: FlushSink>(
         "Watchers terminated because their own queue filled.",
         MetricType::Counter,
     )?;
-    for (def, _, _, counters) in &rows {
+    for (def, _, _, counters) in rows {
         w.write_counter_sample(
             terminated,
             &[("group", def.group), ("resource", def.resource)],
@@ -388,7 +485,7 @@ fn storage_gauges<S: FlushSink>(
         "Counter of watch cache initializations broken by resource type.",
         MetricType::Counter,
     )?;
-    for (def, _, _, _) in &rows {
+    for (def, _, _, _) in rows {
         w.write_counter_sample(
             initializations,
             &[("group", def.group), ("resource", def.resource)],
@@ -581,6 +678,7 @@ mod tests {
             || Arc::clone(&snap),
             None,
             None,
+            ScrapeStoreContext::default(),
             "GET",
             "get",
             "text/plain",
@@ -599,6 +697,7 @@ mod tests {
             || Arc::clone(&snap),
             None,
             None,
+            ScrapeStoreContext::default(),
             "GET",
             "get",
             "text/plain",
@@ -624,6 +723,7 @@ mod tests {
                     !l.starts_with("process_cpu_seconds_total ")
                         && !l.starts_with("process_resident_memory_bytes ")
                         && !l.starts_with("apiserver_watch_cache_initializations_total{")
+                        && !l.starts_with("rustkube_memory_bytes{subsystem=\"apiserver\"} ")
                 })
                 .map(str::to_owned)
                 .collect()
@@ -637,6 +737,7 @@ mod tests {
             || Arc::clone(&snap),
             None,
             None,
+            ScrapeStoreContext::default(),
             "GET",
             "get",
             "text/plain",
@@ -657,6 +758,7 @@ mod tests {
             || Arc::clone(&snap),
             None,
             None,
+            ScrapeStoreContext::default(),
             "DELETE",
             "delete",
             "text/plain",
@@ -675,8 +777,15 @@ mod tests {
         install_watch_metrics();
         let snap = rk_mvcc_cacher::MvccCacher::new().snapshot();
         let scrape = |accept: &str| {
-            let resp =
-                metrics_rest_response(|| Arc::clone(&snap), None, None, "GET", "get", accept);
+            let resp = metrics_rest_response(
+                || Arc::clone(&snap),
+                None,
+                None,
+                &ScrapeStoreContext::default(),
+                "GET",
+                "get",
+                accept,
+            );
             assert_eq!(resp.code, 200);
             String::from_utf8(resp.body).unwrap()
         };
@@ -777,6 +886,7 @@ mod tests {
             || Arc::clone(&snap),
             None,
             None,
+            &ScrapeStoreContext::default(),
             "GET",
             "get",
             "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
@@ -812,5 +922,64 @@ mod tests {
         }
         assert_eq!(pos, resp.body.len());
         assert!(found_duration, "missing apiserver_request_duration_seconds");
+    }
+
+    #[test]
+    fn scrape_populates_storage_db_size_and_subsystem_memory_gauges() {
+        let store = rk_mvcc_cacher::MvccCacher::new();
+        store
+            .txn_sync(rk_store_api::TxnRequest::put(
+                "/registry/configmaps/default/sample",
+                "payload-bytes-1234",
+            ))
+            .unwrap();
+        let snap = store.snapshot();
+        let ring_bytes = store.stats().ring_bytes as u64;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("wal")).unwrap();
+        std::fs::create_dir_all(dir.path().join("checkpoints")).unwrap();
+        std::fs::write(dir.path().join("wal/seg-0001.wal"), vec![0u8; 4096]).unwrap();
+        std::fs::write(dir.path().join("checkpoints/ckpt-1.bin"), vec![1u8; 1024]).unwrap();
+
+        let body = String::from_utf8(encode_with_apf_and_storage(
+            Format::PrometheusText004,
+            &snap,
+            None,
+            None,
+            &ScrapeStoreContext {
+                ring_bytes,
+                storage_dir: Some(dir.path().to_path_buf()),
+            },
+        ))
+        .unwrap();
+
+        assert!(
+            body.lines()
+                .any(|l| l == "apiserver_storage_db_total_size_in_bytes 5120"),
+            "missing db total size gauge: {body}"
+        );
+        assert!(
+            body.lines().any(|l| l
+                == r#"apiserver_storage_size_bytes{storage_cluster_id="rustkube-local"} 5120"#),
+            "missing storage size gauge: {body}"
+        );
+        let expected_cacher = 18u64 + ring_bytes;
+        assert!(
+            body.lines().any(|l| {
+                l == format!(r#"rustkube_memory_bytes{{subsystem="cacher"}} {expected_cacher}"#)
+            }),
+            "missing cacher memory gauge: {body}"
+        );
+        #[cfg(target_os = "linux")]
+        if process_sample().is_some() {
+            assert!(
+                body.lines().any(|l| {
+                    l.starts_with(r#"rustkube_memory_bytes{subsystem="apiserver"} "#)
+                        && !l.ends_with(" 0")
+                }),
+                "apiserver memory gauge should be populated from RSS: {body}"
+            );
+        }
     }
 }
