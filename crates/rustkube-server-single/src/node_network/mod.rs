@@ -999,13 +999,19 @@ where
         let own = peers.iter().find(|p| p.name == cfg.node_name);
         let own_cidr = own.map(|p| p.pod_cidr.clone()).unwrap_or_default();
         let own_ip = own.and_then(|p| p.internal_ip);
-        let read = api_servers::fetch_api_servers(client, ctx, cfg, own_ip);
-        if let Some(read) = Box::pin(read).await {
-            api_servers = read;
-        }
-        let unchanged = last
+        let nodes_unchanged = last
             .as_ref()
-            .is_some_and(|(c, p, a)| *c == own_cidr && *p == peers && *a == api_servers);
+            .is_some_and(|(c, p, _)| *c == own_cidr && *p == peers);
+        // Skip fetching `default/kubernetes` Endpoints on routine Node status
+        // heartbeats that did not alter `own_cidr` or `peers`; startup, peer
+        // changes, retries, and the periodic `RESYNC` tick still refresh it.
+        if force || !nodes_unchanged {
+            let read = api_servers::fetch_api_servers(client, ctx, cfg, own_ip);
+            if let Some(read) = Box::pin(read).await {
+                api_servers = read;
+            }
+        }
+        let unchanged = nodes_unchanged && last.as_ref().is_some_and(|(_, _, a)| *a == api_servers);
         // F-209: a voter touches nothing on the host before its lease
         // reconciler published once (withdrawing any VTEP record an earlier
         // process left behind), so no worker keeps steering into a device
@@ -1048,8 +1054,11 @@ where
         force = gated;
         tokio::select! {
             () = shutdown.cancelled() => break Ok(()),
-            ev = sub.recv() => if ev.is_none() {
-                break Err("node watch closed".to_owned());
+            ev = sub.recv() => {
+                if ev.is_none() {
+                    break Err("node watch closed".to_owned());
+                }
+                while sub.try_recv().is_ok() {}
             },
             _ = resync.tick() => force = true,
             () = tokio::time::sleep(RETRY), if retry_quiesce || gated => force = true,

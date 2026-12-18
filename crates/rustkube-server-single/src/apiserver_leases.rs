@@ -167,8 +167,16 @@ const DISAGREE_GRACE: Duration = Duration::from_secs(2 * MASTER_LEASE_RENEW_INTE
 pub(crate) const VTEP_PEERS_PREFIX: &[u8] = b"/registry/masterleases-vtep-peers/";
 /// Storage TTL of one lease record (upstream `DefaultEndpointReconcilerTTL`).
 pub(crate) const MASTER_LEASE_TTL: Duration = Duration::from_secs(15);
-/// Renew + full reconcile period (upstream `DefaultEndpointReconcilerInterval`).
+/// Renew period for this voter's raw master lease (upstream `DefaultEndpointReconcilerInterval`).
 pub(crate) const MASTER_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+/// Periodic drift-repair interval for forcing re-read/re-publish of
+/// `default/kubernetes` `Endpoints` and `EndpointSlice`s even when the observed
+/// lease union matches `self.published`. Startup, lease/VTEP changes, and prior
+/// reconcile errors still publish immediately on the watch/renew path.
+pub(crate) const MASTER_LEASE_FULL_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+const _: () = assert!(
+    MASTER_LEASE_FULL_RECONCILE_INTERVAL.as_secs() >= MASTER_LEASE_RENEW_INTERVAL.as_secs()
+);
 /// Extra local-observation age beyond [`MASTER_LEASE_TTL`] before the
 /// backstop treats an unchanged record as expired (see the module docs).
 const STALE_GRACE: Duration = Duration::from_secs(5);
@@ -1392,6 +1400,7 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
     let mut watch: Option<S::Watch> = None;
     let mut changes = reconciler.advert.as_ref().map(VtepAdvert::subscribe);
     let mut next_tick = tokio::time::Instant::now();
+    let mut next_full_reconcile = next_tick + MASTER_LEASE_FULL_RECONCILE_INTERVAL;
     let mut renewed = false;
     // The VTEP record the last renewal attempt carried (a failed attempt is
     // retried by the next tick, never in a busy loop).
@@ -1400,13 +1409,15 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
     // write is retried by the next tick).
     let mut renewed_peers: Option<Option<Vec<Ipv4Addr>>> = None;
     loop {
-        let force = tokio::time::Instant::now() >= next_tick;
+        let now_inst = tokio::time::Instant::now();
+        let tick_due = now_inst >= next_tick;
+        let force_reconcile = now_inst >= next_full_reconcile;
         let want = reconciler.wanted_vtep();
         let want_peers = reconciler.wanted_peers();
-        if force {
-            next_tick = tokio::time::Instant::now() + MASTER_LEASE_RENEW_INTERVAL;
+        if tick_due {
+            next_tick = now_inst + MASTER_LEASE_RENEW_INTERVAL;
         }
-        if force || renewed_with != Some(want) || renewed_peers.as_ref() != Some(&want_peers) {
+        if tick_due || renewed_with != Some(want) || renewed_peers.as_ref() != Some(&want_peers) {
             let res = tokio::select! {
                 () = shutdown.cancelled() => break,
                 r = reconciler.renew_logged() => r,
@@ -1417,7 +1428,7 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
         }
         // (Re-)subscribe only on a tick: a watch that keeps failing at once
         // never turns this into a busy loop.
-        if force && watch.is_none() {
+        if tick_due && watch.is_none() {
             let rev = tokio::select! {
                 () = shutdown.cancelled() => break,
                 r = reconciler.store.read_index() => r,
@@ -1431,7 +1442,7 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
         if renewed {
             let res = tokio::select! {
                 () = shutdown.cancelled() => break,
-                r = reconciler.reconcile_once(Instant::now(), force) => r,
+                r = reconciler.reconcile_once(Instant::now(), force_reconcile) => r,
             };
             if let Err(e) = res {
                 crate::log::warn(
@@ -1439,6 +1450,9 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
                     "reconcile_failed",
                     format!("error={}", crate::log::quote_value(&e.to_string())),
                 );
+            } else if force_reconcile {
+                next_full_reconcile =
+                    tokio::time::Instant::now() + MASTER_LEASE_FULL_RECONCILE_INTERVAL;
             }
         }
         tokio::select! {
@@ -3068,6 +3082,56 @@ mod tests {
             first,
             "a failed refresh must be retried on the next pass"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_once_unforced_skips_republish_when_unchanged() {
+        let (store, client, _clock) = cluster().await;
+        let mut v = voter(&store, &client, 11);
+        let t0 = Instant::now();
+        v.renew().await.unwrap();
+        v.reconcile_once(t0, false).await.unwrap();
+        assert_eq!(ips_of(&client).await, ips(&[11]));
+
+        // Simulate out-of-band deletion of `Endpoints/default/kubernetes`.
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        client
+            .delete_typed::<Kube<rk_api_core::Endpoints>>(
+                &ctx,
+                ns.clone(),
+                "kubernetes",
+                &rk_client_api::DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // Unforced reconcile on an unchanged lease set skips publish (no GET/PUT/LIST).
+        v.renew().await.unwrap();
+        v.reconcile_once(t0 + MASTER_LEASE_RENEW_INTERVAL, false)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .get_typed::<Kube<rk_api_core::Endpoints>>(
+                    &ctx,
+                    ns,
+                    "kubernetes",
+                    &rk_client_api::GetOptions::default(),
+                )
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+
+        // Forced periodic drift-repair reconcile heals it (keeping the lease
+        // within its TTL via a fresh renewal before advancing to `t0 + 60s`).
+        v.renew().await.unwrap();
+        v.reconcile_once(t0 + MASTER_LEASE_FULL_RECONCILE_INTERVAL, true)
+            .await
+            .unwrap();
+        assert_eq!(ips_of(&client).await, ips(&[11]));
+        assert!(MASTER_LEASE_FULL_RECONCILE_INTERVAL > MASTER_LEASE_RENEW_INTERVAL);
     }
 
     /// F-252: the standalone per-port slice clean-up retry.

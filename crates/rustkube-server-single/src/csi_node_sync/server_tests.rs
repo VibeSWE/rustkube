@@ -262,6 +262,8 @@ struct Faults {
     watch_stall: AtomicBool,
     /// `Node` watch opens that reached the wrapper.
     watch_opens: AtomicUsize,
+    /// `WatchOptions` recorded on each `watch_typed` call (for `Node` watches).
+    watch_opts_log: Mutex<Vec<WatchOptions>>,
     /// A competing writer changes the `Node` right before every
     /// `nodes/status` patch (each one a genuine `409`).
     compete: AtomicBool,
@@ -777,6 +779,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
         opts: &WatchOptions,
     ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
         self.faults.watch_opens.fetch_add(1, Ordering::SeqCst);
+        self.faults
+            .watch_opts_log
+            .lock()
+            .unwrap()
+            .push(opts.clone());
         async move {
             if self.faults.watch_stall.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
@@ -3455,5 +3462,57 @@ async fn r9_2_b_label_contention_under_a_stalled_watch() {
     .await;
     stop_clocked(looping, held).await;
 
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_node_enables_bookmarks_and_resumes_resource_version() {
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, faults, _registry, sync) = Box::pin(converged_with_y(dir.path())).await;
+    // Short resync (150ms) -> idle = 150ms * 12 = 1.8s so the watch reconnects
+    // naturally after receiving its initial `Added` event.
+    let sync = sync.with_timing(
+        Duration::from_secs(2),
+        Duration::from_millis(150),
+        Duration::from_secs(10),
+    );
+    let run = tokio::spawn(sync.clone().run());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let node_opts = loop {
+        let recorded: Vec<WatchOptions> = faults
+            .watch_opts_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|o| o.field_selector.contains("metadata.name="))
+            .cloned()
+            .collect();
+        if recorded.len() >= 2 {
+            break recorded;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected at least 2 Node watch opens, got {recorded:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    run.abort();
+    assert!(
+        node_opts[0].allow_watch_bookmarks,
+        "initial watch must request bookmarks: {:?}",
+        node_opts[0]
+    );
+    assert!(
+        node_opts[1].allow_watch_bookmarks,
+        "reconnected watch must request bookmarks: {:?}",
+        node_opts[1]
+    );
+    assert!(
+        !node_opts[1].resource_version.is_empty(),
+        "reconnected watch must resume from observed resourceVersion: {:?}",
+        node_opts[1]
+    );
+    // Keep remote alive until shutdown.
+    let _ = remote;
     handle.shutdown().await.unwrap();
 }
