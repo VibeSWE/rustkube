@@ -11,6 +11,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -100,6 +101,16 @@ class TestSafetyGuards(unittest.TestCase):
                     allow_without_k3s=False,
                     env={"DISPOSABLE_K3S_VM": "1"},
                 )
+            k3s_dir = Path(tmp) / "k3s-dir"
+            k3s_dir.mkdir(mode=0o755)
+            with self.assertRaises(h.RehearsalError) as ctx:
+                h.validate_k3s_mode(
+                    k3s_bin=str(k3s_dir),
+                    require_k3s=True,
+                    allow_without_k3s=False,
+                    env={"DISPOSABLE_K3S_VM": "1"},
+                )
+            self.assertIn("directory", str(ctx.exception))
 
 
 class TestSyntheticFixture(unittest.TestCase):
@@ -369,6 +380,62 @@ class TestWritePrivateAndParsing(unittest.TestCase):
         self.assertEqual(h.parse_resource_version({"metadata": {"resourceVersion": "42"}}), 42)
         self.assertIsNone(h.parse_resource_version({"metadata": {"resourceVersion": "abc"}}))
         self.assertIsNone(h.parse_resource_version({}))
+
+    def test_run_sh_refusal_replaces_provisional_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rk-dr-cli-") as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            for name in ("rustkube", "rustkube-server-single"):
+                p = bin_dir / name
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                p.chmod(0o755)
+            k3s_dir = root / "k3s"
+            k3s_dir.mkdir(mode=0o755)
+            report_path = root / "report.json"
+            env = h.clean_subprocess_env(os.environ, extra={"DISPOSABLE_K3S_VM": "1"})
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(HERE / "run.sh"),
+                    "--bin-dir",
+                    str(bin_dir),
+                    "--k3s-bin",
+                    str(k3s_dir),
+                    "--require-k3s",
+                    "--report-out",
+                    str(report_path),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(res.returncode, h.EXIT_USAGE, res.stderr)
+            self.assertTrue(report_path.is_file())
+            self.assertEqual(stat.S_IMODE(report_path.stat().st_mode), 0o600)
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep["outcome"], "fail")
+            self.assertEqual(rep["k3s_rollback_mode"], "refused")
+            self.assertFalse(rep["counts_for_full_proof"])
+            self.assertIn("directory", rep.get("error", ""))
+
+
+class TestWorkflowContract(unittest.TestCase):
+    def test_ha_dr_workflow_fetches_k3s_into_dir_and_reclaims_report(self) -> None:
+        wf = (HERE.parents[1] / ".github" / "workflows" / "ha-dr-rehearsal.yml").read_text(encoding="utf-8")
+        # venue.py k3s-fetch takes a destination directory and writes <dest>/k3s.
+        self.assertIn('--dest "$RUNNER_TEMP/k3s"', wf)
+        self.assertNotIn('--dest "$RUNNER_TEMP/k3s/k3s"', wf)
+        self.assertIn('test -f "$RUNNER_TEMP/k3s/k3s" && test -x "$RUNNER_TEMP/k3s/k3s"', wf)
+        self.assertIn('--k3s-bin "$RUNNER_TEMP/k3s/k3s"', wf)
+        # GitHub Actions runs steps with `bash -e`; run.sh exit codes must be captured
+        # and report ownership reclaimed both on exit and in `Summarize report`.
+        self.assertIn("trap fix_report_owner EXIT", wf)
+        self.assertEqual(wf.count('--report-out "$R" || rc=$?'), 2)
+        self.assertIn('if [ -r "$R" ] && [ -s "$R" ]; then', wf)
+        self.assertEqual(wf.count('sudo -n chown "$(id -u):$(id -g)" "$R"'), 2)
 
 
 if __name__ == "__main__":

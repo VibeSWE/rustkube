@@ -102,21 +102,29 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/k3s"
+          # venue.py k3s-fetch takes a destination directory and writes <dest>/k3s.
           python3 -B tools/bench-vs-k3s-baseline/venue/venue.py k3s-fetch \
             --version "$K3S_VERSION" \
-            --dest "$RUNNER_TEMP/k3s/k3s" \
+            --dest "$RUNNER_TEMP/k3s" \
             --out "$RUNNER_TEMP/k3s/verify.json"
-          chmod 0755 "$RUNNER_TEMP/k3s/k3s"
+          test -f "$RUNNER_TEMP/k3s/k3s" && test -x "$RUNNER_TEMP/k3s/k3s"
 
       - name: Run HA DR rehearsal
         env:
           WITH_K3S: ${{ inputs.with_k3s != false && '1' || '0' }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           B="$RUNNER_TEMP/rk/bin"
           R="$RUNNER_TEMP/report.json"
           W="$RUNNER_TEMP/dr-work"
+          fix_report_owner() {
+            if [ -f "$R" ] && [ ! -L "$R" ] && [ ! -r "$R" ]; then
+              sudo -n chown "$(id -u):$(id -g)" "$R" 2>/dev/null || true
+            fi
+          }
+          trap fix_report_owner EXIT
           mkdir -p "$W" && chmod 0700 "$W"
+          rc=0
           if [[ "$WITH_K3S" == "1" ]]; then
             sudo -n env DISPOSABLE_K3S_VM=1 \
               tools/ha-dr-rehearsal/run.sh \
@@ -124,26 +132,28 @@ jobs:
               --k3s-bin "$RUNNER_TEMP/k3s/k3s" \
               --require-k3s \
               --work-dir "$W" \
-              --report-out "$R"
+              --report-out "$R" || rc=$?
           else
             tools/ha-dr-rehearsal/run.sh \
               --bin-dir "$B" \
               --allow-without-k3s \
               --work-dir "$W" \
-              --report-out "$R"
+              --report-out "$R" || rc=$?
           fi
-          rc=$?
-          sudo -n chown "$(id -u):$(id -g)" "$R" 2>/dev/null || true
+          fix_report_owner
           echo "ha-dr-rehearsal exit $rc"
-          exit $rc
+          exit "$rc"
 
       - name: Summarize report
         if: always()
         run: |
           set -u
           R="$RUNNER_TEMP/report.json"
+          if [ -f "$R" ] && [ ! -L "$R" ] && [ ! -r "$R" ]; then
+            sudo -n chown "$(id -u):$(id -g)" "$R" 2>/dev/null || true
+          fi
           { echo "### HA DR rehearsal"
-            if [ -s "$R" ]; then
+            if [ -r "$R" ] && [ -s "$R" ]; then
               python3 -I - "$R" <<'PY'
           import json, sys
           r = json.load(open(sys.argv[1]))
@@ -155,6 +165,8 @@ jobs:
               if k in ev:
                   print(f"- {k}: `{ev[k]}`")
           PY
+            elif [ -e "$R" ]; then
+              echo "- report exists at \`$R\` but is not readable (check permissions)"
             else
               echo "- no report written (see the job log)"
             fi
