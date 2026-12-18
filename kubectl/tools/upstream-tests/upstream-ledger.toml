@@ -476,7 +476,7 @@ suite = "kuberc"
 
 [[tests]]
 id = "upstream-cmd/node-management/run_cluster_management_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "node-management"
 

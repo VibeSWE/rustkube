@@ -9,8 +9,8 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, doc_annotation, doc_labels, doc_to_json_bytes, qualified_singular_name,
-    singular_name, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, doc_annotation, doc_labels, doc_to_json_bytes,
+    qualified_singular_name, set_annotation, singular_name, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -31,6 +31,10 @@ pub struct MetaArgs {
     pub dry_run: DryRunMode,
     /// Output format override (`-o`/`--output`).
     pub output: Option<String>,
+    /// Record the current command in the `kubernetes.io/change-cause` annotation (`--record`).
+    pub record: bool,
+    /// Full command string recorded when `record` is `true`.
+    pub record_command: Option<String>,
 }
 
 /// Alias for [`MetaArgs`] used by `label`.
@@ -119,7 +123,16 @@ async fn run_meta_op(
     }
     let resource = ctx.resolve_resource(&args.resource).await?;
     let updates = parse_updates(&args.updates)?;
-    let patch_doc = build_patch_doc(map_field, &updates)?;
+    let mut patch_doc = build_patch_doc(map_field, &updates)?;
+    if args.record {
+        if let Some(command) = args
+            .record_command
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            patch_doc = set_annotation(&patch_doc, CHANGE_CAUSE_ANNOTATION, command)?;
+        }
+    }
     let body = doc_to_json_bytes(&patch_doc)?;
     let namespace = if resource.is_namespaced() {
         Some(ctx.effective_namespace(args.namespace.as_deref()))

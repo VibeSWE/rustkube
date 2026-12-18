@@ -635,6 +635,7 @@ impl KubeClient {
         }
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         push_extra(&mut pairs, &opts.extra_query);
+        pairs.sort_by(|left, right| left.0.cmp(right.0));
         let path_and_query = url::join_path_query(&path, &url::encode_query(&pairs));
         let accept = self.select_accept(opts.accept.as_deref(), opts.as_table);
         let spec = RequestSpec {
@@ -707,6 +708,7 @@ impl KubeClient {
             pairs.push(("pretty", "true".to_owned()));
         }
         push_extra(&mut pairs, &opts.extra_query);
+        pairs.sort_by(|left, right| left.0.cmp(right.0));
         let path_and_query = url::join_path_query(&path, &url::encode_query(&pairs));
         RequestSpec {
             method: Method::GET,

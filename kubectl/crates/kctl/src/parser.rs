@@ -781,6 +781,11 @@ fn attach_record_command(kind: &mut InvocationKind, bin: &str, raw_args: &[&str]
         InvocationKind::Patch { args, .. } if args.record => &mut args.record_command,
         InvocationKind::Create { args, .. } if args.record => &mut args.record_command,
         InvocationKind::Replace { args, .. } if args.record => &mut args.record_command,
+        InvocationKind::Label { args, .. } | InvocationKind::Annotate { args, .. }
+            if args.record =>
+        {
+            &mut args.record_command
+        }
         _ => return,
     };
     *slot = Some(format_record_command(bin, raw_args));
@@ -2040,6 +2045,10 @@ fn parse_meta(
             apply_template_flag(&mut args.output, value);
             continue;
         }
+        if let Some(inline) = match_long(arg, "--record") {
+            args.record = take_bool(&mut idx, inline, "--record")?;
+            continue;
+        }
         if arg.starts_with('-') {
             let command = if annotate { "annotate" } else { "label" };
             return Err(err_cold(2, format!("unknown flag `{arg}` for `{command}`")));
@@ -3071,11 +3080,12 @@ fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             positionals.into_iter().map(str::to_owned).collect(),
         )
     } else if args.all
-        && positionals.len() == 1
+        && !positionals.is_empty()
         && !positionals.first().is_some_and(|p| p.contains('/'))
     {
         let resource = positionals.first().copied().unwrap_or_default().to_owned();
-        (resource, String::new(), Vec::new())
+        let rest_tokens = positionals.into_iter().skip(1).map(str::to_owned).collect();
+        (resource, String::new(), rest_tokens)
     } else {
         parse_type_name_prefix(&positionals, "set")?
     };

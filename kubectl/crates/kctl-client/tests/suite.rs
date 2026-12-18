@@ -460,7 +460,7 @@ async fn crud_patch_pagination_and_selectors_work() {
     );
     assert_eq!(
         list_requests[1].uri,
-        "/api/v1/namespaces/demo/pods?labelSelector=app%3Dweb%20tier-1&continue=tok2&limit=2"
+        "/api/v1/namespaces/demo/pods?continue=tok2&labelSelector=app%3Dweb%20tier-1&limit=2"
     );
 
     let created = client
