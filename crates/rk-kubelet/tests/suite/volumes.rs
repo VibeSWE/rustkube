@@ -3526,6 +3526,107 @@ async fn volume_source_cache_deduplicates_across_pods_caches_immutable_and_skips
     assert_eq!(api.count(FakeVerb::Get, "volumeattachments"), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn volume_source_cache_refreshes_by_ttl_when_watch_is_forbidden() {
+    use rk_api_meta::Status;
+    use rk_client_api::ClientError;
+    use rk_kubelet::fake::FakeVerb;
+    use rk_kubelet::volumes::VolumeKind;
+
+    let h = Harness::start().await;
+    let mut cm = config_map("mut-cm", &[("mode", "v1")]);
+    h.api.create(&cm).expect("mut-cm");
+    let mut sec = v1::Secret::default();
+    sec.metadata.name = "mut-sec".to_owned();
+    sec.metadata.namespace = NS.to_owned();
+    sec.data = Some(BTreeMap::from([("tok".to_owned(), Some(b"s1".to_vec()))]));
+    h.api.create(&sec).expect("mut-sec");
+
+    // NodeAuthorizer allows `get` only on configmaps/secrets.
+    let forbidden = || {
+        ClientError::from_status(Status::failure(
+            403,
+            "Forbidden",
+            "can only get individual resources of this type",
+        ))
+    };
+    h.api
+        .inject_fault(FakeVerb::Watch, "configmaps", forbidden());
+    h.api.inject_fault(FakeVerb::Watch, "secrets", forbidden());
+
+    let mut p = pod("ttl-pod", vec![container("app")]);
+    p.spec.volumes = vec![
+        v1::Volume {
+            name: "v-cm".to_owned(),
+            volume_source: v1::VolumeSource {
+                config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                    local_object_reference: v1::LocalObjectReference {
+                        name: "mut-cm".to_owned(),
+                    },
+                    ..v1::ConfigMapVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        },
+        v1::Volume {
+            name: "v-sec".to_owned(),
+            volume_source: v1::VolumeSource {
+                secret: Some(Box::new(v1::SecretVolumeSource {
+                    secret_name: "mut-sec".to_owned(),
+                    ..v1::SecretVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        },
+    ];
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid;
+    wait_until("pod running", Duration::from_secs(30), || {
+        h.pod("ttl-pod")
+            .is_some_and(|pod| pod.status.phase == "Running")
+    })
+    .await;
+
+    // Advance across multiple VOLUME_REFRESH cycles and verify WATCH stays at 1 per kind.
+    tokio::time::sleep(Duration::from_secs(185)).await;
+    assert_eq!(h.api.count(FakeVerb::Watch, "configmaps"), 1);
+    assert_eq!(h.api.count(FakeVerb::Watch, "secrets"), 1);
+
+    // Updating both sources still propagates via TTL-bounded GETs with no new WATCHes.
+    cm = h.api.get::<v1::ConfigMap>(NS, "mut-cm").expect("mut-cm");
+    cm.data = Some(BTreeMap::from([("mode".to_owned(), "v2".to_owned())]));
+    h.api.force_update(&cm).expect("update mut-cm");
+    sec = h.api.get::<v1::Secret>(NS, "mut-sec").expect("mut-sec");
+    sec.data = Some(BTreeMap::from([("tok".to_owned(), Some(b"s2".to_vec()))]));
+    h.api.force_update(&sec).expect("update mut-sec");
+
+    wait_until(
+        "pod re-projects v2 and s2 via TTL GET",
+        Duration::from_secs(120),
+        || {
+            h.vols.plans(&uid).is_some_and(|ps| {
+                let has_v2 = ps.iter().any(|pl| match &pl.kind {
+                    VolumeKind::Payload { payload, .. } => {
+                        payload.values().any(|f| f.data == b"v2")
+                    }
+                    _ => false,
+                });
+                let has_s2 = ps.iter().any(|pl| match &pl.kind {
+                    VolumeKind::Payload { payload, .. } => {
+                        payload.values().any(|f| f.data == b"s2")
+                    }
+                    _ => false,
+                });
+                has_v2 && has_s2
+            })
+        },
+    )
+    .await;
+    assert_eq!(h.api.count(FakeVerb::Watch, "configmaps"), 1);
+    assert_eq!(h.api.count(FakeVerb::Watch, "secrets"), 1);
+    h.kubelet.shutdown().await;
+}
+
 /// `local.csi`-style driver without attach (no `VolumeAttachment` wait).
 fn no_attach_driver(h: &Harness, driver: &str) {
     use rk_api_storage::{CSIDriver, CSIDriverSpec};

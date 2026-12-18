@@ -2239,6 +2239,23 @@ enum CacheEntry {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum WatchCapability {
+    /// No `WATCH` has completed yet for this [`SourceKind`].
+    #[default]
+    Unknown,
+    /// A single probe `WATCH` with generation `u64` is opening. Concurrent
+    /// fetches of the same kind stay TTL-cached until it resolves so a
+    /// `NodeAuthorizer` `get`-only cluster never sees a burst of `403` watches.
+    Probing(u64),
+    /// The API server accepted a `WATCH` for this [`SourceKind`].
+    Allowed,
+    /// The API server rejected a `WATCH` with `403 Forbidden` (matching
+    /// `NodeAuthorizer`'s `get`-only contract for `configmaps` and `secrets`).
+    /// Future refreshes stay on deduplicated TTL-bounded `GET`s.
+    Forbidden,
+}
+
 #[derive(Debug)]
 struct InFlightSlot {
     done: tokio::sync::watch::Sender<Option<Option<CachedPayload>>>,
@@ -2251,6 +2268,10 @@ struct CacheState {
     /// Active background watch per key, paired with its monotonic watch generation
     /// so an aborted/evicted watch can never resurrect an entry or remove a newer watch.
     watches: HashMap<SourceKey, (u64, tokio::task::JoinHandle<()>)>,
+    /// Per-kind `WATCH` capability learned from the API server (independent for
+    /// `ConfigMap` and `Secret`).
+    configmap_watch: WatchCapability,
+    secret_watch: WatchCapability,
     /// Per-pod set of referenced `SourceKey`s (keyed by pod UID).
     pod_refs: HashMap<String, HashSet<SourceKey>>,
     /// Reference counts across active pods (`SourceKey -> live pod count`).
@@ -2265,6 +2286,20 @@ struct CacheState {
 }
 
 impl CacheState {
+    fn watch_capability(&self, kind: SourceKind) -> WatchCapability {
+        match kind {
+            SourceKind::ConfigMap => self.configmap_watch,
+            SourceKind::Secret => self.secret_watch,
+        }
+    }
+
+    fn watch_capability_mut(&mut self, kind: SourceKind) -> &mut WatchCapability {
+        match kind {
+            SourceKind::ConfigMap => &mut self.configmap_watch,
+            SourceKind::Secret => &mut self.secret_watch,
+        }
+    }
+
     fn bump_rev(&mut self) -> u64 {
         self.next_rev = self.next_rev.saturating_add(1);
         self.next_rev
@@ -2308,6 +2343,36 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Constructed synchronously when transitioning a [`SourceKind`] into
+/// [`WatchCapability::Probing`] and moved into [`run_source_watch`] so even an
+/// abort before the task is first polled resets `Probing(watch_gen)` to
+/// [`WatchCapability::Unknown`].
+struct WatchProbeGuard {
+    inner: Arc<Mutex<CacheState>>,
+    kind: SourceKind,
+    watch_gen: u64,
+}
+
+impl WatchProbeGuard {
+    fn allow(self) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let cap = st.watch_capability_mut(self.kind);
+        if *cap == WatchCapability::Probing(self.watch_gen) {
+            *cap = WatchCapability::Allowed;
+        }
+    }
+}
+
+impl Drop for WatchProbeGuard {
+    fn drop(&mut self) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let cap = st.watch_capability_mut(self.kind);
+        if *cap == WatchCapability::Probing(self.watch_gen) {
+            *cap = WatchCapability::Unknown;
+        }
+    }
+}
+
 /// Node-scoped shared cache for `ConfigMap` and `Secret` objects referenced by
 /// pods on the same node.
 ///
@@ -2315,9 +2380,12 @@ impl Drop for InFlightGuard {
 ///   subsequent API `GET`s across all pods and all periodic volume refreshes).
 /// * Deduplicates concurrent fetches across pods via singleflight coalescing.
 /// * Caches mutable objects for `ttl` (default [`crate::config::defaults::VOLUME_REFRESH`])
-///   and, when a shutdown signal is attached via [`Self::with_shutdown`], opens a
-///   single scoped `fieldSelector=metadata.name=<name>` watch per mutable object
-///   to push updates/deletions without periodic polling `GET`s.
+///   and, when a shutdown signal is attached via [`Self::with_shutdown`], probes a
+///   single scoped `fieldSelector=metadata.name=<name>` watch per kind
+///   (`ConfigMap` / `Secret`) to push updates/deletions without periodic polling
+///   `GET`s. If the server rejects `WATCH` with `403 Forbidden` (the default
+///   `NodeAuthorizer` `get`-only contract), that kind permanently falls back to
+///   deduplicated TTL-bounded `GET`s without repeating failed watches.
 #[derive(Clone, Debug)]
 pub struct VolumeSourceCache {
     inner: Arc<Mutex<CacheState>>,
@@ -2674,6 +2742,12 @@ impl VolumeSourceCache {
             };
             let slot = {
                 let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if result.is_none()
+                    && !st.watches.contains_key(&key)
+                    && st.entries.remove(&key).is_some()
+                {
+                    st.watch_update_seq = st.watch_update_seq.saturating_add(1);
+                }
                 st.in_flight.remove(&key)
             };
             drop(guard);
@@ -2711,7 +2785,9 @@ impl VolumeSourceCache {
             {
                 st.watch_update_seq = st.watch_update_seq.saturating_add(1);
             }
-            if let Some((_, h)) = st.watches.remove(key) {
+            let old_watch = st.watches.remove(key);
+            drop(st);
+            if let Some((_, h)) = old_watch {
                 h.abort();
             }
             return;
@@ -2738,7 +2814,20 @@ impl VolumeSourceCache {
         if already_watched || *stop.borrow() {
             return;
         }
-        let watch_gen = st.bump_watch_gen();
+        let (watch_gen, probe_guard) = match st.watch_capability(key.kind) {
+            WatchCapability::Allowed => (st.bump_watch_gen(), None),
+            WatchCapability::Unknown => {
+                let watch_gen = st.bump_watch_gen();
+                *st.watch_capability_mut(key.kind) = WatchCapability::Probing(watch_gen);
+                let probe = WatchProbeGuard {
+                    inner: Arc::clone(&self.inner),
+                    kind: key.kind,
+                    watch_gen,
+                };
+                (watch_gen, Some(probe))
+            }
+            WatchCapability::Probing(_) | WatchCapability::Forbidden => return,
+        };
         let handle = tokio::spawn(run_source_watch(
             Arc::clone(&self.inner),
             Arc::clone(client),
@@ -2746,6 +2835,7 @@ impl VolumeSourceCache {
             key.clone(),
             rv,
             watch_gen,
+            probe_guard,
             stop,
         ));
         st.watches.insert(key.clone(), (watch_gen, handle));
@@ -2790,6 +2880,59 @@ async fn fetch_single_source<C: RkClient>(
     }
 }
 
+async fn drive_source_watch<T, S, F>(
+    inner: &Mutex<CacheState>,
+    key: &SourceKey,
+    watch_gen: u64,
+    probe_guard: Option<WatchProbeGuard>,
+    opened: std::result::Result<S, rk_client_api::ClientError>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    into_payload: F,
+) where
+    S: WatchStream<Item = T> + Unpin,
+    F: Fn(T) -> (CachedPayload, bool),
+{
+    let mut stream = match opened {
+        Ok(stream) => stream,
+        Err(e) if e.is_forbidden() => {
+            mark_watch_forbidden(inner, key.kind);
+            return;
+        }
+        Err(_) => return,
+    };
+    if let Some(probe) = probe_guard {
+        probe.allow();
+    }
+    if !mark_watched(inner, key, watch_gen, true) {
+        return;
+    }
+    loop {
+        let ev = tokio::select! {
+            ev = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_event(cx)) => ev,
+            _ = stop.changed() => break,
+        };
+        match ev {
+            Some(Ok(ClientWatchEvent::Added(obj) | ClientWatchEvent::Modified(obj))) => {
+                let (data, imm) = into_payload(obj);
+                if apply_watch_update(inner, key, watch_gen, data, imm) {
+                    break;
+                }
+            }
+            Some(Ok(ClientWatchEvent::Deleted(_))) => {
+                apply_watch_delete(inner, key, watch_gen);
+                break;
+            }
+            Some(Ok(ClientWatchEvent::Bookmark { .. })) => {}
+            Some(Err(e)) if e.is_forbidden() => {
+                mark_watch_forbidden(inner, key.kind);
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_source_watch<C: RkClient + 'static>(
     inner: Arc<Mutex<CacheState>>,
     client: Arc<C>,
@@ -2797,6 +2940,7 @@ async fn run_source_watch<C: RkClient + 'static>(
     key: SourceKey,
     rv: String,
     watch_gen: u64,
+    probe_guard: Option<WatchProbeGuard>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let opts = WatchOptions {
@@ -2807,60 +2951,36 @@ async fn run_source_watch<C: RkClient + 'static>(
     let scope = NamespaceScope::namespaced(key.namespace.as_str());
     match key.kind {
         SourceKind::ConfigMap => {
-            if let Ok(mut stream) = client.watch_typed::<ConfigMapObj>(&ctx, scope, &opts).await {
-                if !mark_watched(&inner, &key, watch_gen, true) {
-                    return;
-                }
-                loop {
-                    let ev = tokio::select! {
-                        ev = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_event(cx)) => ev,
-                        _ = stop.changed() => break,
-                    };
-                    match ev {
-                        Some(Ok(ClientWatchEvent::Added(cm) | ClientWatchEvent::Modified(cm))) => {
-                            let imm = cm.0.immutable == Some(true);
-                            let data = CachedPayload::ConfigMap(config_map_data(cm.0));
-                            if apply_watch_update(&inner, &key, watch_gen, data, imm) {
-                                break;
-                            }
-                        }
-                        Some(Ok(ClientWatchEvent::Deleted(_))) => {
-                            apply_watch_delete(&inner, &key, watch_gen);
-                            break;
-                        }
-                        Some(Ok(ClientWatchEvent::Bookmark { .. })) => {}
-                        _ => break,
-                    }
-                }
-            }
+            let opened = client.watch_typed::<ConfigMapObj>(&ctx, scope, &opts).await;
+            drive_source_watch(
+                &inner,
+                &key,
+                watch_gen,
+                probe_guard,
+                opened,
+                &mut stop,
+                |cm| {
+                    let imm = cm.0.immutable == Some(true);
+                    (CachedPayload::ConfigMap(config_map_data(cm.0)), imm)
+                },
+            )
+            .await;
         }
         SourceKind::Secret => {
-            if let Ok(mut stream) = client.watch_typed::<SecretObj>(&ctx, scope, &opts).await {
-                if !mark_watched(&inner, &key, watch_gen, true) {
-                    return;
-                }
-                loop {
-                    let ev = tokio::select! {
-                        ev = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_event(cx)) => ev,
-                        _ = stop.changed() => break,
-                    };
-                    match ev {
-                        Some(Ok(ClientWatchEvent::Added(s) | ClientWatchEvent::Modified(s))) => {
-                            let imm = s.0.immutable == Some(true);
-                            let data = CachedPayload::Secret(secret_data(s.0));
-                            if apply_watch_update(&inner, &key, watch_gen, data, imm) {
-                                break;
-                            }
-                        }
-                        Some(Ok(ClientWatchEvent::Deleted(_))) => {
-                            apply_watch_delete(&inner, &key, watch_gen);
-                            break;
-                        }
-                        Some(Ok(ClientWatchEvent::Bookmark { .. })) => {}
-                        _ => break,
-                    }
-                }
-            }
+            let opened = client.watch_typed::<SecretObj>(&ctx, scope, &opts).await;
+            drive_source_watch(
+                &inner,
+                &key,
+                watch_gen,
+                probe_guard,
+                opened,
+                &mut stop,
+                |s| {
+                    let imm = s.0.immutable == Some(true);
+                    (CachedPayload::Secret(secret_data(s.0)), imm)
+                },
+            )
+            .await;
         }
     }
     let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2870,6 +2990,11 @@ async fn run_source_watch<C: RkClient + 'static>(
         }
         st.watches.remove(&key);
     }
+}
+
+fn mark_watch_forbidden(inner: &Mutex<CacheState>, kind: SourceKind) {
+    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    *st.watch_capability_mut(kind) = WatchCapability::Forbidden;
 }
 
 fn mark_watched(inner: &Mutex<CacheState>, key: &SourceKey, watch_gen: u64, flag: bool) -> bool {
@@ -8382,107 +8507,6 @@ mod shutdown_release_tests {
         assert!(out.status.success(), "{stdout}\n{stderr}");
         assert!(stdout.contains("1 passed"), "child ran the test: {stdout}");
     }
-
-    #[tokio::test]
-    async fn volume_source_cache_refcounts_evicts_and_tracks_revisions() {
-        use crate::clock::{SharedClock, SystemClock};
-        use crate::fake::FakeApiServer;
-        use rk_client_api::Identity;
-
-        let clock: SharedClock = Arc::new(SystemClock);
-        let server = FakeApiServer::new(clock);
-        let api = Arc::new(server.clone());
-        let ctx = RequestContext::new(Identity::node("n1").expect("id"));
-        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let cache = VolumeSourceCache::with_ttl(Duration::from_secs(60)).with_shutdown(stop_rx);
-
-        let mut cm = v1::ConfigMap::default();
-        cm.metadata.namespace = "default".to_owned();
-        cm.metadata.name = "shared-cfg".to_owned();
-        cm.data = Some(BTreeMap::from([("k".to_owned(), "v1".to_owned())]));
-        server.create(&cm).expect("create cm");
-
-        let mk_pod = |uid: &str| {
-            let mut p = v1::Pod::default();
-            p.metadata.namespace = "default".to_owned();
-            p.metadata.name = format!("pod-{uid}");
-            p.metadata.uid = uid.to_owned();
-            p.spec.volumes.push(v1::Volume {
-                name: "cfg".to_owned(),
-                volume_source: v1::VolumeSource {
-                    config_map: Some(Box::new(v1::ConfigMapVolumeSource {
-                        local_object_reference: v1::LocalObjectReference {
-                            name: "shared-cfg".to_owned(),
-                        },
-                        ..v1::ConfigMapVolumeSource::default()
-                    })),
-                    ..v1::VolumeSource::default()
-                },
-            });
-            p
-        };
-
-        let p1 = mk_pod("u1");
-        let p2 = mk_pod("u2");
-
-        let _ = Box::pin(fetch_volume_sources_cached(
-            &api,
-            &ctx,
-            &p1,
-            None,
-            SystemTime::now(),
-            false,
-            &cache,
-        ))
-        .await
-        .expect("fetch p1");
-        let _ = Box::pin(fetch_volume_sources_cached(
-            &api,
-            &ctx,
-            &p2,
-            None,
-            SystemTime::now(),
-            false,
-            &cache,
-        ))
-        .await
-        .expect("fetch p2");
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.watch_count(), 1);
-
-        let rev1 = cache.volume_source_revisions(&p1).expect("rev1");
-        assert_eq!(rev1.len(), 1);
-
-        // Updating the ConfigMap pushes through the watch and advances the revision.
-        let mut cm2 = server
-            .get::<v1::ConfigMap>("default", "shared-cfg")
-            .expect("get cm");
-        cm2.data = Some(BTreeMap::from([("k".to_owned(), "v2".to_owned())]));
-        server.force_update(&cm2).expect("update cm");
-        for _ in 0..32 {
-            if cache.volume_source_revisions(&p1) != Some(rev1.clone()) {
-                break;
-            }
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let rev2 = cache.volume_source_revisions(&p1).expect("rev2");
-        assert_ne!(rev1, rev2, "watch update must bump revision");
-
-        // Releasing pod 1 keeps the entry and watch alive for pod 2.
-        cache.release_pod("u1");
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.watch_count(), 1);
-
-        // Releasing pod 2 (last referencing pod) evicts payload and aborts watch.
-        cache.release_pod("u2");
-        assert_eq!(cache.len(), 0, "payload evicted when refcount reaches 0");
-        assert_eq!(
-            cache.watch_count(),
-            0,
-            "watch aborted when refcount reaches 0"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -8566,3 +8590,7 @@ mod legacy_kubelet_path_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "volumes_cache_tests.rs"]
+mod cache_tests;
