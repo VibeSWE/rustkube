@@ -649,7 +649,7 @@ mod tests {
             ..SnapshotInventory::default()
         };
         let mut backups = BTreeMap::new();
-        backups.insert("pv-1".to_owned(), b1.clone());
+        backups.insert("pv-1".to_owned(), b1);
 
         let base = BackupInput {
             source: None,

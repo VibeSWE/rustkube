@@ -788,6 +788,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn agent_units_keep_the_token_off_argv_and_parse_real_flags() {
         let mode = Mode::Agent {
             join: "https://192.0.2.5:6443".to_owned(),
