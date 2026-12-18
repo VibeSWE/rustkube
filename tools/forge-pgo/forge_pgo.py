@@ -58,9 +58,18 @@ PROFILE_PACKAGES = {
 DEFAULT_MALLOC_CONF = 'dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2'
 # Crates whose concurrent Cargo-pipelined lib compiles drive the gen-pass RAM
 # spike (~4.05 + ~1.33 GiB). Cargo 1.100 ignores build.pipelining=false, and
-# Forge's scheduler uses static 256 MiB estimates on a cold FORGE_HOME, so
-# serialize these via flock when available.
-HEAVY_LIB_CRATES = ('rustkube', 'rustkube_server_controllers', 'rustkube_server_single')
+# Forge's scheduler uses static 256 MiB estimates on a cold FORGE_HOME, so guard
+# them with a 2-tier shared/exclusive flock when available:
+# - EXCLUSIVE_CRATES (plus `rustkube` bin) take `flock -x` so no pipelined
+#   Tier-2 tail overlaps with `rustkube_server_single` or `rustkube(bin)`.
+# - SHARED_HEAVY_CRATES (when `binary == no`) take `flock -s` so Tier-2 and
+#   `controllers`+`rustkube(lib)` stay parallel up to `FORGE_MAX_MEMORY`.
+EXCLUSIVE_CRATES = ('rustkube_server_single',)
+SHARED_HEAVY_CRATES = (
+    'rk_apiserver', 'rk_kubelet', 'rk_controller_manager', 'rk_scheduler',
+    'rustkube_server_controllers', 'rustkube',
+)
+HEAVY_LIB_CRATES = EXCLUSIVE_CRATES + SHARED_HEAVY_CRATES
 # Settings that would make the passes differ or leave the private build.
 CLEARED_ENV = ('FORGE_PGO_GEN', 'FORGE_PGO_GEN_OUT', 'FORGE_PGO_ATOMIC', 'FORGE_PGO_USE',
                'FORGE_OPT', 'FORGE_LTO', 'FORGE_LAZY_LIBS', 'FORGE_LLVM', 'CARGO_TARGET_DIR',
@@ -98,13 +107,17 @@ if [[ $crate == rustkube && $binary == yes ]]; then
         *) exit 2 ;;
     esac
 fi
-if [[ -n $crate && $binary == no && -n "${RK_HEAVY_LOCK:-}" && -n "${RK_HEAVY_CRATES:-}" ]]; then
-    case " $RK_HEAVY_CRATES " in
-        *" $crate "*)
-            if command -v flock >/dev/null 2>&1; then
-                exec flock "$RK_HEAVY_LOCK" "$RK_RUSTC" "$@" ${extra[@]+"${extra[@]}"}
-            fi ;;
-    esac
+if [[ -n $crate && -n "${RK_HEAVY_LOCK:-}" ]] && command -v flock >/dev/null 2>&1; then
+    if [[ $crate == rustkube && $binary == yes ]]; then
+        exec flock -x "$RK_HEAVY_LOCK" "$RK_RUSTC" "$@" ${extra[@]+"${extra[@]}"}
+    elif [[ $binary == no ]]; then
+        case " ${RK_EXCLUSIVE_CRATES:-} " in
+            *" $crate "*) exec flock -x "$RK_HEAVY_LOCK" "$RK_RUSTC" "$@" ${extra[@]+"${extra[@]}"} ;;
+        esac
+        case " ${RK_SHARED_HEAVY_CRATES:-} " in
+            *" $crate "*) exec flock -s "$RK_HEAVY_LOCK" "$RK_RUSTC" "$@" ${extra[@]+"${extra[@]}"} ;;
+        esac
+    fi
 fi
 exec "$RK_RUSTC" "$@" ${extra[@]+"${extra[@]}"}
 '''
@@ -282,8 +295,11 @@ def main(argv=None):
     trace = out / 'timings.tsv'
     env = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
     env.setdefault('MALLOC_CONF', DEFAULT_MALLOC_CONF)
+    env.setdefault('FORGE_MAX_MEMORY', '4G')
     env.update(RK_RUSTC=os.environ['FORGE_RUSTC'], FORGE_RUSTC=str(launcher), RK_PROFILES=str(profiles),
-               RK_HEAVY_LOCK=str(out / 'heavy.lock'), RK_HEAVY_CRATES=' '.join(HEAVY_LIB_CRATES),
+               RK_HEAVY_LOCK=str(out / 'heavy.lock'),
+               RK_EXCLUSIVE_CRATES=' '.join(EXCLUSIVE_CRATES),
+               RK_SHARED_HEAVY_CRATES=' '.join(SHARED_HEAVY_CRATES),
                RK_USE_ARGS=' '.join(use_pass_args(env)),
                RK_LOCATION_DETAIL=env.get('RUSTKUBE_LOCATION_DETAIL', 'none'),
                FORGE_TIME='1', FORGE_TIMINGS_LOG=str(trace), CARGO_PROFILE_RELEASE_OPT_LEVEL='z')

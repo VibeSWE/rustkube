@@ -36,7 +36,7 @@ env:
   # Pinned Forge release (drop-in cargo wrapper for build/test); it is also part
   # of the build-store cache key. See scripts/install-forge.sh.
   FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
-  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk1' || 'v0.2.3' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
 
 jobs:
   # Tier 1 — PR gate. The budget includes both compilation and test execution.
@@ -224,6 +224,7 @@ jobs:
           # Forge v0.2.3 compiles 100% of the workspace natively: fail fast on
           # any unexpected LLVM fallback instead of silently degrading.
           FORGE_NO_LLVM_FALLBACK: "1"
+          MALLOC_CONF: "dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2"
           # The gate does not need debuginfo: dropping it cuts rustc memory and the
           # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -288,6 +289,7 @@ jobs:
       FORGE_MAX_MEMORY: "12G"
       FORGE_CODEGEN_THREADS: "2"
       FORGE_NO_LLVM_FALLBACK: "1"
+      MALLOC_CONF: "dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -318,6 +320,17 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang lld
           fi
+
+      - name: Cache Cargo crate sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-sources-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sources-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Restore the Forge store (read-only from Tier-1)
         uses: actions/cache/restore@v4
@@ -438,6 +451,7 @@ jobs:
       FORGE_MAX_MEMORY: "12G"
       FORGE_CODEGEN_THREADS: "2"
       FORGE_NO_LLVM_FALLBACK: "1"
+      MALLOC_CONF: "dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       # Match Tier-1's linker flags so restored Forge store units actually hit.
@@ -465,6 +479,17 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang lld
           fi
+
+      - name: Cache Cargo crate sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-sources-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-sources-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Restore the Forge store (read-only from Tier-1)
         uses: actions/cache/restore@v4

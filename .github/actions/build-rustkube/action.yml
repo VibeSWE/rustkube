@@ -3,11 +3,11 @@
 # historical names as symlinks to it, and a SHA256SUMS that names every one (nightly-2n.sh and
 # the gate tools verify it).
 #
-# Non-qualifying builds use `--profile gate` with Forge v0.2.3 and a shared content-addressed
-# store (plus optional R2/S3 L2). `release` and glibc-2.35 (`ubuntu-22.04`) builds stay on
-# Cargo/LLVM. Expects actions/checkout to have run already.
+# Builds default to Forge with a shared content-addressed store (plus optional R2/S3 L2)
+# for all profiles (`gate` and `release`); pass `use-forge: false` only for manual
+# Cargo/LLVM controls. Expects actions/checkout to have run already.
 name: Build rustkube
-description: Build the rustkube multicall binary (Forge v0.2.3 for gate, Cargo/LLVM for release) and stage it with alias symlinks + SHA256SUMS
+description: Build the rustkube multicall binary (Forge by default, optional Cargo/LLVM control) and stage it with alias symlinks + SHA256SUMS
 
 inputs:
   profile:
@@ -87,7 +87,7 @@ runs:
         esac
         forge_source=${INPUT_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}
         case "$forge_source" in
-          fork)     forge_version=${INPUT_FORGE_VERSION:-v0.2.3-rk1} ;;
+          fork)     forge_version=${INPUT_FORGE_VERSION:-v0.2.3-rk2} ;;
           upstream) forge_version=${INPUT_FORGE_VERSION:-v0.2.3} ;;
           *) echo "ERROR: forge-source must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
         esac
@@ -177,6 +177,18 @@ runs:
             echo "FORGE_STORE_S3_ENDPOINT=${ENDPOINT}"
           fi
         } >> "$GITHUB_ENV"
+
+    - name: Cache Cargo crate sources
+      if: steps.mode.outputs.use_forge == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-sources-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          cargo-sources-${{ runner.os }}-${{ runner.arch }}-
 
     - name: Cache Cargo registry and target
       if: steps.mode.outputs.use_forge != 'true'

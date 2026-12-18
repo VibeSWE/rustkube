@@ -12,7 +12,7 @@ Measures:
 Usage:
     python3 -B tools/bench-forge-vs-fork/bench.py \
         --upstream-home ~/.forge-upstream --upstream-version v0.2.3 \
-        --fork-home ~/.forge-fork --fork-version v0.2.3-rk1 \
+        --fork-home ~/.forge-fork --fork-version v0.2.3-rk2 \
         --out-dir bench-fork-out
 """
 from __future__ import annotations
@@ -61,12 +61,59 @@ def resolve_forge(home: Path) -> tuple[Path, Path]:
     return forge_bin, backend
 
 
+def _parse_proc_status(text: str) -> tuple[int, int, int, int]:
+    """Return (VmRSS, RssAnon, VmSwap, VmHWM) in KiB from /proc/<pid>/status."""
+    rss = anon = swap = hwm = 0
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            rss = int(line.split()[1])
+        elif line.startswith("RssAnon:"):
+            anon = int(line.split()[1])
+        elif line.startswith("VmSwap:"):
+            swap = int(line.split()[1])
+        elif line.startswith("VmHWM:"):
+            hwm = int(line.split()[1])
+    return rss, anon, swap, hwm
+
+
+def _proc_label(cmdline: bytes) -> str:
+    """Format /proc/<pid>/cmdline as `rustc:<crate>(<type>)` or basename(argv[0])."""
+    parts = [p.decode("utf-8", errors="replace") for p in cmdline.split(b"\x00") if p]
+    if not parts:
+        return "unknown"
+    base = os.path.basename(parts[0])
+    if base == "rustc" or base.startswith("rustc-"):
+        crate = ""
+        crate_type = ""
+        for i, arg in enumerate(parts):
+            if arg == "--crate-name" and i + 1 < len(parts):
+                crate = parts[i + 1]
+            elif arg.startswith("--crate-name="):
+                crate = arg.split("=", 1)[1]
+            elif arg == "--crate-type" and i + 1 < len(parts):
+                crate_type = parts[i + 1]
+            elif arg.startswith("--crate-type="):
+                crate_type = arg.split("=", 1)[1]
+        if crate:
+            return f"rustc:{crate}({crate_type})" if crate_type else f"rustc:{crate}"
+    return base
+
+
 def _sample_tree_rss(root_pid: int, stop_ev: threading.Event, out: dict[str, Any], interval: float = 0.1) -> None:
+    t0 = time.perf_counter()
     peak_kb = 0
+    peak_anon_kb = 0
+    peak_swap_kb = 0
+    peak_t_s = 0.0
+    peak_procs: list[dict[str, Any]] = []
+    max_hwm_kb = 0
     while not stop_ev.is_set():
         seen: set[int] = set()
         stack = [root_pid]
         total_kb = 0
+        total_anon_kb = 0
+        total_swap_kb = 0
+        procs: list[tuple[int, int, int]] = []
         while stack and len(seen) < 256:
             pid = stack.pop()
             if pid in seen:
@@ -74,10 +121,13 @@ def _sample_tree_rss(root_pid: int, stop_ev: threading.Event, out: dict[str, Any
             seen.add(pid)
             try:
                 with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        if line.startswith("VmRSS:"):
-                            total_kb += int(line.split()[1])
-                            break
+                    rss_kb, anon_kb, swap_kb, hwm_kb = _parse_proc_status(f.read())
+                total_kb += rss_kb
+                total_anon_kb += anon_kb
+                total_swap_kb += swap_kb
+                if hwm_kb > max_hwm_kb:
+                    max_hwm_kb = hwm_kb
+                procs.append((pid, rss_kb, anon_kb))
                 for task in os.scandir(f"/proc/{pid}/task"):
                     try:
                         with open(os.path.join(task.path, "children"), "r", encoding="utf-8") as cf:
@@ -89,10 +139,35 @@ def _sample_tree_rss(root_pid: int, stop_ev: threading.Event, out: dict[str, Any
                         pass
             except OSError:
                 continue
+        if total_anon_kb > peak_anon_kb:
+            peak_anon_kb = total_anon_kb
+        if total_swap_kb > peak_swap_kb:
+            peak_swap_kb = total_swap_kb
         if total_kb > peak_kb:
             peak_kb = total_kb
+            peak_t_s = time.perf_counter() - t0
+            top = sorted(procs, key=lambda x: x[1], reverse=True)[:5]
+            snap: list[dict[str, Any]] = []
+            for pid, rss_kb, anon_kb in top:
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                        lbl = _proc_label(cf.read())
+                except OSError:
+                    lbl = f"pid:{pid}"
+                snap.append({
+                    "pid": pid,
+                    "label": lbl,
+                    "rss_mib": round(rss_kb / 1024.0, 1),
+                    "anon_mib": round(anon_kb / 1024.0, 1),
+                })
+            peak_procs = snap
         stop_ev.wait(interval)
     out["peak_rss_mib"] = round(peak_kb / 1024.0, 1)
+    out["peak_rss_anon_mib"] = round(peak_anon_kb / 1024.0, 1)
+    out["peak_swap_mib"] = round(peak_swap_kb / 1024.0, 1)
+    out["peak_t_s"] = round(peak_t_s, 1)
+    out["peak_procs"] = peak_procs
+    out["max_single_proc_hwm_mib"] = round(max_hwm_kb / 1024.0, 1)
 
 
 def _sample_marker_rss(marker: str, stop_ev: threading.Event, out: dict[str, Any]) -> None:
@@ -184,6 +259,12 @@ def run_build(
             stop_ev.set()
             monitor.join(timeout=2)
     wall_s = time.perf_counter() - t0
+    label_logs = logs_dir / label
+    for fname in ("timings.tsv", "gen.log", "use.log", "result.json"):
+        src = out / fname
+        if src.is_file():
+            label_logs.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, label_logs / fname)
     if rc != 0:
         tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
         print(f"--- tail of {log_path} ---\n{tail}", file=sys.stderr, flush=True)
@@ -207,6 +288,11 @@ def run_build(
         "use_s": round(summary["use"]["seconds"], 2),
         "verify_s": round(summary["verify"]["seconds"], 2),
         "peak_rss_mib": rss_out.get("peak_rss_mib", 0.0),
+        "peak_rss_anon_mib": rss_out.get("peak_rss_anon_mib", 0.0),
+        "peak_swap_mib": rss_out.get("peak_swap_mib", 0.0),
+        "peak_t_s": rss_out.get("peak_t_s", 0.0),
+        "peak_procs": rss_out.get("peak_procs", []),
+        "max_single_proc_hwm_mib": rss_out.get("max_single_proc_hwm_mib", 0.0),
         "pgo_functions": summary.get("functions", 0),
         "pgo_hot": summary.get("hot", 0),
         "pgo_cold": summary.get("cold", 0),
@@ -366,7 +452,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--upstream-home", type=Path, required=True)
     p.add_argument("--upstream-version", default="v0.2.3")
     p.add_argument("--fork-home", type=Path, required=True)
-    p.add_argument("--fork-version", default="v0.2.3-rk1")
+    p.add_argument("--fork-version", default="v0.2.3-rk2")
     p.add_argument("--fork-unwind-tables", choices=("0", "1"), default="0")
     p.add_argument("--forge-policy", choices=("z", "mixed"), default="z")
     p.add_argument("--build-jobs", type=int, default=4)

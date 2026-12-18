@@ -24,12 +24,17 @@ path = "src/main.rs"
 # `--cri-endpoint <socket>` (`RuntimeMode::Cri`). Never a default feature:
 # the default `rustkube-server-single` build does not contain it.
 [features]
-default = ["mimalloc", "embedded-controllers"]
+default = ["mimalloc", "embedded-controllers", "single-node-server"]
 # Monomorphize `rk_controller_manager::ControllerManager` inside this crate
 # (default for standalone `rustkube-server-single` and tests). The `rustkube`
 # multicall binary disables it and injects `rustkube-server-controllers::start`
 # via `register_controller_starter` to reduce peak release-build RAM.
 embedded-controllers = []
+# Expose `SingleNodeServer` (plain `RaftStore` entry point) and its loopback /
+# kubelet-env aliases. The `rustkube` multicall binary disables default features
+# and boots through `ControlPlaneServer` (`ServerStore`) instead, avoiding
+# duplicate monomorphization over `RaftStore`.
+single-node-server = ["embedded-controllers"]
 # Use `mimalloc` as the process global allocator (default). Disable via
 # `--no-default-features` to fall back to the system allocator (glibc +
 # adaptive `malloc_trim(0)`).

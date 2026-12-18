@@ -96,7 +96,7 @@ export-fault-hook = []
 # The shipped-binary publication tests (`CARGO_BIN_EXE_rustkube`) need the
 # fault hook; dev-dependency features never reach a release build.
 rustkube = { path = ".", features = ["export-fault-hook"] }
-rustkube-server-single = { workspace = true, features = ["embedded-controllers"] }
+rustkube-server-single = { workspace = true, features = ["embedded-controllers", "single-node-server"] }
 rk-api-coordination.workspace = true
 rk-api-discovery.workspace = true
 # `MockClient`: the serving-CSR wait's transient-error / 404 handling.

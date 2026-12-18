@@ -2,9 +2,12 @@
 """Unit tests for the Forge vs Fork benchmark report generator (no network/builds)."""
 from __future__ import annotations
 
+import copy
 import importlib.util
+import os
 import pathlib
 import tempfile
+import threading
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -12,6 +15,11 @@ _spec = importlib.util.spec_from_file_location("bench_fvf_report", HERE / "repor
 assert _spec is not None and _spec.loader is not None
 report = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(report)
+
+_bspec = importlib.util.spec_from_file_location("bench_fvf_bench", HERE / "bench.py")
+assert _bspec is not None and _bspec.loader is not None
+bench = importlib.util.module_from_spec(_bspec)
+_bspec.loader.exec_module(bench)
 
 
 SAMPLE = {
@@ -24,7 +32,7 @@ SAMPLE = {
     "build_jobs": 4,
     "builds": {
         "upstream": {"source": "upstream", "version": "v0.2.3", "unwind_tables": "1", "wall_s": 148.8, "peak_rss_mib": 3711.0},
-        "fork": {"source": "fork", "version": "v0.2.3-rk1", "unwind_tables": "0", "wall_s": 139.2, "peak_rss_mib": 3883.0},
+        "fork": {"source": "fork", "version": "v0.2.3-rk2", "unwind_tables": "0", "wall_s": 139.2, "peak_rss_mib": 3883.0},
     },
     "size": {
         "upstream": {"raw_mib": 40.47, "xz_mib": 12.35, "sections_bytes": {".text": 33637 * 1024, ".eh_frame": 5004 * 1024}},
@@ -62,12 +70,82 @@ class ReportTests(unittest.TestCase):
             report.write_report(SAMPLE, html_out, md_out)
             h = html_out.read_text(encoding="utf-8")
             m = md_out.read_text(encoding="utf-8")
-            self.assertIn("Forge Upstream (v0.2.3) vs Fork (v0.2.3-rk1)", h)
+            self.assertIn("Forge Upstream (v0.2.3) vs Fork (v0.2.3-rk2)", h)
             self.assertIn("35.63 MiB", h)
             self.assertIn("data-theme=\"dark\"", h)
             self.assertIn("Per-Round API Results", h)
             self.assertIn("tmpfs (/dev/shm)", h)
             self.assertIn("| Raw binary (MiB) | 40.47 | 35.63 |", m)
+            self.assertNotIn("Peak Build RSS Attribution", h)
+            self.assertNotIn("Peak Build RSS Attribution", m)
+
+    def test_renders_peak_rss_attribution_and_single_proc_hwm(self) -> None:
+        data = copy.deepcopy(SAMPLE)
+        data["builds"]["upstream"].update({
+            "peak_rss_anon_mib": 3200.0,
+            "peak_swap_mib": 128.0,
+            "peak_t_s": 84.3,
+            "max_single_proc_hwm_mib": 2950.0,
+            "peak_procs": [
+                {"pid": 101, "label": "rustc:rustkube_server_single(lib)", "rss_mib": 2800.5, "anon_mib": 2500.0},
+                {"pid": 102, "label": "ld.lld", "rss_mib": 410.0, "anon_mib": 300.0},
+            ],
+        })
+        data["builds"]["fork"].update({
+            "peak_rss_anon_mib": 3100.0,
+            "peak_swap_mib": 0.0,
+            "peak_t_s": 79.1,
+            "max_single_proc_hwm_mib": 2700.0,
+            "peak_procs": [
+                {"pid": 201, "label": "rustc:rustkube(bin)", "rss_mib": 2650.0, "anon_mib": 2400.0},
+            ],
+        })
+        h = report.render_html(data)
+        m = report.render_markdown(data)
+        self.assertIn("Build max single-proc HWM (MiB)", m)
+        self.assertIn("| 2950 | 2700 |", m)
+        self.assertIn("### Peak Build RSS Attribution", m)
+        self.assertIn("t=84.3s", m)
+        self.assertIn("rustc:rustkube_server_single(lib)", m)
+        self.assertIn("rustc:rustkube(bin)", m)
+        self.assertIn("Build max single-proc HWM", h)
+        self.assertIn("2,950 MiB", h)
+        self.assertIn("Peak Build RSS Attribution", h)
+        self.assertIn("at t=79.1s", h)
+
+
+class BenchHelpersTests(unittest.TestCase):
+    def test_proc_label_and_status_parsing(self) -> None:
+        self.assertEqual(
+            bench._proc_label(b"/usr/bin/rustc\x00--crate-name\x00rk_apiserver\x00--crate-type\x00lib\x00"),
+            "rustc:rk_apiserver(lib)",
+        )
+        self.assertEqual(
+            bench._proc_label(b"/tmp/out/rustc\x00--crate-name=rustkube\x00--crate-type=bin\x00"),
+            "rustc:rustkube(bin)",
+        )
+        self.assertEqual(bench._proc_label(b"/usr/bin/rustc\x00-vV\x00"), "rustc")
+        self.assertEqual(bench._proc_label(b"/usr/bin/ld.lld\x00-o\x00out\x00"), "ld.lld")
+        self.assertEqual(bench._proc_label(b""), "unknown")
+        status = "Name:\trustc\nVmHWM:\t  4096 kB\nVmRSS:\t  2048 kB\nRssAnon:\t  1024 kB\nVmSwap:\t   512 kB\n"
+        self.assertEqual(bench._parse_proc_status(status), (2048, 1024, 512, 4096))
+
+    def test_sample_tree_rss_self(self) -> None:
+        out: dict[str, object] = {}
+        ev = threading.Event()
+        t = threading.Thread(target=bench._sample_tree_rss, args=(os.getpid(), ev, out, 0.02), daemon=True)
+        t.start()
+        ev.wait(0.06)
+        ev.set()
+        t.join(timeout=2)
+        if os.path.isdir("/proc"):
+            self.assertGreater(out["peak_rss_mib"], 0.0)
+            self.assertGreaterEqual(out["max_single_proc_hwm_mib"], out["peak_rss_mib"])
+            self.assertIn("peak_rss_anon_mib", out)
+            self.assertIn("peak_swap_mib", out)
+            self.assertIn("peak_t_s", out)
+            self.assertTrue(out["peak_procs"])
+            self.assertEqual(out["peak_procs"][0]["pid"], os.getpid())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RustKube release build driver (ADR-020, transferred from Parseable PR A).
-# Builds via ./dev (Forge, defaulting to VibeSWE/forge fork v0.2.3-rk1; toggle
+# Builds via ./dev (Forge, defaulting to VibeSWE/forge fork v0.2.3-rk2; toggle
 # via RUSTKUBE_FORGE_SOURCE / FORGE_SOURCE=fork|upstream). Supports portable
 # and CPU-tuned builds (x86-64-v3 / neoverse-n1) with lld ICF, optional RELR,
 # and jemalloc page flushing.

@@ -1,5 +1,5 @@
 # Public manual benchmark: upstream Forge (0xtlt/forge v0.2.3) vs the RustKube
-# fork (VibeSWE/forge v0.2.3-rk1) across build time, peak RAM, binary size, ELF
+# fork (VibeSWE/forge v0.2.3-rk2) across build time, peak RAM, binary size, ELF
 # sections, snapshot import, API throughput, tail latency, and server HWM.
 name: Benchmark (Forge vs Fork)
 
@@ -51,17 +51,25 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   UPSTREAM_VERSION: v0.2.3
-  FORK_VERSION: v0.2.3-rk1
+  FORK_VERSION: v0.2.3-rk2
 
 jobs:
   benchmark:
-    name: Forge vs Fork (v0.2.3 vs v0.2.3-rk1, ${{ inputs.forge_policy || 'z' }})
+    name: Forge vs Fork (v0.2.3 vs v0.2.3-rk2, ${{ inputs.forge_policy || 'z' }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - name: Free runner disk and add swap
         run: |
-          timeout 180 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          avail_gb() { df -BG --output=avail / | tail -n1 | tr -dc '0-9'; }
+          need_gb=40
+          if (( $(avail_gb) < need_gb )); then
+            for dir in /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/share/dotnet /opt/ghc /usr/local/.ghcup; do
+              (( $(avail_gb) >= need_gb )) && break
+              [[ -e "$dir" ]] || continue
+              timeout 120 sudo rm -rf "$dir" || true
+            done
+          fi
           if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
             timeout 60 sudo fallocate -l 16G /swapfile-ci \
               && timeout 60 sudo chmod 600 /swapfile-ci \
@@ -76,8 +84,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: rustfmt, clippy
 
       - name: Install upstream Forge and fork
         run: |
