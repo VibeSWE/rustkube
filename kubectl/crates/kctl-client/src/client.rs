@@ -684,10 +684,10 @@ impl KubeClient {
             "resourceVersionMatch",
             opts.resource_version_match.as_deref(),
         );
+        url::push_query_param(&mut pairs, "continue", opts.continue_token.as_deref());
         if let Some(limit) = opts.limit.or(opts.chunk_size) {
             pairs.push(("limit", limit.to_string()));
         }
-        url::push_query_param(&mut pairs, "continue", opts.continue_token.as_deref());
         if opts.watch {
             pairs.push(("watch", "true".to_owned()));
         }
@@ -934,10 +934,10 @@ impl KubeClient {
             "resourceVersion",
             opts.resource_version.as_deref(),
         );
+        url::push_query_param(&mut pairs, "continue", opts.continue_token.as_deref());
         if let Some(limit) = opts.limit {
             pairs.push(("limit", limit.to_string()));
         }
-        url::push_query_param(&mut pairs, "continue", opts.continue_token.as_deref());
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         if let Some(grace) = opts.grace_period_seconds {
             pairs.push(("gracePeriodSeconds", grace.to_string()));
@@ -1228,6 +1228,7 @@ impl KubeClient {
             let status = response.status();
             log_request(verbosity, &method, &full_url, status, started.elapsed());
             let headers = response.headers().clone();
+            log_response_headers(verbosity, &headers);
             let encoded = collect_body(response.into_body(), max_bytes).await?;
             let body = maybe_decompress(encoded, &headers, max_bytes)?;
             if status == StatusCode::NOT_MODIFIED {
@@ -1292,6 +1293,7 @@ impl KubeClient {
         let status = response.status();
         log_request(verbosity, &method, &full_url, status, started.elapsed());
         let headers = response.headers().clone();
+        log_response_headers(verbosity, &headers);
         if !status.is_success() {
             let max_bytes = self.inner.options.max_response_bytes;
             let encoded = collect_body(response.into_body(), max_bytes).await?;
@@ -1332,6 +1334,64 @@ fn format_response_log(
 fn log_request(verbosity: u8, method: &Method, url: &str, status: StatusCode, elapsed: Duration) {
     if verbosity >= 6 {
         eprintln!("{}", format_response_log(method, url, status, elapsed));
+    }
+}
+
+const SENSITIVE_RESPONSE_HEADERS: [&str; 4] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+];
+
+fn canonical_header_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for (index, segment) in name.split('-').enumerate() {
+        if index > 0 {
+            out.push('-');
+        }
+        let mut chars = segment.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
+fn format_response_headers(headers: &HeaderMap) -> String {
+    const PREFIX: &str = "I0000 00:00:00.000000       1 round_trippers.go:553]";
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut keys: Vec<&HeaderName> = headers.keys().collect();
+    keys.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    for name in keys {
+        if SENSITIVE_RESPONSE_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        let canonical = canonical_header_name(name.as_str());
+        for value in headers.get_all(name) {
+            entries.push((
+                canonical.clone(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            ));
+        }
+    }
+    let mut output = format!("{PREFIX} Response Headers:");
+    for (name, value) in entries {
+        output.push('\n');
+        output.push_str(PREFIX);
+        output.push_str("     ");
+        output.push_str(&name);
+        output.push_str(": ");
+        output.push_str(&value);
+    }
+    output
+}
+
+#[allow(clippy::print_stderr)]
+fn log_response_headers(verbosity: u8, headers: &HeaderMap) {
+    if verbosity >= 8 {
+        eprintln!("{}", format_response_headers(headers));
     }
 }
 
@@ -1594,7 +1654,10 @@ fn decode_list_page(response: &RawResponse) -> Result<(Vec<DynDoc>, Option<Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Method, StatusCode, format_response_log};
+    use super::{
+        Duration, HeaderMap, HeaderValue, Method, StatusCode, format_response_headers,
+        format_response_log,
+    };
 
     #[test]
     fn response_log_uses_structured_klog_format_and_preserves_query() {
@@ -1623,5 +1686,43 @@ mod tests {
             log,
             "I0000 00:00:00.000000       1 round_trippers.go:553] \"Response\" verb=\"POST\" url=\"http://127.0.0.1:6443/api/v1/namespaces\" status=\"599\" milliseconds=7"
         );
+    }
+
+    #[test]
+    fn response_headers_use_canonical_title_case_and_deterministic_order() {
+        let mut headers = HeaderMap::new();
+        headers.insert("vary", HeaderValue::from_static("Accept-Encoding"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        assert_eq!(
+            format_response_headers(&headers),
+            "I0000 00:00:00.000000       1 round_trippers.go:553] Response Headers:\n\
+             I0000 00:00:00.000000       1 round_trippers.go:553]     Content-Type: application/json\n\
+             I0000 00:00:00.000000       1 round_trippers.go:553]     Vary: Accept-Encoding"
+        );
+    }
+
+    #[test]
+    fn response_headers_omit_sensitive_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer top-secret"),
+        );
+        headers.insert(
+            "proxy-authorization",
+            HeaderValue::from_static("Basic secret"),
+        );
+        headers.insert("cookie", HeaderValue::from_static("session=secret"));
+        headers.insert("set-cookie", HeaderValue::from_static("sid=secret"));
+        headers.insert("vary", HeaderValue::from_static("Accept-Encoding"));
+        let log = format_response_headers(&headers);
+        assert_eq!(
+            log,
+            "I0000 00:00:00.000000       1 round_trippers.go:553] Response Headers:\n\
+             I0000 00:00:00.000000       1 round_trippers.go:553]     Vary: Accept-Encoding"
+        );
+        assert!(!log.contains("Authorization"));
+        assert!(!log.contains("Cookie"));
+        assert!(!log.contains("secret"));
     }
 }

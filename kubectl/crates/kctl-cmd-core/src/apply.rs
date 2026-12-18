@@ -104,6 +104,9 @@ pub struct ApplyArgs {
     pub output: Option<String>,
     /// Automatically resolve field conflicts using modified values (`--overwrite`).
     pub overwrite: bool,
+    /// Delete and recreate an existing object when a client-side patch fails with a
+    /// conflict or validation error (`--force`).
+    pub force: bool,
 }
 
 impl Default for ApplyArgs {
@@ -131,6 +134,7 @@ impl Default for ApplyArgs {
             record_command: None,
             output: None,
             overwrite: true,
+            force: false,
         }
     }
 }
@@ -388,7 +392,7 @@ async fn run_server_side_apply(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_client_side_apply(
     ctx: &CommandContext,
     client: &KubeClient,
@@ -496,9 +500,42 @@ async fn run_client_side_apply(
                     accept: Some(MIME_JSON.to_owned()),
                     ..PatchOptions::default()
                 };
-                let response = client
+                let response = match client
                     .patch(&gvr, item.namespace.as_deref(), &item.name, &body, &opts)
-                    .await?;
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) if args.force && matches!(error.status_code(), Some(409 | 422)) => {
+                        let delete_options = DeleteOptions {
+                            dry_run: args.dry_run.api_value().map(str::to_owned),
+                            accept: Some(MIME_JSON.to_owned()),
+                            ..DeleteOptions::default()
+                        };
+                        match client
+                            .delete(&gvr, item.namespace.as_deref(), &item.name, &delete_options)
+                            .await
+                        {
+                            Ok(_response) => {}
+                            Err(error)
+                                if error.kind() == kctl_client::ClientErrorKind::NotFound => {}
+                            Err(error) => return Err(CmdError::from(error)),
+                        }
+                        let create_doc =
+                            set_annotation(&item.desired, LAST_APPLIED_ANNOTATION, &desired_json)?;
+                        let create_body = doc_to_json_bytes(&create_doc)?;
+                        let create_opts = CreateOptions {
+                            dry_run: args.dry_run.api_value().map(str::to_owned),
+                            field_manager: Some(field_manager.clone()),
+                            field_validation: field_validation.map(str::to_owned),
+                            accept: Some(MIME_JSON.to_owned()),
+                            ..CreateOptions::default()
+                        };
+                        client
+                            .create(&gvr, item.namespace.as_deref(), &create_body, &create_opts)
+                            .await?
+                    }
+                    Err(error) => return Err(CmdError::from(error)),
+                };
                 if output_format.is_some() {
                     rendered_doc = Some(response.json_doc()?);
                 }

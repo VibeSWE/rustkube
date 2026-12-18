@@ -460,7 +460,7 @@ async fn crud_patch_pagination_and_selectors_work() {
     );
     assert_eq!(
         list_requests[1].uri,
-        "/api/v1/namespaces/demo/pods?labelSelector=app%3Dweb%20tier-1&limit=2&continue=tok2"
+        "/api/v1/namespaces/demo/pods?labelSelector=app%3Dweb%20tier-1&continue=tok2&limit=2"
     );
 
     let created = client
@@ -1601,4 +1601,77 @@ async fn invalid_configuration_errors_do_not_leak_secrets() {
         .await
         .expect_err("connection fails");
     assert!(!err.to_string().contains("private-bearer-token"));
+}
+
+#[tokio::test]
+async fn paginated_list_orders_continue_before_limit_and_disabled_compression_omits_gzip() {
+    let server = TestServer::start(|req| {
+        if req.method == Method::GET
+            && req
+                .uri
+                .starts_with("/apis/rbac.authorization.k8s.io/v1/clusterroles")
+        {
+            return MockResponse::json(
+                200,
+                "{\"apiVersion\":\"rbac.authorization.k8s.io/v1\",\"kind\":\"ClusterRoleList\",\"metadata\":{},\"items\":[]}",
+            );
+        }
+        if req.method == Method::DELETE && req.uri.starts_with("/api/v1/namespaces/demo/pods") {
+            return MockResponse::json(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Success\",\"code\":200}",
+            );
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let mut config = test_config(&server.base_url);
+    config.disable_compression = true;
+    let client = KubeClient::from_config(config, ClientOptions::default()).expect("client");
+    let clusterroles = Gvr::new("rbac.authorization.k8s.io", "v1", "clusterroles");
+    client
+        .list(
+            &clusterroles,
+            None,
+            &ListOptions {
+                continue_token: Some("tok".to_owned()),
+                limit: Some(10),
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("paginated list");
+    let list_request = server
+        .requests_matching("GET", "/apis/rbac.authorization.k8s.io/v1/clusterroles")
+        .into_iter()
+        .next()
+        .expect("list request");
+    assert_eq!(
+        list_request.uri,
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles?continue=tok&limit=10"
+    );
+    assert_eq!(list_request.header("accept-encoding"), None);
+
+    client
+        .delete_collection(
+            &Gvr::core("pods"),
+            Some("demo"),
+            &DeleteCollectionOptions {
+                continue_token: Some("tok".to_owned()),
+                limit: Some(10),
+                ..DeleteCollectionOptions::default()
+            },
+        )
+        .await
+        .expect("delete collection");
+    let delete_request = server
+        .requests_matching("DELETE", "/api/v1/namespaces/demo/pods")
+        .into_iter()
+        .next()
+        .expect("delete collection request");
+    assert_eq!(
+        delete_request.uri,
+        "/api/v1/namespaces/demo/pods?continue=tok&limit=10"
+    );
+    assert_eq!(delete_request.header("accept-encoding"), None);
 }

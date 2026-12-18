@@ -483,6 +483,24 @@ fn sort_list_indices_handles_numbers_missing_values_and_ties() {
 }
 
 #[test]
+fn sort_list_indices_accepts_paths_without_leading_dot() {
+    let doc = pods();
+    let items_node = doc.get_field(doc.root(), "items").expect("items field");
+    for expr in [
+        "metadata.name",
+        "{metadata.name}",
+        ".metadata.name",
+        "{.metadata.name}",
+    ] {
+        assert_eq!(
+            sort_list_indices(&doc, items_node, expr).expect("sort by metadata.name"),
+            vec![2, 0, 1],
+            "expr `{expr}`"
+        );
+    }
+}
+
+#[test]
 fn sort_list_indices_handles_empty_lists_and_non_lists() {
     let empty = parse_json(br#"{"items":[]}"#, ParseLimits::default()).expect("parse empty list");
     let order = sort_list_indices(&empty, empty.root(), ".metadata.name").expect("sort empty");

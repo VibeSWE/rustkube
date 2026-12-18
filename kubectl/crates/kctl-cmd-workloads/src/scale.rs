@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use kctl_client::{CreateOptions, Gvr, PatchType};
+use kctl_client::{CreateOptions, Gvr, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
@@ -16,7 +16,7 @@ use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_json_bytes, get_json, j_doc, object_namespace, patch_object_with_options,
+    J, doc_json_bytes, doc_name, get_json, j_doc, object_namespace, patch_object_with_options,
     render_doc_output, singular, stamp_last_applied, usage_error, write_line,
 };
 
@@ -45,6 +45,12 @@ pub struct ScaleArgs {
     pub extra_filenames: Vec<PathBuf>,
     /// Recurse into directories supplied via filenames.
     pub filename_recursive: bool,
+    /// Scale every object of the target resource in scope (`--all`).
+    pub all: bool,
+    /// Label selector restricting objects listed when scaling in bulk.
+    pub selector: Option<String>,
+    /// Additional `kind/name` tokens or object names for the same resource type.
+    pub extra_targets: Vec<String>,
 }
 
 struct ScaleTarget {
@@ -199,7 +205,100 @@ async fn resolve_scale_targets(
         )
         .await;
     }
-    if args.resource.is_empty() || args.name.is_empty() {
+    let has_explicit_name = !args.name.trim().is_empty();
+    if (args.all || args.selector.is_some()) && !has_explicit_name {
+        if args.resource.trim().is_empty() {
+            return Err(usage_error("scale requires a resource type"));
+        }
+        let resource = ctx.resolve_resource(&args.resource).await?;
+        let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
+        let client = ctx.require_client()?;
+        let options = ListOptions {
+            label_selector: args.selector.clone(),
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        let docs = client
+            .list_all_pages(&resource.gvr(), namespace.as_deref(), &options)
+            .await?;
+        let mut names: Vec<String> = docs
+            .iter()
+            .filter_map(|doc| doc_name(doc).map(str::to_owned))
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        return Ok(names
+            .into_iter()
+            .map(|name| ScaleTarget {
+                resource: resource.clone(),
+                namespace: namespace.clone(),
+                name,
+            })
+            .collect());
+    }
+    if !args.extra_targets.is_empty() {
+        let base_resource = if args.resource.trim().is_empty() {
+            None
+        } else {
+            Some(ctx.resolve_resource(&args.resource).await?)
+        };
+        let mut targets = Vec::new();
+        if has_explicit_name {
+            let Some(resource) = base_resource.as_ref() else {
+                return Err(usage_error(
+                    "scale requires a resource type and object name",
+                ));
+            };
+            let namespace = object_namespace(ctx, resource, args.namespace.as_deref());
+            targets.push(ScaleTarget {
+                resource: resource.clone(),
+                namespace,
+                name: args.name.clone(),
+            });
+        }
+        for raw in &args.extra_targets {
+            let entry = raw.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if let Some((resource_token, name)) = entry.split_once('/') {
+                let resource_token = resource_token.trim();
+                let name = name.trim();
+                if resource_token.is_empty() || name.is_empty() {
+                    return Err(usage_error(format!(
+                        "invalid scale target `{raw}`: expected kind/name"
+                    )));
+                }
+                let resource = ctx.resolve_resource(resource_token).await?;
+                let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
+                targets.push(ScaleTarget {
+                    resource,
+                    namespace,
+                    name: name.to_owned(),
+                });
+            } else {
+                let Some(resource) = base_resource.as_ref() else {
+                    return Err(usage_error(
+                        "scale requires a resource type and object name",
+                    ));
+                };
+                let namespace = object_namespace(ctx, resource, args.namespace.as_deref());
+                targets.push(ScaleTarget {
+                    resource: resource.clone(),
+                    namespace,
+                    name: entry.to_owned(),
+                });
+            }
+        }
+        if targets.is_empty() {
+            return Err(usage_error(
+                "scale requires a resource type and object name",
+            ));
+        }
+        return Ok(targets);
+    }
+    if args.resource.trim().is_empty() || !has_explicit_name {
         return Err(usage_error(
             "scale requires a resource type and object name",
         ));

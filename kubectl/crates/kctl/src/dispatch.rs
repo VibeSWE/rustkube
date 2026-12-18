@@ -368,7 +368,11 @@ fn run_autoscale<W: Write>(
 fn run_set<W: Write>(flags: &GlobalFlags, args: &SetArgs, out: &mut W) -> Result<(), KctlError> {
     let runtime = build_runtime()?;
     runtime.block_on(async {
-        let ctx = CommandContext::connect(flags).await?;
+        let ctx = if args.local {
+            CommandContext::offline(flags.namespace.as_deref().unwrap_or("default"))
+        } else {
+            CommandContext::connect(flags).await?
+        };
         kctl_cmd_workloads::run_set(&ctx, args, out).await?;
         Ok(())
     })

@@ -234,6 +234,8 @@ struct MockState {
     server_defaults: Option<String>,
     foo_discovery: bool,
     raw_list_responses: BTreeMap<String, String>,
+    request_headers: Vec<(String, String, Option<String>, Option<String>)>,
+    patch_failures: BTreeMap<ObjKey, Vec<(u16, String, String)>>,
 }
 
 #[derive(Clone)]
@@ -252,6 +254,8 @@ impl MockServer {
                 server_defaults: None,
                 foo_discovery: false,
                 raw_list_responses: BTreeMap::new(),
+                request_headers: Vec::new(),
+                patch_failures: BTreeMap::new(),
             })),
         }
     }
@@ -403,6 +407,38 @@ impl MockServer {
 
     fn clear_log(&self) {
         self.inner.lock().unwrap().requests.clear();
+    }
+
+    fn request_header_log(&self) -> Vec<(String, String, Option<String>, Option<String>)> {
+        self.inner.lock().unwrap().request_headers.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_next_patch(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        name: &str,
+        code: u16,
+        reason: &str,
+        message: &str,
+    ) {
+        let key = ObjKey {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .patch_failures
+            .entry(key)
+            .or_default()
+            .push((code, reason.to_owned(), message.to_owned()));
     }
 }
 
@@ -861,12 +897,28 @@ async fn handle_request(
         .uri
         .path_and_query()
         .map_or_else(|| parts.uri.to_string(), |pq| pq.as_str().to_owned());
-    server
-        .inner
-        .lock()
-        .unwrap()
-        .requests
-        .push((method.clone(), request_target));
+    let authorization = parts
+        .headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let accept_encoding = parts
+        .headers
+        .get("accept-encoding")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    {
+        let mut state = server.inner.lock().unwrap();
+        state
+            .requests
+            .push((method.clone(), request_target.clone()));
+        state.request_headers.push((
+            method.clone(),
+            request_target,
+            authorization,
+            accept_encoding,
+        ));
+    }
 
     let foo_discovery = server.inner.lock().unwrap().foo_discovery;
     let response = match path.as_str() {
@@ -1093,6 +1145,16 @@ fn handle_resource(
                 namespace: route.namespace.clone(),
                 name: name.to_owned(),
             };
+            let injected_failure = state.patch_failures.get_mut(&key).and_then(|failures| {
+                if failures.is_empty() {
+                    None
+                } else {
+                    Some(failures.remove(0))
+                }
+            });
+            if let Some((code, reason, message)) = injected_failure {
+                return status_error(code, &reason, &message);
+            }
             let existing_json = state.store.get(&key).map(|object| object.json.clone());
             let Ok(patch_doc) = parse_object_bytes(body_bytes) else {
                 return status_error(400, "BadRequest", "invalid patch body");
@@ -7199,5 +7261,324 @@ async fn wait_selector_without_matches_polls_until_timeout() {
     assert!(
         list_requests >= 2,
         "selector wait must keep polling for targets: {list_requests}"
+    );
+}
+
+#[tokio::test]
+async fn get_default_chunk_size_sends_limit_500() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get with default chunk-size");
+    assert_eq!(text_of(&out), "pod/pod-a\n");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "GET"
+                && target.starts_with("/api/v1/namespaces/default/pods")
+                && target_has_query_param(target, "limit=500")
+        }),
+        "default chunk-size must send limit=500: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn delete_now_sends_grace_period_one() {
+    let env = setup_env().await;
+    let cm = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-now","namespace":"default"},"data":{"A":"one"}}"#;
+    env.server
+        .seed_object("", "v1", "configmaps", Some("default"), "cm-now", cm);
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["configmap".to_owned()],
+            names: vec!["cm-now".to_owned()],
+            now: true,
+            ..DeleteArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("delete --now");
+    assert_eq!(text_of(&out), "configmap \"cm-now\" deleted\n");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "DELETE"
+                && target.starts_with("/api/v1/namespaces/default/configmaps/cm-now")
+                && target_has_query_param(target, "gracePeriodSeconds=1")
+        }),
+        "delete --now must send gracePeriodSeconds=1: {log:?}"
+    );
+
+    let cm2 = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-now-explicit","namespace":"default"},"data":{"A":"one"}}"#;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-now-explicit",
+        cm2,
+    );
+    env.server.clear_log();
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["configmap".to_owned()],
+            names: vec!["cm-now-explicit".to_owned()],
+            now: true,
+            grace_period: Some(5),
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("delete --now with explicit grace period");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "DELETE"
+                && target.starts_with("/api/v1/namespaces/default/configmaps/cm-now-explicit")
+                && target_has_query_param(target, "gracePeriodSeconds=5")
+        }),
+        "explicit grace-period must win over --now: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn apply_force_deletes_and_recreates_on_conflict_and_invalid() {
+    for (code, reason, name) in [
+        (409u16, "Conflict", "cm-force-conflict"),
+        (422u16, "Invalid", "cm-force-invalid"),
+    ] {
+        let env = setup_env().await;
+        let existing = format!(
+            r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"{name}","namespace":"default"}},"data":{{"A":"old"}}}}"#
+        );
+        env.server
+            .seed_object("", "v1", "configmaps", Some("default"), name, &existing);
+        let tmp = TempDir::new("apply-force");
+        let manifest = tmp.path().join("cm.yaml");
+        fs::write(
+            &manifest,
+            format!(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {name}\n  namespace: default\ndata:\n  A: new\n"
+            ),
+        )
+        .expect("write manifest");
+        env.server.fail_next_patch(
+            "",
+            "v1",
+            "configmaps",
+            Some("default"),
+            name,
+            code,
+            reason,
+            "injected patch failure",
+        );
+        env.server.clear_log();
+        let mut out = Vec::new();
+        run_apply(
+            &env.ctx,
+            &ApplyArgs {
+                filename: Some(manifest),
+                force: true,
+                ..ApplyArgs::default()
+            },
+            &mut out,
+        )
+        .await
+        .expect("apply --force should delete and recreate");
+        let text = text_of(&out);
+        assert!(
+            text.contains(&format!("configmap/{name} configured")),
+            "expected configured status line, got: {text}"
+        );
+        let stored = env
+            .server
+            .stored_json("configmaps", name)
+            .expect("recreated object stored");
+        assert!(stored.contains("\"A\":\"new\""), "stored object: {stored}");
+        assert!(
+            stored.contains("kubectl.kubernetes.io/last-applied-configuration"),
+            "recreated object must carry last-applied annotation: {stored}"
+        );
+        let log = env.server.request_log();
+        let patch_index = log
+            .iter()
+            .position(|(method, target)| {
+                method == "PATCH"
+                    && target.starts_with(&format!("/api/v1/namespaces/default/configmaps/{name}"))
+            })
+            .expect("PATCH request");
+        let delete_index = log
+            .iter()
+            .position(|(method, target)| {
+                method == "DELETE"
+                    && target.starts_with(&format!("/api/v1/namespaces/default/configmaps/{name}"))
+            })
+            .expect("DELETE request");
+        let post_index = log
+            .iter()
+            .position(|(method, target)| {
+                method == "POST" && target.starts_with("/api/v1/namespaces/default/configmaps")
+            })
+            .expect("POST request");
+        assert!(
+            patch_index < delete_index && delete_index < post_index,
+            "force must PATCH then DELETE then POST: {log:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_without_force_returns_conflict_without_deleting() {
+    let env = setup_env().await;
+    let existing = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-no-force","namespace":"default"},"data":{"A":"old"}}"#;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-no-force",
+        existing,
+    );
+    let tmp = TempDir::new("apply-no-force");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-no-force\n  namespace: default\ndata:\n  A: new\n",
+    )
+    .expect("write manifest");
+    env.server.fail_next_patch(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-no-force",
+        409,
+        "Conflict",
+        "injected conflict",
+    );
+    env.server.clear_log();
+    let error = run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("apply without force must fail");
+    assert_eq!(error.kind(), CmdErrorKind::Conflict);
+    let log = env.server.request_log();
+    assert!(
+        !log.iter()
+            .any(|(method, _target)| method == "DELETE" || method == "POST"),
+        "apply without force must not delete or recreate: {log:?}"
+    );
+    let stored = env
+        .server
+        .stored_json("configmaps", "cm-no-force")
+        .expect("existing object still stored");
+    assert!(stored.contains("\"A\":\"old\""), "stored object: {stored}");
+}
+
+#[tokio::test]
+async fn global_flags_user_and_cluster_forward_to_resolved_context() {
+    let (server_a, url_a) = MockServer::start().await;
+    let (server_b, url_b) = MockServer::start().await;
+    let tmp = TempDir::new("global-user-cluster");
+    let kubeconfig = tmp.path().join("kubeconfig");
+    let yaml = format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: ctx-a\nclusters:\n- name: cluster-a\n  cluster:\n    server: {url_a}\n- name: cluster-b\n  cluster:\n    server: {url_b}\ncontexts:\n- name: ctx-a\n  context:\n    cluster: cluster-a\n    user: user-a\n    namespace: ns-a\n- name: ctx-b\n  context:\n    cluster: cluster-b\n    user: user-b\n    namespace: ns-b\nusers:\n- name: user-a\n  user:\n    token: token-a\n- name: user-b\n  user:\n    token: token-b\n"
+    );
+    fs::write(&kubeconfig, yaml).expect("write kubeconfig");
+    let flags = GlobalFlags {
+        kubeconfig: Some(kubeconfig),
+        cache_dir: Some(tmp.path().join("cache")),
+        cluster: Some("cluster-b".to_owned()),
+        user: Some("user-b".to_owned()),
+        ..GlobalFlags::default()
+    };
+    let ctx = CommandContext::connect(&flags).await.expect("connect");
+    let client = ctx.client().expect("connected client");
+    assert_eq!(client.base_url(), url_b);
+    assert_eq!(ctx.default_namespace(), "ns-a");
+    assert!(server_a.request_log().is_empty());
+    let log = server_b.request_header_log();
+    assert!(
+        !log.is_empty(),
+        "expected discovery requests on overridden cluster"
+    );
+    assert!(
+        log.iter()
+            .all(|(_method, _target, authorization, _accept_encoding)| {
+                authorization.as_deref() == Some("Bearer token-b")
+            }),
+        "expected overridden user token on every request: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn global_flag_disable_compression_omits_accept_encoding() {
+    let (server, base_url) = MockServer::start().await;
+    let tmp = TempDir::new("global-disable-compression");
+    let kubeconfig = tmp.path().join("kubeconfig");
+    let yaml = format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: test\nclusters:\n- name: test\n  cluster:\n    server: {base_url}\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\n    namespace: default\nusers:\n- name: test\n  user:\n    token: test-token\n"
+    );
+    fs::write(&kubeconfig, yaml).expect("write kubeconfig");
+    let flags = GlobalFlags {
+        kubeconfig: Some(kubeconfig),
+        cache_dir: Some(tmp.path().join("cache")),
+        disable_compression: true,
+        ..GlobalFlags::default()
+    };
+    let ctx = CommandContext::connect(&flags).await.expect("connect");
+    assert!(ctx.client().is_some());
+    let log = server.request_header_log();
+    assert!(!log.is_empty(), "expected discovery requests");
+    assert!(
+        log.iter()
+            .all(|(_method, _target, _authorization, accept_encoding)| accept_encoding.is_none()),
+        "disable-compression must omit Accept-Encoding: {log:?}"
+    );
+
+    let normal_env = setup_env().await;
+    let normal_log = normal_env.server.request_header_log();
+    assert!(
+        normal_log
+            .iter()
+            .any(
+                |(_method, _target, _authorization, accept_encoding)| accept_encoding
+                    .as_deref()
+                    .is_some_and(|value| value.contains("gzip"))
+            ),
+        "default compression should send Accept-Encoding: gzip: {normal_log:?}"
     );
 }

@@ -66,6 +66,8 @@ pub struct DrainArgs {
     pub disable_eviction: bool,
     /// Label selector restricting which pods are drained (`--pod-selector`).
     pub pod_selector: Option<String>,
+    /// Skip waiting for pod deletion after this timeout in seconds (`--skip-wait-for-delete-timeout`).
+    pub skip_wait_for_delete_timeout_secs: u64,
 }
 
 async fn patch_unschedulable(
@@ -455,6 +457,7 @@ pub async fn run_drain(
                 .await?;
             write_line(out, &format!("pod/{name} deleted"))?;
         } else {
+            write_line(out, &format!("evicting pod {namespace}/{name}"))?;
             evict_pod(client, &namespace, &name, args.grace_period, args.dry_run).await?;
             write_line(out, &format!("pod/{name} evicted"))?;
         }

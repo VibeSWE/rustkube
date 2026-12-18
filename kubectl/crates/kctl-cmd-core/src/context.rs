@@ -49,6 +49,12 @@ pub struct GlobalFlags {
     pub as_user_extra: Vec<(String, String)>,
     /// Request logging verbosity (`-v`/`--v`).
     pub verbosity: u8,
+    /// Kubeconfig user name override (`--user`).
+    pub user: Option<String>,
+    /// Kubeconfig cluster name override (`--cluster`).
+    pub cluster: Option<String>,
+    /// When `true`, disable response compression (`--disable-compression`).
+    pub disable_compression: bool,
 }
 
 /// Execution context holding the connected client, REST mapper, namespace, and schema registry.
@@ -99,6 +105,8 @@ impl CommandContext {
         let config = load_with_explicit(flags.kubeconfig.as_deref())?;
         let overrides = Overrides {
             context: flags.context.clone(),
+            cluster: flags.cluster.clone(),
+            user: flags.user.clone(),
             namespace: flags.namespace.clone(),
             server: flags.server.clone(),
             token: flags.token.as_deref().map(SecretString::new),
@@ -109,7 +117,10 @@ impl CommandContext {
             impersonate_user_extra: flags.as_user_extra.clone(),
             ..Overrides::default()
         };
-        let resolved = resolve_context(&config, &overrides)?;
+        let mut resolved = resolve_context(&config, &overrides)?;
+        if flags.disable_compression {
+            resolved.disable_compression = true;
+        }
         let mut options = ClientOptions::default();
         if let Some(seconds) = flags.request_timeout_secs {
             options.request_timeout = Duration::from_secs(seconds.max(1));

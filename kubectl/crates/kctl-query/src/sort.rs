@@ -1,6 +1,7 @@
 //! `--sort-by` list ordering over compiled jsonpath keys.
 
 use core::cmp::Ordering;
+use std::borrow::Cow;
 
 use kctl_dyndoc::{DynDoc, DynNode, NodeId};
 
@@ -23,7 +24,8 @@ pub fn sort_list_indices(
     list_node: NodeId,
     expr: &str,
 ) -> Result<Vec<usize>, QueryError> {
-    let path = parse_path_expression_maybe_braced(expr)?;
+    let normalized = normalize_sort_expr(expr);
+    let path = parse_path_expression_maybe_braced(&normalized)?;
     let items = list_items(doc, list_node)?;
     let mut scratch = QueryScratch::new();
     let mut keys: Vec<Option<NodeId>> = Vec::with_capacity(items.len());
@@ -37,6 +39,32 @@ pub fn sort_list_indices(
         compare_keys(doc, &keys, left, right).then_with(|| left.cmp(&right))
     });
     Ok(indices)
+}
+
+fn needs_dot_prefix(expr: &str) -> bool {
+    !expr.is_empty()
+        && !expr
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| matches!(byte, b'.' | b'$' | b'@' | b'['))
+}
+
+fn normalize_sort_expr(src: &str) -> Cow<'_, str> {
+    let trimmed = src.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        let inner = inner.trim();
+        if needs_dot_prefix(inner) {
+            return Cow::Owned(format!(".{inner}"));
+        }
+        return Cow::Borrowed(trimmed);
+    }
+    if needs_dot_prefix(trimmed) {
+        return Cow::Owned(format!(".{trimmed}"));
+    }
+    Cow::Borrowed(trimmed)
 }
 
 fn list_items(doc: &DynDoc, list_node: NodeId) -> Result<&[NodeId], QueryError> {

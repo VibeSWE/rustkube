@@ -33,7 +33,9 @@ use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_workloads::*;
 use kctl_discovery::RestMapper;
 use kctl_dyndoc::{DynDoc, NodeId, ParseLimits, ScratchBuf, encode_json, parse_json};
-use kctl_patch::{SmpSchemaLookup, apply_merge_patch, apply_strategic_merge_patch};
+use kctl_patch::{
+    SmpSchemaLookup, apply_json_patch, apply_merge_patch, apply_strategic_merge_patch,
+};
 use tokio::net::TcpListener;
 
 #[derive(Clone, Debug)]
@@ -670,7 +672,12 @@ fn handle_patch(
         return status_error(400, "BadRequest", "invalid patch body");
     };
     let content_type = req.header("content-type").unwrap_or("");
-    let merged = if content_type.contains("strategic-merge-patch") {
+    let merged = if content_type.contains("json-patch") {
+        match apply_json_patch(&live, &patch_doc) {
+            Ok(doc) => doc,
+            Err(error) => return status_error(422, "Invalid", &error.to_string()),
+        }
+    } else if content_type.contains("strategic-merge-patch") {
         match apply_strategic_merge_patch(&live, &patch_doc, &SmpSchemaLookup::new()) {
             Ok(doc) => doc,
             Err(error) => return status_error(422, "Invalid", &error.to_string()),
@@ -5014,4 +5021,242 @@ async fn drain_pod_selector_filters_listed_pods() {
     );
     assert!(!mock.contains("", "pods", Some("default"), "pod-web"));
     assert!(mock.contains("", "pods", Some("default"), "pod-other"));
+}
+
+#[tokio::test]
+async fn scale_all_selector_and_multiple_targets() {
+    let (_server, mock, ctx) = harness().await;
+    for (name, app, replicas) in [
+        ("dep-a", "web", 1),
+        ("dep-b", "web", 2),
+        ("dep-c", "other", 3),
+    ] {
+        mock.seed(
+            "apps",
+            "deployments",
+            Some("default"),
+            &format!(
+                r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"{name}","namespace":"default","labels":{{"app":"{app}"}}}},"spec":{{"replicas":{replicas},"selector":{{"matchLabels":{{"app":"{app}"}}}},"template":{{"metadata":{{"labels":{{"app":"{app}"}}}},"spec":{{"containers":[{{"name":"web","image":"nginx"}}]}}}}}}}}"#
+            ),
+        );
+    }
+
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            resource: "deployment".to_owned(),
+            replicas: 5,
+            all: true,
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale all");
+    let text = String::from_utf8(out).expect("utf8");
+    let pos_a = text.find("deployment/dep-a scaled").expect("dep-a status");
+    let pos_b = text.find("deployment/dep-b scaled").expect("dep-b status");
+    let pos_c = text.find("deployment/dep-c scaled").expect("dep-c status");
+    assert!(pos_a < pos_b && pos_b < pos_c, "{text}");
+    for name in ["dep-a", "dep-b", "dep-c"] {
+        let dep = mock.stored_doc("apps", "deployments", Some("default"), name);
+        assert_eq!(jint(&dep, &["spec", "replicas"]), Some(5));
+    }
+
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            resource: "deployment".to_owned(),
+            replicas: 6,
+            selector: Some("app=web".to_owned()),
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale selector");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("deployment/dep-a scaled"), "{text}");
+    assert!(text.contains("deployment/dep-b scaled"), "{text}");
+    assert!(!text.contains("dep-c"), "{text}");
+    assert_eq!(
+        jint(
+            &mock.stored_doc("apps", "deployments", Some("default"), "dep-c"),
+            &["spec", "replicas"]
+        ),
+        Some(5)
+    );
+
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            resource: "deployment".to_owned(),
+            name: "dep-a".to_owned(),
+            replicas: 7,
+            extra_targets: vec!["dep-c".to_owned(), "deployment/dep-b".to_owned()],
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale multiple targets");
+    let text = String::from_utf8(out).expect("utf8");
+    let pos_a = text.find("deployment/dep-a scaled").expect("dep-a status");
+    let pos_c = text.find("deployment/dep-c scaled").expect("dep-c status");
+    let pos_b = text.find("deployment/dep-b scaled").expect("dep-b status");
+    assert!(pos_a < pos_c && pos_c < pos_b, "{text}");
+    for name in ["dep-a", "dep-b", "dep-c"] {
+        let dep = mock.stored_doc("apps", "deployments", Some("default"), name);
+        assert_eq!(jint(&dep, &["spec", "replicas"]), Some(7));
+    }
+}
+
+#[tokio::test]
+async fn set_selector_manifest_local_output_and_server_replace() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "services",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"svc-sel","namespace":"default"},"spec":{"selector":{"app":"old","tier":"legacy"},"ports":[{"port":80}]}}"#,
+    );
+    let manifest_text = "apiVersion: v1\nkind: Service\nmetadata:\n  name: svc-sel\n  namespace: default\nspec:\n  selector:\n    app: old\n    tier: legacy\n  ports:\n  - port: 80\n";
+    let manifest = write_manifest("set-selector.yaml", manifest_text);
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Selector {
+                selector: "app=new".to_owned(),
+            }),
+            filename: Some(manifest.clone()),
+            local: true,
+            output: Some("yaml".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set selector local");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("selector:"), "{text}");
+    assert!(text.contains("app: new"), "{text}");
+    assert!(!text.contains("tier"), "{text}");
+    assert!(
+        text.contains("ports:"),
+        "unrelated spec fields must be preserved: {text}"
+    );
+    assert!(
+        server.requests()[before..].is_empty(),
+        "local selector mutation must not call the API server"
+    );
+    let live = mock.stored_doc("", "services", Some("default"), "svc-sel");
+    assert_eq!(jstr(&live, &["spec", "selector", "app"]), Some("old"));
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Selector {
+                selector: "app=new".to_owned(),
+            }),
+            filename: Some(manifest.clone()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set selector patch");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("service/svc-sel selector updated"), "{text}");
+    let live = mock.stored_doc("", "services", Some("default"), "svc-sel");
+    assert_eq!(jstr(&live, &["spec", "selector", "app"]), Some("new"));
+    assert_eq!(jstr(&live, &["spec", "selector", "tier"]), None);
+    let patches: Vec<TestRequest> = server.requests()[before..]
+        .iter()
+        .filter(|request| request.method == Method::PATCH)
+        .cloned()
+        .collect();
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert!(
+        patches[0].uri.contains("fieldManager=kubectl-set"),
+        "{}",
+        patches[0].uri
+    );
+    assert_eq!(
+        patches[0].header("content-type"),
+        Some("application/json-patch+json")
+    );
+    if let Err(_error) = fs::remove_file(&manifest) {}
+}
+
+#[tokio::test]
+async fn auth_reconcile_client_dry_run_go_template_output() {
+    let (server, _mock, ctx) = harness().await;
+    let manifest = write_manifest(
+        "reconcile-template.yaml",
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: testing-CR\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\"]\n  verbs: [\"get\"]\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: testing-CRB\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: testing-CR\nsubjects:\n- apiGroup: rbac.authorization.k8s.io\n  kind: User\n  name: alice\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: testing-RB\n  namespace: default\nroleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: Role\n  name: testing-R\nsubjects:\n- apiGroup: rbac.authorization.k8s.io\n  kind: User\n  name: bob\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: testing-R\n  namespace: default\nrules:\n- apiGroups: [\"\"]\n  resources: [\"configmaps\"]\n  verbs: [\"get\"]\n",
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(manifest.clone()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("go-template={{.metadata.name}}:".to_owned()),
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("auth reconcile template output");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "testing-CR:testing-CRB:testing-RB:testing-R:");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method == Method::GET),
+        "client dry run must not issue writes"
+    );
+    if let Err(_error) = fs::remove_file(&manifest) {}
+}
+
+#[tokio::test]
+async fn drain_skip_wait_timeout_prints_evicting_pod_line() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-skip","uid":"n-skip"},"spec":{"unschedulable":false}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"test-pod-1","namespace":"default","deletionTimestamp":"2020-01-01T00:00:00Z","ownerReferences":[{"kind":"ReplicaSet","name":"rs","uid":"rs-uid"}]},"spec":{"nodeName":"node-skip","containers":[{"name":"app","image":"app:1"}]},"status":{"phase":"Running"}}"#,
+    );
+    let mut out = Vec::new();
+    run_drain(
+        &ctx,
+        &DrainArgs {
+            node: "node-skip".to_owned(),
+            skip_wait_for_delete_timeout_secs: 1,
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("drain skip wait");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("evicting pod default/test-pod-1"), "{text}");
+    assert!(!mock.contains("", "pods", Some("default"), "test-pod-1"));
 }

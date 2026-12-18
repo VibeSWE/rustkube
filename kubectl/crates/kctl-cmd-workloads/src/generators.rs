@@ -6,8 +6,8 @@ use kctl_client::{CreateOptions, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
-    DryRunMode, collect_all_source_docs, namespace_for, qualified_singular_name, require_doc_name,
-    resolve_doc_resource_async,
+    DryRunMode, collect_all_source_docs, doc_api_version, doc_kind, namespace_for,
+    qualified_singular_name, require_doc_name, resolve_doc_resource_async, split_api_version,
 };
 use kctl_wire::MIME_JSON;
 
@@ -71,6 +71,16 @@ pub struct SetArgs {
     pub dry_run: DryRunMode,
     /// Apply the action to every object of the resource in scope (`--all`).
     pub all: bool,
+    /// Optional output format applied to mutated manifest documents.
+    pub output: Option<String>,
+    /// Optional manifest file (`-f`/`--filename`) targeting objects.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest files targeting objects.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recurse into directories supplied via filenames.
+    pub filename_recursive: bool,
+    /// Mutate loaded manifest documents locally without contacting the API server.
+    pub local: bool,
 }
 
 /// Arguments for `expose`.
@@ -247,6 +257,10 @@ pub async fn run_set(
     args: &SetArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    let has_manifest = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if matches!(args.action.as_ref(), Some(SetAction::Selector { .. })) && has_manifest {
+        return run_set_selector_manifest(ctx, args, out).await;
+    }
     let client = ctx.require_client()?;
     if args.resource.trim().is_empty() {
         return Err(usage_error("set requires a resource type and object name"));
@@ -292,6 +306,128 @@ pub async fn run_set(
         return Err(usage_error("set requires a resource type and object name"));
     }
     run_set_one(ctx, client, &resource, namespace.as_deref(), args, out).await
+}
+
+fn replace_spec_selector(
+    doc: &kctl_dyndoc::DynDoc,
+    selector: J,
+) -> Result<kctl_dyndoc::DynDoc, CmdError> {
+    let J::Object(mut root) = node_j(doc, doc.root()) else {
+        return Err(usage_error("cannot set selector on a non-object document"));
+    };
+    let mut spec_pairs = match root.iter().find(|(key, _)| key == "spec") {
+        Some((_, J::Object(pairs))) => pairs.clone(),
+        Some(_) => return Err(usage_error("cannot set selector: spec is not an object")),
+        None => Vec::new(),
+    };
+    if let Some(slot) = spec_pairs.iter_mut().find(|(key, _)| key == "selector") {
+        slot.1 = selector;
+    } else {
+        spec_pairs.push(("selector".to_owned(), selector));
+    }
+    if let Some(slot) = root.iter_mut().find(|(key, _)| key == "spec") {
+        slot.1 = J::Object(spec_pairs);
+    } else {
+        root.push(("spec".to_owned(), J::Object(spec_pairs)));
+    }
+    j_doc(&J::Object(root))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_set_selector_manifest(
+    ctx: &CommandContext,
+    args: &SetArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let Some(SetAction::Selector { selector }) = args.action.as_ref() else {
+        return Err(usage_error("set requires an action"));
+    };
+    let entries = parse_selector_entries(selector)?;
+    if entries.is_empty() {
+        return Err(usage_error("set selector requires a non-empty selector"));
+    }
+    let selector_pairs: Vec<(String, J)> = entries
+        .into_iter()
+        .filter(|(_, value)| !matches!(value, J::Null))
+        .collect();
+    let selector_value = J::obj_s(selector_pairs);
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    let local = args.local || args.dry_run == DryRunMode::Client;
+    for doc in &docs {
+        let api_version = doc_api_version(doc)
+            .ok_or_else(|| usage_error("resource manifest is missing apiVersion"))?;
+        let kind = doc_kind(doc).ok_or_else(|| usage_error("resource manifest is missing kind"))?;
+        let (group, version) = split_api_version(api_version);
+        let resource = ctx.resolve_gvk(group, version, kind).await?;
+        let name = require_doc_name(doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(doc),
+        );
+        let render_resource = qualified_singular_name(&resource);
+        if local {
+            let updated = replace_spec_selector(doc, selector_value.clone())?;
+            if !render_doc_output(&render_resource, &updated, args.output.as_deref(), out)? {
+                write_line(
+                    out,
+                    &format!(
+                        "{}/{} selector updated{}",
+                        singular(&resource),
+                        name,
+                        args.dry_run.status_suffix()
+                    ),
+                )?;
+            }
+            continue;
+        }
+        let patch = j_doc(&J::arr(vec![J::obj(vec![
+            ("op", J::s("add")),
+            ("path", J::s("/spec/selector")),
+            ("value", selector_value.clone()),
+        ])]))?;
+        let client = ctx.require_client()?;
+        let response = patch_object_with_options(
+            client,
+            &resource.gvr(),
+            namespace.as_deref(),
+            &name,
+            &patch,
+            PatchType::Json,
+            args.dry_run.api_value(),
+            None,
+            Some("kubectl-set"),
+        )
+        .await?;
+        if args.output.is_some() {
+            let rendered_doc = if response.body().is_empty() {
+                replace_spec_selector(doc, selector_value.clone())?
+            } else {
+                response.json_doc()?
+            };
+            if render_doc_output(&render_resource, &rendered_doc, args.output.as_deref(), out)? {
+                continue;
+            }
+        }
+        write_line(
+            out,
+            &format!(
+                "{}/{} selector updated{}",
+                singular(&resource),
+                name,
+                args.dry_run.status_suffix()
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]

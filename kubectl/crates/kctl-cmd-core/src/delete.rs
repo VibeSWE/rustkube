@@ -61,6 +61,8 @@ pub struct DeleteArgs {
     pub output: Option<String>,
     /// Raw API path and query string (`--raw /api/v1/...`); bypasses resource rendering.
     pub raw: Option<String>,
+    /// Delete immediately with a grace period of 1 second unless overridden (`--now`).
+    pub now: bool,
 }
 
 impl Default for DeleteArgs {
@@ -86,6 +88,7 @@ impl Default for DeleteArgs {
             wait: true,
             output: None,
             raw: None,
+            now: false,
         }
     }
 }
@@ -152,7 +155,10 @@ pub async fn run_delete(
     };
     let mut delete_options = DeleteOptions {
         dry_run: args.dry_run.api_value().map(str::to_owned),
-        grace_period_seconds: args.grace_period.or_else(|| args.force.then_some(0)),
+        grace_period_seconds: args
+            .grace_period
+            .or_else(|| args.force.then_some(0))
+            .or_else(|| args.now.then_some(1)),
         propagation_policy: parse_cascade(args.cascade.as_deref())?,
         accept: output_format.is_some().then(|| MIME_JSON.to_owned()),
         ..DeleteOptions::default()

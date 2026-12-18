@@ -15,7 +15,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, doc_kind, doc_namespace, field, get_json, j_doc, node_j,
-    path_bool, path_str, usage_error, write_line, write_table, write_text,
+    path_bool, path_str, render_doc_output, usage_error, write_line, write_table, write_text,
 };
 
 /// Arguments for `auth can-i`.
@@ -59,6 +59,8 @@ pub struct AuthReconcileArgs {
     pub remove_extra_subjects: bool,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Optional output format applied to reconciled RBAC documents.
+    pub output: Option<String>,
 }
 
 /// Decision applied by `certificate approve|deny`.
@@ -400,7 +402,7 @@ pub async fn run_auth_reconcile(
             Err(error) if error.kind() == kctl_cmd_core::CmdErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        if let Some(live) = existing {
+        let result_doc = if let Some(live) = existing {
             let desired_root = node_j(&desired, desired.root());
             let live_root = node_j(&live, live.root());
             let mut updated = live_root.clone();
@@ -449,17 +451,26 @@ pub async fn run_auth_reconcile(
                 }
                 _ => {}
             }
+            let updated_doc = j_doc(&updated)?;
             if changed && args.dry_run != DryRunMode::Client {
-                let updated_doc = j_doc(&updated)?;
                 let body = doc_json_bytes(&updated_doc)?;
                 let options = UpdateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     accept: Some(MIME_JSON.to_owned()),
                     ..UpdateOptions::default()
                 };
-                client
+                let response = client
                     .update(&gvr, namespace.as_deref(), &name, &body, &options)
                     .await?;
+                if response.body().is_empty() {
+                    updated_doc
+                } else {
+                    response.json_doc()?
+                }
+            } else if changed {
+                updated_doc
+            } else {
+                live
             }
         } else if args.dry_run != DryRunMode::Client {
             let body = doc_json_bytes(&desired)?;
@@ -468,17 +479,21 @@ pub async fn run_auth_reconcile(
                 accept: Some(MIME_JSON.to_owned()),
                 ..CreateOptions::default()
             };
-            client
+            let response = client
                 .create(&gvr, namespace.as_deref(), &body, &options)
                 .await?;
+            if response.body().is_empty() {
+                desired
+            } else {
+                response.json_doc()?
+            }
+        } else {
+            desired
+        };
+        let render_resource = format!("{}.rbac.authorization.k8s.io", kind.to_ascii_lowercase());
+        if !render_doc_output(&render_resource, &result_doc, args.output.as_deref(), out)? {
+            write_line(out, &format!("{render_resource}/{name} reconciled{suffix}"))?;
         }
-        write_line(
-            out,
-            &format!(
-                "{}.rbac.authorization.k8s.io/{name} reconciled{suffix}",
-                kind.to_ascii_lowercase()
-            ),
-        )?;
     }
     Ok(())
 }

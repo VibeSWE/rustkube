@@ -122,7 +122,11 @@ fn resolve_names(inline: Option<String>, explicit: &[String]) -> Vec<String> {
 }
 
 fn normalized_chunk_size(chunk_size: Option<u32>) -> Option<u32> {
-    chunk_size.filter(|value| *value > 0)
+    match chunk_size {
+        None => Some(500),
+        Some(0) => None,
+        Some(value) => Some(value),
+    }
 }
 
 fn table_result_is_empty(docs: &[DynDoc], table: Option<&Table>) -> bool {
