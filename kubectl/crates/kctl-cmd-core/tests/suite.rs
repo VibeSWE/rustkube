@@ -230,6 +230,7 @@ struct MockState {
     store: BTreeMap<ObjKey, StoredObject>,
     next_rv: u64,
     requests: Vec<(String, String)>,
+    request_bodies: Vec<(String, String, String)>,
     watch_events: BTreeMap<ObjKey, Vec<String>>,
     server_defaults: Option<String>,
     foo_discovery: bool,
@@ -250,6 +251,7 @@ impl MockServer {
                 store: BTreeMap::new(),
                 next_rv: 1,
                 requests: Vec::new(),
+                request_bodies: Vec::new(),
                 watch_events: BTreeMap::new(),
                 server_defaults: None,
                 foo_discovery: false,
@@ -403,6 +405,10 @@ impl MockServer {
 
     fn request_log(&self) -> Vec<(String, String)> {
         self.inner.lock().unwrap().requests.clone()
+    }
+
+    fn request_body_log(&self) -> Vec<(String, String, String)> {
+        self.inner.lock().unwrap().request_bodies.clone()
     }
 
     fn clear_log(&self) {
@@ -912,6 +918,11 @@ async fn handle_request(
         state
             .requests
             .push((method.clone(), request_target.clone()));
+        state.request_bodies.push((
+            method.clone(),
+            request_target.clone(),
+            String::from_utf8_lossy(&body_bytes).into_owned(),
+        ));
         state.request_headers.push((
             method.clone(),
             request_target,
@@ -7044,6 +7055,243 @@ async fn get_watch_request_timeout_exits_cleanly_when_stream_stays_open() {
     );
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("watch server thread");
+}
+
+#[tokio::test]
+async fn get_nodes_all_namespaces_omits_namespace_column() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "nodes",
+        None,
+        "node-1",
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-1"}}"#,
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["nodes".to_owned()],
+            all_namespaces: true,
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get nodes --all-namespaces");
+    let text = text_of(&out);
+    assert!(
+        !text.contains("NAMESPACE"),
+        "cluster-scoped --all-namespaces must not print NAMESPACE: {text}"
+    );
+    assert!(text.starts_with("NAME"), "expected NAME header: {text}");
+}
+
+#[tokio::test]
+async fn create_manifest_strips_resource_version_and_uid_before_post() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("create-strip");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-strip\n  namespace: default\n  resourceVersion: \"99\"\n  uid: uid-old\ndata:\n  A: new\n",
+    )
+    .expect("write manifest");
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(manifest),
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create -f must strip resourceVersion and uid");
+    assert!(text_of(&out).contains("configmap/cm-strip created"));
+    let bodies = env.server.request_body_log();
+    let post_body = bodies
+        .iter()
+        .find(|(method, target, _body)| {
+            method == "POST" && target.starts_with("/api/v1/namespaces/default/configmaps")
+        })
+        .map(|(_method, _target, body)| body.clone())
+        .expect("POST body");
+    let doc = parse_json(post_body.as_bytes(), ParseLimits::default()).expect("parse POST body");
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert!(doc.get_field(metadata, "resourceVersion").is_none());
+    assert!(doc.get_field(metadata, "uid").is_none());
+}
+
+#[tokio::test]
+async fn apply_force_grace_period_strips_stale_fields_on_recreate() {
+    let env = setup_env().await;
+    let existing = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-force-grace","namespace":"default"},"data":{"A":"old"}}"#;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-force-grace",
+        existing,
+    );
+    let tmp = TempDir::new("apply-force-grace");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-force-grace\n  namespace: default\n  resourceVersion: \"99\"\n  uid: uid-old\n  creationTimestamp: \"2024-01-01T00:00:00Z\"\n  generation: 3\nstatus:\n  phase: old\ndata:\n  A: new\n",
+    )
+    .expect("write manifest");
+    env.server.fail_next_patch(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-force-grace",
+        409,
+        "Conflict",
+        "injected patch failure",
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            force: true,
+            grace_period: Some(10),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("apply --force --grace-period");
+    assert!(text_of(&out).contains("configmap/cm-force-grace configured"));
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "DELETE"
+                && target.starts_with("/api/v1/namespaces/default/configmaps/cm-force-grace")
+                && target_has_query_param(target, "gracePeriodSeconds=10")
+        }),
+        "apply --force delete must forward gracePeriodSeconds=10: {log:?}"
+    );
+    let bodies = env.server.request_body_log();
+    let post_body = bodies
+        .iter()
+        .find(|(method, target, _body)| {
+            method == "POST" && target.starts_with("/api/v1/namespaces/default/configmaps")
+        })
+        .map(|(_method, _target, body)| body.clone())
+        .expect("POST body");
+    let doc = parse_json(post_body.as_bytes(), ParseLimits::default()).expect("parse POST body");
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    for field in ["resourceVersion", "uid", "creationTimestamp", "generation"] {
+        assert!(
+            doc.get_field(metadata, field).is_none(),
+            "recreate POST must strip metadata.{field}: {post_body}"
+        );
+    }
+    assert!(
+        doc.get_field(doc.root(), "status").is_none(),
+        "recreate POST must strip status: {post_body}"
+    );
+}
+
+#[tokio::test]
+async fn get_watch_chunk_size_one_omits_limit_on_watch_request() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    env.server.clear_log();
+    let ctx = env.ctx.with_request_timeout_secs(Some(1));
+    let mut out = Vec::new();
+    run_get(
+        &ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            chunk_size: Some(1),
+            watch: true,
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get --watch --chunk-size=1 must exit cleanly");
+    let log = env.server.request_log();
+    let watch_targets: Vec<&str> = log
+        .iter()
+        .filter(|(method, target)| {
+            method == "GET"
+                && target.starts_with("/api/v1/namespaces/default/pods")
+                && target_has_query_param(target, "watch=true")
+        })
+        .map(|(_, target)| target.as_str())
+        .collect();
+    assert!(!watch_targets.is_empty(), "missing watch request: {log:?}");
+    for target in &watch_targets {
+        assert!(
+            !target.contains("limit="),
+            "watch request must not pass limit: {target}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_watch_only_skips_initial_list() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            watch_only: true,
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get --watch-only");
+    let log = env.server.request_log();
+    let pod_requests: Vec<&(String, String)> = log
+        .iter()
+        .filter(|(method, target)| {
+            method == "GET" && target.starts_with("/api/v1/namespaces/default/pods")
+        })
+        .collect();
+    assert!(!pod_requests.is_empty(), "missing watch request: {log:?}");
+    assert!(
+        pod_requests
+            .iter()
+            .all(|(_, target)| target_has_query_param(target, "watch=true")),
+        "--watch-only must not issue an initial list request: {log:?}"
+    );
 }
 
 #[tokio::test]

@@ -404,7 +404,7 @@ suite = "get"
 
 [[tests]]
 id = "upstream-cmd/get/run_kubectl_all_namespace_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "get"
 

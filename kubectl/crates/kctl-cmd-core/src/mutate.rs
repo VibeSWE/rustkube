@@ -19,7 +19,7 @@ use crate::manifest::{
     CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_name, doc_namespace,
     is_crd_resource, namespace_for, normalize_field_validation, qualified_singular_name,
     require_doc_name, resolve_doc_resource_async, set_annotation, set_metadata_string,
-    singular_name, write_status_line,
+    singular_name, strip_metadata_fields, write_status_line,
 };
 use crate::output::{OutputFormat, OutputOptions, render_output};
 use crate::value::Value;
@@ -2443,6 +2443,7 @@ async fn create_manifest_doc(
             desired = set_metadata_string(&desired, "namespace", ns)?;
         }
     }
+    desired = strip_metadata_fields(&desired, &["resourceVersion", "uid"])?;
     create_doc(
         ctx,
         client,

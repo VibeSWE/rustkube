@@ -81,6 +81,8 @@ pub struct SetArgs {
     pub filename_recursive: bool,
     /// Mutate loaded manifest documents locally without contacting the API server.
     pub local: bool,
+    /// Expected `metadata.resourceVersion` for optimistic concurrency checks (`--resource-version`).
+    pub resource_version: Option<String>,
 }
 
 /// Arguments for `expose`.
@@ -333,6 +335,28 @@ fn replace_spec_selector(
     j_doc(&J::Object(root))
 }
 
+async fn check_set_resource_version(
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    expected: Option<&str>,
+) -> Result<(), CmdError> {
+    let Some(expected_rv) = expected.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let live = get_json(client, &resource.gvr(), namespace, name).await?;
+    let current = path_str(&live, &["metadata", "resourceVersion"]).unwrap_or("");
+    if current != expected_rv {
+        return Err(CmdError::plain(format!(
+            "Error from server (Conflict): Operation cannot be fulfilled on {}/{}: the object has been modified (expected resourceVersion {expected_rv})",
+            singular(resource),
+            name
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_set_selector_manifest(
     ctx: &CommandContext,
@@ -395,6 +419,14 @@ async fn run_set_selector_manifest(
             ("value", selector_value.clone()),
         ])]))?;
         let client = ctx.require_client()?;
+        check_set_resource_version(
+            client,
+            &resource,
+            namespace.as_deref(),
+            &name,
+            args.resource_version.as_deref(),
+        )
+        .await?;
         let response = patch_object_with_options(
             client,
             &resource.gvr(),
@@ -738,6 +770,16 @@ async fn run_set_one(
         }
     };
     if args.dry_run != DryRunMode::Client {
+        if matches!(action, SetAction::Selector { .. }) && !args.local {
+            check_set_resource_version(
+                client,
+                resource,
+                namespace,
+                &args.name,
+                args.resource_version.as_deref(),
+            )
+            .await?;
+        }
         patch_object_with_options(
             client,
             &gvr,

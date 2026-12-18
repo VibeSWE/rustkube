@@ -142,6 +142,8 @@ pub struct ListOptions {
     pub chunk_size: Option<u32>,
     /// Continue token from a previous page (`continue`).
     pub continue_token: Option<String>,
+    /// Object inclusion policy for `Table` responses (`includeObject`).
+    pub include_object: Option<String>,
     /// Append `watch=true`.
     pub watch: bool,
     /// Append `allowWatchBookmarks=true`.
@@ -688,6 +690,7 @@ impl KubeClient {
         if let Some(limit) = opts.limit.or(opts.chunk_size) {
             pairs.push(("limit", limit.to_string()));
         }
+        url::push_query_param(&mut pairs, "includeObject", opts.include_object.as_deref());
         if opts.watch {
             pairs.push(("watch", "true".to_owned()));
         }
@@ -1220,6 +1223,7 @@ impl KubeClient {
         let timeout = self.inner.options.request_timeout;
         let max_bytes = self.inner.options.max_response_bytes;
         let verbosity = self.verbosity;
+        log_request_headers(verbosity, request.headers());
         let started = std::time::Instant::now();
         let future = async {
             let response = self.inner.http.request(request).await.map_err(|err| {
@@ -1274,6 +1278,7 @@ impl KubeClient {
         let full_url = request.uri().to_string();
         let timeout = self.inner.options.request_timeout;
         let verbosity = self.verbosity;
+        log_request_headers(verbosity, request.headers());
         let started = std::time::Instant::now();
         let response: Response<Incoming> =
             match tokio::time::timeout(timeout, self.inner.http.request(request)).await {
@@ -1337,7 +1342,7 @@ fn log_request(verbosity: u8, method: &Method, url: &str, status: StatusCode, el
     }
 }
 
-const SENSITIVE_RESPONSE_HEADERS: [&str; 4] = [
+const SENSITIVE_HEADERS: [&str; 4] = [
     "authorization",
     "proxy-authorization",
     "cookie",
@@ -1359,13 +1364,13 @@ fn canonical_header_name(name: &str) -> String {
     out
 }
 
-fn format_response_headers(headers: &HeaderMap) -> String {
+fn format_headers(label: &str, headers: &HeaderMap) -> String {
     const PREFIX: &str = "I0000 00:00:00.000000       1 round_trippers.go:553]";
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut keys: Vec<&HeaderName> = headers.keys().collect();
     keys.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     for name in keys {
-        if SENSITIVE_RESPONSE_HEADERS.contains(&name.as_str()) {
+        if SENSITIVE_HEADERS.contains(&name.as_str()) {
             continue;
         }
         let canonical = canonical_header_name(name.as_str());
@@ -1376,7 +1381,7 @@ fn format_response_headers(headers: &HeaderMap) -> String {
             ));
         }
     }
-    let mut output = format!("{PREFIX} Response Headers:");
+    let mut output = format!("{PREFIX} {label}:");
     for (name, value) in entries {
         output.push('\n');
         output.push_str(PREFIX);
@@ -1388,10 +1393,21 @@ fn format_response_headers(headers: &HeaderMap) -> String {
     output
 }
 
+fn format_response_headers(headers: &HeaderMap) -> String {
+    format_headers("Response Headers", headers)
+}
+
 #[allow(clippy::print_stderr)]
 fn log_response_headers(verbosity: u8, headers: &HeaderMap) {
     if verbosity >= 8 {
         eprintln!("{}", format_response_headers(headers));
+    }
+}
+
+#[allow(clippy::print_stderr)]
+fn log_request_headers(verbosity: u8, headers: &HeaderMap) {
+    if verbosity >= 8 {
+        eprintln!("{}", format_headers("Request Headers", headers));
     }
 }
 
@@ -1655,8 +1671,8 @@ fn decode_list_page(response: &RawResponse) -> Result<(Vec<DynDoc>, Option<Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, HeaderMap, HeaderValue, Method, StatusCode, format_response_headers,
-        format_response_log,
+        Duration, HeaderMap, HeaderValue, Method, StatusCode, format_headers,
+        format_response_headers, format_response_log,
     };
 
     #[test]
@@ -1724,5 +1740,33 @@ mod tests {
         assert!(!log.contains("Authorization"));
         assert!(!log.contains("Cookie"));
         assert!(!log.contains("secret"));
+    }
+
+    #[test]
+    fn request_headers_use_canonical_title_case_and_include_table_accept() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "accept",
+            HeaderValue::from_static(
+                "application/json;as=Table;v=v1;g=meta.k8s.io,application/json",
+            ),
+        );
+        headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer top-secret"),
+        );
+        headers.insert("user-agent", HeaderValue::from_static("kctl-client/0.1.0"));
+        let log = format_headers("Request Headers", &headers);
+        assert_eq!(
+            log,
+            "I0000 00:00:00.000000       1 round_trippers.go:553] Request Headers:\n\
+             I0000 00:00:00.000000       1 round_trippers.go:553]     Accept: application/json;as=Table;v=v1;g=meta.k8s.io,application/json\n\
+             I0000 00:00:00.000000       1 round_trippers.go:553]     Accept-Encoding: gzip\n\
+             I0000 00:00:00.000000       1 round_trippers.go:553]     User-Agent: kctl-client/0.1.0"
+        );
+        assert!(!log.contains("Authorization"));
+        assert!(!log.contains("authorization"));
+        assert!(!log.contains("top-secret"));
     }
 }

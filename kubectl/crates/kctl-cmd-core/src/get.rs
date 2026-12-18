@@ -51,6 +51,8 @@ pub struct GetArgs {
     pub subresource: Option<String>,
     /// When `true`, stream watch events after the initial result.
     pub watch: bool,
+    /// When `true`, stream watch events without performing an initial list (`--watch-only`).
+    pub watch_only: bool,
     /// Output rendering options.
     pub output: OutputOptions,
     /// Raw API path and query string (`--raw /api/v1`); bypasses resource rendering.
@@ -429,7 +431,11 @@ pub async fn run_get(
         output.sort_by = args.sort_by.clone();
     }
     let multiple = requests.len() > 1;
-    if multiple && !args.watch && is_structured_output(&output.format) {
+    let show_all_namespaces = args.all_namespaces
+        && requests
+            .iter()
+            .any(|request| request.resource.is_namespaced());
+    if multiple && !args.watch && !args.watch_only && is_structured_output(&output.format) {
         let mut docs: Vec<DynDoc> = Vec::new();
         for request in requests {
             let resource = &request.resource;
@@ -482,7 +488,7 @@ pub async fn run_get(
                 }
             }
         }
-        return render_output_list(&docs, None, "", args.all_namespaces, true, &output, out);
+        return render_output_list(&docs, None, "", show_all_namespaces, true, &output, out);
     }
     let mut printed_table = false;
     for request in requests {
@@ -498,17 +504,32 @@ pub async fn run_get(
         } else {
             None
         };
+        let show_namespace = args.all_namespaces && resource.is_namespaced();
         let mut request_output = output.clone();
         if multiple {
             request_output.show_kind = true;
             request_output.kind_prefix = Some(name_resource.clone());
         }
-        let buffer_table = multiple && request_output.is_table() && !args.watch;
+        let buffer_table = multiple && request_output.is_table() && !args.watch && !args.watch_only;
         let mut sink = if buffer_table {
             OutputSink::Buffered(Vec::new())
         } else {
             OutputSink::Direct(out)
         };
+        if args.watch_only {
+            watch_resource(
+                client,
+                resource,
+                &gvr,
+                namespace.as_deref(),
+                args,
+                &request_output,
+                ctx.request_timeout_secs(),
+                &mut sink,
+            )
+            .await?;
+            continue;
+        }
         let mut docs: Vec<DynDoc> = Vec::new();
         let mut table: Option<Table> = None;
         if request.names.is_empty() {
@@ -518,6 +539,7 @@ pub async fn run_get(
                     &gvr,
                     namespace.as_deref(),
                     args,
+                    show_namespace,
                     &request_output,
                     &mut table,
                     &mut docs,
@@ -534,7 +556,7 @@ pub async fn run_get(
                             &docs,
                             table.as_ref(),
                             &name_resource,
-                            args.all_namespaces,
+                            show_namespace,
                             true,
                             &request_output,
                             &mut sink,
@@ -560,7 +582,7 @@ pub async fn run_get(
                             &docs,
                             table.as_ref(),
                             &name_resource,
-                            args.all_namespaces,
+                            show_namespace,
                             true,
                             &request_output,
                             &mut sink,
@@ -586,7 +608,7 @@ pub async fn run_get(
                         &docs,
                         table.as_ref(),
                         &name_resource,
-                        args.all_namespaces,
+                        show_namespace,
                         true,
                         &request_output,
                         &mut sink,
@@ -611,7 +633,7 @@ pub async fn run_get(
                         &docs,
                         table.as_ref(),
                         &name_resource,
-                        args.all_namespaces,
+                        show_namespace,
                         true,
                         &request_output,
                         &mut sink,
@@ -637,7 +659,7 @@ pub async fn run_get(
                     &docs,
                     table.as_ref(),
                     &name_resource,
-                    args.all_namespaces,
+                    show_namespace,
                     true,
                     &request_output,
                     &mut sink,
@@ -681,13 +703,13 @@ pub async fn run_get(
                 &docs,
                 table.as_ref(),
                 &name_resource,
-                args.all_namespaces,
+                show_namespace,
                 false,
                 &request_output,
                 &mut sink,
             )?;
         }
-        if args.watch {
+        if args.watch || args.watch_only {
             watch_resource(
                 client,
                 resource,
@@ -826,11 +848,12 @@ async fn run_get_from_sources(
             }
         }
         let name_resource = qualified_singular_name(&group.resource);
+        let show_namespace = args.all_namespaces && group.resource.is_namespaced();
         render_output_list(
             &docs,
             table.as_ref(),
             &name_resource,
-            args.all_namespaces,
+            show_namespace,
             false,
             &request_output,
             &mut sink,
@@ -861,6 +884,7 @@ async fn try_render_table_fast(
     gvr: &Gvr,
     namespace: Option<&str>,
     args: &GetArgs,
+    show_namespace: bool,
     output: &OutputOptions,
     table: &mut Option<Table>,
     docs: &mut Vec<DynDoc>,
@@ -870,6 +894,7 @@ async fn try_render_table_fast(
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
         chunk_size: normalized_chunk_size(args.chunk_size),
+        include_object: args.sort_by.as_ref().map(|_| "Object".to_owned()),
         as_table: true,
         ..ListOptions::default()
     };
@@ -893,7 +918,7 @@ async fn try_render_table_fast(
                 no_headers: output.no_headers,
                 show_labels: output.show_labels,
                 show_kind: output.show_kind,
-                all_namespaces: args.all_namespaces,
+                all_namespaces: show_namespace,
                 kind_prefix: output.kind_prefix.as_deref(),
             };
             let mut scratch = TableScratch::new();
@@ -1011,6 +1036,7 @@ async fn fetch_table_pages_from(
             field_selector: args.field_selector.clone(),
             chunk_size: normalized_chunk_size(args.chunk_size),
             continue_token: continue_token.clone(),
+            include_object: args.sort_by.as_ref().map(|_| "Object".to_owned()),
             as_table: true,
             ..ListOptions::default()
         };
@@ -1065,6 +1091,7 @@ async fn watch_resource(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let name_resource = qualified_singular_name(resource);
+    let show_namespace = args.all_namespaces && resource.is_namespaced();
     let opts = WatchOptions {
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
@@ -1116,7 +1143,7 @@ async fn watch_resource(
                 std::slice::from_ref(&doc),
                 None,
                 &name_resource,
-                args.all_namespaces,
+                show_namespace,
                 false,
                 output,
                 out,

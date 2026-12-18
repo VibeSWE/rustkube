@@ -2833,6 +2833,48 @@ async fn auth_reconcile_create_union_remove_rolebinding_and_dry_run() {
 }
 
 #[tokio::test]
+async fn auth_reconcile_skips_non_rbac_kinds_in_mixed_manifest() {
+    let (server, mock, ctx) = harness().await;
+    let manifest = write_manifest(
+        "reconcile-mixed.yaml",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: ignored-pod\n  namespace: default\nspec:\n  containers:\n  - name: app\n    image: busybox\n---\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: mixed-role\n  namespace: default\nrules:\n- apiGroups: [\"\"]\n  resources: [\"pods\"]\n  verbs: [\"get\"]\n",
+    );
+    let mut out = Vec::new();
+    run_auth_reconcile(
+        &ctx,
+        &AuthReconcileArgs {
+            filename: Some(manifest.clone()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("go-template={{.metadata.name}}:".to_owned()),
+            ..AuthReconcileArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("mixed reconcile");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "mixed-role:");
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| !request.uri.contains("ignored-pod")),
+        "non-RBAC Pod must be skipped: {:?}",
+        server.requests()
+    );
+    assert!(
+        !mock.contains(
+            "rbac.authorization.k8s.io",
+            "roles",
+            Some("default"),
+            "mixed-role"
+        ),
+        "client dry run must not create the Role"
+    );
+    if let Err(_error) = fs::remove_file(manifest) {}
+}
+
+#[tokio::test]
 async fn events_watch_streams_bookmarks_and_filters_types_and_objects() {
     let (server, mock, ctx) = harness().await;
     mock.seed_watch_event(
@@ -3433,7 +3475,8 @@ async fn rollout_history_and_undo_list_all_objects_and_support_dry_run() {
     .await
     .expect("rollout undo client dry run");
     let text = String::from_utf8(out).expect("utf8");
-    assert!(text.contains("rolled back (dry run)"), "{text}");
+    assert!(text.contains("agent:1"), "{text}");
+    assert!(!text.contains("agent:2"), "{text}");
     let after = server.requests();
     assert!(
         after[before..]
@@ -3496,6 +3539,43 @@ async fn rollout_history_and_undo_list_all_objects_and_support_dry_run() {
     let containers = jnode(&ds, &["spec", "template", "spec", "containers"]).unwrap();
     let first = ds.array(containers).unwrap()[0];
     assert_eq!(jstr_pod(&ds, first, "image"), Some("agent:1"));
+}
+
+#[tokio::test]
+async fn rollout_undo_client_dry_run_prints_previous_revision_yaml() {
+    let (server, mock, ctx) = harness().await;
+    seed_rollout_deployment(&mock).await;
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            resource: "deployment".to_owned(),
+            name: "roll".to_owned(),
+            to_revision: Some(1),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout undo client dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("kind: Deployment"), "{text}");
+    assert!(text.contains("nginx:1.24"), "{text}");
+    assert!(!text.contains("nginx:1.25"), "{text}");
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "client dry run must not PATCH"
+    );
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "roll");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = dep.array(containers).unwrap()[0];
+    assert_eq!(jstr_pod(&dep, first, "image"), Some("nginx:1.25"));
 }
 
 #[tokio::test]
@@ -4381,7 +4461,7 @@ async fn cordon_uncordon_dry_run_modes() {
     .await
     .expect("uncordon client dry run");
     let text = String::from_utf8(out).expect("utf8");
-    assert_eq!(text, "node/127.0.0.1 uncordoned (dry run)\n");
+    assert_eq!(text, "node/127.0.0.1 already uncordoned (dry run)\n");
     let requests = server.requests();
     assert!(
         requests[before..]
@@ -4403,6 +4483,34 @@ async fn cordon_uncordon_dry_run_modes() {
     .await
     .expect("uncordon server dry run");
     let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "node/127.0.0.1 already uncordoned (server dry run)\n");
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "already uncordoned server dry run must not PATCH"
+    );
+
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"127.0.0.1"},"spec":{"unschedulable":true}}"#,
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_uncordon(
+        &ctx,
+        &UncordonArgs {
+            node: "127.0.0.1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+        },
+        &mut out,
+    )
+    .await
+    .expect("uncordon server dry run");
+    let text = String::from_utf8(out).expect("utf8");
     assert_eq!(text, "node/127.0.0.1 uncordoned (server dry run)\n");
     let requests = server.requests();
     assert!(
@@ -4410,6 +4518,28 @@ async fn cordon_uncordon_dry_run_modes() {
             request.method == Method::PATCH && request.uri.contains("dryRun=All")
         }),
         "uncordon server dry run must PATCH with dryRun=All"
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_cordon(
+        &ctx,
+        &CordonArgs {
+            node: "127.0.0.1".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+        },
+        &mut out,
+    )
+    .await
+    .expect("cordon already cordoned server dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "node/127.0.0.1 already cordoned (server dry run)\n");
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "already cordoned server dry run must not PATCH"
     );
 }
 
@@ -5194,6 +5324,82 @@ async fn set_selector_manifest_local_output_and_server_replace() {
         Some("application/json-patch+json")
     );
     if let Err(_error) = fs::remove_file(&manifest) {}
+}
+
+#[tokio::test]
+async fn set_selector_resource_version_matches_and_conflicts() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "services",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"svc-rv","namespace":"default","resourceVersion":"7"},"spec":{"selector":{"app":"old"},"ports":[{"port":80}]}}"#,
+    );
+    let manifest = write_manifest(
+        "set-selector-rv.yaml",
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: svc-rv\n  namespace: default\nspec:\n  selector:\n    app: old\n  ports:\n  - port: 80\n",
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Selector {
+                selector: "app=new".to_owned(),
+            }),
+            filename: Some(manifest.clone()),
+            resource_version: Some("7".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set selector matching resource version");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("service/svc-rv selector updated"), "{text}");
+    let live = mock.stored_doc("", "services", Some("default"), "svc-rv");
+    assert_eq!(jstr(&live, &["spec", "selector", "app"]), Some("new"));
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .any(|request| request.method == Method::GET),
+        "resource-version check must GET the live object"
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    let error = run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Selector {
+                selector: "app=blocked".to_owned(),
+            }),
+            filename: Some(manifest.clone()),
+            resource_version: Some("99".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("mismatched resource version");
+    let message = error.to_string();
+    assert!(
+        message.contains("Error from server (Conflict)"),
+        "{message}"
+    );
+    assert!(message.contains("expected resourceVersion 99"), "{message}");
+    let live = mock.stored_doc("", "services", Some("default"), "svc-rv");
+    assert_eq!(jstr(&live, &["spec", "selector", "app"]), Some("new"));
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "mismatched resource version must not PATCH"
+    );
+    if let Err(_error) = fs::remove_file(manifest) {}
 }
 
 #[tokio::test]

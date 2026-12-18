@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use kctl_client::Gvr;
 use kctl_discovery::{ApiResource, ResourceScope};
-use kctl_dyndoc::{DynDoc, ParseLimits, ScratchBuf, encode_json, parse_json};
+use kctl_dyndoc::{DynDoc, NodeId, ParseLimits, ScratchBuf, encode_json, parse_json};
 use kctl_kustomize::{BuildOptions, LoadRestrictions, build};
 use kctl_openapi::GvkRef;
 use kctl_patch::{SmpSchemaLookup, apply_merge_patch, apply_strategic_merge_patch_outcome};
@@ -623,6 +623,43 @@ pub fn set_metadata_string(doc: &DynDoc, field: &str, value: &str) -> Result<Dyn
         let value_id = builder.push_str(value);
         let metadata = builder.push_object(&[(field, value_id)])?;
         let root = builder.push_object(&[("metadata", metadata)])?;
+        builder.set_root(root);
+    }
+    Ok(apply_merge_patch(doc, &patch)?)
+}
+
+/// Removes the named fields from `metadata` via a JSON merge patch.
+///
+/// # Errors
+/// Returns a transform error when the merge patch cannot be applied.
+pub fn strip_metadata_fields(doc: &DynDoc, fields: &[&str]) -> Result<DynDoc, CmdError> {
+    if fields.is_empty() {
+        return copy_doc(doc);
+    }
+    let mut patch = DynDoc::new_null();
+    {
+        let mut builder = patch.builder();
+        let mut entries: Vec<(&str, NodeId)> = Vec::with_capacity(fields.len());
+        for field in fields {
+            entries.push((*field, builder.push_null()));
+        }
+        let metadata = builder.push_object(&entries)?;
+        let root = builder.push_object(&[("metadata", metadata)])?;
+        builder.set_root(root);
+    }
+    Ok(apply_merge_patch(doc, &patch)?)
+}
+
+/// Removes a top-level field via a JSON merge patch.
+///
+/// # Errors
+/// Returns a transform error when the merge patch cannot be applied.
+pub fn remove_root_field(doc: &DynDoc, field: &str) -> Result<DynDoc, CmdError> {
+    let mut patch = DynDoc::new_null();
+    {
+        let mut builder = patch.builder();
+        let value = builder.push_null();
+        let root = builder.push_object(&[(field, value)])?;
         builder.set_root(root);
     }
     Ok(apply_merge_patch(doc, &patch)?)

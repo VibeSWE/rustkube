@@ -1675,3 +1675,38 @@ async fn paginated_list_orders_continue_before_limit_and_disabled_compression_om
     );
     assert_eq!(delete_request.header("accept-encoding"), None);
 }
+
+#[tokio::test]
+async fn list_include_object_emits_query_parameter() {
+    let server = TestServer::start(|req| {
+        if req.method == Method::GET && req.uri.starts_with("/api/v1/namespaces/demo/pods") {
+            return MockResponse::json(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{},\"items\":[]}",
+            );
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let client = test_client(&server.base_url);
+    client
+        .list(
+            &Gvr::core("pods"),
+            Some("demo"),
+            &ListOptions {
+                include_object: Some("Object".to_owned()),
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("list with includeObject");
+    let list_request = server
+        .requests_matching("GET", "/api/v1/namespaces/demo/pods")
+        .into_iter()
+        .next()
+        .expect("list request");
+    assert_eq!(
+        list_request.uri,
+        "/api/v1/namespaces/demo/pods?includeObject=Object"
+    );
+}

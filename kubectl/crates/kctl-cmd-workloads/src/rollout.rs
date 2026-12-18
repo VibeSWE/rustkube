@@ -7,10 +7,11 @@ use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::DryRunMode;
 use kctl_dyndoc::DynDoc;
+use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, field, field_i64, field_str, get_json, j_doc, map_pairs, node_j, now_rfc3339,
+    J, doc_yaml, field, field_i64, field_str, get_json, j_doc, map_pairs, node_j, now_rfc3339,
     object_namespace, patch_object_with_options, path_node, path_str, singular, usage_error,
     write_line, write_text,
 };
@@ -211,16 +212,20 @@ async fn run_rollout_one(
             write_history_table(out, &rows)
         }
         RolloutAction::Undo => {
-            undo_rollout(ctx, client, resource, namespace, args).await?;
-            write_line(
-                out,
-                &format!(
-                    "{}/{} rolled back{}",
-                    singular(resource),
-                    name,
-                    args.dry_run.status_suffix()
-                ),
-            )
+            if let Some(updated) = undo_rollout(ctx, client, resource, namespace, args).await? {
+                let yaml = doc_yaml(&updated)?;
+                write_text(out, &yaml)
+            } else {
+                write_line(
+                    out,
+                    &format!(
+                        "{}/{} rolled back{}",
+                        singular(resource),
+                        name,
+                        args.dry_run.status_suffix()
+                    ),
+                )
+            }
         }
     }
 }
@@ -614,7 +619,7 @@ async fn undo_rollout(
     resource: &kctl_discovery::ApiResource,
     namespace: Option<&str>,
     args: &RolloutArgs,
-) -> Result<(), CmdError> {
+) -> Result<Option<DynDoc>, CmdError> {
     if resource.kind != "Deployment"
         && resource.kind != "StatefulSet"
         && resource.kind != "DaemonSet"
@@ -635,7 +640,7 @@ async fn undo_rollout(
         .unwrap_or(0);
     let target = args.to_revision.unwrap_or(current - 1);
     if target == current && args.to_revision.is_some() {
-        return Ok(());
+        return Ok(None);
     }
     let Some(entry) = entries.iter().find(|entry| entry.revision == target) else {
         return Err(usage_error(format!(
@@ -662,7 +667,9 @@ async fn undo_rollout(
     }
     let patch = j_doc(&J::Object(patch_pairs))?;
     if args.dry_run == DryRunMode::Client {
-        return Ok(());
+        let live = get_json(client, &resource.gvr(), namespace, &args.name).await?;
+        let updated = apply_merge_patch(&live, &patch)?;
+        return Ok(Some(updated));
     }
     patch_object_with_options(
         client,
@@ -676,5 +683,5 @@ async fn undo_rollout(
         Some("kubectl-rollout"),
     )
     .await?;
-    Ok(())
+    Ok(None)
 }

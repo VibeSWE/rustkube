@@ -11,7 +11,8 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, doc_name, doc_namespace, field, field_str, get_json, j_doc,
-    patch_object, patch_object_with_options, path_str, render_doc_output, usage_error, write_line,
+    patch_object, patch_object_with_options, path_bool, path_str, render_doc_output, usage_error,
+    write_line,
 };
 
 /// Arguments for `cordon`.
@@ -75,12 +76,17 @@ async fn patch_unschedulable(
     node: &str,
     value: bool,
     dry_run: DryRunMode,
-) -> Result<(), CmdError> {
+) -> Result<bool, CmdError> {
     if node.trim().is_empty() {
         return Err(usage_error("node name is required"));
     }
     let client = ctx.require_client()?;
     let resource = ctx.resolve_resource("node").await?;
+    let live = get_json(client, &resource.gvr(), None, node).await?;
+    let already = path_bool(&live, &["spec", "unschedulable"]).unwrap_or(false) == value;
+    if already {
+        return Ok(false);
+    }
     if dry_run != DryRunMode::Client {
         let patch = j_doc(&J::obj(vec![(
             "spec",
@@ -97,7 +103,7 @@ async fn patch_unschedulable(
         )
         .await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Executes `cordon` by patching `spec.unschedulable=true`.
@@ -109,15 +115,26 @@ pub async fn run_cordon(
     args: &CordonArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    patch_unschedulable(ctx, &args.node, true, args.dry_run).await?;
-    write_line(
-        out,
-        &format!(
-            "node/{} cordoned{}",
-            args.node,
-            args.dry_run.status_suffix()
-        ),
-    )
+    let changed = patch_unschedulable(ctx, &args.node, true, args.dry_run).await?;
+    if changed {
+        write_line(
+            out,
+            &format!(
+                "node/{} cordoned{}",
+                args.node,
+                args.dry_run.status_suffix()
+            ),
+        )
+    } else {
+        write_line(
+            out,
+            &format!(
+                "node/{} already cordoned{}",
+                args.node,
+                args.dry_run.status_suffix()
+            ),
+        )
+    }
 }
 
 /// Executes `uncordon` by patching `spec.unschedulable=false`.
@@ -129,15 +146,26 @@ pub async fn run_uncordon(
     args: &UncordonArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    patch_unschedulable(ctx, &args.node, false, args.dry_run).await?;
-    write_line(
-        out,
-        &format!(
-            "node/{} uncordoned{}",
-            args.node,
-            args.dry_run.status_suffix()
-        ),
-    )
+    let changed = patch_unschedulable(ctx, &args.node, false, args.dry_run).await?;
+    if changed {
+        write_line(
+            out,
+            &format!(
+                "node/{} uncordoned{}",
+                args.node,
+                args.dry_run.status_suffix()
+            ),
+        )
+    } else {
+        write_line(
+            out,
+            &format!(
+                "node/{} already uncordoned{}",
+                args.node,
+                args.dry_run.status_suffix()
+            ),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]

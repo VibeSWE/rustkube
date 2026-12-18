@@ -22,9 +22,9 @@ use crate::manifest::{
     CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, copy_doc, doc_annotation,
     doc_api_version, doc_kind, doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string,
     empty_object_doc, is_crd_resource, is_empty_object, namespace_for, normalize_field_validation,
-    qualified_singular_name, require_doc_name, resolve_doc_resource_async, set_annotation,
-    set_metadata_map_value, set_metadata_string, singular_name, split_api_version,
-    write_status_line,
+    qualified_singular_name, remove_root_field, require_doc_name, resolve_doc_resource_async,
+    set_annotation, set_metadata_map_value, set_metadata_string, singular_name, split_api_version,
+    strip_metadata_fields, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -107,6 +107,8 @@ pub struct ApplyArgs {
     /// Delete and recreate an existing object when a client-side patch fails with a
     /// conflict or validation error (`--force`).
     pub force: bool,
+    /// Grace period in seconds forwarded when `--force` deletes an existing object.
+    pub grace_period: Option<i64>,
 }
 
 impl Default for ApplyArgs {
@@ -135,6 +137,7 @@ impl Default for ApplyArgs {
             output: None,
             overwrite: true,
             force: false,
+            grace_period: None,
         }
     }
 }
@@ -508,6 +511,7 @@ async fn run_client_side_apply(
                     Err(error) if args.force && matches!(error.status_code(), Some(409 | 422)) => {
                         let delete_options = DeleteOptions {
                             dry_run: args.dry_run.api_value().map(str::to_owned),
+                            grace_period_seconds: args.grace_period,
                             accept: Some(MIME_JSON.to_owned()),
                             ..DeleteOptions::default()
                         };
@@ -520,8 +524,13 @@ async fn run_client_side_apply(
                                 if error.kind() == kctl_client::ClientErrorKind::NotFound => {}
                             Err(error) => return Err(CmdError::from(error)),
                         }
+                        let cleaned = strip_metadata_fields(
+                            &item.desired,
+                            &["resourceVersion", "uid", "creationTimestamp", "generation"],
+                        )?;
+                        let cleaned = remove_root_field(&cleaned, "status")?;
                         let create_doc =
-                            set_annotation(&item.desired, LAST_APPLIED_ANNOTATION, &desired_json)?;
+                            set_annotation(&cleaned, LAST_APPLIED_ANNOTATION, &desired_json)?;
                         let create_body = doc_to_json_bytes(&create_doc)?;
                         let create_opts = CreateOptions {
                             dry_run: args.dry_run.api_value().map(str::to_owned),

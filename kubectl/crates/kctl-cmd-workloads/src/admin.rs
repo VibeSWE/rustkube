@@ -337,8 +337,20 @@ fn arrays_equal(left: &[J], right: &[J]) -> Result<bool, CmdError> {
     Ok(canonical_j(&J::arr(left.to_vec()))? == canonical_j(&J::arr(right.to_vec()))?)
 }
 
+fn rbac_resource_for_kind(kind: &str) -> Option<(&'static str, bool)> {
+    match kind {
+        "Role" => Some(("roles", true)),
+        "ClusterRole" => Some(("clusterroles", false)),
+        "RoleBinding" => Some(("rolebindings", true)),
+        "ClusterRoleBinding" => Some(("clusterrolebindings", false)),
+        _ => None,
+    }
+}
+
 /// Executes `auth reconcile`, creating missing RBAC objects and unioning or replacing
 /// rules and subjects on existing ones.
+///
+/// Non-RBAC documents are skipped when the input contains at least one RBAC object.
 ///
 /// # Errors
 /// Returns a command error for argument, manifest, API, conflict, decode, or output failures.
@@ -355,21 +367,28 @@ pub async fn run_auth_reconcile(
         args.kustomize.as_deref(),
         None,
     )?;
+    let has_rbac = docs
+        .iter()
+        .any(|doc| doc_kind(doc).is_some_and(|kind| rbac_resource_for_kind(kind).is_some()));
+    if !has_rbac {
+        if let Some(doc) = docs.first() {
+            let kind = doc_kind(doc).ok_or_else(|| usage_error("RBAC manifest is missing kind"))?;
+            return Err(usage_error(format!(
+                "auth reconcile only supports Role, ClusterRole, RoleBinding, and ClusterRoleBinding; got kind {kind}"
+            )));
+        }
+        return Ok(());
+    }
     let suffix = args.dry_run.status_suffix();
     for doc in docs {
-        let kind = doc_kind(&doc)
-            .ok_or_else(|| usage_error("RBAC manifest is missing kind"))?
-            .to_owned();
-        let (plural, namespaced) = match kind.as_str() {
-            "Role" => ("roles", true),
-            "ClusterRole" => ("clusterroles", false),
-            "RoleBinding" => ("rolebindings", true),
-            "ClusterRoleBinding" => ("clusterrolebindings", false),
-            other => {
-                return Err(usage_error(format!(
-                    "auth reconcile only supports Role, ClusterRole, RoleBinding, and ClusterRoleBinding; got kind {other}"
-                )));
-            }
+        let Some(kind) = doc_kind(&doc)
+            .filter(|kind| rbac_resource_for_kind(kind).is_some())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some((plural, namespaced)) = rbac_resource_for_kind(&kind) else {
+            continue;
         };
         let api_version = path_str(&doc, &["apiVersion"]).unwrap_or("");
         if !api_version.is_empty() && api_version != "rbac.authorization.k8s.io/v1" {

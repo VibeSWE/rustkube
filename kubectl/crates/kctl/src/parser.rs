@@ -976,6 +976,10 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             args.watch = take_bool(&mut idx, inline, "--watch")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--watch-only") {
+            args.watch_only = take_bool(&mut idx, inline, "--watch-only")?;
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
         {
             let value = take_value(rest, &mut idx, inline, "--selector")?;
@@ -1207,6 +1211,11 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         }
         if let Some(inline) = match_long(arg, "--force") {
             args.force = take_bool(&mut idx, inline, "--force")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--grace-period") {
+            let value = take_value(rest, &mut idx, inline, "--grace-period")?;
+            args.grace_period = Some(parse_i64_flag(value, "--grace-period")?);
             continue;
         }
         return Err(err_cold(2, format!("unknown argument `{arg}` for `apply`")));
@@ -2838,7 +2847,7 @@ fn parse_autoscale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind
     })
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let Some(&action) = rest.first() else {
         return Err(err_cold(
@@ -2944,6 +2953,11 @@ fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         if let Some(inline) = match_long(arg, "--template") {
             let value = take_value(rest, &mut idx, inline, "--template")?;
             apply_template_flag(&mut args.output, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--resource-version") {
+            let value = take_value(rest, &mut idx, inline, "--resource-version")?;
+            args.resource_version = Some(value.to_owned());
             continue;
         }
         if arg.starts_with('-') {
