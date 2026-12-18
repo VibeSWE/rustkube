@@ -125,8 +125,10 @@ jobs:
           echo "rc_id=$rc_id" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      # Match rust-toolchain.toml so non-host targets (e.g. *-musl) are installed
+      # onto the pinned toolchain rustup actually invokes rather than floating stable.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 
