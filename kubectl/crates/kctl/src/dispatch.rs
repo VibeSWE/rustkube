@@ -167,7 +167,7 @@ fn run_patch<W: Write>(
         } else {
             CommandContext::connect(flags).await?
         };
-        kctl_cmd_core::run_patch(&ctx, args, out).await?;
+        Box::pin(kctl_cmd_core::run_patch(&ctx, args, out)).await?;
         ensure_clean_warnings(&ctx)?;
         Ok(())
     })

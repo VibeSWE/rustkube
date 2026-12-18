@@ -415,7 +415,7 @@ fn api_rank(api_version: &str) -> Option<u8> {
 
 fn allowed_top_level_keys(api_version: &str) -> &'static [&'static str] {
     match api_rank(api_version) {
-        Some(3) => &[
+        Some(3 | 2) => &[
             "apiVersion",
             "kind",
             "aliases",
@@ -423,7 +423,6 @@ fn allowed_top_level_keys(api_version: &str) -> &'static [&'static str] {
             "credentialPluginPolicy",
             "credentialPluginAllowlist",
         ],
-        Some(2) => &["apiVersion", "kind", "aliases", "defaults"],
         Some(1) => &["apiVersion", "kind", "aliases", "overrides", "defaults"],
         _ => &[],
     }
@@ -1186,6 +1185,27 @@ fn expand_tokens(tokens: Vec<String>, pref: &Preference) -> Vec<String> {
     tokens
 }
 
+/// Expanded argv plus credential-plugin policy loaded from kuberc.
+pub(crate) struct KubercPreprocess {
+    pub(crate) args: Vec<String>,
+    pub(crate) credential_plugin_policy: Option<String>,
+    pub(crate) credential_plugin_allowlist: Vec<String>,
+}
+
+fn allowlist_commands(entries: &[AllowlistEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .fields
+                .iter()
+                .find(|(key, _)| key == "command" || key == "name")
+                .or_else(|| entry.fields.first())
+                .map(|(_, value)| value.clone())
+        })
+        .collect()
+}
+
 /// Pre-parses kuberc preferences, strips `--kuberc`, and expands aliases/defaults when active.
 ///
 /// Returns `None` when no kuberc preprocessing is needed and the original argv should be parsed
@@ -1193,7 +1213,7 @@ fn expand_tokens(tokens: Vec<String>, pref: &Preference) -> Vec<String> {
 ///
 /// # Errors
 /// Returns an error when `KUBERC=off` conflicts with `--kuberc` or the kuberc file is invalid.
-pub(crate) fn preprocess(args: &[&str]) -> Result<Option<Vec<String>>, KctlError> {
+pub(crate) fn preprocess(args: &[&str]) -> Result<Option<KubercPreprocess>, KctlError> {
     if !should_preprocess(args) {
         return Ok(None);
     }
@@ -1246,9 +1266,19 @@ pub(crate) fn preprocess(args: &[&str]) -> Result<Option<Vec<String>>, KctlError
                 path.display()
             ));
         }
-        return Ok(Some(tokens));
+        return Ok(Some(KubercPreprocess {
+            args: tokens,
+            credential_plugin_policy: None,
+            credential_plugin_allowlist: Vec::new(),
+        }));
     };
-    Ok(Some(expand_tokens(tokens, &pref)))
+    let credential_plugin_policy = pref.credential_plugin_policy.clone();
+    let credential_plugin_allowlist = allowlist_commands(&pref.credential_plugin_allowlist);
+    Ok(Some(KubercPreprocess {
+        args: expand_tokens(tokens, &pref),
+        credential_plugin_policy,
+        credential_plugin_allowlist,
+    }))
 }
 
 #[cfg(test)]

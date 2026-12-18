@@ -264,6 +264,9 @@ fn parse_exec(doc: &DynDoc, node: NodeId) -> Result<ExecConfig, KubeconfigError>
         env,
         interactive_mode,
         provide_cluster_info,
+        stdin_unavailable_reason: None,
+        plugin_policy: None,
+        plugin_allowlist: Vec::new(),
     })
 }
 
@@ -676,6 +679,89 @@ fn read_token_file(path: Option<&str>) -> Result<Option<SecretString>, Kubeconfi
     }
 }
 
+fn has_auth_override(overrides: &Overrides) -> bool {
+    overrides
+        .token
+        .as_ref()
+        .is_some_and(|token| !token.is_empty())
+        || overrides
+            .username
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || overrides
+            .password
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || overrides
+            .client_certificate
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || overrides
+            .client_key
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+}
+
+fn apply_credential_overrides(user: &mut UserConfig, overrides: &Overrides) {
+    if let Some(path) = overrides
+        .client_certificate
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        user.client_certificate = Some(absolutize_override_path(path));
+        user.client_certificate_data = None;
+    }
+    if let Some(path) = overrides
+        .client_key
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        user.client_key = Some(absolutize_override_path(path));
+        user.client_key_data = None;
+    }
+    if let Some(token) = overrides.token.as_ref().filter(|token| !token.is_empty()) {
+        user.token = Some(token.clone());
+    }
+    if let Some(username) = overrides
+        .username
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        user.username = Some(username.to_owned());
+    }
+    if let Some(password) = overrides
+        .password
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        user.password = Some(SecretString::new(password));
+    }
+}
+
+fn apply_exec_runtime_overrides(user: &mut UserConfig, overrides: &Overrides) {
+    let Some(exec) = user.exec.as_mut() else {
+        return;
+    };
+    if let Some(reason) = overrides
+        .stdin_unavailable_reason
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        exec.stdin_unavailable_reason = Some(reason.to_owned());
+    }
+    if let Some(policy) = overrides
+        .credential_plugin_policy
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        exec.plugin_policy = Some(policy.to_owned());
+    }
+    if !overrides.credential_plugin_allowlist.is_empty() {
+        exec.plugin_allowlist
+            .clone_from(&overrides.credential_plugin_allowlist);
+    }
+}
+
 fn apply_impersonation_overrides(user: &mut UserConfig, overrides: &Overrides) {
     if let Some(impersonate) = overrides
         .impersonate
@@ -806,13 +892,7 @@ fn resolve_context_inner(
     let mut user = match &user_name {
         Some(name) => match config.users.get(name) {
             Some(user) => user.clone(),
-            None if overrides
-                .token
-                .as_ref()
-                .is_some_and(|token| !token.is_empty()) =>
-            {
-                UserConfig::default()
-            }
+            None if has_auth_override(overrides) => UserConfig::default(),
             None => {
                 return Err(err_cold(
                     KubeconfigErrorKind::MissingUser,
@@ -838,25 +918,7 @@ fn resolve_context_inner(
         cluster.certificate_authority = Some(absolutize_override_path(path));
         cluster.certificate_authority_data = None;
     }
-    if let Some(path) = overrides
-        .client_certificate
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        user.client_certificate = Some(absolutize_override_path(path));
-        user.client_certificate_data = None;
-    }
-    if let Some(path) = overrides
-        .client_key
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        user.client_key = Some(absolutize_override_path(path));
-        user.client_key_data = None;
-    }
-    if let Some(token) = overrides.token.as_ref().filter(|token| !token.is_empty()) {
-        user.token = Some(token.clone());
-    }
+    apply_credential_overrides(&mut user, overrides);
     apply_impersonation_overrides(&mut user, overrides);
     let has_uid = user
         .impersonate_uid
@@ -940,6 +1002,7 @@ fn resolve_context_inner(
     if has_static_credentials {
         user.exec = None;
     }
+    apply_exec_runtime_overrides(&mut user, overrides);
 
     let mut exec_credential = None;
     if let Some(exec) = &user.exec {
@@ -963,6 +1026,15 @@ fn resolve_context_inner(
         }
     }
 
+    let stdin_unavailable_reason = overrides
+        .stdin_unavailable_reason
+        .clone()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            user.exec
+                .as_ref()
+                .and_then(|exec| exec.stdin_unavailable_reason.clone())
+        });
     Ok(ResolvedClientConfig {
         server: cluster.server,
         namespace,
@@ -984,6 +1056,7 @@ fn resolve_context_inner(
         password: user.password,
         exec: user.exec,
         exec_credential,
+        stdin_unavailable_reason,
         impersonate: user.impersonate,
         impersonate_uid: user.impersonate_uid,
         impersonate_groups: user.impersonate_groups,
@@ -1117,6 +1190,7 @@ pub fn in_cluster_config_from(
         password: None,
         exec: None,
         exec_credential: None,
+        stdin_unavailable_reason: None,
         impersonate: None,
         impersonate_uid: None,
         impersonate_groups: Vec::new(),

@@ -12,7 +12,7 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    collect_source_docs, doc_name, doc_namespace, namespace_for, qualified_singular_name,
+    collect_source_docs_async, doc_name, doc_namespace, namespace_for, qualified_singular_name,
     require_doc_name, resolve_doc_resource_async, singular_name, split_list_items,
     write_status_line,
 };
@@ -276,7 +276,8 @@ struct WaitTarget {
 async fn parse_targets(ctx: &CommandContext, args: &WaitArgs) -> Result<Vec<WaitTarget>, CmdError> {
     let mut targets = Vec::new();
     if let Some(filename) = args.filename.as_deref() {
-        let docs = collect_source_docs(Some(filename), args.filename_recursive, None, None)?;
+        let docs =
+            collect_source_docs_async(Some(filename), args.filename_recursive, None, None).await?;
         for doc in &docs {
             let resource = resolve_doc_resource_async(ctx, doc).await?;
             let name = require_doc_name(doc)?;

@@ -136,11 +136,31 @@ pub fn build_kustomize_docs(
     Ok(docs)
 }
 
-/// Loads manifest documents from a file, directory, or `-` (stdin).
+fn source_url(path: &Path) -> Option<&str> {
+    path.to_str()
+        .map(str::trim)
+        .filter(|value| value.starts_with("http://") || value.starts_with("https://"))
+}
+
+fn parse_docs_bytes(bytes: &[u8], source: &str) -> Result<Vec<DynDoc>, CmdError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Decode,
+            format!("{source} is not valid UTF-8: {error}"),
+        )
+    })?;
+    parse_docs_text(text)
+}
+
+/// Loads manifest documents from a file, directory, URL, or `-` (stdin).
 ///
 /// # Errors
-/// Returns a command error when reading, traversing, or parsing fails.
+/// Returns a command error when reading, fetching, traversing, or parsing fails.
 pub fn load_path_docs(path: &Path, recursive: bool) -> Result<Vec<DynDoc>, CmdError> {
+    if let Some(url) = source_url(path) {
+        let bytes = kctl_client::fetch_url_bytes_blocking(url).map_err(CmdError::from)?;
+        return parse_docs_bytes(&bytes, url);
+    }
     if path.as_os_str() == "-" {
         let mut text = String::new();
         std::io::stdin()
@@ -176,6 +196,20 @@ pub fn load_path_docs(path: &Path, recursive: bool) -> Result<Vec<DynDoc>, CmdEr
     }
 }
 
+/// Loads manifest documents from a file, directory, URL, or `-` (stdin) asynchronously.
+///
+/// # Errors
+/// Returns a command error when reading, fetching, traversing, or parsing fails.
+pub async fn load_path_docs_async(path: &Path, recursive: bool) -> Result<Vec<DynDoc>, CmdError> {
+    if let Some(url) = source_url(path) {
+        let bytes = kctl_client::fetch_url_bytes(url)
+            .await
+            .map_err(CmdError::from)?;
+        return parse_docs_bytes(&bytes, url);
+    }
+    load_path_docs(path, recursive)
+}
+
 /// Collects manifest documents from `-f` and/or `-k` sources in order.
 ///
 /// # Errors
@@ -195,6 +229,34 @@ pub fn collect_source_docs(
     let mut docs = Vec::new();
     if let Some(path) = filename {
         let mut loaded = load_path_docs(path, recursive)?;
+        docs.append(&mut loaded);
+    }
+    if let Some(dir) = kustomize {
+        let mut built = build_kustomize_docs(dir, load_restrictor)?;
+        docs.append(&mut built);
+    }
+    Ok(docs)
+}
+
+/// Collects manifest documents from `-f` and/or `-k` sources asynchronously.
+///
+/// # Errors
+/// Returns a usage error when neither source is provided, or an error from loading a source.
+pub async fn collect_source_docs_async(
+    filename: Option<&Path>,
+    recursive: bool,
+    kustomize: Option<&Path>,
+    load_restrictor: Option<&str>,
+) -> Result<Vec<DynDoc>, CmdError> {
+    if filename.is_none() && kustomize.is_none() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "must specify one of -f/--filename or -k/--kustomize",
+        ));
+    }
+    let mut docs = Vec::new();
+    if let Some(path) = filename {
+        let mut loaded = load_path_docs_async(path, recursive).await?;
         docs.append(&mut loaded);
     }
     if let Some(dir) = kustomize {
@@ -229,6 +291,40 @@ pub fn collect_all_source_docs(
     }
     for path in extra {
         let mut loaded = load_path_docs(path, recursive)?;
+        docs.append(&mut loaded);
+    }
+    if let Some(dir) = kustomize {
+        let mut built = build_kustomize_docs(dir, load_restrictor)?;
+        docs.append(&mut built);
+    }
+    Ok(docs)
+}
+
+/// Collects manifest documents from all `-f` sources plus `-k`, in order, asynchronously.
+///
+/// # Errors
+/// Returns a usage error when neither a filename, extra filenames, nor kustomize source is
+/// provided, or an error from loading a source.
+pub async fn collect_all_source_docs_async(
+    filename: Option<&Path>,
+    extra: &[PathBuf],
+    recursive: bool,
+    kustomize: Option<&Path>,
+    load_restrictor: Option<&str>,
+) -> Result<Vec<DynDoc>, CmdError> {
+    if filename.is_none() && extra.is_empty() && kustomize.is_none() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "must specify one of -f/--filename or -k/--kustomize",
+        ));
+    }
+    let mut docs = Vec::new();
+    if let Some(path) = filename {
+        let mut loaded = load_path_docs_async(path, recursive).await?;
+        docs.append(&mut loaded);
+    }
+    for path in extra {
+        let mut loaded = load_path_docs_async(path, recursive).await?;
         docs.append(&mut loaded);
     }
     if let Some(dir) = kustomize {

@@ -5,18 +5,18 @@ use std::path::PathBuf;
 use kctl_client::{GetOptions, Gvr, KubeClient, ListOptions, WatchEventType, WatchOptions};
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DocBuilder, DynDoc, NodeId, ScratchBuf};
-use kctl_query::{JsonPath, QueryScratch};
+use kctl_query::QueryScratch;
 use kctl_table::{TableFormatOptions, TableScratch, format_table_doc};
 use kctl_wire::{MIME_JSON, Table};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    collect_all_source_docs, doc_kind, doc_name, doc_namespace, namespace_for,
+    collect_all_source_docs_async, doc_kind, doc_name, doc_namespace, namespace_for,
     qualified_singular_name, require_doc_name, resolve_doc_resource_async, singular_name,
     split_list_items, write_status_line,
 };
-use crate::output::{OutputFormat, OutputOptions, render_output_list};
+use crate::output::{OutputFormat, OutputOptions, compile_jsonpath, render_output_list};
 
 /// Arguments for the `get` command.
 #[derive(Clone, Debug)]
@@ -810,13 +810,14 @@ async fn run_get_from_sources(
     args: &GetArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let docs = collect_all_source_docs(
+    let docs = collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
-    )?;
+    )
+    .await?;
     if (args.watch || args.watch_only) && docs.len() > 1 {
         return Err(err_cold(
             CmdErrorKind::Usage,
@@ -1085,10 +1086,17 @@ async fn try_render_jsonpath_fast(
     let normalized = normalize_list_doc(&raw_doc, format, fallback.0, fallback.1)?;
     let doc = normalized.as_ref().unwrap_or(&raw_doc);
     if next.is_none() {
-        let compiled = JsonPath::compile(expr)?;
+        let compiled = compile_jsonpath(expr)?;
         let mut scratch = QueryScratch::new();
         let mut buffer = ScratchBuf::new();
         compiled.eval(doc, &mut scratch, &mut buffer)?;
+        if !args.output.allow_missing_template_keys && buffer.as_slice().is_empty() {
+            let trimmed = expr.trim();
+            let trimmed = trimmed.strip_prefix('{').unwrap_or(trimmed);
+            let trimmed = trimmed.strip_suffix('}').unwrap_or(trimmed);
+            let key = trimmed.rsplit('.').next().unwrap_or(trimmed);
+            return Err(err_cold(CmdErrorKind::Plain, format!("{key} is not found")));
+        }
         out.write_all(buffer.as_slice()).map_err(|error| {
             err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
         })?;

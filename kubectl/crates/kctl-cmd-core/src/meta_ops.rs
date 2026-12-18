@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use kctl_client::{GetOptions, KubeClient, PatchOptions, PatchType};
+use kctl_client::{GetOptions, KubeClient, ListOptions, PatchOptions, PatchType};
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_patch::apply_merge_patch;
@@ -11,8 +11,8 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_annotation, doc_kind,
-    doc_labels, doc_namespace, doc_to_json_bytes, namespace_for, qualified_singular_name,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs_async, doc_annotation, doc_kind,
+    doc_labels, doc_name, doc_namespace, doc_to_json_bytes, namespace_for, qualified_singular_name,
     require_doc_name, resolve_doc_resource, resolve_doc_resource_async, set_annotation,
     singular_name, write_status_line,
 };
@@ -47,6 +47,10 @@ pub struct MetaArgs {
     pub filename_recursive: bool,
     /// Mutate loaded files locally without contacting the API server (`--local`).
     pub local: bool,
+    /// Update every object matching the resource type (`--all`).
+    pub all: bool,
+    /// List and update matching objects across all namespaces (`--all-namespaces`).
+    pub all_namespaces: bool,
 }
 
 /// Alias for [`MetaArgs`] used by `label`.
@@ -166,7 +170,8 @@ async fn run_meta_op(
             &patch_doc,
             output_format.as_ref(),
             out,
-        );
+        )
+        .await;
     }
     let client = ctx.require_client()?;
     let (targets, mut errors) = collect_meta_targets(ctx, args).await?;
@@ -202,7 +207,7 @@ async fn run_meta_op(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_meta_local(
+async fn run_meta_local(
     ctx: &CommandContext,
     args: &MetaArgs,
     map_field: &str,
@@ -230,13 +235,14 @@ fn run_meta_local(
             "one or more files must be specified as -f rsrc.yaml or --filename=rsrc.json",
         ));
     }
-    let docs = collect_all_source_docs(
+    let docs = collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         None,
         None,
-    )?;
+    )
+    .await?;
     let mut errors: Vec<CmdError> = Vec::new();
     for doc in docs {
         if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
@@ -294,10 +300,16 @@ async fn collect_meta_targets(
     if has_file_sources(args) {
         return Ok(collect_meta_file_targets(ctx, args).await);
     }
-    if args.resource.is_empty() || args.names.is_empty() {
+    if args.resource.is_empty() || (!args.all && args.names.is_empty()) {
         return Err(err_cold(
             CmdErrorKind::Usage,
             "meta command requires a resource type and at least one name",
+        ));
+    }
+    if args.all && !args.names.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "cannot set --all and specify resource names",
         ));
     }
     let resource = ctx.resolve_resource(&args.resource).await?;
@@ -306,6 +318,37 @@ async fn collect_meta_targets(
     } else {
         None
     };
+    if args.all {
+        let list_namespace = if resource.is_namespaced() && !args.all_namespaces {
+            namespace.as_deref()
+        } else {
+            None
+        };
+        let client = ctx.require_client()?;
+        let docs = client
+            .list_all_pages(&resource.gvr(), list_namespace, &ListOptions::default())
+            .await?;
+        let mut targets = Vec::with_capacity(docs.len());
+        for doc in &docs {
+            let Some(name) = doc_name(doc) else {
+                continue;
+            };
+            let item_namespace = if resource.is_namespaced() {
+                doc_namespace(doc)
+                    .map(str::to_owned)
+                    .or_else(|| list_namespace.map(str::to_owned))
+                    .or_else(|| namespace.clone())
+            } else {
+                None
+            };
+            targets.push(MetaTarget {
+                resource: resource.clone(),
+                namespace: item_namespace,
+                name: name.to_owned(),
+            });
+        }
+        return Ok((targets, Vec::new()));
+    }
     Ok((
         args.names
             .iter()
@@ -323,13 +366,15 @@ async fn collect_meta_file_targets(
     ctx: &CommandContext,
     args: &MetaArgs,
 ) -> (Vec<MetaTarget>, Vec<CmdError>) {
-    let docs = match collect_all_source_docs(
+    let docs = match collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         None,
         None,
-    ) {
+    )
+    .await
+    {
         Ok(docs) => docs,
         Err(error) => return (Vec::new(), vec![error]),
     };

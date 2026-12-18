@@ -7,8 +7,9 @@ use kctl_client::{CreateOptions, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
-    DryRunMode, collect_all_source_docs, doc_api_version, doc_kind, namespace_for,
-    qualified_singular_name, require_doc_name, resolve_doc_resource_async, split_api_version,
+    DryRunMode, collect_all_source_docs, collect_all_source_docs_async, doc_api_version, doc_kind,
+    namespace_for, qualified_singular_name, require_doc_name, resolve_doc_resource_async,
+    split_api_version,
 };
 use kctl_dyndoc::{ParseLimits, parse_json};
 use kctl_patch::{
@@ -17,9 +18,9 @@ use kctl_patch::{
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, array_nodes, doc_json_bytes, doc_namespace, field_i64, field_str, get_json, j_doc, node_j,
-    object_namespace, patch_object_with_options, path_node, path_str, render_doc_output, singular,
-    stamp_last_applied, usage_error, write_line,
+    J, aggregate_errors, array_nodes, doc_json_bytes, doc_namespace, field_i64, field_str,
+    get_json, j_doc, missing_kind_error, node_j, object_namespace, patch_object_with_options,
+    path_node, path_str, render_doc_output, singular, stamp_last_applied, usage_error, write_line,
 };
 
 /// Action performed by `set`.
@@ -1949,7 +1950,7 @@ struct ExposeTarget {
 async fn resolve_expose_targets(
     ctx: &CommandContext,
     args: &ExposeArgs,
-) -> Result<Vec<ExposeTarget>, CmdError> {
+) -> Result<(Vec<ExposeTarget>, Vec<CmdError>), CmdError> {
     let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
     if !has_sources {
         if args.resource.is_empty() || args.name.is_empty() {
@@ -1959,24 +1960,45 @@ async fn resolve_expose_targets(
         }
         let target = ctx.resolve_resource(&args.resource).await?;
         let namespace = object_namespace(ctx, &target, args.namespace.as_deref());
-        return Ok(vec![ExposeTarget {
-            resource: target,
-            namespace,
-            name: args.name.clone(),
-            manifest_doc: None,
-        }]);
+        return Ok((
+            vec![ExposeTarget {
+                resource: target,
+                namespace,
+                name: args.name.clone(),
+                manifest_doc: None,
+            }],
+            Vec::new(),
+        ));
     }
-    let docs = collect_all_source_docs(
+    let docs = collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         None,
         None,
-    )?;
+    )
+    .await?;
     let mut targets = Vec::with_capacity(docs.len());
+    let mut errors = Vec::new();
     for doc in docs {
-        let resource = resolve_doc_resource_async(ctx, &doc).await?;
-        let name = require_doc_name(&doc)?;
+        if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(missing_kind_error());
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, &doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(&doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let namespace = namespace_for(
             &resource,
             args.namespace.as_deref(),
@@ -1991,7 +2013,7 @@ async fn resolve_expose_targets(
             manifest_doc: Some(doc),
         });
     }
-    Ok(targets)
+    Ok((targets, errors))
 }
 
 #[derive(Clone, Debug)]
@@ -2484,11 +2506,11 @@ pub async fn run_expose(
             "invalid service type `{service_type}`; expected ClusterIP, NodePort, LoadBalancer, or ExternalName"
         )));
     }
-    let targets = resolve_expose_targets(ctx, args).await?;
+    let (targets, mut errors) = resolve_expose_targets(ctx, args).await?;
     let service_resource = ctx.resolve_resource("service").await?;
     let render_resource = qualified_singular_name(&service_resource);
     for target in &targets {
-        expose_one_target(
+        if let Err(error) = expose_one_target(
             client,
             args,
             target,
@@ -2497,7 +2519,13 @@ pub async fn run_expose(
             service_type,
             out,
         )
-        .await?;
+        .await
+        {
+            errors.push(error);
+        }
+    }
+    if let Some(error) = aggregate_errors(errors) {
+        return Err(error);
     }
     Ok(())
 }

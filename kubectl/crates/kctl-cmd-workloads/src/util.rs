@@ -327,6 +327,27 @@ pub(crate) fn write_text(out: &mut impl std::io::Write, text: &str) -> Result<()
         .map_err(|error| usage_error(format!("failed to write output: {error}")))
 }
 
+/// Aggregates per-object errors into one error preserving all messages.
+pub(crate) fn aggregate_errors(errors: Vec<CmdError>) -> Option<CmdError> {
+    if errors.is_empty() {
+        return None;
+    }
+    if errors.len() == 1 {
+        return errors.into_iter().next();
+    }
+    let detail = errors
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(CmdError::plain(detail))
+}
+
+/// Returns the upstream-compatible error for a manifest document without `kind`.
+pub(crate) fn missing_kind_error() -> CmdError {
+    CmdError::plain("Object 'Kind' is missing")
+}
+
 /// Writes a single line terminated by `\n`.
 pub(crate) fn write_line(out: &mut impl std::io::Write, line: &str) -> Result<(), CmdError> {
     let mut text = String::with_capacity(line.len() + 1);

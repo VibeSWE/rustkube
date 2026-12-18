@@ -114,6 +114,12 @@ pub struct ExecConfig {
     pub interactive_mode: Option<String>,
     /// When `true`, cluster connection details are passed in `KUBERNETES_EXEC_INFO`.
     pub provide_cluster_info: Option<bool>,
+    /// Runtime reason stdin is unavailable (for example a `-f -` manifest reader).
+    pub stdin_unavailable_reason: Option<String>,
+    /// Runtime credential plugin policy (`AllowAll`, `DenyAll`, or `Allowlist`).
+    pub plugin_policy: Option<String>,
+    /// Runtime credential plugin allowlist entries (command names or paths).
+    pub plugin_allowlist: Vec<String>,
 }
 
 /// User credentials and impersonation settings.
@@ -170,6 +176,10 @@ pub struct Overrides {
     pub client_certificate: Option<String>,
     /// Client key path override.
     pub client_key: Option<String>,
+    /// Basic auth username override.
+    pub username: Option<String>,
+    /// Basic auth password override.
+    pub password: Option<String>,
     /// Impersonated user name override.
     pub impersonate: Option<String>,
     /// Impersonated user UID override.
@@ -178,6 +188,12 @@ pub struct Overrides {
     pub impersonate_groups: Vec<String>,
     /// Impersonated user extras override.
     pub impersonate_user_extra: Vec<(String, String)>,
+    /// Runtime reason stdin is unavailable when executing an exec credential plugin.
+    pub stdin_unavailable_reason: Option<String>,
+    /// Runtime credential plugin policy (`AllowAll`, `DenyAll`, or `Allowlist`).
+    pub credential_plugin_policy: Option<String>,
+    /// Runtime credential plugin allowlist entries.
+    pub credential_plugin_allowlist: Vec<String>,
 }
 
 /// Fully resolved client connection configuration ready for transport setup.
@@ -223,6 +239,8 @@ pub struct ResolvedClientConfig {
     pub exec: Option<ExecConfig>,
     /// Credential fetched from the exec plugin, when resolved via [`crate::resolve_context_with_auth`].
     pub exec_credential: Option<crate::exec_auth::ExecCredential>,
+    /// Runtime reason stdin is unavailable when executing an exec credential plugin.
+    pub stdin_unavailable_reason: Option<String>,
     /// Impersonated user name.
     pub impersonate: Option<String>,
     /// Impersonated user UID.

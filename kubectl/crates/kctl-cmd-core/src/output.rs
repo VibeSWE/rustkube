@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use kctl_dyndoc::{
     DynDoc, ParseLimits, ScratchBuf, encode_json, encode_json_pretty, encode_node_json, parse_json,
 };
-use kctl_gotemplate::{EvalOptions, GoTemplate};
+use kctl_gotemplate::{EvalOptions, GoTemplate, TemplateErrorKind};
 use kctl_query::{CustomColumns, JsonPath, QueryScratch, sort_list_indices};
 use kctl_table::{TableFormatOptions, TableScratch, format_name_list, format_table};
 use kctl_wire::{
@@ -214,15 +214,19 @@ pub fn render_output_list(
         }
         OutputFormat::JsonPath(expr) => {
             let combined = combined_for(docs, as_list || options.sort_by.is_some(), options)?;
-            let compiled = JsonPath::compile(expr)?;
+            let compiled = compile_jsonpath(expr)?;
             let mut scratch = QueryScratch::new();
             let mut buffer = ScratchBuf::new();
             compiled.eval(&combined, &mut scratch, &mut buffer)?;
+            if !options.allow_missing_template_keys && buffer.as_slice().is_empty() {
+                let key = jsonpath_last_key(expr).unwrap_or(expr.as_str());
+                return Err(err_cold(CmdErrorKind::Plain, format!("{key} is not found")));
+            }
             write_all(out, buffer.as_slice())
         }
         OutputFormat::JsonPathAsJson(expr) => {
             let combined = combined_for(docs, as_list || options.sort_by.is_some(), options)?;
-            let compiled = JsonPath::compile(expr)?;
+            let compiled = compile_jsonpath(expr)?;
             let mut nodes = Vec::new();
             compiled.eval_nodes(&combined, combined.root(), &mut nodes)?;
             let mut buffer = ScratchBuf::new();
@@ -295,6 +299,35 @@ fn render_custom_columns(
     write_all(out, buffer.as_slice())
 }
 
+/// Compiles a jsonpath expression, accepting `\.` escapes inside quoted map keys.
+///
+/// # Errors
+/// Returns a command error when the expression is malformed.
+pub(crate) fn compile_jsonpath(expr: &str) -> Result<JsonPath, CmdError> {
+    match JsonPath::compile(expr) {
+        Ok(compiled) => Ok(compiled),
+        Err(first_error) => {
+            if expr.contains("\\.") {
+                let normalized = expr.replace("\\.", ".");
+                if let Ok(compiled) = JsonPath::compile(&normalized) {
+                    return Ok(compiled);
+                }
+            }
+            Err(first_error.into())
+        }
+    }
+}
+
+fn jsonpath_last_key(expr: &str) -> Option<&str> {
+    let trimmed = expr.trim();
+    let trimmed = trimmed.strip_prefix('{').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('}').unwrap_or(trimmed);
+    let last = trimmed.rsplit('.').next()?;
+    let last = last.split('[').next().unwrap_or(last);
+    let key = last.trim_matches(|ch: char| matches!(ch, '\'' | '"' | ' '));
+    (!key.is_empty()).then_some(key)
+}
+
 fn render_go_template(
     docs: &[DynDoc],
     as_list: bool,
@@ -308,7 +341,20 @@ fn render_go_template(
         ..EvalOptions::default()
     };
     let mut buffer = ScratchBuf::new();
-    compiled.render(&combined, eval_options, &mut buffer)?;
+    if let Err(error) = compiled.render(&combined, eval_options, &mut buffer) {
+        if error.kind() == TemplateErrorKind::MissingKey {
+            let detail = error.detail();
+            let key = detail
+                .strip_prefix("missing key `")
+                .and_then(|rest| rest.strip_suffix('`'))
+                .unwrap_or(detail);
+            let message = format!("map has no entry for key \"{key}\"");
+            let debug = format!("Error executing template: {message}\n");
+            drop(out.write_all(debug.as_bytes()));
+            return Err(err_cold(CmdErrorKind::Plain, message));
+        }
+        return Err(error.into());
+    }
     write_all(out, buffer.as_slice())
 }
 

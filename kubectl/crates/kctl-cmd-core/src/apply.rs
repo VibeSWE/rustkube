@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kctl_client::{
     ApplyBatchOptions, BatchObject, CreateOptions, DEFAULT_BATCH_CONCURRENCY, DeleteOptions,
-    GetOptions, KubeClient, ListOptions, PatchOptions, PatchType, RawResponse, batch_wave_for_gvr,
+    GetOptions, KubeClient, ListOptions, PatchOptions, PatchType, RawResponse,
 };
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
@@ -19,7 +19,7 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, copy_doc, doc_annotation,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs_async, copy_doc, doc_annotation,
     doc_api_version, doc_kind, doc_name, doc_namespace, doc_resource_version, doc_to_json_bytes,
     doc_to_json_string, empty_object_doc, is_crd_resource, is_empty_object, namespace_for,
     normalize_field_validation, qualified_singular_name, remove_root_field, require_doc_name,
@@ -245,6 +245,24 @@ async fn prepare_docs_collect(
                 continue;
             }
         };
+        if let Some(override_ns) = namespace_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if resource.is_namespaced() {
+                if let Some(doc_ns) = doc_namespace(&doc) {
+                    if doc_ns != override_ns {
+                        errors.push(err_cold(
+                            CmdErrorKind::Usage,
+                            format!(
+                                "the namespace from the provided object \"{doc_ns}\" does not match the namespace \"{override_ns}\"."
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
         let namespace = namespace_for(
             &resource,
             namespace_override,
@@ -314,16 +332,17 @@ pub async fn run_apply(
     if args.prune && selector.is_none() && !args.all {
         return Err(err_cold(
             CmdErrorKind::Usage,
-            "--prune requires --selector or --all",
+            "all resources selected for prune without explicitly passing --all",
         ));
     }
-    let mut docs = collect_all_source_docs(
+    let mut docs = collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
-    )?;
+    )
+    .await?;
     if let Some(raw) = selector {
         let requirements = parse_label_selector(raw)?;
         docs.retain(|doc| manifest_matches_selector(doc, &requirements));
@@ -339,7 +358,6 @@ pub async fn run_apply(
             }
         }
     }
-    prepared.sort_by_key(|item| batch_wave_for_gvr(&item.resource.gvr()));
     if args.server_side {
         run_server_side_apply(
             client,
@@ -351,7 +369,7 @@ pub async fn run_apply(
         )
         .await?;
     } else {
-        run_client_side_apply(
+        Box::pin(run_client_side_apply(
             ctx,
             client,
             &prepared,
@@ -359,7 +377,7 @@ pub async fn run_apply(
             field_validation.as_deref(),
             output_format.as_ref(),
             out,
-        )
+        ))
         .await?;
     }
     if args.dry_run != DryRunMode::Client
@@ -604,9 +622,6 @@ async fn migrate_to_ssa_if_necessary(
     field_manager: &str,
     args: &ApplyArgs,
 ) -> Result<bool, CmdError> {
-    if field_manager != SSA_FIELD_MANAGER {
-        return Ok(false);
-    }
     let subresource = args.subresource.as_deref().unwrap_or("");
     let mut current_doc = copy_doc(live_doc)?;
     for attempt in 0..SSA_MIGRATION_RETRIES {
@@ -877,7 +892,13 @@ async fn run_server_side_apply(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn create_body_without_nulls(doc: &DynDoc) -> Result<Vec<u8>, CmdError> {
+    let mut value = Value::from_doc(doc);
+    value.prune_nulls();
+    doc_to_json_bytes(&value.to_doc()?)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_client_side_apply(
     ctx: &CommandContext,
     client: &KubeClient,
@@ -887,12 +908,50 @@ async fn run_client_side_apply(
     output_format: Option<&OutputFormat>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let suffix = args.dry_run.status_suffix();
     let field_manager = args
         .field_manager
         .clone()
         .unwrap_or_else(|| "kubectl-client-side-apply".to_owned());
+    let mut errors = Vec::new();
     for item in prepared {
+        if let Err(error) = apply_one_client_side(
+            ctx,
+            client,
+            item,
+            args,
+            field_validation,
+            &field_manager,
+            output_format,
+            out,
+        )
+        .await
+        {
+            errors.push(error);
+        }
+    }
+    if let Some(error) = CmdError::aggregate(errors) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
+async fn apply_one_client_side(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    item: &Prepared,
+    args: &ApplyArgs,
+    field_validation: Option<&str>,
+    field_manager: &str,
+    output_format: Option<&OutputFormat>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let suffix = args.dry_run.status_suffix();
+    {
         let gvr = item.resource.gvr();
         let desired_json = doc_to_json_string(&item.desired)?;
         let get_opts = GetOptions {
@@ -912,10 +971,10 @@ async fn run_client_side_apply(
             if args.dry_run != DryRunMode::Client {
                 let create_doc =
                     set_annotation(&item.desired, LAST_APPLIED_ANNOTATION, &desired_json)?;
-                let body = doc_to_json_bytes(&create_doc)?;
+                let body = create_body_without_nulls(&create_doc)?;
                 let opts = CreateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
-                    field_manager: Some(field_manager.clone()),
+                    field_manager: Some(field_manager.to_owned()),
                     field_validation: field_validation.map(str::to_owned),
                     accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
@@ -938,7 +997,7 @@ async fn run_client_side_apply(
                         out,
                     )?;
                 }
-                continue;
+                return Ok(());
             }
             let line = format!(
                 "{}/{} created{suffix}",
@@ -946,7 +1005,7 @@ async fn run_client_side_apply(
                 item.name
             );
             write_status_line(out, &line)?;
-            continue;
+            return Ok(());
         }
         let live_existed = live.is_some();
         let live_doc = live.unwrap_or_else(empty_object_doc);
@@ -986,7 +1045,7 @@ async fn run_client_side_apply(
                     subresource: args.subresource.clone(),
                     patch_type: PatchType::StrategicMerge,
                     dry_run: args.dry_run.api_value().map(str::to_owned),
-                    field_manager: Some(field_manager.clone()),
+                    field_manager: Some(field_manager.to_owned()),
                     field_validation: field_validation.map(str::to_owned),
                     accept: Some(MIME_JSON.to_owned()),
                     ..PatchOptions::default()
@@ -1025,10 +1084,10 @@ async fn run_client_side_apply(
                         let cleaned = remove_root_field(&cleaned, "status")?;
                         let create_doc =
                             set_annotation(&cleaned, LAST_APPLIED_ANNOTATION, &desired_json)?;
-                        let create_body = doc_to_json_bytes(&create_doc)?;
+                        let create_body = create_body_without_nulls(&create_doc)?;
                         let create_opts = CreateOptions {
                             dry_run: args.dry_run.api_value().map(str::to_owned),
-                            field_manager: Some(field_manager.clone()),
+                            field_manager: Some(field_manager.to_owned()),
                             field_validation: field_validation.map(str::to_owned),
                             accept: Some(MIME_JSON.to_owned()),
                             ..CreateOptions::default()
@@ -1091,7 +1150,7 @@ async fn run_client_side_apply(
                     out,
                 )?;
             }
-            continue;
+            return Ok(());
         }
         let line = format!(
             "{}/{} {action}{suffix}",
@@ -1184,13 +1243,14 @@ async fn run_apply_subcommand(
     }
     let mut prepared = Vec::new();
     if has_sources {
-        let docs = collect_all_source_docs(
+        let docs = collect_all_source_docs_async(
             args.filename.as_deref(),
             &args.extra_filenames,
             args.filename_recursive,
             args.kustomize.as_deref(),
             args.load_restrictor.as_deref(),
-        )?;
+        )
+        .await?;
         prepared.extend(prepare_docs(ctx, docs, args.namespace.as_deref()).await?);
     }
     if !args.resources.is_empty() {

@@ -13,7 +13,7 @@ use crate::apply::resolve_prune_targets;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, diff_found_error, err_cold};
 use crate::manifest::{
-    collect_source_docs, doc_annotation, doc_name, doc_namespace, doc_to_json_string,
+    collect_source_docs_async, doc_annotation, doc_name, doc_namespace, doc_to_json_string,
     doc_to_yaml_string, namespace_for, require_doc_name, resolve_doc_resource_async,
     set_metadata_string,
 };
@@ -93,12 +93,13 @@ async fn run_diff_inner(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    let docs = collect_source_docs(
+    let docs = collect_source_docs_async(
         args.filename.as_deref(),
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
-    )?;
+    )
+    .await?;
     let selector = args
         .selector
         .as_deref()

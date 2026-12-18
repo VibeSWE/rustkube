@@ -423,7 +423,7 @@ impl KubeClient {
     /// Returns a [`ClientError`] when the server URL, TLS configuration, proxy configuration,
     /// or exec credential initial resolution fails.
     pub fn from_config(
-        config: ResolvedClientConfig,
+        mut config: ResolvedClientConfig,
         options: ClientOptions,
     ) -> Result<Self, ClientError> {
         let base_url = normalize_base_url(&config.server)?;
@@ -436,17 +436,25 @@ impl KubeClient {
             .http2_keep_alive_while_idle(true)
             .timer(TokioTimer::new())
             .build::<_, Full<Bytes>>(connector);
+        let resolved_stdin_reason = config.stdin_unavailable_reason.clone();
+        if let Some(exec) = config.exec.as_mut() {
+            if exec.stdin_unavailable_reason.is_none() {
+                exec.stdin_unavailable_reason = resolved_stdin_reason;
+            }
+        }
         let exec_cluster = cluster_from_resolved(&config);
         let mut exec_auth = ExecAuth::new();
-        if let Some(exec) = &config.exec {
-            if config.token.is_none()
-                && config
-                    .exec_credential
-                    .as_ref()
-                    .and_then(|credential| credential.token.as_ref())
-                    .is_none()
-            {
-                let _ = exec_auth.credential(exec, Some(&exec_cluster))?;
+        if !has_static_credentials(&config) {
+            if let Some(exec) = &config.exec {
+                if config.token.is_none()
+                    && config
+                        .exec_credential
+                        .as_ref()
+                        .and_then(|credential| credential.token.as_ref())
+                        .is_none()
+                {
+                    let _ = exec_auth.credential(exec, Some(&exec_cluster))?;
+                }
             }
         }
         Ok(Self {
@@ -1023,7 +1031,18 @@ impl KubeClient {
             pairs.push(("pretty", "true".to_owned()));
         }
         push_extra(&mut pairs, &opts.extra_query);
-        let accept = self.select_accept(opts.accept.as_deref(), opts.as_table);
+        let accept = match opts
+            .accept
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => value.to_owned(),
+            None if opts.as_table => ACCEPT_TABLE_OR_JSON.to_owned(),
+            // Generic kubectl watch events decode JSON objects; typed protobuf watch
+            // payloads cannot be decoded without an object schema.
+            None => MIME_JSON.to_owned(),
+        };
         let spec = RequestSpec {
             method: Method::GET,
             path_and_query: url::join_path_query(&path, &url::encode_query(&pairs)),
@@ -1065,18 +1084,20 @@ impl KubeClient {
             .token
             .clone()
             .filter(|value| !value.is_empty());
-        if let Some(exec) = &self.inner.config.exec {
-            let credential = {
-                let mut guard = self.inner.exec_auth.lock().await;
-                guard.credential(exec, Some(&self.inner.exec_cluster))?
-            };
-            if let Some(exec_token) = credential.token {
-                token = Some(exec_token);
-            } else if token.is_none() {
-                if let Some(pre) = &self.inner.config.exec_credential {
-                    if let Some(exec_token) = &pre.token {
-                        if !exec_token.is_empty() {
-                            token = Some(exec_token.clone());
+        if !has_static_credentials(&self.inner.config) {
+            if let Some(exec) = &self.inner.config.exec {
+                let credential = {
+                    let mut guard = self.inner.exec_auth.lock().await;
+                    guard.credential(exec, Some(&self.inner.exec_cluster))?
+                };
+                if let Some(exec_token) = credential.token {
+                    token = Some(exec_token);
+                } else if token.is_none() {
+                    if let Some(pre) = &self.inner.config.exec_credential {
+                        if let Some(exec_token) = &pre.token {
+                            if !exec_token.is_empty() {
+                                token = Some(exec_token.clone());
+                            }
                         }
                     }
                 }
@@ -1520,6 +1541,126 @@ fn log_request_headers(verbosity: u8, headers: &HeaderMap) {
     if verbosity >= 8 {
         eprintln!("{}", format_headers("Request Headers", headers));
     }
+}
+
+fn has_static_credentials(config: &ResolvedClientConfig) -> bool {
+    let token = config.token.as_ref().is_some_and(|value| !value.is_empty());
+    let basic = config
+        .username
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+        && config
+            .password
+            .as_ref()
+            .is_some_and(|value| !value.is_empty());
+    let client_certificate = config
+        .client_certificate_data
+        .as_ref()
+        .is_some_and(|value| !value.is_empty())
+        || config
+            .client_certificate_path
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+    let client_key = config
+        .client_key_data
+        .as_ref()
+        .is_some_and(|value| !value.is_empty())
+        || config
+            .client_key_path
+            .as_deref()
+            .is_some_and(|value| !value.is_empty());
+    token || basic || client_certificate || client_key
+}
+
+/// Fetches an arbitrary `http://` or `https://` URL using the client TLS stack.
+///
+/// # Errors
+/// Returns a [`ClientError`] for invalid URLs, TLS or transport failures, timeouts,
+/// oversized bodies, or non-2xx HTTP responses.
+pub async fn fetch_url_bytes(url: &str) -> Result<Bytes, ClientError> {
+    let trimmed = url.trim();
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|_err| ClientError::invalid_url("URL is malformed"))?;
+    let scheme = uri.scheme_str().unwrap_or("").to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(ClientError::invalid_url("URL scheme must be http or https"));
+    }
+    if uri.host().is_none() {
+        return Err(ClientError::invalid_url("URL is missing host"));
+    }
+    let config = ResolvedClientConfig {
+        server: trimmed.to_owned(),
+        ..ResolvedClientConfig::default()
+    };
+    let connector = HttpsConnector::from_config(&config, Duration::from_secs(10))?;
+    let http = LegacyClient::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(2)
+        .timer(TokioTimer::new())
+        .build::<_, Full<Bytes>>(connector);
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header(ACCEPT, "*/*")
+        .header(
+            USER_AGENT,
+            header_value(
+                concat!("kctl-client/", env!("CARGO_PKG_VERSION")),
+                "user-agent",
+            )?,
+        )
+        .body(Full::new(Bytes::new()))
+        .map_err(|_err| ClientError::invalid_url("failed to build HTTP request"))?;
+    let timeout = Duration::from_secs(30);
+    let max_bytes = DEFAULT_MAX_RESPONSE_BYTES;
+    let future = async {
+        let response = http.request(request).await.map_err(|err| {
+            err_cold(ClientErrorKind::Http, format!("HTTP request failed: {err}"))
+        })?;
+        let status = response.status();
+        let body = collect_body(response.into_body(), max_bytes).await?;
+        if !status.is_success() {
+            let code = status.as_u16();
+            return Err(ClientError::http_status(
+                status_code_kind(code),
+                code,
+                None,
+                None,
+                format!("failed to fetch URL: HTTP {code}"),
+            ));
+        }
+        Ok(body)
+    };
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => result,
+        Err(_) => Err(ClientError::timeout(format!(
+            "request timed out after {timeout:?}"
+        ))),
+    }
+}
+
+/// Blocking wrapper around [`fetch_url_bytes`] safe to call inside a Tokio runtime.
+///
+/// # Errors
+/// Returns a [`ClientError`] when the fetch or its dedicated runtime fails.
+pub fn fetch_url_bytes_blocking(url: &str) -> Result<Bytes, ClientError> {
+    let url = url.to_owned();
+    let handle = std::thread::Builder::new()
+        .name("kctl-url-fetch".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    ClientError::connect(format!("failed to start URL fetch runtime: {err}"))
+                })?;
+            runtime.block_on(fetch_url_bytes(&url))
+        })
+        .map_err(|err| ClientError::connect(format!("failed to start URL fetch thread: {err}")))?;
+    handle
+        .join()
+        .map_err(|_err| ClientError::connect("URL fetch thread panicked"))?
 }
 
 fn cluster_from_resolved(config: &ResolvedClientConfig) -> ClusterConfig {

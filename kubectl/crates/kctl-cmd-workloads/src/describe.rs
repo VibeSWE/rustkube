@@ -6,16 +6,16 @@ use kctl_client::{Gvr, KubeClient, ListOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
-    collect_all_source_docs, namespace_for, require_doc_name, resolve_doc_resource_async,
+    collect_all_source_docs_async, namespace_for, require_doc_name, resolve_doc_resource_async,
 };
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    array_nodes, compact_value, doc_kind, doc_name, doc_namespace, doc_uid, fetch_events, field,
-    field_bool, field_i64, field_str, format_age, format_probe, get_json, join_labels, map_pairs,
-    node_json_pretty, node_yaml, path_node, path_str, print_events_section, quantity_number,
-    usage_error, write_line, write_table, write_text,
+    aggregate_errors, array_nodes, compact_value, doc_kind, doc_name, doc_namespace, doc_uid,
+    fetch_events, field, field_bool, field_i64, field_str, format_age, format_probe, get_json,
+    join_labels, map_pairs, node_json_pretty, node_yaml, path_node, path_str, print_events_section,
+    quantity_number, usage_error, write_line, write_table, write_text,
 };
 
 /// Arguments for `describe`.
@@ -91,13 +91,14 @@ pub async fn run_describe(
     let mut printed = 0usize;
     let mut errors = Vec::new();
     if has_manifest {
-        let docs = collect_all_source_docs(
+        let docs = collect_all_source_docs_async(
             args.filename.as_deref(),
             &args.extra_filenames,
             args.filename_recursive,
             None,
             None,
-        )?;
+        )
+        .await?;
         for manifest in &docs {
             if let Err(error) =
                 describe_manifest_doc(ctx, client, manifest, args, limit, &mut printed, out).await
@@ -175,23 +176,6 @@ pub async fn run_describe(
         return Err(error);
     }
     Ok(())
-}
-
-fn aggregate_errors(errors: Vec<CmdError>) -> Option<CmdError> {
-    if errors.is_empty() {
-        return None;
-    }
-    if errors.len() == 1 {
-        return errors.into_iter().next();
-    }
-    let mut detail = String::new();
-    for (index, error) in errors.iter().enumerate() {
-        if index > 0 {
-            detail.push('\n');
-        }
-        detail.push_str(&error.to_string());
-    }
-    Some(CmdError::plain(detail))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -225,6 +225,15 @@ impl From<ClientError> for CmdError {
                 .map(|status| status.message.as_str())
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| error.detail());
+            let message = if kind == CmdErrorKind::Api
+                && error.kind() == kctl_client::ClientErrorKind::Invalid
+                && message.contains("\" is invalid")
+                && !message.starts_with("The ")
+            {
+                format!("The {message}")
+            } else {
+                message.to_owned()
+            };
             let detail = match server_reason_label(&error) {
                 Some(reason) => format!("Error from server ({reason}): {message}"),
                 None => format!("Error from server: {message}"),

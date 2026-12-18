@@ -36,7 +36,7 @@ use kctl_client::{
     join_path_query, percent_encode_path_segment, percent_encode_query_component, resource_path,
 };
 use kctl_dyndoc::ScratchBuf;
-use kctl_kubeconfig::{SecretString, encode_base64};
+use kctl_kubeconfig::{ExecConfig, SecretString, encode_base64};
 use kctl_wire::{K8S_MAGIC, MIME_JSON, ProtoWriter, encode_k8s_envelope};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -1214,10 +1214,7 @@ async fn watch_streams_ndjson_and_protobuf_with_bookmarks_and_gone() {
         watch_request.uri,
         "/api/v1/namespaces/demo/pods?watch=true&resourceVersion=1&allowWatchBookmarks=true&sendInitialEvents=true"
     );
-    assert_eq!(
-        watch_request.header("accept"),
-        Some(ACCEPT_PROTOBUF_OR_JSON)
-    );
+    assert_eq!(watch_request.header("accept"), Some(MIME_JSON));
 
     let mut proto = client
         .watch(
@@ -1751,4 +1748,98 @@ async fn warning_headers_are_parsed_deduped_and_counted() {
         .await
         .expect("second get with duplicate warnings");
     assert_eq!(client.warning_count(), 4);
+}
+
+#[tokio::test]
+async fn fetch_url_bytes_and_blocking_variant_fetch_http_documents() {
+    let server = TestServer::start(|req| {
+        if req.uri == "/manifest.yaml" {
+            return MockResponse::raw(200, Bytes::from_static(b"kind: ConfigMap\n"));
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "missing document"))
+    })
+    .await;
+    let url = format!("{}/manifest.yaml", server.base_url);
+    let body = kctl_client::fetch_url_bytes(&url)
+        .await
+        .expect("fetch manifest");
+    assert_eq!(body.as_ref(), b"kind: ConfigMap\n");
+
+    let blocking_url = url.clone();
+    let blocking =
+        tokio::task::spawn_blocking(move || kctl_client::fetch_url_bytes_blocking(&blocking_url))
+            .await
+            .expect("blocking join")
+            .expect("blocking fetch");
+    assert_eq!(blocking.as_ref(), b"kind: ConfigMap\n");
+
+    let missing = kctl_client::fetch_url_bytes(&format!("{}/missing", server.base_url))
+        .await
+        .expect_err("missing document must fail");
+    assert_eq!(missing.status_code(), Some(404));
+}
+
+#[tokio::test]
+async fn static_credentials_take_precedence_over_exec_provider() {
+    let server = TestServer::start(|_req| MockResponse::json(200, "{}")).await;
+    let failing_exec = ExecConfig {
+        api_version: "client.authentication.k8s.io/v1beta1".to_owned(),
+        command: "/bin/false".to_owned(),
+        interactive_mode: Some("Never".to_owned()),
+        ..Default::default()
+    };
+
+    let token_client = KubeClient::from_config(
+        ResolvedClientConfig {
+            server: server.base_url.clone(),
+            namespace: "default".to_owned(),
+            token: Some(SecretString::new("static-token")),
+            exec: Some(failing_exec.clone()),
+            ..Default::default()
+        },
+        ClientOptions::default(),
+    )
+    .expect("token config must skip exec plugin");
+    token_client
+        .get(
+            &Gvr::core("pods"),
+            Some("default"),
+            "pod-1",
+            &GetOptions::default(),
+        )
+        .await
+        .expect("token get");
+    let token_request = server.requests().pop().expect("token request");
+    assert_eq!(
+        token_request.header("authorization"),
+        Some("Bearer static-token")
+    );
+
+    let basic_client = KubeClient::from_config(
+        ResolvedClientConfig {
+            server: server.base_url.clone(),
+            namespace: "default".to_owned(),
+            username: Some("admin".to_owned()),
+            password: Some(SecretString::new("secret")),
+            exec: Some(failing_exec),
+            ..Default::default()
+        },
+        ClientOptions::default(),
+    )
+    .expect("basic auth config must skip exec plugin");
+    basic_client
+        .get(
+            &Gvr::core("pods"),
+            Some("default"),
+            "pod-1",
+            &GetOptions::default(),
+        )
+        .await
+        .expect("basic get");
+    let basic_request = server.requests().pop().expect("basic request");
+    let expected = format!("Basic {}", encode_base64(b"admin:secret"));
+    assert_eq!(
+        basic_request.header("authorization"),
+        Some(expected.as_str())
+    );
 }

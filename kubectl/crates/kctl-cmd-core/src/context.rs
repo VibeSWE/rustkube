@@ -33,6 +33,20 @@ pub struct GlobalFlags {
     pub server: Option<String>,
     /// Bearer token override.
     pub token: Option<String>,
+    /// Basic auth username override (`--username`).
+    pub username: Option<String>,
+    /// Basic auth password override (`--password`).
+    pub password: Option<String>,
+    /// Client certificate path override (`--client-certificate`).
+    pub client_certificate: Option<String>,
+    /// Client key path override (`--client-key`).
+    pub client_key: Option<String>,
+    /// Runtime reason stdin is unavailable when executing an exec credential plugin.
+    pub stdin_unavailable_reason: Option<String>,
+    /// Runtime credential plugin policy (`AllowAll`, `DenyAll`, or `Allowlist`).
+    pub credential_plugin_policy: Option<String>,
+    /// Runtime credential plugin allowlist entries.
+    pub credential_plugin_allowlist: Vec<String>,
     /// When `true`, skip TLS certificate verification.
     pub insecure_skip_tls_verify: bool,
     /// Request timeout in seconds.
@@ -114,6 +128,13 @@ impl CommandContext {
             namespace: flags.namespace.clone(),
             server: flags.server.clone(),
             token: flags.token.as_deref().map(SecretString::new),
+            username: flags.username.clone(),
+            password: flags.password.clone(),
+            client_certificate: flags.client_certificate.clone(),
+            client_key: flags.client_key.clone(),
+            stdin_unavailable_reason: flags.stdin_unavailable_reason.clone(),
+            credential_plugin_policy: flags.credential_plugin_policy.clone(),
+            credential_plugin_allowlist: flags.credential_plugin_allowlist.clone(),
             insecure_skip_tls_verify: flags.insecure_skip_tls_verify.then_some(true),
             impersonate: flags.as_user.clone(),
             impersonate_uid: flags.as_uid.clone(),

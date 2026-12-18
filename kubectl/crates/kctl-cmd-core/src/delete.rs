@@ -12,9 +12,9 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    DryRunMode, collect_all_source_docs, doc_name, doc_namespace, is_crd_resource, namespace_for,
-    qualified_singular_name, require_doc_name, resolve_doc_resource_async, singular_name,
-    write_status_line,
+    DryRunMode, collect_all_source_docs_async, doc_kind, doc_name, doc_namespace, is_crd_resource,
+    namespace_for, qualified_singular_name, require_doc_name, resolve_doc_resource_async,
+    singular_name, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -191,16 +191,16 @@ pub async fn run_delete_with_reader(
         None => None,
     };
     let delete_options = build_delete_options(args, output_format.as_ref())?;
-    let targets = collect_delete_targets(ctx, client, args).await?;
+    let (targets, mut source_errors) = collect_delete_targets(ctx, client, args).await?;
     if args.interactive {
-        if targets.is_empty() {
+        if targets.is_empty() && source_errors.is_empty() {
             return write_status_line(out, "No resources found");
         }
-        if !confirm_delete(&targets, out, input)? {
+        if !targets.is_empty() && !confirm_delete(&targets, out, input)? {
             return write_status_line(out, "deletion is cancelled");
         }
     }
-    execute_delete_targets(
+    match execute_delete_targets(
         ctx,
         client,
         &targets,
@@ -210,19 +210,36 @@ pub async fn run_delete_with_reader(
         out,
     )
     .await
+    {
+        Ok(()) => {}
+        Err(error) => {
+            if source_errors.is_empty() {
+                return Err(error);
+            }
+            source_errors.push(error);
+        }
+    }
+    if let Some(error) = CmdError::aggregate(source_errors) {
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn build_delete_options(
     args: &DeleteArgs,
     output_format: Option<&OutputFormat>,
 ) -> Result<DeleteOptions, CmdError> {
+    let propagation_policy = match parse_cascade(args.cascade.as_deref())? {
+        Some(policy) => Some(policy),
+        None => Some("Background".to_owned()),
+    };
     let mut delete_options = DeleteOptions {
         dry_run: args.dry_run.api_value().map(str::to_owned),
         grace_period_seconds: args
             .grace_period
             .or_else(|| args.force.then_some(0))
             .or_else(|| args.now.then_some(1)),
-        propagation_policy: parse_cascade(args.cascade.as_deref())?,
+        propagation_policy,
         accept: output_format.is_some().then(|| MIME_JSON.to_owned()),
         ..DeleteOptions::default()
     };
@@ -240,7 +257,7 @@ async fn collect_delete_targets(
     ctx: &CommandContext,
     client: &KubeClient,
     args: &DeleteArgs,
-) -> Result<Vec<DeleteTarget>, CmdError> {
+) -> Result<(Vec<DeleteTarget>, Vec<CmdError>), CmdError> {
     if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
         return collect_manifest_targets(ctx, args).await;
     }
@@ -298,24 +315,46 @@ async fn collect_delete_targets(
             }
         }
     }
-    Ok(targets)
+    Ok((targets, Vec::new()))
 }
 
 async fn collect_manifest_targets(
     ctx: &CommandContext,
     args: &DeleteArgs,
-) -> Result<Vec<DeleteTarget>, CmdError> {
-    let docs = collect_all_source_docs(
+) -> Result<(Vec<DeleteTarget>, Vec<CmdError>), CmdError> {
+    let docs = match collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
-    )?;
+    )
+    .await
+    {
+        Ok(docs) => docs,
+        Err(error) => return Ok((Vec::new(), vec![error])),
+    };
     let mut targets = Vec::with_capacity(docs.len());
+    let mut errors = Vec::new();
     for doc in docs {
-        let resource = resolve_doc_resource_async(ctx, &doc).await?;
-        let name = require_doc_name(&doc)?;
+        if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(err_cold(CmdErrorKind::Plain, "Object 'Kind' is missing"));
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, &doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(&doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let namespace = namespace_for(
             &resource,
             args.namespace.as_deref(),
@@ -329,7 +368,7 @@ async fn collect_manifest_targets(
             name,
         });
     }
-    Ok(targets)
+    Ok((targets, errors))
 }
 
 #[allow(clippy::too_many_arguments)]

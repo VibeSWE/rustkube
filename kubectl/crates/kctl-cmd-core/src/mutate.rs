@@ -18,7 +18,7 @@ use crate::context::CommandContext;
 use crate::delete::parse_cascade;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_kind, doc_name,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs_async, doc_kind, doc_name,
     doc_namespace, is_crd_resource, namespace_for, normalize_field_validation, parse_docs_text,
     qualified_singular_name, require_doc_name, resolve_doc_resource_async, set_annotation,
     set_metadata_string, singular_name, strip_metadata_fields, write_status_line,
@@ -348,6 +348,10 @@ pub struct ReplaceArgs {
     pub raw: Option<String>,
     /// Deletion propagation policy used when `--force` deletes before recreating (`--cascade`).
     pub cascade: Option<String>,
+    /// Grace period in seconds for `--force` delete-and-recreate (`--grace-period`).
+    pub grace_period: Option<i64>,
+    /// Optional delete timeout for `--force` delete-and-recreate (`--timeout`).
+    pub timeout: Option<String>,
 }
 
 fn parse_literal(raw: &str) -> Result<(String, String), CmdError> {
@@ -2834,10 +2838,16 @@ fn unique_create_edit_path() -> PathBuf {
     ))
 }
 
-fn edit_create_manifest_doc(doc: &DynDoc, editor: &[String]) -> Result<DynDoc, CmdError> {
+#[allow(clippy::print_stderr)]
+fn announce_edit_cancelled() {
+    eprintln!("Edit cancelled, no changes made.");
+}
+
+fn edit_create_manifest_doc(doc: &DynDoc, editor: &[String]) -> Result<Option<DynDoc>, CmdError> {
     let Some(program) = editor.first() else {
         return Err(err_cold(CmdErrorKind::Usage, "editor command is empty"));
     };
+    let original_json = crate::manifest::doc_to_json_string(doc)?;
     let path = unique_create_edit_path();
     let yaml = crate::manifest::doc_to_yaml_string(doc)?;
     fs::write(&path, yaml).map_err(|error| {
@@ -2874,12 +2884,17 @@ fn edit_create_manifest_doc(doc: &DynDoc, editor: &[String]) -> Result<DynDoc, C
     drop(fs::remove_file(&path));
     let normalized = raw.replace("\r\n", "\n");
     let docs = parse_docs_text(&normalized)?;
-    docs.into_iter().next().ok_or_else(|| {
+    let edited = docs.into_iter().next().ok_or_else(|| {
         err_cold(
             CmdErrorKind::Decode,
             "edited manifest contains no documents",
         )
-    })
+    })?;
+    if crate::manifest::doc_to_json_string(&edited)? == original_json {
+        announce_edit_cancelled();
+        return Ok(None);
+    }
+    Ok(Some(edited))
 }
 
 /// Executes `create` from manifests or a built-in generator.
@@ -2906,13 +2921,14 @@ pub async fn run_create(
         return Box::pin(run_subcommand(ctx, client, subcommand, args, out)).await;
     }
     if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
-        let docs = collect_all_source_docs(
+        let docs = collect_all_source_docs_async(
             args.filename.as_deref(),
             &args.extra_filenames,
             args.filename_recursive,
             args.kustomize.as_deref(),
             args.load_restrictor.as_deref(),
-        )?;
+        )
+        .await?;
         let requirements = match args.selector.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(parse_label_selector(raw)?),
             _ => None,
@@ -2931,7 +2947,8 @@ pub async fn run_create(
             }
             let doc = match &editor {
                 Some(parts) => match edit_create_manifest_doc(&doc, parts) {
-                    Ok(edited) => edited,
+                    Ok(Some(edited)) => edited,
+                    Ok(None) => continue,
                     Err(error) => {
                         errors.push(error);
                         continue;
@@ -3123,19 +3140,32 @@ pub async fn run_replace(
     if let Some(raw) = args.raw.as_deref() {
         return run_raw_replace(client, raw, args, out).await;
     }
+    if args.grace_period.is_some() && !args.force {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "--grace-period must have --force specified",
+        ));
+    }
+    if args.timeout.is_some() && !args.force {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "--timeout must have --force specified",
+        ));
+    }
     let output_format = match args.output.as_deref() {
         Some(raw) => Some(OutputFormat::parse(raw)?),
         None => None,
     };
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let propagation_policy = parse_cascade(args.cascade.as_deref())?;
-    let docs = collect_all_source_docs(
+    let docs = collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         None,
         None,
-    )?;
+    )
+    .await?;
     let suffix = args.dry_run.status_suffix();
     let mut errors: Vec<CmdError> = Vec::new();
     for doc in docs {
@@ -3207,6 +3237,7 @@ async fn replace_manifest_doc(
         if args.dry_run != DryRunMode::Client {
             let delete_options = DeleteOptions {
                 dry_run: args.dry_run.api_value().map(str::to_owned),
+                grace_period_seconds: args.grace_period,
                 propagation_policy: propagation_policy.map(str::to_owned),
                 accept: Some(MIME_JSON.to_owned()),
                 ..DeleteOptions::default()
@@ -3224,7 +3255,19 @@ async fn replace_manifest_doc(
                 Err(error) if error.kind() == kctl_client::ClientErrorKind::NotFound => {}
                 Err(error) => return Err(CmdError::from(error)),
             }
-            let body = body_with_optional_save_config(&desired, args.save_config)?;
+            let cleaned = strip_metadata_fields(
+                &desired,
+                &[
+                    "resourceVersion",
+                    "uid",
+                    "creationTimestamp",
+                    "generation",
+                    "managedFields",
+                    "selfLink",
+                ],
+            )?;
+            let cleaned = crate::manifest::remove_root_field(&cleaned, "status")?;
+            let body = body_with_optional_save_config(&cleaned, args.save_config)?;
             let create_options = CreateOptions {
                 dry_run: args.dry_run.api_value().map(str::to_owned),
                 field_manager: Some("kubectl-replace".to_owned()),
@@ -3311,4 +3354,22 @@ async fn replace_manifest_doc(
         write_status_line(out, &line)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::edit_create_manifest_doc;
+    use crate::manifest::parse_docs_text;
+
+    #[test]
+    fn edit_create_manifest_doc_cancels_when_editor_makes_no_changes() {
+        let docs = parse_docs_text(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-unchanged\n  namespace: default\ndata:\n  A: B\n",
+        )
+        .expect("parse manifest");
+        let doc = docs.first().expect("manifest document");
+        let edited = edit_create_manifest_doc(doc, &["cat".to_owned()]).expect("run editor");
+        assert!(edited.is_none(), "unchanged edit must cancel creation");
+    }
 }

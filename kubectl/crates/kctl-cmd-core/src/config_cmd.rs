@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use kctl_dyndoc::ScratchBuf;
 use kctl_kubeconfig::{
-    ClusterConfig, ContextConfig, KubeConfig, SecretBytes, SecretString, UserConfig,
-    delete_cluster, delete_context, delete_user, encode_base64, load_with_explicit,
+    ClusterConfig, ContextConfig, ExecConfig, ExecEnvVar, KubeConfig, SecretBytes, SecretString,
+    UserConfig, delete_cluster, delete_context, delete_user, encode_base64, load_with_explicit,
     serialize_kubeconfig_yaml, set_cluster, set_context, set_credentials, use_context,
 };
 use kctl_yaml::{YamlLimits, encode_yaml, parse_yaml};
@@ -130,6 +130,16 @@ pub struct ConfigArgs {
     pub set_raw_bytes: bool,
     /// Embed certificate file contents as base64 data (`--embed-certs`).
     pub embed_certs: bool,
+    /// Exec credential plugin API version (`--exec-api-version`).
+    pub exec_api_version: Option<String>,
+    /// Exec credential plugin command (`--exec-command`).
+    pub exec_command: Option<String>,
+    /// Exec credential plugin arguments (`--exec-arg`, repeatable).
+    pub exec_args: Vec<String>,
+    /// Exec credential plugin environment entries (`--exec-env`, `KEY=VALUE` or `KEY-`).
+    pub exec_env: Vec<String>,
+    /// Exec credential plugin interactive mode (`--exec-interactive-mode`).
+    pub exec_interactive_mode: Option<String>,
 }
 
 fn target_kubeconfig_path(explicit: Option<&Path>) -> Result<PathBuf, CmdError> {
@@ -534,11 +544,92 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
                     user.client_key_data = None;
                 }
             }
+            apply_exec_credentials(
+                &mut user,
+                args.exec_api_version.as_deref(),
+                args.exec_command.as_deref(),
+                &args.exec_args,
+                &args.exec_env,
+                args.exec_interactive_mode.as_deref(),
+            )?;
             set_credentials(&mut mutable, name, user);
             let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
             write_kubeconfig(&target, &mutable)
         }
     }
+}
+
+fn apply_exec_credentials(
+    user: &mut UserConfig,
+    exec_api_version: Option<&str>,
+    exec_command: Option<&str>,
+    exec_args: &[String],
+    exec_env: &[String],
+    exec_interactive_mode: Option<&str>,
+) -> Result<(), CmdError> {
+    if let Some(mode) = exec_interactive_mode {
+        if !matches!(mode, "IfAvailable" | "Never" | "Always") {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "invalid interactive mode type, can be only IfAvailable, Never, Always",
+            ));
+        }
+    }
+    if let Some(command) = exec_command {
+        if let Some(exec) = user.exec.as_mut() {
+            command.clone_into(&mut exec.command);
+            exec.args.clear();
+        } else {
+            user.exec = Some(ExecConfig {
+                command: command.to_owned(),
+                ..ExecConfig::default()
+            });
+        }
+    }
+    let Some(exec) = user.exec.as_mut() else {
+        return Ok(());
+    };
+    if let Some(api_version) = exec_api_version {
+        api_version.clone_into(&mut exec.api_version);
+    }
+    if !exec_args.is_empty() {
+        exec.args = exec_args.to_vec();
+    }
+    if let Some(mode) = exec_interactive_mode {
+        exec.interactive_mode = Some(mode.to_owned());
+    }
+    for entry in exec_env {
+        apply_exec_env_entry(exec, entry)?;
+    }
+    Ok(())
+}
+
+fn apply_exec_env_entry(exec: &mut ExecConfig, entry: &str) -> Result<(), CmdError> {
+    if let Some((name, value)) = entry.split_once('=') {
+        if name.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid exec env `{entry}`: expected KEY=VALUE"),
+            ));
+        }
+        if let Some(existing) = exec.env.iter_mut().find(|var| var.name == name) {
+            value.clone_into(&mut existing.value);
+        } else {
+            exec.env.push(ExecEnvVar {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        return Ok(());
+    }
+    if let Some(name) = entry.strip_suffix('-').filter(|name| !name.is_empty()) {
+        exec.env.retain(|var| var.name != name);
+        return Ok(());
+    }
+    Err(err_cold(
+        CmdErrorKind::Usage,
+        format!("invalid exec env `{entry}`: expected KEY=VALUE"),
+    ))
 }
 
 fn write_value_kubeconfig(path: &Path, value: &Value) -> Result<(), CmdError> {

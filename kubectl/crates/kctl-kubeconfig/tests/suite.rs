@@ -999,6 +999,7 @@ printf '{\"apiVersion\":\"%s\",\"kind\":\"ExecCredential\",\"status\":{\"token\"
             ],
             interactive_mode: Some("Never".to_owned()),
             provide_cluster_info: Some(true),
+            ..Default::default()
         };
         let cluster = ClusterConfig {
             server: "https://exec.example.invalid:6443".to_owned(),
@@ -1172,6 +1173,7 @@ fn token_override_skips_exec_plugin_and_clears_exec() {
         env: Vec::new(),
         interactive_mode: Some("Never".to_owned()),
         provide_cluster_info: None,
+        ..Default::default()
     };
     let mut config = KubeConfig::default();
     config.clusters.insert(
@@ -1325,6 +1327,190 @@ users:
     let error = auth.credential(&exec, None).unwrap_err();
     assert!(
         error.detail().contains("json parse error"),
+        "{}",
+        error.detail()
+    );
+}
+
+#[test]
+fn username_password_and_client_certificate_overrides_skip_exec_plugin() {
+    let tmp = TempDir::new("auth-overrides");
+    let marker = tmp.path().join("exec-ran");
+    let script = write_script(
+        tmp.path(),
+        "failing-plugin.sh",
+        &format!(
+            "#!/bin/sh\nprintf ran > '{}'\nprintf 'not json\\n'\nexit 1\n",
+            marker.display()
+        ),
+    );
+    let cert = tmp.path().join("client.crt");
+    let key = tmp.path().join("client.key");
+    fs::write(&cert, b"FAKE-CERT").unwrap();
+    fs::write(&key, b"FAKE-KEY").unwrap();
+    let mut config = KubeConfig::default();
+    config.clusters.insert(
+        "c".to_owned(),
+        ClusterConfig {
+            server: "https://example.invalid:6443".to_owned(),
+            ..Default::default()
+        },
+    );
+    config.users.insert(
+        "u".to_owned(),
+        UserConfig {
+            exec: Some(ExecConfig {
+                api_version: EXEC_API_VERSION_V1BETA1.to_owned(),
+                command: script.to_string_lossy().into_owned(),
+                interactive_mode: Some("Never".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    config.contexts.insert(
+        "ctx".to_owned(),
+        ContextConfig {
+            cluster: "c".to_owned(),
+            user: "u".to_owned(),
+            namespace: None,
+        },
+    );
+    config.current_context = Some("ctx".to_owned());
+
+    let mut auth = ExecAuth::new();
+    let resolved = resolve_context_with_auth(
+        &config,
+        &Overrides {
+            username: Some("alice".to_owned()),
+            password: Some("s3cret".to_owned()),
+            ..Default::default()
+        },
+        &mut auth,
+    )
+    .unwrap();
+    assert!(resolved.exec.is_none());
+    assert!(resolved.exec_credential.is_none());
+    assert_eq!(resolved.username.as_deref(), Some("alice"));
+    assert_eq!(
+        resolved.password.as_ref().unwrap().expose_secret(),
+        "s3cret"
+    );
+    assert!(!marker.exists(), "exec plugin must not be invoked");
+
+    let resolved = resolve_context_with_auth(
+        &config,
+        &Overrides {
+            client_certificate: Some(cert.to_string_lossy().into_owned()),
+            client_key: Some(key.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        &mut auth,
+    )
+    .unwrap();
+    assert!(resolved.exec.is_none());
+    assert!(resolved.exec_credential.is_none());
+    assert!(resolved.client_certificate_path.is_some());
+    assert!(resolved.client_key_path.is_some());
+    assert!(!marker.exists(), "exec plugin must not be invoked");
+}
+
+#[test]
+fn exec_interactive_modes_honor_stdin_unavailable_reason() {
+    let tmp = TempDir::new("exec-stdin");
+    let info_file = tmp.path().join("exec-info.json");
+    let script = write_script(
+        tmp.path(),
+        "plugin.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s' \"$KUBERNETES_EXEC_INFO\" > \"{}\"\nprintf '{{\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\"kind\":\"ExecCredential\",\"status\":{{\"token\":\"abc\"}}}}\\n'\n",
+            info_file.display()
+        ),
+    );
+    let base_exec = ExecConfig {
+        api_version: EXEC_API_VERSION_V1BETA1.to_owned(),
+        command: script.to_string_lossy().into_owned(),
+        interactive_mode: Some("IfAvailable".to_owned()),
+        stdin_unavailable_reason: Some("used by stdin resource manifest reader".to_owned()),
+        ..Default::default()
+    };
+    let mut auth = ExecAuth::new();
+    let credential = auth.credential(&base_exec, None).unwrap();
+    assert_eq!(credential.token.as_ref().unwrap().expose_secret(), "abc");
+    let info = parse_json(&fs::read(&info_file).unwrap(), ParseLimits::default()).unwrap();
+    let spec = info.get_field(info.root(), "spec").unwrap();
+    let interactive = info.get_field(spec, "interactive").unwrap();
+    assert_eq!(info.as_bool(interactive), Some(false));
+
+    let always_exec = ExecConfig {
+        interactive_mode: Some("Always".to_owned()),
+        ..base_exec
+    };
+    let error = auth.credential(&always_exec, None).unwrap_err();
+    assert!(
+        error
+            .detail()
+            .contains("used by stdin resource manifest reader"),
+        "{}",
+        error.detail()
+    );
+}
+
+#[test]
+fn exec_plugin_policy_deny_allowlist_and_misconfiguration_errors() {
+    let tmp = TempDir::new("exec-policy");
+    let script = write_script(
+        tmp.path(),
+        "plugin.sh",
+        "#!/bin/sh\nprintf '{\"apiVersion\":\"client.authentication.k8s.io/v1beta1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"abc\"}}\\n'\n",
+    );
+    let command = script.to_string_lossy().into_owned();
+    let base_exec = ExecConfig {
+        api_version: EXEC_API_VERSION_V1BETA1.to_owned(),
+        command: command.clone(),
+        interactive_mode: Some("Never".to_owned()),
+        ..Default::default()
+    };
+    let mut auth = ExecAuth::new();
+
+    let denied = ExecConfig {
+        plugin_policy: Some("DenyAll".to_owned()),
+        ..base_exec.clone()
+    };
+    let error = auth.credential(&denied, None).unwrap_err();
+    assert!(error.detail().contains("DenyAll"), "{}", error.detail());
+
+    let allowed = ExecConfig {
+        plugin_policy: Some("Allowlist".to_owned()),
+        plugin_allowlist: vec![command.clone()],
+        ..base_exec.clone()
+    };
+    assert!(auth.credential(&allowed, None).is_ok());
+
+    let not_allowed = ExecConfig {
+        plugin_policy: Some("Allowlist".to_owned()),
+        plugin_allowlist: vec!["definitely-not-this-plugin".to_owned()],
+        ..base_exec.clone()
+    };
+    let error = auth.credential(&not_allowed, None).unwrap_err();
+    assert!(
+        error
+            .detail()
+            .contains("is not permitted by the credential plugin allowlist"),
+        "{}",
+        error.detail()
+    );
+
+    let misconfigured = ExecConfig {
+        plugin_policy: Some("AllowAll".to_owned()),
+        plugin_allowlist: vec![command],
+        ..base_exec
+    };
+    let error = auth.credential(&misconfigured, None).unwrap_err();
+    assert!(
+        error
+            .detail()
+            .contains("misconfigured credential plugin allowlist"),
         "{}",
         error.detail()
     );

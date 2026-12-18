@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
@@ -127,6 +129,9 @@ fn hash_exec_config(hasher: &mut impl Hasher, exec: &ExecConfig) {
     }
     exec.interactive_mode.hash(hasher);
     exec.provide_cluster_info.hash(hasher);
+    exec.stdin_unavailable_reason.hash(hasher);
+    exec.plugin_policy.hash(hasher);
+    exec.plugin_allowlist.hash(hasher);
 }
 
 fn hash_cluster_config(hasher: &mut impl Hasher, cluster: &ClusterConfig) {
@@ -208,12 +213,13 @@ fn build_exec_info(
     api_version: &str,
     exec: &ExecConfig,
     cluster: Option<&ClusterConfig>,
+    interactive: bool,
 ) -> Result<String, KubeconfigError> {
     let mut doc = DynDoc::new_null();
     let root = {
         let mut builder = doc.builder();
         let mut spec_entries: Vec<(&'static str, NodeId)> = Vec::new();
-        spec_entries.push(("interactive", builder.push_bool(false)));
+        spec_entries.push(("interactive", builder.push_bool(interactive)));
         if exec.provide_cluster_info == Some(true) {
             if let Some(cluster) = cluster {
                 let cluster_id = build_cluster_info(&mut builder, cluster)?;
@@ -357,6 +363,142 @@ fn parse_exec_response(
     })
 }
 
+fn resolve_command_path(command: &str) -> Option<PathBuf> {
+    let candidate = Path::new(command);
+    if command.contains('/') {
+        if candidate.is_file() {
+            return Some(
+                std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf()),
+            );
+        }
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let path = dir.join(command);
+        if path.is_file() {
+            return Some(std::fs::canonicalize(&path).unwrap_or(path));
+        }
+    }
+    None
+}
+
+fn allowlist_allows(command: &str, entries: &[String]) -> bool {
+    if entries.iter().any(|entry| entry == command) {
+        return true;
+    }
+    let Some(resolved) = resolve_command_path(command) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        Path::new(entry) == resolved.as_path()
+            || resolve_command_path(entry).as_deref() == Some(resolved.as_path())
+    })
+}
+
+fn validate_plugin_policy(exec: &ExecConfig) -> Result<(), KubeconfigError> {
+    let policy = exec.plugin_policy.as_deref().unwrap_or("");
+    match policy {
+        "" | "AllowAll" | "DenyAll" => {
+            if !exec.plugin_allowlist.is_empty() {
+                return Err(err_cold(
+                    KubeconfigErrorKind::InvalidExecConfig,
+                    format!(
+                        "misconfigured credential plugin allowlist: plugin policy is \"{policy}\" but allowlist is non-nil"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        "Allowlist" => {
+            if exec.plugin_allowlist.is_empty() {
+                return Err(err_cold(
+                    KubeconfigErrorKind::InvalidExecConfig,
+                    "credential plugin policy set to \"Allowlist\", but allowlist is empty; use \"DenyAll\" policy instead",
+                ));
+            }
+            if exec.plugin_allowlist.iter().any(String::is_empty) {
+                return Err(err_cold(
+                    KubeconfigErrorKind::InvalidExecConfig,
+                    "misconfigured credential plugin allowlist: empty allowlist entry",
+                ));
+            }
+            Ok(())
+        }
+        other => Err(err_cold(
+            KubeconfigErrorKind::InvalidExecConfig,
+            format!("unknown plugin policy: \"{other}\""),
+        )),
+    }
+}
+
+fn check_plugin_allowed(exec: &ExecConfig) -> Result<(), KubeconfigError> {
+    validate_plugin_policy(exec)?;
+    match exec.plugin_policy.as_deref().unwrap_or("") {
+        "" | "AllowAll" => Ok(()),
+        "DenyAll" => Err(err_cold(
+            KubeconfigErrorKind::InvalidExecConfig,
+            format!(
+                "plugin \"{}\" not allowed: policy set to \"DenyAll\"",
+                exec.command
+            ),
+        )),
+        "Allowlist" => {
+            if allowlist_allows(&exec.command, &exec.plugin_allowlist) {
+                Ok(())
+            } else {
+                Err(err_cold(
+                    KubeconfigErrorKind::InvalidExecConfig,
+                    format!(
+                        "plugin path \"{}\" is not permitted by the credential plugin allowlist",
+                        exec.command
+                    ),
+                ))
+            }
+        }
+        other => Err(err_cold(
+            KubeconfigErrorKind::InvalidExecConfig,
+            format!("unknown plugin policy: \"{other}\""),
+        )),
+    }
+}
+
+fn plugin_is_interactive(exec: &ExecConfig) -> Result<bool, KubeconfigError> {
+    match exec.interactive_mode.as_deref() {
+        Some("Never") => Ok(false),
+        Some("IfAvailable" | "") | None => {
+            let stdin_unavailable = exec
+                .stdin_unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| !reason.is_empty());
+            Ok(!stdin_unavailable && std::io::stdin().is_terminal())
+        }
+        Some("Always") => {
+            if let Some(reason) = exec
+                .stdin_unavailable_reason
+                .as_deref()
+                .filter(|reason| !reason.is_empty())
+            {
+                return Err(err_cold(
+                    KubeconfigErrorKind::ExecPluginFailed,
+                    format!("standard input is unavailable: {reason}"),
+                ));
+            }
+            if !std::io::stdin().is_terminal() {
+                return Err(err_cold(
+                    KubeconfigErrorKind::ExecPluginFailed,
+                    "standard input is not a terminal",
+                ));
+            }
+            Ok(true)
+        }
+        Some(other) => Err(err_cold(
+            KubeconfigErrorKind::InvalidExecConfig,
+            format!("unknown interactiveMode: \"{other}\""),
+        )),
+    }
+}
+
 fn run_exec_plugin(
     exec: &ExecConfig,
     cluster: Option<&ClusterConfig>,
@@ -378,7 +520,9 @@ fn run_exec_plugin(
             "exec credential plugin command is empty",
         ));
     }
-    let exec_info = build_exec_info(api_version, exec, cluster)?;
+    check_plugin_allowed(exec)?;
+    let interactive = plugin_is_interactive(exec)?;
+    let exec_info = build_exec_info(api_version, exec, cluster, interactive)?;
     let mut command = Command::new(&exec.command);
     command.args(&exec.args);
     for var in &exec.env {

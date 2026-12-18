@@ -174,6 +174,24 @@ impl Value {
             _ => None,
         }
     }
+
+    /// Recursively removes object entries whose value is `null`.
+    pub(crate) fn prune_nulls(&mut self) {
+        match self {
+            Self::Object(pairs) => {
+                pairs.retain(|(_, value)| !matches!(value, Self::Null));
+                for (_, value) in pairs {
+                    value.prune_nulls();
+                }
+            }
+            Self::Array(items) => {
+                for item in items {
+                    item.prune_nulls();
+                }
+            }
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Str(_) => {}
+        }
+    }
 }
 
 impl From<&str> for Value {

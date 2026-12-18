@@ -12,10 +12,11 @@ use kctl_yaml::{YamlLimits, parse_yaml};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_api_version, doc_kind,
-    doc_name, doc_namespace, doc_to_json_bytes, namespace_for, normalize_field_validation,
-    qualified_singular_name, require_doc_name, resolve_doc_resource, resolve_doc_resource_async,
-    set_annotation, split_api_version, strategic_merge_docs, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs_async, doc_api_version, doc_kind,
+    doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string, namespace_for,
+    normalize_field_validation, qualified_singular_name, require_doc_name, resolve_doc_resource,
+    resolve_doc_resource_async, set_annotation, split_api_version, strategic_merge_docs,
+    strip_metadata_fields, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -183,16 +184,28 @@ fn emit_patch_result(
     args: &PatchArgs,
     output_format: Option<&OutputFormat>,
     doc: &DynDoc,
+    changed: bool,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     if let Some(format) = output_format {
         return render_doc_output(doc, resource_name, format.clone(), out);
     }
+    let operation = if changed {
+        "patched"
+    } else {
+        "patched (no change)"
+    };
     let line = format!(
-        "{resource_name}/{name} patched{}",
+        "{resource_name}/{name} {operation}{}",
         args.dry_run.status_suffix()
     );
     write_status_line(out, &line)
+}
+
+fn patch_changed(live: &DynDoc, patched: &DynDoc) -> Result<bool, CmdError> {
+    let live = strip_metadata_fields(live, &["resourceVersion"])?;
+    let patched = strip_metadata_fields(patched, &["resourceVersion"])?;
+    Ok(doc_to_json_string(&live)? != doc_to_json_string(&patched)?)
 }
 
 fn remote_patch_options(args: &PatchArgs, field_validation: Option<String>) -> PatchOptions {
@@ -217,17 +230,40 @@ async fn run_patch_from_sources(
     field_validation: Option<String>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let docs = collect_all_source_docs(
+    let docs = collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         None,
         None,
-    )?;
+    )
+    .await?;
     let options = remote_patch_options(args, field_validation);
+    let get_options = GetOptions {
+        subresource: args.subresource.clone(),
+        accept: Some(MIME_JSON.to_owned()),
+        ..GetOptions::default()
+    };
+    let mut errors: Vec<CmdError> = Vec::new();
     for doc in docs {
-        let resource = resolve_doc_resource_async(ctx, &doc).await?;
-        let name = require_doc_name(&doc)?;
+        if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(err_cold(CmdErrorKind::Plain, "Object 'Kind' is missing"));
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, &doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(&doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let namespace = namespace_for(
             &resource,
             args.namespace.as_deref(),
@@ -235,12 +271,53 @@ async fn run_patch_from_sources(
             ctx.default_namespace(),
             doc_namespace(&doc),
         );
-        let response = client
+        let live = match client
+            .get(&resource.gvr(), namespace.as_deref(), &name, &get_options)
+            .await
+        {
+            Ok(response) => match response.json_doc() {
+                Ok(doc) => doc,
+                Err(error) => {
+                    errors.push(CmdError::from(error));
+                    continue;
+                }
+            },
+            Err(error) => {
+                errors.push(CmdError::from(error));
+                continue;
+            }
+        };
+        let response = match client
             .patch(&resource.gvr(), namespace.as_deref(), &name, body, &options)
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                errors.push(CmdError::from(error));
+                continue;
+            }
+        };
         let resource_name = qualified_singular_name(&resource);
-        let rendered = response.json_doc()?;
-        emit_patch_result(&resource_name, &name, args, output_format, &rendered, out)?;
+        let rendered = match response.json_doc() {
+            Ok(doc) => doc,
+            Err(error) => {
+                errors.push(CmdError::from(error));
+                continue;
+            }
+        };
+        let changed = patch_changed(&live, &rendered)?;
+        emit_patch_result(
+            &resource_name,
+            &name,
+            args,
+            output_format,
+            &rendered,
+            changed,
+            out,
+        )?;
+    }
+    if let Some(error) = CmdError::aggregate(errors) {
+        return Err(error);
     }
     Ok(())
 }
@@ -293,23 +370,26 @@ pub async fn run_patch(
                 "one or more files must be specified as -f rsrc.yaml or --filename=rsrc.json",
             ));
         }
-        let docs = collect_all_source_docs(
+        let docs = collect_all_source_docs_async(
             args.filename.as_deref(),
             &args.extra_filenames,
             args.filename_recursive,
             None,
             None,
-        )?;
+        )
+        .await?;
         for live in docs {
             let resource_name = resource_name_for_local(ctx, &live);
             let name = doc_name(&live).unwrap_or("").to_owned();
             let patched = apply_patch_locally(ctx, &live, patch_doc, args.patch_type)?;
+            let changed = patch_changed(&live, &patched)?;
             emit_patch_result(
                 &resource_name,
                 &name,
                 args,
                 output_format.as_ref(),
                 &patched,
+                changed,
                 out,
             )?;
         }
@@ -342,7 +422,21 @@ pub async fn run_patch(
     };
     let options = remote_patch_options(args, field_validation);
     let resource_name = qualified_singular_name(&resource);
+    let get_options = GetOptions {
+        accept: Some(MIME_JSON.to_owned()),
+        subresource: args.subresource.clone(),
+        ..GetOptions::default()
+    };
     if args.dry_run != DryRunMode::Client {
+        let live = client
+            .get(
+                &resource.gvr(),
+                namespace.as_deref(),
+                &args.name,
+                &get_options,
+            )
+            .await?
+            .json_doc()?;
         let response = client
             .patch(
                 &resource.gvr(),
@@ -353,41 +447,39 @@ pub async fn run_patch(
             )
             .await?;
         let rendered = response.json_doc()?;
+        let changed = patch_changed(&live, &rendered)?;
         return emit_patch_result(
             &resource_name,
             &args.name,
             args,
             output_format.as_ref(),
             &rendered,
+            changed,
             out,
         );
-    } else if let Some(format) = output_format {
-        let get_options = GetOptions {
-            accept: Some(MIME_JSON.to_owned()),
-            subresource: args.subresource.clone(),
-            ..GetOptions::default()
-        };
-        let response = client
-            .get(
-                &resource.gvr(),
-                namespace.as_deref(),
-                &args.name,
-                &get_options,
-            )
-            .await?;
-        let live = response.json_doc()?;
-        let rendered = match args.patch_type {
-            PatchKind::Merge => apply_merge_patch(&live, patch_doc)?,
-            PatchKind::Json => apply_json_patch(&live, patch_doc)?,
-            PatchKind::Strategic => strategic_merge_docs(&live, patch_doc)?,
-        };
-        return render_doc_output(&rendered, &resource_name, format, out);
     }
-    let line = format!(
-        "{}/{} patched{}",
-        resource_name,
-        args.name,
-        args.dry_run.status_suffix()
-    );
-    write_status_line(out, &line)
+    let live = client
+        .get(
+            &resource.gvr(),
+            namespace.as_deref(),
+            &args.name,
+            &get_options,
+        )
+        .await?
+        .json_doc()?;
+    let rendered = match args.patch_type {
+        PatchKind::Merge => apply_merge_patch(&live, patch_doc)?,
+        PatchKind::Json => apply_json_patch(&live, patch_doc)?,
+        PatchKind::Strategic => strategic_merge_docs(&live, patch_doc)?,
+    };
+    let changed = patch_changed(&live, &rendered)?;
+    emit_patch_result(
+        &resource_name,
+        &args.name,
+        args,
+        output_format.as_ref(),
+        &rendered,
+        changed,
+        out,
+    )
 }

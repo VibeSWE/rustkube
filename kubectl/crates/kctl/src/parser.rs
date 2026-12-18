@@ -387,6 +387,10 @@ pub(crate) fn global_flag_takes_value(token: &str) -> bool {
             | "-s"
             | "--server"
             | "--token"
+            | "--username"
+            | "--password"
+            | "--client-certificate"
+            | "--client-key"
             | "--request-timeout"
             | "--cache-dir"
             | "--as"
@@ -609,6 +613,10 @@ fn is_global_flag_token(token: &str) -> bool {
             | "-s"
             | "--server"
             | "--token"
+            | "--username"
+            | "--password"
+            | "--client-certificate"
+            | "--client-key"
             | "--insecure-skip-tls-verify"
             | "--request-timeout"
             | "--cache-dir"
@@ -652,6 +660,43 @@ fn subcommand_owns_user(rest: &[&str]) -> bool {
         || (first_cmd == Some("set") && second_cmd == Some("subject"))
         || (first_cmd == Some("create")
             && matches!(second_cmd, Some("rolebinding" | "clusterrolebinding")))
+}
+
+fn subcommand_owns_credentials(rest: &[&str]) -> bool {
+    rest.first().copied() == Some("config") && rest.get(1).copied() == Some("set-credentials")
+}
+
+fn try_parse_auth_global(
+    arg: &str,
+    args: &[&str],
+    idx: &mut usize,
+    flags: &mut GlobalFlags,
+    seen: &[&str],
+) -> Result<bool, KctlError> {
+    if subcommand_owns_credentials(seen) {
+        return Ok(false);
+    }
+    if let Some(inline) = match_long(arg, "--username") {
+        let value = take_value(args, idx, inline, "--username")?;
+        flags.username = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--password") {
+        let value = take_value(args, idx, inline, "--password")?;
+        flags.password = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--client-certificate") {
+        let value = take_value(args, idx, inline, "--client-certificate")?;
+        flags.client_certificate = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--client-key") {
+        let value = take_value(args, idx, inline, "--client-key")?;
+        flags.client_key = Some(value.to_owned());
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn try_parse_connection_global(
@@ -810,6 +855,9 @@ fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError
         )? {
             continue;
         }
+        if try_parse_auth_global(arg, args, &mut idx, &mut flags, &rest)? {
+            continue;
+        }
         if try_parse_impersonation_global(arg, args, &mut idx, &mut flags)? {
             continue;
         }
@@ -870,8 +918,78 @@ fn subcommand_plugin_fallback(
     Some(InvocationKind::Plugin { program, args })
 }
 
+const STDIN_UNAVAILABLE_REASON: &str = "used by stdin resource manifest reader";
+
+fn filename_flag_uses_stdin(tokens: &[&str]) -> bool {
+    let mut idx = 0usize;
+    while let Some(&token) = tokens.get(idx) {
+        if token == "--" {
+            break;
+        }
+        if token == "-f" || token == "--filename" {
+            if tokens.get(idx + 1).copied() == Some("-") {
+                return true;
+            }
+            idx += 2;
+            continue;
+        }
+        if token == "--filename=-" || token == "-f=-" {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn stdin_bool_flag_requested(tokens: &[&str]) -> bool {
+    let mut enabled = false;
+    for &token in tokens {
+        if token == "--" {
+            break;
+        }
+        if token == "-i" || token == "--stdin" {
+            enabled = true;
+        } else if let Some(raw) = token
+            .strip_prefix("--stdin=")
+            .or_else(|| token.strip_prefix("-i="))
+        {
+            enabled = parse_bool_text(raw, "--stdin").unwrap_or(false);
+        }
+    }
+    enabled
+}
+
+fn set_env_reads_stdin(tokens: &[&str]) -> bool {
+    if tokens.first().copied() != Some("env") {
+        return false;
+    }
+    tokens.iter().skip(1).any(|&token| token == "-")
+}
+
+fn command_uses_stdin(command: &str, rest: &[&str]) -> bool {
+    match command {
+        "apply" | "create" | "replace" | "delete" | "patch" | "get" | "edit" | "describe"
+        | "label" | "annotate" | "diff" | "autoscale" | "expose" | "scale" | "rollout" => {
+            filename_flag_uses_stdin(rest)
+        }
+        "exec" | "debug" => filename_flag_uses_stdin(rest) || stdin_bool_flag_requested(rest),
+        "set" => filename_flag_uses_stdin(rest) || set_env_reads_stdin(rest),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_full<'a>(bin: &'a str, args: &[&str]) -> Result<Command<'a>, KctlError> {
+    parse_full_with_kuberc(bin, args, None, &[])
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn parse_full_with_kuberc<'a>(
+    bin: &'a str,
+    args: &[&str],
+    credential_plugin_policy: Option<&str>,
+    credential_plugin_allowlist: &[String],
+) -> Result<Command<'a>, KctlError> {
     let raw_args = args;
     let expanded = expand_short_bool_clusters(args);
     let args = expanded.as_slice();
@@ -899,13 +1017,22 @@ pub(crate) fn parse_full<'a>(bin: &'a str, args: &[&str]) -> Result<Command<'a>,
             _ => Command::Help,
         });
     }
-    let globals = parsed.flags;
+    let mut globals = parsed.flags;
+    if let Some(policy) = credential_plugin_policy {
+        globals.credential_plugin_policy = Some(policy.to_owned());
+    }
+    if !credential_plugin_allowlist.is_empty() {
+        globals.credential_plugin_allowlist = credential_plugin_allowlist.to_vec();
+    }
     let insecure_set = parsed.insecure_skip_tls_verify_set;
     let rest = parsed.rest;
     let Some(&command) = rest.first() else {
         return Ok(Command::Help);
     };
     let cmd_rest = rest.get(1..).unwrap_or(&[]);
+    if command_uses_stdin(command, cmd_rest) {
+        globals.stdin_unavailable_reason = Some(STDIN_UNAVAILABLE_REASON.to_owned());
+    }
     let kind_result = match command {
         "get" => parse_get(cmd_rest, globals),
         "apply" => parse_apply(cmd_rest, globals),
@@ -2178,6 +2305,16 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             args.cascade = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--grace-period") {
+            let value = take_value(rest, &mut idx, inline, "--grace-period")?;
+            args.grace_period = Some(parse_i64_flag(value, "--grace-period")?);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--timeout") {
+            let value = take_value(rest, &mut idx, inline, "--timeout")?;
+            args.timeout = Some(value.to_owned());
+            continue;
+        }
         return Err(err_cold(
             2,
             format!("unknown argument `{arg}` for `replace`"),
@@ -2363,6 +2500,16 @@ fn try_parse_meta_flag(
         args.local = take_bool(idx, inline, "--local")?;
         return Ok(true);
     }
+    if let Some(inline) = match_long(arg, "--all") {
+        args.all = take_bool(idx, inline, "--all")?;
+        return Ok(true);
+    }
+    if let Some(inline) =
+        match_long(arg, "--all-namespaces").or_else(|| match_short_bool(arg, "-A"))
+    {
+        args.all_namespaces = take_bool(idx, inline, "--all-namespaces")?;
+        return Ok(true);
+    }
     Ok(false)
 }
 
@@ -2373,6 +2520,7 @@ fn parse_meta(
 ) -> Result<InvocationKind, KctlError> {
     let mut args = MetaArgs {
         namespace: globals.namespace.clone(),
+        all_namespaces: globals.all_namespaces,
         ..MetaArgs::default()
     };
     let mut positionals: Vec<&str> = Vec::new();
@@ -2434,6 +2582,49 @@ fn parse_meta(
     }
 }
 
+#[derive(Default)]
+struct ConfigExecFlags {
+    api_version: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+    env: Vec<String>,
+    interactive_mode: Option<String>,
+}
+
+fn try_parse_config_exec_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    exec: &mut ConfigExecFlags,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--exec-api-version") {
+        let value = take_value(rest, idx, inline, "--exec-api-version")?;
+        exec.api_version = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--exec-command") {
+        let value = take_value(rest, idx, inline, "--exec-command")?;
+        exec.command = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--exec-arg") {
+        let value = take_value(rest, idx, inline, "--exec-arg")?;
+        exec.args.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--exec-env") {
+        let value = take_value(rest, idx, inline, "--exec-env")?;
+        exec.env.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--exec-interactive-mode") {
+        let value = take_value(rest, idx, inline, "--exec-interactive-mode")?;
+        exec.interactive_mode = Some(value.to_owned());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_config(
     rest: &[&str],
@@ -2461,11 +2652,15 @@ fn parse_config(
     let mut password: Option<String> = None;
     let mut client_certificate: Option<String> = None;
     let mut client_key: Option<String> = None;
+    let mut exec = ConfigExecFlags::default();
     let mut idx = 1usize;
     while let Some(&arg) = rest.get(idx) {
         if arg == "--" {
             positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
             break;
+        }
+        if try_parse_config_exec_flag(arg, rest, &mut idx, &mut exec)? {
+            continue;
         }
         if let Some(inline) = match_long(arg, "--minify") {
             minify = take_bool(&mut idx, inline, "--minify")?;
@@ -2689,10 +2884,11 @@ fn parse_config(
             ConfigAction::SetCredentials {
                 name: name.to_owned(),
                 token: globals.token.clone(),
-                username,
-                password,
-                client_certificate,
-                client_key,
+                username: username.or_else(|| globals.username.clone()),
+                password: password.or_else(|| globals.password.clone()),
+                client_certificate: client_certificate
+                    .or_else(|| globals.client_certificate.clone()),
+                client_key: client_key.or_else(|| globals.client_key.clone()),
             }
         }
         other => {
@@ -2705,6 +2901,11 @@ fn parse_config(
         output,
         set_raw_bytes,
         embed_certs,
+        exec_api_version: exec.api_version,
+        exec_command: exec.command,
+        exec_args: exec.args,
+        exec_env: exec.env,
+        exec_interactive_mode: exec.interactive_mode,
     }))
 }
 
@@ -3078,6 +3279,17 @@ fn parse_rollout(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
             break;
         }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--timeout") {
             let value = take_value(rest, &mut idx, inline, "--timeout")?;
             args.timeout = Some(parse_duration(value)?);
@@ -3113,7 +3325,10 @@ fn parse_rollout(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
         positionals.push(arg);
         idx += 1;
     }
-    if positionals.len() == 1 && !positionals.first().is_some_and(|p| p.contains('/')) {
+    let has_files = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if has_files && positionals.is_empty() {
+        // Manifest-driven rollout targets are resolved from the loaded documents.
+    } else if positionals.len() == 1 && !positionals.first().is_some_and(|p| p.contains('/')) {
         if let Some(&resource) = positionals.first() {
             resource.clone_into(&mut args.resource);
             args.name.clear();
@@ -5649,6 +5864,197 @@ mod tests {
             panic!("expected apply");
         };
         assert!(args.server_side);
+    }
+
+    #[test]
+    fn parses_global_auth_and_kuberc_credential_plugin_flags() {
+        let invocation = parse_invocation(&[
+            "--username",
+            "alice",
+            "--password=secret",
+            "--client-certificate",
+            "/tmp/cert.pem",
+            "--client-key=/tmp/key.pem",
+            "get",
+            "pods",
+        ]);
+        let InvocationKind::Get { flags, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(flags.username.as_deref(), Some("alice"));
+        assert_eq!(flags.password.as_deref(), Some("secret"));
+        assert_eq!(flags.client_certificate.as_deref(), Some("/tmp/cert.pem"));
+        assert_eq!(flags.client_key.as_deref(), Some("/tmp/key.pem"));
+
+        let parsed = parse_full_with_kuberc(
+            "kubectl",
+            &["get", "pods"],
+            Some("Allowlist"),
+            &["echo".to_owned()],
+        )
+        .expect("parse with kuberc");
+        let Command::Invoke(invocation) = parsed else {
+            panic!("expected invocation");
+        };
+        let InvocationKind::Get { flags, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(flags.credential_plugin_policy.as_deref(), Some("Allowlist"));
+        assert_eq!(flags.credential_plugin_allowlist, vec!["echo".to_owned()]);
+    }
+
+    #[test]
+    fn parses_config_set_credentials_exec_flags_without_global_swallowing() {
+        let invocation = parse_invocation(&[
+            "config",
+            "set-credentials",
+            "testuser",
+            "--client-certificate=/tmp/cert.pem",
+            "--client-key=/tmp/key.pem",
+            "--username=user",
+            "--password=pass",
+            "--exec-api-version=client.authentication.k8s.io/v1beta1",
+            "--exec-command=/tmp/plugin.sh",
+            "--exec-arg=--flag",
+            "--exec-arg=value",
+            "--exec-env=A=B",
+            "--exec-env=C-",
+            "--exec-interactive-mode=Always",
+        ]);
+        let InvocationKind::Config(args) = invocation.kind() else {
+            panic!("expected config");
+        };
+        let ConfigAction::SetCredentials {
+            name,
+            username,
+            password,
+            client_certificate,
+            client_key,
+            ..
+        } = &args.action
+        else {
+            panic!("expected set-credentials");
+        };
+        assert_eq!(name, "testuser");
+        assert_eq!(username.as_deref(), Some("user"));
+        assert_eq!(password.as_deref(), Some("pass"));
+        assert_eq!(client_certificate.as_deref(), Some("/tmp/cert.pem"));
+        assert_eq!(client_key.as_deref(), Some("/tmp/key.pem"));
+        assert_eq!(
+            args.exec_api_version.as_deref(),
+            Some("client.authentication.k8s.io/v1beta1")
+        );
+        assert_eq!(args.exec_command.as_deref(), Some("/tmp/plugin.sh"));
+        assert_eq!(args.exec_args, vec!["--flag", "value"]);
+        assert_eq!(args.exec_env, vec!["A=B", "C-"]);
+        assert_eq!(args.exec_interactive_mode.as_deref(), Some("Always"));
+    }
+
+    #[test]
+    fn parses_replace_grace_period_timeout_and_label_all_flags() {
+        let invocation = parse_invocation(&[
+            "replace",
+            "-f",
+            "pod.yaml",
+            "--force",
+            "--grace-period=0",
+            "--timeout",
+            "30s",
+        ]);
+        let InvocationKind::Replace { args, .. } = invocation.kind() else {
+            panic!("expected replace");
+        };
+        assert_eq!(args.grace_period, Some(0));
+        assert_eq!(args.timeout.as_deref(), Some("30s"));
+
+        for argv in [
+            &["label", "foos", "--all", "listlabel=true"][..],
+            &[
+                "label",
+                "--all",
+                "--all-namespaces",
+                "foo",
+                "allnsLabel=true",
+            ][..],
+            &["label", "--all", "-A", "foo", "allnsLabel=true"][..],
+        ] {
+            let invocation = parse_invocation(argv);
+            let InvocationKind::Label { args, .. } = invocation.kind() else {
+                panic!("expected label");
+            };
+            assert!(args.all);
+            assert!(args.names.is_empty());
+            assert_eq!(args.updates.len(), 1);
+        }
+        let invocation = parse_invocation(&["label", "--all", "-A", "foo", "x=y"]);
+        let InvocationKind::Label { args, .. } = invocation.kind() else {
+            panic!("expected label");
+        };
+        assert!(args.all_namespaces);
+        assert_eq!(args.resource, "foo");
+    }
+
+    #[test]
+    fn parses_rollout_manifest_flags_without_positional_target() {
+        let invocation = parse_invocation(&[
+            "rollout",
+            "undo",
+            "-f",
+            "dir",
+            "-f",
+            "more",
+            "-R",
+            "--to-revision=1",
+        ]);
+        let InvocationKind::Rollout { args, .. } = invocation.kind() else {
+            panic!("expected rollout");
+        };
+        assert_eq!(args.filename.as_deref(), Some(std::path::Path::new("dir")));
+        assert_eq!(args.extra_filenames, vec![std::path::PathBuf::from("more")]);
+        assert!(args.filename_recursive);
+        assert!(args.resource.is_empty());
+        assert!(args.name.is_empty());
+    }
+
+    #[test]
+    fn sets_stdin_unavailable_reason_only_when_command_reads_stdin() {
+        let reason = Some("used by stdin resource manifest reader");
+
+        let apply = parse_invocation(&["apply", "-f", "-"]);
+        let InvocationKind::Apply { flags, .. } = apply.kind() else {
+            panic!("expected apply");
+        };
+        assert_eq!(flags.stdin_unavailable_reason.as_deref(), reason);
+
+        let apply_eq = parse_invocation(&["apply", "--filename=-"]);
+        let InvocationKind::Apply { flags, .. } = apply_eq.kind() else {
+            panic!("expected apply");
+        };
+        assert_eq!(flags.stdin_unavailable_reason.as_deref(), reason);
+
+        let set = parse_invocation(&["set", "env", "deployment/some-deployment", "-"]);
+        let InvocationKind::Set { flags, .. } = set.kind() else {
+            panic!("expected set");
+        };
+        assert_eq!(flags.stdin_unavailable_reason.as_deref(), reason);
+
+        let replace = parse_invocation(&["replace", "-f", "-", "--force"]);
+        let InvocationKind::Replace { flags, .. } = replace.kind() else {
+            panic!("expected replace");
+        };
+        assert_eq!(flags.stdin_unavailable_reason.as_deref(), reason);
+
+        let get = parse_invocation(&["get", "pods"]);
+        let InvocationKind::Get { flags, .. } = get.kind() else {
+            panic!("expected get");
+        };
+        assert!(flags.stdin_unavailable_reason.is_none());
+
+        let apply_file = parse_invocation(&["apply", "-f", "manifest.yaml"]);
+        let InvocationKind::Apply { flags, .. } = apply_file.kind() else {
+            panic!("expected apply");
+        };
+        assert!(flags.stdin_unavailable_reason.is_none());
     }
 
     #[test]

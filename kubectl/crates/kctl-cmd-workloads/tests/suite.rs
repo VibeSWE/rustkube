@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2657,6 +2657,14 @@ fn write_manifest(tag: &str, text: &str) -> PathBuf {
     let path = temp_path(tag);
     fs::write(&path, text).expect("write manifest");
     path
+}
+
+fn write_tree_file(root: &Path, relative: &str, text: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create manifest dir");
+    }
+    fs::write(path, text).expect("write manifest file");
 }
 
 #[tokio::test]
@@ -7578,4 +7586,392 @@ async fn set_resources_live_deployment_matches_run_rc_tests() {
     );
 
     if let Err(_error) = fs::remove_file(&manifest) {}
+}
+
+const RC_MANIFEST_0: &str = "apiVersion: v1\nkind: ReplicationController\nmetadata:\n  name: busybox0\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    app: busybox0\n  template:\n    metadata:\n      labels:\n        app: busybox0\n    spec:\n      containers:\n      - name: busybox\n        image: busybox\n";
+const RC_MANIFEST_1: &str = "apiVersion: v1\nkind: ReplicationController\nmetadata:\n  name: busybox1\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    app: busybox1\n  template:\n    metadata:\n      labels:\n        app: busybox1\n    spec:\n      containers:\n      - name: busybox\n        image: busybox\n";
+const BROKEN_RC_MANIFEST: &str = "apiVersion: v1\nind: ReplicationController\nmetadata:\n  name: busybox2\n  namespace: default\n";
+
+fn seed_replication_controller(mock: &MockServer, name: &str) {
+    mock.seed(
+        "",
+        "replicationcontrollers",
+        Some("default"),
+        &format!(
+            r#"{{"apiVersion":"v1","kind":"ReplicationController","metadata":{{"name":"{name}","namespace":"default"}},"spec":{{"replicas":1,"selector":{{"app":"{name}"}},"template":{{"metadata":{{"labels":{{"app":"{name}"}}}},"spec":{{"containers":[{{"name":"busybox","image":"busybox"}}]}}}}}}}}"#
+        ),
+    );
+}
+
+#[tokio::test]
+async fn scale_and_autoscale_recursive_manifests_continue_past_missing_kind() {
+    let (_server, mock, ctx) = harness().await;
+    seed_replication_controller(&mock, "busybox0");
+    seed_replication_controller(&mock, "busybox1");
+    let dir = temp_path("recursive-rc-scale");
+    write_tree_file(&dir, "busybox.yaml", RC_MANIFEST_0);
+    write_tree_file(&dir, "rc/busybox.yaml", RC_MANIFEST_1);
+    write_tree_file(&dir, "rc/busybox-broken.yaml", BROKEN_RC_MANIFEST);
+
+    let mut out = Vec::new();
+    let error = run_scale(
+        &ctx,
+        &ScaleArgs {
+            replicas: 2,
+            current_replicas: Some(1),
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("scale recursive reports malformed doc");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    for name in ["busybox0", "busybox1"] {
+        let rc = mock.stored_doc("", "replicationcontrollers", Some("default"), name);
+        assert_eq!(jint(&rc, &["spec", "replicas"]), Some(2));
+    }
+
+    let mut out = Vec::new();
+    let error = run_autoscale(
+        &ctx,
+        &AutoscaleArgs {
+            min: 1,
+            max: 2,
+            cpu_percent: Some(80),
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..AutoscaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("autoscale recursive reports malformed doc");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    for name in ["busybox0", "busybox1"] {
+        let hpa = mock.stored_doc(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            Some("default"),
+            name,
+        );
+        assert_eq!(jint(&hpa, &["spec", "minReplicas"]), Some(1));
+        assert_eq!(jint(&hpa, &["spec", "maxReplicas"]), Some(2));
+        assert_eq!(jstr(&hpa, &["spec", "scaleTargetRef", "name"]), Some(name));
+    }
+    if let Err(_error) = fs::remove_dir_all(&dir) {}
+}
+
+#[tokio::test]
+async fn expose_recursive_manifests_continue_past_missing_kind() {
+    let (_server, mock, ctx) = harness().await;
+    let dir = temp_path("recursive-rc-expose");
+    write_tree_file(&dir, "busybox.yaml", RC_MANIFEST_0);
+    write_tree_file(&dir, "rc/busybox.yaml", RC_MANIFEST_1);
+    write_tree_file(&dir, "rc/busybox-broken.yaml", BROKEN_RC_MANIFEST);
+
+    let mut out = Vec::new();
+    let error = run_expose(
+        &ctx,
+        &ExposeArgs {
+            port: 80,
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("expose recursive reports malformed doc");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    for name in ["busybox0", "busybox1"] {
+        let svc = mock.stored_doc("", "services", Some("default"), name);
+        assert_eq!(jstr(&svc, &["spec", "selector", "app"]), Some(name));
+        let ports = jnode(&svc, &["spec", "ports"]).expect("service ports");
+        let port = svc.array(ports).expect("ports array")[0];
+        assert_eq!(
+            svc.get_field(port, "port").and_then(|id| svc.as_i64(id)),
+            Some(80)
+        );
+    }
+    if let Err(_error) = fs::remove_dir_all(&dir) {}
+}
+
+fn deployment_manifest(name: &str, app: &str, uid: &str) -> String {
+    format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\n  namespace: default\n  uid: {uid}\n  generation: 1\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: {app}\n  template:\n    metadata:\n      labels:\n        app: {app}\n    spec:\n      containers:\n      - name: nginx\n        image: nginx:1.7.9\n"
+    )
+}
+
+fn seed_waiting_deployment(mock: &MockServer, name: &str, app: &str) {
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        &format!(
+            r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"{name}","namespace":"default","uid":"{app}-uid","generation":1}},"spec":{{"replicas":2,"selector":{{"matchLabels":{{"app":"{app}"}}}},"template":{{"metadata":{{"labels":{{"app":"{app}"}}}},"spec":{{"containers":[{{"name":"nginx","image":"nginx:1.7.9"}}]}}}}}}}}"#
+        ),
+    );
+    mock.seed(
+        "apps",
+        "replicasets",
+        Some("default"),
+        &format!(
+            r#"{{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{{"name":"{name}-rs","namespace":"default","labels":{{"app":"{app}"}},"annotations":{{"deployment.kubernetes.io/revision":"1","kubernetes.io/change-cause":"initial"}},"ownerReferences":[{{"kind":"Deployment","name":"{name}","uid":"{app}-uid"}}]}},"spec":{{"replicas":2,"template":{{"metadata":{{"labels":{{"app":"{app}"}}}},"spec":{{"containers":[{{"name":"nginx","image":"nginx:1.7.9"}}]}}}}}}}}"#
+        ),
+    );
+}
+
+#[tokio::test]
+async fn rollout_recursive_manifests_continue_past_missing_kind() {
+    let (_server, mock, ctx) = harness().await;
+    seed_waiting_deployment(&mock, "nginx0-deployment", "nginx0");
+    seed_waiting_deployment(&mock, "nginx1-deployment", "nginx1");
+    let dir = temp_path("recursive-deployment-rollout");
+    write_tree_file(
+        &dir,
+        "nginx.yaml",
+        &deployment_manifest("nginx0-deployment", "nginx0", "nginx0-uid"),
+    );
+    write_tree_file(
+        &dir,
+        "deployment/nginx.yaml",
+        &deployment_manifest("nginx1-deployment", "nginx1", "nginx1-uid"),
+    );
+    write_tree_file(
+        &dir,
+        "deployment/nginx-broken.yaml",
+        "apiVersion: apps/v1\nind: Deployment\nmetadata:\n  name: nginx2-deployment\n  namespace: default\n",
+    );
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            to_revision: Some(1),
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("undo recursive reports malformed doc");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    assert!(
+        String::from_utf8(out)
+            .unwrap_or_default()
+            .contains("nginx0-deployment")
+    );
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Pause,
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("pause recursive reports malformed doc");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    for name in ["nginx0-deployment", "nginx1-deployment"] {
+        let dep = mock.stored_doc("apps", "deployments", Some("default"), name);
+        assert_eq!(jbool(&dep, &["spec", "paused"]), Some(true));
+    }
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Resume,
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("resume recursive reports malformed doc");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    for name in ["nginx0-deployment", "nginx1-deployment"] {
+        let dep = mock.stored_doc("apps", "deployments", Some("default"), name);
+        assert_eq!(jbool(&dep, &["spec", "paused"]), Some(false));
+    }
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::History,
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("history recursive reports malformed doc");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    assert!(text.contains("nginx0-deployment"), "{text}");
+    assert!(text.contains("nginx1-deployment"), "{text}");
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Status,
+            timeout: Some(Duration::from_millis(60)),
+            filename: Some(dir.join("deployment")),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("status non-recursive reports malformed doc");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    assert!(
+        text.contains("Waiting for deployment \"nginx1-deployment\" rollout to finish"),
+        "{text}"
+    );
+    assert!(!text.contains("nginx0-deployment"), "{text}");
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Status,
+            timeout: Some(Duration::from_millis(60)),
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("status recursive reports malformed doc");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    assert!(
+        text.contains("Waiting for deployment \"nginx0-deployment\" rollout to finish"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Waiting for deployment \"nginx1-deployment\" rollout to finish"),
+        "{text}"
+    );
+    if let Err(_error) = fs::remove_dir_all(&dir) {}
+}
+
+#[tokio::test]
+async fn rollout_recursive_replication_controllers_report_upstream_errors() {
+    let (_server, _mock, ctx) = harness().await;
+    let dir = temp_path("recursive-rc-rollout");
+    write_tree_file(&dir, "busybox.yaml", RC_MANIFEST_0);
+    write_tree_file(&dir, "rc/busybox.yaml", RC_MANIFEST_1);
+    write_tree_file(&dir, "rc/busybox-broken.yaml", BROKEN_RC_MANIFEST);
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Undo,
+            to_revision: Some(1),
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("undo rc recursive");
+    let message = error.to_string();
+    assert!(
+        message.contains("no rollbacker has been implemented for \"ReplicationController\""),
+        "{message}"
+    );
+    assert!(message.contains("Object 'Kind' is missing"), "{message}");
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Pause,
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("pause rc recursive");
+    let message = error.to_string();
+    assert!(
+        message.contains("replicationcontrollers \"busybox0\" pausing is not supported"),
+        "{message}"
+    );
+    assert!(
+        message.contains("replicationcontrollers \"busybox1\" pausing is not supported"),
+        "{message}"
+    );
+    assert!(message.contains("Object 'Kind' is missing"), "{message}");
+
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Resume,
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("resume rc recursive");
+    let message = error.to_string();
+    assert!(
+        message.contains("replicationcontrollers \"busybox0\" resuming is not supported"),
+        "{message}"
+    );
+    assert!(
+        message.contains("replicationcontrollers \"busybox1\" resuming is not supported"),
+        "{message}"
+    );
+    assert!(message.contains("Object 'Kind' is missing"), "{message}");
+    if let Err(_error) = fs::remove_dir_all(&dir) {}
 }

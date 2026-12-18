@@ -31,7 +31,8 @@ pub use client::{
     ACCEPT_PROTOBUF_OR_JSON, ACCEPT_TABLE_OR_JSON, ClientOptions, CreateOptions,
     DEFAULT_BATCH_CONCURRENCY, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_WATCH_FRAME_BYTES,
     DeleteCollectionOptions, DeleteOptions, GetOptions, KubeClient, ListOptions, PatchOptions,
-    PatchType, RawResponse, UpdateOptions, WirePreference,
+    PatchType, RawResponse, UpdateOptions, WirePreference, fetch_url_bytes,
+    fetch_url_bytes_blocking,
 };
 pub use error::{ClientError, ClientErrorKind};
 pub use kctl_kubeconfig::{ResolvedClientConfig, SecretBytes, SecretString};

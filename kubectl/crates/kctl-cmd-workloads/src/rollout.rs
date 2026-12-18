@@ -1,19 +1,24 @@
 //! `rollout status|restart|pause|resume|history|undo` commands.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use kctl_client::{ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::DryRunMode;
+use kctl_cmd_core::manifest::{
+    DryRunMode, collect_all_source_docs_async, doc_kind, namespace_for, require_doc_name,
+    resolve_doc_resource_async,
+};
 use kctl_dyndoc::DynDoc;
 use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_yaml, field, field_bool, field_i64, field_str, get_json, j_doc, map_pairs, node_j,
-    now_rfc3339, object_namespace, patch_object_with_options, path_node, path_str,
-    render_doc_output, singular, usage_error, write_line, write_text,
+    J, aggregate_errors, doc_namespace, doc_yaml, field, field_bool, field_i64, field_str,
+    get_json, j_doc, map_pairs, missing_kind_error, node_j, now_rfc3339, object_namespace,
+    patch_object_with_options, path_node, path_str, render_doc_output, singular, usage_error,
+    write_line, write_text,
 };
 
 /// Revision annotation set on Deployment ReplicaSets.
@@ -60,6 +65,12 @@ pub struct RolloutArgs {
     pub dry_run: DryRunMode,
     /// Optional output format for the resulting or live workload document.
     pub output: Option<String>,
+    /// Optional manifest file (`-f`/`--filename`) targeting objects.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest files targeting objects.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recurse into directories supplied via filenames (`-R`/`--recursive`).
+    pub filename_recursive: bool,
 }
 
 /// Executes a `rollout` subcommand.
@@ -75,6 +86,9 @@ pub async fn run_rollout(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
+    if args.filename.is_some() || !args.extra_filenames.is_empty() {
+        return Box::pin(run_rollout_manifests(ctx, client, args, out)).await;
+    }
     if args.resource.trim().is_empty() {
         return Err(usage_error(
             "rollout requires a resource type and object name",
@@ -108,6 +122,63 @@ pub async fn run_rollout(
             ..args.clone()
         };
         run_rollout_one(ctx, client, &resource, namespace.as_deref(), &target, out).await?;
+    }
+    Ok(())
+}
+
+async fn run_rollout_manifests(
+    ctx: &CommandContext,
+    client: &kctl_client::KubeClient,
+    args: &RolloutArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let docs = collect_all_source_docs_async(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )
+    .await?;
+    let mut errors = Vec::new();
+    for doc in &docs {
+        if doc_kind(doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(missing_kind_error());
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(doc),
+        );
+        let target = RolloutArgs {
+            name,
+            ..args.clone()
+        };
+        if let Err(error) =
+            run_rollout_one(ctx, client, &resource, namespace.as_deref(), &target, out).await
+        {
+            errors.push(error);
+        }
+    }
+    if let Some(error) = aggregate_errors(errors) {
+        return Err(error);
     }
     Ok(())
 }
@@ -175,6 +246,13 @@ async fn run_rollout_one(
         }
         RolloutAction::Pause | RolloutAction::Resume => {
             let paused = args.action == RolloutAction::Pause;
+            if resource.kind != "Deployment" {
+                let verb = if paused { "pausing" } else { "resuming" };
+                return Err(usage_error(format!(
+                    "{} \"{name}\" {verb} is not supported",
+                    resource.resource
+                )));
+            }
             let patch = j_doc(&J::obj(vec![(
                 "spec",
                 J::obj(vec![("paused", J::b(paused))]),
@@ -732,7 +810,7 @@ async fn undo_rollout(
         && resource.kind != "DaemonSet"
     {
         return Err(usage_error(format!(
-            "rollout undo is not supported for resource kind {}",
+            "no rollbacker has been implemented for \"{}\"",
             resource.kind
         )));
     }

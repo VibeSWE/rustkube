@@ -2835,6 +2835,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut contexts_out,
     )
@@ -2854,6 +2859,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut current_out,
     )
@@ -2870,6 +2880,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -2890,6 +2905,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -2907,6 +2927,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -2926,6 +2951,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -2960,6 +2990,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut view_out,
     )
@@ -2982,6 +3017,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut raw_view,
     )
@@ -3664,6 +3704,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3684,6 +3729,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3708,6 +3758,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3726,6 +3781,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3750,6 +3810,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3767,6 +3832,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3790,6 +3860,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3806,6 +3881,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3830,6 +3910,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3844,6 +3929,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3858,6 +3948,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -3876,6 +3971,11 @@ users:
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -6596,6 +6696,11 @@ users:
             output: None,
             set_raw_bytes: true,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -6616,6 +6721,11 @@ users:
             ),
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut view_out,
     )
@@ -6633,6 +6743,11 @@ users:
             output: Some("json".to_owned()),
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut json_view,
     )
@@ -7022,6 +7137,11 @@ async fn config_embed_certs_stores_base64_data_and_clears_file_paths() {
             output: None,
             set_raw_bytes: false,
             embed_certs: true,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -7040,6 +7160,11 @@ async fn config_embed_certs_stores_base64_data_and_clears_file_paths() {
             output: None,
             set_raw_bytes: false,
             embed_certs: true,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -7083,6 +7208,11 @@ async fn config_embed_certs_stores_base64_data_and_clears_file_paths() {
             output: None,
             set_raw_bytes: false,
             embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
         },
         &mut Vec::new(),
     )
@@ -7508,6 +7638,24 @@ async fn get_watch_chunk_size_one_omits_limit_on_watch_request() {
             !target.contains("limit="),
             "watch request must not pass limit: {target}"
         );
+    }
+    let watch_accepts: Vec<String> = env
+        .server
+        .request_header_log()
+        .into_iter()
+        .filter(|(method, target, _auth, _encoding, _accept)| {
+            method == "GET"
+                && target.starts_with("/api/v1/namespaces/default/pods")
+                && target_has_query_param(target, "watch=true")
+        })
+        .map(|(_method, _target, _auth, _encoding, accept)| accept)
+        .collect();
+    assert!(
+        !watch_accepts.is_empty(),
+        "missing watch request headers for JSON accept check"
+    );
+    for accept in watch_accepts {
+        assert_eq!(accept, "application/json");
     }
 }
 
@@ -9835,4 +9983,523 @@ async fn apply_server_side_migrates_csa_managed_fields() {
         !raw.contains("\"manager\":\"kubectl-client-side-apply\""),
         "CSA managedFields entry must be removed: {raw}"
     );
+}
+
+#[tokio::test]
+async fn apply_create_prunes_nulls_from_post_but_keeps_them_in_last_applied() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("apply-null-prune");
+    let manifest = tmp.path().join("deployment-null.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: dep-null\n  namespace: default\nspec:\n  selector:\n    matchLabels:\n      app: web\n  template:\n    metadata:\n      labels:\n        app: web\n    spec:\n      containers:\n      - name: nginx\n        image: nginx\n        resources:\n          requests:\n            memory: 64Mi\n            cpu: null\n        terminationMessagePolicy: null\n",
+    )
+    .expect("write manifest");
+    env.server.clear_log();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("apply null manifest");
+    let post_body = env
+        .server
+        .request_body_log()
+        .into_iter()
+        .find(|(method, target, _body)| {
+            method == "POST" && target.starts_with("/apis/apps/v1/namespaces/default/deployments")
+        })
+        .map(|(_method, _target, body)| body)
+        .expect("POST body");
+    let doc = parse_json(post_body.as_bytes(), ParseLimits::default()).expect("parse POST body");
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    let annotations = doc.get_field(metadata, "annotations").expect("annotations");
+    let last_applied = doc
+        .get_field(
+            annotations,
+            "kubectl.kubernetes.io/last-applied-configuration",
+        )
+        .and_then(|id| doc.as_str(id))
+        .expect("last-applied annotation");
+    assert!(last_applied.contains("\"cpu\":null"), "{last_applied}");
+    let containers = array_at(&doc, &["spec", "template", "spec", "containers"]);
+    let container = containers.first().copied().expect("container");
+    let resources = doc.get_field(container, "resources").expect("resources");
+    let requests = doc.get_field(resources, "requests").expect("requests");
+    assert!(
+        doc.get_field(requests, "cpu").is_none(),
+        "POST body must prune null cpu: {post_body}"
+    );
+    assert_eq!(
+        doc.get_field(requests, "memory")
+            .and_then(|id| doc.as_str(id)),
+        Some("64Mi")
+    );
+    assert!(
+        doc.get_field(container, "terminationMessagePolicy")
+            .is_none(),
+        "POST body must prune null terminationMessagePolicy: {post_body}"
+    );
+}
+
+#[tokio::test]
+async fn apply_server_side_custom_field_manager_migrates_csa_managed_fields() {
+    let env = setup_env().await;
+    let last_applied = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-csa-custom","namespace":"default"},"data":{"key":"value"}}"#;
+    let escaped = last_applied.replace('"', "\\\"");
+    let existing = format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm-csa-custom","namespace":"default","resourceVersion":"10","annotations":{{"kubectl.kubernetes.io/last-applied-configuration":"{escaped}"}},"managedFields":[{{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{{"f:metadata":{{"f:annotations":{{"f:kubectl.kubernetes.io/last-applied-configuration":{{}}}}}},"f:data":{{"f:key":{{}}}}}},"manager":"myfm","operation":"Update"}}]}},"data":{{"key":"value"}}}}"#
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-csa-custom",
+        &existing,
+    );
+    let tmp = TempDir::new("csa-custom-migration");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-csa-custom\n  namespace: default\ndata:\n  key: value\n",
+    )
+    .expect("write manifest");
+    env.server.clear_log();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            server_side: true,
+            field_manager: Some("myfm".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("custom manager server-side apply migration");
+    let log = env.server.request_log();
+    assert!(
+        !log.iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.contains("/configmaps/cm-csa-custom")
+                && target_has_query_param(target, "fieldManager=kubectl-last-applied")
+        }),
+        "custom field manager must not preserve last-applied annotation: {log:?}"
+    );
+    let bodies = env.server.request_body_log();
+    assert!(
+        bodies.iter().any(|(method, _target, body)| {
+            method == "PATCH" && body.contains("\"path\":\"/metadata/managedFields\"")
+        }),
+        "custom field manager must migrate managedFields: {bodies:?}"
+    );
+}
+
+#[tokio::test]
+async fn patch_noop_reports_no_change() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    let mut out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "pod".to_owned(),
+            name: "pod-a".to_owned(),
+            patch: Some(r#"{"metadata":{"labels":{"app":"web"}}}"#.to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("no-op patch");
+    assert_eq!(text_of(&out), "pod/pod-a patched (no change)\n");
+}
+
+#[tokio::test]
+async fn patch_and_delete_recursive_sources_continue_past_malformed_docs() {
+    let patch_env = setup_env().await;
+    patch_env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    patch_env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-b",
+        &pod_json("pod-b", "web", "Running", "node-2", 0, true),
+    );
+    let tmp = TempDir::new("recursive-sources");
+    let dir = tmp.path().join("pods");
+    fs::create_dir_all(&dir).expect("create dir");
+    fs::write(
+        dir.join("01-pod-a.yaml"),
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-a\n  namespace: default\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("02-broken.yaml"),
+        "apiVersion: v1\nmetadata:\n  name: broken\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("03-pod-b.yaml"),
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-b\n  namespace: default\n",
+    )
+    .unwrap();
+    let patch_error = run_patch(
+        &patch_env.ctx,
+        &PatchArgs {
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            patch: Some(
+                r#"{"spec":{"containers":[{"name":"web","image":"prom/busybox"}]}}"#.to_owned(),
+            ),
+            ..PatchArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("malformed recursive patch document must error");
+    assert!(
+        patch_error.to_string().contains("Object 'Kind' is missing"),
+        "{patch_error}"
+    );
+    for name in ["pod-a", "pod-b"] {
+        let raw = patch_env
+            .server
+            .stored_json("pods", name)
+            .expect("stored pod");
+        assert!(raw.contains("prom/busybox"), "{raw}");
+    }
+
+    let delete_env = setup_env().await;
+    delete_env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    delete_env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-b",
+        &pod_json("pod-b", "web", "Running", "node-2", 0, true),
+    );
+    let delete_error = run_delete(
+        &delete_env.ctx,
+        &DeleteArgs {
+            filename: Some(dir),
+            filename_recursive: true,
+            force: true,
+            grace_period: Some(0),
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("malformed recursive delete document must error");
+    assert!(
+        delete_error
+            .to_string()
+            .contains("Object 'Kind' is missing"),
+        "{delete_error}"
+    );
+    assert!(delete_env.server.stored_json("pods", "pod-a").is_none());
+    assert!(delete_env.server.stored_json("pods", "pod-b").is_none());
+}
+
+#[tokio::test]
+async fn label_and_annotate_all_namespaces_use_item_namespaces() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-default",
+        &pod_json("pod-default", "web", "Running", "node-1", 0, true),
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("other"),
+        "pod-other",
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-other","namespace":"other","labels":{"app":"web"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}}"#,
+    );
+    run_label(
+        &env.ctx,
+        &MetaArgs {
+            resource: "pods".to_owned(),
+            updates: vec!["team=core".to_owned()],
+            all: true,
+            all_namespaces: true,
+            ..MetaArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("label --all --all-namespaces");
+    for name in ["pod-default", "pod-other"] {
+        let raw = env.server.stored_json("pods", name).expect("stored pod");
+        assert!(raw.contains("\"team\":\"core\""), "{raw}");
+    }
+    run_annotate(
+        &env.ctx,
+        &MetaArgs {
+            resource: "pods".to_owned(),
+            updates: vec!["owner=platform".to_owned()],
+            all: true,
+            all_namespaces: true,
+            ..MetaArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("annotate --all --all-namespaces");
+    for name in ["pod-default", "pod-other"] {
+        let raw = env.server.stored_json("pods", name).expect("stored pod");
+        assert!(raw.contains("\"owner\":\"platform\""), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn collect_source_docs_async_fetches_http_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 2048];
+        let read = stream.read(&mut buf).await.expect("read request");
+        assert!(read > 0, "URL client must send a request");
+        let body = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: remote-a\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: remote-b\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write response");
+        stream.flush().await.expect("flush response");
+    });
+    let url = format!("http://{addr}/multi.yaml");
+    let docs = kctl_cmd_core::manifest::collect_source_docs_async(
+        Some(Path::new(&url)),
+        false,
+        None,
+        None,
+    )
+    .await
+    .expect("fetch http manifest");
+    assert_eq!(docs.len(), 2);
+    assert_eq!(
+        kctl_cmd_core::manifest::doc_name(&docs[0]),
+        Some("remote-a")
+    );
+    assert_eq!(
+        kctl_cmd_core::manifest::doc_name(&docs[1]),
+        Some("remote-b")
+    );
+    handle.await.expect("url server task");
+}
+
+#[tokio::test]
+async fn config_set_credentials_exec_fields_and_validation() {
+    let tmp = TempDir::new("config-exec");
+    let kubeconfig = tmp.path().join("config");
+    fs::write(
+        &kubeconfig,
+        "apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n",
+    )
+    .unwrap();
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCredentials {
+                name: "exec-user".to_owned(),
+                token: None,
+                username: None,
+                password: None,
+                client_certificate: Some("/tmp/client.crt".to_owned()),
+                client_key: Some("/tmp/client.key".to_owned()),
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+            exec_api_version: Some("client.authentication.k8s.io/v1beta1".to_owned()),
+            exec_command: Some("/tmp/plugin.sh".to_owned()),
+            exec_args: vec!["--flag".to_owned(), "value".to_owned()],
+            exec_env: vec!["A=1".to_owned(), "B=2".to_owned()],
+            exec_interactive_mode: Some("IfAvailable".to_owned()),
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-credentials --exec-*");
+
+    let loaded = load_from_paths([&kubeconfig]).expect("reload exec user");
+    let user = loaded.users.get("exec-user").expect("exec-user");
+    assert_eq!(user.client_certificate.as_deref(), Some("/tmp/client.crt"));
+    assert_eq!(user.client_key.as_deref(), Some("/tmp/client.key"));
+    let exec = user.exec.as_ref().expect("exec config");
+    assert_eq!(exec.api_version, "client.authentication.k8s.io/v1beta1");
+    assert_eq!(exec.command, "/tmp/plugin.sh");
+    assert_eq!(exec.args, vec!["--flag", "value"]);
+    assert_eq!(exec.interactive_mode.as_deref(), Some("IfAvailable"));
+    assert_eq!(exec.env.len(), 2);
+    assert_eq!(exec.env[0].name, "A");
+    assert_eq!(exec.env[0].value, "1");
+    assert_eq!(exec.env[1].name, "B");
+    assert_eq!(exec.env[1].value, "2");
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCredentials {
+                name: "exec-user".to_owned(),
+                token: None,
+                username: None,
+                password: None,
+                client_certificate: None,
+                client_key: None,
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+            exec_api_version: Some("client.authentication.k8s.io/v1".to_owned()),
+            exec_command: Some("/tmp/new-plugin.sh".to_owned()),
+            exec_args: Vec::new(),
+            exec_env: vec!["A=updated".to_owned(), "B-".to_owned(), "C=3".to_owned()],
+            exec_interactive_mode: Some("Never".to_owned()),
+        },
+        &mut Vec::new(),
+    )
+    .expect("update exec credentials");
+    let loaded = load_from_paths([&kubeconfig]).expect("reload updated exec user");
+    let user = loaded.users.get("exec-user").expect("exec-user");
+    assert_eq!(user.client_certificate.as_deref(), Some("/tmp/client.crt"));
+    let exec = user.exec.as_ref().expect("exec config");
+    assert_eq!(exec.api_version, "client.authentication.k8s.io/v1");
+    assert_eq!(exec.command, "/tmp/new-plugin.sh");
+    assert!(exec.args.is_empty());
+    assert_eq!(exec.interactive_mode.as_deref(), Some("Never"));
+    assert_eq!(exec.env.len(), 2);
+    assert_eq!(exec.env[0].name, "A");
+    assert_eq!(exec.env[0].value, "updated");
+    assert_eq!(exec.env[1].name, "C");
+    assert_eq!(exec.env[1].value, "3");
+
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCredentials {
+                name: "api-only".to_owned(),
+                token: None,
+                username: None,
+                password: None,
+                client_certificate: None,
+                client_key: None,
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+            exec_api_version: Some("client.authentication.k8s.io/v1beta1".to_owned()),
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: None,
+        },
+        &mut Vec::new(),
+    )
+    .expect("set-credentials --exec-api-version without command");
+    let loaded = load_from_paths([&kubeconfig]).expect("reload api-only user");
+    assert!(
+        loaded
+            .users
+            .get("api-only")
+            .is_some_and(|user| user.exec.is_none())
+    );
+
+    let error = run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::SetCredentials {
+                name: "bad-mode".to_owned(),
+                token: None,
+                username: None,
+                password: None,
+                client_certificate: None,
+                client_key: None,
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+            exec_api_version: None,
+            exec_command: Some("/tmp/plugin.sh".to_owned()),
+            exec_args: Vec::new(),
+            exec_env: Vec::new(),
+            exec_interactive_mode: Some("Sometimes".to_owned()),
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("invalid exec interactive mode");
+    assert!(
+        error
+            .to_string()
+            .contains("invalid interactive mode type, can be only IfAvailable, Never, Always"),
+        "{error}"
+    );
+    let loaded = load_from_paths([&kubeconfig]).expect("reload after invalid mode");
+    assert!(!loaded.users.contains_key("bad-mode"));
+
+    let error = run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig),
+            action: ConfigAction::SetCredentials {
+                name: "exec-user".to_owned(),
+                token: None,
+                username: None,
+                password: None,
+                client_certificate: None,
+                client_key: None,
+            },
+            output: None,
+            set_raw_bytes: false,
+            embed_certs: false,
+            exec_api_version: None,
+            exec_command: None,
+            exec_args: Vec::new(),
+            exec_env: vec!["INVALID".to_owned()],
+            exec_interactive_mode: None,
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("invalid exec env");
+    assert!(error.to_string().contains("invalid exec env"), "{error}");
 }

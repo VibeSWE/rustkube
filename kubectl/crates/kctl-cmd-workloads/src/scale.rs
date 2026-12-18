@@ -6,8 +6,8 @@ use kctl_client::{CreateOptions, Gvr, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
-    DryRunMode, collect_all_source_docs, doc_namespace, namespace_for, qualified_singular_name,
-    require_doc_name, resolve_doc_resource_async,
+    DryRunMode, collect_all_source_docs_async, doc_kind, doc_namespace, namespace_for,
+    qualified_singular_name, require_doc_name, resolve_doc_resource_async,
 };
 use kctl_cmd_core::output::{OutputFormat, OutputOptions, render_output};
 use kctl_discovery::ApiResource;
@@ -16,8 +16,9 @@ use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_json_bytes, doc_name, get_json, j_doc, object_namespace, patch_object_with_options,
-    render_doc_output, singular, stamp_last_applied, usage_error, write_line,
+    J, aggregate_errors, doc_json_bytes, doc_name, get_json, j_doc, missing_kind_error,
+    object_namespace, patch_object_with_options, render_doc_output, singular, stamp_last_applied,
+    usage_error, write_line,
 };
 
 /// Arguments for the `scale` command.
@@ -168,12 +169,31 @@ async fn resolve_manifest_targets(
     extra_filenames: &[PathBuf],
     filename_recursive: bool,
     namespace_override: Option<&str>,
-) -> Result<Vec<ScaleTarget>, CmdError> {
-    let docs = collect_all_source_docs(filename, extra_filenames, filename_recursive, None, None)?;
+) -> Result<(Vec<ScaleTarget>, Vec<CmdError>), CmdError> {
+    let docs =
+        collect_all_source_docs_async(filename, extra_filenames, filename_recursive, None, None)
+            .await?;
     let mut targets = Vec::with_capacity(docs.len());
+    let mut errors = Vec::new();
     for doc in &docs {
-        let resource = resolve_doc_resource_async(ctx, doc).await?;
-        let name = require_doc_name(doc)?;
+        if doc_kind(doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(missing_kind_error());
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let namespace = namespace_for(
             &resource,
             namespace_override,
@@ -187,13 +207,14 @@ async fn resolve_manifest_targets(
             name,
         });
     }
-    Ok(targets)
+    Ok((targets, errors))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn resolve_scale_targets(
     ctx: &CommandContext,
     args: &ScaleArgs,
-) -> Result<Vec<ScaleTarget>, CmdError> {
+) -> Result<(Vec<ScaleTarget>, Vec<CmdError>), CmdError> {
     let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
     if has_sources {
         return resolve_manifest_targets(
@@ -228,14 +249,17 @@ async fn resolve_scale_targets(
             .collect();
         names.sort();
         names.dedup();
-        return Ok(names
-            .into_iter()
-            .map(|name| ScaleTarget {
-                resource: resource.clone(),
-                namespace: namespace.clone(),
-                name,
-            })
-            .collect());
+        return Ok((
+            names
+                .into_iter()
+                .map(|name| ScaleTarget {
+                    resource: resource.clone(),
+                    namespace: namespace.clone(),
+                    name,
+                })
+                .collect(),
+            Vec::new(),
+        ));
     }
     if !args.extra_targets.is_empty() {
         let base_resource = if args.resource.trim().is_empty() {
@@ -296,7 +320,7 @@ async fn resolve_scale_targets(
                 "scale requires a resource type and object name",
             ));
         }
-        return Ok(targets);
+        return Ok((targets, Vec::new()));
     }
     if args.resource.trim().is_empty() || !has_explicit_name {
         return Err(usage_error(
@@ -305,11 +329,14 @@ async fn resolve_scale_targets(
     }
     let resource = ctx.resolve_resource(&args.resource).await?;
     let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
-    Ok(vec![ScaleTarget {
-        resource,
-        namespace,
-        name: args.name.clone(),
-    }])
+    Ok((
+        vec![ScaleTarget {
+            resource,
+            namespace,
+            name: args.name.clone(),
+        }],
+        Vec::new(),
+    ))
 }
 
 fn check_scale_preconditions(live_doc: &DynDoc, args: &ScaleArgs) -> Result<(), CmdError> {
@@ -346,7 +373,7 @@ pub async fn run_scale(
     if args.replicas < 0 {
         return Err(usage_error("replica count cannot be negative"));
     }
-    let targets = resolve_scale_targets(ctx, args).await?;
+    let (targets, mut errors) = resolve_scale_targets(ctx, args).await?;
     let output = parse_output_format(args.output.as_deref())?;
     let patch = j_doc(&J::obj(vec![(
         "spec",
@@ -357,51 +384,80 @@ pub async fn run_scale(
         || args.dry_run == DryRunMode::Client
         || output.is_some();
     for target in &targets {
-        let gvr = target.resource.gvr();
-        let live = if needs_live {
-            Some(get_json(client, &gvr, target.namespace.as_deref(), &target.name).await?)
-        } else {
-            None
-        };
-        if let Some(live_doc) = live.as_ref() {
-            check_scale_preconditions(live_doc, args)?;
+        if let Err(error) = scale_one_target(
+            client,
+            args,
+            &patch,
+            output.as_ref(),
+            target,
+            needs_live,
+            out,
+        )
+        .await
+        {
+            errors.push(error);
         }
-        match args.dry_run {
-            DryRunMode::Client => {
-                let Some(live_doc) = live.as_ref() else {
-                    return Err(usage_error("scale client dry-run requires a live object"));
-                };
-                let updated = apply_merge_patch(live_doc, &patch)?;
-                if let Some(format) = output.clone() {
-                    render_scale_output(&target.resource, &updated, format, out)?;
-                } else {
-                    write_scale_status(out, &target.resource, &target.name, args.dry_run)?;
-                }
+    }
+    if let Some(error) = aggregate_errors(errors) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scale_one_target(
+    client: &kctl_client::KubeClient,
+    args: &ScaleArgs,
+    patch: &DynDoc,
+    output: Option<&OutputFormat>,
+    target: &ScaleTarget,
+    needs_live: bool,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let gvr = target.resource.gvr();
+    let live = if needs_live {
+        Some(get_json(client, &gvr, target.namespace.as_deref(), &target.name).await?)
+    } else {
+        None
+    };
+    if let Some(live_doc) = live.as_ref() {
+        check_scale_preconditions(live_doc, args)?;
+    }
+    match args.dry_run {
+        DryRunMode::Client => {
+            let Some(live_doc) = live.as_ref() else {
+                return Err(usage_error("scale client dry-run requires a live object"));
+            };
+            let updated = apply_merge_patch(live_doc, patch)?;
+            if let Some(format) = output {
+                render_scale_output(&target.resource, &updated, format.clone(), out)?;
+            } else {
+                write_scale_status(out, &target.resource, &target.name, args.dry_run)?;
             }
-            DryRunMode::Server | DryRunMode::None => {
-                let dry_run = if args.dry_run == DryRunMode::Server {
-                    Some("All")
-                } else {
-                    None
-                };
-                let response = patch_object_with_options(
-                    client,
-                    &gvr,
-                    target.namespace.as_deref(),
-                    &target.name,
-                    &patch,
-                    PatchType::Merge,
-                    dry_run,
-                    None,
-                    Some("kubectl-scale"),
-                )
-                .await?;
-                let returned = response.json_doc()?;
-                if let Some(format) = output.clone() {
-                    render_scale_output(&target.resource, &returned, format, out)?;
-                } else {
-                    write_scale_status(out, &target.resource, &target.name, args.dry_run)?;
-                }
+        }
+        DryRunMode::Server | DryRunMode::None => {
+            let dry_run = if args.dry_run == DryRunMode::Server {
+                Some("All")
+            } else {
+                None
+            };
+            let response = patch_object_with_options(
+                client,
+                &gvr,
+                target.namespace.as_deref(),
+                &target.name,
+                patch,
+                PatchType::Merge,
+                dry_run,
+                None,
+                Some("kubectl-scale"),
+            )
+            .await?;
+            let returned = response.json_doc()?;
+            if let Some(format) = output {
+                render_scale_output(&target.resource, &returned, format.clone(), out)?;
+            } else {
+                write_scale_status(out, &target.resource, &target.name, args.dry_run)?;
             }
         }
     }
@@ -435,7 +491,7 @@ pub async fn run_autoscale(
             return Err(usage_error("cpu-percent must be a positive integer"));
         }
     }
-    let targets = if has_sources {
+    let (targets, mut errors) = if has_sources {
         resolve_manifest_targets(
             ctx,
             args.filename.as_deref(),
@@ -447,11 +503,14 @@ pub async fn run_autoscale(
     } else {
         let resource = ctx.resolve_resource(&args.resource).await?;
         let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
-        vec![ScaleTarget {
-            resource,
-            namespace,
-            name: args.name.clone(),
-        }]
+        (
+            vec![ScaleTarget {
+                resource,
+                namespace,
+                name: args.name.clone(),
+            }],
+            Vec::new(),
+        )
     };
     let min_replicas = if args.min <= 0 { 1 } else { args.min };
     let resource = match ctx.resolve_resource("horizontalpodautoscaler").await {
@@ -467,91 +526,102 @@ pub async fn run_autoscale(
     );
     let gvr = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
     for target in &targets {
-        let hpa_name = args
-            .hpa_name
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .unwrap_or(&target.name);
-        let mut metadata = vec![("name".to_owned(), J::s(hpa_name))];
-        if let Some(ns) = target.namespace.as_deref() {
-            metadata.push(("namespace".to_owned(), J::s(ns)));
-        }
-        let scale_target = J::obj(vec![
-            ("apiVersion", J::s(target.resource.api_version())),
-            ("kind", J::s(target.resource.kind.as_str())),
-            ("name", J::s(target.name.as_str())),
-        ]);
-        let mut spec_pairs = vec![
-            ("scaleTargetRef", scale_target),
-            ("minReplicas", J::Int(min_replicas)),
-            ("maxReplicas", J::Int(args.max)),
-        ];
-        if let Some(percent) = args.cpu_percent {
-            let metric = J::obj(vec![
-                ("type", J::s("Resource")),
-                (
-                    "resource",
-                    J::obj(vec![
-                        ("name", J::s("cpu")),
-                        (
-                            "target",
-                            J::obj(vec![
-                                ("type", J::s("Utilization")),
-                                ("averageUtilization", J::Int(percent)),
-                            ]),
-                        ),
-                    ]),
-                ),
-            ]);
-            spec_pairs.push(("metrics", J::arr(vec![metric])));
-        }
-        let object = J::obj(vec![
-            ("apiVersion", J::s("autoscaling/v2")),
-            ("kind", J::s("HorizontalPodAutoscaler")),
-            ("metadata", J::obj_s(metadata)),
-            ("spec", J::obj(spec_pairs)),
-        ]);
-        let mut doc = j_doc(&object)?;
-        if args.save_config {
-            doc = stamp_last_applied(&doc, false)?;
-        }
-        if args.dry_run != DryRunMode::Client {
-            let body = doc_json_bytes(&doc)?;
-            let response = client
-                .create(
-                    &gvr,
-                    target.namespace.as_deref(),
-                    &body,
-                    &CreateOptions {
-                        dry_run: args.dry_run.api_value().map(str::to_owned),
-                        field_manager: Some("kubectl-autoscale".to_owned()),
-                        accept: Some(MIME_JSON.to_owned()),
-                        ..CreateOptions::default()
-                    },
-                )
-                .await?;
-            if args.output.is_some() {
-                let returned = if response.body().is_empty() {
-                    doc
-                } else {
-                    response.json_doc()?
-                };
-                if render_doc_output(&render_resource, &returned, args.output.as_deref(), out)? {
-                    continue;
-                }
+        let outcome: Result<(), CmdError> = async {
+            let hpa_name = args
+                .hpa_name
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&target.name);
+            let mut metadata = vec![("name".to_owned(), J::s(hpa_name))];
+            if let Some(ns) = target.namespace.as_deref() {
+                metadata.push(("namespace".to_owned(), J::s(ns)));
             }
-        } else if args.output.is_some()
-            && render_doc_output(&render_resource, &doc, args.output.as_deref(), out)?
-        {
-            continue;
+            let scale_target = J::obj(vec![
+                ("apiVersion", J::s(target.resource.api_version())),
+                ("kind", J::s(target.resource.kind.as_str())),
+                ("name", J::s(target.name.as_str())),
+            ]);
+            let mut spec_pairs = vec![
+                ("scaleTargetRef", scale_target),
+                ("minReplicas", J::Int(min_replicas)),
+                ("maxReplicas", J::Int(args.max)),
+            ];
+            if let Some(percent) = args.cpu_percent {
+                let metric = J::obj(vec![
+                    ("type", J::s("Resource")),
+                    (
+                        "resource",
+                        J::obj(vec![
+                            ("name", J::s("cpu")),
+                            (
+                                "target",
+                                J::obj(vec![
+                                    ("type", J::s("Utilization")),
+                                    ("averageUtilization", J::Int(percent)),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]);
+                spec_pairs.push(("metrics", J::arr(vec![metric])));
+            }
+            let object = J::obj(vec![
+                ("apiVersion", J::s("autoscaling/v2")),
+                ("kind", J::s("HorizontalPodAutoscaler")),
+                ("metadata", J::obj_s(metadata)),
+                ("spec", J::obj(spec_pairs)),
+            ]);
+            let mut doc = j_doc(&object)?;
+            if args.save_config {
+                doc = stamp_last_applied(&doc, false)?;
+            }
+            if args.dry_run != DryRunMode::Client {
+                let body = doc_json_bytes(&doc)?;
+                let response = client
+                    .create(
+                        &gvr,
+                        target.namespace.as_deref(),
+                        &body,
+                        &CreateOptions {
+                            dry_run: args.dry_run.api_value().map(str::to_owned),
+                            field_manager: Some("kubectl-autoscale".to_owned()),
+                            accept: Some(MIME_JSON.to_owned()),
+                            ..CreateOptions::default()
+                        },
+                    )
+                    .await?;
+                if args.output.is_some() {
+                    let returned = if response.body().is_empty() {
+                        doc
+                    } else {
+                        response.json_doc()?
+                    };
+                    if render_doc_output(&render_resource, &returned, args.output.as_deref(), out)?
+                    {
+                        return Ok(());
+                    }
+                }
+            } else if args.output.is_some()
+                && render_doc_output(&render_resource, &doc, args.output.as_deref(), out)?
+            {
+                return Ok(());
+            }
+            write_line(
+                out,
+                &format!(
+                    "{singular_name}/{hpa_name} autoscaled{}",
+                    args.dry_run.status_suffix()
+                ),
+            )?;
+            Ok(())
         }
-        write_line(
-            out,
-            &format!(
-                "{singular_name}/{hpa_name} autoscaled{}",
-                args.dry_run.status_suffix()
-            ),
-        )?;
+        .await;
+        if let Err(error) = outcome {
+            errors.push(error);
+        }
+    }
+    if let Some(error) = aggregate_errors(errors) {
+        return Err(error);
     }
     Ok(())
 }
