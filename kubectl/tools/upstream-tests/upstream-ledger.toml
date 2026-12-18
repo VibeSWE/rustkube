@@ -554,7 +554,7 @@ suite = "storage"
 
 [[tests]]
 id = "upstream-cmd/template-output/run_template_output_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "template-output"
 

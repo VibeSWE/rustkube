@@ -257,6 +257,196 @@ fn parse_selector_entries(selector: &str) -> Result<Vec<(String, J)>, CmdError> 
     Ok(entries)
 }
 
+const IMAGE_CONTAINER_FIELDS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
+
+fn parse_image_updates(updates: &[String]) -> Result<Vec<(String, String)>, CmdError> {
+    if updates.is_empty() {
+        return Err(usage_error(
+            "set image requires at least one container=image",
+        ));
+    }
+    let mut parsed: Vec<(String, String)> = Vec::new();
+    for raw in updates {
+        let Some((container, image)) = raw.split_once('=') else {
+            return Err(usage_error(format!(
+                "invalid image update `{raw}`: expected container=image"
+            )));
+        };
+        let container = container.trim();
+        let image = image.trim();
+        if container.is_empty() || image.is_empty() {
+            return Err(usage_error(format!(
+                "invalid image update `{raw}`: expected container=image"
+            )));
+        }
+        if let Some(existing) = parsed
+            .iter_mut()
+            .find(|(name, _)| name.as_str() == container)
+        {
+            image.clone_into(&mut existing.1);
+        } else {
+            parsed.push((container.to_owned(), image.to_owned()));
+        }
+    }
+    Ok(parsed)
+}
+
+fn container_names(doc: &kctl_dyndoc::DynDoc, path: &[&str], field_name: &str) -> Vec<String> {
+    let mut keys: Vec<&str> = path.to_vec();
+    keys.push(field_name);
+    let Some(containers) = path_node(doc, &keys) else {
+        return Vec::new();
+    };
+    array_nodes(doc, containers)
+        .into_iter()
+        .filter_map(|container| field_str(doc, container, "name").map(str::to_owned))
+        .collect()
+}
+
+fn build_image_patch(
+    doc: &kctl_dyndoc::DynDoc,
+    path: &[&str],
+    updates: &[(String, String)],
+) -> Result<kctl_dyndoc::DynDoc, CmdError> {
+    let wildcard = updates
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "*")
+        .map(|(_, image)| image.clone());
+    let mut known_names: Vec<String> = Vec::new();
+    for field_name in IMAGE_CONTAINER_FIELDS {
+        for name in container_names(doc, path, field_name) {
+            if !known_names.iter().any(|existing| existing == &name) {
+                known_names.push(name);
+            }
+        }
+    }
+    for (container, _) in updates {
+        if container != "*" && !known_names.iter().any(|name| name == container) {
+            return Err(usage_error(format!(
+                "unable to find container named \"{container}\""
+            )));
+        }
+    }
+    let mut pod_spec_pairs = Vec::new();
+    for field_name in IMAGE_CONTAINER_FIELDS {
+        let mut entries = Vec::new();
+        for name in container_names(doc, path, field_name) {
+            let explicit = updates
+                .iter()
+                .rev()
+                .find(|(container, _)| container == &name)
+                .map(|(_, image)| image.clone());
+            let image = explicit.or_else(|| wildcard.clone());
+            if let Some(image) = image {
+                entries.push(J::obj(vec![
+                    ("name", J::s(name.as_str())),
+                    ("image", J::s(image.as_str())),
+                ]));
+            }
+        }
+        if !entries.is_empty() {
+            pod_spec_pairs.push((field_name.to_owned(), J::arr(entries)));
+        }
+    }
+    j_doc(&nested_object(path, J::obj_s(pod_spec_pairs)))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_set_image_manifest(
+    ctx: &CommandContext,
+    args: &SetArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let Some(SetAction::Image { updates }) = args.action.as_ref() else {
+        return Err(usage_error("set requires an action"));
+    };
+    let parsed = parse_image_updates(updates)?;
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    let local = args.local || args.dry_run == DryRunMode::Client;
+    for doc in &docs {
+        let resource = resolve_doc_resource_async(ctx, doc).await?;
+        let name = require_doc_name(doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(doc),
+        );
+        let path = pod_spec_path(&resource.kind).ok_or_else(|| {
+            usage_error(format!(
+                "set image is not supported for resource kind {}",
+                resource.kind
+            ))
+        })?;
+        let patch = build_image_patch(doc, &path, &parsed)?;
+        let render_resource = qualified_singular_name(&resource);
+        if local {
+            let updated = apply_patch_locally(doc, &patch, PatchType::StrategicMerge)?;
+            if !render_doc_output(&render_resource, &updated, args.output.as_deref(), out)? {
+                write_line(
+                    out,
+                    &format!(
+                        "{}/{} image updated{}",
+                        singular(&resource),
+                        name,
+                        args.dry_run.status_suffix()
+                    ),
+                )?;
+            }
+            continue;
+        }
+        let client = ctx.require_client()?;
+        check_set_resource_version(
+            client,
+            &resource,
+            namespace.as_deref(),
+            &name,
+            args.resource_version.as_deref(),
+        )
+        .await?;
+        let response = patch_object_with_options(
+            client,
+            &resource.gvr(),
+            namespace.as_deref(),
+            &name,
+            &patch,
+            PatchType::StrategicMerge,
+            args.dry_run.api_value(),
+            None,
+            Some("kubectl-set"),
+        )
+        .await?;
+        if args.output.is_some() {
+            let rendered_doc = if response.body().is_empty() {
+                apply_patch_locally(doc, &patch, PatchType::StrategicMerge)?
+            } else {
+                response.json_doc()?
+            };
+            if render_doc_output(&render_resource, &rendered_doc, args.output.as_deref(), out)? {
+                continue;
+            }
+        }
+        write_line(
+            out,
+            &format!(
+                "{}/{} image updated{}",
+                singular(&resource),
+                name,
+                args.dry_run.status_suffix()
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 /// Executes `set` subcommands against workload objects.
 ///
 /// # Errors
@@ -270,6 +460,9 @@ pub async fn run_set(
     let has_manifest = args.filename.is_some() || !args.extra_filenames.is_empty();
     if matches!(args.action.as_ref(), Some(SetAction::Selector { .. })) && has_manifest {
         return run_set_selector_manifest(ctx, args, out).await;
+    }
+    if matches!(args.action.as_ref(), Some(SetAction::Image { .. })) && has_manifest {
+        return run_set_image_manifest(ctx, args, out).await;
     }
     let client = ctx.require_client()?;
     if args.resource.trim().is_empty() {
@@ -487,60 +680,17 @@ async fn run_set_one(
     let mut patch_type = PatchType::StrategicMerge;
     let patch: kctl_dyndoc::DynDoc = match action {
         SetAction::Image { updates } => {
-            if updates.is_empty() {
-                return Err(usage_error(
-                    "set image requires at least one container=image",
-                ));
-            }
+            let parsed = parse_image_updates(updates)?;
             let path = pod_spec_path(&resource.kind).ok_or_else(|| {
                 usage_error(format!(
                     "set image is not supported for resource kind {}",
                     resource.kind
                 ))
             })?;
-            let mut live_containers: Option<Vec<String>> = None;
-            let mut entries = Vec::new();
-            for raw in updates {
-                let Some((container, image)) = raw.split_once('=') else {
-                    return Err(usage_error(format!(
-                        "invalid image update `{raw}`: expected container=image"
-                    )));
-                };
-                let container = container.trim();
-                let image = image.trim();
-                if container.is_empty() || image.is_empty() {
-                    return Err(usage_error(format!(
-                        "invalid image update `{raw}`: expected container=image"
-                    )));
-                }
-                if container == "*" {
-                    let names = match &live_containers {
-                        Some(names) => names.clone(),
-                        None => {
-                            let live = get_json(client, &gvr, namespace, &args.name).await?;
-                            let names: Vec<String> = collect_containers(&live, &path)
-                                .into_iter()
-                                .map(|(name, _)| name)
-                                .collect();
-                            live_containers = Some(names.clone());
-                            names
-                        }
-                    };
-                    for name in names {
-                        entries.push(J::obj(vec![("name", J::s(name)), ("image", J::s(image))]));
-                    }
-                } else {
-                    entries.push(J::obj(vec![
-                        ("name", J::s(container)),
-                        ("image", J::s(image)),
-                    ]));
-                }
-            }
+            let live = get_json(client, &gvr, namespace, &args.name).await?;
+            let patch = build_image_patch(&live, &path, &parsed)?;
             verb = "image updated";
-            j_doc(&nested_object(
-                &path,
-                J::obj(vec![("containers", J::arr(entries))]),
-            ))?
+            patch
         }
         SetAction::Env { entries } => {
             if entries.is_empty() {

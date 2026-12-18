@@ -1725,6 +1725,36 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.max_unavailable = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--docker-server") {
+            let value = take_value(rest, &mut idx, inline, "--docker-server")?;
+            args.docker_server = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--docker-username") {
+            let value = take_value(rest, &mut idx, inline, "--docker-username")?;
+            args.docker_username = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--docker-password") {
+            let value = take_value(rest, &mut idx, inline, "--docker-password")?;
+            args.docker_password = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--docker-email") {
+            let value = take_value(rest, &mut idx, inline, "--docker-email")?;
+            args.docker_email = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--cert") {
+            let value = take_value(rest, &mut idx, inline, "--cert")?;
+            args.cert = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--key") {
+            let value = take_value(rest, &mut idx, inline, "--key")?;
+            args.key = Some(PathBuf::from(value));
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `create`")));
         }
@@ -1758,12 +1788,14 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             };
             args.generator = Some(canonical.to_owned());
             let mut cursor = 1usize;
-            if args.generator.as_deref() == Some("secret")
-                && positionals
-                    .get(cursor)
-                    .is_some_and(|token| token.eq_ignore_ascii_case("generic"))
-            {
-                cursor += 1;
+            if args.generator.as_deref() == Some("secret") {
+                if let Some(&sub_token) = positionals.get(cursor) {
+                    let sub_lower = sub_token.to_ascii_lowercase();
+                    if matches!(sub_lower.as_str(), "generic" | "docker-registry" | "tls") {
+                        args.secret_subtype = Some(sub_lower);
+                        cursor += 1;
+                    }
+                }
             } else if args.generator.as_deref() == Some("service") {
                 if let Some(&kind_token) = positionals.get(cursor) {
                     let kind_lower = kind_token.to_ascii_lowercase();
@@ -3653,22 +3685,35 @@ fn parse_cordon(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.dry_run = take_dry_run(rest, &mut idx, inline)?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `cordon`")));
         }
         positionals.push(arg);
         idx += 1;
     }
-    let Some(&node) = positionals.first() else {
-        return Err(err_cold(2, "cordon requires a node name"));
-    };
-    if let Some(&extra) = positionals.get(1) {
-        return Err(err_cold(
-            2,
-            format!("unexpected extra argument `{extra}` for `cordon`"),
-        ));
+    if let Some(&node) = positionals.first() {
+        if let Some(&extra) = positionals.get(1) {
+            return Err(err_cold(
+                2,
+                format!("unexpected extra argument `{extra}` for `cordon`"),
+            ));
+        }
+        node.clone_into(&mut args.node);
+    } else if args.selector.is_none() {
+        return Err(err_cold(2, "USAGE: cordon NODE"));
+    } else if args
+        .selector
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(err_cold(2, "must provide one or more resources"));
     }
-    node.clone_into(&mut args.node);
     Ok(InvocationKind::Cordon {
         flags: globals,
         args,
@@ -3689,22 +3734,29 @@ fn parse_uncordon(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind,
             args.dry_run = take_dry_run(rest, &mut idx, inline)?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `uncordon`")));
         }
         positionals.push(arg);
         idx += 1;
     }
-    let Some(&node) = positionals.first() else {
-        return Err(err_cold(2, "uncordon requires a node name"));
-    };
-    if let Some(&extra) = positionals.get(1) {
-        return Err(err_cold(
-            2,
-            format!("unexpected extra argument `{extra}` for `uncordon`"),
-        ));
+    if let Some(&node) = positionals.first() {
+        if let Some(&extra) = positionals.get(1) {
+            return Err(err_cold(
+                2,
+                format!("unexpected extra argument `{extra}` for `uncordon`"),
+            ));
+        }
+        node.clone_into(&mut args.node);
+    } else if args.selector.is_none() {
+        return Err(err_cold(2, "USAGE: uncordon NODE"));
     }
-    node.clone_into(&mut args.node);
     Ok(InvocationKind::Uncordon {
         flags: globals,
         args,
@@ -3759,22 +3811,35 @@ fn parse_drain(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
                 parse_u64_flag(value, "--skip-wait-for-delete-timeout")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--chunk-size") {
+            let value = take_value(rest, &mut idx, inline, "--chunk-size")?;
+            let parsed = parse_u64_flag(value, "--chunk-size")?;
+            args.chunk_size = Some(u32::try_from(parsed).unwrap_or(u32::MAX));
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `drain`")));
         }
         positionals.push(arg);
         idx += 1;
     }
-    let Some(&node) = positionals.first() else {
+    if let Some(&node) = positionals.first() {
+        if let Some(&extra) = positionals.get(1) {
+            return Err(err_cold(
+                2,
+                format!("unexpected extra argument `{extra}` for `drain`"),
+            ));
+        }
+        node.clone_into(&mut args.node);
+    } else if args.selector.is_none() {
         return Err(err_cold(2, "drain requires a node name"));
-    };
-    if let Some(&extra) = positionals.get(1) {
-        return Err(err_cold(
-            2,
-            format!("unexpected extra argument `{extra}` for `drain`"),
-        ));
     }
-    node.clone_into(&mut args.node);
     Ok(InvocationKind::Drain {
         flags: globals,
         args,

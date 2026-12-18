@@ -503,9 +503,50 @@ fn print_resource_block(
     Ok(())
 }
 
+fn resolve_pod_field_ref(pod: &DynDoc, field_path: &str) -> Option<String> {
+    let path: &[&str] = match field_path {
+        "metadata.name" => &["metadata", "name"],
+        "metadata.namespace" => &["metadata", "namespace"],
+        "metadata.uid" => &["metadata", "uid"],
+        "spec.nodeName" => &["spec", "nodeName"],
+        "status.podIP" => &["status", "podIP"],
+        "status.hostIP" => &["status", "hostIP"],
+        _ => return None,
+    };
+    path_str(pod, path).map(str::to_owned)
+}
+
+fn format_env_value_from(doc: &DynDoc, source: NodeId, pod_doc: Option<&DynDoc>) -> String {
+    if let Some(secret) = field(doc, source, "secretKeyRef") {
+        let key = field_str(doc, secret, "key").unwrap_or("");
+        let name = field_str(doc, secret, "name").unwrap_or("");
+        return format!("<set to the key '{key}' in secret '{name}'>");
+    }
+    if let Some(config_map) = field(doc, source, "configMapKeyRef") {
+        let key = field_str(doc, config_map, "key").unwrap_or("");
+        let name = field_str(doc, config_map, "name").unwrap_or("");
+        return format!("<set to the key '{key}' of config map '{name}'>");
+    }
+    if let Some(field_ref) = field(doc, source, "fieldRef") {
+        let field_path = field_str(doc, field_ref, "fieldPath").unwrap_or("");
+        let api_version = field_str(doc, field_ref, "apiVersion")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("v1");
+        let resolved = pod_doc.and_then(|pod| resolve_pod_field_ref(pod, field_path));
+        return match resolved {
+            Some(value) if !value.is_empty() => {
+                format!(" {value} ({api_version}:{field_path})")
+            }
+            _ => format!(" ({api_version}:{field_path})"),
+        };
+    }
+    compact_value(doc, source)
+}
+
 fn print_environment(
     doc: &DynDoc,
     container: NodeId,
+    pod_doc: Option<&DynDoc>,
     indent: usize,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
@@ -524,7 +565,7 @@ fn print_environment(
             let value = if let Some(value) = field_str(doc, item, "value") {
                 value.to_owned()
             } else if let Some(source) = field(doc, item, "valueFrom") {
-                compact_value(doc, source)
+                format_env_value_from(doc, source, pod_doc)
             } else {
                 "<not set>".to_owned()
             };
@@ -575,6 +616,7 @@ fn print_containers(
     pod_spec: NodeId,
     field_name: &str,
     title: &str,
+    pod_doc: Option<&DynDoc>,
     indent: usize,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
@@ -630,7 +672,7 @@ fn print_containers(
         dline(out, field_indent, "Liveness", &liveness)?;
         let readiness = format_probe(field(doc, container, "readinessProbe"), doc);
         dline(out, field_indent, "Readiness", &readiness)?;
-        print_environment(doc, container, field_indent, out)?;
+        print_environment(doc, container, pod_doc, field_indent, out)?;
         print_mounts(doc, container, field_indent, out)?;
     }
     Ok(())
@@ -708,8 +750,16 @@ pub(crate) fn print_pod_template(
     let Some(pod_spec) = field(doc, template, "spec") else {
         return Ok(());
     };
-    print_containers(doc, pod_spec, "initContainers", "Init Containers", 2, out)?;
-    print_containers(doc, pod_spec, "containers", "Containers", 2, out)?;
+    print_containers(
+        doc,
+        pod_spec,
+        "initContainers",
+        "Init Containers",
+        None,
+        2,
+        out,
+    )?;
+    print_containers(doc, pod_spec, "containers", "Containers", None, 2, out)?;
     print_volumes(doc, pod_spec, 2, out)?;
     if let Some(service_account) = field_str(doc, pod_spec, "serviceAccountName") {
         dline(out, 2, "Service Account", service_account)?;
@@ -812,8 +862,16 @@ fn print_pod(doc: &DynDoc, extras: &Extras, out: &mut impl std::io::Write) -> Re
     );
     dline(out, 0, "Controlled By", &controlled_by)?;
     if let Some(pod_spec) = path_node(doc, &["spec"]) {
-        print_containers(doc, pod_spec, "initContainers", "Init Containers", 0, out)?;
-        print_containers(doc, pod_spec, "containers", "Containers", 0, out)?;
+        print_containers(
+            doc,
+            pod_spec,
+            "initContainers",
+            "Init Containers",
+            Some(doc),
+            0,
+            out,
+        )?;
+        print_containers(doc, pod_spec, "containers", "Containers", Some(doc), 0, out)?;
         print_volumes(doc, pod_spec, 0, out)?;
         if let Some(tolerations) = field(doc, pod_spec, "tolerations") {
             let nodes = array_nodes(doc, tolerations);

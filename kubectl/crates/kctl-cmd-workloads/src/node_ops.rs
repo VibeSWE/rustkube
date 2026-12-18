@@ -20,6 +20,8 @@ use crate::util::{
 pub struct CordonArgs {
     /// Node name.
     pub node: String,
+    /// Label selector selecting nodes to cordon (`--selector`).
+    pub selector: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
 }
@@ -29,6 +31,8 @@ pub struct CordonArgs {
 pub struct UncordonArgs {
     /// Node name.
     pub node: String,
+    /// Label selector selecting nodes to uncordon (`--selector`).
+    pub selector: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
 }
@@ -69,6 +73,44 @@ pub struct DrainArgs {
     pub pod_selector: Option<String>,
     /// Skip waiting for pod deletion after this timeout in seconds (`--skip-wait-for-delete-timeout`).
     pub skip_wait_for_delete_timeout_secs: u64,
+    /// Label selector selecting which nodes to drain (`--selector`).
+    pub selector: Option<String>,
+    /// Maximum number of objects returned per list page (`--chunk-size`).
+    pub chunk_size: Option<u32>,
+}
+
+fn normalized_chunk_size(chunk_size: Option<u32>) -> Option<u32> {
+    match chunk_size {
+        None => Some(500),
+        Some(0) => None,
+        Some(value) => Some(value),
+    }
+}
+
+async fn list_node_names(
+    ctx: &CommandContext,
+    selector: &str,
+    chunk_size: Option<u32>,
+) -> Result<Vec<String>, CmdError> {
+    let client = ctx.require_client()?;
+    let resource = ctx.resolve_resource("node").await?;
+    let options = ListOptions {
+        label_selector: Some(selector.to_owned()),
+        chunk_size,
+        accept: Some(MIME_JSON.to_owned()),
+        ..ListOptions::default()
+    };
+    let nodes = client
+        .list_all_pages(&resource.gvr(), None, &options)
+        .await?;
+    let mut names: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| doc_name(node).map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 async fn patch_unschedulable(
@@ -106,6 +148,26 @@ async fn patch_unschedulable(
     Ok(true)
 }
 
+async fn cordon_one(
+    ctx: &CommandContext,
+    node: &str,
+    dry_run: DryRunMode,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let changed = patch_unschedulable(ctx, node, true, dry_run).await?;
+    if changed {
+        write_line(
+            out,
+            &format!("node/{node} cordoned{}", dry_run.status_suffix()),
+        )
+    } else {
+        write_line(
+            out,
+            &format!("node/{node} already cordoned{}", dry_run.status_suffix()),
+        )
+    }
+}
+
 /// Executes `cordon` by patching `spec.unschedulable=true`.
 ///
 /// # Errors
@@ -115,26 +177,20 @@ pub async fn run_cordon(
     args: &CordonArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let changed = patch_unschedulable(ctx, &args.node, true, args.dry_run).await?;
-    if changed {
-        write_line(
-            out,
-            &format!(
-                "node/{} cordoned{}",
-                args.node,
-                args.dry_run.status_suffix()
-            ),
-        )
-    } else {
-        write_line(
-            out,
-            &format!(
-                "node/{} already cordoned{}",
-                args.node,
-                args.dry_run.status_suffix()
-            ),
-        )
+    if args.node.trim().is_empty() && args.selector.is_none() {
+        return Err(CmdError::plain("error: USAGE: cordon NODE"));
     }
+    if let Some(selector) = args.selector.as_deref() {
+        if selector.trim().is_empty() {
+            return Err(usage_error("must provide one or more resources"));
+        }
+        let names = list_node_names(ctx, selector, None).await?;
+        for node in &names {
+            cordon_one(ctx, node, args.dry_run, out).await?;
+        }
+        return Ok(());
+    }
+    cordon_one(ctx, &args.node, args.dry_run, out).await
 }
 
 fn drain_node_conditions_enabled() -> bool {
@@ -220,6 +276,41 @@ async fn upsert_node_conditions(
     Ok(())
 }
 
+async fn uncordon_one(
+    ctx: &CommandContext,
+    node: &str,
+    dry_run: DryRunMode,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let changed = patch_unschedulable(ctx, node, false, dry_run).await?;
+    if drain_node_conditions_enabled() {
+        let client = ctx.require_client()?;
+        let resource = ctx.resolve_resource("node").await?;
+        upsert_node_conditions(
+            client,
+            &resource,
+            node,
+            &[
+                ("DrainInProgress", "False", "KubectlUncordoned"),
+                ("Drained", "False", "KubectlUncordoned"),
+            ],
+            dry_run,
+        )
+        .await?;
+    }
+    if changed {
+        write_line(
+            out,
+            &format!("node/{node} uncordoned{}", dry_run.status_suffix()),
+        )
+    } else {
+        write_line(
+            out,
+            &format!("node/{node} already uncordoned{}", dry_run.status_suffix()),
+        )
+    }
+}
+
 /// Executes `uncordon` by patching `spec.unschedulable=false`.
 ///
 /// # Errors
@@ -229,41 +320,17 @@ pub async fn run_uncordon(
     args: &UncordonArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let changed = patch_unschedulable(ctx, &args.node, false, args.dry_run).await?;
-    if drain_node_conditions_enabled() {
-        let client = ctx.require_client()?;
-        let resource = ctx.resolve_resource("node").await?;
-        upsert_node_conditions(
-            client,
-            &resource,
-            &args.node,
-            &[
-                ("DrainInProgress", "False", "KubectlUncordoned"),
-                ("Drained", "False", "KubectlUncordoned"),
-            ],
-            args.dry_run,
-        )
-        .await?;
+    if let Some(selector) = args.selector.as_deref() {
+        if selector.trim().is_empty() {
+            return Err(usage_error("must provide one or more resources"));
+        }
+        let names = list_node_names(ctx, selector, None).await?;
+        for node in &names {
+            uncordon_one(ctx, node, args.dry_run, out).await?;
+        }
+        return Ok(());
     }
-    if changed {
-        write_line(
-            out,
-            &format!(
-                "node/{} uncordoned{}",
-                args.node,
-                args.dry_run.status_suffix()
-            ),
-        )
-    } else {
-        write_line(
-            out,
-            &format!(
-                "node/{} already uncordoned{}",
-                args.node,
-                args.dry_run.status_suffix()
-            ),
-        )
-    }
+    uncordon_one(ctx, &args.node, args.dry_run, out).await
 }
 
 #[derive(Clone, Debug)]
@@ -482,29 +549,51 @@ pub async fn run_taint(
     )
 }
 
-/// Executes `drain` by cordoning the node and evicting/deleting its pods.
+/// Executes `drain` by cordoning the node(s) and evicting/deleting their pods.
 ///
 /// # Errors
 /// Returns a command error when pod safety guards reject draining, an eviction remains
 /// blocked by a PodDisruptionBudget after retries, or API/output operations fail.
-#[allow(clippy::too_many_lines)]
 pub async fn run_drain(
     ctx: &CommandContext,
     args: &DrainArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    if !args.node.trim().is_empty() && args.selector.is_some() {
+        return Err(usage_error(
+            "cannot specify both a node name and a --selector",
+        ));
+    }
+    let chunk_size = normalized_chunk_size(args.chunk_size);
+    if let Some(selector) = args.selector.as_deref() {
+        if selector.trim().is_empty() {
+            return Ok(());
+        }
+        let names = list_node_names(ctx, selector, chunk_size).await?;
+        for node in names {
+            drain_one_node(ctx, &node, chunk_size, args, out).await?;
+        }
+        return Ok(());
+    }
+    drain_one_node(ctx, args.node.as_str(), chunk_size, args, out).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn drain_one_node(
+    ctx: &CommandContext,
+    node: &str,
+    chunk_size: Option<u32>,
+    args: &DrainArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    if args.node.trim().is_empty() {
+    if node.trim().is_empty() {
         return Err(usage_error("drain requires a node name"));
     }
-    patch_unschedulable(ctx, &args.node, true, args.dry_run).await?;
+    patch_unschedulable(ctx, node, true, args.dry_run).await?;
     write_line(
         out,
-        &format!(
-            "node/{} cordoned{}",
-            args.node,
-            args.dry_run.status_suffix()
-        ),
+        &format!("node/{node} cordoned{}", args.dry_run.status_suffix()),
     )?;
     let update_conditions = drain_node_conditions_enabled();
     let node_resource = if update_conditions {
@@ -512,7 +601,7 @@ pub async fn run_drain(
         upsert_node_conditions(
             client,
             &resource,
-            &args.node,
+            node,
             &[("DrainInProgress", "True", "KubectlDrainInProgress")],
             args.dry_run,
         )
@@ -523,8 +612,9 @@ pub async fn run_drain(
     };
     let pods_resource = ctx.resolve_resource("pods").await?;
     let options = ListOptions {
-        field_selector: Some(format!("spec.nodeName={}", args.node)),
+        field_selector: Some(format!("spec.nodeName={node}")),
         label_selector: args.pod_selector.clone(),
+        chunk_size,
         accept: Some(MIME_JSON.to_owned()),
         ..ListOptions::default()
     };
@@ -572,13 +662,7 @@ pub async fn run_drain(
             )));
         }
         if args.dry_run == DryRunMode::Client {
-            write_line(
-                out,
-                &format!(
-                    "pod/{name} would be evicted{}",
-                    args.dry_run.status_suffix()
-                ),
-            )?;
+            write_line(out, &format!("evicting pod {namespace}/{name}"))?;
             continue;
         }
         if args.disable_eviction {
@@ -607,7 +691,7 @@ pub async fn run_drain(
         upsert_node_conditions(
             client,
             &resource,
-            &args.node,
+            node,
             &[
                 ("DrainInProgress", "False", "KubectlDrainCompleted"),
                 ("Drained", "True", "KubectlDrainCompleted"),

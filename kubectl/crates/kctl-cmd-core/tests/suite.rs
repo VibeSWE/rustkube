@@ -5669,6 +5669,110 @@ async fn create_secret_client_dry_run_output_respects_explicit_namespace() {
 }
 
 #[tokio::test]
+async fn create_secret_docker_registry_and_tls_subtypes() {
+    let env = setup_env().await;
+
+    let mut docker_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("secret".to_owned()),
+            secret_subtype: Some("docker-registry".to_owned()),
+            name: Some("regcred".to_owned()),
+            docker_server: Some("https://registry.example.com".to_owned()),
+            docker_username: Some("alice".to_owned()),
+            docker_password: Some("s3cr3t".to_owned()),
+            docker_email: Some("alice@example.com".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut docker_out,
+    )
+    .await
+    .expect("create secret docker-registry");
+    assert!(text_of(&docker_out).contains("secret/regcred created"));
+    let docker_secret = stored_doc(&env.server, "secrets", "regcred");
+    assert_eq!(
+        str_at(&docker_secret, &["type"]).as_deref(),
+        Some("kubernetes.io/dockerconfigjson")
+    );
+    let docker_data = node_at(&docker_secret, docker_secret.root(), &["data"]);
+    let encoded = data_field(&docker_secret, docker_data, ".dockerconfigjson")
+        .expect("missing .dockerconfigjson");
+    let decoded = kctl_kubeconfig::decode_base64(&encoded).expect("decode .dockerconfigjson");
+    let config = parse_json(&decoded, ParseLimits::default()).expect("parse docker config");
+    let server_key = "https://registry.example.com";
+    assert_eq!(
+        str_at(&config, &["auths", server_key, "username"]).as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        str_at(&config, &["auths", server_key, "password"]).as_deref(),
+        Some("s3cr3t")
+    );
+    assert_eq!(
+        str_at(&config, &["auths", server_key, "auth"]).as_deref(),
+        Some(kctl_kubeconfig::encode_base64(b"alice:s3cr3t").as_str())
+    );
+    assert_eq!(
+        str_at(&config, &["auths", server_key, "email"]).as_deref(),
+        Some("alice@example.com")
+    );
+
+    let tmp = TempDir::new("secret-tls");
+    let cert_path = tmp.path().join("tls.crt");
+    let key_path = tmp.path().join("tls.key");
+    fs::write(&cert_path, b"certificate-bytes").expect("write cert");
+    fs::write(&key_path, b"private-key-bytes").expect("write key");
+    let mut tls_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("secret".to_owned()),
+            secret_subtype: Some("tls".to_owned()),
+            name: Some("tls-secret".to_owned()),
+            cert: Some(cert_path),
+            key: Some(key_path),
+            output: Some("template={{.metadata.name}}:".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut tls_out,
+    )
+    .await
+    .expect("create secret tls");
+    assert_eq!(text_of(&tls_out), "tls-secret:");
+    let tls_secret = stored_doc(&env.server, "secrets", "tls-secret");
+    assert_eq!(
+        str_at(&tls_secret, &["type"]).as_deref(),
+        Some("kubernetes.io/tls")
+    );
+    let tls_data = node_at(&tls_secret, tls_secret.root(), &["data"]);
+    assert_eq!(
+        data_field(&tls_secret, tls_data, "tls.crt").as_deref(),
+        Some(kctl_kubeconfig::encode_base64(b"certificate-bytes").as_str())
+    );
+    assert_eq!(
+        data_field(&tls_secret, tls_data, "tls.key").as_deref(),
+        Some(kctl_kubeconfig::encode_base64(b"private-key-bytes").as_str())
+    );
+
+    let mut missing_key_out = Vec::new();
+    let error = run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("secret".to_owned()),
+            secret_subtype: Some("tls".to_owned()),
+            name: Some("tls-missing-key".to_owned()),
+            cert: Some(tmp.path().join("tls.crt")),
+            ..CreateArgs::default()
+        },
+        &mut missing_key_out,
+    )
+    .await
+    .expect_err("tls without key");
+    assert_eq!(error.kind(), CmdErrorKind::Usage);
+}
+
+#[tokio::test]
 async fn delete_cluster_scoped_resource_prints_qualified_name() {
     let env = setup_env().await;
     env.server.seed_object(

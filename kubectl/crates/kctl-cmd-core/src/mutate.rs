@@ -217,6 +217,20 @@ pub struct CreateArgs {
     pub from_env_files: Vec<String>,
     /// Secret type (defaults to `Opaque`).
     pub secret_type: Option<String>,
+    /// Secret generator subtype (`generic`, `docker-registry`, or `tls`).
+    pub secret_subtype: Option<String>,
+    /// Docker registry server (`--docker-server`).
+    pub docker_server: Option<String>,
+    /// Docker registry username (`--docker-username`).
+    pub docker_username: Option<String>,
+    /// Docker registry password (`--docker-password`).
+    pub docker_password: Option<String>,
+    /// Docker registry email (`--docker-email`).
+    pub docker_email: Option<String>,
+    /// TLS certificate file path (`--cert`).
+    pub cert: Option<PathBuf>,
+    /// TLS private key file path (`--key`).
+    pub key: Option<PathBuf>,
     /// Service `--tcp` mappings (`port[:targetPort]`).
     pub tcp: Vec<String>,
     /// Service `clusterIP` override.
@@ -2739,6 +2753,75 @@ async fn create_manifest_doc(
     .await
 }
 
+fn build_docker_registry_secret_doc(
+    name: &str,
+    namespace: Option<&str>,
+    args: &CreateArgs,
+) -> Result<DynDoc, CmdError> {
+    let server = args
+        .docker_server
+        .as_deref()
+        .unwrap_or("https://index.docker.io/v1/");
+    let username = args.docker_username.as_deref().unwrap_or("");
+    let password = args.docker_password.as_deref().unwrap_or("");
+    let auth = encode_base64(format!("{username}:{password}").as_bytes());
+    let mut auth_pairs: Vec<(String, Value)> = vec![
+        ("username".to_owned(), Value::s(username)),
+        ("password".to_owned(), Value::s(password)),
+        ("auth".to_owned(), Value::s(auth)),
+    ];
+    if let Some(email) = args.docker_email.as_deref() {
+        auth_pairs.push(("email".to_owned(), Value::s(email)));
+    }
+    let config = Value::obj(vec![(
+        "auths",
+        Value::obj_s(vec![(server.to_owned(), Value::obj_s(auth_pairs))]),
+    )]);
+    let config_doc = config.to_doc()?;
+    let config_json = crate::manifest::doc_to_json_string(&config_doc)?;
+    let mut data = BTreeMap::new();
+    data.insert(
+        ".dockerconfigjson".to_owned(),
+        encode_base64(config_json.as_bytes()),
+    );
+    build_generated_doc(
+        "v1",
+        "Secret",
+        name,
+        namespace,
+        Some(("type", "kubernetes.io/dockerconfigjson")),
+        &data,
+        &BTreeMap::new(),
+    )
+}
+
+fn build_tls_secret_doc(
+    name: &str,
+    namespace: Option<&str>,
+    args: &CreateArgs,
+) -> Result<DynDoc, CmdError> {
+    let (Some(cert), Some(key)) = (args.cert.as_deref(), args.key.as_deref()) else {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "create secret tls requires both --cert and --key",
+        ));
+    };
+    let cert_bytes = read_bytes_file(cert)?;
+    let key_bytes = read_bytes_file(key)?;
+    let mut data = BTreeMap::new();
+    data.insert("tls.crt".to_owned(), encode_base64(&cert_bytes));
+    data.insert("tls.key".to_owned(), encode_base64(&key_bytes));
+    build_generated_doc(
+        "v1",
+        "Secret",
+        name,
+        namespace,
+        Some(("type", "kubernetes.io/tls")),
+        &data,
+        &BTreeMap::new(),
+    )
+}
+
 /// Executes `create` from manifests or a built-in generator.
 ///
 /// # Errors
@@ -2883,35 +2966,57 @@ pub async fn run_create(
             } else {
                 Some(ctx.effective_namespace(args.namespace.as_deref()))
             };
-            let mut data = BTreeMap::new();
-            for literal in &args.literals {
-                let (key, value) = parse_literal(literal)?;
-                data.insert(key, encode_base64(value.as_bytes()));
-            }
-            for spec in &args.from_files {
-                let (key, path) = parse_file_spec(spec)?;
-                let bytes = read_bytes_file(&path)?;
-                data.insert(key, encode_base64(&bytes));
-            }
-            for env_path in &args.from_env_files {
-                let content = read_text_file(Path::new(env_path))?;
-                for (key, value) in parse_env_file(&content)? {
-                    data.insert(key, encode_base64(value.as_bytes()));
+            let subtype_raw = args
+                .secret_subtype
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("generic");
+            let doc = match subtype_raw.to_ascii_lowercase().as_str() {
+                "generic" => {
+                    let mut data = BTreeMap::new();
+                    for literal in &args.literals {
+                        let (key, value) = parse_literal(literal)?;
+                        data.insert(key, encode_base64(value.as_bytes()));
+                    }
+                    for spec in &args.from_files {
+                        let (key, path) = parse_file_spec(spec)?;
+                        let bytes = read_bytes_file(&path)?;
+                        data.insert(key, encode_base64(&bytes));
+                    }
+                    for env_path in &args.from_env_files {
+                        let content = read_text_file(Path::new(env_path))?;
+                        for (key, value) in parse_env_file(&content)? {
+                            data.insert(key, encode_base64(value.as_bytes()));
+                        }
+                    }
+                    let secret_type = args
+                        .secret_type
+                        .clone()
+                        .unwrap_or_else(|| "Opaque".to_owned());
+                    build_generated_doc(
+                        "v1",
+                        "Secret",
+                        name,
+                        namespace.as_deref(),
+                        Some(("type", secret_type.as_str())),
+                        &data,
+                        &BTreeMap::new(),
+                    )?
                 }
-            }
-            let secret_type = args
-                .secret_type
-                .clone()
-                .unwrap_or_else(|| "Opaque".to_owned());
-            let doc = build_generated_doc(
-                "v1",
-                "Secret",
-                name,
-                namespace.as_deref(),
-                Some(("type", secret_type.as_str())),
-                &data,
-                &BTreeMap::new(),
-            )?;
+                "docker-registry" => {
+                    build_docker_registry_secret_doc(name, namespace.as_deref(), args)?
+                }
+                "tls" => build_tls_secret_doc(name, namespace.as_deref(), args)?,
+                _ => {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        format!(
+                            "unsupported secret subtype `{subtype_raw}`; expected generic, docker-registry, or tls"
+                        ),
+                    ));
+                }
+            };
             create_doc(
                 ctx,
                 client,

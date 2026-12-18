@@ -2358,6 +2358,7 @@ async fn cordon_uncordon_taint_and_drain() {
         &CordonArgs {
             node: "node1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::None,
+            ..CordonArgs::default()
         },
         &mut out,
     )
@@ -2377,6 +2378,7 @@ async fn cordon_uncordon_taint_and_drain() {
         &UncordonArgs {
             node: "node1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::None,
+            ..UncordonArgs::default()
         },
         &mut out,
     )
@@ -4471,6 +4473,7 @@ async fn cordon_uncordon_dry_run_modes() {
         &CordonArgs {
             node: "127.0.0.1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..CordonArgs::default()
         },
         &mut out,
     )
@@ -4495,6 +4498,7 @@ async fn cordon_uncordon_dry_run_modes() {
         &CordonArgs {
             node: "127.0.0.1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::Server,
+            ..CordonArgs::default()
         },
         &mut out,
     )
@@ -4519,6 +4523,7 @@ async fn cordon_uncordon_dry_run_modes() {
         &UncordonArgs {
             node: "127.0.0.1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..UncordonArgs::default()
         },
         &mut out,
     )
@@ -4541,6 +4546,7 @@ async fn cordon_uncordon_dry_run_modes() {
         &UncordonArgs {
             node: "127.0.0.1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::Server,
+            ..UncordonArgs::default()
         },
         &mut out,
     )
@@ -4569,6 +4575,7 @@ async fn cordon_uncordon_dry_run_modes() {
         &UncordonArgs {
             node: "127.0.0.1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::Server,
+            ..UncordonArgs::default()
         },
         &mut out,
     )
@@ -4591,6 +4598,7 @@ async fn cordon_uncordon_dry_run_modes() {
         &CordonArgs {
             node: "127.0.0.1".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::Server,
+            ..CordonArgs::default()
         },
         &mut out,
     )
@@ -5816,6 +5824,7 @@ async fn drain_and_uncordon_update_node_conditions() {
         &UncordonArgs {
             node: "node-cond".to_owned(),
             dry_run: kctl_cmd_core::DryRunMode::None,
+            ..UncordonArgs::default()
         },
         &mut out,
     )
@@ -5875,4 +5884,306 @@ async fn drain_skip_wait_timeout_prints_evicting_pod_line() {
     let text = String::from_utf8(out).expect("utf8");
     assert!(text.contains("evicting pod default/test-pod-1"), "{text}");
     assert!(!mock.contains("", "pods", Some("default"), "test-pod-1"));
+}
+
+#[tokio::test]
+async fn drain_selector_chunk_size_and_usage_errors() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-drain-a","uid":"n-da","labels":{"test":"drain"}},"spec":{"unschedulable":false}}"#,
+    );
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-drain-b","uid":"n-db","labels":{"test":"other"}},"spec":{"unschedulable":false}}"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"drain-pod","namespace":"default","ownerReferences":[{"kind":"ReplicaSet","name":"rs","uid":"rs-uid"}]},"spec":{"nodeName":"node-drain-a","containers":[{"name":"app","image":"app:1"}]},"status":{"phase":"Running"}}"#,
+    );
+
+    let mut out = Vec::new();
+    let error = run_drain(
+        &ctx,
+        &DrainArgs {
+            node: "node-drain-a".to_owned(),
+            selector: Some("test=drain".to_owned()),
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("node plus selector rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot specify both a node name and a --selector"),
+        "{error}"
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_drain(
+        &ctx,
+        &DrainArgs {
+            selector: Some("test=drain".to_owned()),
+            chunk_size: Some(1),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("drain by selector");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("evicting pod default/drain-pod"),
+        "missing evicting line: {text}"
+    );
+    let gets: Vec<String> = server.requests()[before..]
+        .iter()
+        .filter(|request| request.method == Method::GET)
+        .map(|request| request.uri.clone())
+        .collect();
+    assert!(
+        gets.iter().any(|uri| {
+            uri.contains("/nodes")
+                && uri.contains("labelSelector=test%3Ddrain")
+                && uri.contains("limit=1")
+        }),
+        "nodes list should include selector and limit=1: {gets:?}"
+    );
+    assert!(
+        gets.iter().any(|uri| {
+            uri.contains("/pods")
+                && uri.contains("fieldSelector=spec.nodeName%3Dnode-drain-a")
+                && uri.contains("limit=1")
+        }),
+        "pods list should include node selector and limit=1: {gets:?}"
+    );
+    assert!(
+        server.requests()[before..]
+            .iter()
+            .all(|request| request.method != Method::POST),
+        "client dry run must not POST eviction"
+    );
+    assert!(mock.contains("", "pods", Some("default"), "drain-pod"));
+}
+
+#[tokio::test]
+async fn cordon_selector_errors_and_label_matching() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"cordon-a","uid":"n-ca","labels":{"test":"label"}},"spec":{"unschedulable":false}}"#,
+    );
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"cordon-b","uid":"n-cb","labels":{"test":"other"}},"spec":{"unschedulable":false}}"#,
+    );
+
+    let mut out = Vec::new();
+    let error = run_cordon(&ctx, &CordonArgs::default(), &mut out)
+        .await
+        .expect_err("cordon requires node or selector");
+    assert!(error.to_string().contains("USAGE: cordon NODE"), "{error}");
+
+    let mut out = Vec::new();
+    let error = run_cordon(
+        &ctx,
+        &CordonArgs {
+            selector: Some(String::new()),
+            ..CordonArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("empty selector rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("must provide one or more resources"),
+        "{error}"
+    );
+
+    let mut out = Vec::new();
+    run_cordon(
+        &ctx,
+        &CordonArgs {
+            selector: Some("test=label".to_owned()),
+            ..CordonArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("cordon matching nodes");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("node/cordon-a cordoned"), "{text}");
+    let node_a = mock.stored_doc("", "nodes", None, "cordon-a");
+    assert_eq!(jbool(&node_a, &["spec", "unschedulable"]), Some(true));
+    let node_b = mock.stored_doc("", "nodes", None, "cordon-b");
+    assert_eq!(jbool(&node_b, &["spec", "unschedulable"]), Some(false));
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_cordon(
+        &ctx,
+        &CordonArgs {
+            selector: Some("invalid=label".to_owned()),
+            ..CordonArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("cordon no matching nodes");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.is_empty(), "expected no output, got {text}");
+    assert!(
+        server.requests()[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "no matching selector must not patch nodes"
+    );
+}
+
+#[tokio::test]
+async fn describe_pod_env_value_from_renders_upstream_strings() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{
+          "apiVersion":"v1","kind":"Pod",
+          "metadata":{"name":"env-test-pod","namespace":"default","uid":"env-uid"},
+          "spec":{"nodeName":"node-env","containers":[{
+            "name":"env","image":"busybox:1.36",
+            "env":[
+              {"name":"SECRET_VAR","valueFrom":{"secretKeyRef":{"name":"my-secret","key":"password"}}},
+              {"name":"CONFIG_VAR","valueFrom":{"configMapKeyRef":{"name":"my-config","key":"config-key"}}},
+              {"name":"TEST_CMD_3","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"metadata.name"}}}
+            ]
+          }]},
+          "status":{"phase":"Running"}
+        }"#,
+    );
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["pod/env-test-pod".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe pod env valueFrom");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("<set to the key 'password' in secret 'my-secret'>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("<set to the key 'config-key' of config map 'my-config'>"),
+        "{text}"
+    );
+    assert!(text.contains("env-test-pod (v1:metadata.name)"), "{text}");
+}
+
+#[tokio::test]
+async fn set_image_rejects_missing_container_and_supports_local_manifest() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"img-d","namespace":"default"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"img"}},"template":{"metadata":{"labels":{"app":"img"}},"spec":{"containers":[{"name":"web","image":"nginx:1.24"},{"name":"sidecar","image":"busybox:1.36"}]}}}}"#,
+    );
+
+    let mut out = Vec::new();
+    let error = run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Image {
+                updates: vec!["missing=nginx:1.25".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "img-d".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("missing container rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("unable to find container named \"missing\""),
+        "{error}"
+    );
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Image {
+                updates: vec!["*=nginx:1.26".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "img-d".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("wildcard set image");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "img-d");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let items = dep.array(containers).unwrap();
+    assert_eq!(jstr_pod(&dep, items[0], "image"), Some("nginx:1.26"));
+    assert_eq!(jstr_pod(&dep, items[1], "image"), Some("nginx:1.26"));
+
+    let manifest = write_manifest(
+        "set-image-local.yaml",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: local-d\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: local\n  template:\n    metadata:\n      labels:\n        app: local\n    spec:\n      containers:\n        - name: web\n          image: nginx:1.24\n",
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Image {
+                updates: vec!["web=nginx:1.25".to_owned()],
+            }),
+            filename: Some(manifest.clone()),
+            local: true,
+            output: Some("yaml".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("local set image manifest");
+    if let Err(_error) = fs::remove_file(&manifest) {}
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("image: nginx:1.25"), "{text}");
+    assert!(!text.contains("nginx:1.24"), "{text}");
+    assert!(
+        server.requests()[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH
+                && request.method != Method::PUT
+                && request.method != Method::POST),
+        "local manifest update must not mutate the server"
+    );
 }
