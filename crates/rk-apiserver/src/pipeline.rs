@@ -2664,10 +2664,16 @@ impl<S: KvStore> ApiPipeline<S> {
         expect: ExpectRev,
         op: WriteOp,
         side: &[BatchOp],
-        fence: Option<crate::fence::StorageFence>,
+        mut fence: Option<crate::fence::StorageFence>,
     ) -> ApiResult<Option<Revision>> {
         let kind = StorageCommit::of_txn(expect, &op);
         let gr_k = gr(def.group, def.resource);
+        if let Some(f) = fence.as_mut() {
+            f.refresh();
+        }
+        let can_retry = fence
+            .as_ref()
+            .is_some_and(crate::fence::StorageFence::has_liveness);
         let mut ops = Vec::with_capacity(side.len() + 2);
         ops.push(BatchOp {
             key: Bytes::copy_from_slice(key.as_bytes()),
@@ -2677,18 +2683,34 @@ impl<S: KvStore> ApiPipeline<S> {
         ops.extend_from_slice(side);
         if let Some(f) = &fence {
             ops.push(f.check_op());
-            f.ensure_live(gr_k, name)?;
         }
-        let res = self.commit_batch_def(def, name, kind, ops).await?;
-        if res.is_none() {
+        for attempt in 0..2u8 {
             if let Some(f) = &fence {
                 f.ensure_live(gr_k, name)?;
-                if self.fence_lost(f).await? {
-                    return Err(crate::fence::fence_conflict(gr_k, name));
+            }
+            let batch = if attempt == 0 && can_retry {
+                ops.clone()
+            } else {
+                core::mem::take(&mut ops)
+            };
+            let res = self.commit_batch_def(def, name, kind, batch).await?;
+            if res.is_none() {
+                if let Some(f) = fence.as_mut() {
+                    f.ensure_live(gr_k, name)?;
+                    if self.fence_lost(f).await? {
+                        if attempt == 0 && f.refresh() {
+                            if let Some(last) = ops.last_mut() {
+                                *last = f.check_op();
+                            }
+                            continue;
+                        }
+                        return Err(crate::fence::fence_conflict(gr_k, name));
+                    }
                 }
             }
+            return Ok(res);
         }
-        Ok(res)
+        Ok(None)
     }
 
     /// One atomic batch with RBAC-snapshot bookkeeping; `Ok(None)` on any
@@ -5321,12 +5343,25 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         p: &ListParams,
     ) -> ApiResult<(ListMeta, ErasedVec)> {
+        self.list_erased_with_confirmed(ops, ns, p, None).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn list_erased_with_confirmed(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        p: &ListParams,
+        confirmed_read_index: Option<Revision>,
+    ) -> ApiResult<(ListMeta, ErasedVec)> {
         check_cluster_scope_def(ops.def, ns)?;
         validate_list_params(p)?;
         let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?;
         let prefix = ops.def.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
-        let (at, start_from) = self.list_start(p, &prefix).await?;
+        let (at, start_from) = self
+            .list_start_with_confirmed(p, &prefix, confirmed_read_index)
+            .await?;
         // Upstream `staging/src/k8s.io/apiserver/pkg/storage/cacher/cacher.go:701-715`:
         // LIST with `resourceVersion=0` (and no `continue` token) is served from
         // the watch cache without pagination, ignoring `limit`.
@@ -5525,6 +5560,18 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         p: &ListParams,
     ) -> ApiResult<(ListMeta, Vec<rk_api_meta::ObjectMeta>)> {
+        self.list_metadata_erased_with_confirmed(ops, ns, p, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn list_metadata_erased_with_confirmed(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        p: &ListParams,
+        confirmed_read_index: Option<Revision>,
+    ) -> ApiResult<(ListMeta, Vec<rk_api_meta::ObjectMeta>)> {
         check_cluster_scope_def(ops.def, ns)?;
         validate_list_params(p)?;
         let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?;
@@ -5532,7 +5579,9 @@ impl<S: KvStore> ApiPipeline<S> {
             || !sel.fields.is_metadata_only()
             || ops.def.legacy_collection_prefix(ns).is_some()
         {
-            let (meta, items) = self.list_erased(ops, ns, p).await?;
+            let (meta, items) = self
+                .list_erased_with_confirmed(ops, ns, p, confirmed_read_index)
+                .await?;
             let metas = (0..items.len())
                 .filter_map(|i| items.meta_at(i).cloned())
                 .collect();
@@ -5540,7 +5589,9 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let prefix = ops.def.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
-        let (at, start_from) = self.list_start(p, &prefix).await?;
+        let (at, start_from) = self
+            .list_start_with_confirmed(p, &prefix, confirmed_read_index)
+            .await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let is_continuation = start_from.is_some();
         let mut require_lease = at.is_some() && is_continuation;
@@ -5806,6 +5857,15 @@ impl<S: KvStore> ApiPipeline<S> {
         p: &ListParams,
         prefix: &str,
     ) -> ApiResult<(Option<Revision>, Option<Vec<u8>>)> {
+        self.list_start_with_confirmed(p, prefix, None).await
+    }
+
+    pub(crate) async fn list_start_with_confirmed(
+        &self,
+        p: &ListParams,
+        prefix: &str,
+        confirmed_read_index: Option<Revision>,
+    ) -> ApiResult<(Option<Revision>, Option<Vec<u8>>)> {
         if !p.continue_token.is_empty() {
             if !p.resource_version.is_empty() && p.resource_version != "0" {
                 return Err(ApiError::bad_request(
@@ -5821,13 +5881,15 @@ impl<S: KvStore> ApiPipeline<S> {
             if rev.is_none() {
                 // `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:380-384`:
                 // continueRV < 0 requests an inconsistent continuation at the latest RV.
-                self.read_barrier("").await?;
+                self.read_barrier_with_confirmed("", confirmed_read_index)
+                    .await?;
             }
             return Ok((rev, Some(format!("{prefix}{rel}").into_bytes())));
         }
         let at = match (p.resource_version.as_str(), p.resource_version_match) {
             ("", _) => {
-                self.read_barrier("").await?;
+                self.read_barrier_with_confirmed("", confirmed_read_index)
+                    .await?;
                 None
             }
             ("0", _) => None,

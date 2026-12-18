@@ -255,7 +255,9 @@ impl<S: KvStore> ApiPipeline<S> {
         validate_list_params(p)?;
         let prefix = ops.def.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
-        let (at, start_from) = self.list_start(p, &prefix).await?;
+        let (at, start_from) = self
+            .list_start_with_confirmed(p, &prefix, c.confirmed_read_index)
+            .await?;
         let limit = if p.resource_version == "0" && p.continue_token.is_empty() {
             0
         } else {

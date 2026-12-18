@@ -59,6 +59,12 @@ pub trait FenceLiveness: Send + Sync + 'static {
     ///
     /// Why the term is no longer live (expired or revoked).
     fn check_live(&self) -> Result<(), String>;
+
+    /// Returns the active term's current Lease `mod_rev` when this term is
+    /// still live and has observed a newer self-renewal revision.
+    fn current_mod_rev(&self) -> Option<Revision> {
+        None
+    }
 }
 
 /// Leader-election fence: the guarded write commits only while the Lease at
@@ -141,6 +147,25 @@ impl StorageFence {
         }
     }
 
+    /// Returns `true` when this fence carries a [`FenceLiveness`] probe.
+    #[must_use]
+    pub fn has_liveness(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// Advances `self.mod_rev` if the live-term probe reports a strictly newer
+    /// Lease revision (meaning this same live term self-renewed). Returns
+    /// `true` when `self.mod_rev` was updated.
+    pub fn refresh(&mut self) -> bool {
+        if let Some(newer) = self.live.as_ref().and_then(|l| l.current_mod_rev()) {
+            if newer > self.mod_rev {
+                self.mod_rev = newer;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Re-checks the term immediately before a fenced store batch: `409
     /// Conflict` (nothing proposed) once the term expired or was revoked.
     pub(crate) fn ensure_live(&self, qr: GroupResource<'_>, name: &str) -> Result<(), ApiError> {
@@ -189,4 +214,67 @@ pub(crate) fn fence_expired(qr: GroupResource<'_>, name: &str, why: &str) -> Api
             "leader election Lease fence lost: the fencing term is no longer live ({why}); the mutation was not proposed to the store"
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct FakeLiveness {
+        live: AtomicBool,
+        rev: AtomicU64,
+    }
+
+    impl FenceLiveness for FakeLiveness {
+        fn check_live(&self) -> Result<(), String> {
+            if self.live.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("revoked".to_owned())
+            }
+        }
+
+        fn current_mod_rev(&self) -> Option<Revision> {
+            self.live
+                .load(Ordering::SeqCst)
+                .then(|| Revision(self.rev.load(Ordering::SeqCst)))
+        }
+    }
+
+    #[test]
+    fn refresh_advances_only_on_strictly_newer_live_revision() {
+        let probe = Arc::new(FakeLiveness {
+            live: AtomicBool::new(true),
+            rev: AtomicU64::new(10),
+        });
+        let mut fence =
+            StorageFence::new(Bytes::from_static(b"/registry/leases/ns/l"), Revision(10))
+                .with_liveness(Arc::clone(&probe) as Arc<dyn FenceLiveness>);
+        assert!(fence.has_liveness());
+        assert!(!fence.refresh());
+        assert_eq!(fence.mod_rev, Revision(10));
+
+        // Older revision is ignored.
+        probe.rev.store(9, Ordering::SeqCst);
+        assert!(!fence.refresh());
+        assert_eq!(fence.mod_rev, Revision(10));
+
+        // Strictly newer revision from same live term refreshes.
+        probe.rev.store(11, Ordering::SeqCst);
+        assert!(fence.refresh());
+        assert_eq!(fence.mod_rev, Revision(11));
+
+        // Revoked term never refreshes.
+        probe.live.store(false, Ordering::SeqCst);
+        probe.rev.store(12, Ordering::SeqCst);
+        assert!(!fence.refresh());
+        assert_eq!(fence.mod_rev, Revision(11));
+
+        // Fence without liveness never refreshes.
+        let mut bare =
+            StorageFence::new(Bytes::from_static(b"/registry/leases/ns/l"), Revision(10));
+        assert!(!bare.has_liveness());
+        assert!(!bare.refresh());
+    }
 }

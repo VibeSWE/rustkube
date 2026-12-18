@@ -766,6 +766,11 @@ where
         match res {
             Ok(_) => Ok(ReconcileAction::Done),
             Err(e) if create && is_namespace_terminating(&e) => Ok(ReconcileAction::Done),
+            // A 409 Conflict comes either from a concurrent object-RV update or
+            // from an HA leader-election Lease fence check while the refreshed
+            // revision is still propagating. Requeue without emitting a warning
+            // event or inflating `stats.errors` (matching the delete path).
+            Err(e) if is_conflict(&e) => Ok(ReconcileAction::Requeue),
             Err(e) => {
                 let reason = if create {
                     "FailedToCreateEndpoint"

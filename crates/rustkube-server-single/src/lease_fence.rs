@@ -31,9 +31,12 @@
 //!    nothing proposed.
 //!
 //! A renewal by THIS term between dispatch and commit also moves the Lease
-//! `mod_rev`; the affected mutation then fails with `409` and the controller
-//! retries it under the refreshed token (never a false commit). Reads, lists,
-//! and watches pass through unfenced.
+//! `mod_rev`. When the same live term has already recorded the newer revision,
+//! `ApiPipeline::write_batch_def` refreshes the fence (and retries the
+//! atomically aborted batch once) so a self-renewal does not surface a
+//! spurious `409`; otherwise the affected mutation fails with `409` and the
+//! controller retries it under the refreshed token (never a false commit).
+//! Reads, lists, and watches pass through unfenced.
 
 use core::fmt;
 use std::sync::Arc;
@@ -67,6 +70,11 @@ impl FenceLiveness for TermLiveness {
             .check_write_gate()
             .map(drop)
             .map_err(|e| ToString::to_string(&e))
+    }
+
+    fn current_mod_rev(&self) -> Option<Revision> {
+        let token = self.0.check_write_gate().ok()?;
+        token.resource_version.parse::<u64>().ok().map(Revision)
     }
 }
 
