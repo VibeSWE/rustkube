@@ -852,6 +852,383 @@ fn tailscale0_auto_mtu_clamp_1280_per_route_rtax_mtu_and_reject_flannel_host_gw(
 }
 
 #[test]
+fn tailscale0_auto_mtu_clamp_leaves_ptp_1230_routes_untouched() {
+    if !require_privileged_cni(
+        "tailscale0_auto_mtu_clamp_leaves_ptp_1230_routes_untouched",
+        &["ptp", "host-local"],
+    ) {
+        return;
+    }
+    let ws = TempWorkspace::new("tailscale-mtu-1230");
+    let sysfs = ws.subdir("sysfs");
+    let ts_dir = sysfs.join("tailscale0");
+    fs::create_dir_all(&ts_dir).unwrap();
+    fs::write(ts_dir.join("mtu"), "1280\n").unwrap();
+    fs::write(ts_dir.join("type"), "65534\n").unwrap();
+
+    let ipam_dir = ws.subdir("ipam");
+    let rt = make_runtime(&ws, MtuPolicy::default(), sysfs);
+    let ptp_cfg = NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{
+                "cniVersion": "1.0.0",
+                "name": "rk-ts-ptp-1230",
+                "plugins": [
+                    {{
+                        "type": "ptp",
+                        "mtu": 1230,
+                        "ipam": {{
+                            "type": "host-local",
+                            "dataDir": "{ipam}",
+                            "ranges": [[
+                                {{
+                                    "subnet": "10.246.0.0/24",
+                                    "rangeStart": "10.246.0.10",
+                                    "rangeEnd": "10.246.0.20"
+                                }}
+                            ]],
+                            "routes": [{{ "dst": "0.0.0.0/0" }}]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ipam = ipam_dir.display()
+        ),
+        true,
+    )
+    .unwrap();
+
+    let ns = rt.netns().create("rk-ts-1230").unwrap();
+    let cid = derive_sandbox_container_id("pod-ts-1230", 0);
+    let att = Attachment::new(&cid, &ns.path).with_ifname("eth0");
+
+    let res = rt
+        .add(&ptp_cfg, &att)
+        .expect("ptp 1230 ADD with tailscale0 must succeed");
+    assert!(
+        res.routes.iter().all(|r| r.mtu.is_none_or(|m| m <= 1230)),
+        "CniResult routes must not be raised to 1280: {:?}",
+        res.routes
+    );
+
+    let routes = list_routes_in_netns(&ns.path).unwrap();
+    for route in routes
+        .iter()
+        .filter(|r| r.family == 2 && (r.dst_len == 0 || r.gateway.is_some()))
+    {
+        assert_eq!(
+            route.mtu, None,
+            "ptp 1230 routed route must inherit eth0 MTU instead of getting RTAX_MTU=1280: {route:?}"
+        );
+    }
+
+    let eth0_info = get_link_info_in_netns(&ns.path, "eth0")
+        .unwrap()
+        .expect("eth0 must exist");
+    assert_eq!(eth0_info.mtu, Some(1230));
+
+    rt.del(&ptp_cfg, &att).unwrap();
+    rt.netns().delete(&ns.path).unwrap();
+}
+
+/// Real-kernel netlink regression test using an unprivileged `unshare -Urn`
+/// namespace (no root or `/opt/cni/bin` required): verifies `CniRuntime::add`
+/// under `MtuPolicy::default()` (`tailscale0` MTU 1280) never raises routes on
+/// a 1230-MTU `eth0` to `RTAX_MTU=1280`, preserves explicit lower route MTUs
+/// and sibling metrics, lowers explicit `RTAX_MTU > min(max, oif)` to `1230`,
+/// still clamps a 1500-MTU interface to `1280`, and mirrors only actually
+/// clamped routes into `CniResult` and the committed journal.
+#[test]
+fn clamp_routes_mtu_respects_egress_link_mtu_in_userns() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const INNER_ENV: &str = "RK_CNI_TEST_MTU_USERNS_INNER";
+    if std::env::var_os(INNER_ENV).is_none() {
+        // Prefer plain `unshare -n` when already privileged so `execve` keeps
+        // DAC_OVERRIDE on test binaries owned by another UID (e.g. `sudo` in CI);
+        // otherwise fall back to an unprivileged user+net namespace (`-Urn`).
+        let mut selected_flag = None;
+        let mut last_err = String::new();
+        for flag in ["-n", "-Urn"] {
+            match Command::new("unshare")
+                .args([flag, "sh", "-c", "command -v ip >/dev/null"])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    selected_flag = Some(flag);
+                    break;
+                }
+                Ok(out) => {
+                    last_err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                }
+                Err(e) => {
+                    eprintln!(
+                        "SKIP clamp_routes_mtu_respects_egress_link_mtu_in_userns: cannot spawn unshare ({e})"
+                    );
+                    return;
+                }
+            }
+        }
+        let Some(flag) = selected_flag else {
+            eprintln!(
+                "SKIP clamp_routes_mtu_respects_egress_link_mtu_in_userns: unshare / ip unavailable ({last_err})"
+            );
+            return;
+        };
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = Command::new("unshare")
+            .arg(flag)
+            .arg(&exe)
+            .args([
+                "--exact",
+                "clamp_routes_mtu_respects_egress_link_mtu_in_userns",
+                "--nocapture",
+            ])
+            .env(INNER_ENV, "1")
+            .output()
+            .expect("re-exec under unshare");
+        assert!(
+            out.status.success(),
+            "inner userns test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let run_ip = |args: &[&str]| {
+        let out = Command::new("ip").args(args).output().expect("run ip");
+        assert!(
+            out.status.success(),
+            "ip {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Match the real ptp + rk.vxlan pod topology (eth0 mtu 1230, peer /32, /24 + default via gw)
+    // alongside a 1500-MTU interface (eth1) and explicit route MTUs / sibling metrics.
+    run_ip(&[
+        "link", "add", "eth0", "mtu", "1230", "type", "veth", "peer", "name", "host0", "mtu",
+        "1230",
+    ]);
+    run_ip(&["link", "set", "eth0", "up"]);
+    run_ip(&["link", "set", "host0", "up"]);
+    run_ip(&[
+        "addr",
+        "add",
+        "10.42.1.2/32",
+        "peer",
+        "10.42.1.1/32",
+        "dev",
+        "eth0",
+    ]);
+    run_ip(&[
+        "route",
+        "add",
+        "10.42.1.0/24",
+        "via",
+        "10.42.1.1",
+        "dev",
+        "eth0",
+        "src",
+        "10.42.1.2",
+    ]);
+    run_ip(&["route", "add", "default", "via", "10.42.1.1", "dev", "eth0"]);
+    run_ip(&[
+        "route",
+        "add",
+        "10.99.1.0/24",
+        "via",
+        "10.42.1.1",
+        "dev",
+        "eth0",
+        "mtu",
+        "1200",
+    ]);
+    run_ip(&[
+        "route",
+        "add",
+        "10.99.2.0/24",
+        "via",
+        "10.42.1.1",
+        "dev",
+        "eth0",
+        "mtu",
+        "1280",
+        "advmss",
+        "1100",
+    ]);
+
+    run_ip(&[
+        "link", "add", "eth1", "mtu", "1500", "type", "veth", "peer", "name", "host1", "mtu",
+        "1500",
+    ]);
+    run_ip(&["link", "set", "eth1", "up"]);
+    run_ip(&["link", "set", "host1", "up"]);
+    run_ip(&["addr", "add", "10.50.0.2/24", "dev", "eth1"]);
+    run_ip(&[
+        "route",
+        "add",
+        "10.99.3.0/24",
+        "via",
+        "10.50.0.1",
+        "dev",
+        "eth1",
+    ]);
+    run_ip(&[
+        "route",
+        "add",
+        "10.99.4.0/24",
+        "via",
+        "10.50.0.1",
+        "dev",
+        "eth1",
+        "mtu",
+        "1180",
+    ]);
+
+    let ws = TempWorkspace::new("mtu-userns");
+    let sysfs = ws.subdir("sysfs");
+    let ts_dir = sysfs.join("tailscale0");
+    fs::create_dir_all(&ts_dir).unwrap();
+    fs::write(ts_dir.join("mtu"), "1280\n").unwrap();
+    fs::write(ts_dir.join("type"), "65534\n").unwrap();
+
+    let bin_dir = ws.subdir("bin");
+    let plugin_path = bin_dir.join("mocknet");
+    let plugin_script = r#"#!/bin/sh
+case "$CNI_COMMAND" in
+  VERSION)
+    printf '{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}\n'
+    ;;
+  ADD)
+    printf '{"cniVersion":"1.1.0","interfaces":[{"name":"eth0","sandbox":"%s"}],"ips":[{"interface":0,"address":"10.42.1.2/32","gateway":"10.42.1.1"}],"routes":[{"dst":"0.0.0.0/0","gw":"10.42.1.1"},{"dst":"10.99.1.0/24","gw":"10.42.1.1","mtu":1200},{"dst":"10.99.2.0/24","gw":"10.42.1.1","mtu":1280,"advmss":1100},{"dst":"10.99.3.0/24","gw":"10.50.0.1"},{"dst":"10.99.4.0/24","gw":"10.50.0.1","mtu":1180}]}\n' "$CNI_NETNS"
+    ;;
+  DEL)
+    ;;
+esac
+"#;
+    fs::write(&plugin_path, plugin_script).unwrap();
+    fs::set_permissions(&plugin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"1.1.0","name":"mocknet","plugins":[{"type":"mocknet","mtu":1230}]}"#,
+        true,
+    )
+    .unwrap();
+
+    let rt = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin_dir],
+        state_dir: ws.subdir("state"),
+        netns_dir: ws.subdir("netns"),
+        mtu_policy: MtuPolicy::default(),
+        sysfs_net_dir: sysfs,
+        ..CniRuntimeConfig::default()
+    });
+    let cid = derive_sandbox_container_id("pod-userns-mtu", 0);
+    let att = Attachment::new(&cid, "/proc/self/ns/net").with_ifname("eth0");
+    let res = rt.add(&cfg, &att).expect("mock CNI ADD");
+
+    // 1. Verify kernel routes inside the namespace.
+    let routes = list_routes_in_netns(std::path::Path::new("/proc/self/ns/net")).unwrap();
+    let find_route = |dst: Option<Ipv4Addr>, len: u8| {
+        routes
+            .iter()
+            .find(|r| r.family == 2 && r.dst_len == len && r.dst == dst.map(IpAddr::V4))
+            .unwrap_or_else(|| panic!("missing route {dst:?}/{len} in {routes:?}"))
+    };
+    assert_eq!(
+        find_route(None, 0).mtu,
+        None,
+        "default on 1230 eth0 stays unset"
+    );
+    assert_eq!(
+        find_route(Some(Ipv4Addr::new(10, 42, 1, 0)), 24).mtu,
+        None,
+        "pod subnet route on 1230 eth0 stays unset"
+    );
+    assert_eq!(
+        find_route(Some(Ipv4Addr::new(10, 99, 1, 0)), 24).mtu,
+        Some(1200),
+        "explicit lower route MTU 1200 preserved"
+    );
+    assert_eq!(
+        find_route(Some(Ipv4Addr::new(10, 99, 2, 0)), 24).mtu,
+        Some(1230),
+        "explicit 1280 on 1230 eth0 clamped to 1230"
+    );
+    assert_eq!(
+        find_route(Some(Ipv4Addr::new(10, 99, 3, 0)), 24).mtu,
+        Some(1280),
+        "unset route on 1500 eth1 still clamped to 1280"
+    );
+    assert_eq!(
+        find_route(Some(Ipv4Addr::new(10, 99, 4, 0)), 24).mtu,
+        Some(1180),
+        "explicit lower route MTU 1180 on 1500 eth1 preserved"
+    );
+
+    let route_get = run_ip(&["route", "get", "10.43.0.1"]);
+    assert!(
+        !route_get.contains("mtu 1280"),
+        "ip route get must not report mtu 1280: {route_get}"
+    );
+    let route_show_2 = run_ip(&["route", "show", "10.99.2.0/24"]);
+    assert!(
+        route_show_2.contains("mtu 1230") && route_show_2.contains("advmss 1100"),
+        "10.99.2.0/24 must have mtu 1230 and preserve advmss 1100: {route_show_2}"
+    );
+
+    // 2. Verify returned CniResult and committed journal record match kernel.
+    let expected_mtus = [None, Some(1200), Some(1230), Some(1280), Some(1180)];
+    let got_mtus: Vec<Option<u32>> = res.routes.iter().map(|r| r.mtu).collect();
+    assert_eq!(
+        got_mtus, expected_mtus,
+        "CniResult routes: {:?}",
+        res.routes
+    );
+    assert_eq!(res.routes[2].advmss, Some(1100));
+
+    let committed = rt
+        .journal()
+        .load_committed("mocknet", &cid, "eth0")
+        .unwrap()
+        .expect("committed record")
+        .result
+        .expect("cached result");
+    let cached_mtus: Vec<Option<u32>> = committed.routes.iter().map(|r| r.mtu).collect();
+    assert_eq!(cached_mtus, expected_mtus);
+    assert_eq!(committed.routes[2].advmss, Some(1100));
+
+    // 3. Verify PluginConfigMtu mode does not stamp route MTU into CniResult.
+    let rt_plugin_only = CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net2.d"),
+        bin_dirs: vec![ws.root.join("bin")],
+        state_dir: ws.subdir("state2"),
+        netns_dir: ws.subdir("netns2"),
+        mtu_policy: MtuPolicy::Fixed {
+            mtu: 1280,
+            mode: MtuClampMode::PluginConfigMtu,
+        },
+        sysfs_net_dir: ws.root.join("sysfs"),
+        ..CniRuntimeConfig::default()
+    });
+    let cid2 = derive_sandbox_container_id("pod-userns-mtu-2", 0);
+    let att2 = Attachment::new(&cid2, "/proc/self/ns/net").with_ifname("eth0");
+    let res2 = rt_plugin_only
+        .add(&cfg, &att2)
+        .expect("PluginConfigMtu ADD");
+    assert_eq!(
+        res2.routes.iter().map(|r| r.mtu).collect::<Vec<_>>(),
+        vec![None, Some(1200), Some(1280), None, Some(1180)]
+    );
+}
+
+#[test]
 fn gc_empty_after_netns_removal_reclaims_real_host_local_lease() {
     if !require_privileged_cni(
         "gc_empty_after_netns_removal_reclaims_real_host_local_lease",

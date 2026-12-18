@@ -9,6 +9,7 @@
 //! strict reverse `DEL`, `CHECK`, CNI 1.1.0 `STATUS` / `GC`, and crash recovery.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -23,11 +24,14 @@ use crate::journal::{DEFAULT_STATE_DIR, JournalEntry, ResultJournal};
 use crate::lock::SandboxLocker;
 use crate::mtu::{
     DEFAULT_FLANNEL_NET_CONF_PATH, DEFAULT_SYSFS_NET_DIR, MtuPolicy, ResolvedMtuPlan,
-    apply_plugin_config_mtu, apply_pod_route_mtu_clamp, resolve_mtu_plan,
+    apply_plugin_config_mtu, apply_pod_route_mtu_clamp_detailed, resolve_mtu_plan,
     validate_network_for_underlay_with_flannel_conf,
 };
+use crate::netlink::{AF_INET, AF_INET6, ClampedRoute, RT_TABLE_MAIN};
 use crate::netns::{DEFAULT_NETNS_DIR, NetnsManager, classify_del_netns};
-use crate::types::{Attachment, CniCommand, CniResult, CniVersion, ValidAttachment, VersionInfo};
+use crate::types::{
+    Attachment, CniCommand, CniResult, CniVersion, Route, ValidAttachment, VersionInfo,
+};
 
 /// Default CNI configuration directory.
 pub const DEFAULT_CONF_DIR: &str = "/etc/cni/net.d";
@@ -300,39 +304,40 @@ impl CniRuntime {
             failpoint,
         )?;
 
-        // 5. Apply ADR-023 per-route RTAX_MTU clamping inside the pod netns (keeping veth 1500+GSO/GRO).
-        if let Err(clamp_err) = apply_pod_route_mtu_clamp(&attachment.netns, &mtu_plan) {
-            let last_idx = effective_config.plugins.len().saturating_sub(1);
-            let rollback_res = self.exec_reverse_del(
-                &effective_config,
-                last_idx,
-                attachment,
-                &cni_args,
-                Some(&final_result),
-                &journal_entry.skipped_plugins,
-                DelErrorMode::BestEffortContinue,
-                FailPoint::None,
-            );
-            if rollback_res.is_ok() {
-                // Best-effort cleanup while returning `clamp_err`; any surviving `.pending`
-                // record is cleaned up idempotently by `recover_pending()`.
-                drop(self.journal.remove_pending(
-                    &effective_config.name,
-                    &attachment.container_id,
-                    &attachment.ifname,
-                ));
-            }
-            return Err(clamp_err);
-        }
-
-        // Reflect clamped route MTU in the returned CniResult routes if applicable.
-        if let Some(clamp_mtu) = mtu_plan.clamp_mtu {
-            for route in &mut final_result.routes {
-                if route.mtu.is_none_or(|m| m > clamp_mtu) {
-                    route.mtu = Some(clamp_mtu);
+        // 5. Apply ADR-023 per-route RTAX_MTU clamping inside the pod netns (keeping veth 1500+GSO/GRO,
+        //    and never raising routes above their egress link's MTU or an explicit lower RTAX_MTU).
+        let clamped_routes = match apply_pod_route_mtu_clamp_detailed(&attachment.netns, &mtu_plan)
+        {
+            Ok(clamped) => clamped,
+            Err(clamp_err) => {
+                let last_idx = effective_config.plugins.len().saturating_sub(1);
+                let rollback_res = self.exec_reverse_del(
+                    &effective_config,
+                    last_idx,
+                    attachment,
+                    &cni_args,
+                    Some(&final_result),
+                    &journal_entry.skipped_plugins,
+                    DelErrorMode::BestEffortContinue,
+                    FailPoint::None,
+                );
+                if rollback_res.is_ok() {
+                    // Best-effort cleanup while returning `clamp_err`; any surviving `.pending`
+                    // record is cleaned up idempotently by `recover_pending()`.
+                    drop(self.journal.remove_pending(
+                        &effective_config.name,
+                        &attachment.container_id,
+                        &attachment.ifname,
+                    ));
                 }
+                return Err(clamp_err);
             }
-        }
+        };
+
+        // Mirror only routes whose kernel RTAX_MTU was actually clamped into the
+        // returned (and journaled) CniResult, preserving untouched routes and
+        // explicit lower route MTUs as well as all other route attributes.
+        reflect_clamped_routes(&mut final_result.routes, &clamped_routes);
 
         // 6. Crash-injection point right after ADD succeeded (IPAM allocated!) and BEFORE journal commit.
         if failpoint == FailPoint::AfterAddBeforeCommit {
@@ -1213,6 +1218,99 @@ fn can_skip_portmap_del(
         && !has_port_mappings(attachment)
 }
 
+fn parse_route_dst(dst: &str) -> Option<(u8, Option<IpAddr>, u8)> {
+    let (ip_str, prefix_str) = dst.split_once('/')?;
+    let ip: IpAddr = ip_str.parse().ok()?;
+    let prefix_len: u8 = prefix_str.parse().ok()?;
+    match ip {
+        IpAddr::V4(v4) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                !0u32 << (32 - prefix_len)
+            };
+            let net = Ipv4Addr::from(u32::from(v4) & mask);
+            let norm = (prefix_len > 0 || !net.is_unspecified()).then_some(IpAddr::V4(net));
+            Some((AF_INET, norm, prefix_len))
+        }
+        IpAddr::V6(v6) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 {
+                0
+            } else {
+                !0u128 << (128 - prefix_len)
+            };
+            let net = Ipv6Addr::from(u128::from(v6) & mask);
+            let norm = (prefix_len > 0 || !net.is_unspecified()).then_some(IpAddr::V6(net));
+            Some((AF_INET6, norm, prefix_len))
+        }
+        _ => None,
+    }
+}
+
+fn matches_clamped_route(
+    clamped: &ClampedRoute,
+    family: u8,
+    norm_dst: Option<IpAddr>,
+    dst_len: u8,
+    route_gw: Option<IpAddr>,
+    route_priority: Option<u32>,
+) -> bool {
+    if clamped.family != family || clamped.dst_len != dst_len {
+        return false;
+    }
+    let clamped_dst = clamped
+        .dst
+        .filter(|ip| clamped.dst_len > 0 || !ip.is_unspecified());
+    if clamped_dst != norm_dst {
+        return false;
+    }
+    if route_gw.is_some() && clamped.gateway != route_gw {
+        return false;
+    }
+    if let Some(p) = route_priority {
+        if clamped.priority.unwrap_or(0) != p {
+            return false;
+        }
+    }
+    true
+}
+
+fn reflect_clamped_routes(routes: &mut [Route], clamped: &[ClampedRoute]) {
+    if clamped.is_empty() {
+        return;
+    }
+    for route in routes {
+        if route
+            .table
+            .is_some_and(|t| t != 0 && t != u32::from(RT_TABLE_MAIN))
+        {
+            continue;
+        }
+        let Some((family, norm_dst, dst_len)) = parse_route_dst(&route.dst) else {
+            continue;
+        };
+        let route_gw = match &route.gw {
+            Some(s) => match s.parse::<IpAddr>() {
+                Ok(ip) => Some(ip),
+                Err(_) => continue,
+            },
+            None => None,
+        };
+        if let Some(min_mtu) = clamped
+            .iter()
+            .filter(|c| {
+                matches_clamped_route(c, family, norm_dst, dst_len, route_gw, route.priority)
+            })
+            .map(|c| c.mtu)
+            .min()
+        {
+            if route.mtu.is_none_or(|m| m == 0 || m > min_mtu) {
+                route.mtu = Some(min_mtu);
+            }
+        }
+    }
+}
+
 fn validate_attachment_for_add(attachment: &Attachment) -> Result<(), CniError> {
     validate_attachment_ids(attachment)?;
     if attachment.netns.as_os_str().is_empty() {
@@ -1307,6 +1405,110 @@ mod tests {
             ..CniRuntimeConfig::default()
         });
         (rt, cfg)
+    }
+
+    #[test]
+    fn reflect_clamped_routes_mirrors_only_clamped_routes_and_preserves_metrics() {
+        let mut routes = vec![
+            Route {
+                dst: "0.0.0.0/0".to_owned(),
+                gw: Some("10.42.1.1".to_owned()),
+                mtu: None,
+                advmss: Some(1100),
+                priority: Some(100),
+                ..Route::default()
+            },
+            Route {
+                dst: "10.99.1.0/24".to_owned(),
+                gw: Some("10.42.1.1".to_owned()),
+                mtu: Some(1200),
+                ..Route::default()
+            },
+            Route {
+                dst: "10.99.2.0/24".to_owned(),
+                gw: Some("10.42.1.1".to_owned()),
+                mtu: Some(1400),
+                advmss: Some(1150),
+                ..Route::default()
+            },
+            Route {
+                dst: "10.99.3.0/24".to_owned(),
+                gw: None, // matches clamped route even if plugin omitted gw
+                mtu: None,
+                ..Route::default()
+            },
+            Route {
+                dst: "10.99.4.0/24".to_owned(),
+                gw: Some("10.50.0.1".to_owned()),
+                table: Some(100), // non-main table: untouched
+                mtu: None,
+                ..Route::default()
+            },
+            Route {
+                dst: "::/0".to_owned(),
+                gw: Some("fd00::1".to_owned()),
+                mtu: None,
+                ..Route::default()
+            },
+        ];
+
+        // Empty clamped set leaves every route untouched (e.g. eth0 MTU 1230 <= 1280,
+        // or PluginConfigMtu mode).
+        let before = routes.clone();
+        reflect_clamped_routes(&mut routes, &[]);
+        assert_eq!(routes, before);
+
+        let clamped = vec![
+            ClampedRoute {
+                family: AF_INET,
+                dst: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 2, 0))),
+                dst_len: 24,
+                gateway: Some(IpAddr::V4(Ipv4Addr::new(10, 42, 1, 1))),
+                priority: None,
+                mtu: 1230,
+            },
+            ClampedRoute {
+                family: AF_INET,
+                dst: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 3, 0))),
+                dst_len: 24,
+                gateway: Some(IpAddr::V4(Ipv4Addr::new(10, 50, 0, 1))),
+                priority: None,
+                mtu: 1280,
+            },
+            ClampedRoute {
+                family: AF_INET6,
+                dst: None,
+                dst_len: 0,
+                gateway: Some(IpAddr::V6("fd00::1".parse().unwrap())),
+                priority: None,
+                mtu: 1280,
+            },
+        ];
+
+        reflect_clamped_routes(&mut routes, &clamped);
+        let summary: Vec<(Option<u32>, Option<u32>)> =
+            routes.iter().map(|r| (r.mtu, r.advmss)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (None, Some(1100)),
+                (Some(1200), None),
+                (Some(1230), Some(1150)),
+                (Some(1280), None),
+                (None, None),
+                (Some(1280), None),
+            ]
+        );
+
+        // Never raises an explicit lower MTU even if a clamped record with the same prefix exists.
+        let mut lower = vec![Route {
+            dst: "10.99.3.0/24".to_owned(),
+            gw: Some("10.50.0.1".to_owned()),
+            mtu: Some(1180),
+            ..Route::default()
+        }];
+        reflect_clamped_routes(&mut lower, &clamped);
+        assert_eq!(lower.first().and_then(|r| r.mtu), Some(1180));
     }
 
     #[test]

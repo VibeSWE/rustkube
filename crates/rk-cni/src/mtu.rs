@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::config::NetworkConfigList;
 use crate::error::{CniError, CniErrorKind};
+use crate::netlink::ClampedRoute;
 use crate::netns;
 
 /// Default Tailscale WireGuard/TUN interface name.
@@ -416,24 +417,32 @@ pub fn apply_plugin_config_mtu(
 /// Apply per-route `RTAX_MTU` clamping inside `netns_path` when the resolved plan
 /// enables [`MtuClampMode::PerRouteRtaxMtu`] or [`MtuClampMode::Both`].
 ///
-/// Returns the number of kernel routes updated.
+/// Routes are never raised above their outgoing interface's `IFLA_MTU` or an
+/// explicit lower `RTAX_MTU`. Returns the number of kernel routes updated.
 pub fn apply_pod_route_mtu_clamp(
     netns_path: &Path,
     plan: &ResolvedMtuPlan,
 ) -> Result<usize, CniError> {
+    apply_pod_route_mtu_clamp_detailed(netns_path, plan).map(|clamped| clamped.len())
+}
+
+pub(crate) fn apply_pod_route_mtu_clamp_detailed(
+    netns_path: &Path,
+    plan: &ResolvedMtuPlan,
+) -> Result<Vec<ClampedRoute>, CniError> {
     let Some(clamp_mtu) = plan.clamp_mtu else {
-        return Ok(0);
+        return Ok(Vec::new());
     };
     if !matches!(
         plan.mode,
         MtuClampMode::PerRouteRtaxMtu | MtuClampMode::Both
     ) {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     if netns_path.as_os_str().is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    netns::clamp_routes_mtu_in_netns(netns_path, clamp_mtu)
+    netns::clamp_routes_mtu_in_netns_detailed(netns_path, clamp_mtu)
 }
 
 #[cfg(test)]
