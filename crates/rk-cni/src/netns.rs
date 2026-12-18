@@ -261,10 +261,21 @@ pub fn list_routes_in_netns(netns_path: &Path) -> Result<Vec<KernelRoute>, CniEr
     run_in_netns(netns_path, netlink::list_routes)
 }
 
-/// Clamp `RTAX_MTU` to `max_mtu` on all routed/default main-table routes inside
-/// `netns_path` via pure-Rust `NETLINK_ROUTE` (ADR-023).
+/// Clamp `RTAX_MTU` to at most `min(max_mtu, oif_mtu)` on routed/default
+/// main-table routes inside `netns_path` via pure-Rust `NETLINK_ROUTE`
+/// (ADR-023), leaving routes untouched when their outgoing interface or
+/// explicit `RTAX_MTU` is already at or below `max_mtu`.
 pub fn clamp_routes_mtu_in_netns(netns_path: &Path, max_mtu: u32) -> Result<usize, CniError> {
     run_in_netns(netns_path, move || netlink::clamp_routed_mtu(max_mtu))
+}
+
+pub(crate) fn clamp_routes_mtu_in_netns_detailed(
+    netns_path: &Path,
+    max_mtu: u32,
+) -> Result<Vec<netlink::ClampedRoute>, CniError> {
+    run_in_netns(netns_path, move || {
+        netlink::clamp_routed_mtu_detailed(max_mtu)
+    })
 }
 
 fn validate_netns_name(name: &str) -> Result<(), CniError> {

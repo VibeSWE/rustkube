@@ -15,6 +15,7 @@
 
 #![deny(clippy::indexing_slicing)]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -797,16 +798,105 @@ pub fn rebuild_metrics_with_mtu(
     Ok(out)
 }
 
-/// Clamp per-route `RTAX_MTU` to `max_mtu` on all routed/default unicast main-table
-/// routes in the caller's current network namespace (ADR-023).
+fn list_links_on(sock: &OwnedFd) -> Result<Vec<KernelLinkInfo>, CniError> {
+    run_dump(
+        sock,
+        "RTM_GETLINK dump",
+        |seq| {
+            let mut msg = Vec::with_capacity(32);
+            push_nlmsghdr(&mut msg, RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            // struct ifinfomsg (16 zero bytes) -> all families/interfaces.
+            msg.extend_from_slice(&[0u8; 16]);
+            finalize_nlmsg(&mut msg)?;
+            Ok(msg)
+        },
+        |slice, seq, out| {
+            parse_dump(
+                slice,
+                seq,
+                RTM_NEWLINK,
+                "RTM_GETLINK dump",
+                out,
+                parse_ifinfomsg,
+            )
+        },
+    )
+}
+
+/// Summary of a main-table unicast kernel route whose `RTAX_MTU` was updated
+/// by [`clamp_routed_mtu_detailed`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClampedRoute {
+    pub(crate) family: u8,
+    pub(crate) dst: Option<IpAddr>,
+    pub(crate) dst_len: u8,
+    pub(crate) gateway: Option<IpAddr>,
+    pub(crate) priority: Option<u32>,
+    pub(crate) mtu: u32,
+}
+
+/// Decide the replacement `RTAX_MTU` for a routed/default main-table route, or
+/// `None` when the route should be left untouched.
+///
+/// Never raises a route's effective MTU above either an explicit `RTAX_MTU` or
+/// its outgoing interface's `IFLA_MTU`:
+/// - When `route_mtu` is unset (`None` or `Some(0)`), the kernel inherits
+///   `oif_mtu`. `RTAX_MTU` is installed only when `oif_mtu` exceeds `max_mtu`
+///   (or is unavailable, preserving the fallback when `RTA_OIF` is absent).
+/// - When `route_mtu` is already `<= min(max_mtu, oif_mtu)`, the route is left
+///   untouched so explicit lower MTUs and all other attributes stay intact.
+/// - When `route_mtu` exceeds `min(max_mtu, oif_mtu)`, it is lowered to
+///   `min(max_mtu, oif_mtu)`.
+#[must_use]
+pub(crate) fn planned_route_mtu(
+    route_mtu: Option<u32>,
+    oif_mtu: Option<u32>,
+    max_mtu: u32,
+) -> Option<u32> {
+    if max_mtu == 0 {
+        return None;
+    }
+    let oif = oif_mtu.filter(|&m| m > 0);
+    let target = oif.map_or(max_mtu, |d| max_mtu.min(d));
+    match route_mtu.filter(|&m| m > 0) {
+        Some(m) if m <= target => None,
+        Some(_) => Some(target),
+        None => match oif {
+            Some(d) if d <= max_mtu => None,
+            _ => Some(target),
+        },
+    }
+}
+
+/// Clamp per-route `RTAX_MTU` to at most `min(max_mtu, oif_mtu)` on routed /
+/// default unicast main-table routes in the caller's current network namespace
+/// (ADR-023), without raising routes above their egress link's MTU or an
+/// explicit lower `RTAX_MTU`.
 ///
 /// Leaving pod `veth` device MTU at 1500 preserves intra-node GSO/GRO while
-/// ensuring all routed / cross-node traffic over `tailscale0` honors `RTAX_MTU=1280`.
+/// ensuring routed / cross-node traffic over `tailscale0` honors `RTAX_MTU=1280`.
 /// Returns the number of routes updated.
 pub(crate) fn clamp_routed_mtu(max_mtu: u32) -> Result<usize, CniError> {
+    clamp_routed_mtu_detailed(max_mtu).map(|clamped| clamped.len())
+}
+
+/// Same as [`clamp_routed_mtu`], returning the routes that were actually
+/// updated so callers can mirror kernel changes into `CniResult.routes` without
+/// stamping untouched routes.
+pub(crate) fn clamp_routed_mtu_detailed(max_mtu: u32) -> Result<Vec<ClampedRoute>, CniError> {
+    if max_mtu == 0 {
+        return Ok(Vec::new());
+    }
     let sock = open_route_socket()?;
     let routes = list_routes_on_inner(&sock, true)?;
-    let mut updated = 0usize;
+    if !routes.iter().any(|r| r.dst_len == 0 || r.gateway.is_some()) {
+        return Ok(Vec::new());
+    }
+    let link_mtus: BTreeMap<u32, u32> = list_links_on(&sock)?
+        .into_iter()
+        .filter_map(|link| link.mtu.filter(|&m| m > 0).map(|m| (link.index, m)))
+        .collect();
+    let mut clamped = Vec::new();
 
     for route in routes {
         // Clamp unicast routes in main table that leave the pod via a gateway or default route.
@@ -814,15 +904,23 @@ pub(crate) fn clamp_routed_mtu(max_mtu: u32) -> Result<usize, CniError> {
         if !is_routed {
             continue;
         }
-        if route.mtu.is_some_and(|m| m <= max_mtu) {
+        let oif_mtu = route.oif.and_then(|idx| link_mtus.get(&idx).copied());
+        let Some(target_mtu) = planned_route_mtu(route.mtu, oif_mtu, max_mtu) else {
             continue;
-        }
+        };
 
-        replace_route_mtu(&sock, &route, max_mtu)?;
-        updated += 1;
+        replace_route_mtu(&sock, &route, target_mtu)?;
+        clamped.push(ClampedRoute {
+            family: route.family,
+            dst: route.dst,
+            dst_len: route.dst_len,
+            gateway: route.gateway,
+            priority: route.priority,
+            mtu: target_mtu,
+        });
     }
 
-    Ok(updated)
+    Ok(clamped)
 }
 
 fn replace_route_mtu(sock: &OwnedFd, route: &KernelRoute, max_mtu: u32) -> Result<(), CniError> {
@@ -1023,6 +1121,101 @@ mod tests {
         assert_eq!((route.protocol, route.scope), (82, RT_SCOPE_NOWHERE));
         assert_eq!(route.gateway, None);
         assert!(encode_ipv4_owned_route(dst, 33, None, 82, 9).is_err());
+    }
+
+    #[test]
+    fn planned_route_mtu_never_raises_above_oif_or_explicit_lower() {
+        // Unset route MTU on a narrower egress device (e.g. ptp mtu 1230 over rk.vxlan
+        // while tailscale0 is 1280) must be left untouched so kernel inherits 1230.
+        assert_eq!(planned_route_mtu(None, Some(1230), 1280), None);
+        assert_eq!(planned_route_mtu(None, Some(1280), 1280), None);
+        assert_eq!(planned_route_mtu(Some(0), Some(1230), 1280), None);
+
+        // Unset route MTU on a wider egress device (ADR-023: 1500-MTU veth) clamps to max_mtu.
+        assert_eq!(planned_route_mtu(None, Some(1500), 1280), Some(1280));
+        assert_eq!(planned_route_mtu(Some(0), Some(1500), 1280), Some(1280));
+
+        // Explicit lower route MTU is always preserved.
+        assert_eq!(planned_route_mtu(Some(1200), Some(1230), 1280), None);
+        assert_eq!(planned_route_mtu(Some(1200), Some(1500), 1280), None);
+        assert_eq!(planned_route_mtu(Some(1230), Some(1230), 1280), None);
+        assert_eq!(planned_route_mtu(Some(1280), Some(1500), 1280), None);
+
+        // Explicit route MTU above min(max_mtu, oif_mtu) clamps down to min(max_mtu, oif_mtu).
+        assert_eq!(planned_route_mtu(Some(1280), Some(1230), 1280), Some(1230));
+        assert_eq!(planned_route_mtu(Some(1400), Some(1230), 1280), Some(1230));
+        assert_eq!(planned_route_mtu(Some(1400), Some(1500), 1280), Some(1280));
+
+        // Missing/zero oif_mtu preserves prior fallback; zero max_mtu is a no-op.
+        assert_eq!(planned_route_mtu(None, None, 1280), Some(1280));
+        assert_eq!(planned_route_mtu(None, Some(0), 1280), Some(1280));
+        assert_eq!(planned_route_mtu(Some(1200), None, 1280), None);
+        assert_eq!(planned_route_mtu(Some(1400), None, 1280), Some(1280));
+        assert_eq!(planned_route_mtu(None, Some(1500), 0), None);
+        assert_eq!(planned_route_mtu(Some(1400), Some(1500), 0), None);
+    }
+
+    #[test]
+    fn encode_route_replace_preserves_sibling_metrics_and_prefsrc() {
+        const RTAX_ADVMSS: u16 = 8;
+        const RTAX_INITCWND: u16 = 11;
+
+        let mut body = Vec::new();
+        // struct rtmsg: AF_INET, /24, src_len=0, tos=0, main(254), static(4), universe(0), unicast(1), flags=0
+        body.extend_from_slice(&[
+            AF_INET,
+            24,
+            0,
+            0,
+            RT_TABLE_MAIN,
+            4,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+        ]);
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        push_nla(&mut body, RTA_DST, &[10, 42, 1, 0]).unwrap();
+        push_nla(&mut body, RTA_GATEWAY, &[10, 42, 1, 1]).unwrap();
+        push_nla(&mut body, RTA_PREFSRC, &[10, 42, 1, 2]).unwrap();
+        push_nla(&mut body, RTA_OIF, &2u32.to_ne_bytes()).unwrap();
+        let mut metrics = Vec::new();
+        push_nla(&mut metrics, RTAX_MTU, &1280u32.to_ne_bytes()).unwrap();
+        push_nla(&mut metrics, RTAX_ADVMSS, &1100u32.to_ne_bytes()).unwrap();
+        push_nla(&mut metrics, RTAX_INITCWND, &10u32.to_ne_bytes()).unwrap();
+        push_nla(&mut body, RTA_METRICS | NLA_F_NESTED, &metrics).unwrap();
+        push_nla(&mut body, RTA_CACHEINFO, &[0u8; 32]).unwrap();
+
+        let route = parse_rtmsg(&body).expect("parse route");
+        assert_eq!(route.mtu, Some(1280));
+        assert_eq!(route.oif, Some(2));
+        assert_eq!(route.prefsrc, Some(IpAddr::V4(Ipv4Addr::new(10, 42, 1, 2))));
+
+        let encoded = encode_route_replace(&route, 1230, 42).expect("encode replace");
+        let msg = nl_messages(&encoded).next().unwrap().unwrap();
+        let reparsed = parse_rtmsg(msg.payload).expect("reparse");
+        assert_eq!(reparsed.mtu, Some(1230));
+        assert_eq!(reparsed.prefsrc, route.prefsrc);
+        assert_eq!(reparsed.gateway, route.gateway);
+        assert_eq!(reparsed.oif, route.oif);
+
+        let mut seen_metrics = Vec::new();
+        let mut saw_cacheinfo = false;
+        for (kind, payload) in nla_iter(&reparsed.raw_attrs) {
+            match kind & NLA_TYPE_MASK {
+                RTA_METRICS => {
+                    for (mk, mp) in nla_iter(payload) {
+                        let val = u32::from_ne_bytes(*mp.first_chunk::<4>().unwrap());
+                        seen_metrics.push((mk & NLA_TYPE_MASK, val));
+                    }
+                }
+                RTA_CACHEINFO => saw_cacheinfo = true,
+                _ => {}
+            }
+        }
+        assert!(!saw_cacheinfo);
+        assert_eq!(
+            seen_metrics,
+            vec![(RTAX_MTU, 1230), (RTAX_ADVMSS, 1100), (RTAX_INITCWND, 10)]
+        );
     }
 
     #[test]
