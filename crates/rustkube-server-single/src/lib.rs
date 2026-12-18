@@ -85,6 +85,7 @@ mod read_barrier;
 // `crate::managed_rt::…` paths stay valid.
 #[cfg(unix)]
 pub use rustkube_server_managed_rt as managed_rt;
+mod metrics_proto;
 mod mvcc_compactor;
 pub mod mvcc_stats;
 #[cfg(target_os = "linux")]

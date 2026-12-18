@@ -120,12 +120,15 @@ pub(crate) fn metrics_rest_response(
             ..RestResponse::default()
         };
     }
-    let format = if accept.contains("application/openmetrics-text") {
+    let want_proto = crate::metrics_proto::negotiate_proto(accept);
+    let format = if !want_proto && accept.contains("application/openmetrics-text") {
         Format::OpenMetrics100
     } else {
         Format::PrometheusText004
     };
-    let content_type = if format == Format::OpenMetrics100 {
+    let content_type = if want_proto {
+        crate::metrics_proto::PROMETHEUS_PROTO_CONTENT_TYPE
+    } else if format == Format::OpenMetrics100 {
         rk_metrics::OPENMETRICS_CONTENT_TYPE
     } else {
         PROMETHEUS_CONTENT_TYPE
@@ -133,7 +136,12 @@ pub(crate) fn metrics_rest_response(
     let body = if verb == "head" && raw_method != "HEAD" {
         Vec::new()
     } else {
-        encode_with_apf_and_storage(format, &snapshot(), apf, storage_controller)
+        let rendered = encode_with_apf_and_storage(format, &snapshot(), apf, storage_controller);
+        if want_proto {
+            crate::metrics_proto::prometheus_text_to_proto(&rendered)
+        } else {
+            rendered
+        }
     };
     RestResponse {
         code: 200,
@@ -746,5 +754,63 @@ mod tests {
             }),
             "OpenMetrics scrape missing sample"
         );
+    }
+
+    #[test]
+    fn metrics_rest_response_serves_delimited_protobuf_on_accept() {
+        rk_metrics::global().apiserver().record_request(
+            rk_metrics::ApiRequestLabels {
+                verb: rk_metrics::ApiVerb::Get,
+                dry_run: "",
+                group: "",
+                version: "v1",
+                resource: "pods",
+                subresource: "",
+                scope: rk_metrics::RequestScope::Namespace,
+                component: rk_metrics::DEFAULT_APISERVER_COMPONENT,
+            },
+            rk_metrics::HttpCode::Ok,
+            std::time::Duration::from_millis(12),
+        );
+        let snap = rk_mvcc_cacher::MvccCacher::new().snapshot();
+        let resp = metrics_rest_response(
+            || Arc::clone(&snap),
+            None,
+            None,
+            "GET",
+            "get",
+            "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited",
+        );
+        assert_eq!(resp.code, 200);
+        assert_eq!(
+            resp.content_type,
+            crate::metrics_proto::PROMETHEUS_PROTO_CONTENT_TYPE
+        );
+        assert!(!resp.body.is_empty());
+        let mut pos = 0;
+        let mut found_duration = false;
+        while pos < resp.body.len() {
+            let mut len = 0_usize;
+            let mut shift = 0_u32;
+            loop {
+                let b = *resp.body.get(pos).expect("frame varint byte");
+                pos += 1;
+                len |= usize::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let frame = resp.body.get(pos..pos + len).expect("frame payload");
+            pos += len;
+            if frame
+                .windows(b"apiserver_request_duration_seconds".len())
+                .any(|w| w == b"apiserver_request_duration_seconds")
+            {
+                found_duration = true;
+            }
+        }
+        assert_eq!(pos, resp.body.len());
+        assert!(found_duration, "missing apiserver_request_duration_seconds");
     }
 }
