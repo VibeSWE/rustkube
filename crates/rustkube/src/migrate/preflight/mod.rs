@@ -26,6 +26,7 @@
 
 mod backup;
 mod cni;
+mod k3s_runtime;
 mod kernel_mounts;
 mod registry;
 mod storage;
@@ -95,7 +96,8 @@ usage: rustkube migrate preflight [SOURCE] [flags]
       --kms-key-id ID             KMS key ID (with --kms-key-file)
       --no-local-csi              target disables built-in local.csi.rustkube.io
       --disable-agent             target is control-plane-only (no kubelet/CSI)
-      --check-local-host          opt in to running server diagnose::preflight on
+      --check-local-host          opt in to running server diagnose::preflight and
+                                  read-only K3s runtime/mount visibility checks on
                                   this host (and defaulting CNI dirs if omitted)
 
   CNI:
@@ -508,6 +510,7 @@ pub fn evaluate(opts: &Options) -> Report {
     checks.push(evaluate_target_data_dir(opts));
     checks.push(evaluate_target_csi_state(opts));
     checks.push(evaluate_target_host_preflight(opts));
+    checks.push(k3s_runtime::evaluate(opts.check_local_host));
 
     checks.extend(cni::evaluate(&cni::CniInput {
         conf_dir: opts.cni_conf_dir.as_deref(),

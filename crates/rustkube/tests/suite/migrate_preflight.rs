@@ -284,6 +284,11 @@ fn clean_cutover_deterministic_and_strictly_read_only() {
         find_check(&v, "target.host_preflight")["status"],
         "unverified"
     );
+    let k3s_rt = find_check(&v, "target.k3s_runtime");
+    assert_eq!(k3s_rt["status"], "unverified");
+    assert_eq!(k3s_rt["details"]["checked"], false);
+    assert_eq!(k3s_rt["details"]["fencing_verified"], false);
+    assert_eq!(k3s_rt["details"]["visibility_only"], true);
     assert!(!v["offline_limits"].as_array().unwrap().is_empty());
 
     // Text output is also deterministic and contains no prerequisite file canaries.
@@ -317,6 +322,7 @@ fn missing_inputs_usage_errors_redaction_and_real_binary_exit_codes() {
         "snapshot.source",
         "snapshot.plan",
         "target.data_dir",
+        "target.k3s_runtime",
         "cni.config",
         "cni.plugins",
         "pv.adoption_guard",
