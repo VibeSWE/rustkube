@@ -97,6 +97,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 pub mod composefs;
+mod home_env;
 #[cfg(test)]
 mod legacy_log_symlink_tests;
 #[cfg(test)]
@@ -3730,6 +3731,7 @@ impl Inner {
         // F-300: one node fd per device, after the mount source fds.
         let device_fds = open_device_nodes(devices)?;
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
+        home_env::apply_default_home(&mut spec);
         let borrowed: Vec<BorrowedFd<'_>> = mount_fds
             .iter()
             .chain(&device_fds)
