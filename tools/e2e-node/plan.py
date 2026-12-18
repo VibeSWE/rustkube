@@ -19,7 +19,12 @@ Phase 1 runs a kubelet that the suite does not manage. Excluded, with the reason
   needs podresources             dials the kubelet podresources socket (not implemented)
   not registered on this host    the other host variant of a spec (AppArmor on / off): with
                                  --verify-e2e the host's own dry-run decides which specs exist
-Tiers: default (no [Slow]), slow (the [Slow] specs passing the filters above), all.
+Tiers:
+  default  phase 1 non-[Slow] specs (parallel, no kubelet restart/reconfig/CRI/podresources)
+  slow     phase 1 [Slow] specs
+  all      default + slow
+  serial   pure [Serial] specs (no kubelet restart/reconfig/CRI/podresources, no [Feature:*],
+           no [Disruptive]/[Flaky]/[Alpha]); must run with --procs 1
 
 Ginkgo matches --focus against "<suite description> <spec text>", so a spec is selected exactly by
 `(?:^|\\s)<escaped name>$`. `--verify-e2e <e2e_node.test>` dry-runs every shard and fails unless ginkgo
@@ -45,8 +50,9 @@ ext = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ext)
 
 EXCLUDE_TAGS = ("Serial", "Disruptive", "Flaky", "Alpha")
+SERIAL_EXCLUDE_TAGS = ("Disruptive", "Flaky", "Alpha")
 PHASE2_NEEDS = ("kubelet-config", "kubelet-restart", "cri", "podresources")
-TIERS = ext.TIERS
+TIERS = (*ext.TIERS, "serial")
 _RAN = re.compile(r"Ran (\d+) of (\d+) Specs")
 
 
@@ -76,13 +82,14 @@ def norm(name):
     return re.sub(" +", " ", name)
 
 
-def exclusion_reason(name, needs=(), registered=None):
-    """Why a spec is outside phase 1, or None if it is selectable. `registered` (normalised names
-    the host's dry-run registers, see host_registered) drops the other host variant of a spec."""
+def exclusion_reason(name, needs=(), registered=None, *, include_serial=False):
+    """Why a spec is outside the selected tier, or None if it is selectable. `registered`
+    (normalised names the host's dry-run registers, see host_registered) drops the other host
+    variant of a spec."""
     if registered is not None and norm(name) not in registered:
         return NOT_REGISTERED
     tg = ext.tags(name)
-    for t in EXCLUDE_TAGS:
+    for t in (SERIAL_EXCLUDE_TAGS if include_serial else EXCLUDE_TAGS):
         if t in tg:
             return t
     for t in tg:
@@ -95,10 +102,16 @@ def exclusion_reason(name, needs=(), registered=None):
 
 
 def classify(name, needs=(), registered=None):
-    """'default', 'slow' or None (excluded)."""
+    """'default', 'slow' or None (excluded from phase 1)."""
     if exclusion_reason(name, needs, registered) is not None:
         return None
     return "slow" if "Slow" in ext.tags(name) else "default"
+
+
+def is_pure_serial(name, needs=(), registered=None):
+    """True when `name` is a [Serial] spec that needs no kubelet restart/reconfig/CRI/podresources."""
+    return ("Serial" in ext.tags(name)
+            and exclusion_reason(name, needs, registered, include_serial=True) is None)
 
 
 def focus_regex(names):
@@ -113,9 +126,13 @@ def build_plan(rows, tier, shards, limit=0, registered=None):
         raise ValueError(f"tier must be one of {TIERS}")
     if shards < 1 or shards > 10:
         raise ValueError("shards must be 1..10")
-    tiers = {n: classify(n, needs, registered) for n, needs in rows}
-    picked = ext.thin(sorted(n for n, t in tiers.items() if t is not None and (tier == "all" or t == tier)),
-                      limit)
+    if tier == "serial":
+        picked = ext.thin(sorted(n for n, needs in rows if is_pure_serial(n, needs, registered)),
+                          limit)
+    else:
+        tiers = {n: classify(n, needs, registered) for n, needs in rows}
+        picked = ext.thin(sorted(n for n, t in tiers.items() if t is not None and (tier == "all" or t == tier)),
+                          limit)
     # Round-robin over the sorted names: one Describe's specs spread over every shard.
     parts = [sorted(picked[i::shards]) for i in range(shards)]
     plan = {"schema_version": 1, "suite": "e2e_node", "tier": tier, "limit": limit,
@@ -128,10 +145,10 @@ def build_plan(rows, tier, shards, limit=0, registered=None):
     return plan
 
 
-def excluded_summary(rows, registered=None):
+def excluded_summary(rows, registered=None, *, include_serial=False):
     counts = {}
     for n, needs in rows:
-        r = exclusion_reason(n, needs, registered)
+        r = exclusion_reason(n, needs, registered, include_serial=include_serial)
         if r is not None:
             counts[r] = counts.get(r, 0) + 1
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
@@ -214,7 +231,7 @@ def main(argv=None):
         plan = build_plan(rows, a.tier, a.shards, a.limit, registered)
     except ValueError as e:
         raise SystemExit(str(e))
-    plan["excluded"] = excluded_summary(rows, registered)
+    plan["excluded"] = excluded_summary(rows, registered, include_serial=(a.tier == "serial"))
     ext.write(plan, a.out)
     print(f"tier={a.tier} selected={plan['selected']} of {len(rows)} specs in {len(plan['shards'])} shards: "
           + ", ".join(f"{s['id']}={s['count']}" for s in plan["shards"]))

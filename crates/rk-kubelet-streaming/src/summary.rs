@@ -41,7 +41,6 @@
 //! the encoded body is capped at [`MAX_SUMMARY_BYTES`]. A reading that cannot
 //! be taken is omitted, never guessed.
 
-use core::fmt::Write;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
@@ -54,6 +53,15 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
 use crate::route::{Query, is_dns1123_label};
 use crate::stats::{ResourceSnapshot, parse_kv_u64};
+
+mod encode;
+mod psi;
+
+#[cfg(test)]
+use encode::{Capped, encode_pod};
+pub use encode::{encode_summary, encode_summary_within, write_rfc3339};
+pub use psi::{IoStats, PsiData, PsiStats, parse_psi_stats};
+use psi::{read_psi_file, read_root_psi};
 
 /// Shortest interval between two CPU readings used for `usageNanoCores`.
 pub const MIN_RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -75,7 +83,7 @@ const USER_HZ: u64 = 100;
 // -----------------------------------------------------------------------------
 
 /// Upstream `Summary`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Summary {
     /// `node`.
     pub node: NodeStats,
@@ -84,7 +92,7 @@ pub struct Summary {
 }
 
 /// Upstream `NodeStats`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeStats {
     /// `nodeName`.
     pub node_name: String,
@@ -94,6 +102,8 @@ pub struct NodeStats {
     pub cpu: Option<CpuStats>,
     /// `memory`.
     pub memory: Option<MemoryStats>,
+    /// `io` (I/O PSI stats; `KubeletPSI`).
+    pub io: Option<IoStats>,
     /// `network`.
     pub network: Option<NetworkStats>,
     /// `fs` (the kubelet root directory's filesystem).
@@ -134,7 +144,7 @@ pub struct PodReference {
 }
 
 /// Upstream `PodStats`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PodStats {
     /// `podRef`.
     pub pod_ref: PodReference,
@@ -146,6 +156,8 @@ pub struct PodStats {
     pub cpu: Option<CpuStats>,
     /// `memory`.
     pub memory: Option<MemoryStats>,
+    /// `io` (I/O PSI stats; `KubeletPSI`).
+    pub io: Option<IoStats>,
     /// `network`.
     pub network: Option<NetworkStats>,
     /// `volume` (omitted when empty).
@@ -157,7 +169,7 @@ pub struct PodStats {
 }
 
 /// Upstream `ContainerStats`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ContainerStats {
     /// `name`.
     pub name: String,
@@ -167,6 +179,8 @@ pub struct ContainerStats {
     pub cpu: Option<CpuStats>,
     /// `memory`.
     pub memory: Option<MemoryStats>,
+    /// `io` (I/O PSI stats; `KubeletPSI`).
+    pub io: Option<IoStats>,
     /// `rootfs`.
     pub rootfs: Option<FsStats>,
     /// `logs`.
@@ -174,7 +188,7 @@ pub struct ContainerStats {
 }
 
 /// Upstream `CPUStats`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CpuStats {
     /// `time`.
     pub time: i64,
@@ -182,10 +196,12 @@ pub struct CpuStats {
     pub usage_nano_cores: Option<u64>,
     /// `usageCoreNanoSeconds`.
     pub usage_core_nano_seconds: Option<u64>,
+    /// `psi` (`KubeletPSI`).
+    pub psi: Option<PsiStats>,
 }
 
 /// Upstream `MemoryStats`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MemoryStats {
     /// `time`.
     pub time: i64,
@@ -201,6 +217,8 @@ pub struct MemoryStats {
     pub page_faults: Option<u64>,
     /// `majorPageFaults`.
     pub major_page_faults: Option<u64>,
+    /// `psi` (`KubeletPSI`).
+    pub psi: Option<PsiStats>,
 }
 
 /// Upstream `InterfaceStats`.
@@ -474,6 +492,7 @@ impl Summary {
                 time: now,
                 usage_nano_cores: None,
                 usage_core_nano_seconds: Some(ns),
+                psi: None,
             })
         };
         let mem = |ws: Option<u64>| {
@@ -531,360 +550,6 @@ impl Summary {
 }
 
 // -----------------------------------------------------------------------------
-// JSON encoding
-// -----------------------------------------------------------------------------
-
-/// `secs` (Unix) as RFC 3339 UTC seconds, `2006-01-02T15:04:05Z` (how
-/// `metav1.Time` marshals).
-pub fn write_rfc3339(out: &mut impl Write, secs: i64) {
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    // Howard Hinnant's `civil_from_days`.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let _w = write!(
-        out,
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        sod / 3_600,
-        sod % 3_600 / 60,
-        sod % 60
-    );
-}
-
-/// The encoder's output buffer with a hard byte ceiling enforced on EVERY
-/// append: an append that would take the buffer past `max` is dropped and
-/// the overflow remembered, so the buffer never grows past `max` (however
-/// large a single pod or string is) and the encoder stops at the next check.
-struct Capped {
-    buf: String,
-    max: usize,
-    over: bool,
-}
-
-impl Capped {
-    fn push_str(&mut self, s: &str) {
-        if self.over || self.buf.len().saturating_add(s.len()) > self.max {
-            self.over = true;
-            return;
-        }
-        self.buf.push_str(s);
-    }
-
-    fn push(&mut self, c: char) {
-        let mut tmp = [0u8; 4];
-        self.push_str(c.encode_utf8(&mut tmp));
-    }
-}
-
-impl Write for Capped {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.push_str(s);
-        if self.over {
-            Err(core::fmt::Error)
-        } else {
-            Ok(())
-        }
-    }
-}
-
-fn write_json_str(out: &mut Capped, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        if out.over {
-            return;
-        }
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // Go's encoding/json escapes these for HTML safety; so do we.
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            c if u32::from(c) < 0x20 => {
-                let _w = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// A JSON object being written: keys in call order, commas managed.
-struct Obj<'a> {
-    out: &'a mut Capped,
-    first: bool,
-}
-
-impl<'a> Obj<'a> {
-    fn open(out: &'a mut Capped) -> Self {
-        out.push('{');
-        Self { out, first: true }
-    }
-
-    fn key(&mut self, k: &str) -> &mut Capped {
-        if !self.first {
-            self.out.push(',');
-        }
-        self.first = false;
-        self.out.push('"');
-        self.out.push_str(k);
-        self.out.push_str("\":");
-        &mut *self.out
-    }
-
-    fn string(&mut self, k: &str, v: &str) {
-        write_json_str(self.key(k), v);
-    }
-
-    fn time(&mut self, k: &str, v: Option<i64>) {
-        let out = self.key(k);
-        match v {
-            Some(s) => {
-                out.push('"');
-                write_rfc3339(out, s);
-                out.push('"');
-            }
-            None => out.push_str("null"),
-        }
-    }
-
-    fn u64(&mut self, k: &str, v: Option<u64>) {
-        if let Some(v) = v {
-            let _w = write!(self.key(k), "{v}");
-        }
-    }
-
-    fn close(self) {
-        self.out.push('}');
-    }
-}
-
-fn encode_cpu(o: &mut Obj<'_>, k: &str, cpu: Option<&CpuStats>) {
-    let Some(c) = cpu else { return };
-    let mut j = Obj::open(o.key(k));
-    j.time("time", Some(c.time));
-    j.u64("usageNanoCores", c.usage_nano_cores);
-    j.u64("usageCoreNanoSeconds", c.usage_core_nano_seconds);
-    j.close();
-}
-
-fn encode_memory(o: &mut Obj<'_>, k: &str, mem: Option<&MemoryStats>) {
-    let Some(m) = mem else { return };
-    let mut j = Obj::open(o.key(k));
-    j.time("time", Some(m.time));
-    j.u64("availableBytes", m.available_bytes);
-    j.u64("usageBytes", m.usage_bytes);
-    j.u64("workingSetBytes", m.working_set_bytes);
-    j.u64("rssBytes", m.rss_bytes);
-    j.u64("pageFaults", m.page_faults);
-    j.u64("majorPageFaults", m.major_page_faults);
-    j.close();
-}
-
-fn encode_fs_fields(j: &mut Obj<'_>, f: &FsStats) {
-    j.time("time", Some(f.time));
-    j.u64("availableBytes", f.available_bytes);
-    j.u64("capacityBytes", f.capacity_bytes);
-    j.u64("usedBytes", f.used_bytes);
-    j.u64("inodesFree", f.inodes_free);
-    j.u64("inodes", f.inodes);
-    j.u64("inodesUsed", f.inodes_used);
-}
-
-fn encode_fs(o: &mut Obj<'_>, k: &str, fs: Option<&FsStats>) {
-    let Some(f) = fs else { return };
-    let mut j = Obj::open(o.key(k));
-    encode_fs_fields(&mut j, f);
-    j.close();
-}
-
-fn encode_iface_fields(j: &mut Obj<'_>, i: &InterfaceStats) {
-    j.string("name", &i.name);
-    j.u64("rxBytes", i.rx_bytes);
-    j.u64("rxErrors", i.rx_errors);
-    j.u64("txBytes", i.tx_bytes);
-    j.u64("txErrors", i.tx_errors);
-}
-
-fn encode_network(o: &mut Obj<'_>, net: Option<&NetworkStats>) {
-    let Some(n) = net else { return };
-    let mut j = Obj::open(o.key("network"));
-    j.time("time", Some(n.time));
-    encode_iface_fields(&mut j, &n.default);
-    if !n.interfaces.is_empty() {
-        let out = j.key("interfaces");
-        out.push('[');
-        for (i, iface) in n.interfaces.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let mut e = Obj::open(out);
-            encode_iface_fields(&mut e, iface);
-            e.close();
-        }
-        out.push(']');
-    }
-    j.close();
-}
-
-fn encode_container(out: &mut Capped, c: &ContainerStats, opts: SummaryOptions) {
-    let mut j = Obj::open(out);
-    j.string("name", &c.name);
-    j.time("startTime", c.start_time);
-    encode_cpu(&mut j, "cpu", c.cpu.as_ref());
-    encode_memory(&mut j, "memory", c.memory.as_ref());
-    if !opts.only_cpu_and_memory {
-        encode_fs(&mut j, "rootfs", c.rootfs.as_ref());
-        encode_fs(&mut j, "logs", c.logs.as_ref());
-    }
-    j.close();
-}
-
-fn encode_pod(out: &mut Capped, p: &PodStats, opts: SummaryOptions) {
-    let mut j = Obj::open(out);
-    {
-        let mut r = Obj::open(j.key("podRef"));
-        r.string("name", &p.pod_ref.name);
-        r.string("namespace", &p.pod_ref.namespace);
-        r.string("uid", &p.pod_ref.uid);
-        r.close();
-    }
-    j.time("startTime", p.start_time);
-    {
-        let out = j.key("containers");
-        out.push('[');
-        for (i, c) in p.containers.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            encode_container(out, c, opts);
-        }
-        out.push(']');
-    }
-    encode_cpu(&mut j, "cpu", p.cpu.as_ref());
-    encode_memory(&mut j, "memory", p.memory.as_ref());
-    if !opts.only_cpu_and_memory {
-        encode_network(&mut j, p.network.as_ref());
-        if !p.volume.is_empty() {
-            let out = j.key("volume");
-            out.push('[');
-            for (i, v) in p.volume.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let mut e = Obj::open(out);
-                encode_fs_fields(&mut e, &v.fs);
-                e.string("name", &v.name);
-                e.close();
-            }
-            out.push(']');
-        }
-        encode_fs(&mut j, "ephemeral-storage", p.ephemeral_storage.as_ref());
-        if let Some(n) = p.process_count {
-            let mut ps = Obj::open(j.key("process_stats"));
-            ps.u64("process_count", Some(n));
-            ps.close();
-        }
-    }
-    j.close();
-}
-
-fn encode_node(out: &mut Capped, n: &NodeStats, opts: SummaryOptions) {
-    let mut j = Obj::open(out);
-    j.string("nodeName", &n.node_name);
-    j.time("startTime", n.start_time);
-    encode_cpu(&mut j, "cpu", n.cpu.as_ref());
-    encode_memory(&mut j, "memory", n.memory.as_ref());
-    if !opts.only_cpu_and_memory {
-        encode_network(&mut j, n.network.as_ref());
-        encode_fs(&mut j, "fs", n.fs.as_ref());
-        if let Some(rt) = &n.runtime {
-            let mut r = Obj::open(j.key("runtime"));
-            encode_fs(&mut r, "imageFs", rt.image_fs.as_ref());
-            r.close();
-        }
-        if let Some(rl) = &n.rlimit {
-            let mut r = Obj::open(j.key("rlimit"));
-            r.time("time", Some(rl.time));
-            r.u64("maxpid", rl.max_pid);
-            r.u64("curproc", rl.cur_proc);
-            r.close();
-        }
-    }
-    j.close();
-}
-
-/// Encode `summary` as upstream `stats/v1alpha1` JSON into `out` (cleared
-/// first), at most [`MAX_SUMMARY_BYTES`].
-///
-/// # Errors
-/// [`SummaryError::TooLarge`] (`out` cleared) past the ceiling.
-pub fn encode_summary(
-    summary: &Summary,
-    opts: SummaryOptions,
-    out: &mut String,
-) -> Result<(), SummaryError> {
-    encode_summary_within(summary, opts, out, MAX_SUMMARY_BYTES)
-}
-
-/// [`encode_summary`] with an explicit byte ceiling, enforced on every
-/// append (escaped strings included): the buffer never grows past
-/// `max_bytes`, and encoding stops at the first pod that does not fit.
-///
-/// # Errors
-/// [`SummaryError::TooLarge`] (`out` cleared) past `max_bytes`.
-pub fn encode_summary_within(
-    summary: &Summary,
-    opts: SummaryOptions,
-    out: &mut String,
-    max_bytes: usize,
-) -> Result<(), SummaryError> {
-    out.clear();
-    let mut sink = Capped {
-        buf: core::mem::take(out),
-        max: max_bytes,
-        over: false,
-    };
-    encode_into(&mut sink, summary, opts);
-    if sink.over {
-        sink.buf.clear();
-        sink.buf.shrink_to(MAX_SMALL_FILE_BYTES);
-        *out = sink.buf;
-        return Err(SummaryError::TooLarge);
-    }
-    *out = sink.buf;
-    Ok(())
-}
-
-fn encode_into(sink: &mut Capped, summary: &Summary, opts: SummaryOptions) {
-    let mut j = Obj::open(sink);
-    encode_node(j.key("node"), &summary.node, opts);
-    let pods = j.key("pods");
-    pods.push('[');
-    for (i, p) in summary.pods.iter().enumerate() {
-        if pods.over {
-            return;
-        }
-        if i > 0 {
-            pods.push(',');
-        }
-        encode_pod(pods, p, opts);
-    }
-    pods.push(']');
-    j.close();
-}
-
-// -----------------------------------------------------------------------------
 // Host readers
 // -----------------------------------------------------------------------------
 
@@ -906,7 +571,7 @@ pub struct MemoryDetail {
 }
 
 impl MemoryDetail {
-    fn stats(&self, time: i64, capacity: Option<u64>) -> MemoryStats {
+    fn stats(&self, time: i64, capacity: Option<u64>, psi: Option<PsiStats>) -> MemoryStats {
         MemoryStats {
             time,
             available_bytes: self
@@ -918,6 +583,7 @@ impl MemoryDetail {
             rss_bytes: self.rss,
             page_faults: self.page_faults,
             major_page_faults: self.major_page_faults,
+            psi,
         }
     }
 }
@@ -1578,11 +1244,14 @@ fn nano_cores(prev: Option<RatePoint>, cum_ns: u64, now: Instant) -> (RatePoint,
     }
 }
 
-/// Raw (pre-rate) CPU + memory reading of one node / pod / container.
+/// Raw (pre-rate) CPU, memory and PSI reading of one node / pod / container.
 #[derive(Debug, Clone, Copy, Default)]
 struct Raw {
     cpu_ns: Option<u64>,
     mem: Option<MemoryDetail>,
+    cpu_psi: Option<PsiStats>,
+    mem_psi: Option<PsiStats>,
+    io_psi: Option<PsiStats>,
 }
 
 impl Raw {
@@ -1674,17 +1343,22 @@ impl SummaryCollector {
         self.paths.cgroup_root.join(rel)
     }
 
-    fn read_cgroup(&self, rel: &Path) -> Raw {
+    fn read_cgroup(&self, rel: &Path, read_io: bool) -> Raw {
         let dir = self.abs(rel);
         Raw {
             cpu_ns: read_cpu_ns(&dir),
             mem: read_cgroup_memory_detail(&dir).ok(),
+            cpu_psi: read_psi_file(&dir.join("cpu.pressure")),
+            mem_psi: read_psi_file(&dir.join("memory.pressure")),
+            io_psi: read_io
+                .then(|| read_psi_file(&dir.join("io.pressure")))
+                .flatten(),
         }
     }
 
-    fn container_raw(&self, usage: &ContainerUsage) -> Raw {
+    fn container_raw(&self, usage: &ContainerUsage, read_io: bool) -> Raw {
         match usage {
-            ContainerUsage::Cgroup(rel) => self.read_cgroup(rel),
+            ContainerUsage::Cgroup(rel) => self.read_cgroup(rel, read_io),
             ContainerUsage::Synthetic {
                 cpu_ns,
                 memory_bytes,
@@ -1695,6 +1369,7 @@ impl SummaryCollector {
                     working_set: *memory_bytes,
                     ..MemoryDetail::default()
                 }),
+                ..Raw::default()
             },
             ContainerUsage::Unknown => Raw::default(),
         }
@@ -1759,6 +1434,7 @@ impl SummaryCollector {
         let opts = ctx.opts();
         let roots = self.open_roots(opts, now);
 
+        let read_io = !opts.only_cpu_and_memory;
         // 1. Raw readings, without holding the rate lock (file I/O).
         let node_raw = Raw {
             cpu_ns: read_cpu_ns(&self.paths.cgroup_root).or_else(|| {
@@ -1768,6 +1444,11 @@ impl SummaryCollector {
                     .and_then(proc_stat_busy_ns)
             }),
             mem: read_root_memory_detail(&self.paths.cgroup_root, roots.proc()),
+            cpu_psi: read_root_psi(&self.paths.cgroup_root, roots.proc(), "cpu"),
+            mem_psi: read_root_psi(&self.paths.cgroup_root, roots.proc(), "memory"),
+            io_psi: read_io
+                .then(|| read_root_psi(&self.paths.cgroup_root, roots.proc(), "io"))
+                .flatten(),
         };
         let mut pod_raws: Vec<(Raw, Vec<Raw>)> = Vec::with_capacity(pods.len());
         for p in pods {
@@ -1775,10 +1456,10 @@ impl SummaryCollector {
             let mut ctrs: Vec<Raw> = Vec::with_capacity(p.containers.len());
             for c in &p.containers {
                 ctx.check()?;
-                ctrs.push(self.container_raw(&c.usage));
+                ctrs.push(self.container_raw(&c.usage, read_io));
             }
             let mut pod = match &p.cgroup_rel_path {
-                Some(rel) => self.read_cgroup(rel),
+                Some(rel) => self.read_cgroup(rel, read_io),
                 None => Raw::default(),
             };
             if pod.cpu_ns.is_none() || pod.mem.is_none() {
@@ -1828,6 +1509,7 @@ impl SummaryCollector {
                 time: now,
                 usage_nano_cores: rate,
                 usage_core_nano_seconds: Some(ns),
+                psi: raw.cpu_psi,
             })
         };
 
@@ -1844,7 +1526,13 @@ impl SummaryCollector {
                 .as_deref()
                 .and_then(proc_stat_btime),
             cpu: cpu(rates.first().copied().flatten(), &node_raw),
-            memory: node_raw.mem.map(|m| m.stats(now, capacity)),
+            memory: node_raw
+                .mem
+                .map(|m| m.stats(now, capacity, node_raw.mem_psi)),
+            io: node_raw.io_psi.map(|psi| IoStats {
+                time: now,
+                psi: Some(psi),
+            }),
             ..NodeStats::default()
         };
         if !opts.only_cpu_and_memory {
@@ -2045,6 +1733,13 @@ impl SummaryCollector {
                 time: now,
                 usage_nano_cores: rate,
                 usage_core_nano_seconds: Some(ns),
+                psi: raw.cpu_psi,
+            })
+        };
+        let io = |raw: &Raw| {
+            full.then_some(raw.io_psi).flatten().map(|psi| IoStats {
+                time: now,
+                psi: Some(psi),
             })
         };
         let mut eph = Ephemeral {
@@ -2075,7 +1770,8 @@ impl SummaryCollector {
                 name: c.name.clone(),
                 start_time: c.start_time,
                 cpu: cpu(ctr_rate, raw),
-                memory: raw.mem.map(|m| m.stats(now, None)),
+                memory: raw.mem.map(|m| m.stats(now, None, raw.mem_psi)),
+                io: io(raw),
                 // The writable layer's own usage is not metered: capacity /
                 // availability / inodes of the image filesystem only.
                 rootfs: roots.image_fs.map(|f| FsStats {
@@ -2102,7 +1798,8 @@ impl SummaryCollector {
             start_time: p.start_time,
             containers,
             cpu: cpu(pod_rate, pod),
-            memory: pod.mem.map(|m| m.stats(now, None)),
+            memory: pod.mem.map(|m| m.stats(now, None, pod.mem_psi)),
+            io: io(pod),
             network,
             volume,
             ephemeral_storage: roots.node_fs.map(|f| FsStats {
@@ -3177,5 +2874,136 @@ mod tests {
         let c = p.containers.first().unwrap();
         assert_eq!(c.start_time, Some(1_700_000_000));
         assert!(c.cpu.is_none());
+    }
+
+    fn psi_fixture() -> Fixture {
+        let f = fixture();
+        let cpu_p = "some avg10=1.25 avg60=0.50 avg300=0.10 total=42000\n\
+                     full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        let mem_p = "some avg10=0.40 avg60=0.20 avg300=0.05 total=9001\n\
+                     full avg10=0.30 avg60=0.15 avg300=0.02 total=7002\n";
+        let io_p = "some avg10=2.50 avg60=1.00 avg300=0.25 total=55555\n\
+                    full avg10=1.75 avg60=0.75 avg300=0.12 total=44444\n";
+        // Node falls back to `/proc/pressure/*` when cgroup root lacks `*.pressure`.
+        write(&f.paths.proc_root.join("pressure"), "cpu", cpu_p);
+        write(&f.paths.proc_root.join("pressure"), "memory", mem_p);
+        write(&f.paths.proc_root.join("pressure"), "io", io_p);
+        // Pod and container `a` read cgroup v2 `*.pressure`.
+        let pod_dir = f.paths.cgroup_root.join("rk/pod-u1");
+        write(&pod_dir, "cpu.pressure", cpu_p);
+        write(&pod_dir, "memory.pressure", mem_p);
+        write(&pod_dir, "io.pressure", io_p);
+        let ctr_a = pod_dir.join("ctr-a");
+        write(&ctr_a, "cpu.pressure", cpu_p);
+        write(&ctr_a, "memory.pressure", mem_p);
+        write(&ctr_a, "io.pressure", io_p);
+        f
+    }
+
+    #[test]
+    fn collect_and_encode_psi_across_node_pod_and_container() {
+        let f = psi_fixture();
+        let col = SummaryCollector::new(f.paths.clone());
+        let summary = col
+            .collect_at("node-psi", &f.pods, &ctx(), 1_700_000_200, Instant::now())
+            .unwrap();
+
+        assert_eq!(
+            summary.node.cpu.unwrap().psi.unwrap().some,
+            PsiData {
+                total: 42_000,
+                avg10: 1.25,
+                avg60: 0.5,
+                avg300: 0.1,
+            }
+        );
+        assert_eq!(summary.node.memory.unwrap().psi.unwrap().full.total, 7_002);
+        let node_io = summary.node.io.unwrap();
+        assert_eq!(node_io.time, 1_700_000_200);
+        assert_eq!(node_io.psi.unwrap().some.avg10, 2.5);
+        assert_eq!(node_io.psi.unwrap().full.total, 44_444);
+
+        let pod = summary.pods.first().unwrap();
+        assert_eq!(pod.cpu.unwrap().psi.unwrap().some.avg10, 1.25);
+        assert_eq!(pod.memory.unwrap().psi.unwrap().full.total, 7_002);
+        assert_eq!(pod.io.unwrap().psi.unwrap().some.total, 55_555);
+
+        let a = pod.containers.iter().find(|c| c.name == "a").unwrap();
+        let b = pod.containers.iter().find(|c| c.name == "b").unwrap();
+        assert_eq!(a.cpu.unwrap().psi.unwrap().some.total, 42_000);
+        assert_eq!(a.memory.unwrap().psi.unwrap().full.total, 7_002);
+        assert_eq!(a.io.unwrap().psi.unwrap().full.avg10, 1.75);
+        assert!(b.cpu.unwrap().psi.is_none());
+        assert!(b.memory.unwrap().psi.is_none());
+        assert!(b.io.is_none());
+
+        let mut json_out = String::new();
+        encode_summary(&summary, SummaryOptions::default(), &mut json_out).unwrap();
+        assert!(
+            json_out.contains(
+                r#""psi":{"full":{"total":0,"avg10":0,"avg60":0,"avg300":0},"some":{"total":42000,"avg10":1.25,"avg60":0.5,"avg300":0.1}}"#
+            ),
+            "{json_out}"
+        );
+        assert!(
+            json_out.contains(
+                r#""io":{"time":"2023-11-14T22:16:40Z","psi":{"full":{"total":44444,"avg10":1.75,"avg60":0.75,"avg300":0.12},"some":{"total":55555,"avg10":2.5,"avg60":1,"avg300":0.25}}}"#
+            ),
+            "{json_out}"
+        );
+    }
+
+    #[test]
+    fn psi_respects_only_cpu_and_memory_and_skips_container_rollup() {
+        let mut f = psi_fixture();
+        let col = SummaryCollector::new(f.paths.clone());
+        let t0 = Instant::now();
+
+        let only_summary = col
+            .collect_at("node-psi", &f.pods, &ctx_with(ONLY), 1_700_000_200, t0)
+            .unwrap();
+        assert_eq!(
+            only_summary.node.cpu.unwrap().psi.unwrap().some.total,
+            42_000
+        );
+        assert_eq!(
+            only_summary
+                .pods
+                .first()
+                .unwrap()
+                .memory
+                .unwrap()
+                .psi
+                .unwrap()
+                .full
+                .total,
+            7_002
+        );
+        assert!(only_summary.node.io.is_none());
+        assert!(only_summary.pods.first().unwrap().io.is_none());
+        let mut json_out = String::new();
+        encode_summary(&only_summary, ONLY, &mut json_out).unwrap();
+        assert!(json_out.contains(r#""psi":{"full""#), "{json_out}");
+        assert!(!json_out.contains(r#""io":{"#), "{json_out}");
+
+        // When pod cgroup is unknown, container PSI is NOT summed to pod (upstream parity).
+        f.pods.first_mut().unwrap().cgroup_rel_path = None;
+        let s_no_cg = col
+            .collect_at("node-psi", &f.pods, &ctx(), 1_700_000_200, t0)
+            .unwrap();
+        let pod_no_cg = s_no_cg.pods.first().unwrap();
+        assert!(pod_no_cg.cpu.unwrap().psi.is_none());
+        assert!(pod_no_cg.memory.unwrap().psi.is_none());
+        assert!(pod_no_cg.io.is_none());
+        assert!(
+            pod_no_cg
+                .containers
+                .first()
+                .unwrap()
+                .cpu
+                .unwrap()
+                .psi
+                .is_some()
+        );
     }
 }
