@@ -94,7 +94,7 @@ configure_incremental_inner_loop() {
     # Ephemeral single-VM inner loops benefit more from Cargo incremental
     # compilation than a local-only sccache wrapper (which disables incremental).
     # Scope CARGO_INCREMENTAL=1 to plain Cargo steps so Forge keeps cold-target
-    # store lookups and v0.2.2 incremental session packs active.
+    # store lookups and v0.2.3 incremental session packs active.
     local cargo_cfg="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
     if [[ "${RUSTC_WRAPPER:-}" == *sccache* || "${CARGO_BUILD_RUSTC_WRAPPER:-}" == *sccache* ]] \
         || { [[ -r "$cargo_cfg" ]] && grep -Eq '^[^#]*rustc-wrapper[[:space:]]*=.*sccache' "$cargo_cfg" 2>/dev/null; }; then
@@ -119,7 +119,7 @@ if [[ "$tier1_tool" == "cargo" && "$tier1_part" == "all" ]]; then
 fi
 
 # Resolve the Forge driver: prefer `forge` on PATH (CI runners & hermetic tests),
-# otherwise fall back to `./dev` (which locates the pinned Forge v0.2.2 cache).
+# otherwise fall back to `./dev` (which locates the pinned Forge v0.2.3 cache).
 forge_cmd=()
 resolve_forge_cmd() {
     if (( ${#forge_cmd[@]} > 0 )); then

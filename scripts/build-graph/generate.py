@@ -149,7 +149,7 @@ if GRAPH_NAME == "kubectl":
             "graph_changes": "Adding, removing or re-pointing nodes or depends_on edges needs human approval: propose it as a wiki comment on the node's heading in its phase page.",
             "ids": "ids are stable and never renamed; crate ids equal Cargo package names in kubectl/.",
             "forge_first": [
-                "Use `kubectl/dev` (Forge v0.2.2) for all dev, clippy, xtask, verify-crate.sh, ci-tier1.sh, and local PGO (`kubectl/dev release`) runs.",
+                "Use `kubectl/dev` (Forge v0.2.3) for all dev, clippy, xtask, verify-crate.sh, ci-tier1.sh, and local PGO (`kubectl/dev release`) runs.",
                 "Reserve Cargo/LLVM strictly for official CI/CD release artifact pipelines (`KCTL_RELEASE_PIPELINE=1`), MSRV 1.87.0 checks, and explicit `KCTL_DEV_TOOL=cargo` controls.",
                 "Heavy builds and upstream Go kubectl e2e suites run on ephemeral gboat cloud sandboxes (`dogfood: cloud-sandbox`); delete sandboxes when done.",
             ],
@@ -395,7 +395,7 @@ Critical-path days are the longest chain of dependent work, assuming parallel tr
 
 1. **Zero `rustkube` crate dependencies:** `kubectl/` is its own Cargo workspace excluded from root `Cargo.toml`. `kctl-xtask dep-lint` fails if any crate imports `rk-*` or `rustkube*`.
 2. **Kustomize Day-1:** `kctl-kustomize` is built in Phase 1 directly over `kctl-dyndoc` + `kctl-yaml` + `kctl-patch` + `kctl-openapi`, and `apply -k` lands in Phase 2 core CRUD.
-3. **Forge-first everywhere:** `kubectl/dev` uses Forge v0.2.2 for dev, clippy, `xtask`, `verify-crate.sh`, `ci-tier1.sh`, and local PGO (`kubectl/dev release`). Cargo/LLVM is reserved for official release artifact pipelines (`KCTL_RELEASE_PIPELINE=1`), MSRV 1.87.0, and explicit `KCTL_DEV_TOOL=cargo` controls.
+3. **Forge-first everywhere:** `kubectl/dev` uses Forge v0.2.3 for dev, clippy, `xtask`, `verify-crate.sh`, `ci-tier1.sh`, and local PGO (`kubectl/dev release`). Cargo/LLVM is reserved for official release artifact pipelines (`KCTL_RELEASE_PIPELINE=1`), MSRV 1.87.0, and explicit `KCTL_DEV_TOOL=cargo` controls.
 4. **Hot vs. Cold split:** Tier-0/1 data kernels compile at `opt-level = 3` (zero async, zero `unsafe`, `#![deny(clippy::indexing_slicing)]`, `CountingAlloc` zero-alloc steady-state tests); CLI/command crates compile at `opt-level = "z"` (`lto = "fat"`, `panic = "abort"`, `strip = "symbols"`).
 5. **Differential parity from Phase 0:** Pinned Go `kubectl` baselines and Kustomize golden outputs gate every milestone.
 """
@@ -414,7 +414,7 @@ Parse the single `yaml` code block below. The `nodes` list is authoritative, and
 2. **Pick:** choose ready nodes in the lowest phase first. Prefer nodes on `computed.critical_paths` of the next unreached milestone, then the highest `computed.unblocks`.
 3. **Claim:** set `status: in-progress` and `owner:` with `If-Match` before starting.
 4. **Finish:** set `status: done` only when every `exit_criteria` item is verifiably met, with `evidence:`.
-5. **Forge-first everywhere:** run `kubectl/dev setup` on fresh hosts/VMs and use `kubectl/dev` (Forge v0.2.2) for all dev, clippy, `xtask`, `verify-crate.sh`, and `ci-tier1.sh` runs. Reserve `cargo` strictly for `KCTL_RELEASE_PIPELINE=1`, MSRV 1.87.0, and explicit `KCTL_DEV_TOOL=cargo` LLVM controls.
+5. **Forge-first everywhere:** run `kubectl/dev setup` on fresh hosts/VMs and use `kubectl/dev` (Forge v0.2.3) for all dev, clippy, `xtask`, `verify-crate.sh`, and `ci-tier1.sh` runs. Reserve `cargo` strictly for `KCTL_RELEASE_PIPELINE=1`, MSRV 1.87.0, and explicit `KCTL_DEV_TOOL=cargo` LLVM controls.
 6. **Zero RustKube deps:** never add any `rk-*` or `rustkube*` dependency in `kubectl/`.
 7. **Cloud sandboxes:** run heavy builds and upstream Go `kubectl` suites on ephemeral `gboat` sandboxes (`./scripts/gboat-new.sh` -> `./scripts/gboat-sync.sh` -> `gboat rm`).
 
@@ -478,7 +478,7 @@ and enforced by `gate-kustomize`, `m-daily-driver`, and `gate-perf-alloc`.
 
 ## Build & verification policy (Forge-first)
 
-- **Default everywhere:** `kubectl/dev` runs Forge v0.2.2 (`check`, `clippy`, `test --fast`, `xtask`, `verify-crate.sh`, `ci-tier1.sh`, and `kubectl/dev release` native PGO).
+- **Default everywhere:** `kubectl/dev` runs Forge v0.2.3 (`check`, `clippy`, `test --fast`, `xtask`, `verify-crate.sh`, `ci-tier1.sh`, and `kubectl/dev release` native PGO).
 - **Cargo/LLVM reserve:** `KCTL_RELEASE_PIPELINE=1` / `KCTL_DEV_TOOL=cargo` for official release artifact builds, MSRV 1.87.0 verification, and explicit LLVM controls.
 """
     pages["perf-scorecard"] = (f"{SLUG_PREFIX}/perf-scorecard", "Differential & performance scorecard", perf_page)

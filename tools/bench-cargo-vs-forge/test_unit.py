@@ -41,7 +41,7 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
             "rustc_version": "rustc 1.100.1 (deadbeef 2026-12-01)",
             "rustc_verbose": "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu",
             "cargo_version": "cargo 1.100.1",
-            "forge_version": "forge v0.2.2",
+            "forge_version": "forge v0.2.3",
             "forge_backend": "/home/runner/.forge/backend/librustc_codegen_forge.so",
             "forge_policy": "z",
             "cargo_release_profile": "release",

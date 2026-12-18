@@ -63,7 +63,7 @@ class Checks(unittest.TestCase):
 
     def test_environment_requires_dev_and_no_fallback(self):
         env = dict(FORGE_RUSTC='r', FORGE_CARGO='c', FORGE_BACKEND='b', FORGE_NO_LLVM_FALLBACK='1',
-                   RUSTKUBE_FORGE_VERSION='v0.2.2')
+                   RUSTKUBE_FORGE_VERSION='v0.2.3')
         self.assertIsNone(forge_pgo.check_environment(env))
         self.assertIn('RUSTKUBE_FORGE_VERSION', forge_pgo.check_environment({**env, 'RUSTKUBE_FORGE_VERSION': ''}))
         self.assertIn('./dev release', forge_pgo.check_environment({**env, 'FORGE_BACKEND': ''}))

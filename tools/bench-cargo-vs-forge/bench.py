@@ -1853,7 +1853,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Benchmark Cargo/LLVM vs Forge for RustKube.")
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for JSON, HTML, and summary")
     p.add_argument("--forge-home", type=Path, default=Path(os.environ.get("FORGE_HOME", "")), help="Forge installation dir")
-    p.add_argument("--forge-version", default=os.environ.get("FORGE_VERSION", "v0.2.2"))
+    p.add_argument("--forge-version", default=os.environ.get("FORGE_VERSION", "v0.2.3"))
     p.add_argument("--forge-policy", choices=("z", "mixed"), default="z")
     p.add_argument("--cargo-release-profile", choices=("release", "gate"), default="release")
     p.add_argument("--build-jobs", type=int, default=4)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Independent Rust kubectl (`kctl`) development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge v0.2.2 for dev, clippy, xtask, checks and tests
+#   ./dev [cargo-command ...]   Forge v0.2.3 for dev, clippy, xtask, checks and tests
 #   ./dev --print-dev-tool      show the builder selected for development tests
 #   ./dev release               build compact release binary (Forge release or Cargo/LLVM control)
 #   ./dev setup [--msrv] [--offline]
@@ -14,7 +14,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$root/.." && pwd)
 cd "$root"
-forge_version=v0.2.2
+forge_version=v0.2.3
 # Rust toolchains with a bundled backend in this Forge release, preferred first.
 toolchains=(1.100.1 1.99.1)
 
