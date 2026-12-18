@@ -605,6 +605,7 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
             }
             let mut wanted = BTreeSet::new();
             let mut unresolved = BTreeSet::new();
+            let mut seen_claims = BTreeSet::new();
             for pod in list.items.iter().map(|p| &p.0) {
                 if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
                     continue;
@@ -618,6 +619,9 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
                     let Some((claim, _)) = volume_claim(pod, vol) else {
                         continue;
                     };
+                    if !seen_claims.insert((ns, claim.clone())) {
+                        continue;
+                    }
                     match self.claim_handle(ns, &claim).await {
                         Ok(Some(entry)) => {
                             wanted.insert(entry);
