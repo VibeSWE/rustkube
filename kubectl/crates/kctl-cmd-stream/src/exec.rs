@@ -146,6 +146,17 @@ where
         args.stderr,
         args.tty,
     )?;
+    if let Some(secs) = args.pod_running_timeout_secs.filter(|&secs| secs > 0) {
+        wait_for_container_running(
+            ctx,
+            &effective_namespace,
+            &pod,
+            args.container.as_deref(),
+            false,
+            Duration::from_secs(secs),
+        )
+        .await?;
+    }
     run_session(client, &request, stdin, stdout, stderr, resize).await
 }
 
@@ -281,6 +292,18 @@ where
         args.stderr,
         args.tty,
     )?;
+    if let Some(secs) = args.pod_running_timeout_secs.filter(|&secs| secs > 0) {
+        let effective_namespace = ctx.effective_namespace(args.namespace.as_deref());
+        wait_for_container_running(
+            ctx,
+            &effective_namespace,
+            &args.pod,
+            args.container.as_deref(),
+            false,
+            Duration::from_secs(secs),
+        )
+        .await?;
+    }
     run_session(client, &request, stdin, stdout, stderr, resize).await
 }
 

@@ -263,6 +263,10 @@ async fn proxy_connection(
             }
             Err(error) => return Err(cmd_error(error.detail)),
         };
+    let is_ws = matches!(websocket, ChannelStream::WebSocket(_));
+    let port_preamble = remote_port.to_le_bytes();
+    let mut data_ack_seen = !is_ws;
+    let mut err_ack_seen = !is_ws;
     let mut ws_buf = ScratchBuf::with_capacity(8192);
     let mut tcp_buf = vec![0u8; 8192];
     loop {
@@ -273,7 +277,31 @@ async fn proxy_connection(
                     break;
                 };
                 match channel {
-                    ChannelId::Stdout | ChannelId::Stdin => {
+                    ChannelId::Stdin => {
+                        let data = strip_port_preamble(
+                            ws_buf.as_slice(),
+                            port_preamble,
+                            &mut data_ack_seen,
+                        );
+                        if !data.is_empty() {
+                            stream.write_all(data).await.map_err(|error| {
+                                cmd_error(format!("port-forward TCP write failed: {error}"))
+                            })?;
+                        }
+                    }
+                    ChannelId::Stdout if is_ws => {
+                        // In Kubernetes WebSocket portforward (`v4.channel.k8s.io`), channel 1 is
+                        // the per-port error stream prefixed with the 2-byte LE port number.
+                        let err_bytes = strip_port_preamble(
+                            ws_buf.as_slice(),
+                            port_preamble,
+                            &mut err_ack_seen,
+                        );
+                        if !err_bytes.is_empty() {
+                            break;
+                        }
+                    }
+                    ChannelId::Stdout => {
                         stream.write_all(ws_buf.as_slice()).await.map_err(|error| {
                             cmd_error(format!("port-forward TCP write failed: {error}"))
                         })?;
@@ -296,4 +324,14 @@ async fn proxy_connection(
     }
     drop(stream.shutdown().await);
     Ok(())
+}
+
+/// Strips the initial 2-byte little-endian port acknowledgement frame emitted by Kubernetes
+/// WebSocket port-forward streams (`v4.channel.k8s.io`).
+fn strip_port_preamble<'a>(payload: &'a [u8], expected: [u8; 2], seen: &mut bool) -> &'a [u8] {
+    if *seen {
+        return payload;
+    }
+    *seen = true;
+    payload.strip_prefix(&expected).unwrap_or(payload)
 }

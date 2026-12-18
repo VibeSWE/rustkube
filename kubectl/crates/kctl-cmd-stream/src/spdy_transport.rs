@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::util::cmd_error;
 use crate::ws_transport::{
-    USER_AGENT_VALUE, WsChannelStream, apply_headers, build_http_client, build_uri,
+    USER_AGENT_VALUE, WsChannelStream, apply_headers, build_http1_client, build_uri,
     collect_body_limited, resolve_connection,
 };
 
@@ -354,7 +354,7 @@ async fn upgrade_spdy_connection(
     protocols: &[&str],
 ) -> Result<(TokioIo<Upgraded>, Option<String>), CmdError> {
     let connection = resolve_connection(client)?;
-    let http = build_http_client(&connection.config, client.options().connect_timeout)?;
+    let http = build_http1_client(&connection.config, client.options().connect_timeout)?;
     let uri = build_uri(client, path_and_query)?;
     let mut builder = Request::builder()
         .method(Method::GET)

@@ -562,7 +562,7 @@ async fn wait_and_attach_run_pod<W: Write, E: Write>(
         stderr: !effective_tty,
         tty: effective_tty,
         quiet: args.quiet,
-        pod_running_timeout_secs: args.pod_running_timeout_secs,
+        pod_running_timeout_secs: None,
     };
     let resize = tty_session.map(tty::TerminalSession::spawn_resize_stream);
     let stdin = StdinStream::new(args.stdin);
@@ -836,7 +836,7 @@ fn run_debug<W: Write, E: Write>(
         let resize = tty_session
             .as_ref()
             .map(tty::TerminalSession::spawn_resize_stream);
-        let stdin = StdinStream::new(effective_args.stdin || effective_args.attach);
+        let stdin = StdinStream::new(effective_args.stdin);
         let shared_out = RefCell::new(out);
         let stdout = SharedWriter(&shared_out);
         let mut status_out = SharedWriter(&shared_out);

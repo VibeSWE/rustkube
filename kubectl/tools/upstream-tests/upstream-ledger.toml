@@ -169,12 +169,6 @@ track = "upstream-cmd"
 suite = "crd"
 
 [[tests]]
-id = "upstream-cmd/crd/run_non_native_resource_tests"
-status = "pending"
-track = "upstream-cmd"
-suite = "crd"
-
-[[tests]]
 id = "upstream-cmd/create/run_create_job_tests"
 status = "pass"
 track = "upstream-cmd"
@@ -411,12 +405,6 @@ suite = "get"
 [[tests]]
 id = "upstream-cmd/get/run_kubectl_get_tests"
 status = "pass"
-track = "upstream-cmd"
-suite = "get"
-
-[[tests]]
-id = "upstream-cmd/get/run_kubectl_response_compression_tests"
-status = "pending"
 track = "upstream-cmd"
 suite = "get"
 

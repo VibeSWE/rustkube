@@ -56,6 +56,19 @@ SPARSE_PATHS = (
     "staging/src/k8s.io/kubectl/examples",
 )
 EXCLUDED_SCRIPT_FILES = {"legacy-script.sh", "util.sh"}
+# Functions matching run_*_tests that are never invoked standalone by upstream
+# test/cmd/legacy-script.sh:
+# - crd/run_non_native_resource_tests: nested helper called only inside
+#   run_crd_tests.
+# - get/run_kubectl_response_compression_tests: never invoked in
+#   test/cmd/legacy-script.sh; the Table response (~2.8 KiB) is below
+#   kube-apiserver's 128 KiB gzip threshold.
+NON_STANDALONE_SUITES = frozenset(
+    {
+        "upstream-cmd/crd/run_non_native_resource_tests",
+        "upstream-cmd/get/run_kubectl_response_compression_tests",
+    }
+)
 SUITE_CLASS = "upstream-cmd"
 EXIT_SKIPPED = 77
 TIMEOUT_EXIT_CODE = 124
@@ -122,12 +135,15 @@ def discover_tests(k8s_src: Path) -> list[dict[str, str]]:
             continue
         stem = script.stem
         for function in discover_run_functions(script):
+            suite_id = f"{SUITE_CLASS}/{stem}/{function}"
+            if suite_id in NON_STANDALONE_SUITES:
+                continue
             entries.append(
                 {
                     "file": script.name,
                     "file_stem": stem,
                     "function": function,
-                    "id": f"{SUITE_CLASS}/{stem}/{function}",
+                    "id": suite_id,
                 }
             )
     entries.sort(key=lambda entry: (entry["file_stem"], entry["function"]))

@@ -17,7 +17,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use kctl_client::{HttpsConnector, KubeClient};
 use kctl_cmd_core::CmdError;
 use kctl_dyndoc::ScratchBuf;
-use kctl_kubeconfig::{ExecAuth, Overrides, ResolvedClientConfig};
+use kctl_kubeconfig::{ExecAuth, ResolvedClientConfig};
 use kctl_stream::{
     ChannelId, ResizeEvent, SUBPROTOCOL_V1, SUBPROTOCOL_V4, SUBPROTOCOL_V5, WsDecoder, WsOpcode,
     encode_resize_frame, encode_ws_client_frame, generate_ws_key, verify_ws_accept,
@@ -47,34 +47,33 @@ pub(crate) struct RawHttpRequest<'a> {
     pub(crate) body: Option<Vec<u8>>,
 }
 
-/// Resolves kubeconfig TLS/auth material matching the client's API server URL.
+/// Resolves TLS/auth material from the active client configuration (preserving CLI overrides).
 pub(crate) fn resolve_connection(client: &KubeClient) -> Result<ResolvedConnection, CmdError> {
-    let base = normalize_url(client.base_url());
-    if let Ok(kubeconfig) = kctl_kubeconfig::load_with_explicit(None) {
-        let mut auth = ExecAuth::new();
-        if let Ok(resolved) = kctl_kubeconfig::resolve_context_with_auth(
-            &kubeconfig,
-            &Overrides::default(),
-            &mut auth,
-        ) {
-            if normalize_url(&resolved.server) == base {
-                let headers = auth_headers(&resolved);
-                return Ok(ResolvedConnection {
-                    config: resolved,
-                    headers,
-                });
+    let mut config = client.resolved_config().clone();
+    config.server = normalize_url(client.base_url());
+    if config.token.is_none()
+        && config.client_certificate_path.is_none()
+        && config.client_certificate_data.is_none()
+        && config.username.is_none()
+    {
+        if let Some(exec) = config.exec.clone() {
+            let mut auth = ExecAuth::new();
+            let cred = auth
+                .credential(&exec, None)
+                .map_err(|error| cmd_error(format!("kubeconfig error: {}", error.detail())))?;
+            if let Some(token) = cred.token {
+                config.token = Some(token);
+            }
+            if let Some(cert) = cred.client_certificate_data {
+                config.client_certificate_data = Some(cert);
+            }
+            if let Some(key) = cred.client_key_data {
+                config.client_key_data = Some(key);
             }
         }
     }
-    let config = ResolvedClientConfig {
-        server: base,
-        namespace: client.default_namespace().to_owned(),
-        ..ResolvedClientConfig::default()
-    };
-    Ok(ResolvedConnection {
-        config,
-        headers: Vec::new(),
-    })
+    let headers = auth_headers(&config);
+    Ok(ResolvedConnection { config, headers })
 }
 
 fn normalize_url(value: &str) -> String {
@@ -118,14 +117,13 @@ fn auth_headers(config: &ResolvedClientConfig) -> Vec<(String, String)> {
     headers
 }
 
-pub(crate) fn build_http_client(
+pub(crate) fn build_http1_client(
     config: &ResolvedClientConfig,
     connect_timeout: Duration,
 ) -> Result<LegacyClient<HttpsConnector, Full<Bytes>>, CmdError> {
-    let connector = HttpsConnector::from_config(config, connect_timeout)?;
+    let connector = HttpsConnector::from_config_http1(config, connect_timeout)?;
     Ok(LegacyClient::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(30))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(0)
         .timer(TokioTimer::new())
         .build::<_, Full<Bytes>>(connector))
 }
@@ -179,7 +177,7 @@ pub(crate) async fn send_raw_http(
     request: RawHttpRequest<'_>,
 ) -> Result<Response<Incoming>, CmdError> {
     let connection = resolve_connection(client)?;
-    let http = build_http_client(&connection.config, client.options().connect_timeout)?;
+    let http = build_http1_client(&connection.config, client.options().connect_timeout)?;
     let uri = build_uri(client, request.path_and_query)?;
     let mut builder = Request::builder()
         .method(request.method)
@@ -240,7 +238,7 @@ pub(crate) async fn try_upgrade_websocket(
 ) -> Result<WsChannelStream, UpgradeAttemptError> {
     let connection = resolve_connection(client)
         .map_err(|error| upgrade_attempt_error(None, error.detail().to_owned()))?;
-    let http = build_http_client(&connection.config, client.options().connect_timeout)
+    let http = build_http1_client(&connection.config, client.options().connect_timeout)
         .map_err(|error| upgrade_attempt_error(None, error.detail().to_owned()))?;
     let uri = build_uri(client, path_and_query)
         .map_err(|error| upgrade_attempt_error(None, error.detail().to_owned()))?;

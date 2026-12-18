@@ -151,11 +151,50 @@ async fn upload(
             ))
         })?
         .to_owned();
-    let dest_dir = {
-        let trimmed = dest.path.trim_end_matches('/');
-        if trimmed.is_empty() { "/" } else { trimmed }
+    let trimmed = dest.path.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() { "/" } else { trimmed };
+    let (dest_dir, entry_name) = if metadata.is_dir() || dest.path.ends_with('/') || trimmed == "/"
+    {
+        (trimmed.to_owned(), base)
+    } else {
+        let probe = ExecArgs {
+            pod: dest.pod.clone(),
+            namespace: Some(namespace.to_owned()),
+            container: container.map(str::to_owned),
+            command: vec!["test".to_owned(), "-d".to_owned(), trimmed.to_owned()],
+            stdin: false,
+            stdout: false,
+            stderr: false,
+            tty: false,
+            ..ExecArgs::default()
+        };
+        let is_remote_dir = run_exec(
+            ctx,
+            &probe,
+            tokio::io::empty(),
+            tokio::io::sink(),
+            tokio::io::sink(),
+        )
+        .await
+        .is_ok_and(|code| code == 0);
+        if is_remote_dir {
+            (trimmed.to_owned(), base)
+        } else {
+            let remote_path = Path::new(trimmed);
+            let parent = remote_path
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("/");
+            let file_name = remote_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&base);
+            (parent.to_owned(), file_name.to_owned())
+        }
     };
-    let archive = build_upload_archive(local, &base, metadata.is_dir())?;
+    let archive = build_upload_archive(local, &entry_name, metadata.is_dir())?;
     let args = ExecArgs {
         pod: dest.pod.clone(),
         namespace: Some(namespace.to_owned()),
@@ -165,7 +204,7 @@ async fn upload(
             "-xmf".to_owned(),
             "-".to_owned(),
             "-C".to_owned(),
-            dest_dir.to_owned(),
+            dest_dir,
         ],
         stdin: true,
         stdout: true,

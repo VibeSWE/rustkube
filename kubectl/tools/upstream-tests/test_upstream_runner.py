@@ -116,6 +116,33 @@ class DiscoveryTest(unittest.TestCase):
         self.assertIn("test/cmd", runner.SPARSE_PATHS)
         self.assertIn("hack/testdata", runner.SPARSE_PATHS)
 
+    def test_discover_excludes_non_standalone_suites(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            src = make_fake_k8s_src(
+                Path(raw_tmp) / "k8s",
+                {
+                    "crd.sh": (
+                        "run_crd_tests() {\n  run_non_native_resource_tests\n}\n"
+                        "run_non_native_resource_tests() {\n  :\n}\n"
+                    ),
+                    "get.sh": (
+                        "run_kubectl_get_tests() {\n  :\n}\n"
+                        "run_kubectl_response_compression_tests() {\n  :\n}\n"
+                    ),
+                },
+            )
+            discovered = runner.discover_tests(src)
+            ids = [entry["id"] for entry in discovered]
+            self.assertEqual(
+                ids,
+                [
+                    "upstream-cmd/crd/run_crd_tests",
+                    "upstream-cmd/get/run_kubectl_get_tests",
+                ],
+            )
+            for excluded in runner.NON_STANDALONE_SUITES:
+                self.assertNotIn(excluded, ids)
+
 
 class PortTest(unittest.TestCase):
     def test_pick_free_port_is_valid_and_unique_with_used_set(self) -> None:

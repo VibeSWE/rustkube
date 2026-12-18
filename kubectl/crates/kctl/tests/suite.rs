@@ -607,7 +607,7 @@ impl MockServer {
 
     fn seed_pod(&self, name: &str) {
         let body = format!(
-            "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"name\":\"{name}\",\"namespace\":\"default\",\"labels\":{{\"app\":\"demo\"}}}},\"spec\":{{\"containers\":[{{\"name\":\"web\",\"image\":\"nginx:1.27\"}}]}},\"status\":{{\"phase\":\"Running\"}}}}"
+            "{{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{{\"name\":\"{name}\",\"namespace\":\"default\",\"labels\":{{\"app\":\"demo\"}}}},\"spec\":{{\"containers\":[{{\"name\":\"web\",\"image\":\"nginx:1.27\"}}]}},\"status\":{{\"phase\":\"Running\",\"containerStatuses\":[{{\"name\":\"web\",\"state\":{{\"running\":{{\"startedAt\":\"2026-01-01T00:00:00Z\"}}}}}}]}}}}"
         );
         self.store
             .lock()

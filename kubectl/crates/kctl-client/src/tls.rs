@@ -177,13 +177,36 @@ impl std::fmt::Debug for HttpsConnector {
 }
 
 impl HttpsConnector {
-    /// Builds a connector from resolved kubeconfig settings.
+    /// Builds a connector from resolved kubeconfig settings (ALPN `h2`, `http/1.1`).
     ///
     /// # Errors
     /// Returns a [`ClientError`] when TLS materials, proxy configuration, or URLs are invalid.
     pub fn from_config(
         config: &ResolvedClientConfig,
         connect_timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        Self::from_config_with_alpn(
+            config,
+            connect_timeout,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        )
+    }
+
+    /// Builds a connector restricted to HTTP/1.1 ALPN for protocol upgrades (WebSocket, SPDY/3.1).
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] when TLS materials, proxy configuration, or URLs are invalid.
+    pub fn from_config_http1(
+        config: &ResolvedClientConfig,
+        connect_timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        Self::from_config_with_alpn(config, connect_timeout, vec![b"http/1.1".to_vec()])
+    }
+
+    fn from_config_with_alpn(
+        config: &ResolvedClientConfig,
+        connect_timeout: Duration,
+        alpn: Vec<Vec<u8>>,
     ) -> Result<Self, ClientError> {
         let server_uri = parse_server_uri(&config.server)?;
         let server_scheme = server_uri.scheme_str().unwrap_or("").to_ascii_lowercase();
@@ -231,7 +254,7 @@ impl HttpsConnector {
         }
 
         let target_tls = if server_scheme == "https" {
-            let tls_config = build_target_tls_config(config)?;
+            let tls_config = build_target_tls_config(config, alpn)?;
             Some(TlsConnector::from(Arc::new(tls_config)))
         } else {
             None
@@ -555,7 +578,10 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
-fn build_target_tls_config(config: &ResolvedClientConfig) -> Result<ClientConfig, ClientError> {
+fn build_target_tls_config(
+    config: &ResolvedClientConfig,
+    alpn: Vec<Vec<u8>>,
+) -> Result<ClientConfig, ClientError> {
     let provider = ring_provider();
     let algorithms = provider.signature_verification_algorithms;
     let builder = ClientConfig::builder_with_provider(Arc::new(provider))
@@ -569,7 +595,7 @@ fn build_target_tls_config(config: &ResolvedClientConfig) -> Result<ClientConfig
         let roots = build_root_store(config)?;
         builder.with_root_certificates(roots)
     };
-    finish_client_config(builder, config, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+    finish_client_config(builder, config, alpn)
 }
 
 fn build_default_tls_config(alpn: &[Vec<u8>]) -> Result<ClientConfig, ClientError> {

@@ -290,6 +290,10 @@ async fn handle_request(
                 let event = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"wait-ephemeral\",\"resourceVersion\":\"2\"},\"status\":{\"ephemeralContainerStatuses\":[{\"name\":\"dbg\",\"state\":{\"running\":{}}}]}}}\n";
                 return json_response(200, event);
             }
+            if field_selector == "metadata.name=exec-pending" {
+                let event = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"exec-pending\",\"resourceVersion\":\"2\"},\"spec\":{\"containers\":[{\"name\":\"app\"}]},\"status\":{\"containerStatuses\":[{\"name\":\"app\",\"state\":{\"running\":{\"startedAt\":\"2026-01-01T00:00:00Z\"}}}]}}}\n";
+                return json_response(200, event);
+            }
             return json_response(200, "");
         }
         let selector = query_value(&query, "labelSelector").unwrap_or_default();
@@ -380,6 +384,12 @@ async fn handle_request(
             return json_response(
                 200,
                 "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"wait-ephemeral\",\"resourceVersion\":\"1\"},\"status\":{\"ephemeralContainerStatuses\":[{\"name\":\"dbg\",\"state\":{\"waiting\":{\"reason\":\"ContainerCreating\"}}}]}}",
+            );
+        }
+        if pod == "exec-pending" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"exec-pending\",\"resourceVersion\":\"1\"},\"spec\":{\"containers\":[{\"name\":\"app\"}]},\"status\":{\"containerStatuses\":[{\"name\":\"app\",\"state\":{\"waiting\":{\"reason\":\"ContainerCreating\"}}}]}}",
             );
         }
         if pod == "wait-timeout" {
@@ -773,7 +783,7 @@ async fn run_ws_endpoint<T: AsyncRead + AsyncWrite + Unpin + Send>(
     state: Arc<Mutex<MockState>>,
 ) -> io::Result<()> {
     match route {
-        "portforward" => run_portforward_ws(&mut io).await,
+        "portforward" => run_portforward_ws(&mut io, &query).await,
         "attach" => {
             send_ws_channel(&mut io, ChannelId::Stdout, b"attach-out\n").await?;
             send_ws_channel(&mut io, ChannelId::Stderr, b"attach-err\n").await?;
@@ -785,7 +795,21 @@ async fn run_ws_endpoint<T: AsyncRead + AsyncWrite + Unpin + Send>(
     }
 }
 
-async fn run_portforward_ws<T: AsyncRead + AsyncWrite + Unpin>(io: &mut T) -> io::Result<()> {
+async fn run_portforward_ws<T: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut T,
+    query: &str,
+) -> io::Result<()> {
+    let port: u16 = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("ports="))
+        .and_then(|val| val.split(',').next())
+        .and_then(|val| val.parse().ok())
+        .unwrap_or(0);
+    if port != 0 {
+        let preamble = port.to_le_bytes();
+        send_ws_channel(io, ChannelId::Stdin, &preamble).await?;
+        send_ws_channel(io, ChannelId::Stdout, &preamble).await?;
+    }
     let mut decoder = WsDecoder::new();
     let mut buf = vec![0u8; 8192];
     loop {
@@ -809,7 +833,7 @@ async fn run_portforward_ws<T: AsyncRead + AsyncWrite + Unpin>(io: &mut T) -> io
             };
             let payload = &frame.payload[1..];
             if channel == ChannelId::Stdin {
-                send_ws_channel(io, ChannelId::Stdout, payload).await?;
+                send_ws_channel(io, ChannelId::Stdin, payload).await?;
             } else if channel == ChannelId::Close {
                 send_ws_channel(io, ChannelId::Close, &[]).await?;
                 close_ws(io).await;
@@ -847,7 +871,18 @@ async fn run_exec_ws<T: AsyncRead + AsyncWrite + Unpin + Send>(
         "multi-resize" => loop_exec_frames(io, "multi-resize", query, state).await,
         "echo" => loop_exec_frames(io, "echo", query, state).await,
         "echo-eof" => loop_exec_frames(io, "echo-eof", query, state).await,
+        "upload" if query.contains("command=test") => {
+            send_ws_channel(io, ChannelId::Close, &[]).await?;
+            close_ws(io).await;
+            Ok(())
+        }
         "upload" => loop_exec_frames(io, "upload", query, state).await,
+        "exec-pending" => {
+            send_ws_channel(io, ChannelId::Stdout, b"exec-ready\n").await?;
+            send_ws_channel(io, ChannelId::Close, &[]).await?;
+            close_ws(io).await;
+            Ok(())
+        }
         _ => {
             send_ws_channel(io, ChannelId::Close, &[]).await?;
             close_ws(io).await;
@@ -3600,4 +3635,100 @@ async fn exec_stdin_eof_sends_v5_close_channel_id() {
         server.state().close_payloads,
         vec![vec![ChannelId::Stdin.as_u8()]]
     );
+}
+
+#[tokio::test]
+async fn exec_waits_for_pending_pod_when_timeout_set() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = ExecArgs {
+        pod: "exec-pending".to_owned(),
+        container: Some("app".to_owned()),
+        command: vec!["echo".to_owned(), "ready".to_owned()],
+        stdout: true,
+        stderr: true,
+        pod_running_timeout_secs: Some(5),
+        ..ExecArgs::default()
+    };
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let code = run_exec(
+        &ctx,
+        &args,
+        MemoryReader::new(Vec::new()),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .expect("exec waits for pending pod");
+    assert_eq!(code, 0);
+    assert_eq!(stdout.text(), "exec-ready\n");
+    assert!(stderr.text().is_empty());
+
+    let state = server.state();
+    let watch_idx = state
+        .requests
+        .iter()
+        .position(|(method, target)| {
+            method == "GET" && target.contains("watch=true") && target.contains("exec-pending")
+        })
+        .expect("watch request for exec-pending");
+    let exec_idx = state
+        .requests
+        .iter()
+        .position(|(_, target)| target.contains("/pods/exec-pending/exec"))
+        .expect("exec upgrade request");
+    assert!(
+        watch_idx < exec_idx,
+        "expected watch before exec upgrade: {:?}",
+        state.requests
+    );
+}
+
+#[tokio::test]
+async fn debug_attach_without_tty_omits_container_tty() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let args = DebugArgs {
+        target: "pod/debug-attach".to_owned(),
+        container: Some("dbg".to_owned()),
+        attach: true,
+        stdin: false,
+        tty: false,
+        ..DebugArgs::default()
+    };
+    let mut out = Vec::new();
+    let mut stdout = MemoryWriter::new();
+    let mut stderr = MemoryWriter::new();
+    let code = run_debug_with_attach(
+        &ctx,
+        &args,
+        MemoryReader::new(Vec::new()),
+        &mut stdout,
+        &mut stderr,
+        &mut out,
+        None,
+    )
+    .await
+    .expect("debug attach without tty");
+    assert_eq!(code, 0);
+    let info = String::from_utf8(out).expect("utf8");
+    assert!(!info.contains("If you don't see a command prompt"));
+
+    let container = first_ephemeral_from_server(&server);
+    let stdin = container
+        .get_field(container.root(), "stdin")
+        .and_then(|id| container.as_bool(id));
+    let tty = container.get_field(container.root(), "tty");
+    assert_eq!(stdin, Some(true));
+    assert!(tty.is_none(), "expected tty omitted when args.tty is false");
+
+    let state = server.state();
+    let attach_req = state
+        .requests
+        .iter()
+        .find(|(_, target)| target.contains("/pods/debug-attach/attach"))
+        .expect("attach request");
+    assert!(!attach_req.1.contains("tty=true"), "{}", attach_req.1);
+    assert!(attach_req.1.contains("stderr=true"), "{}", attach_req.1);
 }

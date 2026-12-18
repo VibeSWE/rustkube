@@ -472,6 +472,12 @@ impl KubeClient {
         })
     }
 
+    /// Returns the resolved kubeconfig/CLI client configuration used by this client.
+    #[must_use]
+    pub fn resolved_config(&self) -> &ResolvedClientConfig {
+        &self.inner.config
+    }
+
     /// Sets the request logging verbosity (`-v`/`--v`).
     ///
     /// Levels of `6` or higher log each HTTP request to stderr without credentials.

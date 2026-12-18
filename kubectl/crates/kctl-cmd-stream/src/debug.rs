@@ -241,7 +241,7 @@ where
         pod: target.pod_name,
         namespace: Some(target.namespace),
         container: Some(target.container_name),
-        stdin: args.stdin || args.attach,
+        stdin: args.stdin,
         stdout: true,
         stderr: !args.tty,
         tty: args.tty,
@@ -438,6 +438,7 @@ async fn debug_pod_ephemeral(
             "Ephemeral container {container_name} added to pod/{pod} in namespace {namespace}\n"
         );
         write_text(out, &line)?;
+        let _flushed = out.flush();
     }
     Ok(DebugTarget {
         namespace,
@@ -651,7 +652,7 @@ fn debug_container_uses_stdin(args: &DebugArgs) -> bool {
 }
 
 fn debug_container_uses_tty(args: &DebugArgs) -> bool {
-    args.tty || args.attach
+    args.tty
 }
 
 const NON_ROOT_WARNING: &str = "Warning: Non-root user is configured for the entire target Pod, and some capabilities granted by debug profile may not work. Please consider using \"--custom\" with a custom profile that specifies \"securityContext.runAsUser: 0\".";

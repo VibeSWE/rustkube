@@ -296,7 +296,7 @@ async fn fetch_log_stream(
             RawHttpRequest {
                 method: Method::GET,
                 path_and_query: &path_and_query,
-                headers: vec![("accept".to_owned(), "text/plain".to_owned())],
+                headers: vec![("accept".to_owned(), "application/json, */*".to_owned())],
                 body: None,
             },
         )
@@ -317,7 +317,9 @@ async fn fetch_log_stream(
         }
         Ok(())
     } else {
-        let response = client.raw_get(&path_and_query, "text/plain", None).await?;
+        let response = client
+            .raw_get(&path_and_query, "application/json, */*", None)
+            .await?;
         send_log_chunk(
             sender,
             response.body(),
