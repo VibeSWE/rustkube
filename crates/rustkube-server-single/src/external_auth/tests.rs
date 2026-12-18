@@ -217,6 +217,7 @@ fn audit_sink_counts_dropped_events_when_webhook_queue_is_full() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn oidc_refresh_retains_existing_keys_on_empty_jwks_and_rejects_mismatch() {
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
     let leaf = ca
@@ -450,6 +451,7 @@ async fn external_authenticator_skips_non_bearer_and_strips_x509_provenance() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn webhook_kubeconfig_supports_ca_file_mtls_and_current_context() {
     let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
     let srv_leaf = ca

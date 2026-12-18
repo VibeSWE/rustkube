@@ -149,7 +149,7 @@ proptest! {
 
     #[test]
     fn parse_kubeconfig_never_panics_on_arbitrary_input(raw in ".{0,256}") {
-        let _ = WebhookEndpoint::parse_kubeconfig(&raw);
+        drop(WebhookEndpoint::parse_kubeconfig(&raw));
     }
 
     #[test]

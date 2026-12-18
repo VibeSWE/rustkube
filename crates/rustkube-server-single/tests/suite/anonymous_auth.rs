@@ -1195,6 +1195,7 @@ async fn external_auth_and_audit_flags_fail_closed_on_missing_or_conflicting_fil
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn token_webhook_audit_webhook_and_anonymous_conditions_work_end_to_end() {
     use http_body_util::{BodyExt as _, Full};
     use hyper::body::Bytes;
@@ -1409,6 +1410,7 @@ async fn token_webhook_audit_webhook_and_anonymous_conditions_work_end_to_end() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
 async fn oidc_jwt_end_to_end_with_single_node_server() {
     use http_body_util::Full;
     use hyper::body::Bytes;
