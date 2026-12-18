@@ -1286,9 +1286,76 @@ fn map_verb(verb: &str) -> ApiVerb {
     }
 }
 
+/// Maximum number of `request_forbidden` operational log lines emitted per
+/// second so a sustained 403 storm cannot flood stderr/journald.
+const FORBIDDEN_LOG_BURST_PER_SEC: u64 = 20;
+
+fn allow_forbidden_log() -> Option<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static WINDOW_SEC: AtomicU64 = AtomicU64::new(0);
+    static WINDOW_COUNT: AtomicU64 = AtomicU64::new(0);
+    static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let prev = WINDOW_SEC.load(Ordering::Relaxed);
+    if now_sec != prev
+        && WINDOW_SEC
+            .compare_exchange(prev, now_sec, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        WINDOW_COUNT.store(0, Ordering::Relaxed);
+    }
+    let count = WINDOW_COUNT.fetch_add(1, Ordering::Relaxed);
+    if count < FORBIDDEN_LOG_BURST_PER_SEC {
+        Some(SUPPRESSED.swap(0, Ordering::Relaxed))
+    } else {
+        SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_authz_denied(attrs: &AuthzAttributes<'_>, reason: &str) {
+    let Some(suppressed) = allow_forbidden_log() else {
+        return;
+    };
+    let q = crate::log::quote_value;
+    let fields = if attrs.resource_request {
+        format!(
+            "user={} verb={} group={} resource={} subresource={} namespace={} name={} path={} reason={} suppressed={suppressed}",
+            q(&attrs.identity.username),
+            q(attrs.verb),
+            q(attrs.api_group),
+            q(attrs.resource),
+            q(attrs.subresource),
+            q(attrs.namespace),
+            q(attrs.name),
+            q(attrs.path),
+            q(reason),
+        )
+    } else {
+        format!(
+            "user={} verb={} non_resource=true path={} reason={} suppressed={suppressed}",
+            q(&attrs.identity.username),
+            q(attrs.verb),
+            q(attrs.path),
+            q(reason),
+        )
+    };
+    crate::log::warn("apiserver", "request_forbidden", fields);
+}
+
 impl<A: Authorizer> Authorizer for AuditingAuthorizer<A> {
     fn authorize(&self, attrs: &AuthzAttributes<'_>) -> Decision {
         let decision = self.inner.authorize(attrs);
+        if let Decision::Deny(ref reason) = decision {
+            log_authz_denied(attrs, reason);
+        }
         if !capture_authz_if_scoped(attrs, &decision) {
             self.sink.record_authz(attrs, &decision);
         }

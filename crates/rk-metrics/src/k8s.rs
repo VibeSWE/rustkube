@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::encode::{FlushSink, MetricType, MetricWriter};
 use crate::labels::{EnumCounterTable, EnumGaugeTable, LabelEnum, LabeledTable, SeriesId};
-use crate::primitives::{BucketSpec, Counter, Gauge, Histogram64, InflightGuard};
+use crate::primitives::{BucketSpec, Counter, Gauge, Histogram64, InflightGuard, SparseHistogram};
 
 /// Canonical Prometheus metric name constants matching upstream Kubernetes v1.37.
 pub mod names {
@@ -55,6 +55,12 @@ pub mod names {
         "apiserver_storage_db_total_size_in_bytes";
     /// Total storage database size in bytes gauge (`storage_cluster_id`, K8s v1.37+).
     pub const APISERVER_STORAGE_SIZE_BYTES: &str = "apiserver_storage_size_bytes";
+    /// Histogram of HA Raft WAL slow-persist batch durations in seconds (`>= SLOW_PERSIST_MS`).
+    pub const RUSTKUBE_RAFT_WAL_SLOW_PERSIST_DURATION_SECONDS: &str =
+        "rustkube_raft_wal_slow_persist_duration_seconds";
+    /// Maximum observed HA Raft WAL slow-persist batch duration in milliseconds since startup.
+    pub const RUSTKUBE_RAFT_WAL_SLOW_PERSIST_MAX_MILLISECONDS: &str =
+        "rustkube_raft_wal_slow_persist_max_milliseconds";
 
     /// Duration of the scheduling algorithm, excluding binding.
     pub const SCHEDULER_SCHEDULING_ALGORITHM_DURATION_SECONDS: &str =
@@ -1610,6 +1616,10 @@ pub struct EtcdMetrics {
     pub object_counts: LabeledTable<Gauge, 1>,
     /// `apiserver_storage_db_total_size_in_bytes`.
     pub db_total_size_in_bytes: Gauge,
+    /// `rustkube_raft_wal_slow_persist_duration_seconds` (allocates on first slow persist).
+    pub wal_slow_persist_duration_seconds: SparseHistogram<24>,
+    /// `rustkube_raft_wal_slow_persist_max_milliseconds`.
+    pub wal_slow_persist_max_ms: Gauge,
 }
 
 impl Default for EtcdMetrics {
@@ -1629,6 +1639,8 @@ impl EtcdMetrics {
             ),
             object_counts: LabeledTable::new(["resource"], DEFAULT_RESOURCE_SERIES),
             db_total_size_in_bytes: Gauge::new(),
+            wal_slow_persist_duration_seconds: SparseHistogram::new(),
+            wal_slow_persist_max_ms: Gauge::new(),
         }
     }
 
@@ -1676,6 +1688,15 @@ impl EtcdMetrics {
         if let Some(g) = self.object_counts.get_or_register([resource], Gauge::new) {
             g.set(count);
         }
+    }
+
+    /// Records one slow HA Raft WAL persist batch (`fsync_ms` >= `SLOW_PERSIST_MS`).
+    #[inline]
+    pub fn observe_wal_slow_persist(&self, fsync_ms: u64) {
+        self.wal_slow_persist_duration_seconds
+            .observe_duration(&ETCD_DURATION_BUCKETS, Duration::from_millis(fsync_ms));
+        self.wal_slow_persist_max_ms
+            .set_max(i64::try_from(fsync_ms).unwrap_or(i64::MAX));
     }
 
     /// Resets resettable storage vectors (`etcd_request_duration_seconds`,
@@ -1757,7 +1778,32 @@ impl EtcdMetrics {
             names::APISERVER_STORAGE_SIZE_BYTES,
             &[("storage_cluster_id", "rustkube-local")],
             self.db_total_size_in_bytes.get(),
-        )
+        )?;
+
+        if let Some(snap) = self.wal_slow_persist_duration_seconds.snapshot() {
+            w.write_header(
+                names::RUSTKUBE_RAFT_WAL_SLOW_PERSIST_DURATION_SECONDS,
+                "Duration in seconds of HA Raft WAL persist batches exceeding the slow threshold.",
+                MetricType::Histogram,
+            )?;
+            w.write_histogram_sample(
+                names::RUSTKUBE_RAFT_WAL_SLOW_PERSIST_DURATION_SECONDS,
+                &[],
+                &ETCD_DURATION_BUCKETS,
+                &snap,
+            )?;
+            w.write_header(
+                names::RUSTKUBE_RAFT_WAL_SLOW_PERSIST_MAX_MILLISECONDS,
+                "Maximum observed HA Raft WAL slow-persist batch duration in milliseconds.",
+                MetricType::Gauge,
+            )?;
+            w.write_gauge_sample(
+                names::RUSTKUBE_RAFT_WAL_SLOW_PERSIST_MAX_MILLISECONDS,
+                &[],
+                self.wal_slow_persist_max_ms.get(),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -2906,284 +2952,5 @@ impl MetricsRegistry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_spec_matches_f64<const N: usize>(spec: &BucketSpec<N>) {
-        for i in 0..N {
-            let parsed: f64 = spec.le_labels[i]
-                .parse()
-                .expect("le label must parse as f64");
-            #[allow(
-                clippy::cast_sign_loss,
-                clippy::cast_possible_truncation,
-                reason = "histogram le labels are positive finite seconds"
-            )]
-            let expected_ns = (parsed * 1_000_000_000.0).round() as u64;
-            assert_eq!(
-                spec.bounds[i], expected_ns,
-                "bucket[{i}] label {} != bound {} ns",
-                spec.le_labels[i], spec.bounds[i]
-            );
-            if i > 0 {
-                assert!(spec.bounds[i] > spec.bounds[i - 1]);
-            }
-        }
-    }
-
-    #[test]
-    fn etcd_ladder_is_upstream_plus_exact_commit_slo_bound() {
-        let upstream: Vec<u64> = APISERVER_DURATION_BUCKETS.bounds.to_vec();
-        let mut expected = upstream;
-        expected.push(ETCD_COMMIT_SLO_BUCKET_NANOS);
-        expected.sort_unstable();
-        assert_eq!(ETCD_DURATION_BUCKETS.bounds.to_vec(), expected);
-        let pos = ETCD_DURATION_BUCKETS
-            .bounds
-            .iter()
-            .position(|&b| b == 250 * MS)
-            .expect("exact 250 ms bound");
-        assert_eq!(ETCD_DURATION_BUCKETS.le_labels.get(pos), Some(&"0.25"));
-    }
-
-    #[test]
-    fn all_canonical_bucket_specs_match_le_labels_and_lengths() {
-        assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 23);
-        assert_eq!(ETCD_DURATION_BUCKETS.bounds.len(), 24);
-        assert_eq!(SCHEDULER_DURATION_BUCKETS.bounds.len(), 15);
-        assert_eq!(PROMETHEUS_DEF_BUCKETS.bounds.len(), 11);
-        assert_eq!(KUBELET_PLEG_RELIST_BUCKETS.bounds.len(), 11);
-        assert_eq!(KUBELET_POD_START_BUCKETS.bounds.len(), 25);
-        assert_eq!(PROXY_DURATION_BUCKETS.bounds.len(), 15);
-        assert_eq!(WORKQUEUE_DURATION_BUCKETS.bounds.len(), 15);
-
-        assert_spec_matches_f64(&APISERVER_DURATION_BUCKETS);
-        assert_spec_matches_f64(&APISERVER_SLI_BUCKETS);
-        assert_eq!(
-            APISERVER_DURATION_BUCKETS.bounds.get(2..),
-            Some(APISERVER_SLI_BUCKETS.bounds.as_slice())
-        );
-        assert_spec_matches_f64(&ETCD_DURATION_BUCKETS);
-        assert_spec_matches_f64(&SCHEDULER_DURATION_BUCKETS);
-        assert_spec_matches_f64(&PROMETHEUS_DEF_BUCKETS);
-        assert_spec_matches_f64(&KUBELET_PLEG_RELIST_BUCKETS);
-        assert_spec_matches_f64(&KUBELET_POD_START_BUCKETS);
-        assert_spec_matches_f64(&PROXY_DURATION_BUCKETS);
-        assert_spec_matches_f64(&WORKQUEUE_DURATION_BUCKETS);
-    }
-
-    #[test]
-    fn request_sli_excludes_wait_and_webhooks_and_omits_dry_runs() {
-        let reg = MetricsRegistry::new();
-        let api = reg.apiserver();
-        let labels = ApiRequestLabels::new(
-            ApiVerb::Update,
-            "apps",
-            "v1",
-            "deployments",
-            RequestScope::Resource,
-        )
-        .with_subresource("status");
-        let elapsed = Duration::from_millis(950);
-        api.record_request(labels, HttpCode::Ok, elapsed);
-        api.observe_request_sli(labels.with_dry_run("All"), elapsed, Duration::ZERO);
-        assert!(api.request_sli_duration_seconds.is_empty());
-        api.observe_request_sli(labels, elapsed, Duration::from_millis(900));
-        api.observe_request_sli(labels, elapsed, Duration::from_secs(1));
-        let sli = api
-            .request_sli_duration_seconds
-            .get_by_labels([
-                "PUT",
-                "apps",
-                "v1",
-                "deployments",
-                "status",
-                "resource",
-                "apiserver",
-            ])
-            .unwrap()
-            .snapshot();
-        assert_eq!((sli.count, sli.sum_fixed), (2, 50 * MS));
-        assert_eq!(sli.cumulative_buckets.first(), Some(&2));
-        let mut out = String::new();
-        let text = crate::MetricsEncoder::new().encode_to_string(&reg, &mut out);
-        let line = text
-            .lines()
-            .find(|l| l.starts_with("apiserver_request_sli_duration_seconds_count{"))
-            .unwrap();
-        assert!(!line.contains("dry_run") && line.ends_with(" 2"), "{line}");
-        assert!(
-            text.lines()
-                .any(|l| l.starts_with("apiserver_request_duration_seconds_sum{")
-                    && l.ends_with(" 0.95"))
-        );
-        reg.reset();
-        assert!(
-            api.request_sli_duration_seconds
-                .iter()
-                .all(|(_, h)| h.is_empty())
-        );
-    }
-
-    #[test]
-    fn watch_list_and_scheduler_measurements_have_bounded_labels_and_reset() {
-        let reg = MetricsRegistry::new();
-        let api = reg.apiserver();
-        let watch = api
-            .watch_list_latency("apps", "v1", "deployments", RequestScope::Namespace)
-            .unwrap();
-        let scheduler = reg.scheduler();
-        let mut out = String::new();
-        let mut encoder = crate::MetricsEncoder::new();
-        let text = encoder.encode_to_string(&reg, &mut out);
-        assert!(!text.contains(names::APISERVER_WATCH_LIST_DURATION_SECONDS));
-        assert!(!text.contains(names::SCHEDULER_SCHEDULING_ALGORITHM_DURATION_SECONDS));
-
-        watch.observe_duration(&APISERVER_WATCH_LIST_BUCKETS, Duration::from_secs(100));
-        scheduler.observe_algorithm(Duration::from_millis(10));
-        for attempts in (0..=15).chain([u32::MAX]) {
-            scheduler.observe_pod_sli(attempts, Duration::from_secs(1));
-        }
-        scheduler.observe_bind("batch", true, Duration::from_micros(100));
-        scheduler.observe_bind("batch", false, Duration::from_millis(200));
-        assert_eq!(scheduler.pod_scheduling_sli_duration_seconds.len(), 15);
-        assert_eq!(reg.total_cardinality_dropped(), 0);
-        let text = encoder.encode_to_string(&reg, &mut out);
-        for line in [
-            r#"apiserver_watch_list_duration_seconds_bucket{group="apps",version="v1",resource="deployments",scope="namespace",le="90"} 0"#,
-            r#"apiserver_watch_list_duration_seconds_bucket{group="apps",version="v1",resource="deployments",scope="namespace",le="120"} 1"#,
-            "scheduler_scheduling_algorithm_duration_seconds_count 1",
-            r#"scheduler_pod_scheduling_sli_duration_seconds_count{attempts="15+"} 2"#,
-            r#"scheduler_framework_extension_point_duration_seconds_count{extension_point="Bind",status="Success",profile="batch"} 1"#,
-            r#"scheduler_framework_extension_point_duration_seconds_count{extension_point="Bind",status="Error",profile="batch"} 1"#,
-        ] {
-            assert!(text.lines().any(|l| l == line), "missing {line}");
-        }
-        reg.reset();
-        let text = encoder.encode_to_string(&reg, &mut out);
-        for name in [
-            names::APISERVER_WATCH_LIST_DURATION_SECONDS,
-            names::SCHEDULER_SCHEDULING_ALGORITHM_DURATION_SECONDS,
-            names::SCHEDULER_POD_SCHEDULING_SLI_DURATION_SECONDS,
-            names::SCHEDULER_FRAMEWORK_EXTENSION_POINT_DURATION_SECONDS,
-        ] {
-            assert!(!text.contains(name), "{name} survived reset");
-        }
-    }
-
-    #[test]
-    fn http_code_never_collapses_unknown_codes_to_other() {
-        let mut buf = [0u8; 5];
-        for (raw, expected) in [
-            (0u16, "0"),
-            (200, "200"),
-            (202, "202"),
-            (301, "301"),
-            (405, "405"),
-            (418, "418"),
-            (502, "502"),
-            (507, "507"),
-            (599, "599"),
-        ] {
-            let code = HttpCode::from_u16(raw);
-            assert_eq!(code.as_u16(), raw);
-            assert_eq!(code.format_into(&mut buf), expected);
-            assert_eq!(code.to_string(), expected);
-            assert_ne!(code.format_into(&mut buf), "other");
-        }
-        assert_eq!(HttpCode::Ok, HttpCode::Code(200));
-        assert_eq!(ApiVerb::Apply.as_str(), "APPLY");
-    }
-
-    #[test]
-    fn registry_reset_clears_resettable_collectors_and_leaves_scalar_gauges() {
-        let reg = MetricsRegistry::new();
-        let labels = ApiRequestLabels::new(ApiVerb::Get, "", "v1", "pods", RequestScope::Namespace);
-        reg.apiserver()
-            .record_request(labels, HttpCode::Ok, Duration::from_millis(5));
-        reg.apiserver()
-            .record_request(labels, HttpCode::Ok, Duration::from_millis(10));
-        reg.apiserver()
-            .inc_flowcontrol_rejected(FlowControlRejectReason::ConcurrencyLimit);
-        reg.etcd().set_object_count("pods", 42);
-        reg.etcd().db_total_size_in_bytes.set(8192);
-        reg.kubelet().running_pods.set(7);
-        reg.kubelet()
-            .running_containers
-            .set(ContainerState::Running, 11);
-
-        assert_eq!(
-            reg.apiserver()
-                .request_total
-                .get_by_labels([
-                    "GET",
-                    "",
-                    "",
-                    "v1",
-                    "pods",
-                    "",
-                    "namespace",
-                    "apiserver",
-                    "200"
-                ])
-                .unwrap()
-                .get(),
-            2
-        );
-
-        reg.reset();
-
-        assert_eq!(
-            reg.apiserver()
-                .request_total
-                .get_by_labels([
-                    "GET",
-                    "",
-                    "",
-                    "v1",
-                    "pods",
-                    "",
-                    "namespace",
-                    "apiserver",
-                    "200"
-                ])
-                .unwrap()
-                .get(),
-            0
-        );
-        assert!(
-            reg.apiserver()
-                .request_duration_seconds
-                .iter()
-                .all(|(_, h)| h.is_empty())
-        );
-        assert_eq!(
-            reg.apiserver()
-                .flowcontrol_rejected_total
-                .get(FlowControlRejectReason::ConcurrencyLimit)
-                .get(),
-            0
-        );
-        assert_eq!(
-            reg.etcd()
-                .object_counts
-                .get_by_labels(["pods"])
-                .unwrap()
-                .get(),
-            0
-        );
-        assert_eq!(
-            reg.kubelet()
-                .running_containers
-                .get(ContainerState::Running)
-                .get(),
-            0
-        );
-        // Scalar non-vec gauges are not ResettableCollector upstream.
-        assert_eq!(reg.etcd().db_total_size_in_bytes.get(), 8192);
-        assert_eq!(reg.kubelet().running_pods.get(), 7);
-        // Uninitialized subsystems stay lazy after reset.
-        assert!(reg.scheduler.get().is_none());
-        assert!(reg.proxy.get().is_none());
-    }
-}
+#[path = "k8s_tests.rs"]
+mod tests;

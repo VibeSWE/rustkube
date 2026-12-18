@@ -647,6 +647,7 @@ fn evaluate_snapshot(
     let inv = storage::extract_inventory(&src, &plan);
     evaluate_snapshot_plan(opts, &mut plan, checks);
     checks.push(evaluate_preserved_nodes(opts, &inv));
+    checks.push(evaluate_stale_pods(&inv));
     checks.push(evaluate_api_services(&inv));
     Some((plan, inv))
 }
@@ -1038,6 +1039,70 @@ fn format_api_service_names(items: &[&storage::ApiServiceInfo]) -> String {
     } else {
         shown.join(", ")
     }
+}
+
+fn evaluate_stale_pods(inv: &storage::SnapshotInventory) -> Check {
+    const SAMPLE_LIMIT: usize = 20;
+    if inv.stale_pods.is_empty() {
+        return Check::new(
+            Status::Pass,
+            "snapshot.stale_pods",
+            "snapshot",
+            "no stale or stuck Pods (Failed, Unknown, ContainerCreating, ContainerStatusUnknown) in snapshot",
+            "",
+            json!({
+                "stale_count": 0,
+                "by_reason": {},
+                "samples": [],
+            }),
+        );
+    }
+    let mut by_reason: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for p in &inv.stale_pods {
+        *by_reason.entry(p.reason.as_str()).or_insert(0) += 1;
+    }
+    let mut sorted: Vec<&storage::StalePodInfo> = inv.stale_pods.iter().collect();
+    sorted.sort_by(|a, b| a.namespace.cmp(&b.namespace).then(a.name.cmp(&b.name)));
+    let samples: Vec<Value> = sorted
+        .iter()
+        .take(SAMPLE_LIMIT)
+        .map(|p| {
+            json!({
+                "namespace": p.namespace,
+                "name": p.name,
+                "phase": p.phase,
+                "reason": p.reason,
+                "node_name": p.node_name,
+            })
+        })
+        .collect();
+    let breakdown = by_reason
+        .iter()
+        .map(|(r, c)| format!("{c} {r}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Check::new(
+        Status::Warn,
+        "snapshot.stale_pods",
+        "snapshot",
+        format!(
+            "{} stale or stuck Pod(s) ({breakdown}) will be imported verbatim; \
+             RustKube preserves imported Pod objects and PodGC only sweeps terminal Pods \
+             above 12,500, while Pending/ContainerCreating Pods without \
+             activeDeadlineSeconds retry indefinitely",
+            inv.stale_pods.len(),
+        ),
+        "review and delete unwanted terminal (Failed/Error), ContainerStatusUnknown, or \
+         long-stuck ContainerCreating Pods before or after cutover (e.g. \
+         `kubectl delete pod -n <ns> <name>`); for Pods pinned to un-rejoined legacy \
+         Nodes, remove them explicitly once the replacement workload is verified",
+        json!({
+            "stale_count": inv.stale_pods.len(),
+            "by_reason": by_reason,
+            "samples": samples,
+            "truncated": inv.stale_pods.len() > SAMPLE_LIMIT,
+        }),
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1869,4 +1934,46 @@ fn apply_single_flags(
         key_id: get("--kms-key-id"),
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod stale_pod_tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_stale_pods_warns_and_breaks_down_reasons() {
+        let empty = storage::SnapshotInventory::default();
+        let pass = evaluate_stale_pods(&empty);
+        assert_eq!(pass.status, Status::Pass);
+        assert_eq!(pass.id, "snapshot.stale_pods");
+
+        let mut inv = storage::SnapshotInventory::default();
+        inv.stale_pods.push(storage::StalePodInfo {
+            namespace: "ns-a".to_owned(),
+            name: "pod-stuck".to_owned(),
+            phase: "Pending".to_owned(),
+            reason: "ContainerCreating".to_owned(),
+            node_name: "node-1".to_owned(),
+        });
+        inv.stale_pods.push(storage::StalePodInfo {
+            namespace: "ns-b".to_owned(),
+            name: "pod-unknown".to_owned(),
+            phase: "Unknown".to_owned(),
+            reason: "ContainerStatusUnknown".to_owned(),
+            node_name: "node-2".to_owned(),
+        });
+        inv.stale_pods.push(storage::StalePodInfo {
+            namespace: "ns-a".to_owned(),
+            name: "pod-failed".to_owned(),
+            phase: "Failed".to_owned(),
+            reason: "Failed".to_owned(),
+            node_name: "node-1".to_owned(),
+        });
+        let warn = evaluate_stale_pods(&inv);
+        assert_eq!(warn.status, Status::Warn);
+        assert_eq!(warn.details["stale_count"], 3);
+        assert_eq!(warn.details["by_reason"]["ContainerCreating"], 1);
+        assert_eq!(warn.details["by_reason"]["ContainerStatusUnknown"], 1);
+        assert_eq!(warn.details["by_reason"]["Failed"], 1);
+    }
 }

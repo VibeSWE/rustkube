@@ -997,6 +997,11 @@ pub fn raft_log_observer() -> RaftObserver {
 }
 
 fn emit_raft_observation(o: &RaftObservation) {
+    if let RaftObservation::SlowPersist { fsync_ms, .. } = o {
+        rk_metrics::global()
+            .etcd()
+            .observe_wal_slow_persist(*fsync_ms);
+    }
     let level = if o.is_warning() {
         crate::log::LogLevel::Warn
     } else {

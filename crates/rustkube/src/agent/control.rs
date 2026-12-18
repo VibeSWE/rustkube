@@ -218,52 +218,108 @@ pub fn rejoin_summary(r: &RejoinReport) -> String {
     )
 }
 
-/// The bound control socket; removes its file on drop.
+/// The bound control socket; removes its own inode on drop.
 #[derive(Debug)]
 pub struct ControlServer {
     listener: UnixListener,
     path: PathBuf,
     owner_uid: u32,
+    dev: u64,
+    ino: u64,
+}
+
+fn control_lock_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_socket_lock(path: &Path) -> Result<std::fs::File, String> {
+    let lock_path = control_lock_path(path);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// Non-blocking probe of an existing Unix stream socket. Returns `Ok(true)` if
+/// stale (`ECONNREFUSED`), `Ok(false)` if a listener appears active (connected,
+/// in progress, or backlog full), or `Err` on any other error (e.g. `EACCES`).
+fn is_stale_socket(path: &Path) -> Result<bool, String> {
+    use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+
+    let addr =
+        SocketAddrUnix::new(path).map_err(|e| format!("socket path {}: {e}", path.display()))?;
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| format!("probe socket {}: {e}", path.display()))?;
+    match connect(&sock, &addr) {
+        Ok(()) | Err(Errno::INPROGRESS | Errno::AGAIN) => Ok(false),
+        Err(Errno::CONNREFUSED) => Ok(true),
+        Err(e) => Err(format!("probe {}: {e}", path.display())),
+    }
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        drop(std::fs::remove_file(&self.path));
+        let _lock = acquire_socket_lock(&self.path).ok();
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
+                drop(std::fs::remove_file(&self.path));
+            }
+        }
     }
 }
 
 impl ControlServer {
-    /// Binds `path` (`0600`). A stale socket (nothing accepts on it) is
-    /// replaced; a live one is refused.
+    /// Binds `path` (`0600`). A stale socket (`ECONNREFUSED`) is replaced under
+    /// `<path>.lock`; a live one (or a non-socket / symlink) is refused.
     ///
     /// # Errors
-    /// Another agent serves `path`, or the bind / chmod failed.
+    /// Another agent serves `path`, `path` is not a socket, or the lock / bind / chmod failed.
     pub fn bind(path: &Path) -> Result<Self, String> {
-        if path.exists() {
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(format!(
-                    "{}: another agent is already serving this data directory",
-                    path.display()
-                ));
+        let _lock = acquire_socket_lock(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(format!("{}: exists and is not a socket", path.display()));
+                }
+                if !is_stale_socket(path)? {
+                    return Err(format!(
+                        "{}: another agent is already serving this data directory",
+                        path.display()
+                    ));
+                }
+                std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
             }
-            let meta =
-                std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if !meta.file_type().is_socket() {
-                return Err(format!("{}: exists and is not a socket", path.display()));
-            }
-            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
         let listener =
             UnixListener::bind(path).map_err(|e| format!("bind {}: {e}", path.display()))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-        let owner_uid = std::fs::metadata(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .uid();
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
             listener,
             path: path.to_path_buf(),
-            owner_uid,
+            owner_uid: meta.uid(),
+            dev: meta.dev(),
+            ino: meta.ino(),
         })
     }
 
@@ -640,5 +696,35 @@ mod tests {
         serving.abort();
         drop(serving.await);
         drop(std::fs::remove_dir_all(sock.parent().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_dangling_symlink_and_drop_checks_inode() {
+        let dir = std::env::temp_dir().join(format!("rk-ctrl-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join(SOCKET_FILE);
+
+        // Dangling symlink must be refused as non-socket (not unlinked).
+        std::os::unix::fs::symlink(dir.join("missing.target"), &sock).unwrap();
+        let err = ControlServer::bind(&sock).unwrap_err();
+        assert!(err.contains("not a socket"), "{err}");
+        assert!(std::fs::symlink_metadata(&sock).is_ok());
+        std::fs::remove_file(&sock).unwrap();
+
+        // Bind first server, replace the socket path with a new socket inode,
+        // then drop the first server: it must NOT unlink the replacement socket.
+        let first = ControlServer::bind(&sock).unwrap();
+        let moved = dir.join("old.sock");
+        std::fs::rename(&sock, &moved).unwrap();
+        let second = ControlServer::bind(&sock).unwrap();
+        drop(first);
+        assert!(
+            std::fs::symlink_metadata(&sock).is_ok(),
+            "dropping the old ControlServer must not unlink the new server's socket"
+        );
+        drop(second);
+        assert!(std::fs::symlink_metadata(&sock).is_err());
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
