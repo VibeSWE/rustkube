@@ -2553,7 +2553,7 @@ async fn observe_stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, key: &UniqueVo
     let s = Arc::clone(shared);
     let seen = blocking(move || {
         let mounted = s.mounts.snapshot().map(|t| {
-            if block {
+            if block && root.as_ref().is_none_or(Root::is_block) {
                 observe::is_block_path(&staging)
             } else {
                 t.is_mount_point(&staging)
@@ -2566,7 +2566,7 @@ async fn observe_stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, key: &UniqueVo
         // kept as rejected evidence for every later re-stage.
         let rejected = (matches!(seen, Observed::Lost(_)) && now_mounted)
             .then(|| {
-                csi_block::capture_stage(&staging, block)
+                csi_block::capture_stage(&staging, block && observe::is_block_path(&staging))
                     .ok()
                     .map(|r| r.generation())
             })
@@ -2718,7 +2718,9 @@ fn adopt_unrecorded<B>(shared: &Shared<B>, st: &mut State, key: &UniqueVolumeNam
     let staging = shared
         .paths
         .csi_staging_path(&csi.driver, &csi.volume_handle);
-    let Ok(root) = csi_block::capture_stage(&staging, csi.block) else {
+    let Ok(root) =
+        csi_block::capture_stage(&staging, csi.block && observe::is_block_path(&staging))
+    else {
         return;
     };
     let identity = csi_identity(csi);
@@ -3687,9 +3689,23 @@ async fn stage<B: VolumeBackend>(
     let block = spec.block;
     let (mounted, root, uid_durable) = blocking(move || {
         let root = if block {
-            match csi_block::entry_exists(&staging) {
-                Ok(true) => Some(capture_stage(&s, &dir, &staging, &want, true)?),
-                Ok(false) => None,
+            // Per CSI spec, `staging_target_path` is created as a directory by
+            // `prepare_stage` even for `volumeMode: Block`. Drivers such as
+            // `csi-driver-host-path` leave that directory untouched (or stage
+            // files beneath it) without turning it into a block device node;
+            // treat an unmounted directory as a mountless stage while still
+            // capturing a block device node or mounted directory and holding
+            // unexpected non-directory/non-block entries (files or symlinks).
+            match csi_block::stage_entry(&staging) {
+                Ok(csi_block::StageEntry::Block | csi_block::StageEntry::Other) => {
+                    Some(capture_stage(&s, &dir, &staging, &want, true)?)
+                }
+                Ok(csi_block::StageEntry::Directory)
+                    if s.snapshot_mounts()?.is_mount_point(&staging) =>
+                {
+                    Some(capture_stage(&s, &dir, &staging, &want, false)?)
+                }
+                Ok(csi_block::StageEntry::Directory | csi_block::StageEntry::Absent) => None,
                 Err(e) => {
                     return Err(record_held(&dir, &format!("cannot stat stage path: {e}")));
                 }
@@ -3960,15 +3976,12 @@ fn check_stage_root<B: VolumeBackend>(
         return Ok(());
     }
     let at = shared.paths.csi_staging_path(driver, handle);
-    let present = if block {
-        observe::is_block_path(&at)
-    } else {
-        shared.snapshot_mounts()?.is_mount_point(&at)
-    };
+    let at_is_block = block && observe::is_block_path(&at);
+    let present = at_is_block || shared.snapshot_mounts()?.is_mount_point(&at);
     if !present {
         return Ok(());
     }
-    let root = csi_block::capture_stage(&at, block).map_err(|cause| {
+    let root = csi_block::capture_stage(&at, at_is_block).map_err(|cause| {
         record_held(dir, &format!("cannot verify mounted stage root ({cause})"))
     })?;
     let current = root.generation();
