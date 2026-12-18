@@ -21,10 +21,22 @@ on:
           - release
           - gate
         default: release
+      cargo_target_cpu:
+        description: "Optional -Ctarget-cpu for Cargo release builds (e.g. x86-64-v2 to match Forge)"
+        type: string
+        default: "x86-64-v2"
+      include_cargo_pgo:
+        description: "Also build & benchmark Cargo/LLVM PGO (3-way comparison)"
+        type: boolean
+        default: true
       include_debug_build:
         description: "Also benchmark cold debug & incremental rebuild speed"
         type: boolean
         default: true
+      incremental_iterations:
+        description: "Interleaved warm incremental rebuild iterations"
+        type: string
+        default: "5"
       build_jobs:
         description: "Parallel compile jobs (-j) for both Cargo and Forge"
         type: string
@@ -32,19 +44,35 @@ on:
       duration:
         description: "Seconds per API load test round (trained & untrained)"
         type: string
-        default: "30"
+        default: "20"
+      warmup:
+        description: "Warmup seconds before each API load test round"
+        type: string
+        default: "3"
       concurrency:
         description: "Concurrent API load worker threads"
         type: string
         default: "8"
       rounds:
-        description: "Interleaved ABBA rounds per API workload"
+        description: "Interleaved rounds per API workload"
         type: string
-        default: "2"
+        default: "6"
       import_objects:
         description: "ConfigMaps in offline snapshot import benchmark"
         type: string
         default: "8192"
+      import_iterations:
+        description: "Interleaved rounds for snapshot import"
+        type: string
+        default: "15"
+      pin_cpus:
+        description: "Pin server and load generator to disjoint CPU halves"
+        type: boolean
+        default: true
+      use_tmpfs:
+        description: "Place runtime temp/WAL directories on /dev/shm (tmpfs)"
+        type: boolean
+        default: true
       include_instruction_counts:
         description: "Collect deterministic instruction/cache counts (Valgrind Cachegrind) & hardware PMU when available"
         type: boolean
@@ -89,7 +117,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.100.1
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools
 
       - name: Install pinned Forge
         run: |
@@ -125,19 +153,38 @@ jobs:
         env:
           FORGE_POLICY: ${{ inputs.forge_policy || 'z' }}
           CARGO_RELEASE_PROFILE: ${{ inputs.cargo_release_profile || 'release' }}
+          CARGO_TARGET_CPU: ${{ inputs.cargo_target_cpu }}
+          INCLUDE_CARGO_PGO: ${{ inputs.include_cargo_pgo }}
           INCLUDE_DEBUG_BUILD: ${{ inputs.include_debug_build }}
+          INCREMENTAL_ITERATIONS: ${{ inputs.incremental_iterations || '5' }}
           INCLUDE_INSTRUCTION_COUNTS: ${{ inputs.include_instruction_counts }}
           CACHEGRIND_OBJECTS: ${{ inputs.cachegrind_objects || '512' }}
           BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
-          DURATION: ${{ inputs.duration || '30' }}
+          DURATION: ${{ inputs.duration || '20' }}
+          WARMUP: ${{ inputs.warmup || '3' }}
           CONCURRENCY: ${{ inputs.concurrency || '8' }}
-          ROUNDS: ${{ inputs.rounds || '2' }}
+          ROUNDS: ${{ inputs.rounds || '6' }}
           IMPORT_OBJECTS: ${{ inputs.import_objects || '8192' }}
+          IMPORT_ITERATIONS: ${{ inputs.import_iterations || '15' }}
+          PIN_CPUS: ${{ inputs.pin_cpus }}
+          USE_TMPFS: ${{ inputs.use_tmpfs }}
         run: |
           set -euo pipefail
           extra_args=()
           if [[ "${INCLUDE_DEBUG_BUILD}" == "true" ]]; then
             extra_args+=(--include-debug-build)
+          fi
+          if [[ "${INCLUDE_CARGO_PGO}" != "false" ]]; then
+            extra_args+=(--include-cargo-pgo)
+          fi
+          if [[ -n "${CARGO_TARGET_CPU}" ]]; then
+            extra_args+=(--cargo-target-cpu "$CARGO_TARGET_CPU")
+          fi
+          if [[ "${PIN_CPUS}" != "false" ]]; then
+            extra_args+=(--pin-cpus)
+          fi
+          if [[ "${USE_TMPFS}" != "false" ]]; then
+            extra_args+=(--use-tmpfs)
           fi
           if [[ "${INCLUDE_INSTRUCTION_COUNTS}" != "false" ]]; then
             extra_args+=(--include-instruction-counts --cachegrind-objects "$CACHEGRIND_OBJECTS")
@@ -149,10 +196,13 @@ jobs:
             --forge-policy "$FORGE_POLICY" \
             --cargo-release-profile "$CARGO_RELEASE_PROFILE" \
             --build-jobs "$BUILD_JOBS" \
+            --incremental-iterations "$INCREMENTAL_ITERATIONS" \
             --duration "$DURATION" \
+            --warmup "$WARMUP" \
             --concurrency "$CONCURRENCY" \
             --rounds "$ROUNDS" \
             --import-objects "$IMPORT_OBJECTS" \
+            --import-iterations "$IMPORT_ITERATIONS" \
             "${extra_args[@]}"
 
       - name: Job summary

@@ -541,6 +541,16 @@ Section Headers:
 
     def test_interleave_and_clean_env(self) -> None:
         self.assertEqual(bench.interleave_order(3), [["cargo", "forge"], ["forge", "cargo"], ["cargo", "forge"]])
+        order3 = bench.interleave_order(4, ("cargo", "cargo_pgo", "forge"))
+        self.assertEqual(
+            order3,
+            [
+                ["cargo", "cargo_pgo", "forge"],
+                ["forge", "cargo_pgo", "cargo"],
+                ["cargo_pgo", "forge", "cargo"],
+                ["cargo", "forge", "cargo_pgo"],
+            ],
+        )
         cleaned = bench.make_clean_env({
             "PATH": "/usr/bin",
             "CI": "true",
@@ -568,19 +578,38 @@ Section Headers:
     def test_parse_args_validation(self) -> None:
         parsed = bench.parse_args([
             "--out-dir", "/tmp/out", "--forge-policy", "mixed",
-            "--include-debug-build", "--include-instruction-counts", "--cachegrind-objects", "256",
+            "--cargo-target-cpu", "x86-64-v2", "--include-cargo-pgo",
+            "--include-debug-build", "--incremental-iterations", "7",
+            "--warmup", "2.5", "--pki-iterations", "11", "--pin-cpus", "--use-tmpfs",
+            "--include-instruction-counts", "--cachegrind-objects", "256",
         ])
         self.assertEqual(parsed.forge_policy, "mixed")
+        self.assertEqual(parsed.cargo_target_cpu, "x86-64-v2")
+        self.assertTrue(parsed.include_cargo_pgo)
         self.assertTrue(parsed.include_debug_build)
+        self.assertEqual(parsed.incremental_iterations, 7)
+        self.assertEqual(parsed.warmup, 2.5)
+        self.assertEqual(parsed.pki_iterations, 11)
+        self.assertTrue(parsed.pin_cpus)
+        self.assertTrue(parsed.use_tmpfs)
         self.assertTrue(parsed.include_instruction_counts)
         self.assertEqual(parsed.cachegrind_objects, 256)
+        defaults = bench.parse_args(["--out-dir", "/tmp/out"])
+        self.assertEqual(defaults.rounds, 6)
+        self.assertEqual(defaults.duration, 20.0)
+        self.assertEqual(defaults.warmup, 3.0)
+        self.assertEqual(defaults.import_iterations, 15)
+        self.assertEqual(defaults.incremental_iterations, 5)
         with open(os.devnull, "w") as devnull:
             old_err, sys.stderr = sys.stderr, devnull
             try:
                 for bad in (
                     ["--out-dir", "/tmp/out", "--build-jobs", "0"],
                     ["--out-dir", "/tmp/out", "--duration", "-1"],
+                    ["--out-dir", "/tmp/out", "--warmup", "-0.5"],
                     ["--out-dir", "/tmp/out", "--rounds", "0"],
+                    ["--out-dir", "/tmp/out", "--incremental-iterations", "0"],
+                    ["--out-dir", "/tmp/out", "--pki-iterations", "0"],
                     ["--out-dir", "/tmp/out", "--cachegrind-objects", "0"],
                 ):
                     with self.assertRaises(SystemExit):
@@ -595,6 +624,48 @@ class ReportRenderTest(unittest.TestCase):
         self.assertEqual(report.delta_info(100.0, 150.0, higher_is_better=True)["winner"], "forge")
         self.assertEqual(report.delta_info(100.0, 100.5, higher_is_better=True)["winner"], "tie")
         self.assertEqual(report.delta_info(100.0, 80.0, higher_is_better=True)["winner"], "cargo")
+
+    def test_bootstrap_ci_and_three_way_report(self) -> None:
+        agg = bench.aggregate_numeric([10.0, 12.0, 14.0, 16.0, 18.0])
+        self.assertEqual(agg["n"], 5)
+        self.assertEqual(agg["iqr"], 4.0)
+        self.assertLessEqual(agg["ci95_low"], agg["median"])
+        self.assertGreaterEqual(agg["ci95_high"], agg["median"])
+
+        sig = report.compare_samples_pct([100, 101, 99, 100, 102, 98], [120, 121, 119, 122, 118, 120])
+        assert sig is not None
+        self.assertTrue(sig["significant"])
+        self.assertGreater(sig["ci95_low"], 10.0)
+
+        noisy = report.fmt_delta_with_ci(
+            100.0, 104.0, higher_is_better=True,
+            cargo_samples=[90, 100, 110, 95, 105],
+            forge_samples=[92, 104, 112, 96, 108],
+        )
+        self.assertIn("95% CI", noisy)
+        self.assertIn("~noise", noisy)
+
+        data = sample_results()
+        data["environment"]["forge_version"] = "forge v0.2.3\ncargo 1.100.1"
+        data["config"].update({
+            "cargo_target_cpu": "x86-64-v2",
+            "include_cargo_pgo": True,
+            "warmup_s": 3.0,
+            "use_tmpfs": True,
+            "cpu_pinning": {"enabled": True, "server_cpus": [0, 1], "client_cpus": [2, 3]},
+        })
+        data["builds"]["release"]["cargo_pgo"] = {"wall_s": 600.0, "cpu_s": 900.0, "peak_rss_mib": 5100.0}
+        data["binary_size"]["release"]["cargo_pgo"] = {"mib": 43.2, "xz_mib": 12.4, "sha256": "e" * 64, "dynamic_lib_count": 3}
+        data["runtime"]["api_load"]["cargo_pgo"] = dict(data["runtime"]["api_load"]["cargo"], throughput_ops_s=4500.0)
+        data["runtime"]["api_untrained"]["cargo_pgo"] = dict(data["runtime"]["api_untrained"]["cargo"], throughput_ops_s=3100.0)
+        data["runtime"]["snapshot_import"]["cargo_pgo"] = dict(data["runtime"]["snapshot_import"]["cargo"], objects_per_s=82000.0)
+        md = report.render_markdown_summary(data)
+        self.assertIn("forge v0.2.3 · cargo 1.100.1", md)
+        self.assertIn("3-Way Comparison: Cargo (no PGO) vs Cargo (LLVM PGO) vs Forge (PGO)", md)
+        self.assertIn("x86-64-v2", md)
+        html_out = report.render_html(data)
+        self.assertIn("3-Way Comparison: Cargo (no PGO) vs Cargo (LLVM PGO) vs Forge (PGO)", html_out)
+        self.assertIn("pin_cpus=True", html_out)
 
     def test_html_report_self_contained_with_graphs_and_descriptions(self) -> None:
         data = sample_results(cpu_model='Evil <script>alert("xss")</script> CPU')

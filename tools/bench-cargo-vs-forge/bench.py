@@ -39,6 +39,7 @@ import lzma
 import math
 import os
 import platform
+import random
 import re
 import resource
 import shutil
@@ -513,19 +514,57 @@ def parse_readelf_sections(output: str) -> dict[str, int]:
     return buckets
 
 
-def interleave_order(rounds: int) -> list[list[str]]:
-    """ABBA round schedule so runner drift affects Cargo and Forge symmetrically."""
-    return [["cargo", "forge"] if r % 2 == 0 else ["forge", "cargo"] for r in range(rounds)]
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    k = (len(sorted_vals) - 1) * p
+    lo = math.floor(k)
+    hi = math.ceil(k)
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
 
 
-def aggregate_numeric(values: list[float]) -> dict[str, float]:
+def interleave_order(rounds: int, tools: tuple[str, ...] | list[str] = ("cargo", "forge")) -> list[list[str]]:
+    """Interleaved round schedule (ABBA for 2 tools, rotated/mirrored for 3+) to cancel runner drift."""
+    seq = list(tools)
+    n = len(seq)
+    if n <= 2:
+        return [seq if r % 2 == 0 else list(reversed(seq)) for r in range(rounds)]
+    out: list[list[str]] = []
+    for r in range(rounds):
+        shift = (r // 2) % n
+        rot = seq[shift:] + seq[:shift]
+        out.append(rot if r % 2 == 0 else list(reversed(rot)))
+    return out
+
+
+def aggregate_numeric(values: list[float], *, n_boot: int = 1000) -> dict[str, Any]:
     if not values:
-        return {"median": 0.0, "mean": 0.0, "min": 0.0, "max": 0.0}
+        return {"n": 0, "median": 0.0, "mean": 0.0, "min": 0.0, "max": 0.0, "iqr": 0.0, "ci95_low": 0.0, "ci95_high": 0.0, "samples": []}
+    ordered = sorted(values)
+    n = len(ordered)
+    med = statistics.median(ordered)
+    iqr = _percentile(ordered, 0.75) - _percentile(ordered, 0.25)
+    if n >= 2 and n_boot > 0:
+        rng = random.Random(0)
+        boots = sorted(statistics.median(rng.choices(ordered, k=n)) for _ in range(n_boot))
+        ci_lo = _percentile(boots, 0.025)
+        ci_hi = _percentile(boots, 0.975)
+    else:
+        ci_lo = ci_hi = med
     return {
-        "median": round(statistics.median(values), 3),
-        "mean": round(statistics.fmean(values), 3),
-        "min": round(min(values), 3),
-        "max": round(max(values), 3),
+        "n": n,
+        "median": round(med, 3),
+        "mean": round(statistics.fmean(ordered), 3),
+        "min": round(ordered[0], 3),
+        "max": round(ordered[-1], 3),
+        "iqr": round(iqr, 3),
+        "ci95_low": round(ci_lo, 3),
+        "ci95_high": round(ci_hi, 3),
+        "samples": [round(v, 3) for v in values],
     }
 
 
@@ -688,7 +727,7 @@ def run_monitored(
     interval_s: float = 0.25,
 ) -> dict[str, Any]:
     """Execute a subprocess in its own process group while capturing wall, CPU, and RSS."""
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     r_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     stdout_dest: Any
     log_fp = None
@@ -714,7 +753,7 @@ def run_monitored(
             out_bytes, _ = proc.communicate()
         else:
             proc.wait()
-        wall_s = time.monotonic() - t0
+        wall_s = time.perf_counter() - t0
         mon_stats = mon.stop()
         r_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     finally:
@@ -737,8 +776,8 @@ def run_monitored(
         raise RuntimeError(f"command exited {proc.returncode}: {' '.join(cmd)}\n{tail}")
     return {
         "cmd": [str(c) for c in cmd],
-        "wall_s": round(wall_s, 3),
-        "cpu_s": round(cpu_total, 3),
+        "wall_s": round(wall_s, 6),
+        "cpu_s": round(cpu_total, 6),
         "cpu_user_s": round(cpu_user, 3),
         "cpu_sys_s": round(cpu_sys, 3),
         "avg_cpu_pct": round(avg_cpu_pct, 1),
@@ -800,7 +839,7 @@ def collect_environment(
         "rustc_version": cmd_out([rustc_bin, "--version"]),
         "rustc_verbose": cmd_out([rustc_bin, "-vV"]),
         "cargo_version": cmd_out([cargo_bin, "--version"]),
-        "forge_version": cmd_out([str(forge_bin), "--version"]),
+        "forge_version": " · ".join(line.strip() for line in cmd_out([str(forge_bin), "--version"]).splitlines() if line.strip()),
         "forge_backend": str(forge_backend),
         "forge_policy": forge_policy,
         "cargo_release_profile": cargo_profile,
@@ -901,6 +940,201 @@ def make_forge_env(
     return env
 
 
+def _append_rustflag(env: dict[str, str], flag: str) -> None:
+    if "CARGO_ENCODED_RUSTFLAGS" in env and env["CARGO_ENCODED_RUSTFLAGS"]:
+        env["CARGO_ENCODED_RUSTFLAGS"] = f"{env['CARGO_ENCODED_RUSTFLAGS']}\x1f{flag}"
+    else:
+        existing = env.get("RUSTFLAGS", "").strip()
+        env["RUSTFLAGS"] = f"{existing} {flag}".strip() if existing else flag
+
+
+def find_llvm_profdata() -> str:
+    found = shutil.which("llvm-profdata")
+    if found:
+        return found
+    try:
+        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        rustc_v = subprocess.check_output(["rustc", "-vV"], text=True)
+        m = re.search(r"^host:\s*(\S+)", rustc_v, re.MULTILINE)
+        if m:
+            candidate = Path(sysroot) / "lib" / "rustlib" / m.group(1) / "bin" / "llvm-profdata"
+            if candidate.is_file():
+                return str(candidate)
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    raise SystemExit("llvm-profdata not found. Install the rustup 'llvm-tools' component for --include-cargo-pgo.")
+
+
+def resolve_cpu_pinning(enabled: bool) -> dict[str, Any]:
+    if not enabled or not hasattr(os, "sched_getaffinity"):
+        return {"enabled": False, "server_cpus": [], "client_cpus": []}
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 2:
+        return {"enabled": False, "server_cpus": [], "client_cpus": []}
+    half = len(cpus) // 2
+    return {"enabled": True, "server_cpus": cpus[:half], "client_cpus": cpus[half:]}
+
+
+def resolve_tmp_base(use_tmpfs: bool) -> str | None:
+    if use_tmpfs and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        return "/dev/shm"
+    return None
+
+
+def _build_cargo_llvm_pgo(
+    *,
+    cargo_bin: str,
+    profile: str,
+    build_jobs: int,
+    target_cpu: str,
+    work_dir: Path,
+    logs_dir: Path,
+) -> tuple[dict[str, Any], Path]:
+    profdata_bin = find_llvm_profdata()
+    pgo_dir = work_dir / "cargo-pgo-run"
+    prof_raw_dir = pgo_dir / "profiles"
+    pgo_target = work_dir / "target-release-cargo-pgo"
+    prof_raw_dir.mkdir(parents=True, exist_ok=True)
+    merged = pgo_dir / "merged.profdata"
+
+    gen_env = make_clean_env(os.environ)
+    gen_env["CARGO_INCREMENTAL"] = "0"
+    if target_cpu:
+        _append_rustflag(gen_env, f"-Ctarget-cpu={target_cpu}")
+    _append_rustflag(gen_env, f"-Cprofile-generate={prof_raw_dir}")
+    gen_cmd = [
+        cargo_bin, "build", "--locked", "--profile", profile,
+        "-p", "rustkube", "--bin", "rustkube", f"-j{build_jobs}",
+        "--config", f"profile.{profile}.strip=false",
+        "--target-dir", str(pgo_target),
+    ]
+    print(f"==> [Build] Cargo LLVM PGO pass 1/gen (--profile {profile}, -j{build_jobs})...", flush=True)
+    gen_log = logs_dir / "build-release-cargo-pgo-gen.log"
+    gen_res = attach_build_log_metrics(
+        run_monitored(gen_cmd, env=gen_env, cwd=REPO_ROOT, log_path=gen_log), gen_log
+    )
+    inst_bin = pgo_target / profile / "rustkube"
+    if not inst_bin.is_file():
+        raise RuntimeError(f"Expected instrumented Cargo binary at {inst_bin}")
+
+    # Match tools/forge-pgo/forge_pgo.py's exact training workload (4096-obj dry import + 6s API load).
+    fp_mod = _load_module("rk_forge_pgo_train", REPO_ROOT / "tools" / "forge-pgo" / "forge_pgo.py")
+    sample = pgo_dir / "configmaps.json"
+    fp_mod.fixture(sample)
+    train_env = make_clean_env(os.environ)
+    train_env.pop("LLVM_PROFILE_FILE", None)
+    print("==> [Build] Cargo LLVM PGO training (import + 6s API)...", flush=True)
+    t_imp = run_monitored(
+        [str(inst_bin), "migrate", "import-snapshot", str(sample), "--format", "bundle",
+         "--data-dir", str(pgo_dir / "scratch"), "--dry-run", "-o", "json"],
+        env=train_env, cwd=REPO_ROOT,
+    )
+    snap = json.loads(t_imp["stdout"])
+    if not snap.get("ok") or snap.get("transcoded") != 4096 or snap.get("rejected"):
+        raise RuntimeError(f"Cargo PGO training import failed: {snap}")
+    t_api = run_monitored(
+        [sys.executable, "-B", str(REPO_ROOT / "tools" / "load-test" / "load_test.py"),
+         "--bin-dir", str(inst_bin.parent), "--concurrency", "4", "--duration", "6",
+         "--list-every", "3", "--max-error-rate", "0", "--report-out", str(pgo_dir / "training.json")],
+        env=train_env, cwd=REPO_ROOT, log_path=logs_dir / "build-release-cargo-pgo-train-api.log",
+    )
+    api_report = json.loads((pgo_dir / "training.json").read_text())
+    if not api_report.get("ok") or api_report["metrics"]["errors"]:
+        raise RuntimeError(f"Cargo PGO training API failed: {api_report}")
+    if not list(prof_raw_dir.glob("*.profraw")):
+        raise RuntimeError(f"No .profraw files generated in {prof_raw_dir}")
+
+    t_merge = run_monitored(
+        [profdata_bin, "merge", "-o", str(merged), str(prof_raw_dir)],
+        env=train_env, cwd=REPO_ROOT, log_path=logs_dir / "build-release-cargo-pgo-merge.log",
+    )
+    shutil.rmtree(prof_raw_dir, ignore_errors=True)
+    shutil.rmtree(pgo_dir / "scratch", ignore_errors=True)
+
+    use_env = make_clean_env(os.environ)
+    use_env["CARGO_INCREMENTAL"] = "0"
+    if target_cpu:
+        _append_rustflag(use_env, f"-Ctarget-cpu={target_cpu}")
+    _append_rustflag(use_env, f"-Cprofile-use={merged}")
+    use_cmd = [
+        cargo_bin, "build", "--locked", "--profile", profile,
+        "-p", "rustkube", "--bin", "rustkube", f"-j{build_jobs}",
+        "--target-dir", str(pgo_target),
+    ]
+    print(f"==> [Build] Cargo LLVM PGO pass 2/use (--profile {profile}, -j{build_jobs})...", flush=True)
+    use_log = logs_dir / "build-release-cargo-pgo-use.log"
+    use_res = attach_build_log_metrics(
+        run_monitored(use_cmd, env=use_env, cwd=REPO_ROOT, log_path=use_log), use_log
+    )
+    pgo_bin = pgo_target / profile / "rustkube"
+    if not pgo_bin.is_file():
+        raise RuntimeError(f"Expected Cargo LLVM PGO binary at {pgo_bin}")
+
+    out_dir = work_dir / "bin" / "cargo_pgo"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_bin = out_dir / "rustkube"
+    shutil.copy2(pgo_bin, final_bin)
+    shutil.rmtree(pgo_target, ignore_errors=True)
+
+    total_wall = gen_res["wall_s"] + t_imp["wall_s"] + t_api["wall_s"] + t_merge["wall_s"] + use_res["wall_s"]
+    total_cpu = gen_res["cpu_s"] + t_imp["cpu_s"] + t_api["cpu_s"] + t_merge["cpu_s"] + use_res["cpu_s"]
+    summary: dict[str, Any] = {
+        "cmd": use_cmd,
+        "wall_s": round(total_wall, 6),
+        "cpu_s": round(total_cpu, 6),
+        "peak_rss_mib": max(gen_res["peak_rss_mib"], use_res["peak_rss_mib"]),
+        "phases": {
+            "gen_s": round(gen_res["wall_s"], 3),
+            "train_import_s": round(t_imp["wall_s"], 3),
+            "train_api_s": round(t_api["wall_s"], 3),
+            "merge_s": round(t_merge["wall_s"], 3),
+            "use_s": round(use_res["wall_s"], 3),
+        },
+    }
+    return summary, final_bin
+
+
+def _run_repeated_incremental(
+    *,
+    label: str,
+    src_path: Path,
+    orig_bytes: bytes,
+    cargo_cmd: list[str],
+    forge_cmd: list[str],
+    cargo_env: dict[str, str],
+    forge_env: dict[str, str],
+    logs_dir: Path,
+    log_prefix: str,
+    iterations: int,
+) -> dict[str, dict[str, Any]]:
+    samples: dict[str, list[dict[str, Any]]] = {"cargo": [], "forge": []}
+    for i, order in enumerate(interleave_order(iterations), start=2):
+        src_path.write_bytes(orig_bytes + f"\n// bench-cargo-vs-forge incremental nonce {i}\n".encode())
+        time.sleep(0.05)
+        for tool in order:
+            log_p = logs_dir / f"{log_prefix}-{i}-{tool}.log"
+            cmd = cargo_cmd if tool == "cargo" else forge_cmd
+            env = cargo_env if tool == "cargo" else forge_env
+            res = attach_build_log_metrics(run_monitored(cmd, env=env, cwd=REPO_ROOT, log_path=log_p), log_p)
+            samples[tool].append(res)
+    out: dict[str, dict[str, Any]] = {}
+    for tool in ("cargo", "forge"):
+        runs = samples[tool]
+        walls = [r["wall_s"] for r in runs]
+        med = statistics.median(walls)
+        rep = dict(min(runs, key=lambda r: abs(r["wall_s"] - med)))
+        rep["wall_s"] = round(med, 6)
+        rep["wall_s_stats"] = aggregate_numeric(walls)
+        rep["wall_s_samples"] = [round(w, 6) for w in walls]
+        rep["iterations"] = iterations
+        out[tool] = rep
+    print(
+        f"    {label} median ({iterations}x): cargo={out['cargo']['wall_s']:.3f}s forge={out['forge']['wall_s']:.3f}s",
+        flush=True,
+    )
+    return out
+
+
 def run_build_benchmarks(
     args: argparse.Namespace,
     work_dir: Path,
@@ -910,10 +1144,12 @@ def run_build_benchmarks(
     forge_bin: Path,
     forge_backend: Path,
     forge_version: str,
-) -> tuple[dict[str, Any], Path, Path, Path | None, Path | None]:
+) -> tuple[dict[str, Any], Path, Path, Path | None, Path | None, Path | None]:
     builds: dict[str, Any] = {}
     cargo_env = make_clean_env(os.environ)
     cargo_env["CARGO_INCREMENTAL"] = "0"
+    if args.cargo_target_cpu:
+        _append_rustflag(cargo_env, f"-Ctarget-cpu={args.cargo_target_cpu}")
 
     # Pre-fetch crate sources outside timing so network never skews compile speed.
     print("==> Pre-fetching Cargo dependencies (--locked)...", flush=True)
@@ -987,6 +1223,18 @@ def run_build_benchmarks(
         "forge": forge_rel_res,
     }
 
+    cargo_pgo_bin_path: Path | None = None
+    if args.include_cargo_pgo:
+        cargo_pgo_res, cargo_pgo_bin_path = _build_cargo_llvm_pgo(
+            cargo_bin=cargo_bin,
+            profile=args.cargo_release_profile,
+            build_jobs=args.build_jobs,
+            target_cpu=args.cargo_target_cpu,
+            work_dir=work_dir,
+            logs_dir=logs_dir,
+        )
+        builds["release"]["cargo_pgo"] = cargo_pgo_res
+
     # 2. Optional Debug cold + incremental rebuild benchmarks
     cargo_dbg_bin: Path | None = None
     forge_dbg_bin: Path | None = None
@@ -1053,18 +1301,22 @@ def run_build_benchmarks(
             )
             builds["incremental_bin"] = {"cargo": cargo_inc_bin, "forge": forge_inc_bin}
 
-            main_rs.write_bytes(orig_main + b"\n// bench-cargo-vs-forge incremental nonce 2\n")
-            time.sleep(0.05)
-            print("==> [Build] Incremental rebuild edit #2 warm (leaf binary: rustkube)...", flush=True)
-            c2_log = logs_dir / "build-inc-bin-warm-cargo.log"
-            f2_log = logs_dir / "build-inc-bin-warm-forge.log"
-            cargo_inc_bin_warm = attach_build_log_metrics(
-                run_monitored(cargo_dbg_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=c2_log), c2_log
+            print(
+                f"==> [Build] Incremental rebuild warm ({args.incremental_iterations}x interleaved, leaf binary: rustkube)...",
+                flush=True,
             )
-            forge_inc_bin_warm = attach_build_log_metrics(
-                run_monitored(forge_dbg_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=f2_log), f2_log
+            builds["incremental_bin_warm"] = _run_repeated_incremental(
+                label="incremental_bin_warm",
+                src_path=main_rs,
+                orig_bytes=orig_main,
+                cargo_cmd=cargo_dbg_cmd,
+                forge_cmd=forge_dbg_cmd,
+                cargo_env=cargo_dbg_env,
+                forge_env=forge_dbg_env,
+                logs_dir=logs_dir,
+                log_prefix="build-inc-bin-warm",
+                iterations=args.incremental_iterations,
             )
-            builds["incremental_bin_warm"] = {"cargo": cargo_inc_bin_warm, "forge": forge_inc_bin_warm}
         finally:
             main_rs.write_bytes(orig_main)
 
@@ -1093,18 +1345,22 @@ def run_build_benchmarks(
             )
             builds["incremental_hot_lib"] = {"cargo": cargo_inc_lib, "forge": forge_inc_lib}
 
-            wire_rs.write_bytes(orig_wire + b"\n// bench-cargo-vs-forge incremental nonce 2\n")
-            time.sleep(0.05)
-            print("==> [Build] Incremental rebuild edit #2 warm (hot kernel lib: rk-wire)...", flush=True)
-            cl2_log = logs_dir / "build-inc-lib-warm-cargo.log"
-            fl2_log = logs_dir / "build-inc-lib-warm-forge.log"
-            cargo_inc_lib_warm = attach_build_log_metrics(
-                run_monitored(cargo_wire_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=cl2_log), cl2_log
+            print(
+                f"==> [Build] Incremental rebuild warm ({args.incremental_iterations}x interleaved, hot kernel lib: rk-wire)...",
+                flush=True,
             )
-            forge_inc_lib_warm = attach_build_log_metrics(
-                run_monitored(forge_wire_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=fl2_log), fl2_log
+            builds["incremental_hot_lib_warm"] = _run_repeated_incremental(
+                label="incremental_hot_lib_warm",
+                src_path=wire_rs,
+                orig_bytes=orig_wire,
+                cargo_cmd=cargo_wire_cmd,
+                forge_cmd=forge_wire_cmd,
+                cargo_env=cargo_dbg_env,
+                forge_env=forge_dbg_env,
+                logs_dir=logs_dir,
+                log_prefix="build-inc-lib-warm",
+                iterations=args.incremental_iterations,
             )
-            builds["incremental_hot_lib_warm"] = {"cargo": cargo_inc_lib_warm, "forge": forge_inc_lib_warm}
         finally:
             wire_rs.write_bytes(orig_wire)
 
@@ -1112,7 +1368,7 @@ def run_build_benchmarks(
         shutil.rmtree(forge_dbg_target, ignore_errors=True)
         shutil.rmtree(forge_dbg_store, ignore_errors=True)
 
-    return builds, final_cargo_bin, final_forge_bin, cargo_dbg_bin, forge_dbg_bin
+    return builds, final_cargo_bin, final_forge_bin, cargo_pgo_bin_path, cargo_dbg_bin, forge_dbg_bin
 
 
 # ---------------------------------------------------------------------------
@@ -1201,7 +1457,14 @@ class VerbSamples:
         }
 
 
-def _boot_server(binary: Path, root: Path, lt: Any, ha: Any) -> tuple[subprocess.Popen[bytes], int, ssl.SSLContext, float, Path]:
+def _boot_server(
+    binary: Path,
+    root: Path,
+    lt: Any,
+    ha: Any,
+    *,
+    server_cpus: list[int] | None = None,
+) -> tuple[subprocess.Popen[bytes], int, ssl.SSLContext, float, Path]:
     pki_dir = root / "pki"
     kms_key = root / "kms.key"
     kms_key.write_bytes(os.urandom(32))
@@ -1229,6 +1492,11 @@ def _boot_server(binary: Path, root: Path, lt: Any, ha: Any) -> tuple[subprocess
     t0 = time.perf_counter()
     with log_path.open("wb") as log:
         proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    if server_cpus and hasattr(os, "sched_setaffinity"):
+        try:
+            os.sched_setaffinity(proc.pid, set(server_cpus))
+        except OSError:
+            pass
     lt.wait_ready(api_port, ctx, proc, timeout=45.0)
     ready_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return proc, api_port, ctx, ready_ms, log_path
@@ -1287,6 +1555,23 @@ class PerfStatAttach:
         return parsed
 
 
+def _with_client_affinity(client_cpus: list[int] | None, fn: Any) -> Any:
+    if not client_cpus or not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        return fn()
+    orig = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, set(client_cpus))
+    except OSError:
+        return fn()
+    try:
+        return fn()
+    finally:
+        try:
+            os.sched_setaffinity(0, orig)
+        except OSError:
+            pass
+
+
 def run_api_trained_round(
     binary: Path,
     duration: float,
@@ -1294,12 +1579,22 @@ def run_api_trained_round(
     lt: Any,
     ha: Any,
     perf_probe: dict[str, Any] | None = None,
+    *,
+    warmup: float = 0.0,
+    server_cpus: list[int] | None = None,
+    client_cpus: list[int] | None = None,
+    tmp_base: str | None = None,
 ) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="rk-bench-api-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="rk-bench-api-", dir=tmp_base) as tmp:
         root = Path(tmp)
-        proc, api_port, ctx, ready_ms, _ = _boot_server(binary, root, lt, ha)
+        proc, api_port, ctx, ready_ms, _ = _boot_server(binary, root, lt, ha, server_cpus=server_cpus)
         try:
             idle_rss_mib = read_pid_rss_mib(proc.pid)
+            if warmup > 0.0:
+                warm_args = argparse.Namespace(concurrency=concurrency, duration=warmup, list_every=5)
+                _, warm_failures = _with_client_affinity(client_cpus, lambda: lt.run_workers(warm_args, api_port, ctx))
+                if warm_failures:
+                    raise RuntimeError(f"api_load warmup failures: {warm_failures}")
             pre_scrape = _scrape_process_metrics(api_port, ctx, lt, ha)
             pre_cpu = float(pre_scrape.get("process_cpu_seconds_total", 0.0))
             pre_ops = read_proc_op_counters(proc.pid)
@@ -1309,7 +1604,7 @@ def run_api_trained_round(
             mon.start()
             pmu_att.start()
             worker_args = argparse.Namespace(concurrency=concurrency, duration=duration, list_every=5)
-            snap, failures = lt.run_workers(worker_args, api_port, ctx)
+            snap, failures = _with_client_affinity(client_cpus, lambda: lt.run_workers(worker_args, api_port, ctx))
             pmu_stats = pmu_att.stop(snap["ops"])
             mon_stats = mon.stop()
 
@@ -1367,11 +1662,16 @@ def run_api_untrained_round(
     lt: Any,
     ha: Any,
     perf_probe: dict[str, Any] | None = None,
+    *,
+    warmup: float = 0.0,
+    server_cpus: list[int] | None = None,
+    client_cpus: list[int] | None = None,
+    tmp_base: str | None = None,
 ) -> dict[str, Any]:
     """Untrained workload: encrypted Secrets (rk-crypto-kms), merge-patch (rk-ssa), filtered 4KiB LISTs."""
-    with tempfile.TemporaryDirectory(prefix="rk-bench-untrained-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="rk-bench-untrained-", dir=tmp_base) as tmp:
         root = Path(tmp)
-        proc, api_port, ctx, ready_ms, _ = _boot_server(binary, root, lt, ha)
+        proc, api_port, ctx, ready_ms, _ = _boot_server(binary, root, lt, ha, server_cpus=server_cpus)
         try:
             # Pre-populate 100 ConfigMaps (4 KiB payload each) + 60 encrypted Secrets.
             seed_client = BenchClient("127.0.0.1", api_port, ctx)
@@ -1412,76 +1712,88 @@ def run_api_untrained_round(
                 seed_client.close()
 
             idle_rss_mib = read_pid_rss_mib(proc.pid)
+
+            def _run_phase(phase_dur: float, prefix: str) -> tuple[dict[str, Any], list[str]]:
+                phase_samples = VerbSamples(UNTRAINED_VERBS, lt)
+                stop = threading.Event()
+                phase_failures: list[str] = []
+                flock = threading.Lock()
+
+                def worker_fn(wid: int) -> None:
+                    client = BenchClient("127.0.0.1", api_port, ctx)
+                    sec_base = "/api/v1/namespaces/default/secrets"
+                    cm_base = "/api/v1/namespaces/default/configmaps"
+                    target_cm = f"{cm_base}/seed-cm-{wid % 100:03d}"
+
+                    def do(verb: str, method: str, path: str, body: str | None = None, ct: str = "application/json") -> None:
+                        t = time.perf_counter()
+                        try:
+                            status, _, secs = client.request(method, path, body=body, content_type=ct)
+                            phase_samples.record(verb, secs, status)
+                        except (http.client.HTTPException, OSError):
+                            phase_samples.record(verb, time.perf_counter() - t, None)
+
+                    i = 0
+                    try:
+                        while not stop.is_set():
+                            sname = f"{prefix}-sec-{wid}-{i}"
+                            spath = f"{sec_base}/{sname}"
+                            sbody = json.dumps({
+                                "apiVersion": "v1",
+                                "kind": "Secret",
+                                "metadata": {
+                                    "name": sname,
+                                    "namespace": "default",
+                                    "labels": {"bench": "untrained", "worker": str(wid)},
+                                },
+                                "type": "Opaque",
+                                "data": {"payload": secret_b64},
+                            })
+                            do("secret_create", "POST", sec_base, sbody)
+                            do("secret_get", "GET", spath)
+                            patch_body = json.dumps({"data": {"rev": f"{wid}-{i}"}})
+                            do("cm_patch", "PATCH", target_cm, patch_body, "application/merge-patch+json")
+                            if i % 3 == 0:
+                                do("cm_list", "GET", f"{cm_base}?labelSelector=tier%3Dapp&limit=200")
+                            if i % 4 == 0:
+                                do("secret_list", "GET", f"{sec_base}?labelSelector=tier%3Dsecret&limit=100")
+                            do("secret_delete", "DELETE", spath)
+                            i += 1
+                    except Exception as exc:  # noqa: BLE001
+                        with flock:
+                            phase_failures.append(f"untrained-{wid}: {exc}")
+                        stop.set()
+                    finally:
+                        client.close()
+
+                def _spawn() -> float:
+                    threads = [threading.Thread(target=worker_fn, args=(w,), daemon=True) for w in range(concurrency)]
+                    t_start = time.perf_counter()
+                    for th in threads:
+                        th.start()
+                    stop.wait(phase_dur)
+                    stop.set()
+                    for th in threads:
+                        th.join(timeout=15.0)
+                    return time.perf_counter() - t_start
+
+                elapsed_s = _with_client_affinity(client_cpus, _spawn)
+                return phase_samples.snapshot(elapsed_s), phase_failures
+
+            if warmup > 0.0:
+                _, warm_failures = _run_phase(warmup, "uw")
+                if warm_failures:
+                    raise RuntimeError(f"api_untrained warmup failures: {warm_failures}")
+
             pre_scrape = _scrape_process_metrics(api_port, ctx, lt, ha)
             pre_cpu = float(pre_scrape.get("process_cpu_seconds_total", 0.0))
             pre_ops = read_proc_op_counters(proc.pid)
-
-            samples = VerbSamples(UNTRAINED_VERBS, lt)
-            stop = threading.Event()
-            failures: list[str] = []
-            flock = threading.Lock()
-
-            def worker_fn(wid: int) -> None:
-                client = BenchClient("127.0.0.1", api_port, ctx)
-                sec_base = "/api/v1/namespaces/default/secrets"
-                cm_base = "/api/v1/namespaces/default/configmaps"
-                target_cm = f"{cm_base}/seed-cm-{wid % 100:03d}"
-
-                def do(verb: str, method: str, path: str, body: str | None = None, ct: str = "application/json") -> None:
-                    t = time.perf_counter()
-                    try:
-                        status, _, secs = client.request(method, path, body=body, content_type=ct)
-                        samples.record(verb, secs, status)
-                    except (http.client.HTTPException, OSError):
-                        samples.record(verb, time.perf_counter() - t, None)
-
-                i = 0
-                try:
-                    while not stop.is_set():
-                        sname = f"u-sec-{wid}-{i}"
-                        spath = f"{sec_base}/{sname}"
-                        sbody = json.dumps({
-                            "apiVersion": "v1",
-                            "kind": "Secret",
-                            "metadata": {
-                                "name": sname,
-                                "namespace": "default",
-                                "labels": {"bench": "untrained", "worker": str(wid)},
-                            },
-                            "type": "Opaque",
-                            "data": {"payload": secret_b64},
-                        })
-                        do("secret_create", "POST", sec_base, sbody)
-                        do("secret_get", "GET", spath)
-                        patch_body = json.dumps({"data": {"rev": f"{wid}-{i}"}})
-                        do("cm_patch", "PATCH", target_cm, patch_body, "application/merge-patch+json")
-                        if i % 3 == 0:
-                            do("cm_list", "GET", f"{cm_base}?labelSelector=tier%3Dapp&limit=200")
-                        if i % 4 == 0:
-                            do("secret_list", "GET", f"{sec_base}?labelSelector=tier%3Dsecret&limit=100")
-                        do("secret_delete", "DELETE", spath)
-                        i += 1
-                except Exception as exc:  # noqa: BLE001
-                    with flock:
-                        failures.append(f"untrained-{wid}: {exc}")
-                    stop.set()
-                finally:
-                    client.close()
 
             mon = ProcMonitor(proc.pid, interval_s=0.25, track_group=False)
             pmu_att = PerfStatAttach(proc.pid, perf_probe)
             mon.start()
             pmu_att.start()
-            threads = [threading.Thread(target=worker_fn, args=(w,), daemon=True) for w in range(concurrency)]
-            t_start = time.monotonic()
-            for th in threads:
-                th.start()
-            stop.wait(duration)
-            stop.set()
-            for th in threads:
-                th.join(timeout=15.0)
-            elapsed_s = time.monotonic() - t_start
-            snap = samples.snapshot(elapsed_s)
+            snap, failures = _run_phase(duration, "u")
             pmu_stats = pmu_att.stop(snap["ops"])
             mon_stats = mon.stop()
 
@@ -1549,6 +1861,10 @@ def aggregate_api_rounds(round_list: list[dict[str, Any]], verbs: tuple[str, ...
         "throughput_ops_s": round(med_tp, 2),
         "throughput_mean_ops_s": round(statistics.fmean([r["throughput_ops_s"] for r in round_list]), 2),
         "throughput_rounds": [r["throughput_ops_s"] for r in round_list],
+        "worst_p99_rounds": [r["worst_p99_ms"] for r in round_list],
+        "ops_per_cpu_rounds": [r["ops_per_cpu_s"] for r in round_list],
+        "startup_ready_rounds": [r["startup_ready_ms"] for r in round_list],
+        "peak_rss_rounds": [r["peak_rss_mib"] for r in round_list],
         "ops_total": sum(r["ops"] for r in round_list),
         "errors_total": sum(r["errors"] for r in round_list),
         "error_rate": round(safe_div(sum(r["errors"] for r in round_list), sum(r["ops"] for r in round_list)), 6),
@@ -1611,47 +1927,57 @@ def generate_snapshot_fixture(path: Path, count: int) -> int:
 
 
 def run_snapshot_import_bench(
-    binaries: dict[str, Path], count: int, iterations: int, work_dir: Path
+    binaries: dict[str, Path],
+    count: int,
+    iterations: int,
+    work_dir: Path,
+    *,
+    tmp_base: str | None = None,
 ) -> dict[str, Any]:
-    fixture = work_dir / "snapshot-fixture.json"
+    tools = tuple(binaries.keys())
+    fixture = (Path(tmp_base) if tmp_base else work_dir) / f"rk-snapshot-fixture-{os.getpid()}.json"
     fixture_bytes = generate_snapshot_fixture(fixture, count)
     env = make_clean_env(os.environ)
-    raw_runs: dict[str, list[dict[str, Any]]] = {"cargo": [], "forge": []}
-    checkpoints: dict[str, set[str]] = {"cargo": set(), "forge": set()}
+    raw_runs: dict[str, list[dict[str, Any]]] = {t: [] for t in tools}
+    checkpoints: dict[str, set[str]] = {t: set() for t in tools}
 
-    for round_order in interleave_order(iterations):
-        for tool in round_order:
-            with tempfile.TemporaryDirectory(prefix=f"rk-snap-{tool}-") as tmp:
-                cmd = [
-                    str(binaries[tool]), "migrate", "import-snapshot", str(fixture),
-                    "--format", "bundle", "--data-dir", str(Path(tmp) / "data"),
-                    "--dry-run", "-o", "json",
-                ]
-                res = run_monitored(cmd, env=env, cwd=REPO_ROOT, interval_s=0.05)
-                payload = json.loads(res["stdout"])
-                if not payload.get("ok") or payload.get("transcoded") != count or payload.get("rejected"):
-                    raise RuntimeError(f"{tool} snapshot import failed: {payload}")
-                checkpoints[tool].add(payload["checkpoint_sha256"])
-                raw_runs[tool].append({
-                    "wall_ms": round(res["wall_s"] * 1000.0, 2),
-                    "cpu_s": res["cpu_s"],
-                    "peak_rss_mib": res["peak_rss_mib"],
-                    "minflt": res.get("minflt", 0),
-                    "ctxt_switches": res.get("voluntary_ctxt_switches", 0) + res.get("nonvoluntary_ctxt_switches", 0),
-                    "objects_per_s": round(safe_div(count, res["wall_s"]), 1),
-                    "mib_per_s": round(safe_div(fixture_bytes / (1024 * 1024), res["wall_s"]), 2),
-                })
+    try:
+        for round_order in interleave_order(iterations, tools):
+            for tool in round_order:
+                with tempfile.TemporaryDirectory(prefix=f"rk-snap-{tool}-", dir=tmp_base) as tmp:
+                    cmd = [
+                        str(binaries[tool]), "migrate", "import-snapshot", str(fixture),
+                        "--format", "bundle", "--data-dir", str(Path(tmp) / "data"),
+                        "--dry-run", "-o", "json",
+                    ]
+                    res = run_monitored(cmd, env=env, cwd=REPO_ROOT, interval_s=0.05)
+                    payload = json.loads(res["stdout"])
+                    if not payload.get("ok") or payload.get("transcoded") != count or payload.get("rejected"):
+                        raise RuntimeError(f"{tool} snapshot import failed: {payload}")
+                    checkpoints[tool].add(payload["checkpoint_sha256"])
+                    raw_runs[tool].append({
+                        "wall_ms": round(res["wall_s"] * 1000.0, 3),
+                        "cpu_s": res["cpu_s"],
+                        "peak_rss_mib": res["peak_rss_mib"],
+                        "minflt": res.get("minflt", 0),
+                        "ctxt_switches": res.get("voluntary_ctxt_switches", 0) + res.get("nonvoluntary_ctxt_switches", 0),
+                        "objects_per_s": round(safe_div(count, res["wall_s"]), 1),
+                        "mib_per_s": round(safe_div(fixture_bytes / (1024 * 1024), res["wall_s"]), 2),
+                    })
+    finally:
+        fixture.unlink(missing_ok=True)
 
-    parity_ok = len(checkpoints["cargo"]) == 1 and checkpoints["cargo"] == checkpoints["forge"]
+    ref_set = checkpoints["cargo"]
+    parity_ok = len(ref_set) == 1 and all(checkpoints[t] == ref_set for t in tools)
     summary: dict[str, Any] = {
         "objects": count,
         "fixture_mib": round(fixture_bytes / (1024 * 1024), 2),
         "iterations": iterations,
         "checkpoint_parity_ok": parity_ok,
-        "checkpoint_sha256": next(iter(checkpoints["cargo"])) if parity_ok else "MISMATCH",
+        "checkpoint_sha256": next(iter(ref_set)) if parity_ok else "MISMATCH",
     }
     k_obj = count / 1000.0
-    for tool in ("cargo", "forge"):
+    for tool in tools:
         runs = raw_runs[tool]
         med_ms = statistics.median([r["wall_ms"] for r in runs])
         med_minflt = statistics.median([r["minflt"] for r in runs])
@@ -1659,6 +1985,7 @@ def run_snapshot_import_bench(
         summary[tool] = {
             "wall_ms": aggregate_numeric([r["wall_ms"] for r in runs]),
             "objects_per_s": round(safe_div(count, med_ms / 1000.0), 1),
+            "objects_per_s_samples": [r["objects_per_s"] for r in runs],
             "mib_per_s": round(safe_div(fixture_bytes / (1024 * 1024), med_ms / 1000.0), 2),
             "cpu_s": round(statistics.median([r["cpu_s"] for r in runs]), 3),
             "peak_rss_mib": round(max(r["peak_rss_mib"] for r in runs), 2),
@@ -1668,10 +1995,17 @@ def run_snapshot_import_bench(
     return summary
 
 
-def run_cli_ops_bench(binaries: dict[str, Path], cold_iters: int = 15, pki_iters: int = 5) -> dict[str, Any]:
+def run_cli_ops_bench(
+    binaries: dict[str, Path],
+    cold_iters: int = 15,
+    pki_iters: int = 15,
+    *,
+    tmp_base: str | None = None,
+) -> dict[str, Any]:
+    tools = tuple(binaries.keys())
     env = make_clean_env(os.environ)
-    features_ms: dict[str, list[float]] = {"cargo": [], "forge": []}
-    for order in interleave_order(cold_iters):
+    features_ms: dict[str, list[float]] = {t: [] for t in tools}
+    for order in interleave_order(cold_iters, tools):
         for tool in order:
             t0 = time.perf_counter()
             proc = subprocess.run(
@@ -1680,41 +2014,34 @@ def run_cli_ops_bench(binaries: dict[str, Path], cold_iters: int = 15, pki_iters
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             json.loads(proc.stdout)
-            features_ms[tool].append(round(elapsed_ms, 2))
+            features_ms[tool].append(round(elapsed_ms, 3))
 
-    pki_runs: dict[str, list[dict[str, float]]] = {"cargo": [], "forge": []}
-    for order in interleave_order(pki_iters):
+    pki_runs: dict[str, list[dict[str, float]]] = {t: [] for t in tools}
+    for order in interleave_order(pki_iters, tools):
         for tool in order:
-            with tempfile.TemporaryDirectory(prefix=f"rk-pki-{tool}-") as tmp:
+            with tempfile.TemporaryDirectory(prefix=f"rk-pki-{tool}-", dir=tmp_base) as tmp:
                 res = run_monitored(
                     [str(binaries[tool]), "ha-pki", "--out", str(Path(tmp) / "pki"), "--voters", "1,2,3"],
                     env=env, cwd=REPO_ROOT, interval_s=0.05,
                 )
                 pki_runs[tool].append({
-                    "wall_ms": round(res["wall_s"] * 1000.0, 2),
+                    "wall_ms": round(res["wall_s"] * 1000.0, 3),
                     "cpu_s": res["cpu_s"],
                     "peak_rss_mib": res["peak_rss_mib"],
                 })
 
+    cold_out: dict[str, Any] = {"iterations": cold_iters}
+    pki_out: dict[str, Any] = {"iterations": pki_iters}
+    for tool in tools:
+        cold_out[tool] = {"wall_ms": aggregate_numeric(features_ms[tool])}
+        pki_out[tool] = {
+            "wall_ms": aggregate_numeric([r["wall_ms"] for r in pki_runs[tool]]),
+            "cpu_s": round(statistics.median([r["cpu_s"] for r in pki_runs[tool]]), 6),
+            "peak_rss_mib": round(max(r["peak_rss_mib"] for r in pki_runs[tool]), 2),
+        }
     return {
-        "features_cold_start": {
-            "iterations": cold_iters,
-            "cargo": {"wall_ms": aggregate_numeric(features_ms["cargo"])},
-            "forge": {"wall_ms": aggregate_numeric(features_ms["forge"])},
-        },
-        "ha_pki_3voter": {
-            "iterations": pki_iters,
-            "cargo": {
-                "wall_ms": aggregate_numeric([r["wall_ms"] for r in pki_runs["cargo"]]),
-                "cpu_s": round(statistics.median([r["cpu_s"] for r in pki_runs["cargo"]]), 3),
-                "peak_rss_mib": round(max(r["peak_rss_mib"] for r in pki_runs["cargo"]), 2),
-            },
-            "forge": {
-                "wall_ms": aggregate_numeric([r["wall_ms"] for r in pki_runs["forge"]]),
-                "cpu_s": round(statistics.median([r["cpu_s"] for r in pki_runs["forge"]]), 3),
-                "peak_rss_mib": round(max(r["peak_rss_mib"] for r in pki_runs["forge"]), 2),
-            },
-        },
+        "features_cold_start": cold_out,
+        "ha_pki_3voter": pki_out,
     }
 
 
@@ -1777,7 +2104,8 @@ def run_instruction_counts_bench(
         generate_snapshot_fixture(cg_fixture, cachegrind_objects)
         cg_snap: dict[str, Any] = {"objects": cachegrind_objects}
         cg_shas: dict[str, str] = {}
-        for tool in ("cargo", "forge"):
+        tools = tuple(binaries.keys())
+        for tool in tools:
             with tempfile.TemporaryDirectory(prefix=f"rk-cg-snap-{tool}-") as tmp:
                 cg_out = logs_dir / f"cachegrind-snapshot-{tool}.out"
                 cmd = [
@@ -1796,10 +2124,12 @@ def run_instruction_counts_bench(
                 stats["data_refs_per_object"] = round(safe_div(stats["data_refs"], cachegrind_objects), 1)
                 stats["branch_misses_per_object"] = round(safe_div(stats["branch_misses"], cachegrind_objects), 2)
                 cg_snap[tool] = stats
-        cg_snap["checkpoint_parity_ok"] = cg_shas.get("cargo") == cg_shas.get("forge") and bool(cg_shas.get("cargo"))
+        cg_ref = cg_shas.get("cargo", "")
+        cg_snap["checkpoint_parity_ok"] = bool(cg_ref) and all(cg_shas.get(t) == cg_ref for t in tools)
 
         cg_pki: dict[str, Any] = {}
-        for tool in ("cargo", "forge"):
+        tools = tuple(binaries.keys())
+        for tool in tools:
             with tempfile.TemporaryDirectory(prefix=f"rk-cg-pki-{tool}-") as tmp:
                 cg_out = logs_dir / f"cachegrind-ha-pki-{tool}.out"
                 cmd = [str(binaries[tool]), "ha-pki", "--out", str(Path(tmp) / "pki"), "--voters", "1,2,3"]
@@ -1815,7 +2145,8 @@ def run_instruction_counts_bench(
         if not pf_fixture.is_file():
             generate_snapshot_fixture(pf_fixture, import_objects)
         pf_snap: dict[str, Any] = {"objects": import_objects}
-        for tool in ("cargo", "forge"):
+        tools = tuple(binaries.keys())
+        for tool in tools:
             with tempfile.TemporaryDirectory(prefix=f"rk-perf-snap-{tool}-") as tmp:
                 cmd = [
                     str(binaries[tool]), "migrate", "import-snapshot", str(pf_fixture),
@@ -1832,7 +2163,8 @@ def run_instruction_counts_bench(
                 pf_snap[tool] = stats
 
         pf_pki: dict[str, Any] = {}
-        for tool in ("cargo", "forge"):
+        tools = tuple(binaries.keys())
+        for tool in tools:
             with tempfile.TemporaryDirectory(prefix=f"rk-perf-pki-{tool}-") as tmp:
                 cmd = [str(binaries[tool]), "ha-pki", "--out", str(Path(tmp) / "pki"), "--voters", "1,2,3"]
                 print(f"==> [Instructions: perf stat] 3-voter ha-pki ({tool})...", flush=True)
@@ -1856,13 +2188,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--forge-version", default=os.environ.get("FORGE_VERSION", "v0.2.3"))
     p.add_argument("--forge-policy", choices=("z", "mixed"), default="z")
     p.add_argument("--cargo-release-profile", choices=("release", "gate"), default="release")
+    p.add_argument("--cargo-target-cpu", default="", help="Optional -Ctarget-cpu=... passed to Cargo release builds (e.g. x86-64-v2)")
+    p.add_argument("--include-cargo-pgo", action="store_true", help="Also build & benchmark Cargo/LLVM PGO (3-way comparison)")
     p.add_argument("--build-jobs", type=int, default=4)
     p.add_argument("--include-debug-build", action="store_true", help="Also benchmark debug cold & incremental builds")
-    p.add_argument("--duration", type=float, default=30.0, help="Seconds per API load test round")
+    p.add_argument("--incremental-iterations", type=int, default=5, help="Interleaved warm incremental rebuild iterations")
+    p.add_argument("--duration", type=float, default=20.0, help="Seconds per API load test round")
+    p.add_argument("--warmup", type=float, default=3.0, help="Warmup seconds before each API load test round")
     p.add_argument("--concurrency", type=int, default=8, help="API load worker threads")
-    p.add_argument("--rounds", type=int, default=2, help="Interleaved ABBA rounds for API workloads")
+    p.add_argument("--rounds", type=int, default=6, help="Interleaved ABBA rounds for API workloads")
     p.add_argument("--import-objects", type=int, default=8192, help="ConfigMaps in snapshot import benchmark")
-    p.add_argument("--import-iterations", type=int, default=3, help="Interleaved rounds for snapshot import")
+    p.add_argument("--import-iterations", type=int, default=15, help="Interleaved rounds for snapshot import")
+    p.add_argument("--pki-iterations", type=int, default=15, help="Interleaved rounds for 3-voter ha-pki benchmark")
+    p.add_argument("--pin-cpus", action="store_true", help="Pin server and load generator to disjoint CPU halves on Linux")
+    p.add_argument("--use-tmpfs", action="store_true", help="Place runtime temp/WAL directories under /dev/shm when writable")
     p.add_argument(
         "--include-instruction-counts", action="store_true",
         help="Collect deterministic cachegrind instruction/cache counts & hardware PMU counters when available",
@@ -1873,8 +2212,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--build-jobs must be >= 1")
     if not math.isfinite(args.duration) or args.duration <= 0:
         p.error("--duration must be positive")
+    if not math.isfinite(args.warmup) or args.warmup < 0:
+        p.error("--warmup must be >= 0")
     if args.concurrency < 1 or args.rounds < 1:
         p.error("--concurrency and --rounds must be >= 1")
+    if args.incremental_iterations < 1 or args.pki_iterations < 1:
+        p.error("--incremental-iterations and --pki-iterations must be >= 1")
     if args.import_objects < 1 or args.import_iterations < 1 or args.cachegrind_objects < 1:
         p.error("--import-objects, --import-iterations, and --cachegrind-objects must be >= 1")
     return args
@@ -1920,62 +2263,78 @@ def main(argv: list[str] | None = None) -> int:
     lt = _load_module("rk_load_test", REPO_ROOT / "tools" / "load-test" / "load_test.py")
     ha = sys.modules["server_ha_gate"]
 
+    cpu_pin = resolve_cpu_pinning(args.pin_cpus)
+    tmp_base = resolve_tmp_base(args.use_tmpfs)
+    server_cpus = cpu_pin["server_cpus"] if cpu_pin["enabled"] else None
+    client_cpus = cpu_pin["client_cpus"] if cpu_pin["enabled"] else None
+    if args.pin_cpus:
+        print(f"==> CPU pinning: enabled={cpu_pin['enabled']} server={cpu_pin['server_cpus']} client={cpu_pin['client_cpus']}", flush=True)
+    if args.use_tmpfs:
+        print(f"==> Runtime tmpfs dir: {tmp_base or 'unavailable (using default tmp)'}", flush=True)
+
     with tempfile.TemporaryDirectory(prefix="rk-cargo-vs-forge-") as tmp:
         work_dir = Path(tmp)
-        builds, cargo_bin_path, forge_bin_path, cargo_dbg_path, forge_dbg_path = run_build_benchmarks(
+        builds, cargo_bin_path, forge_bin_path, cargo_pgo_bin_path, cargo_dbg_path, forge_dbg_path = run_build_benchmarks(
             args, work_dir, logs_dir, cargo_bin, forge_home, forge_bin, forge_backend, args.forge_version
         )
 
         print("==> [Size] Analyzing release binaries and ELF sections...", flush=True)
-        binary_size: dict[str, Any] = {
-            "release": {
-                "cargo": analyze_binary(cargo_bin_path, readelf_log=logs_dir / "readelf-release-cargo.txt"),
-                "forge": analyze_binary(forge_bin_path, readelf_log=logs_dir / "readelf-release-forge.txt"),
-            }
+        rel_sizes: dict[str, Any] = {
+            "cargo": analyze_binary(cargo_bin_path, readelf_log=logs_dir / "readelf-release-cargo.txt"),
+            "forge": analyze_binary(forge_bin_path, readelf_log=logs_dir / "readelf-release-forge.txt"),
         }
+        if cargo_pgo_bin_path is not None:
+            rel_sizes["cargo_pgo"] = analyze_binary(
+                cargo_pgo_bin_path, readelf_log=logs_dir / "readelf-release-cargo-pgo.txt"
+            )
+        binary_size: dict[str, Any] = {"release": rel_sizes}
         if cargo_dbg_path and forge_dbg_path:
             binary_size["debug"] = {
                 "cargo": analyze_binary(cargo_dbg_path, readelf_log=logs_dir / "readelf-debug-cargo.txt"),
                 "forge": analyze_binary(forge_dbg_path, readelf_log=logs_dir / "readelf-debug-forge.txt"),
             }
 
-        binaries = {"cargo": cargo_bin_path, "forge": forge_bin_path}
+        binaries: dict[str, Path] = {"cargo": cargo_bin_path}
+        if cargo_pgo_bin_path is not None:
+            binaries["cargo_pgo"] = cargo_pgo_bin_path
+        binaries["forge"] = forge_bin_path
+        tools = tuple(binaries.keys())
 
-        # Runtime Suite A: Trained API Load Test (ConfigMap CRUD + List, ABBA rounds)
-        trained_rounds: dict[str, list[dict[str, Any]]] = {"cargo": [], "forge": []}
-        for r_idx, order in enumerate(interleave_order(args.rounds), start=1):
+        # Runtime Suite A: Trained API Load Test (ConfigMap CRUD + List, interleaved rounds)
+        trained_rounds: dict[str, list[dict[str, Any]]] = {t: [] for t in tools}
+        for r_idx, order in enumerate(interleave_order(args.rounds, tools), start=1):
             for tool in order:
                 print(
-                    f"==> [Runtime: API CRUD] Round {r_idx}/{args.rounds} ({tool}, {args.duration:.0f}s, {args.concurrency} workers)...",
+                    f"==> [Runtime: API CRUD] Round {r_idx}/{args.rounds} ({tool}, {args.warmup:.0f}s warm + {args.duration:.0f}s, {args.concurrency} workers)...",
                     flush=True,
                 )
                 trained_rounds[tool].append(
-                    run_api_trained_round(binaries[tool], args.duration, args.concurrency, lt, ha, perf_probe)
+                    run_api_trained_round(
+                        binaries[tool], args.duration, args.concurrency, lt, ha, perf_probe,
+                        warmup=args.warmup, server_cpus=server_cpus, client_cpus=client_cpus, tmp_base=tmp_base,
+                    )
                 )
-        api_load = {
-            "duration_s": args.duration,
-            "concurrency": args.concurrency,
-            "cargo": aggregate_api_rounds(trained_rounds["cargo"], lt.VERBS),
-            "forge": aggregate_api_rounds(trained_rounds["forge"], lt.VERBS),
-        }
+        api_load: dict[str, Any] = {"duration_s": args.duration, "warmup_s": args.warmup, "concurrency": args.concurrency}
+        for tool in tools:
+            api_load[tool] = aggregate_api_rounds(trained_rounds[tool], lt.VERBS)
 
         # Runtime Suite B: Untrained API Workload (Encrypted Secrets + Merge-Patch + 4KiB Filtered LISTs)
-        untrained_rounds: dict[str, list[dict[str, Any]]] = {"cargo": [], "forge": []}
-        for r_idx, order in enumerate(interleave_order(args.rounds), start=1):
+        untrained_rounds: dict[str, list[dict[str, Any]]] = {t: [] for t in tools}
+        for r_idx, order in enumerate(interleave_order(args.rounds, tools), start=1):
             for tool in order:
                 print(
-                    f"==> [Runtime: API Untrained] Round {r_idx}/{args.rounds} ({tool}, {args.duration:.0f}s, {args.concurrency} workers)...",
+                    f"==> [Runtime: API Untrained] Round {r_idx}/{args.rounds} ({tool}, {args.warmup:.0f}s warm + {args.duration:.0f}s, {args.concurrency} workers)...",
                     flush=True,
                 )
                 untrained_rounds[tool].append(
-                    run_api_untrained_round(binaries[tool], args.duration, args.concurrency, lt, ha, perf_probe)
+                    run_api_untrained_round(
+                        binaries[tool], args.duration, args.concurrency, lt, ha, perf_probe,
+                        warmup=args.warmup, server_cpus=server_cpus, client_cpus=client_cpus, tmp_base=tmp_base,
+                    )
                 )
-        api_untrained = {
-            "duration_s": args.duration,
-            "concurrency": args.concurrency,
-            "cargo": aggregate_api_rounds(untrained_rounds["cargo"], UNTRAINED_VERBS),
-            "forge": aggregate_api_rounds(untrained_rounds["forge"], UNTRAINED_VERBS),
-        }
+        api_untrained: dict[str, Any] = {"duration_s": args.duration, "warmup_s": args.warmup, "concurrency": args.concurrency}
+        for tool in tools:
+            api_untrained[tool] = aggregate_api_rounds(untrained_rounds[tool], UNTRAINED_VERBS)
 
         # Runtime Suite C: Offline Snapshot Import / Transcode
         print(
@@ -1983,12 +2342,15 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         snapshot_import = run_snapshot_import_bench(
-            binaries, args.import_objects, args.import_iterations, work_dir
+            binaries, args.import_objects, args.import_iterations, work_dir, tmp_base=tmp_base
         )
 
         # Runtime Suite D: CLI Cold Start & 3-Voter Crypto PKI Generation
-        print("==> [Runtime: CLI & Crypto PKI] Running cold-start and ha-pki benchmarks...", flush=True)
-        cli_ops = run_cli_ops_bench(binaries)
+        print(
+            f"==> [Runtime: CLI & Crypto PKI] Running cold-start and ha-pki ({args.pki_iterations}x) benchmarks...",
+            flush=True,
+        )
+        cli_ops = run_cli_ops_bench(binaries, pki_iters=args.pki_iterations, tmp_base=tmp_base)
 
         # Runtime Suite E: Deterministic Instruction/Cache Counts & Hardware PMU Counters
         instruction_counts: dict[str, Any] | None = None
@@ -2018,15 +2380,22 @@ def main(argv: list[str] | None = None) -> int:
         "config": {
             "forge_policy": args.forge_policy,
             "cargo_release_profile": args.cargo_release_profile,
+            "cargo_target_cpu": args.cargo_target_cpu,
+            "include_cargo_pgo": args.include_cargo_pgo,
             "build_jobs": args.build_jobs,
             "include_debug_build": args.include_debug_build,
+            "incremental_iterations": args.incremental_iterations,
             "include_instruction_counts": args.include_instruction_counts,
             "cachegrind_objects": args.cachegrind_objects,
             "duration_s": args.duration,
+            "warmup_s": args.warmup,
             "concurrency": args.concurrency,
             "rounds": args.rounds,
             "import_objects": args.import_objects,
             "import_iterations": args.import_iterations,
+            "pki_iterations": args.pki_iterations,
+            "cpu_pinning": cpu_pin,
+            "use_tmpfs": bool(tmp_base),
         },
         "builds": builds,
         "binary_size": binary_size,
