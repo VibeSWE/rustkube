@@ -1,0 +1,29 @@
+[package]
+name = "kctl-cmd-stream"
+description = "Tier-2 streaming & interactive commands: logs, exec, attach, port-forward, cp, debug, proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "http1", "http2", "tokio"] }
+kctl-client.workspace = true
+kctl-cmd-core.workspace = true
+kctl-discovery.workspace = true
+kctl-dyndoc.workspace = true
+kctl-kubeconfig.workspace = true
+kctl-stream.workspace = true
+kctl-wire.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,4 @@
+# Golden fixtures contain only synthetic FAKE-TEST-ONLY credentials.
+# Override the repository-level `kubeconfig*` secret guard for this corpus.
+!kubeconfig/
+!kubeconfig/**

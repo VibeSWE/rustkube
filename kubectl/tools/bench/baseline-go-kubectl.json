@@ -1,0 +1,112 @@
+{
+  "benchmarks": {
+    "cold_complete": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "__complete",
+        "get"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 55.311,
+      "p50_ms": 63.36,
+      "p95_ms": 68.191,
+      "peak_rss_kib": 144448,
+      "supported": true
+    },
+    "cold_help": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "--help"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 53.815,
+      "p50_ms": 61.18,
+      "p95_ms": 80.227,
+      "peak_rss_kib": 144660,
+      "supported": true
+    },
+    "cold_version_client": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "version",
+        "--client"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 53.945,
+      "p50_ms": 58.241,
+      "p95_ms": 76.118,
+      "peak_rss_kib": 144716,
+      "supported": true
+    },
+    "kustomize_build": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "kustomize",
+        "<builtin-synthetic-fixture>"
+      ],
+      "exit_code": 0,
+      "iterations": 15,
+      "min_ms": 107.747,
+      "p50_ms": 118.288,
+      "p95_ms": 143.87,
+      "peak_rss_kib": 179760,
+      "supported": true
+    },
+    "list_10k_jsonpath": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "--kubeconfig",
+        "<temp-kubeconfig>",
+        "--cache-dir",
+        "<temp-cache-dir>",
+        "get",
+        "pods",
+        "-A",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}{\"\\t\"}{.status.phase}{\"\\n\"}{end}",
+        "--request-timeout=30s"
+      ],
+      "exit_code": 0,
+      "iterations": 5,
+      "min_ms": 942.393,
+      "p50_ms": 959.11,
+      "p95_ms": 1107.62,
+      "peak_rss_kib": 315136,
+      "supported": true
+    },
+    "list_10k_wide": {
+      "command": [
+        "/usr/local/bin/kubectl",
+        "--kubeconfig",
+        "<temp-kubeconfig>",
+        "--cache-dir",
+        "<temp-cache-dir>",
+        "get",
+        "pods",
+        "-A",
+        "-o",
+        "wide",
+        "--request-timeout=30s"
+      ],
+      "exit_code": 0,
+      "iterations": 5,
+      "min_ms": 244.399,
+      "p50_ms": 253.409,
+      "p95_ms": 259.142,
+      "peak_rss_kib": 199268,
+      "supported": true
+    }
+  },
+  "binary": {
+    "bin_path": "/usr/local/bin/kubectl",
+    "binary_size_bytes": 81678498,
+    "resolved_realpath": "/usr/local/bin/k3s",
+    "version_stdout": "Client Version: v1.37.2+k3s1\nKustomize Version: v5.8.1"
+  },
+  "host": "ajs-mini-pc-02",
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-17T17:27:49Z"
+}

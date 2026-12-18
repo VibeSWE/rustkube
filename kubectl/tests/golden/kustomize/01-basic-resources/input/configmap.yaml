@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: basic-config
+  labels:
+    app.kubernetes.io/name: basic-web
+    app.kubernetes.io/component: config
+data:
+  APP_MODE: golden
+  GREETING: "hello from golden corpus"

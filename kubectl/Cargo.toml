@@ -1,0 +1,239 @@
+# Independent Rust `kubectl` (`kctl`) workspace — strict 4-tier Cargo DAG.
+# Zero dependencies on `rk-*` / `rustkube*` crates (`./dev xtask dep-lint` enforced).
+#
+#   Tier 0 (pure data & hot kernels, opt-level = 3, zero async / zero I/O):
+#     crates/kctl-dyndoc      flat-arena dynamic JSON/YAML DOM + ScratchBuf
+#     crates/kctl-yaml        bounded Kubernetes YAML 1.2 parser & canonical emitter
+#     crates/kctl-wire        k8s\0 Protobuf, JSON, Table, PartialObjectMetadata & watch codecs
+#     crates/kctl-patch       RFC 6902, RFC 7386, SMP, 3-way merge & SSA helpers
+#     crates/kctl-query       compiled K8s jsonpath, custom-columns & --sort-by
+#     crates/kctl-table       zero-alloc column formatter & streaming tabwriter
+#   Tier 1 (domain & protocol engines):
+#     crates/kctl-openapi     compact OpenAPI v2/v3 schema index, SMP keys & validation
+#     crates/kctl-kustomize   Day-1 native Kustomize v5 engine (opt-level = 3, zero async)
+#     crates/kctl-kubeconfig  KUBECONFIG merge, exec credential plugins & proxy config
+#     crates/kctl-client      pooled HTTP/2 hyper + tokio-rustls (ring) remote client
+#     crates/kctl-discovery   Aggregated Discovery v2 + binary mmap disk cache + RESTMapper
+#     crates/kctl-stream      SPDY/3.1, WebSocket v1-v5, port-forward & tar framing (opt-level = 3)
+#     crates/kctl-gotemplate  upstream-compatible -o go-template evaluator
+#   Tier 2 (command families, opt-level = "z"):
+#     crates/kctl-cmd-core       get, watch, apply (-k Day-1), kustomize, delete, patch, diff, ...
+#     crates/kctl-cmd-stream     logs, exec, attach, port-forward, cp, debug, proxy
+#     crates/kctl-cmd-workloads  describe, explain, rollout, scale, drain, top, auth, edit
+#   Tier 3 (shipped binary & guardrails, opt-level = "z"):
+#     crates/kctl             static-dispatch drop-in `kubectl` binary (`< 3 ms` cold start)
+#     crates/kctl-xtask       workspace guardrails (`dep-lint`, `perf-lint`, `doc-lint`, `ci-fast`)
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/kctl",
+    "crates/kctl-dyndoc",
+    "crates/kctl-yaml",
+    "crates/kctl-wire",
+    "crates/kctl-patch",
+    "crates/kctl-openapi",
+    "crates/kctl-kustomize",
+    "crates/kctl-table",
+    "crates/kctl-query",
+    "crates/kctl-kubeconfig",
+    "crates/kctl-client",
+    "crates/kctl-discovery",
+    "crates/kctl-stream",
+    "crates/kctl-gotemplate",
+    "crates/kctl-cmd-core",
+    "crates/kctl-cmd-stream",
+    "crates/kctl-cmd-workloads",
+    "crates/kctl-xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Keep external crates minimal; every addition requires a clear reason.
+kctl-dyndoc = { path = "crates/kctl-dyndoc" }
+kctl-yaml = { path = "crates/kctl-yaml" }
+kctl-wire = { path = "crates/kctl-wire" }
+kctl-patch = { path = "crates/kctl-patch" }
+kctl-openapi = { path = "crates/kctl-openapi" }
+kctl-kustomize = { path = "crates/kctl-kustomize" }
+kctl-query = { path = "crates/kctl-query" }
+kctl-table = { path = "crates/kctl-table" }
+kctl-kubeconfig = { path = "crates/kctl-kubeconfig" }
+kctl-client = { path = "crates/kctl-client" }
+kctl-discovery = { path = "crates/kctl-discovery" }
+kctl-stream = { path = "crates/kctl-stream" }
+kctl-gotemplate = { path = "crates/kctl-gotemplate" }
+kctl-cmd-core = { path = "crates/kctl-cmd-core" }
+kctl-cmd-stream = { path = "crates/kctl-cmd-stream" }
+kctl-cmd-workloads = { path = "crates/kctl-cmd-workloads" }
+# Minimal pure-Rust HTTP/2 + rustls (ring) network stack (zero OpenSSL, zero reqwest, zero aws-lc-rs).
+bytes = "1.11"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio = { version = "1.48", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tower-service = "0.3"
+webpki-roots = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+large_futures = "deny"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+result_large_err = "warn"
+dbg_macro = "deny"
+todo = "deny"
+
+# Optimization & memory.
+perf = { level = "deny", priority = -1 }
+large_types_passed_by_value = "deny"
+trivially_copy_pass_by_ref = "warn"
+inefficient_to_string = "deny"
+unnecessary_to_owned = "deny"
+cloned_instead_of_copied = "deny"
+needless_collect = "deny"
+needless_pass_by_value = "warn"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_allocation = "deny"
+zero_sized_map_values = "deny"
+format_push_string = "deny"
+format_collect = "deny"
+needless_range_loop = "deny"
+manual_memcpy = "deny"
+manual_slice_fill = "deny"
+implicit_clone = "deny"
+redundant_clone = "deny"
+assigning_clones = "warn"
+string_add = "deny"
+vec_init_then_push = "deny"
+
+# Correctness, concurrency & panic-safety (`panic = "abort"`).
+disallowed_methods = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "warn"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+fallible_impl_from = "deny"
+mem_forget = "deny"
+exit = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
+
+# Readability & tight boundaries.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+manual_let_else = "warn"
+unnested_or_patterns = "warn"
+semicolon_if_nothing_returned = "warn"
+match_same_arms = "warn"
+flat_map_option = "warn"
+map_unwrap_or = "warn"
+redundant_closure_for_method_calls = "warn"
+explicit_iter_loop = "warn"
+explicit_into_iter_loop = "warn"
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0
+
+[profile.release.package.kctl-dyndoc]
+opt-level = 3
+
+[profile.release.package.kctl-yaml]
+opt-level = 3
+
+[profile.release.package.kctl-wire]
+opt-level = 3
+
+[profile.release.package.kctl-patch]
+opt-level = 3
+
+[profile.release.package.kctl-kustomize]
+opt-level = 3
+
+[profile.release.package.kctl-table]
+opt-level = 3
+
+[profile.release.package.kctl-query]
+opt-level = 3
+
+[profile.release.package.kctl-stream]
+opt-level = 3
+
+# CPU-hot third-party compression, TLS/crypto, and HTTP/2 dependencies.
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.h2]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
+[profile.release]
+# Compact `opt-level = "z"` default for cold CLI/command crates; hot Tier-0/1
+# kernels override `opt-level = 3` as they land in Phase 1-3.
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.gate]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = false
+strip = "symbols"
+
+[profile.release-pgo]
+inherits = "release"
+opt-level = 3
+strip = false

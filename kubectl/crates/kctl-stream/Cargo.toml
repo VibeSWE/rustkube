@@ -1,0 +1,15 @@
+[package]
+name = "kctl-stream"
+description = "Tier-1 zero-alloc SPDY/3.1, WebSocket v1-v5, port-forward and tar stream framing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kctl-dyndoc.workspace = true
+kctl-wire.workspace = true
+
+[lints]
+workspace = true

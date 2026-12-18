@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: Config
+current-context: ctx-a
+preferences: {}
+clusters:
+- name: shared
+  cluster:
+    server: https://shared-a.golden.invalid:6443
+    # FAKE-TEST-ONLY synthetic CA (base64 of "FAKE-TEST-ONLY-CA")
+    certificate-authority-data: RkFLRS1URVNULU9OTFktQ0E=
+- name: cluster-a
+  cluster:
+    server: https://a.golden.invalid:6443
+    insecure-skip-tls-verify: true
+users:
+- name: shared-user
+  user:
+    token: FAKE-TEST-ONLY-TOKEN-A
+- name: user-a
+  user:
+    token: FAKE-TEST-ONLY-TOKEN-A-SECONDARY
+contexts:
+- name: shared-ctx
+  context:
+    cluster: shared
+    user: shared-user
+    namespace: a-namespace
+- name: ctx-a
+  context:
+    cluster: cluster-a
+    user: user-a
+    namespace: default

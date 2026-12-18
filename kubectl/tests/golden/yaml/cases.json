@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "source": "upstream kubectl v1.37.2+k3s1 / sigs.k8s.io/yaml (YAML 1.1 scalar resolution)",
+  "cases": [
+    {
+      "name": "multi-doc-configmap-service",
+      "category": "multi-doc",
+      "yaml": "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: multi-doc-config\ndata:\n  mode: golden\n---\napiVersion: v1\nkind: Service\nmetadata:\n  name: multi-doc-service\nspec:\n  selector:\n    app: multi-doc\n  ports:\n  - name: http\n    port: 80\n    targetPort: 8080\n",
+      "expect_error": false,
+      "expected_documents": [
+        {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "multi-doc-config"
+          },
+          "data": {
+            "mode": "golden"
+          }
+        },
+        {
+          "apiVersion": "v1",
+          "kind": "Service",
+          "metadata": {
+            "name": "multi-doc-service"
+          },
+          "spec": {
+            "selector": {
+              "app": "multi-doc"
+            },
+            "ports": [
+              {
+                "name": "http",
+                "port": 80,
+                "targetPort": 8080
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "anchors-aliases-configmap",
+      "category": "anchors-aliases",
+      "yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: anchor-demo\n  labels: &common-labels\n    app.kubernetes.io/name: anchor-demo\n    golden.example.io/tier: backend\n  annotations:\n    golden.example.io/alias-note: &shared-note \"anchors-resolve-to-value\"\ndata:\n  note: *shared-note\n  copy: *shared-note\n  tier: *shared-note\n",
+      "expect_error": false,
+      "expected_documents": [
+        {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "anchor-demo",
+            "labels": {
+              "app.kubernetes.io/name": "anchor-demo",
+              "golden.example.io/tier": "backend"
+            },
+            "annotations": {
+              "golden.example.io/alias-note": "anchors-resolve-to-value"
+            }
+          },
+          "data": {
+            "note": "anchors-resolve-to-value",
+            "copy": "anchors-resolve-to-value",
+            "tier": "anchors-resolve-to-value"
+          }
+        }
+      ]
+    },
+    {
+      "name": "merge-key-overrides-anchor-map",
+      "category": "merge-keys",
+      "yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: merge-demo\n  labels: &base-labels\n    app.kubernetes.io/part-of: golden\n    golden.example.io/tier: base\n  annotations:\n    <<: *base-labels\n    golden.example.io/tier: override\n    golden.example.io/owner: kctl-golden\ndata:\n  merged: \"true\"\n",
+      "expect_error": false,
+      "expected_documents": [
+        {
+          "apiVersion": "v1",
+          "kind": "ConfigMap",
+          "metadata": {
+            "name": "merge-demo",
+            "labels": {
+              "app.kubernetes.io/part-of": "golden",
+              "golden.example.io/tier": "base"
+            },
+            "annotations": {
+              "app.kubernetes.io/part-of": "golden",
+              "golden.example.io/tier": "override",
+              "golden.example.io/owner": "kctl-golden"
+            }
+          },
+          "data": {
+            "merged": "true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "k8s-scalar-typing",
+      "category": "scalar-typing",
+      "yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: scalar-probe\n  labels:\n    quoted-on: \"on\"\n    quoted-octal: \"0123\"\nspec:\n  paused: on\n  replicas: 0123\n  minReadySeconds: null\n  progressDeadlineSeconds: null\n  selector:\n    matchLabels:\n      app: scalar-probe\n  template:\n    metadata:\n      labels:\n        app: scalar-probe\n    spec:\n      containers:\n      - name: app\n        image: registry.golden.invalid/scalar:1.0.0\n",
+      "expect_error": false,
+      "expected_documents": [
+        {
+          "apiVersion": "apps/v1",
+          "kind": "Deployment",
+          "metadata": {
+            "name": "scalar-probe",
+            "labels": {
+              "quoted-on": "on",
+              "quoted-octal": "0123"
+            }
+          },
+          "spec": {
+            "paused": true,
+            "replicas": 83,
+            "minReadySeconds": null,
+            "progressDeadlineSeconds": null,
+            "selector": {
+              "matchLabels": {
+                "app": "scalar-probe"
+              }
+            },
+            "template": {
+              "metadata": {
+                "labels": {
+                  "app": "scalar-probe"
+                }
+              },
+              "spec": {
+                "containers": [
+                  {
+                    "name": "app",
+                    "image": "registry.golden.invalid/scalar:1.0.0"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "billion-laughs-rejected",
+      "category": "billion-laughs",
+      "yaml": "a: &a [\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\"]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\nf: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]\ng: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]\nh: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]\ni: &i [*h,*h,*h,*h,*h,*h,*h,*h,*h]\n",
+      "expect_error": true,
+      "error_contract": "bounded-alias-amplification",
+      "limits": {
+        "max_aliases": 64,
+        "max_depth": 32,
+        "max_document_bytes": 1048576
+      }
+    }
+  ]
+}

@@ -1,0 +1,642 @@
+//! `kctl delete` command for named resources, selectors, `--all`, and manifest sources.
+
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use kctl_client::{DeleteOptions, GetOptions, KubeClient, ListOptions};
+use kctl_discovery::ApiResource;
+use kctl_dyndoc::DynDoc;
+use kctl_wire::MIME_JSON;
+
+use crate::context::CommandContext;
+use crate::error::{CmdError, CmdErrorKind, err_cold};
+use crate::manifest::{
+    DryRunMode, collect_all_source_docs_async, doc_kind, doc_name, doc_namespace, is_crd_resource,
+    namespace_for, qualified_singular_name, require_doc_name, resolve_doc_resource_async,
+    singular_name, write_status_line,
+};
+use crate::output::{OutputFormat, render_doc_output};
+
+/// Arguments for the `delete` command.
+#[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DeleteArgs {
+    /// Resource type tokens (comma-separated, `resource/name` syntax supported).
+    pub resources: Vec<String>,
+    /// Object names to delete for the requested resource(s).
+    pub names: Vec<String>,
+    /// Manifest file, directory, or `-` for stdin.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recursively traverse directories passed to `filename`.
+    pub filename_recursive: bool,
+    /// Kustomize directory to build and delete (`-k`).
+    pub kustomize: Option<PathBuf>,
+    /// Optional `--load-restrictor` value for `-k`.
+    pub load_restrictor: Option<String>,
+    /// Label selector expression.
+    pub selector: Option<String>,
+    /// Delete every resource matching the selector (or all objects of the type).
+    pub all: bool,
+    /// Ignore objects that are already absent.
+    pub ignore_not_found: bool,
+    /// Grace period in seconds.
+    pub grace_period: Option<i64>,
+    /// Force immediate deletion (grace period 0).
+    pub force: bool,
+    /// Cascade policy (`background`, `foreground`, or `orphan`).
+    pub cascade: Option<String>,
+    /// Dry-run execution mode.
+    pub dry_run: DryRunMode,
+    /// Explicit namespace override.
+    pub namespace: Option<String>,
+    /// When `true`, delete across all namespaces.
+    pub all_namespaces: bool,
+    /// Optional Go-style delete timeout (`30s`, `1m`, `500ms`, `0s`).
+    pub timeout: Option<String>,
+    /// When `true` (upstream default), wait for deleted objects to be gone before returning.
+    pub wait: bool,
+    /// Output format override (`-o`/`--output`).
+    pub output: Option<String>,
+    /// Raw API path and query string (`--raw /api/v1/...`); bypasses resource rendering.
+    pub raw: Option<String>,
+    /// Delete immediately with a grace period of 1 second unless overridden (`--now`).
+    pub now: bool,
+    /// Prompt for confirmation before deleting resolved resources (`--interactive`).
+    pub interactive: bool,
+}
+
+impl Default for DeleteArgs {
+    fn default() -> Self {
+        Self {
+            resources: Vec::new(),
+            names: Vec::new(),
+            filename: None,
+            extra_filenames: Vec::new(),
+            filename_recursive: false,
+            kustomize: None,
+            load_restrictor: None,
+            selector: None,
+            all: false,
+            ignore_not_found: false,
+            grace_period: None,
+            force: false,
+            cascade: None,
+            dry_run: DryRunMode::None,
+            namespace: None,
+            all_namespaces: false,
+            timeout: None,
+            wait: true,
+            output: None,
+            raw: None,
+            now: false,
+            interactive: false,
+        }
+    }
+}
+
+struct DeleteTarget {
+    resource: ApiResource,
+    namespace: Option<String>,
+    name: String,
+}
+
+pub(crate) fn parse_cascade(value: Option<&str>) -> Result<Option<String>, CmdError> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) => match text.to_ascii_lowercase().as_str() {
+            "background" => Ok(Some("Background".to_owned())),
+            "foreground" => Ok(Some("Foreground".to_owned())),
+            "orphan" => Ok(Some("Orphan".to_owned())),
+            other => Err(err_cold(
+                CmdErrorKind::Usage,
+                format!(
+                    "invalid cascade policy `{other}`; expected background, foreground, or orphan"
+                ),
+            )),
+        },
+    }
+}
+
+fn parse_delete_timeout(raw: &str) -> Result<Option<u32>, CmdError> {
+    let duration = crate::wait::parse_duration(raw)?;
+    if duration.is_zero() {
+        return Ok(None);
+    }
+    let seconds = duration.as_secs().max(1);
+    let timeout_seconds = u32::try_from(seconds).map_err(|_error| {
+        err_cold(
+            CmdErrorKind::Usage,
+            format!("timeout `{raw}` is out of range"),
+        )
+    })?;
+    Ok(Some(timeout_seconds))
+}
+
+/// Executes `delete` and writes one deletion status line per object to `out`.
+///
+/// # Errors
+/// Returns a command error for argument, resolution, API, decode, or I/O failures.
+pub async fn run_delete(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if args.interactive {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        return run_delete_with_reader(ctx, args, out, &mut input).await;
+    }
+    let mut empty: &[u8] = &[];
+    run_delete_with_reader(ctx, args, out, &mut empty).await
+}
+
+/// Executes `delete`, reading interactive confirmation from `input`.
+///
+/// # Errors
+/// Returns a command error for argument, resolution, API, decode, or I/O failures.
+#[allow(clippy::too_many_lines)]
+pub async fn run_delete_with_reader(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+    out: &mut impl std::io::Write,
+    input: &mut impl BufRead,
+) -> Result<(), CmdError> {
+    if args.all && args.selector.is_some() {
+        return Err(CmdError::usage(
+            "cannot set --all and other filters at the same time",
+        ));
+    }
+    if args.interactive && args.raw.is_some() {
+        return Err(CmdError::usage("--interactive can not be used with --raw"));
+    }
+    let client = ctx.require_client()?;
+    if let Some(raw) = args.raw.as_deref() {
+        if !raw.starts_with('/') {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("--raw path must start with `/`: `{raw}`"),
+            ));
+        }
+        let response = client.delete_raw(raw).await?;
+        out.write_all(response.body()).map_err(|error| {
+            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+        })?;
+        return Ok(());
+    }
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
+    };
+    let delete_options = build_delete_options(args, output_format.as_ref())?;
+    let (targets, mut source_errors) = collect_delete_targets(ctx, client, args).await?;
+    if args.interactive {
+        if targets.is_empty() && source_errors.is_empty() {
+            return write_status_line(out, "No resources found");
+        }
+        if !targets.is_empty() && !confirm_delete(&targets, out, input)? {
+            return write_status_line(out, "deletion is cancelled");
+        }
+    }
+    match execute_delete_targets(
+        ctx,
+        client,
+        &targets,
+        &delete_options,
+        output_format.as_ref(),
+        args,
+        out,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(error) => {
+            if source_errors.is_empty() {
+                return Err(error);
+            }
+            source_errors.push(error);
+        }
+    }
+    if let Some(error) = CmdError::aggregate(source_errors) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn build_delete_options(
+    args: &DeleteArgs,
+    output_format: Option<&OutputFormat>,
+) -> Result<DeleteOptions, CmdError> {
+    let propagation_policy = match parse_cascade(args.cascade.as_deref())? {
+        Some(policy) => Some(policy),
+        None => Some("Background".to_owned()),
+    };
+    let mut delete_options = DeleteOptions {
+        dry_run: args.dry_run.api_value().map(str::to_owned),
+        grace_period_seconds: args
+            .grace_period
+            .or_else(|| args.force.then_some(0))
+            .or_else(|| args.now.then_some(1)),
+        propagation_policy,
+        accept: output_format.is_some().then(|| MIME_JSON.to_owned()),
+        ..DeleteOptions::default()
+    };
+    if let Some(raw_timeout) = args.timeout.as_deref() {
+        if let Some(timeout_seconds) = parse_delete_timeout(raw_timeout)? {
+            delete_options
+                .extra_query
+                .push(("timeoutSeconds".to_owned(), timeout_seconds.to_string()));
+        }
+    }
+    Ok(delete_options)
+}
+
+async fn collect_delete_targets(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &DeleteArgs,
+) -> Result<(Vec<DeleteTarget>, Vec<CmdError>), CmdError> {
+    if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
+        return collect_manifest_targets(ctx, args).await;
+    }
+    if args.resources.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "you must specify the type of resource to delete",
+        ));
+    }
+    let mut targets = Vec::new();
+    let any_names = !args.names.is_empty();
+    for raw in &args.resources {
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let (resource_token, inline_name) = match token.split_once('/') {
+                Some((resource, name)) if !resource.is_empty() && !name.is_empty() => {
+                    (resource, Some(name.to_owned()))
+                }
+                _ => (token, None),
+            };
+            match ctx.resolve_resource(resource_token).await {
+                Ok(resource) => {
+                    collect_resource_targets(
+                        ctx,
+                        client,
+                        &resource,
+                        inline_name,
+                        any_names,
+                        args,
+                        &mut targets,
+                    )
+                    .await?;
+                }
+                Err(resolve_err) => {
+                    let expanded = ctx.mapper().expand_category(resource_token);
+                    if expanded.is_empty() {
+                        return Err(resolve_err);
+                    }
+                    for resource in expanded {
+                        collect_resource_targets(
+                            ctx,
+                            client,
+                            &resource.clone(),
+                            inline_name.clone(),
+                            any_names,
+                            args,
+                            &mut targets,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok((targets, Vec::new()))
+}
+
+async fn collect_manifest_targets(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+) -> Result<(Vec<DeleteTarget>, Vec<CmdError>), CmdError> {
+    let docs = match collect_all_source_docs_async(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        args.kustomize.as_deref(),
+        args.load_restrictor.as_deref(),
+    )
+    .await
+    {
+        Ok(docs) => docs,
+        Err(error) => return Ok((Vec::new(), vec![error])),
+    };
+    let mut targets = Vec::with_capacity(docs.len());
+    let mut errors = Vec::new();
+    for doc in docs {
+        if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(err_cold(CmdErrorKind::Plain, "Object 'Kind' is missing"));
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, &doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(&doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(&doc),
+        );
+        targets.push(DeleteTarget {
+            resource,
+            namespace,
+            name,
+        });
+    }
+    Ok((targets, errors))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_resource_targets(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    resource: &ApiResource,
+    inline_name: Option<String>,
+    any_names: bool,
+    args: &DeleteArgs,
+    targets: &mut Vec<DeleteTarget>,
+) -> Result<(), CmdError> {
+    let namespace = if resource.is_namespaced() {
+        if args.all_namespaces {
+            None
+        } else {
+            Some(ctx.effective_namespace(args.namespace.as_deref()))
+        }
+    } else {
+        None
+    };
+    if let Some(name) = inline_name {
+        targets.push(DeleteTarget {
+            resource: resource.clone(),
+            namespace,
+            name,
+        });
+        return Ok(());
+    }
+    if any_names {
+        for name in &args.names {
+            targets.push(DeleteTarget {
+                resource: resource.clone(),
+                namespace: namespace.clone(),
+                name: name.clone(),
+            });
+        }
+        return Ok(());
+    }
+    if args.selector.is_none() && !args.all {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "resource(s) were provided, but no name, --all, or -l selector was specified",
+        ));
+    }
+    let list_options = ListOptions {
+        label_selector: args.selector.clone(),
+        ..ListOptions::default()
+    };
+    let docs = client
+        .list_all_pages(&resource.gvr(), namespace.as_deref(), &list_options)
+        .await?;
+    for doc in docs {
+        let Some(name) = doc_name(&doc) else {
+            continue;
+        };
+        let item_ns = if resource.is_namespaced() {
+            doc_namespace(&doc).or(namespace.as_deref())
+        } else {
+            None
+        };
+        targets.push(DeleteTarget {
+            resource: resource.clone(),
+            namespace: item_ns.map(str::to_owned),
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn confirm_delete(
+    targets: &[DeleteTarget],
+    out: &mut impl std::io::Write,
+    input: &mut impl BufRead,
+) -> Result<bool, CmdError> {
+    let mut prompt = format!(
+        "You are about to delete the following {} resource(s):\n",
+        targets.len()
+    );
+    for target in targets {
+        let prefix = qualified_singular_name(&target.resource);
+        prompt.push_str(&prefix);
+        prompt.push('/');
+        prompt.push_str(&target.name);
+        prompt.push('\n');
+    }
+    prompt.push_str("Do you want to continue? (y/N): ");
+    out.write_all(prompt.as_bytes())
+        .map_err(|error| err_cold(CmdErrorKind::Io, format!("failed to write output: {error}")))?;
+    out.flush()
+        .map_err(|error| err_cold(CmdErrorKind::Io, format!("failed to flush output: {error}")))?;
+    let mut line = String::new();
+    let read = input.read_line(&mut line).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to read confirmation: {error}"),
+        )
+    })?;
+    if read == 0 {
+        return Ok(false);
+    }
+    let answer = line.split_whitespace().next().unwrap_or("");
+    Ok(answer.eq_ignore_ascii_case("y"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_delete_targets(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    targets: &[DeleteTarget],
+    delete_options: &DeleteOptions,
+    output_format: Option<&OutputFormat>,
+    args: &DeleteArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let mut errors = Vec::new();
+    let mut warned_cluster_scope = false;
+    for target in targets {
+        let result = delete_one(
+            ctx,
+            client,
+            &target.resource,
+            target.namespace.as_deref(),
+            &target.name,
+            delete_options,
+            output_format,
+            args,
+            out,
+            &mut warned_cluster_scope,
+        )
+        .await;
+        if let Err(error) = result {
+            errors.push(error);
+        }
+    }
+    match CmdError::aggregate(errors) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::print_stderr)]
+async fn delete_one(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    resource: &ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    delete_options: &DeleteOptions,
+    output_format: Option<&OutputFormat>,
+    args: &DeleteArgs,
+    out: &mut impl std::io::Write,
+    warned_cluster_scope: &mut bool,
+) -> Result<(), CmdError> {
+    if !resource.is_namespaced() && args.namespace.is_some() && !*warned_cluster_scope {
+        *warned_cluster_scope = true;
+        eprintln!(
+            "Warning: deleting cluster-scoped resources, not scoped to the provided namespace"
+        );
+    }
+    let suffix = args.dry_run.status_suffix();
+    let mut rendered_doc: Option<DynDoc> = None;
+    if args.dry_run != DryRunMode::Client {
+        match client
+            .delete(&resource.gvr(), namespace, name, delete_options)
+            .await
+        {
+            Ok(response) => {
+                if output_format.is_some() && !response.body().is_empty() {
+                    rendered_doc = Some(response.json_doc()?);
+                }
+            }
+            Err(error)
+                if args.ignore_not_found
+                    && error.kind() == kctl_client::ClientErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(CmdError::from(error)),
+        }
+        if is_crd_resource(resource) {
+            ctx.invalidate_discovery_cache();
+        }
+        if args.wait && args.dry_run == DryRunMode::None {
+            let max_wait = match args.timeout.as_deref() {
+                Some(raw) => {
+                    let parsed = crate::wait::parse_duration(raw)?;
+                    if parsed.is_zero() {
+                        Duration::from_secs(60)
+                    } else {
+                        parsed
+                    }
+                }
+                None => Duration::from_secs(60),
+            };
+            wait_until_deleted(client, resource, namespace, name, max_wait).await?;
+        }
+    } else if output_format.is_some() {
+        let get_options = GetOptions {
+            accept: Some(MIME_JSON.to_owned()),
+            ..GetOptions::default()
+        };
+        match client
+            .get(&resource.gvr(), namespace, name, &get_options)
+            .await
+        {
+            Ok(response) => {
+                rendered_doc = Some(response.json_doc()?);
+            }
+            Err(error)
+                if args.ignore_not_found
+                    && error.kind() == kctl_client::ClientErrorKind::NotFound =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(CmdError::from(error)),
+        }
+    }
+    if let Some(format) = output_format {
+        if let Some(doc) = rendered_doc {
+            render_doc_output(
+                &doc,
+                &qualified_singular_name(resource),
+                format.clone(),
+                out,
+            )?;
+        }
+        return Ok(());
+    }
+    let line = format!(
+        "{} \"{name}\" deleted{suffix}",
+        qualified_singular_name(resource)
+    );
+    write_status_line(out, &line)
+}
+
+async fn wait_until_deleted(
+    client: &KubeClient,
+    resource: &ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    timeout: Duration,
+) -> Result<(), CmdError> {
+    let deadline = Instant::now() + timeout;
+    let gvr = resource.gvr();
+    let opts = GetOptions {
+        accept: Some(kctl_wire::MIME_JSON.to_owned()),
+        ..GetOptions::default()
+    };
+    loop {
+        match client.get(&gvr, namespace, name, &opts).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == kctl_client::ClientErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(CmdError::from(error)),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(err_cold(
+                CmdErrorKind::Timeout,
+                format!(
+                    "timed out waiting for deletion of {}/{name}",
+                    singular_name(resource)
+                ),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+    }
+}

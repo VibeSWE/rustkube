@@ -1,0 +1,807 @@
+{
+  "schema_version": 1,
+  "source": "upstream kubectl v1.37.2+k3s1 (k8s.io/apimachinery JSON Patch, JSON Merge Patch and Strategic Merge Patch semantics)",
+  "last_applied_annotation": "kubectl.kubernetes.io/last-applied-configuration",
+  "cases": [
+    {
+      "name": "rfc6902-all-operations-and-pointer-escaping",
+      "kind": "rfc6902",
+      "input": {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+          "name": "patch-demo",
+          "labels": {
+            "app": "demo",
+            "tier": "base"
+          },
+          "annotations": {}
+        },
+        "data": {
+          "mode": "base",
+          "obsolete": "remove-me",
+          "items": "a,b"
+        }
+      },
+      "patch": [
+        {
+          "op": "test",
+          "path": "/metadata/name",
+          "value": "patch-demo"
+        },
+        {
+          "op": "add",
+          "path": "/metadata/labels/tier",
+          "value": "golden"
+        },
+        {
+          "op": "replace",
+          "path": "/data/mode",
+          "value": "patched"
+        },
+        {
+          "op": "remove",
+          "path": "/data/obsolete"
+        },
+        {
+          "op": "copy",
+          "from": "/data/mode",
+          "path": "/metadata/annotations/copied-mode"
+        },
+        {
+          "op": "move",
+          "from": "/data/items",
+          "path": "/metadata/annotations/items-list"
+        },
+        {
+          "op": "add",
+          "path": "/metadata/annotations/golden.example.io~1owner",
+          "value": "kctl-golden"
+        },
+        {
+          "op": "add",
+          "path": "/metadata/labels/tilde~0key",
+          "value": "escaped"
+        }
+      ],
+      "expected": {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+          "name": "patch-demo",
+          "labels": {
+            "app": "demo",
+            "tier": "golden",
+            "tilde~key": "escaped"
+          },
+          "annotations": {
+            "copied-mode": "patched",
+            "items-list": "a,b",
+            "golden.example.io/owner": "kctl-golden"
+          }
+        },
+        "data": {
+          "mode": "patched"
+        }
+      }
+    },
+    {
+      "name": "rfc7386-recursive-merge-and-null-delete",
+      "kind": "rfc7386",
+      "input": {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+          "name": "merge-demo",
+          "labels": {
+            "app": "demo",
+            "obsolete": "yes",
+            "tier": "base"
+          }
+        },
+        "data": {
+          "keep": "yes",
+          "change": "old",
+          "remove": "bye"
+        }
+      },
+      "patch": {
+        "metadata": {
+          "labels": {
+            "obsolete": null,
+            "tier": "golden"
+          }
+        },
+        "data": {
+          "change": "new",
+          "remove": null,
+          "added": "new-key"
+        }
+      },
+      "expected": {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+          "name": "merge-demo",
+          "labels": {
+            "app": "demo",
+            "tier": "golden"
+          }
+        },
+        "data": {
+          "keep": "yes",
+          "change": "new",
+          "added": "new-key"
+        }
+      }
+    },
+    {
+      "name": "rfc7386-replaces-arrays-wholesale",
+      "kind": "rfc7386",
+      "input": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "array-demo"
+        },
+        "spec": {
+          "replicas": 2,
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "v1",
+                  "args": [
+                    "a",
+                    "b"
+                  ]
+                },
+                {
+                  "name": "sidecar",
+                  "image": "s1"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "patch": {
+        "spec": {
+          "replicas": 3,
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "v2"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "array-demo"
+        },
+        "spec": {
+          "replicas": 3,
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "v2"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "smp-merges-containers-and-env-by-name",
+      "kind": "strategic-merge",
+      "input": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "smp-demo",
+          "labels": {
+            "app": "demo",
+            "tier": "base"
+          }
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:1.0.0",
+                  "env": [
+                    {
+                      "name": "BASE",
+                      "value": "1"
+                    },
+                    {
+                      "name": "SHARED",
+                      "value": "base"
+                    }
+                  ]
+                },
+                {
+                  "name": "sidecar",
+                  "image": "registry.golden.invalid/sidecar:1.0.0",
+                  "args": [
+                    "--quiet"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "patch": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "smp-demo",
+          "labels": {
+            "tier": "golden"
+          }
+        },
+        "spec": {
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:2.0.0",
+                  "env": [
+                    {
+                      "name": "SHARED",
+                      "value": "patched"
+                    },
+                    {
+                      "name": "ADDED",
+                      "value": "2"
+                    }
+                  ]
+                },
+                {
+                  "name": "sidecar",
+                  "resources": {
+                    "limits": {
+                      "cpu": "100m",
+                      "memory": "64Mi"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "smp-demo",
+          "labels": {
+            "app": "demo",
+            "tier": "golden"
+          }
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:2.0.0",
+                  "env": [
+                    {
+                      "name": "BASE",
+                      "value": "1"
+                    },
+                    {
+                      "name": "SHARED",
+                      "value": "patched"
+                    },
+                    {
+                      "name": "ADDED",
+                      "value": "2"
+                    }
+                  ]
+                },
+                {
+                  "name": "sidecar",
+                  "image": "registry.golden.invalid/sidecar:1.0.0",
+                  "args": [
+                    "--quiet"
+                  ],
+                  "resources": {
+                    "limits": {
+                      "cpu": "100m",
+                      "memory": "64Mi"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "smp-patch-delete-container-by-name",
+      "kind": "strategic-merge",
+      "input": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "smp-demo",
+          "labels": {
+            "app": "demo"
+          }
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:1.0.0"
+                },
+                {
+                  "name": "sidecar",
+                  "image": "registry.golden.invalid/sidecar:1.0.0"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "patch": {
+        "spec": {
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "sidecar",
+                  "$patch": "delete"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "smp-demo",
+          "labels": {
+            "app": "demo"
+          }
+        },
+        "spec": {
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:1.0.0"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "smp-patch-replace-map",
+      "kind": "strategic-merge",
+      "input": {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+          "name": "smp-replace-demo",
+          "labels": {
+            "app": "demo",
+            "tier": "base",
+            "legacy": "yes"
+          }
+        },
+        "data": {
+          "keep": "yes"
+        }
+      },
+      "patch": {
+        "metadata": {
+          "labels": {
+            "$patch": "replace",
+            "app": "demo",
+            "tier": "golden"
+          }
+        }
+      },
+      "expected": {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+          "name": "smp-replace-demo",
+          "labels": {
+            "app": "demo",
+            "tier": "golden"
+          }
+        },
+        "data": {
+          "keep": "yes"
+        }
+      }
+    },
+    {
+      "name": "three-way-add-update-delete-and-preserve-live",
+      "kind": "three-way-merge",
+      "last_applied": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-demo",
+          "labels": {
+            "app": "demo",
+            "owner": "old",
+            "remove-me": "yes"
+          }
+        },
+        "spec": {
+          "replicas": 1,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:1.0.0"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "current": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-demo",
+          "labels": {
+            "app": "demo",
+            "owner": "old",
+            "remove-me": "yes",
+            "live-only": "keep"
+          },
+          "annotations": {
+            "deployment.kubernetes.io/revision": "3"
+          }
+        },
+        "spec": {
+          "replicas": 1,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:1.0.0"
+                }
+              ]
+            }
+          }
+        },
+        "status": {
+          "availableReplicas": 1,
+          "observedGeneration": 1
+        }
+      },
+      "modified": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-demo",
+          "labels": {
+            "app": "demo",
+            "owner": "kctl-golden"
+          }
+        },
+        "spec": {
+          "replicas": 2,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo",
+                "tier": "golden"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:2.0.0"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-demo",
+          "labels": {
+            "app": "demo",
+            "owner": "kctl-golden",
+            "live-only": "keep"
+          },
+          "annotations": {
+            "deployment.kubernetes.io/revision": "3"
+          }
+        },
+        "spec": {
+          "replicas": 2,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo",
+                "tier": "golden"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:2.0.0"
+                }
+              ]
+            }
+          }
+        },
+        "status": {
+          "availableReplicas": 1,
+          "observedGeneration": 1
+        }
+      }
+    },
+    {
+      "name": "three-way-remove-owned-container-preserve-live-annotation",
+      "kind": "three-way-merge",
+      "last_applied": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-remove",
+          "labels": {
+            "app": "demo"
+          }
+        },
+        "spec": {
+          "replicas": 1,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:1.0.0"
+                },
+                {
+                  "name": "sidecar",
+                  "image": "registry.golden.invalid/sidecar:1.0.0"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "current": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-remove",
+          "labels": {
+            "app": "demo"
+          },
+          "annotations": {
+            "golden.example.io/live-note": "preserve"
+          }
+        },
+        "spec": {
+          "replicas": 1,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:1.0.0"
+                },
+                {
+                  "name": "sidecar",
+                  "image": "registry.golden.invalid/sidecar:1.0.0"
+                }
+              ]
+            }
+          }
+        },
+        "status": {
+          "readyReplicas": 1
+        }
+      },
+      "modified": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-remove",
+          "labels": {
+            "app": "demo",
+            "tier": "golden"
+          }
+        },
+        "spec": {
+          "replicas": 2,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:2.0.0"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "three-way-remove",
+          "labels": {
+            "app": "demo",
+            "tier": "golden"
+          },
+          "annotations": {
+            "golden.example.io/live-note": "preserve"
+          }
+        },
+        "spec": {
+          "replicas": 2,
+          "selector": {
+            "matchLabels": {
+              "app": "demo"
+            }
+          },
+          "template": {
+            "metadata": {
+              "labels": {
+                "app": "demo"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "app",
+                  "image": "registry.golden.invalid/app:2.0.0"
+                }
+              ]
+            }
+          }
+        },
+        "status": {
+          "readyReplicas": 1
+        }
+      }
+    }
+  ]
+}

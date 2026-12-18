@@ -1,0 +1,29 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app.kubernetes.io/name: api
+  annotations:
+    golden.example.io/original: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+    spec:
+      containers:
+      - name: app
+        image: registry.golden.invalid/api:1.0.0
+        env:
+        - name: BASE_ENV
+          value: base
+      - name: sidecar
+        image: registry.golden.invalid/sidecar:1.0.0
+        env:
+        - name: SIDECAR_ENV
+          value: sidecar

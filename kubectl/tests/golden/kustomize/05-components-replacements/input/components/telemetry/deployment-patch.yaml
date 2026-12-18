@@ -1,0 +1,14 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    golden.example.io/telemetry: enabled
+spec:
+  template:
+    spec:
+      containers:
+      - name: frontend
+        env:
+        - name: TELEMETRY_ENABLED
+          value: "true"

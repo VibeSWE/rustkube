@@ -1,0 +1,16 @@
+{
+  "wiki_id": "TsonQsxCCKAvC45wi0oPmA",
+  "artifact_id": "22a675a6-181e-4ca1-ba46-f6fae18eb633",
+  "pages": {
+    "home": "4f8e1a2c-9b34-4d71-8c12-1a5e9d3b7001",
+    "agent-spec": "7a2c5f91-3e84-4b62-9d05-2b6f8c4a7002",
+    "phase-0": "9c4d8e12-5a73-4f91-a214-3c7e1b5d7003",
+    "phase-1": "2b6f3a84-7c92-4e15-b328-4d8a2c6e7004",
+    "phase-2": "6d1e9c47-8b51-4a39-c437-5e9b3d7f7005",
+    "phase-3": "8e3a7b59-1d64-4c82-d546-6f0c4e8a7006",
+    "phase-4": "1f5b2d73-4e98-4a16-e659-7a1d5f9b7007",
+    "kustomize-day1": "3a7c4e95-6f12-4b28-f761-8b2e6a0c7008",
+    "perf-scorecard": "5c9e6a17-2b35-4d49-8872-9c3f7b1d7009"
+  },
+  "agent_spec_revision": 12
+}

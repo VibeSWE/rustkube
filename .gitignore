@@ -1,6 +1,8 @@
 # Rust build outputs
 /target/
 /target-cargo/
+/kubectl/target/
+/kubectl/target-cargo/
 **/*.rs.bk
 
 # Secrets, keys, certificates, and cluster configs

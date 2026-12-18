@@ -1,0 +1,15 @@
+[package]
+name = "kctl-kubeconfig"
+description = "Tier-1 KUBECONFIG multi-file merge, exec auth plugins and proxy configuration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kctl-dyndoc.workspace = true
+kctl-yaml.workspace = true
+
+[lints]
+workspace = true

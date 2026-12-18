@@ -1,0 +1,11 @@
+[package]
+name = "kctl-dyndoc"
+description = "Tier-0 flat-arena dynamic JSON/YAML DOM (DynDoc) and reusable ScratchBuf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

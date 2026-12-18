@@ -1,0 +1,129 @@
+//! Zero-allocation steady-state tests (`CountingAlloc` guardrail template).
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use kctl_dyndoc::ScratchBuf;
+use kctl_yaml::{YamlLimits, encode_yaml, parse_yaml};
+
+struct CountingAlloc;
+
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: Delegates directly to `std::alloc::System` while incrementing an atomic counter.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwards `layout` unchanged to `System::alloc`.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwards the pointer/layout obtained from `System::alloc` to `System::dealloc`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+fn assert_zero_allocs(f: impl FnOnce()) {
+    let before = ALLOCS.load(Ordering::SeqCst);
+    f();
+    let after = ALLOCS.load(Ordering::SeqCst);
+    assert_eq!(
+        after, before,
+        "unexpected heap allocations on steady-state path"
+    );
+}
+
+const POD_YAML: &str = "\
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-7f9c8d6b5-xl2mn
+  namespace: production
+  labels:
+    app.kubernetes.io/name: web
+    app.kubernetes.io/component: frontend
+    pod-template-hash: 7f9c8d6b5
+  annotations:
+    kubectl.kubernetes.io/restartedAt: \"2026-01-01T00:00:00Z\"
+    prometheus.io/scrape: \"true\"
+  uid: 0f6b8c3e-4f1a-4d2b-9c7e-1a2b3c4d5e6f
+spec:
+  containers:
+  - name: web
+    image: registry.example.com/web:1.4.2
+    imagePullPolicy: IfNotPresent
+    ports:
+    - name: http
+      containerPort: 8080
+      protocol: TCP
+    env:
+    - name: RUST_LOG
+      value: info
+    - name: LISTEN_ADDR
+      value: 0.0.0.0:8080
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+    readinessProbe:
+      httpGet:
+        path: /healthz
+        port: 8080
+        scheme: HTTP
+      initialDelaySeconds: 3
+      periodSeconds: 10
+    volumeMounts:
+    - name: config
+      mountPath: /etc/web
+      readOnly: true
+  volumes:
+  - name: config
+    configMap:
+      name: web-config
+      optional: true
+  restartPolicy: Always
+  terminationGracePeriodSeconds: 30
+  nodeName: worker-03
+status:
+  phase: Running
+  podIP: 10.244.3.17
+  conditions:
+  - type: Ready
+    status: \"True\"
+    lastTransitionTime: \"2026-01-01T00:00:04Z\"
+  - type: ContainersReady
+    status: \"True\"
+    lastTransitionTime: \"2026-01-01T00:00:04Z\"
+";
+
+#[test]
+fn warmed_encode_yaml_of_pod_is_zero_alloc() {
+    let doc = parse_yaml(POD_YAML, YamlLimits::default()).expect("parse pod YAML");
+    let mut out = ScratchBuf::with_capacity(8192);
+
+    for _ in 0..2 {
+        out.reset();
+        encode_yaml(&doc, &mut out).expect("warm encode");
+    }
+    assert!(out.as_str().starts_with("apiVersion: v1\n"));
+    assert!(out.as_str().contains("kind: Pod\n"));
+    assert!(out.as_str().contains("prometheus.io/scrape: \"true\"\n"));
+
+    assert_zero_allocs(|| {
+        out.reset();
+        encode_yaml(&doc, &mut out).expect("steady encode");
+    });
+
+    assert!(out.as_str().contains("readinessProbe:"));
+    assert_eq!(out.as_str().lines().next(), Some("apiVersion: v1"));
+}

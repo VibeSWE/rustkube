@@ -1,0 +1,53 @@
+apiVersion: v1
+data:
+  APP_MODE: golden
+  GREETING: hello from golden corpus
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/component: config
+    app.kubernetes.io/name: basic-web
+  name: basic-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/component: web
+    app.kubernetes.io/name: basic-web
+  name: basic-web
+spec:
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080
+  selector:
+    app.kubernetes.io/name: basic-web
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: web
+    app.kubernetes.io/name: basic-web
+  name: basic-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: basic-web
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: basic-web
+    spec:
+      containers:
+      - envFrom:
+        - configMapRef:
+            name: basic-config
+        image: nginx:1.27.0
+        name: web
+        ports:
+        - containerPort: 8080
+          name: http

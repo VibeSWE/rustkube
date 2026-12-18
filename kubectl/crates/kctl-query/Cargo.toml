@@ -1,0 +1,14 @@
+[package]
+name = "kctl-query"
+description = "Tier-0 compiled Kubernetes jsonpath, custom-columns and --sort-by evaluator over kctl-dyndoc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kctl-dyndoc.workspace = true
+
+[lints]
+workspace = true

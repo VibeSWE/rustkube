@@ -1,0 +1,15 @@
+[package]
+name = "kctl-table"
+description = "Tier-0 zero-alloc column formatter, Quantity/age formatting and streaming tabwriter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kctl-dyndoc.workspace = true
+kctl-wire.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,73 @@
+{
+    "kind": "Config",
+    "apiVersion": "v1",
+    "clusters": [
+        {
+            "name": "cluster-a",
+            "cluster": {
+                "server": "https://a.golden.invalid:6443",
+                "insecure-skip-tls-verify": true
+            }
+        },
+        {
+            "name": "cluster-b",
+            "cluster": {
+                "server": "https://b.golden.invalid:6443",
+                "certificate-authority-data": "RkFLRS1URVNULU9OTFktQ0E="
+            }
+        },
+        {
+            "name": "shared",
+            "cluster": {
+                "server": "https://shared-a.golden.invalid:6443",
+                "certificate-authority-data": "RkFLRS1URVNULU9OTFktQ0E="
+            }
+        }
+    ],
+    "users": [
+        {
+            "name": "shared-user",
+            "user": {
+                "token": "FAKE-TEST-ONLY-TOKEN-A"
+            }
+        },
+        {
+            "name": "user-a",
+            "user": {
+                "token": "FAKE-TEST-ONLY-TOKEN-A-SECONDARY"
+            }
+        },
+        {
+            "name": "user-b",
+            "user": {
+                "token": "FAKE-TEST-ONLY-TOKEN-B"
+            }
+        }
+    ],
+    "contexts": [
+        {
+            "name": "ctx-a",
+            "context": {
+                "cluster": "cluster-a",
+                "user": "user-a",
+                "namespace": "default"
+            }
+        },
+        {
+            "name": "ctx-b",
+            "context": {
+                "cluster": "cluster-b",
+                "user": "user-b"
+            }
+        },
+        {
+            "name": "shared-ctx",
+            "context": {
+                "cluster": "shared",
+                "user": "shared-user",
+                "namespace": "a-namespace"
+            }
+        }
+    ],
+    "current-context": "ctx-a"
+}

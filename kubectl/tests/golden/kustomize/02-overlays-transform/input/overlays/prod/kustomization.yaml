@@ -1,0 +1,25 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: prod-golden
+namePrefix: prod-
+nameSuffix: -v1
+commonAnnotations:
+  golden.example.io/environment: prod
+  golden.example.io/owner: kctl-golden
+labels:
+- pairs:
+    app.kubernetes.io/part-of: golden-platform
+    app.kubernetes.io/environment: prod
+  includeSelectors: true
+- pairs:
+    golden.example.io/managed-by: kustomize-golden
+  includeSelectors: false
+resources:
+- ../../base
+replicas:
+- name: web
+  count: 4
+images:
+- name: nginx
+  newName: registry.golden.invalid/library/nginx
+  newTag: 1.27.2

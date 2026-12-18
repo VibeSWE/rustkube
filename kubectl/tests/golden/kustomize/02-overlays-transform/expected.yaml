@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    golden.example.io/environment: prod
+    golden.example.io/owner: kctl-golden
+  labels:
+    app.kubernetes.io/environment: prod
+    app.kubernetes.io/name: web
+    app.kubernetes.io/part-of: golden-platform
+    golden.example.io/managed-by: kustomize-golden
+  name: prod-web-v1
+  namespace: prod-golden
+spec:
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080
+  selector:
+    app.kubernetes.io/environment: prod
+    app.kubernetes.io/name: web
+    app.kubernetes.io/part-of: golden-platform
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  annotations:
+    golden.example.io/environment: prod
+    golden.example.io/owner: kctl-golden
+  labels:
+    app.kubernetes.io/environment: prod
+    app.kubernetes.io/name: web
+    app.kubernetes.io/part-of: golden-platform
+    golden.example.io/managed-by: kustomize-golden
+  name: prod-web-v1
+  namespace: prod-golden
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app.kubernetes.io/environment: prod
+      app.kubernetes.io/name: web
+      app.kubernetes.io/part-of: golden-platform
+  template:
+    metadata:
+      annotations:
+        golden.example.io/environment: prod
+        golden.example.io/owner: kctl-golden
+      labels:
+        app.kubernetes.io/environment: prod
+        app.kubernetes.io/name: web
+        app.kubernetes.io/part-of: golden-platform
+    spec:
+      containers:
+      - image: registry.golden.invalid/library/nginx:1.27.2
+        name: web
+        ports:
+        - containerPort: 8080
+          name: http
