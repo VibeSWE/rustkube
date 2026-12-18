@@ -23,7 +23,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -5375,6 +5375,11 @@ pub struct FakeNetwork {
     /// F-158's `ADD` gate, applied exactly as [`crate::adapters::CniNetwork`]
     /// applies it ([`crate::adapters::CniAddGate::admits`]).
     add_gate: Mutex<Option<crate::adapters::CniAddGate>>,
+    /// Monotonic readiness epoch bumped on [`Self::set_ready`] and
+    /// [`Self::set_add_gate`] (combined with the attached gate's epoch).
+    ready_epoch: AtomicU64,
+    /// Wakes [`PodNetwork::wait_ready_changed`] on `set_ready` / `set_add_gate`.
+    ready_changed: tokio::sync::Notify,
 }
 
 impl FakeNetwork {
@@ -5454,7 +5459,12 @@ impl FakeNetwork {
     /// plugin (not recorded in [`Self::setups`]) and `ready` is `false`;
     /// `teardown` is never gated.
     pub fn set_add_gate(&self, gate: crate::adapters::CniAddGate) {
-        *lock(&self.add_gate) = Some(gate);
+        let mut slot = lock(&self.add_gate);
+        let old = slot.replace(gate);
+        let bump = old.as_ref().map_or(1, |g| g.epoch().wrapping_add(1));
+        self.ready_epoch.fetch_add(bump, Ordering::SeqCst);
+        drop(slot);
+        self.ready_changed.notify_waiters();
     }
 
     fn add_admitted(&self) -> bool {
@@ -5463,7 +5473,13 @@ impl FakeNetwork {
 
     /// Default-network readiness reported by [`PodNetwork::ready`].
     pub fn set_ready(&self, ready_: bool) {
-        *lock(&self.not_ready) = !ready_;
+        let mut nr = lock(&self.not_ready);
+        if *nr != !ready_ {
+            *nr = !ready_;
+            drop(nr);
+            self.ready_epoch.fetch_add(1, Ordering::SeqCst);
+            self.ready_changed.notify_waiters();
+        }
     }
 
     /// Attaches `pod_uid` out of band (another actor ran `ADD`): not
@@ -5641,6 +5657,40 @@ impl PodNetwork for FakeNetwork {
 
     fn ready(&self) -> impl Future<Output = bool> + Send {
         ready(!*lock(&self.not_ready) && self.add_admitted())
+    }
+
+    fn ready_epoch(&self) -> u64 {
+        let slot = lock(&self.add_gate);
+        let own = self.ready_epoch.load(Ordering::SeqCst);
+        let gate = slot.as_ref().map_or(0, crate::adapters::CniAddGate::epoch);
+        own.wrapping_add(gate)
+    }
+
+    async fn wait_ready_changed(&self, seen: u64) {
+        loop {
+            let own_notified = self.ready_changed.notified();
+            tokio::pin!(own_notified);
+            own_notified.as_mut().enable();
+            let (gate, gate_epoch, cur) = {
+                let slot = lock(&self.add_gate);
+                let own = self.ready_epoch.load(Ordering::SeqCst);
+                let gate = slot.clone();
+                let gate_epoch = gate.as_ref().map_or(0, crate::adapters::CniAddGate::epoch);
+                (gate, gate_epoch, own.wrapping_add(gate_epoch))
+            };
+            if cur != seen {
+                return;
+            }
+            match gate {
+                Some(g) => {
+                    tokio::select! {
+                        () = own_notified => {}
+                        () = g.wait_changed(gate_epoch) => {}
+                    }
+                }
+                None => own_notified.await,
+            }
+        }
     }
 }
 

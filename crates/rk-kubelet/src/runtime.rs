@@ -2614,6 +2614,19 @@ pub trait PodNetwork: Send + Sync + 'static {
     fn ready(&self) -> impl Future<Output = bool> + Send {
         core::future::ready(true)
     }
+    /// Monotonic readiness epoch; advances whenever [`Self::ready`] may have
+    /// changed so `node_status_loop` re-checks without waiting for
+    /// `node_status_update_frequency`.
+    fn ready_epoch(&self) -> u64 {
+        0
+    }
+    /// Resolves once [`Self::ready_epoch`] advances past `seen`.
+    ///
+    /// Implementations without an event-driven readiness source keep the
+    /// default (`pending`), falling back to periodic polling.
+    fn wait_ready_changed(&self, _seen: u64) -> impl Future<Output = ()> + Send {
+        core::future::pending()
+    }
 }
 
 /// Runtime leftovers without a sandbox record
