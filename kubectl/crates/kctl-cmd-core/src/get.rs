@@ -12,9 +12,9 @@ use kctl_wire::{MIME_JSON, Table};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    collect_all_source_docs, doc_name, doc_namespace, namespace_for, qualified_singular_name,
-    require_doc_name, resolve_doc_resource_async, singular_name, split_list_items,
-    write_status_line,
+    collect_all_source_docs, doc_kind, doc_name, doc_namespace, namespace_for,
+    qualified_singular_name, require_doc_name, resolve_doc_resource_async, singular_name,
+    split_list_items, write_status_line,
 };
 use crate::output::{OutputFormat, OutputOptions, render_output_list};
 
@@ -451,6 +451,16 @@ pub async fn run_get(
         return run_get_from_sources(ctx, client, args, out).await;
     }
     let requests = parse_requests(ctx, args).await?;
+    if args.all_namespaces
+        && requests
+            .iter()
+            .any(|request| request.resource.is_namespaced() && !request.names.is_empty())
+    {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "a resource cannot be retrieved by name across all namespaces",
+        ));
+    }
     if args.subresource.is_some() && requests.iter().any(|request| request.names.is_empty()) {
         return Err(err_cold(
             CmdErrorKind::Usage,
@@ -556,6 +566,7 @@ pub async fn run_get(
                 args,
                 &request_output,
                 ctx.request_timeout_secs(),
+                ctx.verbosity(),
                 &mut sink,
             )
             .await?;
@@ -757,6 +768,7 @@ pub async fn run_get(
                 args,
                 &request_output,
                 ctx.request_timeout_secs(),
+                ctx.verbosity(),
                 &mut sink,
             )
             .await?;
@@ -791,7 +803,7 @@ struct SourceGroup {
     targets: Vec<SourceTarget>,
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_get_from_sources(
     ctx: &CommandContext,
     client: &KubeClient,
@@ -815,9 +827,26 @@ async fn run_get_from_sources(
         ));
     }
     let mut groups: Vec<SourceGroup> = Vec::new();
+    let mut source_errors: Vec<CmdError> = Vec::new();
     for doc in &docs {
-        let resource = resolve_doc_resource_async(ctx, doc).await?;
-        let name = require_doc_name(doc)?;
+        if doc_kind(doc).map(str::trim).is_none_or(str::is_empty) {
+            source_errors.push(err_cold(CmdErrorKind::Plain, "Object 'Kind' is missing"));
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                source_errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(doc) {
+            Ok(name) => name,
+            Err(error) => {
+                source_errors.push(error);
+                continue;
+            }
+        };
         let namespace = namespace_for(
             &resource,
             args.namespace.as_deref(),
@@ -868,6 +897,7 @@ async fn run_get_from_sources(
                     args,
                     &request_output,
                     ctx.request_timeout_secs(),
+                    ctx.verbosity(),
                     &mut sink,
                 )
                 .await?;
@@ -934,6 +964,7 @@ async fn run_get_from_sources(
                     args,
                     &request_output,
                     ctx.request_timeout_secs(),
+                    ctx.verbosity(),
                     &mut sink,
                 )
                 .await?;
@@ -955,6 +986,9 @@ async fn run_get_from_sources(
                 }
             }
         }
+    }
+    if let Some(error) = CmdError::aggregate(source_errors) {
+        return Err(error);
     }
     Ok(())
 }
@@ -1161,8 +1195,10 @@ fn kctl_dyndoc_root_str<'a>(doc: &'a DynDoc, key: &str) -> Option<&'a str> {
 }
 
 #[allow(clippy::print_stderr)]
-fn report_watch_timeout() {
-    eprintln!("I0000 00:00:00.000000       1 watch.go:1] context deadline exceeded");
+fn report_watch_timeout(verbosity: u8) {
+    if verbosity >= 5 {
+        eprintln!("I0000 00:00:00.000000       1 watch.go:1] context deadline exceeded");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1174,6 +1210,7 @@ async fn watch_resource(
     args: &GetArgs,
     output: &OutputOptions,
     request_timeout_secs: Option<u64>,
+    verbosity: u8,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let name_resource = qualified_singular_name(resource);
@@ -1190,7 +1227,7 @@ async fn watch_resource(
     let mut stream = match client.watch(gvr, namespace, &opts).await {
         Ok(stream) => stream,
         Err(error) if error.kind() == kctl_client::ClientErrorKind::Timeout => {
-            report_watch_timeout();
+            report_watch_timeout(verbosity);
             return Ok(());
         }
         Err(error) => return Err(CmdError::from(error)),
@@ -1200,19 +1237,19 @@ async fn watch_resource(
             Some(deadline) => match tokio::time::timeout_at(deadline, stream.next_event()).await {
                 Ok(Ok(next)) => next,
                 Ok(Err(error)) if error.kind() == kctl_client::ClientErrorKind::Timeout => {
-                    report_watch_timeout();
+                    report_watch_timeout(verbosity);
                     return Ok(());
                 }
                 Ok(Err(error)) => return Err(CmdError::from(error)),
                 Err(_elapsed) => {
-                    report_watch_timeout();
+                    report_watch_timeout(verbosity);
                     return Ok(());
                 }
             },
             None => match stream.next_event().await {
                 Ok(next) => next,
                 Err(error) if error.kind() == kctl_client::ClientErrorKind::Timeout => {
-                    report_watch_timeout();
+                    report_watch_timeout(verbosity);
                     return Ok(());
                 }
                 Err(error) => return Err(CmdError::from(error)),

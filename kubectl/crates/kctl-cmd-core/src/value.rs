@@ -2,7 +2,7 @@
 
 use kctl_dyndoc::{DocBuilder, DynDoc, DynNode, NodeId};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Value {
     Null,
     Bool(bool),
@@ -157,6 +157,13 @@ impl Value {
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_array(&self) -> Option<&[Self]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
             _ => None,
         }
     }

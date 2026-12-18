@@ -2166,3 +2166,376 @@ fn subcommand_help_emits_upstream_footer_lines() {
         assert!(stdout_of(&output).contains(expected), "{args:?}");
     }
 }
+
+fn run_kctl_env(args: &[&str], home: &Path, envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kctl"));
+    command.args(args);
+    command.env("HOME", home);
+    command.env_remove("KUBECONFIG");
+    command.env_remove("KUBERC");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run kctl")
+}
+
+#[test]
+fn kuberc_set_view_validation_and_kubec_off() {
+    let temp = TempDir::new("kuberc");
+    let kuberc_path = temp.path().join("kuberc_file");
+    fs::write(
+        &kuberc_path,
+        "apiVersion: kubectl.config.k8s.io/v1\nkind: Preference\n",
+    )
+    .expect("write kuberc");
+    let path_arg = kuberc_path.to_string_lossy().into_owned();
+    let kuberc_flag = format!("--kuberc={path_arg}");
+    let set = |args: &[&str]| run_kctl_env(args, temp.path(), &[]);
+
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=defaults",
+        "--command=apply",
+        "--option=server-side=true",
+        "--option=dry-run=server",
+        "--option=validate=strict",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=defaults",
+        "--command=get",
+        "--option=namespace=test-kuberc-ns",
+        "--option=output=json",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=aliases",
+        "--name=runx",
+        "--command=run",
+        "--option=image=nginx",
+        "--appendarg=test-pod-2",
+        "--appendarg=--",
+        "--appendarg=custom-arg1",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=credentialplugin",
+        "--policy=Allowlist",
+        "--allowlist-entry=command=foobar",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+
+    let output = set(&["kuberc", "view", &kuberc_flag]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let view = stdout_of(&output);
+    assert!(
+        view.contains("apiVersion: kubectl.config.k8s.io/v1"),
+        "{view}"
+    );
+    assert!(view.contains("kind: Preference"), "{view}");
+    assert!(view.contains("command: apply"), "{view}");
+    assert!(view.contains("name: runx"), "{view}");
+    assert!(view.contains("server-side"), "{view}");
+    assert!(view.contains("credentialPluginPolicy: Allowlist"), "{view}");
+    assert!(view.contains("command: foobar"), "{view}");
+    assert!(view.contains("default: json"), "{view}");
+
+    let output = set(&["kuberc", "view", &kuberc_flag, "-o", "json"]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let json = stdout_of(&output);
+    assert!(
+        json.contains("\"apiVersion\": \"kubectl.config.k8s.io/v1\""),
+        "{json}"
+    );
+    assert!(json.contains("\"kind\": \"Preference\""), "{json}");
+
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=defaults",
+        "--command=get",
+        "--option=output=yaml",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output)
+            .contains("defaults for command \"get\" already exist, use --overwrite to replace"),
+        "{}",
+        stderr_of(&output)
+    );
+
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=defaults",
+        "--command=get",
+        "--option=output=yaml",
+        "--overwrite",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let output = set(&["kuberc", "view", &kuberc_flag]);
+    let view = stdout_of(&output);
+    assert!(view.contains("default: yaml"), "{view}");
+    assert!(view.contains("default: test-kuberc-ns"), "{view}");
+
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=aliases",
+        "--name=runx",
+        "--command=run",
+        "--overwrite",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=aliases",
+        "--name=runx",
+        "--command=run",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("alias \"runx\" already exists, use --overwrite to replace"),
+        "{}",
+        stderr_of(&output)
+    );
+
+    let error_cases: &[(&[&str], &str)] = &[
+        (
+            &["kuberc", "set", &kuberc_flag, "--command=get"],
+            "required flag(s) \"section\" not set",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=defaults",
+                "--option=output=wide",
+            ],
+            "--command is required when --section=aliases or --section=defaults",
+        ),
+        (
+            &["kuberc", "set", &kuberc_flag, "--section=credentialplugin"],
+            "--policy is required when --section=credentialplugin",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=credentialplugin",
+                "--policy=Allowlist",
+            ],
+            "--allowlist-entry is required when --section=credentialplugin and --policy=Allowlist",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=credentialplugin",
+                "--policy=Foo",
+            ],
+            "--policy must be  \"AllowAll\", \"DenyAll\", or \"Allowlist\", got: Foo",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=credentialplugin",
+                "--policy=AllowAll",
+                "--allowlist-entry=command=foobar",
+            ],
+            "--allowlist-entry may only be used when --section=credentialplugin and --policy=Allowlist",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=credentialplugin",
+                "--policy=Allowlist",
+                "--allowlist-entry=calvinball=foobar",
+            ],
+            "unrecognized allowlist entry field: \"calvinball\"",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=credentialplugin",
+                "--policy=Allowlist",
+                "--allowlist-entry=command=barbaz",
+                "--allowlist-entry=name=foobar",
+            ],
+            "allowlist entry field \"name\" is deprecated, use \"command\" instead",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=credentialplugin",
+                "--policy=Allowlist",
+                "--allowlist-entry=name_foobar",
+            ],
+            "improperly formatted allowlist entry: \"name_foobar\"",
+        ),
+        (
+            &[
+                "kuberc",
+                "set",
+                &kuberc_flag,
+                "--section=credentialplugin",
+                "--policy=Allowlist",
+                "--allowlist-entry=command=",
+            ],
+            "empty value in allowlist entry for field \"command\"",
+        ),
+    ];
+    for (args, expected) in error_cases {
+        let output = set(args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr_of(&output).contains(expected),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+    }
+
+    let output = set(&[
+        "kuberc",
+        "set",
+        &kuberc_flag,
+        "--section=credentialplugin",
+        "--policy=AllowAll",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let output = set(&["kuberc", "view", &kuberc_flag]);
+    let view = stdout_of(&output);
+    assert!(view.contains("credentialPluginPolicy: AllowAll"), "{view}");
+    assert!(!view.contains("command: foobar"), "{view}");
+
+    let output = run_kctl_env(&["kuberc", "view"], temp.path(), &[("KUBERC", "off")]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("KUBERC is disabled via KUBERC=off environment variable"),
+        "{}",
+        stderr_of(&output)
+    );
+    let output = run_kctl_env(
+        &["kuberc", "set", "--section=defaults", "--command=get"],
+        temp.path(),
+        &[("KUBERC", "off")],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("KUBERC is disabled via KUBERC=off environment variable"),
+        "{}",
+        stderr_of(&output)
+    );
+    let output = run_kctl_env(
+        &["getn", "--kuberc", &path_arg],
+        temp.path(),
+        &[("KUBERC", "off")],
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("KUBERC=off and passing kuberc flag are mutually exclusive"),
+        "{}",
+        stderr_of(&output)
+    );
+    let output = run_kctl_env(&["getn"], temp.path(), &[("KUBERC", "off")]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("unknown command \"getn\" for \"kubectl\""),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn offline_local_patch_label_and_set_dispatch_without_kubeconfig() {
+    let temp = TempDir::new("offline-local");
+    let manifest = temp.path().join("pod.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: demo\n  labels:\n    app: web\nspec:\n  containers:\n  - name: c\n    image: nginx\n",
+    )
+    .expect("write manifest");
+    let manifest_arg = manifest.to_string_lossy().into_owned();
+
+    let output = run_kctl_env(
+        &[
+            "patch",
+            "--local",
+            "-f",
+            &manifest_arg,
+            "--type=merge",
+            "-p",
+            "{\"metadata\":{\"labels\":{\"env\":\"test\"}}}",
+            "-o",
+            "yaml",
+        ],
+        temp.path(),
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let patched = stdout_of(&output);
+    assert!(patched.contains("env: test"), "{patched}");
+    assert!(patched.contains("kind: Pod"), "{patched}");
+
+    let output = run_kctl_env(
+        &[
+            "label",
+            "--local",
+            "-f",
+            &manifest_arg,
+            "--overwrite",
+            "tier=backend",
+            "-o",
+            "yaml",
+        ],
+        temp.path(),
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let labelled = stdout_of(&output);
+    assert!(labelled.contains("tier: backend"), "{labelled}");
+
+    let output = run_kctl_env(
+        &[
+            "set",
+            "selector",
+            "--local",
+            "-f",
+            &manifest_arg,
+            "app=web",
+            "-o",
+            "yaml",
+        ],
+        temp.path(),
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(stdout_of(&output).contains("app: web"));
+}

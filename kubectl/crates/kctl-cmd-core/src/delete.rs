@@ -103,7 +103,7 @@ struct DeleteTarget {
     name: String,
 }
 
-fn parse_cascade(value: Option<&str>) -> Result<Option<String>, CmdError> {
+pub(crate) fn parse_cascade(value: Option<&str>) -> Result<Option<String>, CmdError> {
     match value.map(str::trim) {
         None | Some("") => Ok(None),
         Some(text) => match text.to_ascii_lowercase().as_str() {

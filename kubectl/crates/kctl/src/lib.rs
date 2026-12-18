@@ -9,6 +9,7 @@
 
 pub mod completion;
 mod dispatch;
+mod kuberc;
 mod parser;
 pub mod plugin;
 
@@ -442,6 +443,10 @@ pub fn parse_args_with_bin<'a>(
         }
         "kustomize" if !parser::contains_global_flag(rest) => parse_kustomize_args(rest),
         _ => {
+            if let Some(expanded) = kuberc::preprocess(args)? {
+                let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
+                return parser::parse_full(bin, &refs);
+            }
             if let Some(request) = parser::help_request(args) {
                 return Ok(match request {
                     parser::HelpRequest::Root => Command::Help,

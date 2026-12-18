@@ -1152,3 +1152,180 @@ fn exec_plugin_client_certificates_and_failure_redaction() {
     assert!(!rendered.contains("super-secret-stdout-token"));
     assert!(!rendered.contains("super-secret-stderr"));
 }
+
+#[test]
+fn token_override_skips_exec_plugin_and_clears_exec() {
+    let tmp = TempDir::new("token-override-exec");
+    let marker = tmp.path().join("exec-ran");
+    let script = write_script(
+        tmp.path(),
+        "failing-plugin.sh",
+        &format!(
+            "#!/bin/sh\nprintf ran > '{}'\nprintf 'not json\\n'\nexit 1\n",
+            marker.display()
+        ),
+    );
+    let exec = ExecConfig {
+        api_version: EXEC_API_VERSION_V1BETA1.to_owned(),
+        command: script.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        env: Vec::new(),
+        interactive_mode: Some("Never".to_owned()),
+        provide_cluster_info: None,
+    };
+    let mut config = KubeConfig::default();
+    config.clusters.insert(
+        "c".to_owned(),
+        ClusterConfig {
+            server: "https://example.invalid:6443".to_owned(),
+            ..Default::default()
+        },
+    );
+    config.users.insert(
+        "u".to_owned(),
+        UserConfig {
+            exec: Some(exec),
+            ..Default::default()
+        },
+    );
+    config.contexts.insert(
+        "ctx".to_owned(),
+        ContextConfig {
+            cluster: "c".to_owned(),
+            user: "u".to_owned(),
+            namespace: None,
+        },
+    );
+    config.current_context = Some("ctx".to_owned());
+
+    let overrides = Overrides {
+        token: Some(SecretString::new("override-token")),
+        ..Default::default()
+    };
+    let resolved_plain = resolve_context(&config, &overrides).unwrap();
+    assert!(resolved_plain.exec.is_none());
+    assert_eq!(
+        resolved_plain.token.as_ref().unwrap().expose_secret(),
+        "override-token"
+    );
+
+    let mut auth = ExecAuth::new();
+    let resolved = resolve_context_with_auth(&config, &overrides, &mut auth).unwrap();
+    assert!(resolved.exec.is_none());
+    assert!(resolved.exec_credential.is_none());
+    assert_eq!(
+        resolved.token.as_ref().unwrap().expose_secret(),
+        "override-token"
+    );
+    assert!(auth.is_empty());
+    assert!(!marker.exists(), "exec plugin must not be invoked");
+}
+
+#[test]
+fn static_kubeconfig_credentials_take_precedence_over_exec() {
+    let tmp = TempDir::new("static-over-exec");
+    let marker = tmp.path().join("exec-ran");
+    let script = write_script(
+        tmp.path(),
+        "failing-plugin.sh",
+        &format!(
+            "#!/bin/sh\nprintf ran > '{}'\nprintf 'not json\\n'\nexit 1\n",
+            marker.display()
+        ),
+    );
+    let mut config = KubeConfig::default();
+    config.clusters.insert(
+        "c".to_owned(),
+        ClusterConfig {
+            server: "https://example.invalid:6443".to_owned(),
+            ..Default::default()
+        },
+    );
+    config.users.insert(
+        "u".to_owned(),
+        UserConfig {
+            client_certificate_data: Some(SecretBytes::from_slice(b"FAKE-CERT")),
+            client_key_data: Some(SecretBytes::from_slice(b"FAKE-KEY")),
+            exec: Some(ExecConfig {
+                api_version: EXEC_API_VERSION_V1BETA1.to_owned(),
+                command: script.to_string_lossy().into_owned(),
+                interactive_mode: Some("Never".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    config.contexts.insert(
+        "ctx".to_owned(),
+        ContextConfig {
+            cluster: "c".to_owned(),
+            user: "u".to_owned(),
+            namespace: None,
+        },
+    );
+    config.current_context = Some("ctx".to_owned());
+    let mut auth = ExecAuth::new();
+    let resolved = resolve_context_with_auth(&config, &Overrides::default(), &mut auth).unwrap();
+    assert!(resolved.exec.is_none());
+    assert!(resolved.exec_credential.is_none());
+    assert!(!marker.exists(), "exec plugin must not be invoked");
+}
+
+#[test]
+fn exec_v1_requires_interactive_mode_and_bad_output_reports_json_parse_error() {
+    let v1_missing = "\
+apiVersion: v1
+kind: Config
+current-context: test
+clusters:
+- name: c
+  cluster:
+    server: https://example.invalid:6443
+contexts:
+- name: test
+  context:
+    cluster: c
+    user: missing_interactive_token_user
+users:
+- name: missing_interactive_token_user
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: echo
+      args:
+        - '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"status\":{\"token\":\"admin-token\"}}'
+";
+    let error = parse_kubeconfig_yaml(v1_missing).unwrap_err();
+    assert!(
+        error.detail().contains(
+            "interactiveMode must be specified for missing_interactive_token_user to use exec authentication plugin"
+        ),
+        "{}",
+        error.detail()
+    );
+    let v1beta1_missing = v1_missing.replace(
+        "client.authentication.k8s.io/v1",
+        "client.authentication.k8s.io/v1beta1",
+    );
+    assert!(parse_kubeconfig_yaml(&v1beta1_missing).is_ok());
+
+    let tmp = TempDir::new("exec-bad-output");
+    let script = write_script(
+        tmp.path(),
+        "bad-output.sh",
+        "#!/bin/sh\nprintf 'not json\\n'\n",
+    );
+    let exec = ExecConfig {
+        api_version: EXEC_API_VERSION_V1BETA1.to_owned(),
+        command: script.to_string_lossy().into_owned(),
+        interactive_mode: Some("Never".to_owned()),
+        ..Default::default()
+    };
+    let mut auth = ExecAuth::new();
+    let error = auth.credential(&exec, None).unwrap_err();
+    assert!(
+        error.detail().contains("json parse error"),
+        "{}",
+        error.detail()
+    );
+}

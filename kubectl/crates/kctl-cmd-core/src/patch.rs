@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use kctl_client::{GetOptions, PatchOptions, PatchType};
+use kctl_client::{GetOptions, KubeClient, PatchOptions, PatchType};
 use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
 use kctl_patch::{apply_json_patch, apply_merge_patch};
 use kctl_wire::MIME_JSON;
@@ -12,8 +12,10 @@ use kctl_yaml::{YamlLimits, parse_yaml};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, doc_to_json_bytes, normalize_field_validation,
-    qualified_singular_name, set_annotation, strategic_merge_docs, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_api_version, doc_kind,
+    doc_name, doc_namespace, doc_to_json_bytes, namespace_for, normalize_field_validation,
+    qualified_singular_name, require_doc_name, resolve_doc_resource, resolve_doc_resource_async,
+    set_annotation, split_api_version, strategic_merge_docs, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -82,9 +84,17 @@ pub struct PatchArgs {
     pub record_command: Option<String>,
     /// Output format override (`-o`/`--output`).
     pub output: Option<String>,
+    /// Manifest file, directory, or `-` for stdin (`-f`).
+    pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recursively traverse directories passed to `filename` (`-R`).
+    pub filename_recursive: bool,
+    /// Apply the patch to local file contents without contacting the API server (`--local`).
+    pub local: bool,
 }
 
-fn load_patch_body(args: &PatchArgs) -> Result<(DynDoc, Vec<u8>), CmdError> {
+fn load_patch_body(args: &PatchArgs) -> Result<DynDoc, CmdError> {
     let raw = if let Some(inline) = &args.patch {
         inline.clone()
     } else if let Some(path) = &args.patch_file {
@@ -119,24 +129,205 @@ fn load_patch_body(args: &PatchArgs) -> Result<(DynDoc, Vec<u8>), CmdError> {
             }
         },
     };
-    let bytes = doc_to_json_bytes(&doc)?;
-    Ok((doc, bytes))
+    Ok(doc)
+}
+
+fn is_builtin_strategic_target(ctx: &CommandContext, doc: &DynDoc) -> bool {
+    let Some(api_version) = doc_api_version(doc) else {
+        return false;
+    };
+    let Some(kind) = doc_kind(doc) else {
+        return false;
+    };
+    let (group, version) = split_api_version(api_version);
+    ctx.schema()
+        .gvks()
+        .any(|gvk| gvk.group == group && gvk.version == version && gvk.kind == kind)
+}
+
+fn apply_patch_locally(
+    ctx: &CommandContext,
+    live: &DynDoc,
+    patch_doc: &DynDoc,
+    patch_type: PatchKind,
+) -> Result<DynDoc, CmdError> {
+    match patch_type {
+        PatchKind::Merge => Ok(apply_merge_patch(live, patch_doc)?),
+        PatchKind::Json => Ok(apply_json_patch(live, patch_doc)?),
+        PatchKind::Strategic => {
+            if !is_builtin_strategic_target(ctx, live) {
+                let api_version = doc_api_version(live).unwrap_or("");
+                let kind = doc_kind(live).unwrap_or("");
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    format!(
+                        "strategic merge patch is not supported for {api_version} {kind} locally, try --type merge"
+                    ),
+                ));
+            }
+            Ok(strategic_merge_docs(live, patch_doc)?)
+        }
+    }
+}
+
+fn resource_name_for_local(ctx: &CommandContext, doc: &DynDoc) -> String {
+    match resolve_doc_resource(ctx, doc) {
+        Ok(resource) => qualified_singular_name(&resource),
+        Err(_error) => doc_kind(doc).unwrap_or("resource").to_ascii_lowercase(),
+    }
+}
+
+fn emit_patch_result(
+    resource_name: &str,
+    name: &str,
+    args: &PatchArgs,
+    output_format: Option<&OutputFormat>,
+    doc: &DynDoc,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if let Some(format) = output_format {
+        return render_doc_output(doc, resource_name, format.clone(), out);
+    }
+    let line = format!(
+        "{resource_name}/{name} patched{}",
+        args.dry_run.status_suffix()
+    );
+    write_status_line(out, &line)
+}
+
+fn remote_patch_options(args: &PatchArgs, field_validation: Option<String>) -> PatchOptions {
+    PatchOptions {
+        subresource: args.subresource.clone(),
+        patch_type: args.patch_type.as_client_patch_type(),
+        dry_run: args.dry_run.api_value().map(str::to_owned),
+        field_manager: Some("kubectl-patch".to_owned()),
+        field_validation,
+        accept: Some(MIME_JSON.to_owned()),
+        ..PatchOptions::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_patch_from_sources(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &PatchArgs,
+    body: &[u8],
+    output_format: Option<&OutputFormat>,
+    field_validation: Option<String>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    let options = remote_patch_options(args, field_validation);
+    for doc in docs {
+        let resource = resolve_doc_resource_async(ctx, &doc).await?;
+        let name = require_doc_name(&doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(&doc),
+        );
+        let response = client
+            .patch(&resource.gvr(), namespace.as_deref(), &name, body, &options)
+            .await?;
+        let resource_name = qualified_singular_name(&resource);
+        let rendered = response.json_doc()?;
+        emit_patch_result(&resource_name, &name, args, output_format, &rendered, out)?;
+    }
+    Ok(())
 }
 
 /// Executes `patch` and writes `<resource>/<name> patched` to `out`.
 ///
 /// # Errors
 /// Returns a command error for argument, resolution, patch parsing, API, or I/O failures.
+#[allow(clippy::too_many_lines)]
 pub async fn run_patch(
     ctx: &CommandContext,
     args: &PatchArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let client = ctx.require_client()?;
     let output_format = match args.output.as_deref() {
         Some(raw) => Some(OutputFormat::parse(raw)?),
         None => None,
     };
+    let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
+    let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
+    let doc = load_patch_body(args)?;
+    let annotated_doc: Option<DynDoc> =
+        if args.record && args.patch_type != PatchKind::Json && doc.object(doc.root()).is_some() {
+            Some(set_annotation(
+                &doc,
+                CHANGE_CAUSE_ANNOTATION,
+                args.record_command.as_deref().unwrap_or("kubectl"),
+            )?)
+        } else {
+            None
+        };
+    let patch_doc = annotated_doc.as_ref().unwrap_or(&doc);
+    let body = doc_to_json_bytes(patch_doc)?;
+    if args.local {
+        if !args.resource.is_empty() || !args.name.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "cannot specify --local and server resources",
+            ));
+        }
+        if args.dry_run == DryRunMode::Server {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "cannot specify --local and --dry-run=server - did you mean --dry-run=client?",
+            ));
+        }
+        if !has_sources {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "one or more files must be specified as -f rsrc.yaml or --filename=rsrc.json",
+            ));
+        }
+        let docs = collect_all_source_docs(
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            None,
+            None,
+        )?;
+        for live in docs {
+            let resource_name = resource_name_for_local(ctx, &live);
+            let name = doc_name(&live).unwrap_or("").to_owned();
+            let patched = apply_patch_locally(ctx, &live, patch_doc, args.patch_type)?;
+            emit_patch_result(
+                &resource_name,
+                &name,
+                args,
+                output_format.as_ref(),
+                &patched,
+                out,
+            )?;
+        }
+        return Ok(());
+    }
+    let client = ctx.require_client()?;
+    if has_sources {
+        return run_patch_from_sources(
+            ctx,
+            client,
+            args,
+            &body,
+            output_format.as_ref(),
+            field_validation,
+            out,
+        )
+        .await;
+    }
     if args.resource.is_empty() || args.name.is_empty() {
         return Err(err_cold(
             CmdErrorKind::Usage,
@@ -149,31 +340,7 @@ pub async fn run_patch(
     } else {
         None
     };
-    let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
-    let (doc, original_body) = load_patch_body(args)?;
-    let mut annotated_doc: Option<DynDoc> = None;
-    let body =
-        if args.record && args.patch_type != PatchKind::Json && doc.object(doc.root()).is_some() {
-            let annotated = set_annotation(
-                &doc,
-                CHANGE_CAUSE_ANNOTATION,
-                args.record_command.as_deref().unwrap_or("kubectl"),
-            )?;
-            let encoded = doc_to_json_bytes(&annotated)?;
-            annotated_doc = Some(annotated);
-            encoded
-        } else {
-            original_body
-        };
-    let options = PatchOptions {
-        subresource: args.subresource.clone(),
-        patch_type: args.patch_type.as_client_patch_type(),
-        dry_run: args.dry_run.api_value().map(str::to_owned),
-        field_manager: Some("kubectl-patch".to_owned()),
-        field_validation,
-        accept: Some(MIME_JSON.to_owned()),
-        ..PatchOptions::default()
-    };
+    let options = remote_patch_options(args, field_validation);
     let resource_name = qualified_singular_name(&resource);
     if args.dry_run != DryRunMode::Client {
         let response = client
@@ -185,10 +352,15 @@ pub async fn run_patch(
                 &options,
             )
             .await?;
-        if let Some(format) = output_format {
-            let rendered = response.json_doc()?;
-            return render_doc_output(&rendered, &resource_name, format, out);
-        }
+        let rendered = response.json_doc()?;
+        return emit_patch_result(
+            &resource_name,
+            &args.name,
+            args,
+            output_format.as_ref(),
+            &rendered,
+            out,
+        );
     } else if let Some(format) = output_format {
         let get_options = GetOptions {
             accept: Some(MIME_JSON.to_owned()),
@@ -204,7 +376,6 @@ pub async fn run_patch(
             )
             .await?;
         let live = response.json_doc()?;
-        let patch_doc = annotated_doc.as_ref().unwrap_or(&doc);
         let rendered = match args.patch_type {
             PatchKind::Merge => apply_merge_patch(&live, patch_doc)?,
             PatchKind::Json => apply_json_patch(&live, patch_doc)?,

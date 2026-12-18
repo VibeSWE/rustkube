@@ -12,7 +12,7 @@ use kctl_yaml::{YamlLimits, parse_yaml};
 
 use crate::base64::decode_base64;
 use crate::error::{KubeconfigError, KubeconfigErrorKind, err_cold};
-use crate::exec_auth::{EXEC_API_VERSION_V1BETA1, ExecAuth};
+use crate::exec_auth::{EXEC_API_VERSION_V1, EXEC_API_VERSION_V1BETA1, ExecAuth};
 use crate::model::{
     ClusterConfig, ContextConfig, ExecConfig, ExecEnvVar, KubeConfig, Overrides, Preferences,
     ResolvedClientConfig, UserConfig,
@@ -267,10 +267,39 @@ fn parse_exec(doc: &DynDoc, node: NodeId) -> Result<ExecConfig, KubeconfigError>
     })
 }
 
+fn validate_exec_config(exec: &ExecConfig, user_name: &str) -> Result<(), KubeconfigError> {
+    let api_version = if exec.api_version.is_empty() {
+        EXEC_API_VERSION_V1BETA1
+    } else {
+        exec.api_version.as_str()
+    };
+    match exec.interactive_mode.as_deref() {
+        None | Some("") => {
+            if api_version == EXEC_API_VERSION_V1 {
+                return Err(err_cold(
+                    KubeconfigErrorKind::InvalidExecConfig,
+                    format!(
+                        "error: interactiveMode must be specified for {user_name} to use exec authentication plugin"
+                    ),
+                ));
+            }
+        }
+        Some("Never" | "IfAvailable" | "Always") => {}
+        Some(other) => {
+            return Err(err_cold(
+                KubeconfigErrorKind::InvalidExecConfig,
+                format!("invalid interactiveMode for {user_name}: \"{other}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_user(
     doc: &DynDoc,
     node: NodeId,
     base_dir: Option<&Path>,
+    user_name: &str,
 ) -> Result<UserConfig, KubeconfigError> {
     if doc.object(node).is_none() {
         return Err(invalid_structure("user entry `user` must be a mapping"));
@@ -293,7 +322,11 @@ fn parse_user(
         .filter(|value| !value.is_empty())
         .map(SecretString::from);
     let exec = match doc.get_field(node, "exec") {
-        Some(id) if !doc.is_null(id) => Some(parse_exec(doc, id)?),
+        Some(id) if !doc.is_null(id) => {
+            let exec = parse_exec(doc, id)?;
+            validate_exec_config(&exec, user_name)?;
+            Some(exec)
+        }
         _ => None,
     };
     let impersonate = optional_string(doc, node, "as")?;
@@ -398,7 +431,7 @@ fn parse_users(
         }
         let name = read_required_string(doc, item, "name", "user")?;
         let user = match doc.get_field(item, "user") {
-            Some(node) if !doc.is_null(node) => parse_user(doc, node, base_dir)?,
+            Some(node) if !doc.is_null(node) => parse_user(doc, node, base_dir, &name)?,
             _ => UserConfig::default(),
         };
         out.insert(name, user);
@@ -773,7 +806,13 @@ fn resolve_context_inner(
     let mut user = match &user_name {
         Some(name) => match config.users.get(name) {
             Some(user) => user.clone(),
-            None if overrides.token.is_some() => UserConfig::default(),
+            None if overrides
+                .token
+                .as_ref()
+                .is_some_and(|token| !token.is_empty()) =>
+            {
+                UserConfig::default()
+            }
             None => {
                 return Err(err_cold(
                     KubeconfigErrorKind::MissingUser,
@@ -815,7 +854,7 @@ fn resolve_context_inner(
         user.client_key = Some(absolutize_override_path(path));
         user.client_key_data = None;
     }
-    if let Some(token) = &overrides.token {
+    if let Some(token) = overrides.token.as_ref().filter(|token| !token.is_empty()) {
         user.token = Some(token.clone());
     }
     apply_impersonation_overrides(&mut user, overrides);
@@ -884,6 +923,23 @@ fn resolve_context_inner(
         Some(token) if !token.is_empty() => Some(token.clone()),
         _ => read_token_file(user.token_file.as_deref())?,
     };
+
+    let has_static_credentials = token.as_ref().is_some_and(|value| !value.is_empty())
+        || user
+            .username
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        || user
+            .password
+            .as_ref()
+            .is_some_and(|value| !value.is_empty())
+        || client_certificate_data.is_some()
+        || client_key_data.is_some()
+        || client_certificate_path.is_some()
+        || client_key_path.is_some();
+    if has_static_credentials {
+        user.exec = None;
+    }
 
     let mut exec_credential = None;
     if let Some(exec) = &user.exec {

@@ -20,13 +20,15 @@ use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
     CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, copy_doc, doc_annotation,
-    doc_api_version, doc_kind, doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string,
-    empty_object_doc, is_crd_resource, is_empty_object, namespace_for, normalize_field_validation,
-    qualified_singular_name, remove_root_field, require_doc_name, resolve_doc_resource_async,
-    set_annotation, set_metadata_map_value, set_metadata_string, singular_name, split_api_version,
-    strip_metadata_fields, write_status_line,
+    doc_api_version, doc_kind, doc_name, doc_namespace, doc_resource_version, doc_to_json_bytes,
+    doc_to_json_string, empty_object_doc, is_crd_resource, is_empty_object, namespace_for,
+    normalize_field_validation, qualified_singular_name, remove_root_field, require_doc_name,
+    resolve_doc_resource_async, set_annotation, set_metadata_map_value, set_metadata_string,
+    singular_name, split_api_version, strip_metadata_fields, write_status_line,
 };
+use crate::mutate::{manifest_matches_selector, parse_label_selector};
 use crate::output::{OutputFormat, render_doc_output};
+use crate::value::Value;
 
 pub(crate) const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
     ("", "v1", "ConfigMap"),
@@ -214,15 +216,35 @@ impl SmpResolver for RegistryResolver<'_> {
     }
 }
 
-async fn prepare_docs(
+async fn prepare_docs_collect(
     ctx: &CommandContext,
     docs: Vec<DynDoc>,
     namespace_override: Option<&str>,
-) -> Result<Vec<Prepared>, CmdError> {
+) -> (Vec<Prepared>, Vec<CmdError>) {
     let mut prepared = Vec::with_capacity(docs.len());
+    let mut errors = Vec::new();
     for doc in docs {
-        let resource = resolve_doc_resource_async(ctx, &doc).await?;
-        let name = require_doc_name(&doc)?;
+        if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(err_cold(
+                CmdErrorKind::Plain,
+                "error validating data: kind not set",
+            ));
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, &doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(&doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let namespace = namespace_for(
             &resource,
             namespace_override,
@@ -233,7 +255,13 @@ async fn prepare_docs(
         let mut desired = doc;
         if let Some(ns) = namespace.as_deref() {
             if doc_namespace(&desired) != Some(ns) {
-                desired = set_metadata_string(&desired, "namespace", ns)?;
+                match set_metadata_string(&desired, "namespace", ns) {
+                    Ok(updated) => desired = updated,
+                    Err(error) => {
+                        errors.push(error);
+                        continue;
+                    }
+                }
             }
         }
         prepared.push(Prepared {
@@ -242,6 +270,18 @@ async fn prepare_docs(
             name,
             desired,
         });
+    }
+    (prepared, errors)
+}
+
+async fn prepare_docs(
+    ctx: &CommandContext,
+    docs: Vec<DynDoc>,
+    namespace_override: Option<&str>,
+) -> Result<Vec<Prepared>, CmdError> {
+    let (prepared, errors) = prepare_docs_collect(ctx, docs, namespace_override).await;
+    if let Some(error) = CmdError::aggregate(errors) {
+        return Err(error);
     }
     Ok(prepared)
 }
@@ -277,18 +317,26 @@ pub async fn run_apply(
             "--prune requires --selector or --all",
         ));
     }
-    let docs = collect_all_source_docs(
+    let mut docs = collect_all_source_docs(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
     )?;
-    let mut prepared = prepare_docs(ctx, docs, args.namespace.as_deref()).await?;
+    if let Some(raw) = selector {
+        let requirements = parse_label_selector(raw)?;
+        docs.retain(|doc| manifest_matches_selector(doc, &requirements));
+    }
+    let (mut prepared, mut source_errors) =
+        prepare_docs_collect(ctx, docs, args.namespace.as_deref()).await;
     if args.record {
         let reason = args.record_command.as_deref().unwrap_or("kubectl");
         for item in &mut prepared {
-            item.desired = set_annotation(&item.desired, CHANGE_CAUSE_ANNOTATION, reason)?;
+            match set_annotation(&item.desired, CHANGE_CAUSE_ANNOTATION, reason) {
+                Ok(updated) => item.desired = updated,
+                Err(error) => source_errors.push(error),
+            }
         }
     }
     prepared.sort_by_key(|item| batch_wave_for_gvr(&item.resource.gvr()));
@@ -322,7 +370,371 @@ pub async fn run_apply(
     if args.prune {
         prune_applied(ctx, client, &prepared, selector, args, out).await?;
     }
+    if let Some(error) = CmdError::aggregate(source_errors) {
+        return Err(error);
+    }
     Ok(())
+}
+
+const SSA_FIELD_MANAGER: &str = "kubectl";
+const LAST_APPLIED_FIELD_MANAGER: &str = "kubectl-last-applied";
+const SSA_MIGRATION_RETRIES: usize = 5;
+
+#[allow(clippy::print_stderr)]
+fn warn_ssa_migration(message: &str) {
+    eprintln!("Warning: {message}");
+}
+
+fn doc_managed_fields(doc: &DynDoc) -> Vec<Value> {
+    let root = Value::from_doc(doc);
+    let Some(metadata) = root.get("metadata") else {
+        return Vec::new();
+    };
+    let Some(fields) = metadata.get("managedFields") else {
+        return Vec::new();
+    };
+    fields.as_array().map(<[Value]>::to_vec).unwrap_or_default()
+}
+
+fn fields_v1_owns_last_applied(fields: &Value) -> bool {
+    let mut current = fields;
+    for segment in ["metadata", "annotations", LAST_APPLIED_ANNOTATION] {
+        let key = format!("f:{segment}");
+        let Some(next) = current.get(&key) else {
+            return false;
+        };
+        current = next;
+    }
+    true
+}
+
+fn managed_entry_owns_last_applied(entry: &Value) -> bool {
+    entry
+        .get("fieldsV1")
+        .is_some_and(fields_v1_owns_last_applied)
+}
+
+fn managed_fields_owners(managed_fields: &[Value], operation: &str) -> Vec<String> {
+    let mut owners = Vec::new();
+    for entry in managed_fields {
+        if entry.get("operation").and_then(Value::as_str) != Some(operation) {
+            continue;
+        }
+        if !managed_entry_owns_last_applied(entry) {
+            continue;
+        }
+        if let Some(manager) = entry.get("manager").and_then(Value::as_str) {
+            if !owners.iter().any(|existing| existing == manager) {
+                owners.push(manager.to_owned());
+            }
+        }
+    }
+    owners
+}
+
+fn managed_entry_matches(entry: &Value, manager: &str, operation: &str, subresource: &str) -> bool {
+    entry.get("manager").and_then(Value::as_str) == Some(manager)
+        && entry.get("operation").and_then(Value::as_str) == Some(operation)
+        && entry
+            .get("subresource")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            == subresource
+}
+
+fn union_fields(target: Value, source: &Value) -> Value {
+    match (target, source) {
+        (Value::Object(mut left), Value::Object(right)) => {
+            for (key, value) in right {
+                if let Some((_, existing)) = left.iter_mut().find(|(name, _)| name == key) {
+                    let merged = union_fields(existing.clone(), value);
+                    *existing = merged;
+                } else {
+                    left.push((key.clone(), value.clone()));
+                }
+            }
+            Value::Object(left)
+        }
+        (_, source) => source.clone(),
+    }
+}
+
+fn upgrade_managed_fields_for_manager(
+    entries: &mut Vec<Value>,
+    csa_manager: &str,
+    ssa_manager: &str,
+    subresource: &str,
+) {
+    let target_index = match entries
+        .iter()
+        .position(|entry| managed_entry_matches(entry, ssa_manager, "Apply", subresource))
+    {
+        Some(index) => index,
+        None => {
+            let Some(index) = entries
+                .iter()
+                .position(|entry| managed_entry_matches(entry, csa_manager, "Update", subresource))
+            else {
+                return;
+            };
+            if let Some(entry) = entries.get_mut(index) {
+                entry.set("manager", Value::s(ssa_manager));
+                entry.set("operation", Value::s("Apply"));
+            }
+            index
+        }
+    };
+    let target_api = entries
+        .get(target_index)
+        .and_then(|entry| entry.get("apiVersion"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(target_api) = target_api {
+        let csa_index = entries.iter().position(|entry| {
+            managed_entry_matches(entry, csa_manager, "Update", subresource)
+                && entry.get("apiVersion").and_then(Value::as_str) == Some(target_api.as_str())
+        });
+        if let Some(csa_index) = csa_index {
+            let csa_fields = entries
+                .get(csa_index)
+                .and_then(|entry| entry.get("fieldsV1"))
+                .cloned();
+            if let Some(csa_fields) = csa_fields {
+                if let Some(target) = entries.get_mut(target_index) {
+                    let merged = match target.get("fieldsV1").cloned() {
+                        Some(existing) => union_fields(existing, &csa_fields),
+                        None => csa_fields,
+                    };
+                    target.set("fieldsV1", merged);
+                }
+            }
+        }
+    }
+    entries.retain(|entry| !managed_entry_matches(entry, csa_manager, "Update", subresource));
+}
+
+fn upgraded_managed_fields(
+    managed_fields: &[Value],
+    csa_managers: &[String],
+    ssa_manager: &str,
+    subresource: &str,
+) -> Option<Vec<Value>> {
+    let mut working = managed_fields.to_vec();
+    for manager in csa_managers {
+        upgrade_managed_fields_for_manager(&mut working, manager, ssa_manager, subresource);
+    }
+    (working != managed_fields).then_some(working)
+}
+
+fn build_managed_fields_patch(filtered: &[Value], live_doc: &DynDoc) -> Result<DynDoc, CmdError> {
+    let mut operations = vec![Value::obj(vec![
+        ("op", Value::s("replace")),
+        ("path", Value::s("/metadata/managedFields")),
+        ("value", Value::Array(filtered.to_vec())),
+    ])];
+    if let Some(resource_version) = doc_resource_version(live_doc) {
+        operations.push(Value::obj(vec![
+            ("op", Value::s("replace")),
+            ("path", Value::s("/metadata/resourceVersion")),
+            ("value", Value::s(resource_version)),
+        ]));
+    }
+    Ok(Value::arr(operations).to_doc()?)
+}
+
+async fn save_last_applied_annotation_if_necessary(
+    client: &KubeClient,
+    item: &Prepared,
+    response: &RawResponse,
+    field_manager: &str,
+    args: &ApplyArgs,
+    field_validation: Option<&str>,
+) -> Result<Option<RawResponse>, CmdError> {
+    if field_manager != SSA_FIELD_MANAGER {
+        return Ok(None);
+    }
+    let live_doc = response.json_doc()?;
+    let Some(original_annotation) = doc_annotation(&live_doc, LAST_APPLIED_ANNOTATION) else {
+        return Ok(None);
+    };
+    let managed_fields = doc_managed_fields(&live_doc);
+    if !managed_fields_owners(&managed_fields, "Apply").is_empty() {
+        return Ok(None);
+    }
+    let annotations = Value::obj_s(vec![(
+        LAST_APPLIED_ANNOTATION.to_owned(),
+        Value::s(original_annotation),
+    )]);
+    let mut metadata_pairs = vec![("name".to_owned(), Value::s(item.name.as_str()))];
+    if let Some(namespace) = &item.namespace {
+        metadata_pairs.push(("namespace".to_owned(), Value::s(namespace.as_str())));
+    }
+    metadata_pairs.push(("annotations".to_owned(), annotations));
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s(item.resource.api_version())),
+        ("kind", Value::s(item.resource.kind.as_str())),
+        ("metadata", Value::obj_s(metadata_pairs)),
+    ]);
+    let body = doc_to_json_bytes(&root.to_doc()?)?;
+    let options = PatchOptions {
+        subresource: args.subresource.clone(),
+        patch_type: PatchType::Apply,
+        dry_run: args.dry_run.api_value().map(str::to_owned),
+        field_manager: Some(LAST_APPLIED_FIELD_MANAGER.to_owned()),
+        field_validation: field_validation.map(str::to_owned),
+        accept: Some(MIME_JSON.to_owned()),
+        ..PatchOptions::default()
+    };
+    let updated = client
+        .patch(
+            &item.resource.gvr(),
+            item.namespace.as_deref(),
+            &item.name,
+            &body,
+            &options,
+        )
+        .await?;
+    Ok(Some(updated))
+}
+
+async fn migrate_to_ssa_if_necessary(
+    client: &KubeClient,
+    item: &Prepared,
+    live_doc: &DynDoc,
+    field_manager: &str,
+    args: &ApplyArgs,
+) -> Result<bool, CmdError> {
+    if field_manager != SSA_FIELD_MANAGER {
+        return Ok(false);
+    }
+    let subresource = args.subresource.as_deref().unwrap_or("");
+    let mut current_doc = copy_doc(live_doc)?;
+    for attempt in 0..SSA_MIGRATION_RETRIES {
+        let managed_fields = doc_managed_fields(&current_doc);
+        let csa_managers = managed_fields_owners(&managed_fields, "Update");
+        if csa_managers.is_empty() {
+            return Ok(false);
+        }
+        let Some(filtered) =
+            upgraded_managed_fields(&managed_fields, &csa_managers, field_manager, subresource)
+        else {
+            return Ok(false);
+        };
+        let patch_doc = build_managed_fields_patch(&filtered, &current_doc)?;
+        let body = doc_to_json_bytes(&patch_doc)?;
+        let options = PatchOptions {
+            subresource: args.subresource.clone(),
+            patch_type: PatchType::Json,
+            dry_run: args.dry_run.api_value().map(str::to_owned),
+            field_manager: Some(field_manager.to_owned()),
+            accept: Some(MIME_JSON.to_owned()),
+            ..PatchOptions::default()
+        };
+        match client
+            .patch(
+                &item.resource.gvr(),
+                item.namespace.as_deref(),
+                &item.name,
+                &body,
+                &options,
+            )
+            .await
+        {
+            Ok(_response) => return Ok(true),
+            Err(error)
+                if error.status_code() == Some(409) && attempt + 1 < SSA_MIGRATION_RETRIES =>
+            {
+                let get_options = GetOptions {
+                    subresource: args.subresource.clone(),
+                    accept: Some(MIME_JSON.to_owned()),
+                    ..GetOptions::default()
+                };
+                let response = client
+                    .get(
+                        &item.resource.gvr(),
+                        item.namespace.as_deref(),
+                        &item.name,
+                        &get_options,
+                    )
+                    .await?;
+                current_doc = response.json_doc()?;
+            }
+            Err(error) => return Err(CmdError::from(error)),
+        }
+    }
+    Ok(false)
+}
+
+async fn finalize_ssa_response(
+    client: &KubeClient,
+    item: &Prepared,
+    response: RawResponse,
+    field_manager: &str,
+    args: &ApplyArgs,
+    field_validation: Option<&str>,
+    patch: &PatchOptions,
+) -> Result<RawResponse, CmdError> {
+    let mut response = response;
+    let mut save_failed = false;
+    match save_last_applied_annotation_if_necessary(
+        client,
+        item,
+        &response,
+        field_manager,
+        args,
+        field_validation,
+    )
+    .await
+    {
+        Ok(Some(updated)) => response = updated,
+        Ok(None) => {}
+        Err(error) => {
+            save_failed = true;
+            warn_ssa_migration(&format!(
+                "failed to migrate kubectl.kubernetes.io/last-applied-configuration for Server-Side Apply: {error}"
+            ));
+        }
+    }
+    if !save_failed {
+        let live_doc = response.json_doc()?;
+        match migrate_to_ssa_if_necessary(client, item, &live_doc, field_manager, args).await {
+            Ok(true) => {
+                let body = doc_to_json_bytes(&item.desired)?;
+                match client
+                    .patch(
+                        &item.resource.gvr(),
+                        item.namespace.as_deref(),
+                        &item.name,
+                        &body,
+                        patch,
+                    )
+                    .await
+                {
+                    Ok(updated) => response = updated,
+                    Err(error) => {
+                        warn_ssa_migration(&format!(
+                            "failed to re-apply manifest after managedFields migration: {error}"
+                        ));
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                warn_ssa_migration(&format!(
+                    "failed to migrate client-side apply managedFields to server-side apply: {error}"
+                ));
+            }
+        }
+    }
+    refresh_last_applied_after_ssa(
+        client,
+        item,
+        response,
+        field_manager,
+        args,
+        field_validation,
+    )
+    .await
 }
 
 async fn refresh_last_applied_after_ssa(
@@ -333,7 +745,7 @@ async fn refresh_last_applied_after_ssa(
     args: &ApplyArgs,
     field_validation: Option<&str>,
 ) -> Result<RawResponse, CmdError> {
-    if field_manager != "kubectl" || args.subresource.is_some() {
+    if field_manager != SSA_FIELD_MANAGER || args.subresource.is_some() {
         return Ok(response);
     }
     let live = response.json_doc()?;
@@ -389,7 +801,7 @@ async fn run_server_side_apply(
         let field_manager = args
             .field_manager
             .clone()
-            .unwrap_or_else(|| "kubectl".to_owned());
+            .unwrap_or_else(|| SSA_FIELD_MANAGER.to_owned());
         let patch = PatchOptions {
             subresource: args.subresource.clone(),
             patch_type: PatchType::Apply,
@@ -400,40 +812,42 @@ async fn run_server_side_apply(
             accept: Some(MIME_JSON.to_owned()),
             ..PatchOptions::default()
         };
-        if args.subresource.is_some() {
+        let responses = if args.subresource.is_some() {
+            let mut responses = Vec::with_capacity(objects.len());
             for object in &objects {
-                let response = client
-                    .patch(
-                        &object.gvr,
-                        object.namespace.as_deref(),
-                        &object.name,
-                        &object.body,
-                        &patch,
-                    )
-                    .await?;
-                if output_format.is_some() {
-                    response_docs.push(response.json_doc()?);
-                }
+                responses.push(
+                    client
+                        .patch(
+                            &object.gvr,
+                            object.namespace.as_deref(),
+                            &object.name,
+                            &object.body,
+                            &patch,
+                        )
+                        .await?,
+                );
             }
+            responses
         } else {
             let batch_options = ApplyBatchOptions {
-                patch,
+                patch: patch.clone(),
                 concurrency: DEFAULT_BATCH_CONCURRENCY,
             };
-            let responses = client.apply_batch(&objects, &batch_options).await?;
-            for (item, response) in prepared.iter().zip(responses) {
-                let response = refresh_last_applied_after_ssa(
-                    client,
-                    item,
-                    response,
-                    &field_manager,
-                    args,
-                    field_validation,
-                )
-                .await?;
-                if output_format.is_some() {
-                    response_docs.push(response.json_doc()?);
-                }
+            client.apply_batch(&objects, &batch_options).await?
+        };
+        for (item, response) in prepared.iter().zip(responses) {
+            let response = finalize_ssa_response(
+                client,
+                item,
+                response,
+                &field_manager,
+                args,
+                field_validation,
+                &patch,
+            )
+            .await?;
+            if output_format.is_some() {
+                response_docs.push(response.json_doc()?);
             }
         }
     } else if output_format.is_some() {

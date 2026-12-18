@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kctl_dyndoc::{DocBuilder, DynDoc, DynNode, NodeId, ObjectEntry};
+use kctl_dyndoc::{DocBuilder, DynDoc, DynNode, NodeId, ObjectEntry, ParseLimits, parse_json};
 
 use crate::YamlLimits;
 use crate::error::{YamlError, YamlErrorKind, err_cold};
@@ -80,6 +80,9 @@ pub(crate) fn parse_stream(input: &str, limits: YamlLimits) -> Result<Vec<DynDoc
         ));
     }
     let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
+    if let Some(docs) = try_parse_concatenated_json(stripped, limits)? {
+        return Ok(docs);
+    }
     let mut lines: Vec<&str> = stripped
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -106,6 +109,100 @@ pub(crate) fn parse_stream(input: &str, limits: YamlLimits) -> Result<Vec<DynDoc
         }
     }
     Ok(docs)
+}
+
+fn try_parse_concatenated_json(
+    input: &str,
+    limits: YamlLimits,
+) -> Result<Option<Vec<DynDoc>>, YamlError> {
+    let bytes = input.as_bytes();
+    let mut start = skip_json_whitespace(bytes, 0);
+    let Some(&first) = bytes.get(start) else {
+        return Ok(None);
+    };
+    if first != b'{' && first != b'[' {
+        return Ok(None);
+    }
+    let mut slices: Vec<&[u8]> = Vec::new();
+    while start < bytes.len() {
+        let Some(end) = json_value_end(bytes, start) else {
+            return Ok(None);
+        };
+        let Some(slice) = bytes.get(start..end) else {
+            return Ok(None);
+        };
+        slices.push(slice);
+        start = skip_json_whitespace(bytes, end);
+        if let Some(&next) = bytes.get(start) {
+            if next != b'{' && next != b'[' {
+                return Ok(None);
+            }
+        }
+    }
+    if slices.is_empty() {
+        return Ok(None);
+    }
+    if slices.len() > limits.max_docs {
+        return Err(err_cold(
+            YamlErrorKind::MaxDocsExceeded,
+            1,
+            1,
+            format!("document count exceeds limit {}", limits.max_docs),
+        ));
+    }
+    let parse_limits = ParseLimits {
+        max_depth: limits.max_depth,
+        max_bytes: limits.max_bytes,
+        max_nodes: limits.max_nodes,
+        reject_duplicate_keys: limits.reject_duplicate_keys,
+    };
+    let mut docs = Vec::with_capacity(slices.len());
+    for slice in slices {
+        match parse_json(slice, parse_limits) {
+            Ok(doc) => docs.push(doc),
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(docs))
+}
+
+fn skip_json_whitespace(bytes: &[u8], mut pos: usize) -> usize {
+    while matches!(bytes.get(pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        pos += 1;
+    }
+    pos
+}
+
+fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut pos = start;
+    while let Some(&byte) = bytes.get(pos) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth = depth.checked_add(1)?,
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(pos.saturating_add(1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos = pos.saturating_add(1);
+    }
+    None
 }
 
 /// Parses a single YAML document (rejecting multiple non-empty documents).

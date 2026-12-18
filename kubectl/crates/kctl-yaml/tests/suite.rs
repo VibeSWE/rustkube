@@ -491,3 +491,22 @@ fn emitter_quotes_ambiguous_strings_and_roundtrips_multiline() {
     assert_eq!(reparsed.len(), 1);
     assert!(doc.doc_eq(&reparsed[0]));
 }
+
+#[test]
+fn concatenated_json_objects_parse_as_separate_documents() {
+    let stream = "{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"ConfigMap\",\n  \"metadata\": {\"name\": \"one\"}\n}\n{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"ConfigMap\",\n  \"metadata\": {\"name\": \"two\"}\n}\n";
+    let docs = parse_yaml_stream(stream, YamlLimits::default()).expect("concatenated JSON stream");
+    assert_eq!(docs.len(), 2);
+    let first = docs[0]
+        .get_field(docs[0].root(), "metadata")
+        .and_then(|id| docs[0].get_field(id, "name"))
+        .and_then(|id| docs[0].as_str(id));
+    let second = docs[1]
+        .get_field(docs[1].root(), "metadata")
+        .and_then(|id| docs[1].get_field(id, "name"))
+        .and_then(|id| docs[1].as_str(id));
+    assert_eq!(first, Some("one"));
+    assert_eq!(second, Some("two"));
+    let err = parse_yaml(stream, YamlLimits::default()).expect_err("multiple JSON docs");
+    assert_eq!(err.kind(), YamlErrorKind::MultipleDocuments);
+}

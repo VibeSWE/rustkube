@@ -292,7 +292,7 @@ fn parse_exec_response(
     let doc = parse_json(stdout, ParseLimits::default()).map_err(|err| {
         err_cold(
             KubeconfigErrorKind::InvalidExecPlugin,
-            format!("exec credential plugin returned invalid JSON: {err}"),
+            format!("json parse error: exec credential plugin returned invalid JSON: {err}"),
         )
     })?;
     let root = doc.root();

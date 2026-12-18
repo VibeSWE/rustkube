@@ -186,6 +186,7 @@ pub(crate) enum InvocationKind {
         flags: GlobalFlags,
         args: ProxyArgs,
     },
+    Kuberc(crate::kuberc::KubercInvocation),
     PluginList {
         name_only: bool,
     },
@@ -371,7 +372,7 @@ fn help_flag_index(args: &[&str]) -> Option<usize> {
     None
 }
 
-fn global_flag_takes_value(token: &str) -> bool {
+pub(crate) fn global_flag_takes_value(token: &str) -> bool {
     if token.contains('=') {
         return false;
     }
@@ -474,6 +475,7 @@ const TOP_LEVEL_COMMANDS: &[&str] = &[
     "label",
     "annotate",
     "config",
+    "kuberc",
     "api-resources",
     "api-versions",
     "version",
@@ -615,6 +617,7 @@ fn is_global_flag_token(token: &str) -> bool {
             | "--as-uid"
             | "--as-user-extra"
             | "--warnings-as-errors"
+            | "--kuberc"
             | "-v"
             | "--v"
     ) || token
@@ -868,7 +871,7 @@ fn subcommand_plugin_fallback(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Command<'a>, KctlError> {
+pub(crate) fn parse_full<'a>(bin: &'a str, args: &[&str]) -> Result<Command<'a>, KctlError> {
     let raw_args = args;
     let expanded = expand_short_bool_clusters(args);
     let args = expanded.as_slice();
@@ -945,6 +948,7 @@ pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Comman
         "debug" => parse_debug(cmd_rest, globals),
         "proxy" => parse_proxy(cmd_rest, globals),
         "plugin" => parse_plugin(cmd_rest),
+        "kuberc" => crate::kuberc::parse_invocation(cmd_rest).map(InvocationKind::Kuberc),
         "completion" => {
             return match parse_completion_command(cmd_rest, bin) {
                 Ok(parsed_command) => Ok(parsed_command),
@@ -1667,6 +1671,21 @@ fn parse_patch(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
             apply_template_flag(&mut args.output, value);
             continue;
         }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--local") {
+            args.local = take_bool(&mut idx, inline, "--local")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `patch`")));
         }
@@ -2132,6 +2151,31 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
         if let Some(inline) = match_long(arg, "--raw") {
             let value = take_value(rest, &mut idx, inline, "--raw")?;
             args.raw = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--cascade") {
+            let value = match inline {
+                Some(raw) => {
+                    idx += 1;
+                    if raw.is_empty() { "background" } else { raw }
+                }
+                None => match rest.get(idx + 1).copied() {
+                    Some(next)
+                        if matches!(
+                            next,
+                            "background" | "foreground" | "orphan" | "true" | "false"
+                        ) =>
+                    {
+                        idx += 2;
+                        next
+                    }
+                    _ => {
+                        idx += 1;
+                        "background"
+                    }
+                },
+            };
+            args.cascade = Some(value.to_owned());
             continue;
         }
         return Err(err_cold(
@@ -2915,6 +2959,17 @@ fn parse_describe(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind,
         }
         if let Some(inline) = match_long(arg, "--show-events") {
             args.show_events = take_bool(&mut idx, inline, "--show-events")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
             continue;
         }
         if arg.starts_with('-') {
@@ -5531,6 +5586,69 @@ mod tests {
         };
         assert!(args.no_headers);
         assert_eq!(args.output.as_deref(), Some("json"));
+    }
+
+    #[test]
+    fn parses_patch_replace_describe_and_apply_wave24_flags() {
+        let invocation = parse_invocation(&[
+            "patch",
+            "--local",
+            "-f",
+            "crd.json",
+            "-f",
+            "more.json",
+            "-R",
+            "-p",
+            "{}",
+        ]);
+        let InvocationKind::Patch { args, .. } = invocation.kind() else {
+            panic!("expected patch");
+        };
+        assert!(args.local);
+        assert!(args.filename_recursive);
+        assert_eq!(
+            args.filename.as_deref(),
+            Some(std::path::Path::new("crd.json"))
+        );
+        assert_eq!(
+            args.extra_filenames,
+            vec![std::path::PathBuf::from("more.json")]
+        );
+        assert!(args.resource.is_empty());
+        assert!(args.name.is_empty());
+
+        let invocation = parse_invocation(&["replace", "-f", "pod.yaml", "--cascade=orphan"]);
+        let InvocationKind::Replace { args, .. } = invocation.kind() else {
+            panic!("expected replace");
+        };
+        assert_eq!(args.cascade.as_deref(), Some("orphan"));
+
+        let invocation =
+            parse_invocation(&["replace", "-f", "pod.yaml", "--cascade", "background"]);
+        let InvocationKind::Replace { args, .. } = invocation.kind() else {
+            panic!("expected replace");
+        };
+        assert_eq!(args.cascade.as_deref(), Some("background"));
+
+        let invocation = parse_invocation(&["describe", "-f", "dir", "-R"]);
+        let InvocationKind::Describe { args, .. } = invocation.kind() else {
+            panic!("expected describe");
+        };
+        assert_eq!(args.filename.as_deref(), Some(std::path::Path::new("dir")));
+        assert!(args.filename_recursive);
+        assert!(args.resources.is_empty());
+
+        let invocation = parse_invocation(&["apply", "-f", "pod.yaml", "--server-side=false"]);
+        let InvocationKind::Apply { args, .. } = invocation.kind() else {
+            panic!("expected apply");
+        };
+        assert!(!args.server_side);
+
+        let invocation = parse_invocation(&["apply", "-f", "pod.yaml", "--server-side=true"]);
+        let InvocationKind::Apply { args, .. } = invocation.kind() else {
+            panic!("expected apply");
+        };
+        assert!(args.server_side);
     }
 
     #[test]

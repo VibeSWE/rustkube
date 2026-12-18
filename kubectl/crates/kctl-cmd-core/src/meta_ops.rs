@@ -169,7 +169,7 @@ async fn run_meta_op(
         );
     }
     let client = ctx.require_client()?;
-    let targets = collect_meta_targets(ctx, args).await?;
+    let (targets, mut errors) = collect_meta_targets(ctx, args).await?;
     let body = doc_to_json_bytes(&patch_doc)?;
     let field_manager = if map_field == "labels" {
         "kubectl-label"
@@ -177,7 +177,7 @@ async fn run_meta_op(
         "kubectl-annotate"
     };
     for target in &targets {
-        apply_meta_target(
+        if let Err(error) = apply_meta_target(
             client,
             target,
             args,
@@ -190,7 +190,13 @@ async fn run_meta_op(
             output_format.as_ref(),
             out,
         )
-        .await?;
+        .await
+        {
+            errors.push(error);
+        }
+    }
+    if let Some(error) = CmdError::aggregate(errors) {
+        return Err(error);
     }
     Ok(())
 }
@@ -231,11 +237,25 @@ fn run_meta_local(
         None,
         None,
     )?;
+    let mut errors: Vec<CmdError> = Vec::new();
     for doc in docs {
-        if !args.overwrite {
-            check_doc_conflicts(&doc, map_field, updates)?;
+        if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(err_cold(CmdErrorKind::Plain, "Object 'Kind' is missing"));
+            continue;
         }
-        let mutated = apply_merge_patch(&doc, patch_doc)?;
+        if !args.overwrite {
+            if let Err(error) = check_doc_conflicts(&doc, map_field, updates) {
+                errors.push(error);
+                continue;
+            }
+        }
+        let mutated = match apply_merge_patch(&doc, patch_doc) {
+            Ok(mutated) => mutated,
+            Err(error) => {
+                errors.push(CmdError::from(error));
+                continue;
+            }
+        };
         let (resource_name, display_name) = local_doc_identity(ctx, &doc);
         if let Some(format) = output_format {
             render_doc_output(&mutated, &resource_name, format.clone(), out)?;
@@ -247,6 +267,9 @@ fn run_meta_local(
             args.dry_run.status_suffix()
         );
         write_status_line(out, &line)?;
+    }
+    if let Some(error) = CmdError::aggregate(errors) {
+        return Err(error);
     }
     Ok(())
 }
@@ -267,9 +290,9 @@ fn local_doc_identity(ctx: &CommandContext, doc: &DynDoc) -> (String, String) {
 async fn collect_meta_targets(
     ctx: &CommandContext,
     args: &MetaArgs,
-) -> Result<Vec<MetaTarget>, CmdError> {
+) -> Result<(Vec<MetaTarget>, Vec<CmdError>), CmdError> {
     if has_file_sources(args) {
-        return collect_meta_file_targets(ctx, args).await;
+        return Ok(collect_meta_file_targets(ctx, args).await);
     }
     if args.resource.is_empty() || args.names.is_empty() {
         return Err(err_cold(
@@ -283,32 +306,54 @@ async fn collect_meta_targets(
     } else {
         None
     };
-    Ok(args
-        .names
-        .iter()
-        .map(|name| MetaTarget {
-            resource: resource.clone(),
-            namespace: namespace.clone(),
-            name: name.clone(),
-        })
-        .collect())
+    Ok((
+        args.names
+            .iter()
+            .map(|name| MetaTarget {
+                resource: resource.clone(),
+                namespace: namespace.clone(),
+                name: name.clone(),
+            })
+            .collect(),
+        Vec::new(),
+    ))
 }
 
 async fn collect_meta_file_targets(
     ctx: &CommandContext,
     args: &MetaArgs,
-) -> Result<Vec<MetaTarget>, CmdError> {
-    let docs = collect_all_source_docs(
+) -> (Vec<MetaTarget>, Vec<CmdError>) {
+    let docs = match collect_all_source_docs(
         args.filename.as_deref(),
         &args.extra_filenames,
         args.filename_recursive,
         None,
         None,
-    )?;
+    ) {
+        Ok(docs) => docs,
+        Err(error) => return (Vec::new(), vec![error]),
+    };
     let mut targets = Vec::with_capacity(docs.len());
+    let mut errors = Vec::new();
     for doc in &docs {
-        let resource = resolve_doc_resource_async(ctx, doc).await?;
-        let name = require_doc_name(doc)?;
+        if doc_kind(doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(err_cold(CmdErrorKind::Plain, "Object 'Kind' is missing"));
+            continue;
+        }
+        let resource = match resolve_doc_resource_async(ctx, doc).await {
+            Ok(resource) => resource,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let name = match require_doc_name(doc) {
+            Ok(name) => name,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let namespace = namespace_for(
             &resource,
             args.namespace.as_deref(),
@@ -322,7 +367,7 @@ async fn collect_meta_file_targets(
             name,
         });
     }
-    Ok(targets)
+    (targets, errors)
 }
 
 #[allow(clippy::too_many_arguments)]

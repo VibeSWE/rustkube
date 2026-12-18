@@ -1,8 +1,13 @@
 //! `kctl describe` command with resource-specific upstream-style section printers.
 
+use std::path::PathBuf;
+
 use kctl_client::{Gvr, KubeClient, ListOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
+use kctl_cmd_core::manifest::{
+    collect_all_source_docs, namespace_for, require_doc_name, resolve_doc_resource_async,
+};
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_wire::MIME_JSON;
 
@@ -28,6 +33,12 @@ pub struct DescribeArgs {
     pub chunk_size: Option<u32>,
     /// Include associated events in the description (`--show-events`).
     pub show_events: bool,
+    /// Optional manifest file (`-f`/`--filename`) targeting objects.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest files targeting objects.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recurse into directories supplied via filenames (`-R`/`--recursive`).
+    pub filename_recursive: bool,
 }
 
 impl Default for DescribeArgs {
@@ -39,6 +50,9 @@ impl Default for DescribeArgs {
             all_namespaces: false,
             chunk_size: None,
             show_events: true,
+            filename: None,
+            extra_filenames: Vec::new(),
+            filename_recursive: false,
         }
     }
 }
@@ -64,16 +78,34 @@ pub async fn run_describe(
     args: &DescribeArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let client = ctx.require_client()?;
-    if args.resources.is_empty() {
+    let has_manifest = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if !has_manifest && args.resources.is_empty() {
         return Err(usage_error("describe requires at least one resource type"));
     }
+    let client = ctx.require_client()?;
     let limit = match args.chunk_size {
         Some(0) => None,
         Some(size) => Some(size),
         None => Some(500),
     };
     let mut printed = 0usize;
+    let mut errors = Vec::new();
+    if has_manifest {
+        let docs = collect_all_source_docs(
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            None,
+            None,
+        )?;
+        for manifest in &docs {
+            if let Err(error) =
+                describe_manifest_doc(ctx, client, manifest, args, limit, &mut printed, out).await
+            {
+                errors.push(error);
+            }
+        }
+    }
     for raw in &args.resources {
         for part in raw.split(',') {
             let token = part.trim();
@@ -123,111 +155,169 @@ pub async fn run_describe(
                 targets
             };
             for (name, doc) in targets {
-                if printed > 0 {
-                    write_line(out, "")?;
-                }
-                printed += 1;
                 let kind = doc_kind(&doc).unwrap_or(resource.kind.as_str()).to_owned();
-                let uid = doc_uid(&doc).map(str::to_owned);
-                let events = if args.show_events {
-                    fetch_events(
-                        client,
-                        namespace.as_deref(),
-                        &kind,
-                        &name,
-                        uid.as_deref(),
-                        limit,
-                    )
-                    .await?
-                } else {
-                    Vec::new()
-                };
-                let mut extras = Extras {
-                    show_events: args.show_events,
-                    events,
-                    ..Extras::default()
-                };
-                if kind == "Service" {
-                    extras.endpoints =
-                        get_json(client, &Gvr::core("endpoints"), namespace.as_deref(), &name)
-                            .await
-                            .ok();
-                }
-                if kind == "Node" {
-                    let options = ListOptions {
-                        field_selector: Some(format!("spec.nodeName={name}")),
-                        limit,
-                        accept: Some(MIME_JSON.to_owned()),
-                        ..ListOptions::default()
-                    };
-                    extras.pods = client
-                        .list_all_pages(&Gvr::core("pods"), None, &options)
-                        .await
-                        .unwrap_or_default();
-                } else if matches!(
-                    kind.as_str(),
-                    "DaemonSet"
-                        | "StatefulSet"
-                        | "Deployment"
-                        | "ReplicaSet"
-                        | "ReplicationController"
-                        | "Job"
-                ) {
-                    extras.pods = fetch_workload_pods(
-                        client,
-                        &doc,
-                        &kind,
-                        namespace.as_deref(),
-                        &name,
-                        limit,
-                    )
-                    .await;
-                    if kind == "Deployment" {
-                        let options = ListOptions {
-                            limit,
-                            accept: Some(MIME_JSON.to_owned()),
-                            ..ListOptions::default()
-                        };
-                        extras.replicasets = client
-                            .list_all_pages(
-                                &Gvr::new("apps", "v1", "replicasets"),
-                                namespace.as_deref(),
-                                &options,
-                            )
-                            .await
-                            .unwrap_or_default();
-                    }
-                } else if kind == "PersistentVolumeClaim" {
-                    let options = ListOptions {
-                        limit,
-                        accept: Some(MIME_JSON.to_owned()),
-                        ..ListOptions::default()
-                    };
-                    extras.pods = client
-                        .list_all_pages(&Gvr::core("pods"), namespace.as_deref(), &options)
-                        .await
-                        .unwrap_or_default();
-                } else if kind == "Namespace" {
-                    let options = ListOptions {
-                        limit,
-                        accept: Some(MIME_JSON.to_owned()),
-                        ..ListOptions::default()
-                    };
-                    let ns = Some(name.as_str());
-                    extras.resource_quotas = client
-                        .list_all_pages(&Gvr::core("resourcequotas"), ns, &options)
-                        .await
-                        .unwrap_or_default();
-                    extras.limit_ranges = client
-                        .list_all_pages(&Gvr::core("limitranges"), ns, &options)
-                        .await
-                        .unwrap_or_default();
-                }
-                print_description(&doc, &kind, &extras, out)?;
+                describe_live_object(
+                    client,
+                    &doc,
+                    &kind,
+                    &name,
+                    namespace.as_deref(),
+                    args.show_events,
+                    limit,
+                    &mut printed,
+                    out,
+                )
+                .await?;
             }
         }
     }
+    if let Some(error) = aggregate_errors(errors) {
+        return Err(error);
+    }
     Ok(())
+}
+
+fn aggregate_errors(errors: Vec<CmdError>) -> Option<CmdError> {
+    if errors.is_empty() {
+        return None;
+    }
+    if errors.len() == 1 {
+        return errors.into_iter().next();
+    }
+    let mut detail = String::new();
+    for (index, error) in errors.iter().enumerate() {
+        if index > 0 {
+            detail.push('\n');
+        }
+        detail.push_str(&error.to_string());
+    }
+    Some(CmdError::plain(detail))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn describe_manifest_doc(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    manifest: &DynDoc,
+    args: &DescribeArgs,
+    limit: Option<u32>,
+    printed: &mut usize,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if doc_kind(manifest).is_none_or(|kind| kind.trim().is_empty()) {
+        return Err(usage_error("Object 'Kind' is missing"));
+    }
+    let resource = resolve_doc_resource_async(ctx, manifest).await?;
+    let name = require_doc_name(manifest)?;
+    let namespace = namespace_for(
+        &resource,
+        args.namespace.as_deref(),
+        false,
+        ctx.default_namespace(),
+        doc_namespace(manifest),
+    );
+    let live = get_json(client, &resource.gvr(), namespace.as_deref(), &name).await?;
+    let kind = doc_kind(&live).unwrap_or(resource.kind.as_str()).to_owned();
+    describe_live_object(
+        client,
+        &live,
+        &kind,
+        &name,
+        namespace.as_deref(),
+        args.show_events,
+        limit,
+        printed,
+        out,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn describe_live_object(
+    client: &KubeClient,
+    doc: &DynDoc,
+    kind: &str,
+    name: &str,
+    namespace: Option<&str>,
+    show_events: bool,
+    limit: Option<u32>,
+    printed: &mut usize,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if *printed > 0 {
+        write_line(out, "")?;
+    }
+    *printed += 1;
+    let uid = doc_uid(doc).map(str::to_owned);
+    let events = if show_events {
+        fetch_events(client, namespace, kind, name, uid.as_deref(), limit).await?
+    } else {
+        Vec::new()
+    };
+    let mut extras = Extras {
+        show_events,
+        events,
+        ..Extras::default()
+    };
+    if kind == "Service" {
+        extras.endpoints = get_json(client, &Gvr::core("endpoints"), namespace, name)
+            .await
+            .ok();
+    }
+    if kind == "Node" {
+        let options = ListOptions {
+            field_selector: Some(format!("spec.nodeName={name}")),
+            limit,
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        extras.pods = client
+            .list_all_pages(&Gvr::core("pods"), None, &options)
+            .await
+            .unwrap_or_default();
+    } else if matches!(
+        kind,
+        "DaemonSet" | "StatefulSet" | "Deployment" | "ReplicaSet" | "ReplicationController" | "Job"
+    ) {
+        extras.pods = fetch_workload_pods(client, doc, kind, namespace, name, limit).await;
+        if kind == "Deployment" {
+            let options = ListOptions {
+                limit,
+                accept: Some(MIME_JSON.to_owned()),
+                ..ListOptions::default()
+            };
+            extras.replicasets = client
+                .list_all_pages(&Gvr::new("apps", "v1", "replicasets"), namespace, &options)
+                .await
+                .unwrap_or_default();
+        }
+    } else if kind == "PersistentVolumeClaim" {
+        let options = ListOptions {
+            limit,
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        extras.pods = client
+            .list_all_pages(&Gvr::core("pods"), namespace, &options)
+            .await
+            .unwrap_or_default();
+    } else if kind == "Namespace" {
+        let options = ListOptions {
+            limit,
+            accept: Some(MIME_JSON.to_owned()),
+            ..ListOptions::default()
+        };
+        let ns = Some(name);
+        extras.resource_quotas = client
+            .list_all_pages(&Gvr::core("resourcequotas"), ns, &options)
+            .await
+            .unwrap_or_default();
+        extras.limit_ranges = client
+            .list_all_pages(&Gvr::core("limitranges"), ns, &options)
+            .await
+            .unwrap_or_default();
+    }
+    print_description(doc, kind, &extras, out)
 }
 
 fn workload_pod_selector(doc: &DynDoc, kind: &str, name: &str) -> Option<String> {

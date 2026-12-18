@@ -36,6 +36,7 @@ use kctl_dyndoc::{DynDoc, NodeId, ParseLimits, ScratchBuf, encode_json, parse_js
 use kctl_patch::{
     SmpSchemaLookup, apply_json_patch, apply_merge_patch, apply_strategic_merge_patch,
 };
+use kctl_yaml::{YamlLimits, parse_yaml};
 use tokio::net::TcpListener;
 
 #[derive(Clone, Debug)]
@@ -7073,4 +7074,508 @@ async fn events_formats_headers_multiline_and_qualified_for_filters() {
     assert!(text.contains("reason: InvalidSchedule"), "{text}");
     assert!(text.contains("kind: CronJob"), "{text}");
     assert!(text.contains("name: pi"), "{text}");
+}
+
+fn deployment_containers(doc: &DynDoc) -> Vec<NodeId> {
+    jnode(doc, &["spec", "template", "spec", "containers"])
+        .and_then(|id| doc.array(id))
+        .map(<[NodeId]>::to_vec)
+        .unwrap_or_default()
+}
+
+fn deployment_container_by_name(doc: &DynDoc, name: &str) -> Option<NodeId> {
+    deployment_containers(doc)
+        .into_iter()
+        .find(|node| jstr_pod(doc, *node, "name") == Some(name))
+}
+
+fn container_resource<'a>(
+    doc: &'a DynDoc,
+    container: NodeId,
+    section: &str,
+    key: &str,
+) -> Option<&'a str> {
+    let resources = doc.get_field(container, "resources")?;
+    let map = doc.get_field(resources, section)?;
+    let value = doc.get_field(map, key)?;
+    doc.as_str(value)
+}
+
+#[tokio::test]
+async fn describe_from_filenames_recursive_continues_past_missing_kind() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{
+          "apiVersion":"v1","kind":"Pod",
+          "metadata":{"name":"busybox0","namespace":"default","uid":"uid-b0","labels":{"app":"busybox0"}},
+          "spec":{"containers":[{"name":"busybox","image":"busybox:live"}]},
+          "status":{"phase":"Running"}
+        }"#,
+    );
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{
+          "apiVersion":"v1","kind":"Pod",
+          "metadata":{"name":"busybox1","namespace":"default","uid":"uid-b1","labels":{"app":"busybox1"}},
+          "spec":{"containers":[{"name":"busybox","image":"busybox:live1"}]},
+          "status":{"phase":"Running"}
+        }"#,
+    );
+    let dir = temp_path("describe-recursive");
+    let nested = dir.join("nested");
+    fs::create_dir_all(&nested).expect("create recursive describe dir");
+    fs::write(
+        dir.join("a-broken.yaml"),
+        "apiVersion: v1\nmetadata:\n  name: busybox2\n",
+    )
+    .expect("write broken manifest");
+    fs::write(
+        dir.join("busybox0.yaml"),
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: busybox0\n  namespace: default\nspec:\n  containers:\n  - name: busybox\n    image: busybox:manifest\n",
+    )
+    .expect("write busybox0 manifest");
+    fs::write(
+        nested.join("busybox1.yaml"),
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: busybox1\n  namespace: default\nspec:\n  containers:\n  - name: busybox\n    image: busybox:manifest1\n",
+    )
+    .expect("write busybox1 manifest");
+    let mut out = Vec::new();
+    let error = run_describe(
+        &ctx,
+        &DescribeArgs {
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("missing kind must fail the command");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("app=busybox0"), "{text}");
+    assert!(text.contains("app=busybox1"), "{text}");
+    assert!(!text.contains("busybox2"), "{text}");
+    assert!(text.contains("busybox:live"), "{text}");
+    assert!(!text.contains("busybox:manifest"), "{text}");
+    let requests = server.requests();
+    assert!(
+        requests.iter().any(|request| {
+            request.method == Method::GET && request.uri.contains("/pods/busybox0")
+        }),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().any(|request| {
+            request.method == Method::GET && request.uri.contains("/pods/busybox1")
+        }),
+        "{requests:?}"
+    );
+    fs::remove_dir_all(&dir).expect("remove recursive describe dir");
+}
+
+const RESOURCE_DEPLOYMENT_MANIFEST: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: nginx-deployment-resources\n  namespace: default\nspec:\n  replicas: 3\n  selector:\n    matchLabels:\n      name: nginx\n  template:\n    metadata:\n      labels:\n        name: nginx\n    spec:\n      containers:\n      - name: nginx\n        image: registry.k8s.io/nginx:test-cmd\n      - name: perl\n        image: registry.k8s.io/perl\n";
+
+#[tokio::test]
+async fn set_resources_local_manifest_and_dry_run_missing_object() {
+    let (server, _mock, ctx) = harness().await;
+    let manifest = write_manifest("set-resources-local.yaml", RESOURCE_DEPLOYMENT_MANIFEST);
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=300m,memory=128Mi".to_owned()],
+                requests: vec!["cpu=300m".to_owned()],
+            }),
+            containers: vec!["perl".to_owned()],
+            filename: Some(manifest.clone()),
+            local: true,
+            output: Some("yaml".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set resources local manifest");
+    assert!(
+        server.requests()[before..].is_empty(),
+        "local set resources must not call the API server"
+    );
+    let text = String::from_utf8(out).expect("utf8");
+    let doc = parse_yaml(&text, YamlLimits::default()).expect("parse local resources output");
+    let perl = deployment_container_by_name(&doc, "perl").expect("perl container");
+    assert_eq!(
+        container_resource(&doc, perl, "limits", "cpu"),
+        Some("300m")
+    );
+    assert_eq!(
+        container_resource(&doc, perl, "limits", "memory"),
+        Some("128Mi")
+    );
+    assert_eq!(
+        container_resource(&doc, perl, "requests", "cpu"),
+        Some("300m")
+    );
+    let nginx = deployment_container_by_name(&doc, "nginx").expect("nginx container");
+    assert_eq!(container_resource(&doc, nginx, "limits", "cpu"), None);
+    assert_eq!(container_resource(&doc, nginx, "requests", "cpu"), None);
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    let error = run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=300m".to_owned()],
+                requests: vec!["cpu=300m".to_owned()],
+            }),
+            containers: vec!["perl".to_owned()],
+            filename: Some(manifest.clone()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("yaml".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("dry-run=client without --local must fetch the live deployment");
+    let message = error.to_string();
+    assert!(
+        message.contains("not found") || message.contains("NotFound"),
+        "{message}"
+    );
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .any(|request| request.method == Method::GET),
+        "non-local dry-run=client must GET the live object"
+    );
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "missing object dry-run must not PATCH"
+    );
+
+    let error = run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=300m".to_owned()],
+                requests: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "nginx-deployment-resources".to_owned(),
+            local: true,
+            output: Some("yaml".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("--local without -f must fail");
+    assert!(error.to_string().contains("--local"), "{error}");
+    if let Err(_error) = fs::remove_file(&manifest) {}
+}
+
+#[tokio::test]
+async fn set_resources_live_deployment_matches_run_rc_tests() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"Deployment",
+          "metadata":{"name":"nginx-deployment-resources","namespace":"default"},
+          "spec":{
+            "replicas":3,
+            "selector":{"matchLabels":{"name":"nginx"}},
+            "template":{"metadata":{"labels":{"name":"nginx"}},"spec":{"containers":[
+              {"name":"nginx","image":"registry.k8s.io/nginx:test-cmd"},
+              {"name":"perl","image":"registry.k8s.io/perl"}
+            ]}}
+          }
+        }"#,
+    );
+    let manifest = write_manifest("set-resources-live.yaml", RESOURCE_DEPLOYMENT_MANIFEST);
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=100m,memory=128Mi".to_owned()],
+                requests: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "nginx-deployment-resources".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set resources all containers");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("deployment/nginx-deployment-resources resources updated"),
+        "{text}"
+    );
+    let dep = mock.stored_doc(
+        "apps",
+        "deployments",
+        Some("default"),
+        "nginx-deployment-resources",
+    );
+    for name in ["nginx", "perl"] {
+        let container = deployment_container_by_name(&dep, name).expect("container");
+        assert_eq!(
+            container_resource(&dep, container, "limits", "cpu"),
+            Some("100m"),
+            "{name}"
+        );
+        assert_eq!(
+            container_resource(&dep, container, "limits", "memory"),
+            Some("128Mi"),
+            "{name}"
+        );
+    }
+
+    let error = run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=100m".to_owned()],
+                requests: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "nginx-deployment-resources".to_owned(),
+            containers: vec!["redis".to_owned()],
+            ..SetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("missing container must fail");
+    assert!(
+        error.to_string().contains("no matching containers found"),
+        "{error}"
+    );
+
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=200m".to_owned()],
+                requests: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "nginx-deployment-resources".to_owned(),
+            containers: vec!["nginx".to_owned()],
+            ..SetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("set resources specific container");
+    let dep = mock.stored_doc(
+        "apps",
+        "deployments",
+        Some("default"),
+        "nginx-deployment-resources",
+    );
+    let nginx = deployment_container_by_name(&dep, "nginx").expect("nginx container");
+    let perl = deployment_container_by_name(&dep, "perl").expect("perl container");
+    assert_eq!(
+        container_resource(&dep, nginx, "limits", "cpu"),
+        Some("200m")
+    );
+    assert_eq!(
+        container_resource(&dep, nginx, "limits", "memory"),
+        Some("128Mi")
+    );
+    assert_eq!(
+        container_resource(&dep, perl, "limits", "cpu"),
+        Some("100m")
+    );
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=300m".to_owned()],
+                requests: vec!["cpu=300m".to_owned()],
+            }),
+            containers: vec!["perl".to_owned()],
+            filename: Some(manifest.clone()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set resources manifest against live deployment");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("deployment/nginx-deployment-resources resources updated"),
+        "{text}"
+    );
+    let dep = mock.stored_doc(
+        "apps",
+        "deployments",
+        Some("default"),
+        "nginx-deployment-resources",
+    );
+    let nginx = deployment_container_by_name(&dep, "nginx").expect("nginx container");
+    let perl = deployment_container_by_name(&dep, "perl").expect("perl container");
+    assert_eq!(
+        container_resource(&dep, nginx, "limits", "cpu"),
+        Some("200m")
+    );
+    assert_eq!(
+        container_resource(&dep, perl, "limits", "cpu"),
+        Some("300m")
+    );
+    assert_eq!(
+        container_resource(&dep, perl, "requests", "cpu"),
+        Some("300m")
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=400m".to_owned()],
+                requests: vec!["cpu=400m".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "nginx-deployment-resources".to_owned(),
+            containers: vec!["perl".to_owned()],
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("yaml".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set resources client dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    let doc = parse_yaml(&text, YamlLimits::default()).expect("parse dry-run output");
+    let perl = deployment_container_by_name(&doc, "perl").expect("perl container");
+    assert_eq!(
+        container_resource(&doc, perl, "limits", "cpu"),
+        Some("400m")
+    );
+    assert_eq!(
+        container_resource(&doc, perl, "requests", "cpu"),
+        Some("400m")
+    );
+    let requests = server.requests();
+    assert!(
+        requests[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "client dry run must not PATCH"
+    );
+    let dep = mock.stored_doc(
+        "apps",
+        "deployments",
+        Some("default"),
+        "nginx-deployment-resources",
+    );
+    let perl = deployment_container_by_name(&dep, "perl").expect("perl container");
+    assert_eq!(
+        container_resource(&dep, perl, "limits", "cpu"),
+        Some("300m")
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: vec!["cpu=400m".to_owned()],
+                requests: vec!["cpu=400m".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "nginx-deployment-resources".to_owned(),
+            containers: vec!["perl".to_owned()],
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+            output: Some("yaml".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set resources server dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    let doc = parse_yaml(&text, YamlLimits::default()).expect("parse server dry-run output");
+    let perl = deployment_container_by_name(&doc, "perl").expect("perl container");
+    assert_eq!(
+        container_resource(&doc, perl, "limits", "cpu"),
+        Some("400m")
+    );
+    let requests = server.requests();
+    assert!(
+        requests[before..].iter().any(|request| {
+            request.method == Method::PATCH && request.uri.contains("dryRun=All")
+        }),
+        "server dry run must PATCH with dryRun=All"
+    );
+    let dep = mock.stored_doc(
+        "apps",
+        "deployments",
+        Some("default"),
+        "nginx-deployment-resources",
+    );
+    let perl = deployment_container_by_name(&dep, "perl").expect("perl container");
+    assert_eq!(
+        container_resource(&dep, perl, "limits", "cpu"),
+        Some("300m")
+    );
+
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Resources {
+                limits: Vec::new(),
+                requests: Vec::new(),
+            }),
+            limits: Some("cpu=250m".to_owned()),
+            containers: vec!["nginx".to_owned()],
+            resource: "deployment".to_owned(),
+            name: "nginx-deployment-resources".to_owned(),
+            ..SetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("set resources top-level limits field");
+    let dep = mock.stored_doc(
+        "apps",
+        "deployments",
+        Some("default"),
+        "nginx-deployment-resources",
+    );
+    let nginx = deployment_container_by_name(&dep, "nginx").expect("nginx container");
+    assert_eq!(
+        container_resource(&dep, nginx, "limits", "cpu"),
+        Some("250m")
+    );
+
+    if let Err(_error) = fs::remove_file(&manifest) {}
 }

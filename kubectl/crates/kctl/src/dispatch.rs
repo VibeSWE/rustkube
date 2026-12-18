@@ -45,6 +45,7 @@ pub(crate) fn execute_invocation<W: Write, E: Write>(
     kubectl_path: Option<&Path>,
 ) -> Result<(), KctlError> {
     match kind {
+        InvocationKind::Kuberc(invocation) => crate::kuberc::run_invocation(invocation, out),
         InvocationKind::Kustomize(args) => {
             kctl_cmd_core::run_kustomize(args, out).map_err(KctlError::from)
         }
@@ -161,7 +162,11 @@ fn run_patch<W: Write>(
 ) -> Result<(), KctlError> {
     let runtime = build_runtime()?;
     runtime.block_on(async {
-        let ctx = CommandContext::connect(flags).await?;
+        let ctx = if args.local {
+            CommandContext::offline(flags.namespace.as_deref().unwrap_or("default"))
+        } else {
+            CommandContext::connect(flags).await?
+        };
         kctl_cmd_core::run_patch(&ctx, args, out).await?;
         ensure_clean_warnings(&ctx)?;
         Ok(())
@@ -190,7 +195,7 @@ fn run_replace<W: Write>(
     let runtime = build_runtime()?;
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_core::run_replace(&ctx, args, out).await?;
+        Box::pin(kctl_cmd_core::run_replace(&ctx, args, out)).await?;
         ensure_clean_warnings(&ctx)?;
         Ok(())
     })
@@ -219,7 +224,11 @@ fn run_wait<W: Write>(flags: &GlobalFlags, args: &WaitArgs, out: &mut W) -> Resu
 fn run_label<W: Write>(flags: &GlobalFlags, args: &MetaArgs, out: &mut W) -> Result<(), KctlError> {
     let runtime = build_runtime()?;
     runtime.block_on(async {
-        let ctx = CommandContext::connect(flags).await?;
+        let ctx = if args.local {
+            CommandContext::offline(flags.namespace.as_deref().unwrap_or("default"))
+        } else {
+            CommandContext::connect(flags).await?
+        };
         kctl_cmd_core::run_label(&ctx, args, out).await?;
         ensure_clean_warnings(&ctx)?;
         Ok(())
@@ -233,7 +242,11 @@ fn run_annotate<W: Write>(
 ) -> Result<(), KctlError> {
     let runtime = build_runtime()?;
     runtime.block_on(async {
-        let ctx = CommandContext::connect(flags).await?;
+        let ctx = if args.local {
+            CommandContext::offline(flags.namespace.as_deref().unwrap_or("default"))
+        } else {
+            CommandContext::connect(flags).await?
+        };
         kctl_cmd_core::run_annotate(&ctx, args, out).await?;
         ensure_clean_warnings(&ctx)?;
         Ok(())

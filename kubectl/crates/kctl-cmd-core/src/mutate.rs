@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kctl_client::{CreateOptions, DeleteOptions, GetOptions, KubeClient, UpdateOptions};
 use kctl_discovery::ApiResource;
@@ -13,12 +15,13 @@ use kctl_patch::LAST_APPLIED_ANNOTATION;
 use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
+use crate::delete::parse_cascade;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_name, doc_namespace,
-    is_crd_resource, namespace_for, normalize_field_validation, qualified_singular_name,
-    require_doc_name, resolve_doc_resource_async, set_annotation, set_metadata_string,
-    singular_name, strip_metadata_fields, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_kind, doc_name,
+    doc_namespace, is_crd_resource, namespace_for, normalize_field_validation, parse_docs_text,
+    qualified_singular_name, require_doc_name, resolve_doc_resource_async, set_annotation,
+    set_metadata_string, singular_name, strip_metadata_fields, write_status_line,
 };
 use crate::output::{OutputFormat, OutputOptions, render_output};
 use crate::value::Value;
@@ -343,6 +346,8 @@ pub struct ReplaceArgs {
     pub output: Option<String>,
     /// Raw API path and query string (`--raw`); bypasses manifest rendering.
     pub raw: Option<String>,
+    /// Deletion propagation policy used when `--force` deletes before recreating (`--cascade`).
+    pub cascade: Option<String>,
 }
 
 fn parse_literal(raw: &str) -> Result<(String, String), CmdError> {
@@ -2804,6 +2809,79 @@ fn build_tls_secret_doc(
     )
 }
 
+fn resolve_create_editor() -> Result<Vec<String>, CmdError> {
+    for name in ["KUBE_EDITOR", "EDITOR"] {
+        if let Ok(value) = std::env::var(name) {
+            let parts: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+            if !parts.is_empty() {
+                return Ok(parts);
+            }
+        }
+    }
+    Err(err_cold(
+        CmdErrorKind::Usage,
+        "no editor configured; set KUBE_EDITOR or EDITOR",
+    ))
+}
+
+fn unique_create_edit_path() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir().join(format!(
+        "kctl-create-edit-{}-{nanos}.yaml",
+        std::process::id()
+    ))
+}
+
+fn edit_create_manifest_doc(doc: &DynDoc, editor: &[String]) -> Result<DynDoc, CmdError> {
+    let Some(program) = editor.first() else {
+        return Err(err_cold(CmdErrorKind::Usage, "editor command is empty"));
+    };
+    let path = unique_create_edit_path();
+    let yaml = crate::manifest::doc_to_yaml_string(doc)?;
+    fs::write(&path, yaml).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to write temporary edit file: {error}"),
+        )
+    })?;
+    let status = Command::new(program)
+        .args(editor.iter().skip(1))
+        .arg(&path)
+        .status()
+        .map_err(|error| {
+            drop(fs::remove_file(&path));
+            err_cold(
+                CmdErrorKind::Usage,
+                format!("failed to run editor `{program}`: {error}"),
+            )
+        })?;
+    if !status.success() {
+        drop(fs::remove_file(&path));
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!("editor `{program}` exited with status {status}"),
+        ));
+    }
+    let raw = fs::read_to_string(&path).map_err(|error| {
+        drop(fs::remove_file(&path));
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to read temporary edit file: {error}"),
+        )
+    })?;
+    drop(fs::remove_file(&path));
+    let normalized = raw.replace("\r\n", "\n");
+    let docs = parse_docs_text(&normalized)?;
+    docs.into_iter().next().ok_or_else(|| {
+        err_cold(
+            CmdErrorKind::Decode,
+            "edited manifest contains no documents",
+        )
+    })
+}
+
 /// Executes `create` from manifests or a built-in generator.
 ///
 /// # Errors
@@ -2839,20 +2917,33 @@ pub async fn run_create(
             Some(raw) if !raw.trim().is_empty() => Some(parse_label_selector(raw)?),
             _ => None,
         };
-        let mut first_error: Option<CmdError> = None;
+        let editor = if args.edit {
+            Some(resolve_create_editor()?)
+        } else {
+            None
+        };
+        let mut errors: Vec<CmdError> = Vec::new();
         for doc in docs {
             if let Some(requirements) = requirements.as_ref() {
                 if !manifest_matches_selector(&doc, requirements) {
                     continue;
                 }
             }
+            let doc = match &editor {
+                Some(parts) => match edit_create_manifest_doc(&doc, parts) {
+                    Ok(edited) => edited,
+                    Err(error) => {
+                        errors.push(error);
+                        continue;
+                    }
+                },
+                None => doc,
+            };
             if let Err(error) = create_manifest_doc(ctx, client, doc, args, out).await {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+                errors.push(error);
             }
         }
-        if let Some(error) = first_error {
+        if let Some(error) = CmdError::aggregate(errors) {
             return Err(error);
         }
         return Ok(());
@@ -3037,6 +3128,7 @@ pub async fn run_replace(
         None => None,
     };
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
+    let propagation_policy = parse_cascade(args.cascade.as_deref())?;
     let docs = collect_all_source_docs(
         args.filename.as_deref(),
         &args.extra_filenames,
@@ -3045,104 +3137,107 @@ pub async fn run_replace(
         None,
     )?;
     let suffix = args.dry_run.status_suffix();
+    let mut errors: Vec<CmdError> = Vec::new();
     for doc in docs {
-        let resource = resolve_doc_resource_async(ctx, &doc).await?;
-        let name = require_doc_name(&doc)?;
-        let namespace = namespace_for(
-            &resource,
-            args.namespace.as_deref(),
-            false,
-            ctx.default_namespace(),
-            doc_namespace(&doc),
-        );
-        let mut desired = doc;
-        if let Some(ns) = namespace.as_deref() {
-            if doc_namespace(&desired) != Some(ns) {
-                desired = set_metadata_string(&desired, "namespace", ns)?;
-            }
+        if doc_kind(&doc).map(str::trim).is_none_or(str::is_empty) {
+            errors.push(err_cold(
+                CmdErrorKind::Plain,
+                "error validating data: kind not set",
+            ));
+            continue;
         }
-        if args.record {
-            desired = set_annotation(
-                &desired,
-                CHANGE_CAUSE_ANNOTATION,
-                args.record_command.as_deref().unwrap_or("kubectl"),
-            )?;
+        if let Err(error) = replace_manifest_doc(
+            ctx,
+            client,
+            doc,
+            args,
+            field_validation.as_deref(),
+            propagation_policy.as_deref(),
+            output_format.as_ref(),
+            suffix,
+            out,
+        )
+        .await
+        {
+            errors.push(error);
         }
-        let mut rendered_doc: Option<DynDoc> = None;
-        if args.force {
-            if args.dry_run != DryRunMode::Client {
-                let delete_options = DeleteOptions {
-                    dry_run: args.dry_run.api_value().map(str::to_owned),
-                    accept: Some(MIME_JSON.to_owned()),
-                    ..DeleteOptions::default()
-                };
-                match client
-                    .delete(
-                        &resource.gvr(),
-                        namespace.as_deref(),
-                        &name,
-                        &delete_options,
-                    )
-                    .await
-                {
-                    Ok(_response) => {}
-                    Err(error) if error.kind() == kctl_client::ClientErrorKind::NotFound => {}
-                    Err(error) => return Err(CmdError::from(error)),
-                }
-                let body = body_with_optional_save_config(&desired, args.save_config)?;
-                let create_options = CreateOptions {
-                    dry_run: args.dry_run.api_value().map(str::to_owned),
-                    field_manager: Some("kubectl-replace".to_owned()),
-                    field_validation: field_validation.clone(),
-                    accept: Some(MIME_JSON.to_owned()),
-                    ..CreateOptions::default()
-                };
-                let response = client
-                    .create(
-                        &resource.gvr(),
-                        namespace.as_deref(),
-                        &body,
-                        &create_options,
-                    )
-                    .await?;
-                if output_format.is_some() {
-                    rendered_doc = Some(response.json_doc()?);
-                }
-            } else if output_format.is_some() {
-                rendered_doc = Some(copy_doc(&desired));
-            }
-        } else if args.dry_run != DryRunMode::Client {
-            let get_options = GetOptions {
-                subresource: args.subresource.clone(),
-                accept: Some(MIME_JSON.to_owned()),
-                ..GetOptions::default()
-            };
-            let response = client
-                .get(&resource.gvr(), namespace.as_deref(), &name, &get_options)
-                .await?;
-            let live = response.json_doc()?;
-            let desired = match crate::manifest::doc_resource_version(&live) {
-                Some(version) if crate::manifest::doc_resource_version(&desired).is_none() => {
-                    set_metadata_string(&desired, "resourceVersion", version)?
-                }
-                _ => copy_doc(&desired),
-            };
-            let body = body_with_optional_save_config(&desired, args.save_config)?;
-            let update_options = UpdateOptions {
-                subresource: args.subresource.clone(),
+    }
+    if let Some(error) = CmdError::aggregate(errors) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn replace_manifest_doc(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    doc: DynDoc,
+    args: &ReplaceArgs,
+    field_validation: Option<&str>,
+    propagation_policy: Option<&str>,
+    output_format: Option<&OutputFormat>,
+    suffix: &str,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let resource = resolve_doc_resource_async(ctx, &doc).await?;
+    let name = require_doc_name(&doc)?;
+    let namespace = namespace_for(
+        &resource,
+        args.namespace.as_deref(),
+        false,
+        ctx.default_namespace(),
+        doc_namespace(&doc),
+    );
+    let mut desired = doc;
+    if let Some(ns) = namespace.as_deref() {
+        if doc_namespace(&desired) != Some(ns) {
+            desired = set_metadata_string(&desired, "namespace", ns)?;
+        }
+    }
+    if args.record {
+        desired = set_annotation(
+            &desired,
+            CHANGE_CAUSE_ANNOTATION,
+            args.record_command.as_deref().unwrap_or("kubectl"),
+        )?;
+    }
+    let mut rendered_doc: Option<DynDoc> = None;
+    if args.force {
+        if args.dry_run != DryRunMode::Client {
+            let delete_options = DeleteOptions {
                 dry_run: args.dry_run.api_value().map(str::to_owned),
-                field_manager: Some("kubectl-replace".to_owned()),
-                field_validation: field_validation.clone(),
+                propagation_policy: propagation_policy.map(str::to_owned),
                 accept: Some(MIME_JSON.to_owned()),
-                ..UpdateOptions::default()
+                ..DeleteOptions::default()
             };
-            let response = client
-                .update(
+            match client
+                .delete(
                     &resource.gvr(),
                     namespace.as_deref(),
                     &name,
+                    &delete_options,
+                )
+                .await
+            {
+                Ok(_response) => {}
+                Err(error) if error.kind() == kctl_client::ClientErrorKind::NotFound => {}
+                Err(error) => return Err(CmdError::from(error)),
+            }
+            let body = body_with_optional_save_config(&desired, args.save_config)?;
+            let create_options = CreateOptions {
+                dry_run: args.dry_run.api_value().map(str::to_owned),
+                field_manager: Some("kubectl-replace".to_owned()),
+                field_validation: field_validation.map(str::to_owned),
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            };
+            let response = client
+                .create(
+                    &resource.gvr(),
+                    namespace.as_deref(),
                     &body,
-                    &update_options,
+                    &create_options,
                 )
                 .await?;
             if output_format.is_some() {
@@ -3151,30 +3246,69 @@ pub async fn run_replace(
         } else if output_format.is_some() {
             rendered_doc = Some(copy_doc(&desired));
         }
-        if args.dry_run != DryRunMode::Client && is_crd_resource(&resource) {
-            ctx.invalidate_discovery_cache();
+    } else if args.dry_run != DryRunMode::Client {
+        let get_options = GetOptions {
+            subresource: args.subresource.clone(),
+            accept: Some(MIME_JSON.to_owned()),
+            ..GetOptions::default()
+        };
+        let response = client
+            .get(&resource.gvr(), namespace.as_deref(), &name, &get_options)
+            .await?;
+        let live = response.json_doc()?;
+        let desired = match crate::manifest::doc_resource_version(&live) {
+            Some(version) if crate::manifest::doc_resource_version(&desired).is_none() => {
+                set_metadata_string(&desired, "resourceVersion", version)?
+            }
+            _ => copy_doc(&desired),
+        };
+        let body = body_with_optional_save_config(&desired, args.save_config)?;
+        let update_options = UpdateOptions {
+            subresource: args.subresource.clone(),
+            dry_run: args.dry_run.api_value().map(str::to_owned),
+            field_manager: Some("kubectl-replace".to_owned()),
+            field_validation: field_validation.map(str::to_owned),
+            accept: Some(MIME_JSON.to_owned()),
+            ..UpdateOptions::default()
+        };
+        let response = client
+            .update(
+                &resource.gvr(),
+                namespace.as_deref(),
+                &name,
+                &body,
+                &update_options,
+            )
+            .await?;
+        if output_format.is_some() {
+            rendered_doc = Some(response.json_doc()?);
         }
-        if let Some(format) = output_format.clone() {
-            let rendered = match rendered_doc {
-                Some(doc) => doc,
-                None => copy_doc(&desired),
-            };
-            let options = OutputOptions {
-                format,
-                ..OutputOptions::default()
-            };
-            render_output(
-                &[rendered],
-                None,
-                &qualified_singular_name(&resource),
-                false,
-                &options,
-                out,
-            )?;
-        } else {
-            let line = format!("{}/{name} replaced{suffix}", singular_name(&resource));
-            write_status_line(out, &line)?;
-        }
+    } else if output_format.is_some() {
+        rendered_doc = Some(copy_doc(&desired));
+    }
+    if args.dry_run != DryRunMode::Client && is_crd_resource(&resource) {
+        ctx.invalidate_discovery_cache();
+    }
+    if let Some(format) = output_format.cloned() {
+        let rendered = match rendered_doc {
+            Some(doc) => doc,
+            None => copy_doc(&desired),
+        };
+        let options = OutputOptions {
+            format,
+            ..OutputOptions::default()
+        };
+        render_output(
+            &[rendered],
+            None,
+            &qualified_singular_name(&resource),
+            false,
+            &options,
+            out,
+        )?;
+    } else {
+        let line = format!("{}/{name} replaced{suffix}", singular_name(&resource));
+        write_status_line(out, &line)?;
     }
     Ok(())
 }

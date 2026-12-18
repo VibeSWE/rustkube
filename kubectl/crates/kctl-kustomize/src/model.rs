@@ -620,8 +620,12 @@ pub(crate) fn parse_kustomization(root: &Val) -> Result<Kustomization, Kustomize
         bases: root.get_str_list("bases"),
         components: root.get_str_list("components"),
         namespace: opt_string(root, "namespace").filter(|v| !v.is_empty()),
-        name_prefix: opt_string(root, "namePrefix").unwrap_or_default(),
-        name_suffix: opt_string(root, "nameSuffix").unwrap_or_default(),
+        name_prefix: opt_string(root, "namePrefix")
+            .or_else(|| opt_string(root, "nameprefix"))
+            .unwrap_or_default(),
+        name_suffix: opt_string(root, "nameSuffix")
+            .or_else(|| opt_string(root, "namesuffix"))
+            .unwrap_or_default(),
         common_labels: get_string_map(root, "commonLabels"),
         labels,
         common_annotations: get_string_map(root, "commonAnnotations"),

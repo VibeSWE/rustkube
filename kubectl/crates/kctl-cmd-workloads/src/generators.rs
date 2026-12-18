@@ -72,6 +72,10 @@ pub struct SetArgs {
     pub namespace: Option<String>,
     /// Optional container name filter for env/resources actions.
     pub containers: Vec<String>,
+    /// Optional resource limits specification for `set resources` (`--limits`).
+    pub limits: Option<String>,
+    /// Optional resource requests specification for `set resources` (`--requests`).
+    pub requests: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
     /// Apply the action to every object of the resource in scope (`--all`).
@@ -112,6 +116,8 @@ impl Default for SetArgs {
             name: String::new(),
             namespace: None,
             containers: Vec::new(),
+            limits: None,
+            requests: None,
             dry_run: DryRunMode::None,
             all: false,
             output: None,
@@ -344,6 +350,91 @@ fn selected_container_names(
         .into_iter()
         .map(|(name, _)| name)
         .collect()
+}
+
+fn effective_resource_specs(
+    args: &SetArgs,
+    limits: &[String],
+    requests: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut limit_specs = limits.to_vec();
+    if let Some(extra) = args
+        .limits
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        limit_specs.push(extra.to_owned());
+    }
+    let mut request_specs = requests.to_vec();
+    if let Some(extra) = args
+        .requests
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        request_specs.push(extra.to_owned());
+    }
+    (limit_specs, request_specs)
+}
+
+fn resource_requirement_pairs(specs: &[String]) -> Result<Vec<(String, String)>, CmdError> {
+    let mut pairs = Vec::new();
+    for raw in specs {
+        pairs.extend(parse_assignments(raw)?);
+    }
+    Ok(pairs)
+}
+
+fn resources_patch_from_doc(
+    doc: &kctl_dyndoc::DynDoc,
+    kind: &str,
+    args: &SetArgs,
+    limit_pairs: &[(String, String)],
+    request_pairs: &[(String, String)],
+) -> Result<kctl_dyndoc::DynDoc, CmdError> {
+    let path = pod_spec_path(kind).ok_or_else(|| {
+        usage_error(format!(
+            "set resources is not supported for resource kind {kind}"
+        ))
+    })?;
+    let all = collect_containers(doc, &path);
+    let names = selected_container_names(&all, &args.containers);
+    if names.is_empty() {
+        return Err(usage_error("no matching containers found"));
+    }
+    let mut resource_pairs = Vec::new();
+    if !limit_pairs.is_empty() {
+        let map = J::obj_s(
+            limit_pairs
+                .iter()
+                .map(|(key, value)| (key.clone(), J::s(value.as_str())))
+                .collect(),
+        );
+        resource_pairs.push(("limits", map));
+    }
+    if !request_pairs.is_empty() {
+        let map = J::obj_s(
+            request_pairs
+                .iter()
+                .map(|(key, value)| (key.clone(), J::s(value.as_str())))
+                .collect(),
+        );
+        resource_pairs.push(("requests", map));
+    }
+    let containers = names
+        .into_iter()
+        .map(|name| {
+            J::obj(vec![
+                ("name", J::s(name)),
+                ("resources", J::obj(resource_pairs.clone())),
+            ])
+        })
+        .collect();
+    j_doc(&nested_object(
+        &path,
+        J::obj(vec![("containers", J::arr(containers))]),
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -1238,6 +1329,78 @@ async fn run_set_env_manifest(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
+async fn run_set_resources_manifest(
+    ctx: &CommandContext,
+    args: &SetArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let Some(SetAction::Resources { limits, requests }) = args.action.as_ref() else {
+        return Err(usage_error("set requires an action"));
+    };
+    let (limit_specs, request_specs) = effective_resource_specs(args, limits, requests);
+    let limit_pairs = resource_requirement_pairs(&limit_specs)?;
+    let request_pairs = resource_requirement_pairs(&request_specs)?;
+    if limit_pairs.is_empty() && request_pairs.is_empty() {
+        return Err(usage_error(
+            "set resources requires --limits and/or --requests",
+        ));
+    }
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    if args.local {
+        for doc in &docs {
+            let resource = resolve_doc_resource_async(ctx, doc).await?;
+            let name = require_doc_name(doc)?;
+            let patch =
+                resources_patch_from_doc(doc, &resource.kind, args, &limit_pairs, &request_pairs)?;
+            let updated = apply_patch_locally(doc, &patch, PatchType::StrategicMerge)?;
+            let render_resource = qualified_singular_name(&resource);
+            if !render_doc_output(&render_resource, &updated, args.output.as_deref(), out)? {
+                write_line(
+                    out,
+                    &format!(
+                        "{}/{} resources updated{}",
+                        singular(&resource),
+                        name,
+                        args.dry_run.status_suffix()
+                    ),
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    let client = ctx.require_client()?;
+    for doc in &docs {
+        let resource = resolve_doc_resource_async(ctx, doc).await?;
+        let name = require_doc_name(doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(doc),
+        );
+        let mut target_args = args.clone();
+        target_args.name = name;
+        run_set_one(
+            ctx,
+            client,
+            &resource,
+            namespace.as_deref(),
+            &target_args,
+            out,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Executes `set` subcommands against workload objects.
 ///
 /// # Errors
@@ -1280,6 +1443,14 @@ pub async fn run_set(
     }
     if matches!(args.action.as_ref(), Some(SetAction::Env { .. })) && has_manifest {
         return Box::pin(run_set_env_manifest(ctx, args, out)).await;
+    }
+    if matches!(args.action.as_ref(), Some(SetAction::Resources { .. })) && has_manifest {
+        return Box::pin(run_set_resources_manifest(ctx, args, out)).await;
+    }
+    if args.local && matches!(args.action.as_ref(), Some(SetAction::Resources { .. })) {
+        return Err(usage_error(
+            "--local for set resources requires -f/--filename",
+        ));
     }
     let client = ctx.require_client()?;
     if args.resource.trim().is_empty() {
@@ -1546,70 +1717,30 @@ async fn run_set_one(
             patch
         }
         SetAction::Resources { limits, requests } => {
-            let limit_pairs = limits
-                .iter()
-                .map(|raw| parse_assignments(raw))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-            let request_pairs = requests
-                .iter()
-                .map(|raw| parse_assignments(raw))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
+            let (limit_specs, request_specs) = effective_resource_specs(args, limits, requests);
+            let limit_pairs = resource_requirement_pairs(&limit_specs)?;
+            let request_pairs = resource_requirement_pairs(&request_specs)?;
             if limit_pairs.is_empty() && request_pairs.is_empty() {
                 return Err(usage_error(
                     "set resources requires --limits and/or --requests",
                 ));
             }
-            let path = pod_spec_path(&resource.kind).ok_or_else(|| {
-                usage_error(format!(
+            if pod_spec_path(&resource.kind).is_none() {
+                return Err(usage_error(format!(
                     "set resources is not supported for resource kind {}",
                     resource.kind
-                ))
-            })?;
+                )));
+            }
             let live = get_json(client, &gvr, namespace, &args.name).await?;
-            let all = collect_containers(&live, &path);
-            let names = selected_container_names(&all, &args.containers);
-            if names.is_empty() {
-                return Err(usage_error("no matching containers found"));
-            }
-            let mut resource_pairs = Vec::new();
-            if !limit_pairs.is_empty() {
-                let map = J::obj_s(
-                    limit_pairs
-                        .iter()
-                        .map(|(key, value)| (key.clone(), J::s(value.as_str())))
-                        .collect(),
-                );
-                resource_pairs.push(("limits", map));
-            }
-            if !request_pairs.is_empty() {
-                let map = J::obj_s(
-                    request_pairs
-                        .iter()
-                        .map(|(key, value)| (key.clone(), J::s(value.as_str())))
-                        .collect(),
-                );
-                resource_pairs.push(("requests", map));
-            }
-            let containers = names
-                .into_iter()
-                .map(|name| {
-                    J::obj(vec![
-                        ("name", J::s(name)),
-                        ("resources", J::obj(resource_pairs.clone())),
-                    ])
-                })
-                .collect();
+            let patch = resources_patch_from_doc(
+                &live,
+                &resource.kind,
+                args,
+                &limit_pairs,
+                &request_pairs,
+            )?;
             verb = "resources updated";
-            j_doc(&nested_object(
-                &path,
-                J::obj(vec![("containers", J::arr(containers))]),
-            ))?
+            patch
         }
         SetAction::Selector { selector } => {
             let entries = parse_selector_entries(selector)?;

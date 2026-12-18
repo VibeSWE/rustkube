@@ -9362,3 +9362,477 @@ async fn apply_retain_keys_hooks_into_schema_registry() {
         "retainKeys must clear extra live keys"
     );
 }
+
+#[tokio::test]
+async fn get_named_namespaced_resource_rejects_all_namespaces() {
+    let env = setup_env().await;
+    let error = run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pod".to_owned()],
+            names: vec!["valid-pod".to_owned()],
+            all_namespaces: true,
+            ..GetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("named resource with --all-namespaces must fail");
+    assert!(
+        error
+            .to_string()
+            .contains("a resource cannot be retrieved by name across all namespaces"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn patch_local_strategic_rejects_crd_and_merge_renders_without_server() {
+    let ctx = CommandContext::offline("default");
+    let tmp = TempDir::new("patch-local");
+    let crd_like = tmp.path().join("foo.yaml");
+    fs::write(
+        &crd_like,
+        "apiVersion: example.com/v1\nkind: Foo\nmetadata:\n  name: demo\n  namespace: default\npatched: old\n",
+    )
+    .unwrap();
+    let error = run_patch(
+        &ctx,
+        &PatchArgs {
+            filename: Some(crd_like.clone()),
+            patch_type: PatchKind::Strategic,
+            patch: Some(r#"{"patched":"new"}"#.to_owned()),
+            output: Some("json".to_owned()),
+            local: true,
+            ..PatchArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("strategic local patch must fail for custom resources");
+    assert!(error.to_string().contains("try --type merge"), "{error}");
+
+    let configmap = tmp.path().join("cm.yaml");
+    fs::write(
+        &configmap,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n  namespace: default\ndata:\n  A: one\n",
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    run_patch(
+        &ctx,
+        &PatchArgs {
+            filename: Some(configmap.clone()),
+            patch_type: PatchKind::Merge,
+            patch: Some(r#"{"data":{"B":"two"}}"#.to_owned()),
+            record: true,
+            output: Some("json".to_owned()),
+            local: true,
+            ..PatchArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("local merge patch");
+    let patched = parse_json(&out, ParseLimits::default()).expect("parse patched json");
+    assert_eq!(str_at(&patched, &["data", "A"]).as_deref(), Some("one"));
+    assert_eq!(str_at(&patched, &["data", "B"]).as_deref(), Some("two"));
+    assert!(
+        str_at(
+            &patched,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        )
+        .is_some()
+    );
+
+    let mut json_out = Vec::new();
+    run_patch(
+        &ctx,
+        &PatchArgs {
+            filename: Some(configmap),
+            patch_type: PatchKind::Json,
+            patch: Some(r#"[{"op":"replace","path":"/data/A","value":"three"}]"#.to_owned()),
+            output: Some("json".to_owned()),
+            local: true,
+            ..PatchArgs::default()
+        },
+        &mut json_out,
+    )
+    .await
+    .expect("local json patch");
+    let patched = parse_json(&json_out, ParseLimits::default()).expect("parse json patched");
+    assert_eq!(str_at(&patched, &["data", "A"]).as_deref(), Some("three"));
+}
+
+#[tokio::test]
+async fn patch_record_with_filename_patches_remote_object() {
+    let env = setup_env().await;
+    let existing = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-patch-file","namespace":"default"},"data":{"A":"one"}}"#;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-patch-file",
+        existing,
+    );
+    let tmp = TempDir::new("patch-record-file");
+    let manifest = tmp.path().join("cm.json");
+    fs::write(
+        &manifest,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-patch-file","namespace":"default"},"data":{"A":"one"}}"#,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    run_patch(
+        &env.ctx,
+        &PatchArgs {
+            filename: Some(manifest),
+            patch_type: PatchKind::Merge,
+            patch: Some(r#"{"data":{"B":"two"}}"#.to_owned()),
+            record: true,
+            output: Some("json".to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("patch --record -f");
+    let patched = parse_json(&out, ParseLimits::default()).expect("parse patch output");
+    assert_eq!(str_at(&patched, &["data", "B"]).as_deref(), Some("two"));
+    assert!(
+        str_at(
+            &patched,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        )
+        .is_some()
+    );
+    let stored = stored_doc(&env.server, "configmaps", "cm-patch-file");
+    assert_eq!(str_at(&stored, &["data", "B"]).as_deref(), Some("two"));
+    assert!(
+        str_at(
+            &stored,
+            &["metadata", "annotations", "kubernetes.io/change-cause"]
+        )
+        .is_some()
+    );
+}
+
+#[tokio::test]
+async fn apply_selector_filters_manifests_without_prune() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("apply-selector");
+    let manifest = tmp.path().join("manifests.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-selected\n  labels:\n    unique-label: bingbang\ndata:\n  A: one\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-skipped\n  labels:\n    unique-label: other\ndata:\n  B: two\n",
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            selector: Some("unique-label=bingbang".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("apply selector");
+    assert!(
+        env.server
+            .stored_json("configmaps", "cm-selected")
+            .is_some()
+    );
+    assert!(
+        env.server.stored_json("configmaps", "cm-skipped").is_none(),
+        "non-matching manifest must be filtered out"
+    );
+}
+
+#[tokio::test]
+async fn recursive_replace_apply_and_meta_continue_past_missing_kind() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("recursive-kind-core");
+    let dir = tmp.path().join("manifests");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("01-missing-kind.yaml"),
+        "apiVersion: v1\nmetadata:\n  name: broken\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("02-configmap.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-recursive-valid\n  namespace: default\ndata:\n  A: new\n",
+    )
+    .unwrap();
+
+    let error = run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("recursive apply missing kind");
+    assert!(
+        error
+            .to_string()
+            .contains("error validating data: kind not set"),
+        "{error}"
+    );
+    assert!(
+        env.server
+            .stored_json("configmaps", "cm-recursive-valid")
+            .is_some(),
+        "valid doc must still be applied"
+    );
+
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-recursive-valid",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-recursive-valid","namespace":"default"},"data":{"A":"old"}}"#,
+    );
+    let error = run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            ..ReplaceArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("recursive replace missing kind");
+    assert!(
+        error
+            .to_string()
+            .contains("error validating data: kind not set"),
+        "{error}"
+    );
+    let stored = stored_doc(&env.server, "configmaps", "cm-recursive-valid");
+    assert_eq!(str_at(&stored, &["data", "A"]).as_deref(), Some("new"));
+
+    let error = run_annotate(
+        &env.ctx,
+        &MetaArgs {
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            updates: vec!["annotatekey=annotatevalue".to_owned()],
+            ..MetaArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("recursive annotate missing kind");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    let stored = stored_doc(&env.server, "configmaps", "cm-recursive-valid");
+    assert_eq!(
+        str_at(&stored, &["metadata", "annotations", "annotatekey"]).as_deref(),
+        Some("annotatevalue")
+    );
+
+    let error = run_label(
+        &env.ctx,
+        &MetaArgs {
+            filename: Some(dir.clone()),
+            filename_recursive: true,
+            updates: vec!["tier=frontend".to_owned()],
+            ..MetaArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("recursive label missing kind");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    let stored = stored_doc(&env.server, "configmaps", "cm-recursive-valid");
+    assert_eq!(
+        str_at(&stored, &["metadata", "labels", "tier"]).as_deref(),
+        Some("frontend")
+    );
+
+    let mut get_out = Vec::new();
+    let error = run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(dir),
+            filename_recursive: true,
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut get_out,
+    )
+    .await
+    .expect_err("recursive get missing kind");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    assert!(
+        text_of(&get_out).contains("configmap/cm-recursive-valid"),
+        "{}",
+        text_of(&get_out)
+    );
+}
+
+#[tokio::test]
+async fn replace_force_forwards_cascade_propagation_policy() {
+    let env = setup_env().await;
+    let name = "cm-replace-cascade";
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        name,
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-replace-cascade","namespace":"default"},"data":{"A":"old"}}"#,
+    );
+    let tmp = TempDir::new("replace-cascade");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-replace-cascade\n  namespace: default\ndata:\n  A: replaced\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    run_replace(
+        &env.ctx,
+        &ReplaceArgs {
+            filename: Some(manifest),
+            force: true,
+            cascade: Some("orphan".to_owned()),
+            ..ReplaceArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("replace --force --cascade=orphan");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "DELETE"
+                && target.contains(name)
+                && target_has_query_param(target, "propagationPolicy=Orphan")
+        }),
+        "missing DELETE with cascade propagation policy: {log:?}"
+    );
+    let stored = stored_doc(&env.server, "configmaps", name);
+    assert_eq!(str_at(&stored, &["data", "A"]).as_deref(), Some("replaced"));
+}
+
+#[tokio::test]
+async fn concatenated_json_file_creates_all_documents() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("concat-json-create");
+    let manifest = tmp.path().join("multi-resource-json.json");
+    fs::write(
+        &manifest,
+        "{\n  \"kind\": \"ConfigMap\",\n  \"apiVersion\": \"v1\",\n  \"metadata\": {\"name\": \"cm-json-one\"},\n  \"data\": {\"A\": \"one\"}\n}\n{\n  \"kind\": \"ConfigMap\",\n  \"apiVersion\": \"v1\",\n  \"metadata\": {\"name\": \"cm-json-two\"},\n  \"data\": {\"B\": \"two\"}\n}\n",
+    )
+    .unwrap();
+    let parsed = kctl_cmd_core::manifest::parse_docs_text(&fs::read_to_string(&manifest).unwrap())
+        .expect("parse concatenated JSON docs");
+    assert_eq!(parsed.len(), 2);
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(manifest),
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create concatenated json");
+    assert!(
+        env.server
+            .stored_json("configmaps", "cm-json-one")
+            .is_some()
+    );
+    assert!(
+        env.server
+            .stored_json("configmaps", "cm-json-two")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn apply_server_side_migrates_csa_managed_fields() {
+    let env = setup_env().await;
+    let last_applied = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-csa-migrate","namespace":"default"},"data":{"key":"value","legacy":"unused"}}"#;
+    let escaped = last_applied.replace('"', "\\\"");
+    let existing = format!(
+        r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm-csa-migrate","namespace":"default","resourceVersion":"10","annotations":{{"kubectl.kubernetes.io/last-applied-configuration":"{escaped}"}},"managedFields":[{{"apiVersion":"v1","fieldsType":"FieldsV1","fieldsV1":{{"f:metadata":{{"f:annotations":{{"f:kubectl.kubernetes.io/last-applied-configuration":{{}}}}}},"f:data":{{"f:key":{{}},"f:legacy":{{}}}}}},"manager":"kubectl-client-side-apply","operation":"Update"}}]}},"data":{{"key":"value","legacy":"unused"}}}}"#
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-csa-migrate",
+        &existing,
+    );
+    let tmp = TempDir::new("csa-migration");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-csa-migrate\n  namespace: default\ndata:\n  key: value\n  ssaKey: ssaValue\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            server_side: true,
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("server-side apply migration");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.contains("/configmaps/cm-csa-migrate")
+                && target_has_query_param(target, "fieldManager=kubectl-last-applied")
+        }),
+        "missing last-applied annotation migration patch: {log:?}"
+    );
+    let bodies = env.server.request_body_log();
+    assert!(
+        bodies.iter().any(|(method, _target, body)| {
+            method == "PATCH" && body.contains("\"path\":\"/metadata/managedFields\"")
+        }),
+        "missing managedFields JSON patch: {bodies:?}"
+    );
+    let raw = env
+        .server
+        .stored_json("configmaps", "cm-csa-migrate")
+        .expect("stored configmap");
+    assert!(
+        raw.contains("\"manager\":\"kubectl\",\"operation\":\"Apply\""),
+        "CSA managedFields must be converted to SSA: {raw}"
+    );
+    assert!(
+        !raw.contains("\"manager\":\"kubectl-client-side-apply\""),
+        "CSA managedFields entry must be removed: {raw}"
+    );
+}

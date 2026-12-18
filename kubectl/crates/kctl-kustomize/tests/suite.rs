@@ -210,3 +210,33 @@ fn synthetic_multi_overlay_topology_has_29_resources_and_is_fast() {
     assert!(staging_out.as_str().contains("name: bench-app-staging"));
     assert!(staging_out.as_str().contains("replicas: 2"));
 }
+
+#[test]
+fn legacy_lowercase_nameprefix_and_namesuffix_aliases_apply() {
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "kctl-kustomize-lowercase-alias-{}-{unique}",
+        std::process::id()
+    ));
+    drop(fs::remove_dir_all(&root));
+    write_yaml(
+        &root.join("kustomization.yaml"),
+        "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nnameprefix: test-\nnamesuffix: -dev\nresources:\n  - configmap.yaml\n",
+    );
+    write_yaml(
+        &root.join("configmap.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\ndata:\n  A: one\n",
+    );
+    let docs = build(&root, BuildOptions::default()).expect("build lowercase aliases");
+    assert_eq!(docs.len(), 1);
+    let doc = &docs[0];
+    let metadata = doc
+        .get_field(doc.root(), "metadata")
+        .expect("metadata field");
+    let name = doc
+        .get_field(metadata, "name")
+        .and_then(|id| doc.as_str(id))
+        .expect("metadata.name");
+    assert_eq!(name, "test-demo-dev");
+    drop(fs::remove_dir_all(&root));
+}
