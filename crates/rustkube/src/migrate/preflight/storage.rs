@@ -45,6 +45,7 @@ pub(super) const K3S_METRICS_SERVER_NAME: &str = "metrics-server";
 #[derive(Default)]
 pub(super) struct SnapshotInventory {
     pub(super) nodes: Vec<NodeInfo>,
+    pub(super) stale_pods: Vec<StalePodInfo>,
     pub(super) api_services: Vec<ApiServiceInfo>,
     pub(super) metrics_server_deployment: bool,
     pub(super) pvs: Vec<PvInfo>,
@@ -68,6 +69,21 @@ pub(super) struct NodeInfo {
     pub(super) ready_status: Option<String>,
     pub(super) last_heartbeat_time: Option<String>,
     pub(super) kubelet_version: String,
+}
+
+/// Non-secret metadata for one imported Pod in a terminal, unknown, or
+/// in-progress creation state (`Failed`, `Unknown`, `ContainerStatusUnknown`,
+/// or `ContainerCreating`).
+#[derive(Clone, Debug)]
+pub(super) struct StalePodInfo {
+    pub(super) namespace: String,
+    pub(super) name: String,
+    pub(super) phase: String,
+    pub(super) reason: String,
+    pub(super) node_name: String,
+    pub(super) creation_timestamp: String,
+    pub(super) owner_kind: String,
+    pub(super) owner_name: String,
 }
 
 /// Non-secret metadata for one remote (service-backed) `APIService` in the snapshot.
@@ -193,6 +209,7 @@ pub(super) fn extract_inventory(src: &Source, plan: &Plan) -> SnapshotInventory 
             }
             ResourceId::Pods => {
                 if let Ok((pod, _)) = decode_typed::<Pod>(&entry.value) {
+                    record_stale_pod(&pod, &mut inv);
                     let active = !matches!(pod.status.phase.as_str(), "Succeeded" | "Failed");
                     record_pod_spec(
                         "Pod",
@@ -405,6 +422,60 @@ fn scan_source_secrets_and_encrypted(src: &Source, inv: &mut SnapshotInventory) 
             immutable: sec.immutable == Some(true),
         });
     }
+}
+
+pub(super) fn record_stale_pod(pod: &Pod, inv: &mut SnapshotInventory) {
+    let phase = pod.status.phase.as_str();
+    let container_reason = pod
+        .status
+        .init_container_statuses
+        .iter()
+        .chain(pod.status.container_statuses.iter())
+        .find_map(|cs| {
+            if let Some(w) = &cs.state.waiting {
+                if w.reason == "ContainerCreating" {
+                    return Some("ContainerCreating");
+                }
+            }
+            if let Some(t) = &cs.state.terminated {
+                if t.reason == "ContainerStatusUnknown" {
+                    return Some("ContainerStatusUnknown");
+                }
+            }
+            None
+        });
+    let reason = if let Some(r) = container_reason {
+        r
+    } else if matches!(phase, "Failed" | "Unknown") {
+        if !pod.status.reason.is_empty() {
+            pod.status.reason.as_str()
+        } else {
+            phase
+        }
+    } else {
+        return;
+    };
+    let (owner_kind, owner_name) = pod.metadata.owner_references.first().map_or_else(
+        || (String::new(), String::new()),
+        |o| (o.kind.clone(), o.name.clone()),
+    );
+    let creation_timestamp = if pod.metadata.creation_timestamp == rk_api_meta::Time::default() {
+        String::new()
+    } else {
+        let mut buf = Vec::with_capacity(32);
+        pod.metadata.creation_timestamp.write_rfc3339(&mut buf);
+        String::from_utf8(buf).unwrap_or_default()
+    };
+    inv.stale_pods.push(StalePodInfo {
+        namespace: pod.metadata.namespace.clone(),
+        name: pod.metadata.name.clone(),
+        phase: phase.to_owned(),
+        reason: reason.to_owned(),
+        node_name: pod.spec.node_name.clone(),
+        creation_timestamp,
+        owner_kind,
+        owner_name,
+    });
 }
 
 fn record_node(node: &Node, inv: &mut SnapshotInventory) {

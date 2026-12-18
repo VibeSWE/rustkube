@@ -819,6 +819,10 @@ fn capture_access_review_if_scoped(attrs: &AuthzAttributes<'_>, allowed: bool) {
     });
 }
 
+#[path = "audit_forbidden.rs"]
+mod forbidden;
+pub(crate) use forbidden::ForbiddenContext;
+
 /// Thread-safe bounded in-memory audit ring with optional JSON-lines file sink
 /// and tracked file-write error reporting.
 ///
@@ -831,6 +835,9 @@ pub struct AuditSink {
     write_errors: AtomicU64,
     /// `true` when a ring or a file consumes records (fixed at construction).
     enabled: bool,
+    /// `true` to include sanitized username/namespace/name/path/reason in
+    /// operational `request_forbidden` logs even when the audit sink is disabled.
+    log_forbidden_identity: bool,
     policy: Option<Arc<crate::audit_policy::AuditPolicy>>,
     inner: Mutex<SinkInner>,
 }
@@ -889,6 +896,7 @@ impl AuditSink {
             seq: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
             enabled: capacity > 0 || file.is_some(),
+            log_forbidden_identity: false,
             policy: None,
             inner: Mutex::new(SinkInner {
                 ring: VecDeque::with_capacity(capacity.min(1024)),
@@ -950,8 +958,32 @@ impl AuditSink {
         dry_run: &'static str,
         excluded: Option<Duration>,
     ) {
+        self.record_with_metrics_inner(item, dry_run, excluded, true);
+    }
+
+    fn record_with_metrics_inner(
+        &self,
+        item: AuditCompletion,
+        dry_run: &'static str,
+        excluded: Option<Duration>,
+        log_http_forbidden: bool,
+    ) {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         record_request_metrics(&item, dry_run, excluded);
+        if log_http_forbidden && item.status_code == 403 {
+            self.log_forbidden(&ForbiddenContext {
+                resource_request: item.resource_request,
+                username: &item.username,
+                verb: &item.verb,
+                api_group: &item.api_group,
+                resource: &item.resource,
+                subresource: &item.subresource,
+                namespace: &item.namespace,
+                name: &item.name,
+                path: &item.path,
+                reason: &item.reason,
+            });
+        }
         if !self.enabled {
             return;
         }
@@ -1062,8 +1094,51 @@ impl AuditSink {
         );
     }
 
+    /// Enables or disables including sanitized identity/object details in
+    /// operational `request_forbidden` logs when the audit sink is disabled.
+    #[must_use]
+    pub fn with_forbidden_identity_logging(mut self, allow: bool) -> Self {
+        self.log_forbidden_identity = allow;
+        self
+    }
+
+    /// Emits a rate-limited, sanitized `request_forbidden` log line for a
+    /// completed HTTP `403` response. Identity details are gated strictly on
+    /// explicit `with_forbidden_identity_logging(true)` (independent of
+    /// `self.enabled`, so enabling an audit file does not copy identities to
+    /// stderr).
+    pub(crate) fn log_forbidden(&self, ctx: &ForbiddenContext<'_>) {
+        forbidden::emit_if_allowed(ctx, self.log_forbidden_identity);
+    }
+
+    /// Cold-path helper for completed HTTP `403` responses when the audit sink
+    /// is disabled. Reads `username` from the real caller identity and resolves
+    /// `"_"` placeholders in `CapturedAuthz` lazily from the raw HTTP target.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_http_forbidden_disabled(
+        &self,
+        captured: Option<&CapturedAuthz>,
+        raw_method: &str,
+        target: &str,
+        path: &str,
+        username: &str,
+        outcome_reason: &str,
+    ) {
+        forbidden::emit_http_disabled(
+            self.log_forbidden_identity,
+            captured,
+            raw_method,
+            target,
+            path,
+            username,
+            outcome_reason,
+        );
+    }
+
     /// Records a standalone authorization evaluation (used when
     /// [`AuditingAuthorizer`] is invoked outside a tracked HTTPS/Loopback scope).
+    /// Does not emit `request_forbidden` because standalone checks have no
+    /// completed HTTP response status.
     pub fn record_authz(&self, attrs: &AuthzAttributes<'_>, decision: &Decision) {
         let (dec, status_code, reason) = match decision {
             Decision::Allow => (AuditDecision::Allow, 200, String::new()),
@@ -1088,31 +1163,36 @@ impl AuditSink {
             return;
         }
         let c = CapturedAuthz::from_attrs(attrs, dec, reason, true);
-        self.record_completion(AuditCompletion {
-            username: c.username,
-            uid: c.uid,
-            groups: c.groups,
-            extra: c.extra,
-            verb: c.verb.into_owned(),
-            resource_request: c.resource_request,
-            api_group: c.api_group.into_owned(),
-            api_version: c.api_version.into_owned(),
-            resource: c.resource.into_owned(),
-            subresource: c.subresource.into_owned(),
-            namespace: c.namespace.into_owned(),
-            name: c.name.into_owned(),
-            path: c.path,
-            field_selector: c.field_selector,
-            label_selector: c.label_selector,
-            decision: c.decision,
-            status_code,
-            duration: Duration::ZERO,
-            reason: c.reason,
-            access_review: None,
-            annotations: BTreeMap::new(),
-            impersonated_user: None,
-            impersonation_constraint: String::new(),
-        });
+        self.record_with_metrics_inner(
+            AuditCompletion {
+                username: c.username,
+                uid: c.uid,
+                groups: c.groups,
+                extra: c.extra,
+                verb: c.verb.into_owned(),
+                resource_request: c.resource_request,
+                api_group: c.api_group.into_owned(),
+                api_version: c.api_version.into_owned(),
+                resource: c.resource.into_owned(),
+                subresource: c.subresource.into_owned(),
+                namespace: c.namespace.into_owned(),
+                name: c.name.into_owned(),
+                path: c.path,
+                field_selector: c.field_selector,
+                label_selector: c.label_selector,
+                decision: c.decision,
+                status_code,
+                duration: Duration::ZERO,
+                reason: c.reason,
+                access_review: None,
+                annotations: BTreeMap::new(),
+                impersonated_user: None,
+                impersonation_constraint: String::new(),
+            },
+            "",
+            None,
+            false,
+        );
     }
 
     /// Returns a cloned snapshot of all records currently in the ring buffer.
@@ -1548,34 +1628,71 @@ impl<S: KvStore> AuditingLoopback<S> {
 
         if !enabled {
             match captured.authz {
-                Some(c) => self.sink.record_disabled_metrics(
-                    c.resource_request,
-                    &c.verb,
-                    &c.api_group,
-                    &c.api_version,
-                    &c.resource,
-                    &c.subresource,
-                    &c.namespace,
-                    &c.name,
-                    status_code,
-                    duration,
-                    "",
-                    None,
-                ),
-                None => self.sink.record_disabled_metrics(
-                    true,
-                    verb,
-                    api_group,
-                    "",
-                    resource,
-                    subresource,
-                    namespace,
-                    name,
-                    status_code,
-                    duration,
-                    "",
-                    None,
-                ),
+                Some(c) => {
+                    self.sink.record_disabled_metrics(
+                        c.resource_request,
+                        &c.verb,
+                        &c.api_group,
+                        &c.api_version,
+                        &c.resource,
+                        &c.subresource,
+                        &c.namespace,
+                        &c.name,
+                        status_code,
+                        duration,
+                        "",
+                        None,
+                    );
+                    if status_code == 403 {
+                        // When audit is disabled, `CapturedAuthz::from_attrs(..., false)`
+                        // drops `username` and replaces non-empty `namespace`/`name`
+                        // with `"_"`, so read the real caller identity and target args.
+                        let reason = err.map_or_else(String::new, ToString::to_string);
+                        self.sink.log_forbidden(&ForbiddenContext {
+                            resource_request: c.resource_request,
+                            username: &ctx.identity.username,
+                            verb: &c.verb,
+                            api_group: &c.api_group,
+                            resource: &c.resource,
+                            subresource: &c.subresource,
+                            namespace,
+                            name,
+                            path: "",
+                            reason: &reason,
+                        });
+                    }
+                }
+                None => {
+                    self.sink.record_disabled_metrics(
+                        true,
+                        verb,
+                        api_group,
+                        "",
+                        resource,
+                        subresource,
+                        namespace,
+                        name,
+                        status_code,
+                        duration,
+                        "",
+                        None,
+                    );
+                    if status_code == 403 {
+                        let reason = err.map_or_else(String::new, ToString::to_string);
+                        self.sink.log_forbidden(&ForbiddenContext {
+                            resource_request: true,
+                            username: &ctx.identity.username,
+                            verb,
+                            api_group,
+                            resource,
+                            subresource,
+                            namespace,
+                            name,
+                            path: "",
+                            reason: &reason,
+                        });
+                    }
+                }
             }
             return;
         }

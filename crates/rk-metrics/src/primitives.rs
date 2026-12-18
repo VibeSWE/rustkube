@@ -220,6 +220,12 @@ impl Gauge {
         self.0.fetch_sub(delta, Ordering::Relaxed);
     }
 
+    /// Raises the gauge to `value` if `value` is greater than its current value.
+    #[inline]
+    pub fn set_max(&self, value: i64) {
+        self.0.fetch_max(value, Ordering::Relaxed);
+    }
+
     /// Reads the current gauge value.
     #[inline]
     #[must_use]

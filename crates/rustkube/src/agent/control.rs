@@ -31,7 +31,6 @@
 
 use std::future::Future;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -218,53 +217,232 @@ pub fn rejoin_summary(r: &RejoinReport) -> String {
     )
 }
 
-/// The bound control socket; removes its file on drop.
+/// Exclusive, lifetime-held ownership lock on `<socket>.lock`, pinned to the
+/// non-symlink parent directory fd to prevent symlink swaps.
+#[derive(Debug)]
+pub struct SocketLock {
+    parent_fd: std::os::fd::OwnedFd,
+    name: std::ffi::OsString,
+    _lock: std::os::fd::OwnedFd,
+}
+
+/// The bound control socket; removes its own inode on drop while still holding
+/// the exclusive [`SocketLock`].
+///
+/// Field declaration order matters: Rust runs `Drop::drop` before dropping
+/// fields, so `lock` is released only after `unlinkat` completes.
 #[derive(Debug)]
 pub struct ControlServer {
     listener: UnixListener,
     path: PathBuf,
     owner_uid: u32,
+    dev: u64,
+    ino: u64,
+    lock: Arc<SocketLock>,
+}
+
+fn control_lock_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut os = name.to_os_string();
+    os.push(".lock");
+    os
+}
+
+fn stat_dev_ino(st: &rustix::fs::Stat) -> (u64, u64) {
+    (st.st_dev, st.st_ino)
+}
+
+/// Non-blocking probe of an existing Unix stream socket. Returns `Ok(true)` if
+/// stale (`ECONNREFUSED`), `Ok(false)` if a listener appears active (connected,
+/// in progress, or backlog full), or `Err` on any other error (e.g. `EACCES`).
+fn is_stale_socket(path: &Path) -> Result<bool, String> {
+    use rustix::io::Errno;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+
+    let addr =
+        SocketAddrUnix::new(path).map_err(|e| format!("socket path {}: {e}", path.display()))?;
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| format!("probe socket {}: {e}", path.display()))?;
+    match connect(&sock, &addr) {
+        Ok(()) | Err(Errno::INPROGRESS | Errno::AGAIN) => Ok(false),
+        Err(Errno::CONNREFUSED) => Ok(true),
+        Err(e) => Err(format!("probe {}: {e}", path.display())),
+    }
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        drop(std::fs::remove_file(&self.path));
+        use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+        // `self.lock` is still held exclusively; never block or unlink unlocked.
+        if let Ok(st) = statat(
+            &self.lock.parent_fd,
+            self.lock.name.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            if FileType::from_raw_mode(st.st_mode) == FileType::Socket
+                && stat_dev_ino(&st) == (self.dev, self.ino)
+            {
+                let _unlinked = unlinkat(
+                    &self.lock.parent_fd,
+                    self.lock.name.as_os_str(),
+                    AtFlags::empty(),
+                );
+            }
+        }
     }
 }
 
 impl ControlServer {
-    /// Binds `path` (`0600`). A stale socket (nothing accepts on it) is
-    /// replaced; a live one is refused.
+    /// Acquires the non-blocking exclusive ownership lock for `path`
+    /// (`<path>.lock`, mode `0600`, `O_NOFOLLOW`, pinned to the non-symlink
+    /// parent directory). Callers hold the returned [`SocketLock`] (or pass it
+    /// into [`Self::bind_with_lock`]) for the entire owner lifetime.
     ///
     /// # Errors
-    /// Another agent serves `path`, or the bind / chmod failed.
-    pub fn bind(path: &Path) -> Result<Self, String> {
-        if path.exists() {
-            if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                return Err(format!(
-                    "{}: another agent is already serving this data directory",
-                    path.display()
-                ));
+    /// Another agent holds the lock, a symlink is encountered, or opening the
+    /// parent directory / lockfile fails.
+    pub fn acquire_lock(path: &Path) -> Result<SocketLock, String> {
+        use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
+        use rustix::io::Errno;
+
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("socket path {} has no file name", path.display()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_fd = open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("open dir {}: {e}", parent.display()))?;
+        let lock_name = control_lock_name(name);
+        let lock_fd = openat(
+            &parent_fd,
+            lock_name.as_os_str(),
+            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(|e| format!("open lock {}: {e}", path.display()))?;
+        match flock(&lock_fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(SocketLock {
+                parent_fd,
+                name: name.to_os_string(),
+                _lock: lock_fd,
+            }),
+            Err(Errno::AGAIN) => Err(format!(
+                "{}: another agent already holds this data directory lock",
+                path.display()
+            )),
+            Err(e) => Err(format!("lock {}: {e}", path.display())),
+        }
+    }
+
+    /// Binds `path` (`0600`) using an already-acquired shared [`SocketLock`].
+    /// Callers retain their own `Arc<SocketLock>` clone through full manager
+    /// shutdown so aborting [`Self::serve`] before shutdown completes cannot
+    /// release ownership early.
+    ///
+    /// # Security note
+    /// Prefers `chmodat(..., AtFlags::SYMLINK_NOFOLLOW)` (`fchmodat2` on Linux
+    /// 6.6+). On older kernels returning `ENOSYS`/`EOPNOTSUPP`, falls back to
+    /// `AtFlags::empty()` immediately after `statat(..., SYMLINK_NOFOLLOW)`
+    /// confirmed a socket inside the pinned `O_NOFOLLOW` parent directory;
+    /// callers must ensure the parent directory is private (e.g. `0o700`,
+    /// owned by the agent user).
+    ///
+    /// # Errors
+    /// A live listener, non-socket/symlink, or bind/chmod error occurred.
+    pub fn bind_with_lock(lock: Arc<SocketLock>, path: &Path) -> Result<Self, String> {
+        use rustix::fs::{AtFlags, FileType, Mode, chmodat, statat, unlinkat};
+        use rustix::io::Errno;
+
+        match statat(
+            &lock.parent_fd,
+            lock.name.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(st) => {
+                if FileType::from_raw_mode(st.st_mode) != FileType::Socket {
+                    return Err(format!("{}: exists and is not a socket", path.display()));
+                }
+                match is_stale_socket(path) {
+                    Ok(true) => {
+                        unlinkat(&lock.parent_fd, lock.name.as_os_str(), AtFlags::empty())
+                            .map_err(|e| format!("{}: {e}", path.display()))?;
+                    }
+                    Ok(false) => {
+                        return Err(format!(
+                            "{}: another agent is already serving this data directory",
+                            path.display()
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            let meta =
-                std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if !meta.file_type().is_socket() {
-                return Err(format!("{}: exists and is not a socket", path.display()));
-            }
-            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
         let listener =
             UnixListener::bind(path).map_err(|e| format!("bind {}: {e}", path.display()))?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
-        let owner_uid = std::fs::metadata(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .uid();
+        let st = match statat(
+            &lock.parent_fd,
+            lock.name.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Socket => st,
+            Ok(_) => {
+                return Err(format!(
+                    "{}: replaced by non-socket after bind",
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        match chmodat(
+            &lock.parent_fd,
+            lock.name.as_os_str(),
+            Mode::from_raw_mode(0o600),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(()) => {}
+            Err(Errno::NOSYS | Errno::OPNOTSUPP) => {
+                chmodat(
+                    &lock.parent_fd,
+                    lock.name.as_os_str(),
+                    Mode::from_raw_mode(0o600),
+                    AtFlags::empty(),
+                )
+                .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+            }
+            Err(e) => return Err(format!("chmod {}: {e}", path.display())),
+        }
+        let (dev, ino) = stat_dev_ino(&st);
         Ok(Self {
             listener,
             path: path.to_path_buf(),
-            owner_uid,
+            owner_uid: st.st_uid,
+            dev,
+            ino,
+            lock,
         })
+    }
+
+    /// Acquires the non-blocking exclusive lock and binds `path` (`0600`).
+    ///
+    /// # Errors
+    /// Another agent owns `path`, `path` is not a socket, or lock/bind/chmod failed.
+    pub fn bind(path: &Path) -> Result<Self, String> {
+        let lock = Arc::new(Self::acquire_lock(path)?);
+        Self::bind_with_lock(lock, path)
     }
 
     /// Socket path.
@@ -278,8 +456,11 @@ impl ControlServer {
     pub async fn serve<O: LeaveOps>(self, ops: Arc<O>, default: NodeShutdownConfig) {
         const MAX_CONTROL_CONNS: usize = 64;
         let state = Arc::new(ServerState::default());
+        let _drain_abort = AbortDrainOnDrop(Arc::clone(&state));
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CONNS));
+        let mut conns = tokio::task::JoinSet::new();
         loop {
+            while conns.try_join_next().is_some() {}
             let Ok((stream, _addr)) = self.listener.accept().await else {
                 // e.g. `EMFILE`: back off instead of spinning.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -299,16 +480,28 @@ impl ControlServer {
             let ops = Arc::clone(&ops);
             let state = Arc::clone(&state);
             let default = default.clone();
-            // PERF-ALLOW(spawn-in-loop): Unix socket accept loop bounded by MAX_CONTROL_CONNS Semaphore.
-            drop(tokio::spawn(async move {
+            let lock = Arc::clone(&self.lock);
+            // PERF-ALLOW(spawn-in-loop): Unix socket accept loop bounded by MAX_CONTROL_CONNS Semaphore and tracked in JoinSet.
+            conns.spawn(async move {
                 Box::pin(handle_conn(stream, ops, state, default)).await;
                 drop(permit);
-            }));
+                drop(lock);
+            });
         }
     }
 }
 
-/// The drain in flight (aborted by a rejoin).
+struct AbortDrainOnDrop(Arc<ServerState>);
+
+impl Drop for AbortDrainOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.lock().take() {
+            handle.abort();
+        }
+    }
+}
+
+/// The drain in flight (aborted by a rejoin or server shutdown).
 #[derive(Default)]
 struct ServerState {
     drain: Mutex<Option<tokio::task::AbortHandle>>,
@@ -500,6 +693,9 @@ mod tests {
     }
 
     /// Fake kubelet: a drain that takes `drain_for` (or forever).
+    #[allow(unused_imports)]
+    use std::os::unix::fs::PermissionsExt as _;
+    #[derive(Default)]
     struct FakeOps {
         drain_for: Option<Duration>,
         drained: Mutex<Vec<NodeShutdownConfig>>,
@@ -640,5 +836,85 @@ mod tests {
         serving.abort();
         drop(serving.await);
         drop(std::fs::remove_dir_all(sock.parent().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_dangling_symlink_and_drop_checks_inode() {
+        let dir = std::env::temp_dir().join(format!("rk-ctrl-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join(SOCKET_FILE);
+
+        // Dangling symlink must be refused as non-socket (not unlinked).
+        std::os::unix::fs::symlink(dir.join("missing.target"), &sock).unwrap();
+        let err = ControlServer::bind(&sock).unwrap_err();
+        assert!(err.contains("not a socket"), "{err}");
+        assert!(std::fs::symlink_metadata(&sock).is_ok());
+        std::fs::remove_file(&sock).unwrap();
+
+        // Lockfile symlink must be refused via O_NOFOLLOW.
+        let lock_path = dir.join(format!("{SOCKET_FILE}.lock"));
+        drop(std::fs::remove_file(&lock_path));
+        std::os::unix::fs::symlink(dir.join("victim.lock"), &lock_path).unwrap();
+        assert!(ControlServer::acquire_lock(&sock).is_err());
+        std::fs::remove_file(&lock_path).unwrap();
+
+        // Bind first server; a competing bind must fail immediately (non-blocking).
+        let first = ControlServer::bind(&sock).unwrap();
+        let err = ControlServer::bind(&sock).unwrap_err();
+        assert!(err.contains("already holds"), "{err}");
+
+        // Replace the socket path with a raw socket inode while `first` runs,
+        // then drop `first`: it must NOT unlink the replacement socket, and it
+        // must release the lock so a restarted server can bind.
+        let moved = dir.join("old.sock");
+        std::fs::rename(&sock, &moved).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        drop(first);
+        assert!(
+            std::fs::symlink_metadata(&sock).is_ok(),
+            "dropping the old ControlServer must not unlink a replaced socket"
+        );
+        // Lock was released on drop; probing the live replacement still refuses bind.
+        let err = ControlServer::bind(&sock).unwrap_err();
+        assert!(err.contains("already serving"), "{err}");
+        drop(replacement);
+        // Now stale (ECONNREFUSED): restarted server unlinks stale socket and binds.
+        let restarted = ControlServer::bind(&sock).unwrap();
+        // Dropping/aborting before first poll of `serve` releases socket + lock.
+        let slow = Arc::new(FakeOps::default());
+        let task = tokio::spawn(restarted.serve(slow, periods(7, 0)));
+        task.abort();
+        drop(task.await);
+        assert!(std::fs::symlink_metadata(&sock).is_err());
+        assert!(ControlServer::acquire_lock(&sock).is_ok());
+
+        // Shared `Arc<SocketLock>` held by the manager keeps ownership across
+        // `serve` abort (paused manager shutdown) until the manager drops it.
+        let mgr_lock = Arc::new(ControlServer::acquire_lock(&sock).unwrap());
+        let srv = ControlServer::bind_with_lock(Arc::clone(&mgr_lock), &sock).unwrap();
+        let slow = Arc::new(FakeOps {
+            drain_for: Some(Duration::from_secs(30)),
+            ..FakeOps::default()
+        });
+        let serving = tokio::spawn(srv.serve(Arc::clone(&slow), periods(7, 0)));
+        let drain_call = {
+            let sock = sock.clone();
+            tokio::spawn(async move { call(&sock, Request::Drain(None)).await })
+        };
+        while slow.drained.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Abort server while drain is in flight and manager shutdown is still running.
+        serving.abort();
+        drop(serving.await);
+        // Socket is unlinked, in-flight drain caller gets an error, and lock stays held.
+        assert!(std::fs::symlink_metadata(&sock).is_err());
+        assert!(drain_call.await.unwrap().is_err());
+        assert!(ControlServer::acquire_lock(&sock).is_err());
+        // Dropping manager lock after shutdown finishes releases ownership.
+        drop(mgr_lock);
+        assert!(ControlServer::acquire_lock(&sock).is_ok());
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

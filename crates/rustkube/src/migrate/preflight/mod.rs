@@ -647,6 +647,7 @@ fn evaluate_snapshot(
     let inv = storage::extract_inventory(&src, &plan);
     evaluate_snapshot_plan(opts, &mut plan, checks);
     checks.push(evaluate_preserved_nodes(opts, &inv));
+    checks.push(evaluate_stale_pods(&inv));
     checks.push(evaluate_api_services(&inv));
     Some((plan, inv))
 }
@@ -1038,6 +1039,87 @@ fn format_api_service_names(items: &[&storage::ApiServiceInfo]) -> String {
     } else {
         shown.join(", ")
     }
+}
+
+fn evaluate_stale_pods(inv: &storage::SnapshotInventory) -> Check {
+    const SAMPLE_LIMIT: usize = 20;
+    if inv.stale_pods.is_empty() {
+        return Check::new(
+            Status::Pass,
+            "snapshot.stale_pods",
+            "snapshot",
+            "no Failed, Unknown, ContainerStatusUnknown, or ContainerCreating Pods in snapshot",
+            "",
+            json!({
+                "stale_count": 0,
+                "terminal_or_unknown_count": 0,
+                "in_progress_count": 0,
+                "by_reason": {},
+                "samples": [],
+            }),
+        );
+    }
+    let mut by_reason: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut in_progress_count = 0usize;
+    for p in &inv.stale_pods {
+        *by_reason.entry(p.reason.as_str()).or_insert(0) += 1;
+        if p.reason == "ContainerCreating" {
+            in_progress_count += 1;
+        }
+    }
+    let terminal_or_unknown_count = inv.stale_pods.len().saturating_sub(in_progress_count);
+    let mut sorted: Vec<&storage::StalePodInfo> = inv.stale_pods.iter().collect();
+    sorted.sort_by(|a, b| a.namespace.cmp(&b.namespace).then(a.name.cmp(&b.name)));
+    let samples: Vec<Value> = sorted
+        .iter()
+        .take(SAMPLE_LIMIT)
+        .map(|p| {
+            json!({
+                "namespace": p.namespace,
+                "name": p.name,
+                "phase": p.phase,
+                "reason": p.reason,
+                "node_name": p.node_name,
+                "creation_timestamp": p.creation_timestamp,
+                "owner_kind": p.owner_kind,
+                "owner_name": p.owner_name,
+            })
+        })
+        .collect();
+    let breakdown = by_reason
+        .iter()
+        .map(|(r, c)| format!("{c} {r}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Check::new(
+        Status::Warn,
+        "snapshot.stale_pods",
+        "snapshot",
+        format!(
+            "{} Pod(s) require attention ({breakdown}; {terminal_or_unknown_count} \
+             terminal/unknown, {in_progress_count} in-progress ContainerCreating — \
+             offline preflight inspects creationTimestamp and cannot prove live stuck \
+             duration). Imported Pods are kept verbatim; PodGC only sweeps terminal \
+             Pods above 12,500, orphaned Pods on deleted Nodes (not preserved verbatim \
+             Nodes), and terminating Pods on out-of-service NotReady Nodes, while \
+             Pending/ContainerCreating Pods without activeDeadlineSeconds retry \
+             indefinitely under Always/OnFailure",
+            inv.stale_pods.len(),
+        ),
+        "review and delete unwanted Failed/Error, ContainerStatusUnknown, or \
+         long-stuck ContainerCreating Pods (checking creationTimestamp and controller \
+         owner) before or after cutover (e.g. `kubectl delete pod -n <ns> <name>`); \
+         for Pods pinned to un-rejoined legacy Nodes, delete them explicitly once the \
+         replacement workload is verified",
+        json!({
+            "stale_count": inv.stale_pods.len(),
+            "terminal_or_unknown_count": terminal_or_unknown_count,
+            "in_progress_count": in_progress_count,
+            "by_reason": by_reason,
+            "samples": samples,
+            "truncated": inv.stale_pods.len() > SAMPLE_LIMIT,
+        }),
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1870,3 +1952,6 @@ fn apply_single_flags(
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod stale_pods_tests;

@@ -454,6 +454,15 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
         }
     });
 
+    // Warm the lazy WAL slow-persist histogram once, then verify steady-state
+    // observation and scraping perform zero heap allocations.
+    reg.etcd().observe_wal_slow_persist(250);
+    assert_zero_allocs("warmed WAL slow-persist observations", || {
+        for ms in [210, 320, 500, 260] {
+            reg.etcd().observe_wal_slow_persist(ms);
+        }
+    });
+
     // 5b. Storage snapshot gauge encoding: strictly 0 heap allocations.
     assert_zero_allocs("storage snapshot gauge scrape", || {
         for _ in 0..20 {

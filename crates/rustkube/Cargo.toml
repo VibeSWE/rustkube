@@ -52,7 +52,8 @@ rk-schema.workspace = true
 rk-store-api.workspace = true
 rk-wire.workspace = true
 # `termios`: `ctl exec -t` reads the pty mode to forward stdin EOF as VEOF.
-rustix = { workspace = true, features = ["termios"] }
+# `fs`, `net`: `agent` control socket lockfile (`flock`) and non-blocking stale-socket probe.
+rustix = { workspace = true, features = ["termios", "fs", "net"] }
 rustkube-anchor.workspace = true
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
