@@ -53,7 +53,8 @@ pub use crate::csi_claim::{
     CSI_ATTR_EPHEMERAL, CSI_ATTR_POD_NAME, CSI_ATTR_POD_NAMESPACE, CSI_ATTR_POD_UID,
     CSI_ATTR_SERVICE_ACCOUNT_NAME, CSI_ATTR_SERVICE_ACCOUNT_TOKENS,
     CSI_TOKEN_DEFAULT_EXPIRATION_SECONDS, CsiSecrets, LOCAL_VOLUME_FS_GROUP_POLICY, SecretRef,
-    driver_fs_group_policy, node_affinity_hold, node_secrets, operation_csi_volume,
+    VOLUME_GID_ANNOTATION, driver_fs_group_policy, node_affinity_hold, node_secrets,
+    operation_csi_volume, pv_volume_gid,
 };
 use crate::csi_claim::{check_claim_volume_mode, volume_used};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
@@ -868,9 +869,7 @@ pub struct VolumeSources {
     pub claims: BTreeMap<String, ClaimSource>,
     /// Resolved PV / PVC capacity in bytes by claim name (for volume stats).
     pub claim_capacity: BTreeMap<String, u64>,
-    /// Supplementary GID from a bound PV's `pv.beta.kubernetes.io/gid`
-    /// annotation, keyed by claim name (upstream
-    /// `pkg/volume/util/util.go:GetVolumeGidAnnotation`).
+    /// Supplementary GID from a bound PV's `pv.beta.kubernetes.io/gid` annotation, keyed by claim.
     pub claim_gids: BTreeMap<String, u32>,
     /// Inline `csi` ephemeral volume resolutions by volume name.
     pub inline_csi: BTreeMap<String, InlineCsiSource>,
@@ -1589,9 +1588,7 @@ async fn resolve_claim<C: RkClient>(
         return Ok(ClaimSource::Pending(why));
     }
     crate::volume_metrics::record_claim_capacity(&mut out.claim_capacity, claim, &pv, &pvc);
-    if let Some(gid) = pv_volume_gid(&pv) {
-        out.claim_gids.insert(claim.to_owned(), gid);
-    }
+    crate::csi_claim::record_claim_gid(&mut out.claim_gids, claim, &pv);
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,
@@ -1815,23 +1812,6 @@ const CTX_LOCAL_CAPACITY: &str = "local.csi.rustkube.io/capacity-bytes";
 /// PV annotation and CSI volume-context key recording explicit operator
 /// ownership handoff of an adopted `rancher.io/local-path` directory (`"true"`).
 const OWNERSHIP_HANDOFF_ANNOTATION: &str = "local.csi.rustkube.io/ownership-handoff";
-
-/// Upstream `v1.BetaStorageAnnotation` / `util.VolumeGidAnnotationKey`:
-/// supplementary GID added to containers of pods using a bound PV.
-pub const VOLUME_GID_ANNOTATION: &str = "pv.beta.kubernetes.io/gid";
-
-/// Parses the bound PV's `pv.beta.kubernetes.io/gid` annotation into a POSIX
-/// supplementary GID, matching upstream `pkg/volume/util/util.go`.
-/// Malformed or out-of-range values return `None` (ignored with no pod abort).
-#[must_use]
-pub fn pv_volume_gid(pv: &v1::PersistentVolume) -> Option<u32> {
-    pv.metadata
-        .annotations
-        .as_ref()?
-        .get(VOLUME_GID_ANNOTATION)?
-        .parse::<u32>()
-        .ok()
-}
 
 fn pv_has_ownership_handoff(pv: &v1::PersistentVolume) -> bool {
     pv.metadata

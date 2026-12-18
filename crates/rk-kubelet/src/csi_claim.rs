@@ -510,6 +510,34 @@ impl core::fmt::Debug for crate::volumes::CsiVolume {
     }
 }
 
+/// Upstream `v1.BetaStorageAnnotation` / `util.VolumeGidAnnotationKey`:
+/// supplementary GID added to containers of pods using a bound PV.
+pub const VOLUME_GID_ANNOTATION: &str = "pv.beta.kubernetes.io/gid";
+
+/// Parses the bound PV's `pv.beta.kubernetes.io/gid` annotation into a POSIX
+/// supplementary GID, matching upstream `pkg/volume/util/util.go`.
+/// Malformed or out-of-range values return `None` (ignored with no pod abort).
+#[must_use]
+pub fn pv_volume_gid(pv: &v1::PersistentVolume) -> Option<u32> {
+    pv.metadata
+        .annotations
+        .as_ref()?
+        .get(VOLUME_GID_ANNOTATION)?
+        .parse::<u32>()
+        .ok()
+}
+
+/// Records `pv.beta.kubernetes.io/gid` (if present and valid) under `claim`.
+pub(crate) fn record_claim_gid(
+    claim_gids: &mut std::collections::BTreeMap<String, u32>,
+    claim: &str,
+    pv: &v1::PersistentVolume,
+) {
+    if let Some(gid) = pv_volume_gid(pv) {
+        claim_gids.insert(claim.to_owned(), gid);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
