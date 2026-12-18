@@ -2643,57 +2643,9 @@ impl<S: KvStore> ApiPipeline<S> {
             .await
     }
 
-    /// `true` when the Lease behind `fence` no longer has the fenced
-    /// `mod_rev` (renewed by another holder, taken over, or deleted).
-    pub(crate) async fn fence_lost(&self, fence: &crate::fence::StorageFence) -> ApiResult<bool> {
-        let (live, _) = self
-            .store
-            .get(&fence.key, None)
-            .await
-            .map_err(|e| ApiError::internal(format!("read leader-election fence: {e}")))?;
-        Ok(live.is_none_or(|e| e.mod_rev != fence.mod_rev))
-    }
-
-    /// The batch body of [`Self::write_with_def`] (optionally fenced).
-    #[allow(clippy::too_many_arguments)]
-    async fn write_batch_def(
-        &self,
-        def: &'static ResourceDef,
-        name: &str,
-        key: &str,
-        expect: ExpectRev,
-        op: WriteOp,
-        side: &[BatchOp],
-        fence: Option<crate::fence::StorageFence>,
-    ) -> ApiResult<Option<Revision>> {
-        let kind = StorageCommit::of_txn(expect, &op);
-        let gr_k = gr(def.group, def.resource);
-        let mut ops = Vec::with_capacity(side.len() + 2);
-        ops.push(BatchOp {
-            key: Bytes::copy_from_slice(key.as_bytes()),
-            op,
-            expect,
-        });
-        ops.extend_from_slice(side);
-        if let Some(f) = &fence {
-            ops.push(f.check_op());
-            f.ensure_live(gr_k, name)?;
-        }
-        let res = self.commit_batch_def(def, name, kind, ops).await?;
-        if res.is_none() {
-            if let Some(f) = &fence {
-                f.ensure_live(gr_k, name)?;
-                if self.fence_lost(f).await? {
-                    return Err(crate::fence::fence_conflict(gr_k, name));
-                }
-            }
-        }
-        Ok(res)
-    }
-
     /// One atomic batch with RBAC-snapshot bookkeeping; `Ok(None)` on any
     /// failed precondition.
-    async fn commit_batch_def(
+    pub(crate) async fn commit_batch_def(
         &self,
         def: &'static ResourceDef,
         name: &str,
