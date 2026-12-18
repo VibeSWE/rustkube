@@ -2502,6 +2502,15 @@ impl FakeRuntime {
             .map(|c| c.cfg.resources)
     }
 
+    /// Configured `oom_score_adj` passed to `create_container` for `id`.
+    #[must_use]
+    pub fn container_oom_score_adj(&self, id: &str) -> Option<i32> {
+        lock(&self.inner.state)
+            .containers
+            .get(id)
+            .and_then(|c| c.cfg.oom_score_adj)
+    }
+
     /// Current effective pod-level [`crate::runtime::ResourceLimits`] of `pod_uid`.
     #[must_use]
     pub fn pod_resources(&self, pod_uid: &str) -> Option<crate::runtime::ResourceLimits> {
