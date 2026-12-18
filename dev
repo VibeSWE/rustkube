@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 # RustKube development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge v0.2.3 for dev, clippy, xtask, checks and tests
-#   ./dev --print-dev-tool      show the builder selected for development tests
-#   ./dev release [z|mixed]     Forge native PGO multicall binary for local/VM benchmarks
+#   ./dev [cargo-command ...]   Forge (fork v0.2.3-rk1 by default) for dev, release, clippy, xtask, checks and tests
+#   ./dev --print-dev-tool      show the builder selected (forge)
+#   ./dev --print-forge-source  show the Forge source (fork or upstream)
+#   ./dev --print-forge-version show the pinned Forge release tag for the active source
+#   ./dev release [z|mixed]     Forge native PGO multicall binary
 #   ./dev setup [--msrv] [--offline]
 #                               prepare Rust, Clippy, rustfmt and Forge on a host or VM
 #
-# Forge is the default everywhere (local, sandboxes, PR CI). Cargo/LLVM is a last resort
-# reserved for CI/CD release artifact pipelines (RUSTKUBE_RELEASE_PIPELINE=1 or
-# RUSTKUBE_DEV_TOOL=cargo) and explicit --release/--profile builds. If Forge cannot run, ./dev stops.
+# Forge is used everywhere (local, dev, release, PR CI). Set RUSTKUBE_FORGE_SOURCE
+# (or FORGE_SOURCE) to "upstream" to switch from VibeSWE/forge (v0.2.3-rk1) to
+# 0xtlt/forge (v0.2.3). If Forge cannot run, ./dev stops.
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
-forge_version=v0.2.3
+forge_source=${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}
+case "$forge_source" in
+    fork)     forge_version=v0.2.3-rk1 ;;
+    upstream) forge_version=v0.2.3 ;;
+    *) echo "./dev: RUSTKUBE_FORGE_SOURCE must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
+esac
 # Rust toolchains with a bundled backend in this Forge release, preferred first.
 toolchains=(1.100.1 1.99.1)
 
@@ -45,13 +52,11 @@ case "$tool" in
     cargo|forge) ;;
     *) die "RUSTKUBE_DEV_TOOL must be forge or cargo" ;;
 esac
-if [[ ${RUSTKUBE_RELEASE_PIPELINE:-0} != 0 && ${RUSTKUBE_RELEASE_PIPELINE:-false} != false ]]; then
-    tool=cargo
-fi
-if [[ $1 == --print-dev-tool ]]; then
-    printf '%s\n' "$tool"
-    exit 0
-fi
+case "$1" in
+    --print-dev-tool)      printf '%s\n' "$tool"; exit 0 ;;
+    --print-forge-source)  printf '%s\n' "$forge_source"; exit 0 ;;
+    --print-forge-version) printf '%s\n' "$forge_version"; exit 0 ;;
+esac
 
 setup=0
 msrv=0
@@ -65,7 +70,7 @@ if [[ $1 == setup ]]; then
         esac
     done
     if [[ $tool == cargo ]]; then
-        note "Cargo/LLVM is selected (RUSTKUBE_DEV_TOOL=cargo or RUSTKUBE_RELEASE_PIPELINE=1): nothing to set up"
+        note "Cargo/LLVM is explicitly selected (RUSTKUBE_DEV_TOOL=cargo): nothing to set up"
         exit 0
     fi
     setup=1
@@ -127,16 +132,8 @@ elif [[ $setup == 0 ]]; then
             for arg in "$@"; do
                 case "$arg" in
                     --) break ;;
-                    --release|--profile|--profile=*|--cargo-profile|--cargo-profile=*)
-                        note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
-                        cargo_own "$@" ;;
                     --offline|--frozen) export CARGO_NET_OFFLINE=true ;;
                 esac
-                # Cargo also accepts clustered short flags such as -qr and -rv.
-                if [[ $arg =~ ^-[qv]*r ]]; then
-                    note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
-                    cargo_own "$@"
-                fi
             done ;;
         *) cargo_own "$@" ;;
     esac
@@ -213,15 +210,17 @@ else
     cache=${XDG_CACHE_HOME:-$HOME/.cache}
     # Never resolve an executable cache relative to the checkout.
     if [[ $cache != /* ]]; then cache=$HOME/.cache; fi
-    forge_home="$cache/rustkube/forge/$forge_version/$host"
+    forge_home="$cache/rustkube/forge/$forge_source/$forge_version/$host"
     if ! pinned "$forge_home"; then
         if offline; then
             die "Forge $forge_version is not cached and offline mode was requested. Run ./dev setup online, or use RUSTKUBE_DEV_TOOL=cargo."
         fi
-        for need in curl ssh-keygen tar; do
+        needs=(curl tar)
+        [[ $forge_source == upstream ]] && needs+=(ssh-keygen)
+        for need in "${needs[@]}"; do
             command -v "$need" >/dev/null 2>&1 || die "installing Forge needs $need on PATH"
         done
-        FORGE_HOME="$forge_home" bash "$root/scripts/install-forge.sh" "$forge_version" "$host"
+        FORGE_HOME="$forge_home" bash "$root/scripts/install-forge.sh" "$forge_version" "$host" "$forge_source"
     fi
 fi
 forge=$forge_home/bin/forge
@@ -254,7 +253,7 @@ export FORGE_CARGO="$sysroot/bin/cargo" FORGE_RUSTC="$sysroot/bin/rustc"
 
 if [[ $1 == release ]]; then
     shift
-    export RUSTKUBE_FORGE_VERSION="$forge_version"
+    export RUSTKUBE_FORGE_SOURCE="$forge_source" RUSTKUBE_FORGE_VERSION="$forge_version"
     exec python3 -B "$root/tools/forge-pgo/forge_pgo.py" --forge "$forge" "$@"
 fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/forge}"

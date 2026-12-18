@@ -20,6 +20,7 @@ const file = 'cargo-vs-forge-report.html'
         <a href={file}>Open standalone report</a>
         {report.files.includes('benchmark-results.json') &&
           <a href="benchmark-results.json" download>Download JSON</a>}
+        <a href="../bench-fork/">Forge vs Fork report</a>
       </nav>
       <iframe title="Interactive Cargo vs Forge benchmark report" src={file} allow="clipboard-write" />
     </div>
@@ -30,7 +31,7 @@ const file = 'cargo-vs-forge-report.html'
       <p>
         Check the <a href="https://github.com/VibeSWE/rustkube/actions/workflows/bench-cargo-vs-forge.yml">
           benchmark workflow
-        </a> for results or return to the <a href="../">CI dashboard</a>.
+        </a>, compare <a href="../bench-fork/">Forge vs Fork</a>, or return to the <a href="../">CI dashboard</a>.
       </p>
     </>
   )}

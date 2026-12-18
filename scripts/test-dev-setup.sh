@@ -6,11 +6,11 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bin=$work/bin
-home=$work/cache/rustkube/forge/v0.2.3/x86_64-unknown-linux-gnu
+home=$work/cache/rustkube/forge/fork/v0.2.3-rk1/x86_64-unknown-linux-gnu
 plugin=librustc_codegen_forge.so
 mkdir -p "$bin" "$home/bin" "$home/backend/1.99.1"
 touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin"
-echo v0.2.3 > "$home/.rustkube-forge"
+echo v0.2.3-rk1 > "$home/.rustkube-forge"
 
 # $STATE lists "<toolchain> <binary>" lines for what is installed; $LOG records every rustup call.
 cat > "$bin/rustup" <<'EOF'
@@ -80,7 +80,7 @@ ok DEFAULT=1.92.0 ./dev setup
 logged 'rustup toolchain install 1.100.1 --profile minimal --no-self-update --component clippy,rustfmt'
 never '^rustup (default|override|set|self) '
 [[ $(tail -1 "$work/out") == 'rustc 1.100.1 (fake)' ]] || fail 'setup names the toolchain last'
-grep -Fq 'ready: Forge v0.2.3' "$work/err" || fail 'setup reports readiness'
+grep -Fq 'ready: Forge v0.2.3-rk1' "$work/err" || fail 'setup reports readiness'
 ok DEFAULT=1.92.0 ./dev check
 [[ $(cat "$work/out") == 'forge[1.100.1] check' ]] || fail 'Forge after setup'
 ok DEFAULT=1.92.0 ./dev fmt --all -- --check
@@ -122,7 +122,6 @@ reset "$(full 1.92.0)"
 refuse 'offline mode was requested' DEFAULT=1.92.0 ./dev setup --offline
 refuse 'offline mode was requested' DEFAULT=1.92.0 CARGO_NET_OFFLINE=true ./dev setup
 refuse 'offline mode was requested' DEFAULT=1.92.0 FORGE_OFFLINE=1 ./dev setup
-ok DEFAULT=1.92.0 RUSTKUBE_RELEASE_PIPELINE=1 ./dev setup
 ok DEFAULT=1.92.0 RUSTKUBE_DEV_TOOL=cargo ./dev setup
 grep -q 'nothing to set up' "$work/err" || fail 'Cargo selection is a no-op'
 refuse 'usage: ./dev setup' DEFAULT=1.92.0 ./dev setup --bogus
@@ -130,6 +129,6 @@ never 'install|component'
 # A missing Forge download is refused offline after the toolchain is ready.
 reset "$(full 1.100.1)"
 rm "$home/.rustkube-forge"
-refuse 'Forge v0.2.3 is not cached and offline' ./dev setup --offline
+refuse 'Forge v0.2.3-rk1 is not cached and offline' ./dev setup --offline
 never 'install|component'
 echo 'Development setup passed'

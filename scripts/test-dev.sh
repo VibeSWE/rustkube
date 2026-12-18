@@ -6,9 +6,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bin=$work/bin
 pybin=$work/pybin
-home=$work/cache/rustkube/forge/v0.2.3/x86_64-unknown-linux-gnu
+home=$work/cache/rustkube/forge/fork/v0.2.3-rk1/x86_64-unknown-linux-gnu
+up_home=$work/cache/rustkube/forge/upstream/v0.2.3/x86_64-unknown-linux-gnu
 plugin=librustc_codegen_forge.so
-mkdir -p "$bin" "$pybin" "$home/bin" "$home/backend/1.99.1"
+mkdir -p "$bin" "$pybin" "$home/bin" "$home/backend/1.99.1" "$up_home/bin" "$up_home/backend/1.99.1"
 
 cat > "$bin/rustc" <<'EOF'
 #!/usr/bin/env bash
@@ -39,7 +40,7 @@ EOF
 cat > "$home/bin/forge" <<'EOF'
 #!/usr/bin/env bash
 [[ $FORGE_OFFLINE == 1 && $FORGE_NO_LLVM_FALLBACK == 1 ]] || exit 5
-[[ $CARGO_TARGET_DIR == "$PWD/target/forge" && $FORGE_CARGO == "$HOME/bin/cargo" ]] || exit 6
+[[ $CARGO_TARGET_DIR == "${EXPECT_TARGET_DIR:-$PWD/target/forge}" && $FORGE_CARGO == "$HOME/bin/cargo" ]] || exit 6
 [[ $FORGE_BACKEND == "${EXPECT_BACKEND:-$FORGE_HOME/backend/librustc_codegen_forge.so}" ]] || exit 8
 [[ -z ${FORGE_STORE:-}${FORGE_STORE_S3_BUCKET:-}${FORGE_PGO_USE:-} ]] || exit 9
 [[ -z ${EXPECT_NO_CARGO_INCREMENTAL:-} || -z ${CARGO_INCREMENTAL+x} ]] || exit 11
@@ -65,13 +66,15 @@ EOF
 cat > "$pybin/python3" <<'EOF'
 #!/usr/bin/env bash
 if [[ $2 == */forge_pgo.py ]]; then
-    [[ $RUSTKUBE_FORGE_VERSION == v0.2.3 ]] || exit 10
+    [[ $RUSTKUBE_FORGE_VERSION == "${EXPECT_FORGE_VERSION:-v0.2.3-rk1}" ]] || exit 10
 fi
 echo "python3 $*"
 EOF
-touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin"
-echo v0.2.3 > "$home/.rustkube-forge"
-chmod +x "$bin"/* "$pybin/python3" "$home/bin/forge"
+touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin" "$up_home/backend/$plugin" "$up_home/backend/1.99.1/$plugin"
+cp "$home/bin/forge" "$up_home/bin/forge"
+echo v0.2.3-rk1 > "$home/.rustkube-forge"
+echo v0.2.3 > "$up_home/.rustkube-forge"
+chmod +x "$bin"/* "$pybin/python3" "$home/bin/forge" "$up_home/bin/forge"
 invoke() {
     env -i PATH="$bin:/usr/bin:/bin" HOME="$work" XDG_CACHE_HOME="$work/cache" "$@"
 }
@@ -114,12 +117,19 @@ other=$work/preinstalled
 mkdir -p "$other/bin" "$other/backend/1.99.1"
 cp "$home/bin/forge" "$other/bin/"
 touch "$other/backend/1.99.1/$plugin"
-echo '{"name": "forge", "version": "v0.2.3"}' > "$other/manifest.json"
+echo '{"name": "forge", "version": "v0.2.3-rk1"}' > "$other/manifest.json"
 expect 'forge check' EXPECT_BACKEND="$other/backend/1.99.1/$plugin" FORGE_HOME="$other" RUSTUP_TOOLCHAIN=1.99.1 ./dev check
 refuse 'no backend for Rust 1.100.1' FORGE_HOME="$other" ./dev check
 echo '{"name": "forge", "version": "v0.2.2"}' > "$other/manifest.json"
 expect 'forge check' FORGE_HOME="$other" ./dev check
-refuse 'is not a Forge v0.2.3 installation' RUSTKUBE_FORGE_HOME="$other" ./dev check
+refuse 'is not a Forge v0.2.3-rk1 installation' RUSTKUBE_FORGE_HOME="$other" ./dev check
+# Source toggle selects fork by default and upstream when requested.
+expect 'fork' ./dev --print-forge-source
+expect 'v0.2.3-rk1' ./dev --print-forge-version
+expect 'upstream' FORGE_SOURCE=upstream ./dev --print-forge-source
+expect 'v0.2.3' RUSTKUBE_FORGE_SOURCE=upstream ./dev --print-forge-version
+expect 'forge check' FORGE_SOURCE=upstream ./dev check
+refuse 'must be fork or upstream' FORGE_SOURCE=bogus ./dev check
 
 mkdir -p "$work/.cargo/bin"
 mv "$bin/cargo-nextest" "$work/.cargo/bin/"
@@ -133,7 +143,7 @@ tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
 # Explicit opt-in to cargo-nextest on Forge still works when requested.
 invoke VERIFY_CRATE_USE_NEXTEST=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
 grep -Fxq 'forge --color=auto test --no-run --locked -p rk-wire' "$work/scoped"
-# CI=true stays on Forge; Cargo is reserved for RUSTKUBE_DEV_TOOL=cargo or release pipelines.
+# CI=true and RUSTKUBE_RELEASE_PIPELINE=1 stay on Forge; Cargo requires explicit RUSTKUBE_DEV_TOOL=cargo.
 invoke CI=true ./scripts/verify-crate.sh rk-wire >"$work/scoped"
 grep -Fxq 'forge test --fast --locked -p rk-wire' "$work/scoped"
 tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
@@ -142,11 +152,9 @@ printf '[build]\nrustc-wrapper = "sccache"\n' > "$work/.cargo/config.toml"
 invoke EXPECT_NO_CARGO_INCREMENTAL=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
 tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
 rm "$work/.cargo/config.toml"
-for override in RUSTKUBE_DEV_TOOL=cargo RUSTKUBE_RELEASE_PIPELINE=1; do
-    invoke "$override" ./scripts/verify-crate.sh rk-wire >"$work/scoped"
-    grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
-    tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=cargo$'
-done
+invoke RUSTKUBE_DEV_TOOL=cargo ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
+tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=cargo$'
 
 scoped_failure() {
     local expected=$1 status=0
@@ -182,39 +190,41 @@ invoke PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=1 ./scripts/verify-crate.s
 grep -Fxq 'cargo test --locked -p rk-wire' "$work/scoped"
 mv "$work/nextest" "$work/.cargo/bin/cargo-nextest"
 
-# Forge is used in dev and PR CI; Cargo stays the tool for formatting, explicit toolchains,
-# explicit RUSTKUBE_DEV_TOOL=cargo, and CI/CD release artifact pipelines.
+# Forge is used across dev, release, and CI; Cargo stays only for formatting, explicit toolchains,
+# and manual RUSTKUBE_DEV_TOOL=cargo overrides.
 expect 'cargo check' RUSTKUBE_DEV_TOOL=cargo ./dev check
 expect 'cargo fmt --all -- --check' ./dev fmt --all -- --check
 expect 'cargo +1.87.0 check' ./dev +1.87.0 check
 expect 'forge test' CI=true ./dev test
-expect 'cargo test' RUSTKUBE_RELEASE_PIPELINE=1 ./dev test
-expect 'cargo build -r' ./dev build -r
-expect 'cargo build -qr' ./dev build -qr
-expect 'cargo build --release' ./dev build --release
-grep -q 'Use ./dev release' "$work/stderr"
-expect 'cargo build --profile gate' ./dev build --profile gate
-expect 'cargo build --profile=release-pgo' ./dev build --profile=release-pgo
-expect 'cargo nextest run --cargo-profile release' ./dev nextest run --cargo-profile release
+expect 'forge test' RUSTKUBE_RELEASE_PIPELINE=1 ./dev test
+expect 'forge build -r' ./dev build -r
+expect 'forge build -qr' ./dev build -qr
+expect 'forge build --release' ./dev build --release
+expect 'forge build --profile gate' ./dev build --profile gate
+expect 'forge build --profile=release-pgo' ./dev build --profile=release-pgo
+expect 'forge --color=auto test --no-run --cargo-profile release' ./dev nextest run --cargo-profile release
 expect 'forge bench' ./dev bench
 expect 'cargo bench' RUSTKUBE_DEV_TOOL=cargo ./dev bench
 expect 'forge bench' CI=true ./dev bench
-expect 'cargo bench' RUSTKUBE_RELEASE_PIPELINE=1 ./dev bench
+expect 'forge bench' RUSTKUBE_RELEASE_PIPELINE=1 ./dev bench
 expect 'cargo publish --dry-run' ./dev publish --dry-run
-[[ $(invoke ./scripts/build-release.sh) == 'cargo build --locked --workspace '*'--profile release' ]]
+[[ $(invoke EXPECT_TARGET_DIR="$PWD/target" ./scripts/build-release.sh) == 'forge build --locked --workspace '*'--profile release' ]]
 
-# Benchmark binaries: Forge PGO by default, with an explicit Cargo/LLVM control.
+# Release & load-test binaries: Forge PGO by default (including CI=true), with explicit Cargo control.
 expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mixed" PATH="$pybin:$bin:/usr/bin:/bin" RUSTKUBE_FORGE_VERSION=v0.2.2 ./dev release mixed
+expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $up_home/bin/forge z" PATH="$pybin:$bin:/usr/bin:/bin" FORGE_SOURCE=upstream EXPECT_FORGE_VERSION=v0.2.3 ./dev release z
 expect 'cargo build --release --locked -p rustkube --bin rustkube' RUSTKUBE_DEV_TOOL=cargo ./dev release
-expect 'cargo build --release --locked -p rustkube --bin rustkube' RUSTKUBE_RELEASE_PIPELINE=1 ./dev release
+expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge" PATH="$pybin:$bin:/usr/bin:/bin" RUSTKUBE_RELEASE_PIPELINE=1 ./dev release
 refuse 'takes no options' RUSTKUBE_DEV_TOOL=cargo ./dev release mixed
 load_path="$pybin:$bin:/usr/bin:/bin"
 load="python3 $PWD/tools/load-test/load_test.py"
 expect "$load --duration 1" PATH="$load_path" tools/load-test/run.sh --duration 1
 grep -Fxq "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge z" "$work/stderr"
+expect "$load" PATH="$load_path" CI=true tools/load-test/run.sh
+grep -Fxq "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge z" "$work/stderr"
 expect "$load" PATH="$load_path" RUSTKUBE_DEV_TOOL=cargo RK_LOAD_TEST_BUILD=forge-mixed tools/load-test/run.sh
 grep -q 'forge_pgo.py --forge .* mixed$' "$work/stderr"
-for override in RK_LOAD_TEST_BUILD=cargo RUSTKUBE_DEV_TOOL=cargo CI=true; do
+for override in RK_LOAD_TEST_BUILD=cargo RUSTKUBE_DEV_TOOL=cargo; do
     expect "$load" PATH="$load_path" "$override" tools/load-test/run.sh
     grep -Fxq 'cargo build --release --locked -p rustkube --bin rustkube' "$work/stderr"
 done
@@ -227,7 +237,7 @@ expect "$load --help" PATH="$load_path" tools/load-test/run.sh --help
 if invoke RK_LOAD_TEST_BUILD=llvm tools/load-test/run.sh >/dev/null 2>&1; then exit 1; fi
 
 # No silent fallback: unsupported toolchains and a missing Forge stop the build.
-refuse 'has no Forge v0.2.3 backend' VERSION=1.87.0 ./dev build
+refuse 'has no Forge v0.2.3-rk1 backend' VERSION=1.87.0 ./dev build
 refuse 'not RUSTUP_TOOLCHAIN=1.87.0' RUSTUP_TOOLCHAIN=1.87.0 ./dev check
 refuse 'rustup toolchain install 1.100.1' INSTALLED= ./dev check
 refuse 'RUSTKUBE_DEV_TOOL must be' RUSTKUBE_DEV_TOOL=llvm ./dev check

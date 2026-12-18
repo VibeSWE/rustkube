@@ -10,7 +10,7 @@
 #                                       target/forge-pgo/release/rustkube
 #   RK_LOAD_TEST_BUILD=forge-mixed      ./dev release mixed (faster imports)
 #   RK_LOAD_TEST_BUILD=cargo            cargo build --release, Cargo/LLVM control
-# RK_LOAD_TEST_BUILD overrides RUSTKUBE_DEV_TOOL. CI builds use Cargo.
+# RK_LOAD_TEST_BUILD overrides RUSTKUBE_DEV_TOOL. CI builds also use Forge.
 # Iteration harness: no RC evidence. ./dev release trains on this workload,
 # so compare Forge and Cargo binaries on other workloads too.
 set -euo pipefail
@@ -33,7 +33,6 @@ fi
 
 if [[ $have_bin_dir -eq 0 && -z "${RK_LOAD_TEST_BIN_DIR:-}" ]]; then
     build=${RK_LOAD_TEST_BUILD:-${RUSTKUBE_DEV_TOOL:-forge}}
-    if [[ ${CI:-false} != false && ${CI:-} != 0 ]]; then build=cargo; fi
     case "$build" in
         forge|forge-mixed)
             policy=z

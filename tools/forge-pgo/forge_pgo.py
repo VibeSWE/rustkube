@@ -138,7 +138,11 @@ def use_pass_args(env, platform=sys.platform):
             args.append('-Clink-arg=-Wl,-z,pack-relative-relocs')
         if env.get('RUSTKUBE_NO_EH_FRAME_HDR', '1') != '0':
             args.append('-Clink-arg=-Wl,--no-eh-frame-hdr')
-    if env.get('RUSTKUBE_UNWIND_TABLES') == '0':
+    default_unwind = '0' if (
+        env.get('RUSTKUBE_FORGE_SOURCE') == 'fork'
+        or '-rk' in env.get('RUSTKUBE_FORGE_VERSION', '')
+    ) else '1'
+    if env.get('RUSTKUBE_UNWIND_TABLES', default_unwind) == '0':
         args.append('-Cforce-unwind-tables=no')
     return args
 

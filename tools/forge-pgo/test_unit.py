@@ -153,6 +153,12 @@ class Launcher(unittest.TestCase):
             self.assertIn('-Zlocation-detail=none', out)
             self.assertIn('-Clink-arg=-Wl,--icf=safe', out)
 
+    def test_unwind_tables_default_depends_on_forge_source(self):
+        self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'fork'}, 'linux'))
+        self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_VERSION': 'v0.2.3-rk1'}, 'linux'))
+        self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'fork', 'RUSTKUBE_UNWIND_TABLES': '1'}, 'linux'))
+        self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'upstream'}, 'linux'))
+
 
 class CargoOutputs(unittest.TestCase):
     def test_moves_only_the_instrumented_binary_in_both_layouts(self):

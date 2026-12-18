@@ -35,7 +35,8 @@ env:
   CARGO_TERM_COLOR: always
   # Pinned Forge release (drop-in cargo wrapper for build/test); it is also part
   # of the build-store cache key. See scripts/install-forge.sh.
-  FORGE_VERSION: v0.2.3
+  FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk1' || 'v0.2.3' }}
 
 jobs:
   # Tier 1 — PR gate. The budget includes both compilation and test execution.
@@ -111,7 +112,7 @@ jobs:
       - name: Install Forge
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"
@@ -305,7 +306,7 @@ jobs:
       - name: Install Forge
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"
@@ -452,7 +453,7 @@ jobs:
       - name: Install Forge
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p')
-          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
           echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"

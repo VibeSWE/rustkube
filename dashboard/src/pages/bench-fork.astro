@@ -1,0 +1,94 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import { publicDir } from 'astro:config/server'
+import { existsSync, readFileSync } from 'node:fs'
+
+const metadata = new URL('bench-fork/meta.json', publicDir)
+const report = existsSync(metadata) ? JSON.parse(readFileSync(metadata, 'utf8')) : undefined
+const file = 'forge-vs-fork-report.html'
+---
+
+<StarlightPage frontmatter={{
+  title: 'Forge vs Fork',
+  description: 'Compare upstream Forge (0xtlt/forge) against the RustKube fork (VibeSWE/forge) on build time, RAM, binary size, and runtime speed.',
+  template: 'splash',
+  pagefind: false,
+}}>
+  {report?.published ? (
+    <div class="report not-content">
+      <nav aria-label="Benchmark files">
+        <a href={file}>Open standalone report</a>
+        {report.files.includes('benchmark-results.json') &&
+          <a href="benchmark-results.json" download>Download JSON</a>}
+        <a href="../bench/">Cargo vs Forge report</a>
+      </nav>
+      <iframe title="Interactive Forge vs Fork benchmark report" src={file} allow="clipboard-write" />
+    </div>
+  ) : (
+    <>
+      <h2>Report not yet published</h2>
+      <p>{report?.reason || 'This build does not include a Forge vs Fork benchmark report.'}</p>
+      <p>
+        Check the <a href="https://github.com/VibeSWE/rustkube/actions/workflows/bench-forge-vs-fork.yml">
+          Forge vs Fork workflow
+        </a>, view <a href="../bench/">Cargo vs Forge</a>, or return to the <a href="../">CI dashboard</a>.
+      </p>
+    </>
+  )}
+</StarlightPage>
+
+<script>
+  const frame = document.querySelector<HTMLIFrameElement>('.report iframe')
+  if (frame) {
+    const root = document.documentElement
+    const syncTheme = () => {
+      const report = frame.contentDocument?.documentElement
+      if (report && root.dataset.theme) report.dataset.theme = root.dataset.theme
+    }
+    frame.addEventListener('load', syncTheme)
+    new MutationObserver(syncTheme).observe(root, { attributeFilter: ['data-theme'] })
+    syncTheme()
+  }
+</script>
+
+<style>
+  :global(main:has(.report)) {
+    --sl-content-width: 100%;
+    padding: 0;
+  }
+  :global(main:has(.report) .content-panel) {
+    padding: 0;
+  }
+  :global(main:has(.report) footer) {
+    display: none;
+  }
+  :global(main:has(.report) .content-panel:first-child) {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .report {
+    height: calc(100dvh - var(--sl-nav-height));
+    display: flex;
+    flex-direction: column;
+  }
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-4);
+    justify-content: center;
+    padding: var(--sp-2);
+    font-size: var(--text-sm);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  a {
+    color: var(--accent-text);
+  }
+  iframe {
+    width: 100%;
+    flex: 1;
+    border: 0;
+  }
+</style>

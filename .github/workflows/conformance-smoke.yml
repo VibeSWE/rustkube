@@ -108,6 +108,7 @@ jobs:
         id: build
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           cache-key: conformance-smoke
           out-dir: ${{ runner.temp }}/rk
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}

@@ -168,6 +168,7 @@ jobs:
       - name: Build rustkube
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: ${{ env.PROFILE }}
           cache-key: conformance
           save-store: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

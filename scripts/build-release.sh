@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # RustKube release build driver (ADR-020, transferred from Parseable PR A).
-# Supports portable and CPU-tuned builds (x86-64-v3 / neoverse-n1) plus
-# mutually exclusive PGO generate/use passes with lld call-graph sorting & RELR.
+# Builds via ./dev (Forge, defaulting to VibeSWE/forge fork v0.2.3-rk1; toggle
+# via RUSTKUBE_FORGE_SOURCE / FORGE_SOURCE=fork|upstream). Supports portable
+# and CPU-tuned builds (x86-64-v3 / neoverse-n1) with lld ICF, optional RELR,
+# and jemalloc page flushing.
 set -euo pipefail
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}"
+export MALLOC_CONF="${MALLOC_CONF:-dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2}"
 
 target=${CARGO_BUILD_TARGET:-$(rustc --print host-tuple)}
 cpu=${RUSTKUBE_TARGET_CPU:-portable}
@@ -80,25 +85,28 @@ elif [[ -n "$pgo_use" ]]; then
     fi
 fi
 
-# Opt-in nightly `-Z build-std=std,panic_abort` rebuilds libstd under the
-# release profile (`opt-level = "z"`, fat LTO) without `panic_immediate_abort`
-# (so panic messages stay intact) and drops DWARF `.eh_frame` unwind tables by
-# default (`RUSTKUBE_UNWIND_TABLES=1` retains them). Disabled by default; CI,
-# MSRV, conformance, and official releases stay on stable Cargo.
+# Drop DWARF `.eh_frame` unwind tables by default on the Forge fork (which honors
+# -Cforce-unwind-tables=no under panic=abort); override with RUSTKUBE_UNWIND_TABLES=1.
+# Opt-in nightly `-Z build-std=std,panic_abort` stays disabled by default.
+forge_source=${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}
+default_unwind=1
+if [[ "$forge_source" == "fork" && "${RUSTKUBE_DEV_TOOL:-forge}" != "cargo" ]]; then
+    default_unwind=0
+fi
 build_std_args=()
 if [[ "${RUSTKUBE_BUILD_STD:-0}" == "1" ]]; then
     build_std_args=(-Z build-std=std,panic_abort)
     if [[ "${RUSTKUBE_UNWIND_TABLES:-0}" != "1" ]]; then
         append_rustflag "-Cforce-unwind-tables=no"
     fi
-elif [[ "${RUSTKUBE_UNWIND_TABLES:-}" == "0" ]]; then
+elif [[ "${RUSTKUBE_UNWIND_TABLES:-$default_unwind}" == "0" ]]; then
     append_rustflag "-Cforce-unwind-tables=no"
 fi
 
 # Phase-0 spike crates (`rk-*-spike`) are evidence-only and never shipped: keep their
 # binaries (e.g. rk-runtime-spike's rustkube-anchor/rt/launch, rk-wal-spike's
 # rk-wal-spike-bench) out of release artifacts.
-exec cargo build --locked --workspace \
+exec "$repo_root/dev" build --locked --workspace \
     --exclude rk-apigen-spike --exclude rk-proxy-spike --exclude rk-raft-spike \
     --exclude rk-runtime-spike --exclude rk-wal-spike \
     --target "$target" --profile "$profile" "${build_std_args[@]}" "$@"

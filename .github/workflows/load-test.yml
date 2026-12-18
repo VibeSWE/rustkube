@@ -31,6 +31,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
 
 jobs:
   load:
@@ -45,6 +46,7 @@ jobs:
         id: build
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: gate
           cache-key: load-test
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
@@ -100,7 +102,7 @@ jobs:
             cat load-report.json 2>/dev/null || cat load-report.txt 2>/dev/null || echo "no report"
             echo '```'
             if [ -s snapshot-bench.txt ]; then
-              echo "### Online snapshot benchmark (release, Cargo/LLVM)"
+              echo "### Online snapshot benchmark (release, Forge)"
               echo '```text'
               cat snapshot-bench.txt
               echo '```'

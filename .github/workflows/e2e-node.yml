@@ -181,6 +181,7 @@ jobs:
       - name: Build rustkube
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: ${{ env.PROFILE }}
           cache-key: conformance
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}

@@ -25,6 +25,7 @@ on:
       - Load test
       - Coverage
       - Benchmark (Cargo vs Forge)
+      - Benchmark (Forge vs Fork)
     types: [completed]
   schedule:
     - cron: "*/30 * * * *"
@@ -53,7 +54,8 @@ jobs:
     if: >-
       github.event_name != 'workflow_run' ||
       github.event.workflow_run.head_branch == 'main' ||
-      (github.event.workflow_run.name == 'Benchmark (Cargo vs Forge)' &&
+      ((github.event.workflow_run.name == 'Benchmark (Cargo vs Forge)' ||
+        github.event.workflow_run.name == 'Benchmark (Forge vs Fork)') &&
        github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -87,8 +89,14 @@ jobs:
         run: |
           python3 tools/dashboard/collect.py --repo "$GITHUB_REPOSITORY"
           python3 tools/dashboard/fetch_bench_report.py --repo "$GITHUB_REPOSITORY"
+          python3 tools/dashboard/fetch_bench_report.py --repo "$GITHUB_REPOSITORY" \
+            --workflow bench-forge-vs-fork.yml \
+            --artifact forge-vs-fork-report \
+            --html-file forge-vs-fork-report.html \
+            --out-dir dashboard/public/bench-fork
           test -s dashboard/public/data.json
           test -s dashboard/public/bench/meta.json
+          test -s dashboard/public/bench-fork/meta.json
 
       - name: Check, build and test the site
         working-directory: dashboard

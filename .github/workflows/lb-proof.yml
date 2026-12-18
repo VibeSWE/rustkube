@@ -34,6 +34,7 @@ jobs:
       - name: Build rustkube (gate profile)
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: gate
           cache-key: lb-proof
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}

@@ -1,0 +1,153 @@
+# Public manual benchmark: upstream Forge (0xtlt/forge v0.2.3) vs the RustKube
+# fork (VibeSWE/forge v0.2.3-rk1) across build time, peak RAM, binary size, ELF
+# sections, snapshot import, API throughput, tail latency, and server HWM.
+name: Benchmark (Forge vs Fork)
+
+on:
+  workflow_dispatch:
+    inputs:
+      forge_policy:
+        description: "Forge native PGO release policy"
+        type: choice
+        options:
+          - z
+          - mixed
+        default: z
+      fork_unwind_tables:
+        description: "Emit .eh_frame unwind tables on the fork build (0 = default omit, 1 = keep)"
+        type: choice
+        options:
+          - "0"
+          - "1"
+        default: "0"
+      build_jobs:
+        description: "Parallel compile jobs (-j)"
+        type: string
+        default: "4"
+      duration:
+        description: "Seconds per API load test round"
+        type: string
+        default: "20"
+      concurrency:
+        description: "Concurrent API load worker threads"
+        type: string
+        default: "8"
+      rounds:
+        description: "Interleaved ABBA rounds for API workload"
+        type: string
+        default: "2"
+      import_objects:
+        description: "ConfigMaps in offline snapshot import benchmark"
+        type: string
+        default: "8192"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-forge-vs-fork-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  UPSTREAM_VERSION: v0.2.3
+  FORK_VERSION: v0.2.3-rk1
+
+jobs:
+  benchmark:
+    name: Forge vs Fork (${{ env.UPSTREAM_VERSION }} vs ${{ env.FORK_VERSION }}, ${{ inputs.forge_policy || 'z' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          timeout 180 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
+            timeout 60 sudo fallocate -l 16G /swapfile-ci \
+              && timeout 60 sudo chmod 600 /swapfile-ci \
+              && timeout 60 sudo mkswap /swapfile-ci >/dev/null \
+              && timeout 60 sudo swapon /swapfile-ci \
+              || echo "WARNING: swap setup failed or timed out; continuing without extra swap"
+          fi
+          df -h /; nproc; free -g
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+
+      - name: Install upstream Forge and fork
+        run: |
+          set -euo pipefail
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge-upstream" ./scripts/install-forge.sh "$UPSTREAM_VERSION" "$host" upstream
+          FORGE_HOME="$HOME/.forge-fork" ./scripts/install-forge.sh "$FORK_VERSION" "$host" fork
+
+      - name: Cache Cargo crate sources
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: bench-cargo-sources-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            bench-cargo-sources-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run Forge vs Fork benchmark suite
+        env:
+          FORGE_POLICY: ${{ inputs.forge_policy || 'z' }}
+          FORK_UNWIND_TABLES: ${{ inputs.fork_unwind_tables || '0' }}
+          BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
+          DURATION: ${{ inputs.duration || '20' }}
+          CONCURRENCY: ${{ inputs.concurrency || '8' }}
+          ROUNDS: ${{ inputs.rounds || '2' }}
+          IMPORT_OBJECTS: ${{ inputs.import_objects || '8192' }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/bench-forge-vs-fork/bench.py \
+            --upstream-home "$HOME/.forge-upstream" \
+            --upstream-version "$UPSTREAM_VERSION" \
+            --fork-home "$HOME/.forge-fork" \
+            --fork-version "$FORK_VERSION" \
+            --fork-unwind-tables "$FORK_UNWIND_TABLES" \
+            --forge-policy "$FORGE_POLICY" \
+            --build-jobs "$BUILD_JOBS" \
+            --duration "$DURATION" \
+            --concurrency "$CONCURRENCY" \
+            --rounds "$ROUNDS" \
+            --import-objects "$IMPORT_OBJECTS" \
+            --out-dir bench-fork-out
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [[ -f bench-fork-out/step-summary.md ]]; then
+            cat bench-fork-out/step-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Forge vs Fork benchmark did not produce a summary" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload HTML benchmark report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-vs-fork-report
+          path: |
+            bench-fork-out/forge-vs-fork-report.html
+            bench-fork-out/benchmark-results.json
+            bench-fork-out/step-summary.md
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Upload raw build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-vs-fork-logs-${{ github.run_id }}
+          path: bench-fork-out/logs
+          if-no-files-found: ignore
+          retention-days: 14

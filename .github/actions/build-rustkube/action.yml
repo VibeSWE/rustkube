@@ -23,11 +23,14 @@ inputs:
     description: "Optional extra build invocation arguments (e.g. '-p rk-csi-local --example csi-sanity-serve')"
     default: ""
   use-forge:
-    description: "Use Forge (auto = true for gate, false for release; pass false on ubuntu-22.04 glibc 2.35)"
+    description: "Use Forge (auto = true for all profiles; pass false only for manual Cargo controls)"
     default: auto
+  forge-source:
+    description: "Forge source (fork or upstream; defaults to fork or FORGE_SOURCE env)"
+    default: ""
   forge-version:
-    description: "Pinned Forge release (see scripts/install-forge.sh)"
-    default: v0.2.3
+    description: "Pinned Forge release (empty = resolved from forge-source)"
+    default: ""
   save-store:
     description: "Trim and save the shared Forge store (set true only on trusted pushes to main)"
     default: "false"
@@ -73,17 +76,25 @@ runs:
       env:
         USE_FORGE: ${{ inputs.use-forge }}
         PROFILE: ${{ inputs.profile }}
+        INPUT_FORGE_SOURCE: ${{ inputs.forge-source }}
+        INPUT_FORGE_VERSION: ${{ inputs.forge-version }}
       run: |
         set -euo pipefail
         case "$USE_FORGE" in
-          true) use_forge=true ;;
+          true|auto) use_forge=true ;;
           false) use_forge=false ;;
-          auto)
-            if [[ "$PROFILE" == "gate" ]]; then use_forge=true; else use_forge=false; fi ;;
           *) echo "ERROR: use-forge must be auto, true, or false (got '$USE_FORGE')" >&2; exit 2 ;;
         esac
+        forge_source=${INPUT_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}
+        case "$forge_source" in
+          fork)     forge_version=${INPUT_FORGE_VERSION:-v0.2.3-rk1} ;;
+          upstream) forge_version=${INPUT_FORGE_VERSION:-v0.2.3} ;;
+          *) echo "ERROR: forge-source must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
+        esac
         echo "use_forge=$use_forge" >> "$GITHUB_OUTPUT"
-        echo "Build backend: use_forge=$use_forge (profile=$PROFILE)"
+        echo "forge_source=$forge_source" >> "$GITHUB_OUTPUT"
+        echo "forge_version=$forge_version" >> "$GITHUB_OUTPUT"
+        echo "Build backend: use_forge=$use_forge (source=$forge_source version=$forge_version profile=$PROFILE)"
 
     - name: Free runner disk and add swap
       shell: bash
@@ -115,14 +126,17 @@ runs:
       if: steps.mode.outputs.use_forge == 'true'
       shell: bash
       env:
-        FORGE_VERSION: ${{ inputs.forge-version }}
+        FORGE_SOURCE: ${{ steps.mode.outputs.forge_source }}
+        FORGE_VERSION: ${{ steps.mode.outputs.forge_version }}
       run: |
         set -euo pipefail
         host=$(rustc -vV | sed -n 's/^host: //p')
-        FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
+        FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host" "$FORGE_SOURCE"
         echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
         echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
         echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"
+        echo "FORGE_SOURCE=$FORGE_SOURCE" >> "$GITHUB_ENV"
+        echo "FORGE_VERSION=$FORGE_VERSION" >> "$GITHUB_ENV"
 
     - name: Restore the Forge gate store
       if: steps.mode.outputs.use_forge == 'true'
@@ -132,10 +146,10 @@ runs:
         path: |
           ~/.forge/store
           ~/.forge/native-cache
-        key: forge-store-${{ inputs.forge-version }}-gate-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: forge-store-${{ steps.mode.outputs.forge_source }}-${{ steps.mode.outputs.forge_version }}-${{ inputs.profile }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
-          forge-store-${{ inputs.forge-version }}-gate-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-          forge-store-${{ inputs.forge-version }}-gate-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-
+          forge-store-${{ steps.mode.outputs.forge_source }}-${{ steps.mode.outputs.forge_version }}-${{ inputs.profile }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+          forge-store-${{ steps.mode.outputs.forge_source }}-${{ steps.mode.outputs.forge_version }}-${{ inputs.profile }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-
 
     - name: Configure the remote Forge store
       if: steps.mode.outputs.use_forge == 'true' && inputs.s3-bucket != ''
@@ -184,6 +198,7 @@ runs:
         FORGE_MAX_MEMORY: "12G"
         FORGE_CODEGEN_THREADS: "2"
         FORGE_NO_LLVM_FALLBACK: "1"
+        MALLOC_CONF: "dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2"
       run: |
         set -euo pipefail
         if [[ -n "$STRIP" ]]; then

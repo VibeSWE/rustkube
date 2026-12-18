@@ -45,6 +45,7 @@ jobs:
         id: build
         uses: ./.github/actions/build-rustkube
         with:
+          forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: gate
           cache-key: f300-dp-e2e
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}

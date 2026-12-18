@@ -125,11 +125,13 @@ jobs:
           key: conformance-${{ env.PROFILE }}
           cache-targets: ${{ env.PROFILE == 'gate' }}
 
-      - name: Build the single binary
+      - name: Build the single binary (Forge)
         id: itbuild
         if: env.RC_COMMIT == ''
+        env:
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
         run: |
-          cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+          CARGO_TARGET_DIR="$PWD/target" ./dev build --locked --profile "$PROFILE" -p rustkube --bin rustkube
           echo "BIN=target/$PROFILE/rustkube" >> "$GITHUB_ENV"
           echo "rustc=$(rustc -V)" >> "$GITHUB_OUTPUT"
 
