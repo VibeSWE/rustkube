@@ -209,6 +209,10 @@ pub fn render(
                  [Service]\n\
                  Type=simple\n\
                  EnvironmentFile=-{ENV_FILE}\n\
+                 # Prioritize Raft WAL fsyncs ahead of co-located host/workload disk I/O.\n\
+                 IOSchedulingClass=best-effort\n\
+                 IOSchedulingPriority=0\n\
+                 IOWeight=1000\n\
                  # Flags: {CONFIG_FILE} (YAML, keys are `rustkube server` flags).\n\
                  ExecStart={b} server\n\
                  {}",
@@ -742,6 +746,9 @@ mod tests {
             "[Service]",
             "Type=simple",
             "EnvironmentFile=-/etc/rustkube/rustkube.env",
+            "IOSchedulingClass=best-effort",
+            "IOSchedulingPriority=0",
+            "IOWeight=1000",
             "ExecStart=/usr/local/bin/rustkube server",
             "Restart=always",
             "KillMode=control-group",
