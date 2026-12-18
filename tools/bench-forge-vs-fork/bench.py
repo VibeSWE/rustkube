@@ -185,6 +185,8 @@ def run_build(
             monitor.join(timeout=2)
     wall_s = time.perf_counter() - t0
     if rc != 0:
+        tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+        print(f"--- tail of {log_path} ---\n{tail}", file=sys.stderr, flush=True)
         raise RuntimeError(f"build {label} failed (rc={rc}); see {log_path}")
 
     summary = json.loads((out / "result.json").read_text(encoding="utf-8"))
@@ -375,6 +377,11 @@ def main(argv: list[str] | None = None) -> int:
 
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
     rustc_v = subprocess.check_output(["rustc", "-V"], text=True).strip()
+
+    # Pre-fetch crate sources outside timing so FORGE_OFFLINE=1 never fails on a cold cache.
+    print("==> Pre-fetching Cargo dependencies (--locked)...", flush=True)
+    fetch_env = {k: v for k, v in os.environ.items() if k not in ("FORGE_OFFLINE", "CARGO_NET_OFFLINE")}
+    subprocess.run([shutil.which("cargo") or "cargo", "fetch", "--locked"], cwd=REPO_ROOT, env=fetch_env, check=True)
 
     with tempfile.TemporaryDirectory(prefix="rk-forge-vs-fork-") as tmp:
         work = Path(tmp)
