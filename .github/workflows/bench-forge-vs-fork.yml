@@ -55,7 +55,7 @@ env:
 
 jobs:
   benchmark:
-    name: Forge vs Fork (${{ env.UPSTREAM_VERSION }} vs ${{ env.FORK_VERSION }}, ${{ inputs.forge_policy || 'z' }})
+    name: Forge vs Fork (v0.2.3 vs v0.2.3-rk1, ${{ inputs.forge_policy || 'z' }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
