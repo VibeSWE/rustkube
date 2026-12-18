@@ -151,6 +151,39 @@ pub enum CreateSubcommand {
         /// Group subjects.
         groups: Vec<String>,
     },
+    /// Create a `ResourceQuota`.
+    Quota {
+        /// ResourceQuota name.
+        name: String,
+        /// Hard resource limits (`key=value`, repeatable/comma-separated).
+        hard: Vec<String>,
+        /// Resource quota scopes.
+        scopes: Vec<String>,
+    },
+    /// Create a cluster-scoped `PriorityClass`.
+    PriorityClass {
+        /// PriorityClass name.
+        name: String,
+        /// Priority value.
+        value: i32,
+        /// Mark the class as the global default.
+        global_default: bool,
+        /// Optional class description.
+        description: Option<String>,
+        /// Optional preemption policy (`PreemptLowerPriority` or `Never`).
+        preemption_policy: Option<String>,
+    },
+    /// Create a namespaced `PodDisruptionBudget`.
+    PodDisruptionBudget {
+        /// PodDisruptionBudget name.
+        name: String,
+        /// Optional label selector (`key=value` pairs or bare keys).
+        selector: Option<String>,
+        /// Minimum available pods or percentage string.
+        min_available: Option<String>,
+        /// Maximum unavailable pods or percentage string.
+        max_unavailable: Option<String>,
+    },
 }
 
 /// Arguments for the `create` command.
@@ -250,6 +283,22 @@ pub struct CreateArgs {
     pub load_restrictor: Option<String>,
     /// Edit the object before creating it (`--edit`).
     pub edit: bool,
+    /// ResourceQuota hard limits (`--hard key=value`, repeatable/comma-separated).
+    pub hard: Vec<String>,
+    /// ResourceQuota scopes (`--scopes scope1,scope2`).
+    pub scopes: Vec<String>,
+    /// PriorityClass value (`--value`).
+    pub value: i32,
+    /// PriorityClass global default flag (`--global-default`).
+    pub global_default: bool,
+    /// PriorityClass description (`--description`).
+    pub description: Option<String>,
+    /// PriorityClass preemption policy (`--preemption-policy`).
+    pub preemption_policy: Option<String>,
+    /// PodDisruptionBudget minimum available pods (`--min-available`).
+    pub min_available: Option<String>,
+    /// PodDisruptionBudget maximum unavailable pods (`--max-unavailable`).
+    pub max_unavailable: Option<String>,
 }
 
 /// Arguments for the `replace` command.
@@ -1211,6 +1260,159 @@ fn build_service_account_doc(name: &str, namespace: Option<&str>) -> Result<DynD
     Ok(root.to_doc()?)
 }
 
+fn parse_quota_hard(values: &[String]) -> Result<Vec<(String, Value)>, CmdError> {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    for item in flatten_csv(values) {
+        let Some((key, value)) = item.split_once('=') else {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("hard limit `{item}` must be in key=value form"),
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("hard limit `{item}` has an empty key"),
+            ));
+        }
+        let value = Value::s(value.trim());
+        if let Some((_, existing)) = pairs.iter_mut().find(|(name, _)| name == key) {
+            *existing = value;
+        } else {
+            pairs.push((key.to_owned(), value));
+        }
+    }
+    Ok(pairs)
+}
+
+fn build_quota_doc(
+    name: &str,
+    namespace: Option<&str>,
+    hard: &[String],
+    scopes: &[String],
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "resourcequota")?;
+    let hard = parse_quota_hard(hard)?;
+    let scopes = flatten_csv(scopes);
+    let mut pairs: Vec<(&str, Value)> = vec![
+        ("apiVersion", Value::s("v1")),
+        ("kind", Value::s("ResourceQuota")),
+        ("metadata", metadata_value(&name, namespace, None)),
+    ];
+    if !hard.is_empty() {
+        pairs.push(("hard", Value::obj_s(hard)));
+    }
+    if !scopes.is_empty() {
+        pairs.push(("scopes", string_array(&scopes)));
+    }
+    Ok(Value::obj(pairs).to_doc()?)
+}
+
+fn build_priority_class_doc(
+    name: &str,
+    value: i32,
+    global_default: bool,
+    description: Option<&str>,
+    preemption_policy: Option<&str>,
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "priorityclass")?;
+    let mut pairs: Vec<(&str, Value)> = vec![
+        ("apiVersion", Value::s("scheduling.k8s.io/v1")),
+        ("kind", Value::s("PriorityClass")),
+        ("metadata", metadata_value(&name, None, None)),
+    ];
+    if let Some(description) = description.map(str::trim).filter(|value| !value.is_empty()) {
+        pairs.push(("description", Value::s(description)));
+    }
+    if global_default {
+        pairs.push(("globalDefault", Value::b(true)));
+    }
+    if let Some(policy) = preemption_policy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        pairs.push(("preemptionPolicy", Value::s(policy)));
+    }
+    pairs.push(("value", Value::i(i64::from(value))));
+    Ok(Value::obj(pairs).to_doc()?)
+}
+
+fn parse_pdb_selector(raw: &str) -> Result<Value, CmdError> {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    for term in raw.split(',') {
+        let term = term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let (key, value) = match term.split_once('=') {
+            Some((key, value)) => (key.trim(), value.trim()),
+            None => (term, ""),
+        };
+        if key.is_empty() {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!("invalid selector term `{term}`; expected key=value or key"),
+            ));
+        }
+        let value = Value::s(value);
+        if let Some((_, existing)) = pairs.iter_mut().find(|(name, _)| name == key) {
+            *existing = value;
+        } else {
+            pairs.push((key.to_owned(), value));
+        }
+    }
+    Ok(Value::obj(vec![("matchLabels", Value::obj_s(pairs))]))
+}
+
+fn int_or_string_value(raw: &str) -> Value {
+    if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Ok(number) = raw.parse::<i64>() {
+            return Value::i(number);
+        }
+    }
+    Value::s(raw)
+}
+
+fn build_pdb_doc(
+    name: &str,
+    namespace: Option<&str>,
+    selector: Option<&str>,
+    min_available: Option<&str>,
+    max_unavailable: Option<&str>,
+) -> Result<DynDoc, CmdError> {
+    let name = require_nonempty(name, "poddisruptionbudget")?;
+    let mut spec_pairs: Vec<(String, Value)> = Vec::new();
+    if let Some(selector) = selector.map(str::trim).filter(|value| !value.is_empty()) {
+        spec_pairs.push(("selector".to_owned(), parse_pdb_selector(selector)?));
+    }
+    if let Some(min_available) = min_available
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        spec_pairs.push((
+            "minAvailable".to_owned(),
+            int_or_string_value(min_available),
+        ));
+    }
+    if let Some(max_unavailable) = max_unavailable
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        spec_pairs.push((
+            "maxUnavailable".to_owned(),
+            int_or_string_value(max_unavailable),
+        ));
+    }
+    let root = Value::obj(vec![
+        ("apiVersion", Value::s("policy/v1")),
+        ("kind", Value::s("PodDisruptionBudget")),
+        ("metadata", metadata_value(&name, namespace, None)),
+        ("spec", Value::obj_s(spec_pairs)),
+    ]);
+    Ok(root.to_doc()?)
+}
+
 fn build_job_doc(
     name: &str,
     namespace: Option<&str>,
@@ -2140,6 +2342,66 @@ async fn run_subcommand(
             let resource = ctx.resolve_resource("clusterrole").await?;
             create_doc(ctx, client, &resource, None, name.trim(), &doc, args, out).await
         }
+        CreateSubcommand::Quota { name, hard, scopes } => {
+            let namespace = namespaced_doc_namespace.clone();
+            let doc = build_quota_doc(name, namespace.as_deref(), hard, scopes)?;
+            let resource = ctx.resolve_resource("resourcequota").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
+        CreateSubcommand::PriorityClass {
+            name,
+            value,
+            global_default,
+            description,
+            preemption_policy,
+        } => {
+            let doc = build_priority_class_doc(
+                name,
+                *value,
+                *global_default,
+                description.as_deref(),
+                preemption_policy.as_deref(),
+            )?;
+            let resource = ctx.resolve_resource("priorityclass").await?;
+            create_doc(ctx, client, &resource, None, name.trim(), &doc, args, out).await
+        }
+        CreateSubcommand::PodDisruptionBudget {
+            name,
+            selector,
+            min_available,
+            max_unavailable,
+        } => {
+            let namespace = namespaced_doc_namespace.clone();
+            let doc = build_pdb_doc(
+                name,
+                namespace.as_deref(),
+                selector.as_deref(),
+                min_available.as_deref(),
+                max_unavailable.as_deref(),
+            )?;
+            let resource = ctx.resolve_resource("poddisruptionbudget").await?;
+            create_doc(
+                ctx,
+                client,
+                &resource,
+                namespace.as_deref(),
+                name.trim(),
+                &doc,
+                args,
+                out,
+            )
+            .await
+        }
         CreateSubcommand::RoleBinding {
             name,
             role,
@@ -2320,6 +2582,26 @@ fn build_subcommand_from_args(
             users: args.users.clone(),
             groups: args.groups.clone(),
         },
+        "quota" | "quotas" | "resourcequota" | "resourcequotas" => CreateSubcommand::Quota {
+            name: name.to_owned(),
+            hard: args.hard.clone(),
+            scopes: args.scopes.clone(),
+        },
+        "priorityclass" | "priorityclasses" | "pc" => CreateSubcommand::PriorityClass {
+            name: name.to_owned(),
+            value: args.value,
+            global_default: args.global_default,
+            description: args.description.clone(),
+            preemption_policy: args.preemption_policy.clone(),
+        },
+        "poddisruptionbudget" | "poddisruptionbudgets" | "pdb" => {
+            CreateSubcommand::PodDisruptionBudget {
+                name: name.to_owned(),
+                selector: args.selector.clone(),
+                min_available: args.min_available.clone(),
+                max_unavailable: args.max_unavailable.clone(),
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(subcommand))
@@ -2478,7 +2760,7 @@ pub async fn run_create(
         return Box::pin(run_raw_create(client, raw, args, out)).await;
     }
     if let Some(subcommand) = &args.subcommand {
-        return run_subcommand(ctx, client, subcommand, args, out).await;
+        return Box::pin(run_subcommand(ctx, client, subcommand, args, out)).await;
     }
     if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
         let docs = collect_all_source_docs(
@@ -2518,7 +2800,7 @@ pub async fn run_create(
         .ok_or_else(|| {
             err_cold(
                 CmdErrorKind::Usage,
-                "create requires -f/--filename or a generator resource (namespace, configmap, secret, deployment, service, job, cronjob, serviceaccount, ingress, role, clusterrole, rolebinding, clusterrolebinding)",
+                "create requires -f/--filename or a generator resource (namespace, configmap, secret, deployment, service, job, cronjob, serviceaccount, ingress, role, clusterrole, rolebinding, clusterrolebinding, resourcequota, priorityclass, poddisruptionbudget)",
             )
         })?;
     let name = args
@@ -2529,7 +2811,7 @@ pub async fn run_create(
         .ok_or_else(|| err_cold(CmdErrorKind::Usage, "generator requires a name"))?;
     let lowered = generator.to_ascii_lowercase();
     if let Some(subcommand) = build_subcommand_from_args(&lowered, name, args)? {
-        return run_subcommand(ctx, client, &subcommand, args, out).await;
+        return Box::pin(run_subcommand(ctx, client, &subcommand, args, out)).await;
     }
     match lowered.as_str() {
         "namespace" | "namespaces" | "ns" => {

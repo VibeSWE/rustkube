@@ -135,6 +135,11 @@ pub async fn run_delete(
     args: &DeleteArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    if args.all && args.selector.is_some() {
+        return Err(CmdError::usage(
+            "cannot set --all and other filters at the same time",
+        ));
+    }
     let client = ctx.require_client()?;
     if let Some(raw) = args.raw.as_deref() {
         if !raw.starts_with('/') {

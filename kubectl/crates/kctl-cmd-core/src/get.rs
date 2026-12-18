@@ -19,7 +19,7 @@ use crate::manifest::{
 use crate::output::{OutputFormat, OutputOptions, render_output_list};
 
 /// Arguments for the `get` command.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct GetArgs {
     /// Resource type tokens (may be comma-separated and may use `resource/name` syntax).
     pub resources: Vec<String>,
@@ -62,6 +62,37 @@ pub struct GetArgs {
     /// Preserve server-returned `metadata.managedFields` when rendering objects
     /// (`--show-managed-fields`).
     pub show_managed_fields: bool,
+    /// Request server-side `Table` output for human-readable formats (`--server-print`).
+    /// When `false`, regular JSON is fetched and tables are rendered client-side.
+    pub server_print: bool,
+}
+
+impl Default for GetArgs {
+    fn default() -> Self {
+        Self {
+            resources: Vec::new(),
+            names: Vec::new(),
+            filename: None,
+            extra_filenames: Vec::new(),
+            filename_recursive: false,
+            kustomize: None,
+            load_restrictor: None,
+            namespace: None,
+            all_namespaces: false,
+            selector: None,
+            field_selector: None,
+            chunk_size: None,
+            sort_by: None,
+            subresource: None,
+            watch: false,
+            watch_only: false,
+            output: OutputOptions::default(),
+            raw: None,
+            ignore_not_found: false,
+            show_managed_fields: false,
+            server_print: true,
+        }
+    }
 }
 
 struct ResourceRequest {
@@ -533,7 +564,7 @@ pub async fn run_get(
         let mut docs: Vec<DynDoc> = Vec::new();
         let mut table: Option<Table> = None;
         if request.names.is_empty() {
-            if request_output.is_table() && request_output.sort_by.is_none() {
+            if request_output.is_table() && request_output.sort_by.is_none() && args.server_print {
                 let rendered = try_render_table_fast(
                     client,
                     &gvr,
@@ -614,7 +645,7 @@ pub async fn run_get(
                         &mut sink,
                     )?;
                 }
-            } else if request_output.is_table() {
+            } else if request_output.is_table() && args.server_print {
                 fetch_table_list(
                     client,
                     &gvr,
@@ -644,6 +675,7 @@ pub async fn run_get(
                     label_selector: args.selector.clone(),
                     field_selector: args.field_selector.clone(),
                     chunk_size: normalized_chunk_size(args.chunk_size),
+                    accept: Some(MIME_JSON.to_owned()),
                     ..ListOptions::default()
                 };
                 docs = client
@@ -655,18 +687,25 @@ pub async fn run_get(
                     &resource.kind,
                     &request_output.format,
                 )?;
-                render_output_list(
-                    &docs,
-                    table.as_ref(),
-                    &name_resource,
-                    show_namespace,
-                    true,
-                    &request_output,
-                    &mut sink,
-                )?;
+                if request_output.is_table() && docs.is_empty() {
+                    if !args.ignore_not_found {
+                        emit_no_resources_found(namespace.as_deref());
+                    }
+                } else {
+                    render_output_list(
+                        &docs,
+                        table.as_ref(),
+                        &name_resource,
+                        show_namespace,
+                        true,
+                        &request_output,
+                        &mut sink,
+                    )?;
+                }
             }
         } else {
-            let table_request = request_output.is_table() && args.subresource.is_none();
+            let table_request =
+                request_output.is_table() && args.subresource.is_none() && args.server_print;
             for name in &request.names {
                 let opts = GetOptions {
                     subresource: args.subresource.clone(),
@@ -752,6 +791,7 @@ struct SourceGroup {
     targets: Vec<SourceTarget>,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_get_from_sources(
     ctx: &CommandContext,
     client: &KubeClient,
@@ -809,7 +849,8 @@ async fn run_get_from_sources(
         } else {
             OutputSink::Direct(out)
         };
-        let table_request = request_output.is_table() && args.subresource.is_none();
+        let table_request =
+            request_output.is_table() && args.subresource.is_none() && args.server_print;
         let mut docs: Vec<DynDoc> = Vec::new();
         let mut table: Option<Table> = None;
         for target in &group.targets {

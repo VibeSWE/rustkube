@@ -1021,7 +1021,7 @@ fn print_workload(
     }
     dline(out, 0, "Selector", &selector)?;
     if kind == "Deployment" {
-        print_deployment_replicasets(&extras.replicasets, out)?;
+        print_deployment_replicasets(doc, &extras.replicasets, out)?;
     }
     let template = if kind == "CronJob" {
         path_node(doc, &["spec", "jobTemplate", "spec", "template"])
@@ -1070,27 +1070,117 @@ fn pods_status_summary(pods: &[DynDoc]) -> String {
     format!("{running} Running / {waiting} Waiting / {succeeded} Succeeded / {failed} Failed")
 }
 
+fn replicaset_belongs_to_deployment(rs: &DynDoc, deployment: &DynDoc) -> bool {
+    let dep_name = doc_name(deployment).unwrap_or("");
+    let dep_uid = doc_uid(deployment).unwrap_or("");
+    let mut saw_deployment_owner = false;
+    if let Some(owners) = path_node(rs, &["metadata", "ownerReferences"]) {
+        for owner in array_nodes(rs, owners) {
+            let owner_uid = field_str(rs, owner, "uid").unwrap_or("");
+            let owner_name = field_str(rs, owner, "name").unwrap_or("");
+            let owner_kind = field_str(rs, owner, "kind").unwrap_or("");
+            if !dep_uid.is_empty() && owner_uid == dep_uid {
+                return true;
+            }
+            if owner_kind == "Deployment" || owner_kind.is_empty() {
+                saw_deployment_owner = true;
+                if !dep_name.is_empty() && owner_name == dep_name {
+                    return true;
+                }
+            }
+        }
+    }
+    if saw_deployment_owner {
+        return false;
+    }
+    let Some(match_labels) = path_node(deployment, &["spec", "selector", "matchLabels"])
+        .or_else(|| path_node(deployment, &["spec", "selector"]))
+    else {
+        return false;
+    };
+    let selector_pairs = map_pairs(deployment, match_labels);
+    if selector_pairs.is_empty() {
+        return false;
+    }
+    let Some(rs_labels) = path_node(rs, &["metadata", "labels"]) else {
+        return false;
+    };
+    let rs_pairs = map_pairs(rs, rs_labels);
+    selector_pairs
+        .iter()
+        .all(|(key, value)| rs_pairs.iter().any(|(k, v)| k == key && v == value))
+}
+
+fn replicaset_revision(rs: &DynDoc) -> u64 {
+    path_str(
+        rs,
+        &[
+            "metadata",
+            "annotations",
+            "deployment.kubernetes.io/revision",
+        ],
+    )
+    .and_then(|raw| raw.trim().parse::<u64>().ok())
+    .unwrap_or(0)
+}
+
+fn replicaset_summary(rs: &DynDoc) -> String {
+    let name = doc_name(rs).unwrap_or("");
+    let desired = path_node(rs, &["spec", "replicas"])
+        .and_then(|node| rs.as_i64(node))
+        .unwrap_or(1);
+    let ready = path_node(rs, &["status", "readyReplicas"])
+        .and_then(|node| rs.as_i64(node))
+        .unwrap_or(0);
+    format!("{name} ({ready}/{desired} replicas created)")
+}
+
 fn print_deployment_replicasets(
+    deployment: &DynDoc,
     replicasets: &[DynDoc],
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    if replicasets.is_empty() {
-        return Ok(());
-    }
-    let mut rows = Vec::with_capacity(replicasets.len());
-    for rs in replicasets {
-        let name = doc_name(rs).unwrap_or("").to_owned();
-        let desired = path_node(rs, &["spec", "replicas"])
-            .and_then(|node| rs.as_i64(node))
-            .unwrap_or(1);
-        let current = path_node(rs, &["status", "replicas"])
-            .and_then(|node| rs.as_i64(node))
-            .unwrap_or(0);
-        rows.push(vec![name, desired.to_string(), current.to_string()]);
-    }
-    rows.sort();
-    section(out, 0, "ReplicaSets:")?;
-    write_table(out, &["Name", "Desired", "Current"], &rows, 2)
+    let mut matching: Vec<&DynDoc> = replicasets
+        .iter()
+        .filter(|rs| replicaset_belongs_to_deployment(rs, deployment))
+        .collect();
+    matching.sort_by_key(|rs| {
+        (
+            replicaset_revision(rs),
+            path_str(rs, &["metadata", "creationTimestamp"])
+                .unwrap_or("")
+                .to_owned(),
+            doc_name(rs).unwrap_or("").to_owned(),
+        )
+    });
+    let Some(newest) = matching.pop() else {
+        write_line(out, "OldReplicaSets:  <none>")?;
+        return write_line(out, "NewReplicaSet:   <none>");
+    };
+    let mut old: Vec<String> = matching
+        .into_iter()
+        .filter(|rs| {
+            let desired = path_node(rs, &["spec", "replicas"])
+                .and_then(|node| rs.as_i64(node))
+                .unwrap_or(0);
+            let current = path_node(rs, &["status", "replicas"])
+                .and_then(|node| rs.as_i64(node))
+                .unwrap_or(0);
+            desired > 0 || current > 0
+        })
+        .map(replicaset_summary)
+        .collect();
+    old.sort();
+    let old_text = if old.is_empty() {
+        "<none>".to_owned()
+    } else {
+        old.join(", ")
+    };
+    write_line(out, &format!("OldReplicaSets:  {old_text}"))?;
+    write_line(
+        out,
+        &format!("NewReplicaSet:   {}", replicaset_summary(newest)),
+    )
 }
 
 fn endpoints_summary(doc: &DynDoc) -> String {

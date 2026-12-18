@@ -946,7 +946,7 @@ fn split_positionals<'a>(positionals: &'a [&'a str]) -> (Vec<String>, Vec<String
     (resources, names)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = GetArgs {
         namespace: globals.namespace.clone(),
@@ -978,6 +978,10 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         }
         if let Some(inline) = match_long(arg, "--watch-only") {
             args.watch_only = take_bool(&mut idx, inline, "--watch-only")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--server-print") {
+            args.server_print = take_bool(&mut idx, inline, "--server-print")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
@@ -1680,6 +1684,47 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             apply_template_flag(&mut args.output, value);
             continue;
         }
+        if let Some(inline) = match_long(arg, "--hard") {
+            let value = take_value(rest, &mut idx, inline, "--hard")?;
+            args.hard.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--scopes") {
+            let value = take_value(rest, &mut idx, inline, "--scopes")?;
+            args.scopes.push(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--value") {
+            let value = take_value(rest, &mut idx, inline, "--value")?;
+            let parsed = parse_i64_flag(value, "--value")?;
+            args.value = i32::try_from(parsed)
+                .map_err(|_error| err_cold(2, format!("invalid --value `{value}`")))?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--global-default") {
+            args.global_default = take_bool(&mut idx, inline, "--global-default")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--description") {
+            let value = take_value(rest, &mut idx, inline, "--description")?;
+            args.description = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--preemption-policy") {
+            let value = take_value(rest, &mut idx, inline, "--preemption-policy")?;
+            args.preemption_policy = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--min-available") {
+            let value = take_value(rest, &mut idx, inline, "--min-available")?;
+            args.min_available = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--max-unavailable") {
+            let value = take_value(rest, &mut idx, inline, "--max-unavailable")?;
+            args.max_unavailable = Some(value.to_owned());
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `create`")));
         }
@@ -1706,6 +1751,9 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
                 "clusterrole" | "clusterroles" => "clusterrole",
                 "rolebinding" | "rolebindings" => "rolebinding",
                 "clusterrolebinding" | "clusterrolebindings" => "clusterrolebinding",
+                "quota" | "resourcequota" | "resourcequotas" => "quota",
+                "pc" | "priorityclass" | "priorityclasses" => "priorityclass",
+                "pdb" | "poddisruptionbudget" | "poddisruptionbudgets" => "poddisruptionbudget",
                 _ => lowered.as_str(),
             };
             args.generator = Some(canonical.to_owned());
@@ -2047,6 +2095,11 @@ fn parse_config(
         }
         if let Some(inline) = match_long(arg, "--embed-certs") {
             embed_certs = take_bool(&mut idx, inline, "--embed-certs")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--template") {
+            let value = take_value(rest, &mut idx, inline, "--template")?;
+            apply_template_flag(&mut output, value);
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
@@ -2643,6 +2696,16 @@ fn parse_rollout(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             args.dry_run = take_dry_run(rest, &mut idx, inline)?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--template") {
+            let value = take_value(rest, &mut idx, inline, "--template")?;
+            apply_template_flag(&mut args.output, value);
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `rollout`")));
         }
@@ -3107,6 +3170,11 @@ fn parse_expose(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--overrides") {
+            let value = take_value(rest, &mut idx, inline, "--overrides")?;
+            args.overrides = Some(value.to_owned());
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `expose`")));
         }
@@ -3189,6 +3257,10 @@ fn parse_run(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         if let Some(inline) = match_long(arg, "--template") {
             let value = take_value(rest, &mut idx, inline, "--template")?;
             apply_template_flag(&mut args.output, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--expose") {
+            args.expose = take_bool(&mut idx, inline, "--expose")?;
             continue;
         }
         if arg.starts_with('-') {

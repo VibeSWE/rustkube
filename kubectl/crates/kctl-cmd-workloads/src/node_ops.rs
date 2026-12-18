@@ -11,8 +11,8 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, doc_name, doc_namespace, field, field_str, get_json, j_doc,
-    patch_object, patch_object_with_options, path_bool, path_str, render_doc_output, usage_error,
-    write_line,
+    node_j, now_rfc3339, patch_object, patch_object_with_options, path_bool, path_node, path_str,
+    render_doc_output, usage_error, write_line,
 };
 
 /// Arguments for `cordon`.
@@ -137,6 +137,89 @@ pub async fn run_cordon(
     }
 }
 
+fn drain_node_conditions_enabled() -> bool {
+    std::env::var("KUBECTL_DRAIN_NODE_CONDITIONS").is_ok_and(|value| value == "true")
+}
+
+fn set_j_field(pairs: &mut Vec<(String, J)>, key: &str, value: J) {
+    if let Some(slot) = pairs.iter_mut().find(|(existing, _)| existing == key) {
+        slot.1 = value;
+    } else {
+        pairs.push((key.to_owned(), value));
+    }
+}
+
+async fn upsert_node_conditions(
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    node: &str,
+    updates: &[(&str, &str, &str)],
+    dry_run: DryRunMode,
+) -> Result<(), CmdError> {
+    if dry_run == DryRunMode::Client {
+        return Ok(());
+    }
+    let live = get_json(client, &resource.gvr(), None, node).await?;
+    let timestamp = now_rfc3339();
+    let existing = path_node(&live, &["status", "conditions"])
+        .map(|id| array_nodes(&live, id))
+        .unwrap_or_default();
+    let mut handled = vec![false; updates.len()];
+    let mut conditions: Vec<J> = Vec::with_capacity(existing.len() + updates.len());
+    for condition in existing {
+        let condition_type = field_str(&live, condition, "type").unwrap_or("").to_owned();
+        if let Some((index, &(cond_type, status, reason))) = updates
+            .iter()
+            .enumerate()
+            .find(|(_, (cond_type, _, _))| *cond_type == condition_type)
+        {
+            if let Some(slot) = handled.get_mut(index) {
+                *slot = true;
+            }
+            let J::Object(mut pairs) = node_j(&live, condition) else {
+                continue;
+            };
+            set_j_field(&mut pairs, "type", J::s(cond_type));
+            set_j_field(&mut pairs, "status", J::s(status));
+            set_j_field(&mut pairs, "reason", J::s(reason));
+            set_j_field(&mut pairs, "lastHeartbeatTime", J::s(timestamp.as_str()));
+            set_j_field(&mut pairs, "lastTransitionTime", J::s(timestamp.as_str()));
+            conditions.push(J::Object(pairs));
+        } else {
+            conditions.push(node_j(&live, condition));
+        }
+    }
+    for (index, &(cond_type, status, reason)) in updates.iter().enumerate() {
+        if handled.get(index).copied().unwrap_or(true) {
+            continue;
+        }
+        conditions.push(J::obj(vec![
+            ("type", J::s(cond_type)),
+            ("status", J::s(status)),
+            ("reason", J::s(reason)),
+            ("lastHeartbeatTime", J::s(timestamp.as_str())),
+            ("lastTransitionTime", J::s(timestamp.as_str())),
+        ]));
+    }
+    let patch = j_doc(&J::obj(vec![(
+        "status",
+        J::obj(vec![("conditions", J::arr(conditions))]),
+    )]))?;
+    patch_object_with_options(
+        client,
+        &resource.gvr(),
+        None,
+        node,
+        &patch,
+        PatchType::Merge,
+        dry_run.api_value(),
+        Some("status"),
+        Some("kubectl-drain"),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Executes `uncordon` by patching `spec.unschedulable=false`.
 ///
 /// # Errors
@@ -147,6 +230,21 @@ pub async fn run_uncordon(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let changed = patch_unschedulable(ctx, &args.node, false, args.dry_run).await?;
+    if drain_node_conditions_enabled() {
+        let client = ctx.require_client()?;
+        let resource = ctx.resolve_resource("node").await?;
+        upsert_node_conditions(
+            client,
+            &resource,
+            &args.node,
+            &[
+                ("DrainInProgress", "False", "KubectlUncordoned"),
+                ("Drained", "False", "KubectlUncordoned"),
+            ],
+            args.dry_run,
+        )
+        .await?;
+    }
     if changed {
         write_line(
             out,
@@ -408,6 +506,21 @@ pub async fn run_drain(
             args.dry_run.status_suffix()
         ),
     )?;
+    let update_conditions = drain_node_conditions_enabled();
+    let node_resource = if update_conditions {
+        let resource = ctx.resolve_resource("node").await?;
+        upsert_node_conditions(
+            client,
+            &resource,
+            &args.node,
+            &[("DrainInProgress", "True", "KubectlDrainInProgress")],
+            args.dry_run,
+        )
+        .await?;
+        Some(resource)
+    } else {
+        None
+    };
     let pods_resource = ctx.resolve_resource("pods").await?;
     let options = ListOptions {
         field_selector: Some(format!("spec.nodeName={}", args.node)),
@@ -489,6 +602,19 @@ pub async fn run_drain(
             evict_pod(client, &namespace, &name, args.grace_period, args.dry_run).await?;
             write_line(out, &format!("pod/{name} evicted"))?;
         }
+    }
+    if let Some(resource) = node_resource {
+        upsert_node_conditions(
+            client,
+            &resource,
+            &args.node,
+            &[
+                ("DrainInProgress", "False", "KubectlDrainCompleted"),
+                ("Drained", "True", "KubectlDrainCompleted"),
+            ],
+            args.dry_run,
+        )
+        .await?;
     }
     Ok(())
 }

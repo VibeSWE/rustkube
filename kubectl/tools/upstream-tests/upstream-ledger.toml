@@ -50,7 +50,7 @@ suite = "apps"
 
 [[tests]]
 id = "upstream-cmd/apps/run_stateful_set_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "apps"
 
@@ -158,7 +158,7 @@ suite = "core"
 
 [[tests]]
 id = "upstream-cmd/core/run_service_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "core"
 
@@ -422,7 +422,7 @@ suite = "get"
 
 [[tests]]
 id = "upstream-cmd/get/run_kubectl_sort_by_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "get"
 

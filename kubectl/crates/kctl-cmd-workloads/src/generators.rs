@@ -9,6 +9,10 @@ use kctl_cmd_core::manifest::{
     DryRunMode, collect_all_source_docs, doc_api_version, doc_kind, namespace_for,
     qualified_singular_name, require_doc_name, resolve_doc_resource_async, split_api_version,
 };
+use kctl_dyndoc::{ParseLimits, parse_json};
+use kctl_patch::{
+    SmpSchemaLookup, apply_json_patch, apply_merge_patch, apply_strategic_merge_patch,
+};
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
@@ -118,6 +122,8 @@ pub struct ExposeArgs {
     pub extra_filenames: Vec<PathBuf>,
     /// Recurse into directories supplied via filenames.
     pub filename_recursive: bool,
+    /// Optional JSON merge patch applied to the generated Service (`--overrides`).
+    pub overrides: Option<String>,
 }
 
 /// Arguments for `run`.
@@ -145,6 +151,8 @@ pub struct RunArgs {
     pub save_config: bool,
     /// Optional output format for the created Pod.
     pub output: Option<String>,
+    /// Also create a Service exposing the pod (`--expose`).
+    pub expose: bool,
 }
 
 fn pod_spec_path(kind: &str) -> Option<Vec<&'static str>> {
@@ -462,7 +470,7 @@ async fn run_set_selector_manifest(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_set_one(
     ctx: &CommandContext,
     client: &kctl_client::KubeClient,
@@ -769,6 +777,7 @@ async fn run_set_one(
             j_doc(&J::obj(vec![("subjects", J::arr(merged))]))?
         }
     };
+    let render_resource = qualified_singular_name(resource);
     if args.dry_run != DryRunMode::Client {
         if matches!(action, SetAction::Selector { .. }) && !args.local {
             check_set_resource_version(
@@ -780,7 +789,7 @@ async fn run_set_one(
             )
             .await?;
         }
-        patch_object_with_options(
+        let response = patch_object_with_options(
             client,
             &gvr,
             namespace,
@@ -792,6 +801,23 @@ async fn run_set_one(
             Some("kubectl-set"),
         )
         .await?;
+        if args.output.is_some() {
+            let updated = if response.body().is_empty() {
+                let live = get_json(client, &gvr, namespace, &args.name).await?;
+                apply_patch_locally(&live, &patch, patch_type)?
+            } else {
+                response.json_doc()?
+            };
+            if render_doc_output(&render_resource, &updated, args.output.as_deref(), out)? {
+                return Ok(());
+            }
+        }
+    } else if args.output.is_some() {
+        let live = get_json(client, &gvr, namespace, &args.name).await?;
+        let updated = apply_patch_locally(&live, &patch, patch_type)?;
+        if render_doc_output(&render_resource, &updated, args.output.as_deref(), out)? {
+            return Ok(());
+        }
     }
     write_line(
         out,
@@ -802,6 +828,22 @@ async fn run_set_one(
             args.dry_run.status_suffix()
         ),
     )
+}
+
+fn apply_patch_locally(
+    target: &kctl_dyndoc::DynDoc,
+    patch: &kctl_dyndoc::DynDoc,
+    patch_type: PatchType,
+) -> Result<kctl_dyndoc::DynDoc, CmdError> {
+    match patch_type {
+        PatchType::Json => Ok(apply_json_patch(target, patch)?),
+        PatchType::StrategicMerge => Ok(apply_strategic_merge_patch(
+            target,
+            patch,
+            &SmpSchemaLookup::new(),
+        )?),
+        PatchType::Merge | PatchType::Apply => Ok(apply_merge_patch(target, patch)?),
+    }
 }
 
 fn selector_from_target(doc: &kctl_dyndoc::DynDoc, kind: &str) -> Option<J> {
@@ -972,6 +1014,17 @@ pub async fn run_expose(
             ),
         ]);
         let service_doc = j_doc(&service)?;
+        let service_doc = if let Some(raw) = args
+            .overrides
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let patch = parse_json(raw.as_bytes(), ParseLimits::default())?;
+            apply_merge_patch(&service_doc, &patch)?
+        } else {
+            service_doc
+        };
         let service_doc = if args.save_config {
             stamp_last_applied(&service_doc, false)?
         } else {
@@ -1162,6 +1215,14 @@ pub async fn run_run(
             "invalid restart policy `{restart}`; expected Always, Never, or OnFailure"
         )));
     }
+    let expose_port = if args.expose {
+        match args.port {
+            Some(port) => Some(port),
+            None => return Err(usage_error("cannot expose a pod without --port")),
+        }
+    } else {
+        None
+    };
     let mut env_items = Vec::new();
     for raw in &args.env {
         let item = raw.trim();
@@ -1207,10 +1268,11 @@ pub async fn run_run(
     }
     let namespace = ctx.effective_namespace(args.namespace.as_deref());
     let label_pairs = run_label_pairs(args)?;
+    let labels = J::obj_s(label_pairs);
     let metadata = vec![
         ("name".to_owned(), J::s(args.name.trim())),
         ("namespace".to_owned(), J::s(namespace.as_str())),
-        ("labels".to_owned(), J::obj_s(label_pairs)),
+        ("labels".to_owned(), labels.clone()),
     ];
     let pod = J::obj(vec![
         ("apiVersion", J::s("v1")),
@@ -1233,6 +1295,7 @@ pub async fn run_run(
     let body = doc_json_bytes(&pod_doc)?;
     let pods = ctx.resolve_resource("pod").await?;
     let render_resource = qualified_singular_name(&pods);
+    let mut rendered_output = false;
     if args.dry_run != DryRunMode::Client {
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
@@ -1250,20 +1313,88 @@ pub async fn run_run(
                 response.json_doc()?
             };
             if render_doc_output(&render_resource, &returned, args.output.as_deref(), out)? {
-                return Ok(());
+                rendered_output = true;
             }
         }
     } else if args.output.is_some()
         && render_doc_output(&render_resource, &pod_doc, args.output.as_deref(), out)?
     {
-        return Ok(());
+        rendered_output = true;
     }
-    write_line(
-        out,
-        &format!(
-            "pod/{} created{}",
-            args.name.trim(),
-            args.dry_run.status_suffix()
-        ),
-    )
+    if !rendered_output {
+        write_line(
+            out,
+            &format!(
+                "pod/{} created{}",
+                args.name.trim(),
+                args.dry_run.status_suffix()
+            ),
+        )?;
+    }
+    if let Some(port) = expose_port {
+        let service_name = args.name.trim();
+        let service_doc = j_doc(&J::obj(vec![
+            ("apiVersion", J::s("v1")),
+            ("kind", J::s("Service")),
+            (
+                "metadata",
+                J::obj(vec![
+                    ("name", J::s(service_name)),
+                    ("namespace", J::s(namespace.as_str())),
+                ]),
+            ),
+            (
+                "spec",
+                J::obj(vec![
+                    ("selector", labels),
+                    (
+                        "ports",
+                        J::arr(vec![J::obj(vec![
+                            ("port", J::Int(port)),
+                            ("protocol", J::s("TCP")),
+                            ("targetPort", J::Int(port)),
+                        ])]),
+                    ),
+                ]),
+            ),
+        ]))?;
+        if args.dry_run == DryRunMode::Client {
+            if !rendered_output {
+                write_line(
+                    out,
+                    &format!(
+                        "service/{service_name} created{}",
+                        args.dry_run.status_suffix()
+                    ),
+                )?;
+            }
+        } else {
+            let service_resource = ctx.resolve_resource("service").await?;
+            let service_body = doc_json_bytes(&service_doc)?;
+            let service_options = CreateOptions {
+                dry_run: args.dry_run.api_value().map(str::to_owned),
+                field_manager: Some("kubectl-run".to_owned()),
+                accept: Some(MIME_JSON.to_owned()),
+                ..CreateOptions::default()
+            };
+            client
+                .create(
+                    &service_resource.gvr(),
+                    Some(namespace.as_str()),
+                    &service_body,
+                    &service_options,
+                )
+                .await?;
+            if !rendered_output {
+                write_line(
+                    out,
+                    &format!(
+                        "service/{service_name} created{}",
+                        args.dry_run.status_suffix()
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

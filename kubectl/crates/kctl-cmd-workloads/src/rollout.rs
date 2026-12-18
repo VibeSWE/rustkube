@@ -12,8 +12,8 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, doc_yaml, field, field_bool, field_i64, field_str, get_json, j_doc, map_pairs, node_j,
-    now_rfc3339, object_namespace, patch_object_with_options, path_node, path_str, singular,
-    usage_error, write_line, write_text,
+    now_rfc3339, object_namespace, patch_object_with_options, path_node, path_str,
+    render_doc_output, singular, usage_error, write_line, write_text,
 };
 
 /// Revision annotation set on Deployment ReplicaSets.
@@ -58,6 +58,8 @@ pub struct RolloutArgs {
     pub revision: Option<u64>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Optional output format for the resulting or live workload document.
+    pub output: Option<String>,
 }
 
 /// Executes a `rollout` subcommand.
@@ -110,6 +112,7 @@ pub async fn run_rollout(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_rollout_one(
     ctx: &CommandContext,
     client: &kctl_client::KubeClient,
@@ -146,19 +149,19 @@ async fn run_rollout_one(
                     )]),
                 )]),
             )]))?;
-            if args.dry_run != DryRunMode::Client {
-                patch_object_with_options(
-                    client,
-                    &gvr,
-                    namespace,
-                    name,
-                    &patch,
-                    PatchType::Merge,
-                    args.dry_run.api_value(),
-                    None,
-                    Some("kubectl-rollout"),
-                )
-                .await?;
+            if apply_rollout_patch(
+                client,
+                resource,
+                namespace,
+                name,
+                &patch,
+                args.dry_run,
+                args.output.as_deref(),
+                out,
+            )
+            .await?
+            {
+                return Ok(());
             }
             write_line(
                 out,
@@ -176,19 +179,19 @@ async fn run_rollout_one(
                 "spec",
                 J::obj(vec![("paused", J::b(paused))]),
             )]))?;
-            if args.dry_run != DryRunMode::Client {
-                patch_object_with_options(
-                    client,
-                    &gvr,
-                    namespace,
-                    name,
-                    &patch,
-                    PatchType::Merge,
-                    args.dry_run.api_value(),
-                    None,
-                    Some("kubectl-rollout"),
-                )
-                .await?;
+            if apply_rollout_patch(
+                client,
+                resource,
+                namespace,
+                name,
+                &patch,
+                args.dry_run,
+                args.output.as_deref(),
+                out,
+            )
+            .await?
+            {
+                return Ok(());
             }
             let verb = if paused { "paused" } else { "resumed" };
             write_line(
@@ -202,10 +205,34 @@ async fn run_rollout_one(
             )
         }
         RolloutAction::Status => {
+            if resource.kind == "Deployment" {
+                if let Some(revision) = args.revision.filter(|&rev| rev > 0) {
+                    let live = get_json(client, &gvr, namespace, name).await?;
+                    let current_rev = annotation(&live, DEPLOYMENT_REVISION_ANNOTATION)
+                        .and_then(|raw| raw.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if current_rev != revision {
+                        return Err(usage_error(format!(
+                            "desired revision ({revision}) is different from the running revision ({current_rev})"
+                        )));
+                    }
+                }
+            }
             let timeout = args.timeout.unwrap_or_else(|| Duration::from_secs(60));
             wait_for_rollout(client, resource, namespace, name, timeout, out).await
         }
         RolloutAction::History => {
+            if args.output.is_some() {
+                let live = get_json(client, &gvr, namespace, name).await?;
+                if render_doc_output(
+                    &qualified_resource_name(resource),
+                    &live,
+                    args.output.as_deref(),
+                    out,
+                )? {
+                    return Ok(());
+                }
+            }
             if let Some(revision) = args.revision {
                 return print_revision_detail(
                     ctx, client, resource, namespace, name, revision, out,
@@ -221,9 +248,30 @@ async fn run_rollout_one(
         }
         RolloutAction::Undo => {
             if let Some(updated) = undo_rollout(ctx, client, resource, namespace, args).await? {
+                if args.output.is_some()
+                    && render_doc_output(
+                        &qualified_resource_name(resource),
+                        &updated,
+                        args.output.as_deref(),
+                        out,
+                    )?
+                {
+                    return Ok(());
+                }
                 let yaml = doc_yaml(&updated)?;
                 write_text(out, &yaml)
             } else {
+                if args.output.is_some() {
+                    let live = get_json(client, &gvr, namespace, name).await?;
+                    if render_doc_output(
+                        &qualified_resource_name(resource),
+                        &live,
+                        args.output.as_deref(),
+                        out,
+                    )? {
+                        return Ok(());
+                    }
+                }
                 write_line(
                     out,
                     &format!(
@@ -236,6 +284,52 @@ async fn run_rollout_one(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_rollout_patch(
+    client: &kctl_client::KubeClient,
+    resource: &kctl_discovery::ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    patch: &DynDoc,
+    dry_run: DryRunMode,
+    output: Option<&str>,
+    out: &mut impl std::io::Write,
+) -> Result<bool, CmdError> {
+    let gvr = resource.gvr();
+    if dry_run != DryRunMode::Client {
+        let response = patch_object_with_options(
+            client,
+            &gvr,
+            namespace,
+            name,
+            patch,
+            PatchType::Merge,
+            dry_run.api_value(),
+            None,
+            Some("kubectl-rollout"),
+        )
+        .await?;
+        if output.is_some() {
+            let updated = if response.body().is_empty() {
+                let live = get_json(client, &gvr, namespace, name).await?;
+                apply_merge_patch(&live, patch)?
+            } else {
+                response.json_doc()?
+            };
+            if render_doc_output(&qualified_resource_name(resource), &updated, output, out)? {
+                return Ok(true);
+            }
+        }
+    } else if output.is_some() {
+        let live = get_json(client, &gvr, namespace, name).await?;
+        let updated = apply_merge_patch(&live, patch)?;
+        if render_doc_output(&qualified_resource_name(resource), &updated, output, out)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn write_history_table(

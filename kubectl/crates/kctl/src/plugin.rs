@@ -346,6 +346,15 @@ pub(crate) fn is_builtin_subcommand(parent: &str, child: &str) -> bool {
                     | "configmaps"
                     | "cm"
                     | "secret"
+                    | "quota"
+                    | "resourcequota"
+                    | "resourcequotas"
+                    | "priorityclass"
+                    | "priorityclasses"
+                    | "pc"
+                    | "poddisruptionbudget"
+                    | "poddisruptionbudgets"
+                    | "pdb"
                     | "service-clusterip"
                     | "serviceclusterip"
                     | "clusterip"
@@ -412,6 +421,9 @@ fn builtin_subcommand_canonical(parent: &str, child: &str) -> Option<&'static st
         ("create", "configmap") => "configmap",
         ("create", "namespace") => "namespace",
         ("create", "secret") => "secret",
+        ("create", "quota" | "resourcequota") => "quota",
+        ("create", "priorityclass" | "pc") => "priorityclass",
+        ("create", "poddisruptionbudget" | "pdb") => "poddisruptionbudget",
         ("config", "get-contexts") => "get-contexts",
         ("config", "current-context") => "current-context",
         ("config", "use-context") => "use-context",

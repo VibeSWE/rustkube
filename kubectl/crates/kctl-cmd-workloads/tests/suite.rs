@@ -688,17 +688,6 @@ fn handle_patch(
             Err(error) => return status_error(422, "Invalid", &error.to_string()),
         }
     };
-    let merged = if route.subresource.as_deref() == Some("status") {
-        let status_patch = format!("{{\"status\":{}}}", doc_json(&merged));
-        let base = parse_json(existing.as_bytes(), ParseLimits::default()).expect("stored");
-        let patch = parse_json(status_patch.as_bytes(), ParseLimits::default()).expect("patch");
-        match apply_merge_patch(&base, &patch) {
-            Ok(doc) => doc,
-            Err(error) => return status_error(422, "Invalid", &error.to_string()),
-        }
-    } else {
-        merged
-    };
     let text = doc_json(&merged);
     if params.get("dryRun").map(String::as_str) != Some("All") {
         state.store.insert(key, text.clone());
@@ -5508,6 +5497,352 @@ async fn auth_reconcile_client_dry_run_go_template_output() {
         "client dry run must not issue writes"
     );
     if let Err(_error) = fs::remove_file(&manifest) {}
+}
+
+#[tokio::test]
+async fn describe_deployment_prints_old_and_new_replicasets() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"nginx","namespace":"default","uid":"dep-nginx"},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"nginx"}},"template":{"metadata":{"labels":{"app":"nginx"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}},"status":{"replicas":2,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}}"#,
+    );
+    mock.seed(
+        "apps",
+        "replicasets",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"nginx-old","namespace":"default","labels":{"app":"nginx"},"annotations":{"deployment.kubernetes.io/revision":"1"},"ownerReferences":[{"kind":"Deployment","name":"nginx","uid":"dep-nginx"}]},"spec":{"replicas":1,"template":{"metadata":{"labels":{"app":"nginx"}},"spec":{"containers":[{"name":"web","image":"nginx:1.24"}]}}},"status":{"replicas":1,"readyReplicas":1}}"#,
+    );
+    mock.seed(
+        "apps",
+        "replicasets",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"nginx-new","namespace":"default","labels":{"app":"nginx"},"annotations":{"deployment.kubernetes.io/revision":"2"},"ownerReferences":[{"kind":"Deployment","name":"nginx","uid":"dep-nginx"}]},"spec":{"replicas":2,"template":{"metadata":{"labels":{"app":"nginx"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}},"status":{"replicas":2,"readyReplicas":2}}"#,
+    );
+    let mut out = Vec::new();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["deployment/nginx".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe deployment");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("OldReplicaSets:  nginx-old (1/1 replicas created)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("NewReplicaSet:   nginx-new (2/2 replicas created)"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn rollout_status_revision_mismatch_and_pause_output() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"roll-out","namespace":"default","uid":"roll-out-uid","generation":1,"annotations":{"deployment.kubernetes.io/revision":"5"}},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"roll-out"}},"template":{"metadata":{"labels":{"app":"roll-out"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}"#,
+    );
+    let mut out = Vec::new();
+    let error = run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Status,
+            resource: "deployment".to_owned(),
+            name: "roll-out".to_owned(),
+            revision: Some(3),
+            timeout: Some(Duration::from_secs(2)),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("superseded revision");
+    let message = error.to_string();
+    assert!(
+        message.contains("desired revision (3) is different from the running revision (5)"),
+        "{message}"
+    );
+
+    let mut out = Vec::new();
+    run_rollout(
+        &ctx,
+        &RolloutArgs {
+            action: RolloutAction::Pause,
+            resource: "deployment".to_owned(),
+            name: "roll-out".to_owned(),
+            output: Some("go-template={{.metadata.name}}:".to_owned()),
+            ..RolloutArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("rollout pause output");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "roll-out:");
+}
+
+#[tokio::test]
+async fn run_expose_and_expose_overrides_merge() {
+    let (_server, mock, ctx) = harness().await;
+    let mut out = Vec::new();
+    run_run(
+        &ctx,
+        &RunArgs {
+            name: "expose-run".to_owned(),
+            image: "nginx:1.25".to_owned(),
+            port: Some(80),
+            expose: true,
+            ..RunArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("run expose");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("pod/expose-run created"), "{text}");
+    assert!(text.contains("service/expose-run created"), "{text}");
+    assert!(mock.contains("", "pods", Some("default"), "expose-run"));
+    let svc = mock.stored_doc("", "services", Some("default"), "expose-run");
+    assert_eq!(jstr(&svc, &["spec", "selector", "run"]), Some("expose-run"));
+    let ports = jnode(&svc, &["spec", "ports"]).unwrap();
+    let port = svc.array(ports).unwrap()[0];
+    assert_eq!(
+        svc.get_field(port, "port").and_then(|id| svc.as_i64(id)),
+        Some(80)
+    );
+    assert_eq!(
+        svc.get_field(port, "targetPort")
+            .and_then(|id| svc.as_i64(id)),
+        Some(80)
+    );
+    assert_eq!(jstr_pod(&svc, port, "protocol"), Some("TCP"));
+
+    let mut out = Vec::new();
+    let error = run_run(
+        &ctx,
+        &RunArgs {
+            name: "expose-no-port".to_owned(),
+            image: "nginx:1.25".to_owned(),
+            expose: true,
+            ..RunArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("expose without port");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot expose a pod without --port"),
+        "{error}"
+    );
+
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"ov-dep","namespace":"default"},"spec":{"selector":{"matchLabels":{"app":"ov"}},"template":{"metadata":{"labels":{"app":"ov"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25"}]}}}}"#,
+    );
+    let mut out = Vec::new();
+    run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "deployment".to_owned(),
+            name: "ov-dep".to_owned(),
+            port: 80,
+            service_name: Some("ov-svc".to_owned()),
+            overrides: Some(
+                r#"{"metadata":{"annotations":{"example.com/owner":"override"}},"spec":{"type":"NodePort"}}"#
+                    .to_owned(),
+            ),
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("expose overrides");
+    let svc = mock.stored_doc("", "services", Some("default"), "ov-svc");
+    assert_eq!(
+        jstr(&svc, &["metadata", "annotations", "example.com/owner"]),
+        Some("override")
+    );
+    assert_eq!(jstr(&svc, &["spec", "type"]), Some("NodePort"));
+    assert_eq!(jstr(&svc, &["spec", "selector", "app"]), Some("ov"));
+}
+
+#[tokio::test]
+async fn set_env_client_dry_run_template_output() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"set-env-out","namespace":"default"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"set-env-out"}},"template":{"metadata":{"labels":{"app":"set-env-out"}},"spec":{"containers":[{"name":"web","image":"nginx:1.25","env":[{"name":"OLD","value":"1"}]}]}}}}"#,
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: vec!["NEW=hello".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "set-env-out".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("go-template={{.metadata.name}}:".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env output");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "set-env-out:");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "client dry run must not PATCH"
+    );
+}
+
+#[allow(unsafe_code)]
+fn set_drain_conditions_env(value: Option<&str>) {
+    match value {
+        Some(value) => {
+            // SAFETY: the test restores the pre-existing value before returning and only this
+            // test mutates the dedicated KUBECTL_DRAIN_NODE_CONDITIONS variable.
+            unsafe { std::env::set_var("KUBECTL_DRAIN_NODE_CONDITIONS", value) };
+        }
+        None => {
+            // SAFETY: the test restores the pre-existing value before returning and only this
+            // test mutates the dedicated KUBECTL_DRAIN_NODE_CONDITIONS variable.
+            unsafe { std::env::remove_var("KUBECTL_DRAIN_NODE_CONDITIONS") };
+        }
+    }
+}
+
+struct DrainConditionsEnvGuard {
+    previous: Option<String>,
+}
+
+impl DrainConditionsEnvGuard {
+    fn enable() -> Self {
+        let previous = std::env::var("KUBECTL_DRAIN_NODE_CONDITIONS").ok();
+        set_drain_conditions_env(Some("true"));
+        Self { previous }
+    }
+}
+
+impl Drop for DrainConditionsEnvGuard {
+    fn drop(&mut self) {
+        set_drain_conditions_env(self.previous.as_deref());
+    }
+}
+
+fn node_condition(doc: &DynDoc, condition_type: &str) -> Option<(String, String)> {
+    let conditions = jnode(doc, &["status", "conditions"])?;
+    for item in doc.array(conditions)? {
+        if jstr_pod(doc, *item, "type") == Some(condition_type) {
+            return Some((
+                jstr_pod(doc, *item, "status").unwrap_or("").to_owned(),
+                jstr_pod(doc, *item, "reason").unwrap_or("").to_owned(),
+            ));
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn drain_and_uncordon_update_node_conditions() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-cond","uid":"n-cond"},"spec":{"unschedulable":false},"status":{"conditions":[{"type":"DrainConditionTest","status":"True","reason":"Kept","lastHeartbeatTime":"2026-01-01T00:00:00Z","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}"#,
+    );
+    let _guard = DrainConditionsEnvGuard::enable();
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_drain(
+        &ctx,
+        &DrainArgs {
+            node: "node-cond".to_owned(),
+            ..DrainArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("drain conditions");
+    let node = mock.stored_doc("", "nodes", None, "node-cond");
+    assert_eq!(
+        node_condition(&node, "DrainConditionTest"),
+        Some(("True".to_owned(), "Kept".to_owned()))
+    );
+    assert_eq!(
+        node_condition(&node, "DrainInProgress"),
+        Some(("False".to_owned(), "KubectlDrainCompleted".to_owned()))
+    );
+    assert_eq!(
+        node_condition(&node, "Drained"),
+        Some(("True".to_owned(), "KubectlDrainCompleted".to_owned()))
+    );
+    let requests = server.requests();
+    assert!(
+        requests[before..].iter().any(|request| {
+            request.method == Method::PATCH
+                && request.uri.contains("/nodes/node-cond/status")
+                && request.uri.contains("fieldManager=kubectl-drain")
+        }),
+        "expected status PATCH with kubectl-drain field manager"
+    );
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_uncordon(
+        &ctx,
+        &UncordonArgs {
+            node: "node-cond".to_owned(),
+            dry_run: kctl_cmd_core::DryRunMode::None,
+        },
+        &mut out,
+    )
+    .await
+    .expect("uncordon conditions");
+    let node = mock.stored_doc("", "nodes", None, "node-cond");
+    assert_eq!(
+        node_condition(&node, "DrainConditionTest"),
+        Some(("True".to_owned(), "Kept".to_owned()))
+    );
+    assert_eq!(
+        node_condition(&node, "DrainInProgress"),
+        Some(("False".to_owned(), "KubectlUncordoned".to_owned()))
+    );
+    assert_eq!(
+        node_condition(&node, "Drained"),
+        Some(("False".to_owned(), "KubectlUncordoned".to_owned()))
+    );
+    let requests = server.requests();
+    assert!(
+        requests[before..].iter().any(|request| {
+            request.method == Method::PATCH
+                && request.uri.contains("/nodes/node-cond/status")
+                && request.uri.contains("fieldManager=kubectl-drain")
+        }),
+        "expected status PATCH on uncordon"
+    );
 }
 
 #[tokio::test]

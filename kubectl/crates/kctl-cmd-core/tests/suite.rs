@@ -67,6 +67,16 @@ const API_GROUPS_JSON: &str = r#"{
       "name":"authorization.k8s.io",
       "versions":[{"groupVersion":"authorization.k8s.io/v1","version":"v1"}],
       "preferredVersion":{"groupVersion":"authorization.k8s.io/v1","version":"v1"}
+    },
+    {
+      "name":"policy",
+      "versions":[{"groupVersion":"policy/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"policy/v1","version":"v1"}
+    },
+    {
+      "name":"scheduling.k8s.io",
+      "versions":[{"groupVersion":"scheduling.k8s.io/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"scheduling.k8s.io/v1","version":"v1"}
     }
   ]
 }"#;
@@ -83,7 +93,8 @@ const CORE_API_RESOURCES_JSON: &str = r#"{
     {"name":"configmaps","singularName":"configmap","namespaced":true,"kind":"ConfigMap","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["cm"]},
     {"name":"secrets","singularName":"secret","namespaced":true,"kind":"Secret","verbs":["get","list","watch","create","update","patch","delete"]},
     {"name":"services","singularName":"service","namespaced":true,"kind":"Service","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["svc"],"categories":["all"]},
-    {"name":"serviceaccounts","singularName":"serviceaccount","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["sa"]}
+    {"name":"serviceaccounts","singularName":"serviceaccount","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["sa"]},
+    {"name":"resourcequotas","singularName":"resourcequota","namespaced":true,"kind":"ResourceQuota","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["quota","rq"]}
   ]
 }"#;
 const APPS_API_RESOURCES_JSON: &str = r#"{
@@ -132,6 +143,22 @@ const AUTHZ_API_RESOURCES_JSON: &str = r#"{
     {"name":"tokenreviews","singularName":"tokenreview","namespaced":false,"kind":"TokenReview","verbs":["create"]}
   ]
 }"#;
+const POLICY_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"policy/v1",
+  "resources":[
+    {"name":"poddisruptionbudgets","singularName":"poddisruptionbudget","namespaced":true,"kind":"PodDisruptionBudget","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["pdb"]}
+  ]
+}"#;
+const SCHEDULING_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"scheduling.k8s.io/v1",
+  "resources":[
+    {"name":"priorityclasses","singularName":"priorityclass","namespaced":false,"kind":"PriorityClass","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["pc"]}
+  ]
+}"#;
 const VERSION_JSON: &str = r#"{
   "major":"1",
   "minor":"30",
@@ -171,6 +198,8 @@ struct StoredObject {
     name: String,
     json: String,
 }
+
+type RequestHeaderEntry = (String, String, Option<String>, Option<String>, String);
 
 struct ParsedRoute {
     group: String,
@@ -235,7 +264,7 @@ struct MockState {
     server_defaults: Option<String>,
     foo_discovery: bool,
     raw_list_responses: BTreeMap<String, String>,
-    request_headers: Vec<(String, String, Option<String>, Option<String>)>,
+    request_headers: Vec<RequestHeaderEntry>,
     patch_failures: BTreeMap<ObjKey, Vec<(u16, String, String)>>,
 }
 
@@ -415,7 +444,7 @@ impl MockServer {
         self.inner.lock().unwrap().requests.clear();
     }
 
-    fn request_header_log(&self) -> Vec<(String, String, Option<String>, Option<String>)> {
+    fn request_header_log(&self) -> Vec<RequestHeaderEntry> {
         self.inner.lock().unwrap().request_headers.clone()
     }
 
@@ -928,6 +957,7 @@ async fn handle_request(
             request_target,
             authorization,
             accept_encoding,
+            accept.clone(),
         ));
     }
 
@@ -959,6 +989,10 @@ async fn handle_request(
             json_response(200, FOO_API_RESOURCES_JSON.to_owned())
         }
         "/apis/authorization.k8s.io/v1" => json_response(200, AUTHZ_API_RESOURCES_JSON.to_owned()),
+        "/apis/policy/v1" => json_response(200, POLICY_API_RESOURCES_JSON.to_owned()),
+        "/apis/scheduling.k8s.io/v1" => {
+            json_response(200, SCHEDULING_API_RESOURCES_JSON.to_owned())
+        }
         "/version" => json_response(200, VERSION_JSON.to_owned()),
         _ => match parse_owned_resource(&path) {
             ResourceRoute::NotFound => status_error(404, "NotFound", "not found"),
@@ -7784,10 +7818,11 @@ async fn global_flags_user_and_cluster_forward_to_resolved_context() {
         "expected discovery requests on overridden cluster"
     );
     assert!(
-        log.iter()
-            .all(|(_method, _target, authorization, _accept_encoding)| {
+        log.iter().all(
+            |(_method, _target, authorization, _accept_encoding, _accept)| {
                 authorization.as_deref() == Some("Bearer token-b")
-            }),
+            },
+        ),
         "expected overridden user token on every request: {log:?}"
     );
 }
@@ -7812,21 +7847,290 @@ async fn global_flag_disable_compression_omits_accept_encoding() {
     let log = server.request_header_log();
     assert!(!log.is_empty(), "expected discovery requests");
     assert!(
-        log.iter()
-            .all(|(_method, _target, _authorization, accept_encoding)| accept_encoding.is_none()),
+        log.iter().all(
+            |(_method, _target, _authorization, accept_encoding, _accept)| {
+                accept_encoding.is_none()
+            }
+        ),
         "disable-compression must omit Accept-Encoding: {log:?}"
     );
 
     let normal_env = setup_env().await;
     let normal_log = normal_env.server.request_header_log();
     assert!(
-        normal_log
-            .iter()
-            .any(
-                |(_method, _target, _authorization, accept_encoding)| accept_encoding
-                    .as_deref()
-                    .is_some_and(|value| value.contains("gzip"))
-            ),
+        normal_log.iter().any(
+            |(_method, _target, _authorization, accept_encoding, _accept)| accept_encoding
+                .as_deref()
+                .is_some_and(|value| value.contains("gzip"))
+        ),
         "default compression should send Accept-Encoding: gzip: {normal_log:?}"
+    );
+}
+
+#[tokio::test]
+async fn get_server_print_false_uses_json_accept_and_sorts_locally() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-a","namespace":"default"},"spec":{"containers":[{"name":"zeta","image":"nginx"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}"#,
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-b",
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-b","namespace":"default"},"spec":{"containers":[{"name":"alpha","image":"nginx"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}"#,
+    );
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            sort_by: Some("{spec.containers[0].name}".to_owned()),
+            server_print: false,
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get server-print=false sorted");
+    let headers = env.server.request_header_log();
+    let pod_accepts: Vec<String> = headers
+        .iter()
+        .filter(
+            |(_method, target, _authorization, _accept_encoding, _accept)| {
+                target.starts_with("/api/v1/namespaces/default/pods")
+            },
+        )
+        .map(|(_method, _target, _authorization, _accept_encoding, accept)| accept.clone())
+        .collect();
+    assert!(
+        !pod_accepts.is_empty(),
+        "expected a pods list request in header log: {headers:?}"
+    );
+    assert!(
+        pod_accepts.iter().all(|accept| {
+            accept.eq_ignore_ascii_case("application/json")
+                && !accept.to_ascii_lowercase().contains("table")
+        }),
+        "server-print=false must request plain JSON without Table accept: {pod_accepts:?}"
+    );
+    let text = text_of(&out);
+    assert!(text.contains("NAME"), "expected table output:\n{text}");
+    let alpha_index = text.find("pod-b").expect("pod-b row");
+    let zeta_index = text.find("pod-a").expect("pod-a row");
+    assert!(
+        alpha_index < zeta_index,
+        "expected local sort by container name to place pod-b before pod-a:\n{text}"
+    );
+}
+
+#[tokio::test]
+async fn create_quota_priorityclass_and_pdb_client_dry_run() {
+    let env = setup_env().await;
+
+    let mut quota_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("resourcequota".to_owned()),
+            name: Some("quota-a".to_owned()),
+            hard: vec!["pods=10".to_owned(), "requests.cpu=2".to_owned()],
+            scopes: vec!["BestEffort".to_owned()],
+            dry_run: DryRunMode::Client,
+            output: Some("go-template={{.metadata.name}}:".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut quota_out,
+    )
+    .await
+    .expect("create quota dry-run");
+    assert_eq!(text_of(&quota_out), "quota-a:");
+
+    let mut quota_json = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("quota".to_owned()),
+            name: Some("quota-a".to_owned()),
+            hard: vec!["pods=10".to_owned(), "requests.cpu=2".to_owned()],
+            scopes: vec!["BestEffort".to_owned()],
+            dry_run: DryRunMode::Client,
+            output: Some("json".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut quota_json,
+    )
+    .await
+    .expect("create quota json");
+    let quota_doc =
+        parse_json(&quota_json, ParseLimits::default()).expect("parse quota dry-run json");
+    assert_eq!(str_at(&quota_doc, &["apiVersion"]).as_deref(), Some("v1"));
+    assert_eq!(
+        str_at(&quota_doc, &["kind"]).as_deref(),
+        Some("ResourceQuota")
+    );
+    assert_eq!(str_at(&quota_doc, &["hard", "pods"]).as_deref(), Some("10"));
+    assert_eq!(
+        str_at(&quota_doc, &["hard", "requests.cpu"]).as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        render_node(
+            &quota_doc,
+            node_at(&quota_doc, quota_doc.root(), &["scopes"])
+        ),
+        r#"["BestEffort"]"#
+    );
+
+    let mut pc_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("priorityclass".to_owned()),
+            name: Some("pc-a".to_owned()),
+            value: 500,
+            global_default: true,
+            description: Some("high priority".to_owned()),
+            preemption_policy: Some("Never".to_owned()),
+            dry_run: DryRunMode::Client,
+            output: Some("go-template={{.metadata.name}}:".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut pc_out,
+    )
+    .await
+    .expect("create priorityclass dry-run");
+    assert_eq!(text_of(&pc_out), "pc-a:");
+
+    let mut pc_json = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("pc".to_owned()),
+            name: Some("pc-a".to_owned()),
+            value: 500,
+            global_default: true,
+            description: Some("high priority".to_owned()),
+            preemption_policy: Some("Never".to_owned()),
+            dry_run: DryRunMode::Client,
+            output: Some("json".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut pc_json,
+    )
+    .await
+    .expect("create priorityclass json");
+    let pc_doc = parse_json(&pc_json, ParseLimits::default()).expect("parse priorityclass json");
+    assert_eq!(
+        str_at(&pc_doc, &["apiVersion"]).as_deref(),
+        Some("scheduling.k8s.io/v1")
+    );
+    assert_eq!(str_at(&pc_doc, &["kind"]).as_deref(), Some("PriorityClass"));
+    assert_eq!(
+        pc_doc.as_i64(node_at(&pc_doc, pc_doc.root(), &["value"])),
+        Some(500)
+    );
+    assert!(
+        pc_doc
+            .get_field(pc_doc.root(), "metadata")
+            .and_then(|metadata| pc_doc.get_field(metadata, "namespace"))
+            .is_none()
+    );
+    assert_eq!(
+        str_at(&pc_doc, &["description"]).as_deref(),
+        Some("high priority")
+    );
+    assert_eq!(
+        str_at(&pc_doc, &["preemptionPolicy"]).as_deref(),
+        Some("Never")
+    );
+
+    let mut pdb_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("poddisruptionbudget".to_owned()),
+            name: Some("foo".to_owned()),
+            selector: Some("foo".to_owned()),
+            min_available: Some("1".to_owned()),
+            dry_run: DryRunMode::Client,
+            output: Some("go-template={{.metadata.name}}:".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut pdb_out,
+    )
+    .await
+    .expect("create pdb dry-run");
+    assert_eq!(text_of(&pdb_out), "foo:");
+
+    let mut pdb_json = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("pdb".to_owned()),
+            name: Some("foo".to_owned()),
+            selector: Some("foo,app=web".to_owned()),
+            min_available: Some("1".to_owned()),
+            max_unavailable: Some("50%".to_owned()),
+            dry_run: DryRunMode::Client,
+            output: Some("json".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut pdb_json,
+    )
+    .await
+    .expect("create pdb json");
+    let pdb_doc = parse_json(&pdb_json, ParseLimits::default()).expect("parse pdb json");
+    assert_eq!(
+        str_at(&pdb_doc, &["apiVersion"]).as_deref(),
+        Some("policy/v1")
+    );
+    assert_eq!(
+        str_at(&pdb_doc, &["kind"]).as_deref(),
+        Some("PodDisruptionBudget")
+    );
+    assert_eq!(
+        str_at(&pdb_doc, &["spec", "selector", "matchLabels", "foo"]).as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        str_at(&pdb_doc, &["spec", "selector", "matchLabels", "app"]).as_deref(),
+        Some("web")
+    );
+    assert_eq!(
+        pdb_doc.as_i64(node_at(&pdb_doc, pdb_doc.root(), &["spec", "minAvailable"])),
+        Some(1)
+    );
+    assert_eq!(
+        str_at(&pdb_doc, &["spec", "maxUnavailable"]).as_deref(),
+        Some("50%")
+    );
+}
+
+#[tokio::test]
+async fn delete_rejects_all_with_selector() {
+    let env = setup_env().await;
+    let error = run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["pods".to_owned()],
+            all: true,
+            selector: Some("name=valid-pod".to_owned()),
+            ..DeleteArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("--all with --selector must fail");
+    assert_eq!(error.kind(), CmdErrorKind::Usage);
+    assert_eq!(
+        error.detail(),
+        "cannot set --all and other filters at the same time"
     );
 }
