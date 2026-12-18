@@ -963,11 +963,13 @@ impl<E: KubeletEnv> Kubelet<E> {
             .await;
         let node_deleted = Arc::new(AtomicBool::new(false));
         let node_deleted_notify = Arc::new(tokio::sync::Notify::new());
+        let device_resource_names = Arc::new(Mutex::new(Vec::<String>::new()));
         self.spawn(node_watch_loop(
             Arc::clone(sh),
             node.metadata.resource_version.clone(),
             Arc::clone(&node_deleted),
             Arc::clone(&node_deleted_notify),
+            Arc::clone(&device_resource_names),
         ));
         self.spawn(node_status_loop(
             Arc::clone(sh),
@@ -978,6 +980,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             Arc::clone(&self.published_ready),
             node_deleted,
             node_deleted_notify,
+            device_resource_names,
         ));
 
         self.spawn(eviction_loop(Arc::clone(sh), Arc::clone(&self.health)));
@@ -2161,12 +2164,14 @@ async fn report_unfiltered_pods<E: KubeletEnv>(sh: &Shared<E>, node_uid: &str) {
 }
 
 /// Watches this node's own `v1/Node` object (`fieldSelector=metadata.name=<node>`)
-/// so a deletion wakes `node_status_loop` immediately without 10 s polling `GET`s.
+/// so a deletion or external extended-resource `capacity` update wakes
+/// `node_status_loop` immediately without 10 s polling `GET`s.
 async fn node_watch_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
     initial_rv: String,
     node_deleted: Arc<AtomicBool>,
     node_deleted_notify: Arc<tokio::sync::Notify>,
+    device_resource_names: Arc<Mutex<Vec<String>>>,
 ) {
     let mut stop = sh.shutdown.clone();
     let mut rv = initial_rv;
@@ -2200,6 +2205,14 @@ async fn node_watch_loop<E: KubeletEnv>(
                 Some(Ok(ClientWatchEvent::Added(n) | ClientWatchEvent::Modified(n))) => {
                     if !n.0.metadata.resource_version.is_empty() {
                         rv = n.0.metadata.resource_version;
+                    }
+                    let needs_sync = {
+                        let devs = lock(&device_resource_names);
+                        crate::node::has_unsynced_extended_resources(&n.0.status, &devs)
+                    };
+                    if needs_sync {
+                        node_deleted.store(true, Ordering::Release);
+                        node_deleted_notify.notify_one();
                     }
                 }
                 Some(Ok(ClientWatchEvent::Deleted(n))) => {
@@ -2235,6 +2248,7 @@ async fn node_status_loop<E: KubeletEnv>(
     published_ready: Arc<AtomicBool>,
     node_deleted: Arc<AtomicBool>,
     node_deleted_notify: Arc<tokio::sync::Notify>,
+    device_resource_names: Arc<Mutex<Vec<String>>>,
 ) {
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
@@ -2269,6 +2283,11 @@ async fn node_status_loop<E: KubeletEnv>(
         } else {
             sh.former_devices.clone()
         };
+        {
+            let mut devs = lock(&device_resource_names);
+            devs.clear();
+            devs.extend(device_resources.iter().map(|(n, _, _)| n.clone()));
+        }
         reporter.set_device_resources(device_resources);
         // rc17 audit2 r10 (A), RC16FC-05-R9-01/-02: the stored
         // `volumesInUse` is kept until the volume state synced, and what the

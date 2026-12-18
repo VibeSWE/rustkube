@@ -189,6 +189,7 @@ jobs:
       RK_2N_IFACE: host0        # nspawn node interface
       RK_2N_DEBUG_CAPTURE: "1"
       RK_2N_LOCAL_CSI: "1"      # keep built-in local.csi.rustkube.io + default StorageClass (like kind's standard)
+      RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"  # match upstream kube-aggregator for e2e APIServices using insecureSkipTLSVerify: true
     steps:
       - name: Free runner disk and stop Docker
         run: |

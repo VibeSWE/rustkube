@@ -241,7 +241,7 @@ class PinsTest(unittest.TestCase):
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "--verify-e2e", "nightly-2n.sh",
                        "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33",
-                       "empty focus", 'RK_2N_LOCAL_CSI: "1"'):
+                       "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
 
 

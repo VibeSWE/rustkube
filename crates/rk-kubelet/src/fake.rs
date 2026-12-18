@@ -615,6 +615,72 @@ fn json_nested_object_keys(s: &[u8], parent_key: &str) -> BTreeSet<String> {
     }
 }
 
+fn json_nested_object_null_keys(s: &[u8], path: &[&str]) -> BTreeSet<String> {
+    let mut j = 0;
+    for &key in path {
+        j = skip_ws(s, j);
+        if s.get(j) != Some(&b'{') {
+            return BTreeSet::new();
+        }
+        j = skip_ws(s, j + 1);
+        let mut found = None;
+        while s.get(j) != Some(&b'}') {
+            let Some((k, next)) = read_json_string(s, j) else {
+                return BTreeSet::new();
+            };
+            j = skip_ws(s, next);
+            if s.get(j) != Some(&b':') {
+                return BTreeSet::new();
+            }
+            j = skip_ws(s, j + 1);
+            if k == key {
+                found = Some(j);
+                break;
+            }
+            let Some(next) = skip_json_value(s, j) else {
+                return BTreeSet::new();
+            };
+            j = skip_ws(s, next);
+            match s.get(j) {
+                Some(&b',') => j = skip_ws(s, j + 1),
+                _ => return BTreeSet::new(),
+            }
+        }
+        let Some(pos) = found else {
+            return BTreeSet::new();
+        };
+        j = pos;
+    }
+    let mut nulls = BTreeSet::new();
+    j = skip_ws(s, j);
+    if s.get(j) != Some(&b'{') {
+        return nulls;
+    }
+    j = skip_ws(s, j + 1);
+    while s.get(j) != Some(&b'}') {
+        let Some((k, next)) = read_json_string(s, j) else {
+            return nulls;
+        };
+        j = skip_ws(s, next);
+        if s.get(j) != Some(&b':') {
+            return nulls;
+        }
+        j = skip_ws(s, j + 1);
+        if s.get(j..j + 4) == Some(b"null") {
+            nulls.insert(k);
+        }
+        let Some(next) = skip_json_value(s, j) else {
+            return nulls;
+        };
+        j = skip_ws(s, next);
+        match s.get(j) {
+            Some(&b',') => j = skip_ws(s, j + 1),
+            _ => break,
+        }
+    }
+    nulls
+}
+
 fn check_patch_preconditions<T: FakeKind>(
     incoming: &T,
     current: &T,
@@ -713,11 +779,19 @@ fn op_patch_node_status(
         }
     }
     if keys.contains("allocatable") {
+        let null_keys = json_nested_object_null_keys(&patch.bytes, &["status", "allocatable"]);
         if let Some(alloc) = p.status.allocatable {
-            cur.status
-                .allocatable
-                .get_or_insert_with(BTreeMap::new)
-                .extend(alloc);
+            let map = cur.status.allocatable.get_or_insert_with(BTreeMap::new);
+            map.extend(alloc);
+            for k in &null_keys {
+                map.remove(k);
+            }
+        } else if !null_keys.is_empty() {
+            if let Some(map) = cur.status.allocatable.as_mut() {
+                for k in &null_keys {
+                    map.remove(k);
+                }
+            }
         } else {
             cur.status.allocatable = None;
         }

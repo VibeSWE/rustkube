@@ -288,6 +288,14 @@ class Rendering(unittest.TestCase):
         self.assertNotIn("--no-local-csi", argv)
         self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
 
+    def test_allow_insecure_apiservice_tls_is_opt_in(self):
+        self.assertNotIn("--allow-insecure-apiservice-tls", t.server_argv(self.p))
+        self.p.allow_insecure_apiservice_tls = True
+        argv = t.server_argv(self.p)
+        self.assertIn("--allow-insecure-apiservice-tls", argv)
+        known = source_flags(REPO / "crates/rustkube-server-single/src/cli.rs")
+        self.assertEqual(set(flags_of(argv)) - known, set())
+
     def test_server_argv_values(self):
         argv = t.server_argv(self.p)
         kv = dict(zip(argv[2:], argv[3:]))
