@@ -160,10 +160,24 @@ async fn foreign_kubelet_socket_disables_plugins_but_node_stays_ready() {
     let path = dir.path().join(rk_device_plugin::api::KUBELET_SOCKET);
     let foreign = UnixListener::bind(&path).expect("foreign listener");
     foreign.set_nonblocking(true).expect("nonblocking");
+    let sibling = dir.path().join("gpu.intel.com-i915.sock");
+    let _sibling_srv = UnixListener::bind(&sibling).expect("foreign plugin socket");
+    let sibling_ino = std::fs::symlink_metadata(&sibling).expect("sibling").ino();
     let ino = || path.metadata().expect("socket").ino();
     let original = ino();
-    let h = Harness::start_with(registration_config(dir.path())).await;
+    let mut cfg = registration_config(dir.path());
+    cfg.device_plugins = Some(DevicePluginsHandle::serve_dir_with_cleanup(
+        dir.path(),
+        true,
+    ));
+    let h = Harness::start_with(cfg).await;
     assert_eq!(ino(), original);
+    assert_eq!(
+        std::fs::symlink_metadata(&sibling)
+            .expect("sibling kept")
+            .ino(),
+        sibling_ino
+    );
     drop(foreign.accept().expect("connect probe"));
     assert!(h.has_event("DevicePluginService", "live server"));
     h.create_pod(&pod("web", vec![container("app")]));
@@ -202,7 +216,12 @@ async fn stale_kubelet_socket_is_served_after_connection_refused() {
         UnixStream::connect(&path).expect_err("stale").kind(),
         std::io::ErrorKind::ConnectionRefused
     );
-    let h = Harness::start_with(registration_config(dir.path())).await;
+    let mut cfg = registration_config(dir.path());
+    cfg.device_plugins = Some(DevicePluginsHandle::serve_dir_with_cleanup(
+        dir.path(),
+        true,
+    ));
+    let h = Harness::start_with(cfg).await;
     assert!(h.has_event("DevicePluginService", "service started"));
     drop(UnixStream::connect(&path).expect("new registration listener"));
     h.kubelet.shutdown().await;
@@ -632,4 +651,235 @@ async fn rc16_corrupt_checkpoint_never_admits_using_stale_capacity() {
 #[tokio::test(start_paused = true)]
 async fn rc16_legacy_missing_registration_never_admits_using_stale_capacity() {
     stale_positive_after_restart(false).await;
+}
+
+struct UdsGpuPlugin {
+    allocs: Arc<AtomicUsize>,
+}
+
+impl rk_csi_node::server::GrpcHandler for UdsGpuPlugin {
+    fn call(
+        &self,
+        method: &str,
+        req: bytes::Bytes,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, rk_csi_node::Status>> + Send {
+        use rk_csi_node::proto::Message as _;
+        use rk_device_plugin::api::{
+            ALLOCATE, AllocateRequest, AllocateResponse, DevicePluginOptions,
+            GET_DEVICE_PLUGIN_OPTIONS,
+        };
+
+        let calls = (method == ALLOCATE)
+            .then(|| rk_csi_node::server::decode_request::<AllocateRequest>(&req));
+        let is_opts = method == GET_DEVICE_PLUGIN_OPTIONS;
+        if calls.as_ref().is_some_and(Result::is_ok) {
+            self.allocs.fetch_add(1, Ordering::SeqCst);
+        }
+        async move {
+            if is_opts {
+                return Ok(DevicePluginOptions::default().encode_to_vec());
+            }
+            let Some(parsed) = calls else {
+                return Err(rk_csi_node::Status::new(
+                    rk_csi_node::Code::Unimplemented,
+                    "unknown",
+                ));
+            };
+            let container_responses = parsed?
+                .container_requests
+                .into_iter()
+                .map(|cr| ContainerAllocateResponse {
+                    devices: cr
+                        .devices_ids
+                        .into_iter()
+                        .map(|id| DeviceSpec {
+                            container_path: format!("/dev/{id}"),
+                            host_path: format!("/dev/{id}"),
+                            permissions: "rw".to_owned(),
+                        })
+                        .collect(),
+                    ..ContainerAllocateResponse::default()
+                })
+                .collect();
+            Ok(AllocateResponse {
+                container_responses,
+            }
+            .encode_to_vec())
+        }
+    }
+
+    fn is_streaming(&self, method: &str) -> bool {
+        method == rk_device_plugin::api::LIST_AND_WATCH
+    }
+
+    fn call_streaming(
+        &self,
+        _method: &str,
+        _req: bytes::Bytes,
+    ) -> impl std::future::Future<
+        Output = Result<rk_csi_node::server::MessageStream, rk_csi_node::Status>,
+    > + Send {
+        use rk_csi_node::proto::Message as _;
+        use rk_device_plugin::api::{Device, HEALTHY, ListAndWatchResponse};
+
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let resp = ListAndWatchResponse {
+                devices: ["g0", "g1"]
+                    .into_iter()
+                    .map(|id| Device {
+                        id: id.into(),
+                        health: HEALTHY.into(),
+                        topology: None,
+                    })
+                    .collect(),
+            };
+            let _sent = tx.send(Ok(resp.encode_to_vec())).await;
+            tokio::spawn(async move {
+                tx.closed().await;
+            });
+            Ok(rx)
+        }
+    }
+}
+
+fn spawn_uds_gpu_plugin(
+    dp_dir: std::path::PathBuf,
+    allocs: Arc<AtomicUsize>,
+    registrations: Arc<AtomicUsize>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    use rk_csi_node::grpc::UdsChannel;
+    use rk_device_plugin::api::{Empty, KUBELET_SOCKET, REGISTER, RegisterRequest, VERSION};
+
+    const ENDPOINT: &str = "example.com-gpu.sock";
+    let plugin_sock = dp_dir.join(ENDPOINT);
+    tokio::spawn(async move {
+        let mut first_boot = true;
+        while !*stop_rx.borrow_and_update() {
+            let srv = rk_csi_node::server::serve_uds(
+                &plugin_sock,
+                Arc::new(UdsGpuPlugin {
+                    allocs: Arc::clone(&allocs),
+                }),
+            )
+            .expect("serve plugin");
+            if first_boot {
+                while !dp_dir.join(KUBELET_SOCKET).exists() && !*stop_rx.borrow_and_update() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                first_boot = false;
+            }
+            if *stop_rx.borrow_and_update() {
+                break;
+            }
+            let req = RegisterRequest {
+                version: VERSION.into(),
+                endpoint: ENDPOINT.into(),
+                resource_name: GPU.into(),
+                options: None,
+            };
+            UdsChannel::new(dp_dir.join(KUBELET_SOCKET))
+                .unary::<_, Empty>(REGISTER, &req, Duration::from_secs(5))
+                .await
+                .expect("register with kubelet");
+            registrations.fetch_add(1, Ordering::SeqCst);
+            // Watch only our own plugin socket (never kubelet.sock).
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow_and_update() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if std::fs::symlink_metadata(&plugin_sock).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            srv.shutdown(Duration::from_secs(1)).await;
+        }
+    })
+}
+
+/// Real UDS `DevicePluginManager` across a kubelet-only restart with an
+/// Intel-style plugin that watches only its own socket for removal (never
+/// `kubelet.sock`): capacity/allocatable recover without restarting the plugin,
+/// the running consumer keeps its container and checkpointed device with no
+/// second `Allocate`, and a subsequent pod gets the other device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_recovers_intel_style_plugin_and_preserves_allocation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let dp_dir = dir.path().to_path_buf();
+    let mut cfg = registration_config(&dp_dir);
+    cfg.device_plugins = Some(DevicePluginsHandle::serve_dir_with_cleanup(&dp_dir, true));
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    cfg.node_status_update_frequency = Duration::from_millis(50);
+    let mut h = Harness::start_with(cfg).await;
+
+    let allocs = Arc::new(AtomicUsize::new(0));
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let plugin_task = spawn_uds_gpu_plugin(
+        dp_dir,
+        Arc::clone(&allocs),
+        Arc::clone(&registrations),
+        stop_rx,
+    );
+
+    wait_until("initial 2 GPUs advertised", Duration::from_secs(10), || {
+        node_gpus(&h) == gpus(2)
+    })
+    .await;
+
+    let first_uid = h.create_pod(&pod("first", vec![gpu_app()])).metadata.uid;
+    wait_until("first running", Duration::from_secs(10), || {
+        h.pod("first").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let first_cid = h
+        .containers_named(&first_uid, "app")
+        .pop()
+        .expect("first container")
+        .id;
+    let first_dev = h.rt.container_config(&first_cid).expect("cfg").devices;
+    assert_eq!(first_dev.len(), 1);
+    assert_eq!(allocs.load(Ordering::SeqCst), 1);
+
+    h.restart_kubelet().await;
+    wait_until(
+        "plugin re-registered after kubelet restart",
+        Duration::from_secs(10),
+        || registrations.load(Ordering::SeqCst) == 2 && node_gpus(&h) == gpus(2),
+    )
+    .await;
+
+    let first_after = h.containers_named(&first_uid, "app");
+    assert_eq!(first_after.len(), 1);
+    assert_eq!(first_after.first().expect("one").id, first_cid);
+    assert_eq!(allocs.load(Ordering::SeqCst), 1);
+
+    let second_uid = h.create_pod(&pod("second", vec![gpu_app()])).metadata.uid;
+    wait_until("second running", Duration::from_secs(10), || {
+        h.pod("second").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let second_cid = h
+        .containers_named(&second_uid, "app")
+        .pop()
+        .expect("second container")
+        .id;
+    let second_dev = h.rt.container_config(&second_cid).expect("cfg").devices;
+    assert_eq!(second_dev.len(), 1);
+    assert_eq!(allocs.load(Ordering::SeqCst), 2);
+    assert_ne!(
+        first_dev, second_dev,
+        "preserved device allocation was double-allocated after restart"
+    );
+
+    stop_tx.send_replace(true);
+    plugin_task.await.expect("plugin task");
+    h.kubelet.shutdown().await;
 }

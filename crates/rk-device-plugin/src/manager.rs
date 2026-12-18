@@ -30,13 +30,17 @@
 //!   which resets it at the plugin) and unlinks `kubelet.sock`.
 //!
 //! Nothing is persisted here: the registry is rebuilt from the plugins'
-//! re-registrations after a restart (they watch `kubelet.sock` being
-//! re-created).
+//! re-registrations after a restart. When
+//! [`DevicePluginConfig::clear_plugin_sockets`] is enabled (default only for
+//! [`DEFAULT_DEVICE_PLUGIN_DIR`]), pre-existing direct-child non-hidden
+//! `*.sock` sockets in the non-symlink device-plugin directory are removed
+//! after binding `kubelet.sock` (upstream kubelet's restart signal), so
+//! plugins watching either `kubelet.sock` or their own socket re-register.
 
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -44,7 +48,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use rk_csi_node::grpc::UdsChannel;
 use rk_csi_node::proto::Message as _;
-use rk_csi_node::server::{GrpcHandler, GrpcServerHandle, decode_request, serve_uds};
+use rk_csi_node::server::{
+    GrpcHandler, GrpcServerHandle, decode_request, serve_uds, serve_uds_clearing_siblings,
+};
 use rk_csi_node::{Code, Status};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
@@ -84,20 +90,48 @@ pub struct DevicePluginConfig {
     pub sweep_interval: Duration,
     /// See [`DEFAULT_MAX_RESOURCES`].
     pub max_resources: usize,
+    /// Remove pre-existing direct-child, non-hidden `*.sock` Unix sockets in
+    /// `dir` after binding `kubelet.sock` (upstream kubelet's restart signal
+    /// for plugins that watch their own socket, such as `intel-gpu-plugin`).
+    ///
+    /// Defaults to `true` only for [`DEFAULT_DEVICE_PLUGIN_DIR`]; defaults to
+    /// `false` for custom directories so a shared path such as `/run` never
+    /// has unrelated `*.sock` listeners removed.
+    pub clear_plugin_sockets: bool,
+}
+
+fn is_default_device_plugin_dir(dir: &Path) -> bool {
+    dir.components()
+        .eq(Path::new(DEFAULT_DEVICE_PLUGIN_DIR).components())
 }
 
 impl DevicePluginConfig {
     /// Defaults with the device-plugin directory `dir`.
+    ///
+    /// [`Self::clear_plugin_sockets`] is enabled only when `dir` is
+    /// [`DEFAULT_DEVICE_PLUGIN_DIR`]; custom paths default to `false` (use
+    /// [`Self::with_clear_plugin_sockets`] only for a dedicated directory).
     #[must_use]
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let clear_plugin_sockets = is_default_device_plugin_dir(&dir);
         Self {
-            dir: dir.into(),
+            dir,
             call_timeout: DEFAULT_CALL_TIMEOUT,
             probe_interval: DEFAULT_PROBE_INTERVAL,
             grace: DEFAULT_GRACE,
             sweep_interval: DEFAULT_SWEEP_INTERVAL,
             max_resources: DEFAULT_MAX_RESOURCES,
+            clear_plugin_sockets,
         }
+    }
+
+    /// Sets [`Self::clear_plugin_sockets`]. Enable only for a dedicated
+    /// device-plugin directory (never a shared directory such as `/run`).
+    #[must_use]
+    pub fn with_clear_plugin_sockets(mut self, clear: bool) -> Self {
+        self.clear_plugin_sockets = clear;
+        self
     }
 }
 
@@ -131,9 +165,15 @@ impl std::fmt::Debug for DevicePluginManager {
 }
 
 impl DevicePluginManager {
-    /// Creates the directory and serves `kubelet.sock` in it (a stale socket
-    /// left by an earlier kubelet is replaced, so plugins see it re-created
-    /// and register again). Must run inside a Tokio runtime.
+    /// Creates the directory and serves `kubelet.sock` in it (replacing a stale
+    /// socket left by an earlier kubelet). When
+    /// [`DevicePluginConfig::clear_plugin_sockets`] is enabled (default only
+    /// for [`DEFAULT_DEVICE_PLUGIN_DIR`]), pre-existing direct-child
+    /// non-hidden `*.sock` Unix sockets in the pinned non-symlink directory
+    /// are then unlinked so plugins watching their own socket restart and
+    /// and register again. Symlinks, non-sockets, lock files and nested
+    /// directories are left untouched, and nothing is removed if a live
+    /// kubelet already serves `kubelet.sock`. Must run inside a Tokio runtime.
     ///
     /// # Errors
     /// Directory creation or bind failures; `AddrInUse` if a live kubelet
@@ -145,18 +185,21 @@ impl DevicePluginManager {
             .mode(0o750)
             .create(&cfg.dir)?;
         let socket = cfg.dir.join(KUBELET_SOCKET);
+        let clear_plugin_sockets = cfg.clear_plugin_sockets;
         let shared = Arc::new(Shared {
             registry: DeviceRegistry::new(cfg.max_resources),
             cfg,
             next_gen: AtomicU64::new(0),
             stop: watch::channel(false).0,
         });
-        let server = serve_uds(
-            &socket,
-            Arc::new(Registration {
-                shared: Arc::clone(&shared),
-            }),
-        )?;
+        let handler = Arc::new(Registration {
+            shared: Arc::clone(&shared),
+        });
+        let server = if clear_plugin_sockets {
+            serve_uds_clearing_siblings(&socket, handler)?
+        } else {
+            serve_uds(&socket, handler)?
+        };
         let sweeper = tokio::spawn(sweep(Arc::clone(&shared)));
         Ok(Self {
             shared,
@@ -458,5 +501,30 @@ mod tests {
             let e = validate(&req(VERSION, bad, "a.b/c")).unwrap_err();
             assert!(e.contains("socket name"), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn clear_plugin_sockets_defaults_only_to_upstream_dir() {
+        assert!(DevicePluginConfig::default().clear_plugin_sockets);
+        assert!(DevicePluginConfig::new(DEFAULT_DEVICE_PLUGIN_DIR).clear_plugin_sockets);
+        assert!(
+            DevicePluginConfig::new(format!("{DEFAULT_DEVICE_PLUGIN_DIR}/")).clear_plugin_sockets
+        );
+        assert!(!DevicePluginConfig::new("/run").clear_plugin_sockets);
+        assert!(!DevicePluginConfig::new("/run/dp").clear_plugin_sockets);
+        assert!(
+            !DevicePluginConfig::new("/var/lib/kubelet/device-plugins/../../run")
+                .clear_plugin_sockets
+        );
+        assert!(
+            DevicePluginConfig::new("/run/dp")
+                .with_clear_plugin_sockets(true)
+                .clear_plugin_sockets
+        );
+        assert!(
+            !DevicePluginConfig::new(DEFAULT_DEVICE_PLUGIN_DIR)
+                .with_clear_plugin_sockets(false)
+                .clear_plugin_sockets
+        );
     }
 }

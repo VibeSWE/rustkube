@@ -277,6 +277,90 @@ impl SocketLock {
         )?;
         Ok(())
     }
+
+    /// Snapshots direct-child, non-hidden `*.sock` Unix sockets in the pinned
+    /// parent directory (excluding [`Self::name`]). Symlinks are never followed
+    /// or recorded; callers invoke this before `bind` and pass the snapshot to
+    /// [`Self::clear_sibling_sockets`] after `bind` succeeds.
+    fn snapshot_sibling_sockets(&self, path: &Path) -> io::Result<Vec<(OsString, (u64, u64))>> {
+        use std::ffi::OsStr;
+
+        use rustix::fs::{AtFlags, Dir, Mode, OFlags};
+
+        self.check_parent(path)?;
+        let parent_st = rustix::fs::lstat(socket_parent(path))?;
+        if rustix::fs::FileType::from_raw_mode(parent_st.st_mode) != rustix::fs::FileType::Directory
+        {
+            // Never sweep sibling sockets through a symlinked directory path
+            // (e.g. `/var/lib/kubelet/device-plugins -> /run`).
+            return Ok(Vec::new());
+        }
+        let dir = rustix::fs::openat(
+            &self.parent,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        if dev_ino(&rustix::fs::fstat(&dir)?) != dev_ino(&rustix::fs::fstat(&self.parent)?) {
+            return Err(socket_changed(path));
+        }
+        let own = self.name.as_bytes();
+        let mut out = Vec::new();
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == own
+                || bytes.starts_with(b".")
+                || !bytes.ends_with(b".sock")
+                || bytes.contains(&b'/')
+                || bytes.contains(&b'\0')
+            {
+                continue;
+            }
+            let st = match rustix::fs::statat(&self.parent, bytes, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if is_socket(&st) {
+                out.push((OsStr::from_bytes(bytes).to_owned(), dev_ino(&st)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unlinks each previously snapshotted sibling socket only if the parent
+    /// directory is still `path`'s parent and the entry is still the exact
+    /// same non-symlink socket inode (and never `ours` or [`Self::name`]).
+    fn clear_sibling_sockets(
+        &self,
+        path: &Path,
+        candidates: &[(OsString, (u64, u64))],
+        ours: (u64, u64),
+    ) {
+        use rustix::fs::AtFlags;
+
+        for (name, expected) in candidates {
+            if *expected == ours || name == &self.name {
+                continue;
+            }
+            if self.check_parent(path).is_err() {
+                break;
+            }
+            let matches = match rustix::fs::statat(
+                &self.parent,
+                name.as_bytes(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(st) => is_socket(&st) && dev_ino(&st) == *expected,
+                Err(_) => false,
+            };
+            if matches {
+                let _removed =
+                    rustix::fs::unlinkat(&self.parent, name.as_bytes(), AtFlags::empty());
+            }
+        }
+    }
 }
 
 fn is_socket(st: &rustix::fs::Stat) -> bool {
@@ -505,6 +589,35 @@ pub fn serve_uds<H: GrpcHandler>(path: &Path, handler: Arc<H>) -> io::Result<Grp
     serve_uds_with(path, handler, ServeOptions::default())
 }
 
+/// Binds `path` (replacing a stale socket), then removes pre-existing
+/// direct-child, non-hidden `*.sock` Unix sockets in the same pinned directory
+/// that were present before `path` was bound.
+///
+/// Used by the device-plugin registration server (`kubelet.sock`) to implement
+/// the upstream kubelet restart handshake (plugins that watch their own socket
+/// for removal — such as the Intel GPU plugin — restart and re-register). Both
+/// the pre-bind snapshot and the post-bind unlink run under the exclusive
+/// `<path>.lock` critical section, only after `path` is confirmed not live:
+///
+/// * a live server already serving `path` fails with `AddrInUse` (or
+///   `WouldBlock` on a full accept queue) without touching any sibling socket;
+/// * plugins reacting to their socket's removal immediately find `path` bound
+///   and listening;
+/// * any socket created or replaced with a new inode after `path` was bound is
+///   left untouched;
+/// * symlinks, regular files (including `<path>.lock` and checkpoints),
+///   directories, FIFOs, hidden entries, non-`.sock` sockets and nested
+///   subdirectories are never followed or removed.
+///
+/// # Errors
+/// As [`serve_uds`].
+pub fn serve_uds_clearing_siblings<H: GrpcHandler>(
+    path: &Path,
+    handler: Arc<H>,
+) -> io::Result<GrpcServerHandle> {
+    serve_uds_inner(path, handler, ServeOptions::default(), true)
+}
+
 /// [`serve_uds`] with explicit resource bounds.
 ///
 /// # Errors
@@ -513,6 +626,15 @@ pub fn serve_uds_with<H: GrpcHandler>(
     path: &Path,
     handler: Arc<H>,
     opts: ServeOptions,
+) -> io::Result<GrpcServerHandle> {
+    serve_uds_inner(path, handler, opts, false)
+}
+
+fn serve_uds_inner<H: GrpcHandler>(
+    path: &Path,
+    handler: Arc<H>,
+    opts: ServeOptions,
+    clear_siblings: bool,
 ) -> io::Result<GrpcServerHandle> {
     if opts.max_connections == 0
         || opts.max_concurrent_calls == 0
@@ -529,6 +651,11 @@ pub fn serve_uds_with<H: GrpcHandler>(
         rustix::net::SocketAddrUnix::new(path)?;
         let lock = lock_socket_path(path)?;
         clear_stale_socket(&lock, path)?;
+        let siblings = if clear_siblings {
+            lock.snapshot_sibling_sockets(path)?
+        } else {
+            Vec::new()
+        };
         lock.check_parent(path)?;
         // Bind through the same directory as the probe and unlink.
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", lock.parent.as_raw_fd()));
@@ -540,7 +667,11 @@ pub fn serve_uds_with<H: GrpcHandler>(
         if dev_ino(&rustix::fs::lstat(path)?) != dev_ino(&inode) {
             return Err(socket_changed(path));
         }
-        (listener, Some(dev_ino(&inode)))
+        let ours = dev_ino(&inode);
+        if clear_siblings && !siblings.is_empty() {
+            lock.clear_sibling_sockets(path, &siblings, ours);
+        }
+        (listener, Some(ours))
     };
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn(accept_loop(listener, handler, opts, stop_rx));
@@ -1114,5 +1245,149 @@ mod tests {
         srv.shutdown(T).await;
         pending.await.unwrap().unwrap();
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn sibling_cleanup_skips_replaced_inodes_and_swapped_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dp");
+        let moved = tmp.path().join("dp-moved");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("kubelet.sock");
+        let replaced = dir.join("replaced.sock");
+        let kept_on_swap = dir.join("swap.sock");
+        let old_srv = std::os::unix::net::UnixListener::bind(&replaced).unwrap();
+        let _swap_srv = std::os::unix::net::UnixListener::bind(&kept_on_swap).unwrap();
+
+        let lock = lock_socket_path(&path).unwrap();
+        let snap = lock.snapshot_sibling_sockets(&path).unwrap();
+        assert_eq!(snap.len(), 2);
+
+        // Replace `replaced.sock` with a fresh socket inode (simulating a
+        // plugin that recreated its socket after `kubelet.sock` was bound).
+        drop(old_srv);
+        std::fs::remove_file(&replaced).unwrap();
+        let _new_srv = std::os::unix::net::UnixListener::bind(&replaced).unwrap();
+        let new_ino = std::fs::symlink_metadata(&replaced).unwrap().ino();
+
+        // Only pass `replaced.sock` first to verify inode-mismatch preservation.
+        let only_replaced: Vec<_> = snap
+            .iter()
+            .filter(|(n, _)| n == "replaced.sock")
+            .cloned()
+            .collect();
+        lock.clear_sibling_sockets(&path, &only_replaced, (0, 0));
+        assert_eq!(std::fs::symlink_metadata(&replaced).unwrap().ino(), new_ino);
+
+        // Swap the parent directory: cleanup must abort without unlinking.
+        let swap_ino = std::fs::symlink_metadata(&kept_on_swap).unwrap().ino();
+        std::fs::rename(&dir, &moved).unwrap();
+        lock.clear_sibling_sockets(&path, &snap, (0, 0));
+        assert_eq!(
+            std::fs::symlink_metadata(moved.join("swap.sock"))
+                .unwrap()
+                .ino(),
+            swap_ino
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_uds_clearing_siblings_respects_guard_and_scope() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("kubelet.sock");
+        let live_sibling = dir.join("live.sock");
+        let stale_sibling = dir.join("stale.sock");
+        let _live = UnixListener::bind(&live_sibling).unwrap();
+        let live_ino = std::fs::symlink_metadata(&live_sibling).unwrap().ino();
+        drop(UnixListener::bind(&stale_sibling).unwrap());
+        let stale_ino = std::fs::symlink_metadata(&stale_sibling).unwrap().ino();
+        let victim = outside.path().join("victim.sock");
+        let _victim_srv = UnixListener::bind(&victim).unwrap();
+        let victim_ino = std::fs::symlink_metadata(&victim).unwrap().ino();
+        let link = dir.join("link.sock");
+        symlink(&victim, &link).unwrap();
+        let hidden = dir.join(".hidden.sock");
+        let _hidden_srv = UnixListener::bind(&hidden).unwrap();
+        let no_ext = dir.join("other");
+        let _no_ext_srv = UnixListener::bind(&no_ext).unwrap();
+        let reg = dir.join("checkpoint");
+        std::fs::write(&reg, b"data").unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let nested = sub.join("nested.sock");
+        let _nested_srv = UnixListener::bind(&nested).unwrap();
+
+        // Live listener on kubelet.sock -> AddrInUse, siblings untouched.
+        let incumbent = serve_uds(&path, slow(0)).unwrap();
+        let err = serve_uds_clearing_siblings(&path, slow(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        assert_eq!(
+            std::fs::symlink_metadata(&live_sibling).unwrap().ino(),
+            live_ino
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&stale_sibling).unwrap().ino(),
+            stale_ino
+        );
+        incumbent.shutdown(T).await;
+
+        // Non-socket at kubelet.sock -> AlreadyExists, siblings untouched.
+        std::fs::write(&path, b"not-a-socket").unwrap();
+        let err = serve_uds_clearing_siblings(&path, slow(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(
+            std::fs::symlink_metadata(&live_sibling).unwrap().ino(),
+            live_ino
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        // Plain serve_uds leaves sibling sockets untouched.
+        let plain = serve_uds(&path, slow(0)).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&live_sibling).unwrap().ino(),
+            live_ino
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&stale_sibling).unwrap().ino(),
+            stale_ino
+        );
+        plain.shutdown(T).await;
+
+        // serve_uds_clearing_siblings removes live + stale `*.sock` siblings
+        // and preserves everything outside scope (including kubelet.sock.lock).
+        let srv = serve_uds_clearing_siblings(&path, slow(0)).unwrap();
+        assert!(path.exists());
+        assert!(dir.join("kubelet.sock.lock").exists());
+        assert!(!live_sibling.exists());
+        assert!(!stale_sibling.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert_eq!(
+            std::fs::symlink_metadata(&victim).unwrap().ino(),
+            victim_ino
+        );
+        assert!(hidden.exists());
+        assert!(no_ext.exists());
+        assert_eq!(std::fs::read(&reg).unwrap(), b"data");
+        assert!(nested.exists());
+        srv.shutdown(T).await;
+
+        // A symlinked directory path never clears sibling sockets in its target.
+        let sym_target = tempfile::tempdir().unwrap();
+        let target_sock = sym_target.path().join("keep.sock");
+        let _target_srv = UnixListener::bind(&target_sock).unwrap();
+        let target_ino = std::fs::symlink_metadata(&target_sock).unwrap().ino();
+        let sym_dir = outside.path().join("dp-link");
+        symlink(sym_target.path(), &sym_dir).unwrap();
+        let sym_srv = serve_uds_clearing_siblings(&sym_dir.join("kubelet.sock"), slow(0)).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&target_sock).unwrap().ino(),
+            target_ino
+        );
+        sym_srv.shutdown(T).await;
     }
 }

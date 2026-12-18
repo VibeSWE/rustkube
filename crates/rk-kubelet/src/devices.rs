@@ -133,10 +133,28 @@ pub const DEFAULT_PLUGIN_DIR: &str = rk_device_plugin::api::DEFAULT_DEVICE_PLUGI
 
 impl DevicePluginsHandle {
     /// Serves `kubelet.sock` in `dir` (created 0750) while the runtime can
-    /// create device nodes.
+    /// create device nodes. Pre-existing `*.sock` sibling sockets are cleared
+    /// only when `dir` is [`DEFAULT_PLUGIN_DIR`]; custom directories leave
+    /// other sockets untouched.
     #[must_use]
     pub fn serve_dir(dir: impl Into<std::path::PathBuf>) -> Self {
         Self(Arc::new(rk_device_plugin::DevicePluginConfig::new(dir)))
+    }
+
+    /// Like [`Self::serve_dir`], opting a custom dedicated directory in to
+    /// removing pre-existing direct-child non-hidden `*.sock` sockets on start
+    /// when `clear_plugin_sockets` is `true` (never use on a shared directory
+    /// such as `/run`). [`DEFAULT_PLUGIN_DIR`] always enables cleanup.
+    #[must_use]
+    pub fn serve_dir_with_cleanup(
+        dir: impl Into<std::path::PathBuf>,
+        clear_plugin_sockets: bool,
+    ) -> Self {
+        let mut cfg = rk_device_plugin::DevicePluginConfig::new(dir);
+        if clear_plugin_sockets {
+            cfg.clear_plugin_sockets = true;
+        }
+        Self(Arc::new(cfg))
     }
 }
 

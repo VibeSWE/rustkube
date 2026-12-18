@@ -5329,10 +5329,12 @@ where
     rk_kubelet::log_layout::ensure_log_dirs(&config.log_layout())
         .map_err(|e| err_kubelet(format!("create kubelet log directories: {e}")))?;
     open_kubelet_checkpoints(&mut kcfg)?;
-    kcfg.device_plugins = config
-        .device_plugin_dir
-        .clone()
-        .map(rk_kubelet::devices::DevicePluginsHandle::serve_dir);
+    kcfg.device_plugins = config.device_plugin_dir.clone().map(|dir| {
+        rk_kubelet::devices::DevicePluginsHandle::serve_dir_with_cleanup(
+            dir,
+            config.clear_device_plugin_sockets,
+        )
+    });
     let run_dir = socket
         .parent()
         .map_or_else(|| PathBuf::from(DEFAULT_RUN_DIR), Path::to_path_buf);

@@ -287,7 +287,16 @@ options:
                                   (default: the one routing to the first pool)
   --device-plugin-dir <PATH>      device plugin dir: kubelet.sock is served there while the
                                   runtime can create device nodes (default:
-                                  /var/lib/kubelet/device-plugins; empty: no device plugins)
+                                  /var/lib/kubelet/device-plugins; empty: no device plugins).
+                                  On the default dir, pre-existing non-hidden *.sock sockets
+                                  are unlinked after kubelet.sock binds so plugins watching
+                                  their own socket restart and re-register; custom dirs leave
+                                  other sockets alone unless --clear-device-plugin-sockets is
+                                  set
+  --clear-device-plugin-sockets   opt in to removing pre-existing non-hidden *.sock sockets
+                                  on start in a custom dedicated --device-plugin-dir (never
+                                  use on a shared directory such as /run; default: off for
+                                  custom paths, always on for the default path)
   -h, --help                      show this help
 
 preserved / imported Nodes (after `rustkube migrate import-snapshot`):
@@ -654,6 +663,12 @@ pub struct AgentConfig {
     /// plugins): with a real runtime the kubelet serves `kubelet.sock`
     /// there while the runtime can create device nodes (F-300).
     pub device_plugin_dir: Option<PathBuf>,
+    /// Opt in to removing pre-existing non-hidden `*.sock` sockets on start in
+    /// a custom dedicated [`Self::device_plugin_dir`]
+    /// (`--clear-device-plugin-sockets`). Always enabled for the default
+    /// `/var/lib/kubelet/device-plugins`; never enable on a shared directory
+    /// such as `/run`.
+    pub clear_device_plugin_sockets: bool,
     /// The bridge prerequisite of [`AgentNetpol::Fake`] (tests; `None`:
     /// no bridge in use).
     pub netpol_bridge_probe: Option<NetpolBridgeProbe>,
@@ -709,6 +724,7 @@ impl AgentConfig {
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             drain_on_sleep: true,
             device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
+            clear_device_plugin_sockets: false,
             netpol_bridge_probe: None,
             local_csi: true,
             adopt_k3s_local_path: false,
@@ -915,6 +931,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
     let mut drain_on_sleep = true;
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
+    let mut clear_device_plugin_sockets = false;
     let (mut local_csi, mut adopt_k3s_local_path) = (true, false);
     let mut i = 0;
     while let Some(arg) = args.get(i) {
@@ -953,6 +970,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--allow-absolute-oci-tar-paths" => {
                 allow_absolute_oci_tar_paths = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
+            "--clear-device-plugin-sockets" => {
+                clear_device_plugin_sockets = bool_switch(flag, inline.as_deref())?;
                 i += 1;
                 continue;
             }
@@ -1152,6 +1174,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         cfg.node_shutdown = node_shutdown;
         cfg.drain_on_sleep = drain_on_sleep;
         cfg.device_plugin_dir = device_plugin_dir;
+        cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
         cfg.local_csi = local_csi;
         cfg.adopt_k3s_local_path = adopt_k3s_local_path;
         cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
@@ -1222,6 +1245,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     cfg.node_shutdown = node_shutdown;
     cfg.drain_on_sleep = drain_on_sleep;
     cfg.device_plugin_dir = device_plugin_dir;
+    cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
     cfg.local_csi = local_csi;
     cfg.adopt_k3s_local_path = adopt_k3s_local_path;
     cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
@@ -2891,10 +2915,12 @@ impl AgentKubelet {
                     .map_err(|e| agent_err(format!("create kubelet log directories: {e}")))?;
                 let (checkpoints, runtime) = init_agent_rt(cfg, &kcfg.root_dir, socket)?;
                 kcfg.checkpoints = Some(checkpoints);
-                kcfg.device_plugins = cfg
-                    .device_plugin_dir
-                    .clone()
-                    .map(rk_kubelet::devices::DevicePluginsHandle::serve_dir);
+                kcfg.device_plugins = cfg.device_plugin_dir.clone().map(|dir| {
+                    rk_kubelet::devices::DevicePluginsHandle::serve_dir_with_cleanup(
+                        dir,
+                        cfg.clear_device_plugin_sockets,
+                    )
+                });
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), cfg.registry_config()?)
                         .map(|s| s.with_unpack_options(cfg.oci_unpack_options()))
@@ -5892,87 +5918,7 @@ mod tests {
         assert!(USAGE.contains("--shutdown-grace-period-critical-pods <DUR>"));
     }
 
-    /// `--no-drain-on-sleep` (default: drain on sleep) and the control
-    /// commands' flags.
-    #[test]
-    #[allow(clippy::unreachable)]
-    fn parses_drain_on_sleep_and_control_flags() {
-        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
-        let parse = |extra: &[&str]| {
-            let mut a = base.to_vec();
-            a.extend_from_slice(extra);
-            parse_args(&args(&a)).map(|c| match c {
-                AgentCommand::Run(cfg) => cfg.drain_on_sleep,
-                other => unreachable!("unexpected parse result: {other:?}"),
-            })
-        };
-        assert_eq!(parse(&[]), Ok(true));
-        assert_eq!(parse(&["--no-drain-on-sleep"]), Ok(false));
-        assert!(USAGE.contains("--no-drain-on-sleep"));
-        let dp = |extra: &[&str]| {
-            let mut a = base.to_vec();
-            a.extend_from_slice(extra);
-            parse_args(&args(&a)).map(|c| match c {
-                AgentCommand::Run(cfg) => cfg.device_plugin_dir,
-                other => unreachable!("unexpected parse result: {other:?}"),
-            })
-        };
-        let dir = |p: &str| Ok(Some(PathBuf::from(p)));
-        assert_eq!(dp(&[]), dir("/var/lib/kubelet/device-plugins"));
-        assert_eq!(dp(&["--device-plugin-dir", "/run/dp"]), dir("/run/dp"));
-        assert_eq!(dp(&["--device-plugin-dir="]), Ok(None));
-        assert!(USAGE.contains("--device-plugin-dir <PATH>"));
-
-        let drain = ["--data-dir", "--grace", "--critical", "--if-running"];
-        let a = parse_control_args(
-            &args(&[
-                "--grace=1m",
-                "--critical",
-                "15s",
-                "--data-dir",
-                "/d",
-                "--if-running",
-            ]),
-            &drain,
-        )
-        .expect("drain flags");
-        assert_eq!(
-            (a.grace, a.critical, a.data_dir.as_deref(), a.if_running),
-            (
-                Some(Duration::from_secs(60)),
-                Some(Duration::from_secs(15)),
-                Some(Path::new("/d")),
-                true
-            )
-        );
-        let rejoin = ["--data-dir", "--if-running"];
-        assert!(parse_control_args(&args(&["--grace", "5s"]), &rejoin).is_err());
-        assert!(parse_control_args(&args(&["--grace"]), &drain).is_err());
-        assert!(parse_control_args(&args(&["--grace", "5x"]), &drain).is_err());
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let missing = std::env::temp_dir().join("rk-no-agent-here");
-        let dir = missing.to_string_lossy().into_owned();
-        assert_eq!(
-            run(&args(&["status", "--data-dir", &dir]), &mut out, &mut err),
-            3,
-            "no agent running"
-        );
-        assert_eq!(
-            run(
-                &args(&["rejoin", "--if-running", "--data-dir", &dir]),
-                &mut out,
-                &mut err
-            ),
-            0
-        );
-        assert_eq!(
-            run(&args(&["drain", "--critical", "5s"]), &mut out, &mut err),
-            2,
-            "usage error"
-        );
-    }
+    mod device_plugin_tests;
 
     #[test]
     #[allow(clippy::unreachable)]
