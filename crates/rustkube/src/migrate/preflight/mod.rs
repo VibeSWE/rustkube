@@ -33,6 +33,12 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+use rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+use rk_authn::csr::{NODE_CN_PREFIX, NODES_GROUP, usages};
+use rk_controller_manager::csr::{
+    CLAIM_NAME_PREFIX, CLAIM_NAMESPACE, REASON_NODE_IDENTITY_CLAIMED,
+};
+use rk_kubelet::config::{default_kubelet_version, defaults::NODE_LEASE_NAMESPACE};
 use rustkube_server_single::config::{DEFAULT_DATA_DIR, DEFAULT_NODE_NAME, ServerConfig};
 use rustkube_server_single::csi::{
     K3S_LOCAL_PATH_ROOT, check_no_driver_csi_preflight, run_node_csi_preflight,
@@ -42,6 +48,7 @@ use rustkube_server_single::redact::{redact_text, redact_value};
 use rustkube_server_single::store::KmsConfig;
 use serde_json::{Value, json};
 
+use crate::agent::{CLIENT_CERT_FILE, DEFAULT_AGENT_DATA_DIR};
 use crate::{help, usage_or_json, wants_json};
 
 use super::import_kms::{self, KmsFlags};
@@ -116,6 +123,14 @@ usage: rustkube migrate preflight [SOURCE] [flags]
       --k3s-token-file PATH       K3s server token backup (existence only; unread)
       --k3s-tls-backup PATH       K3s server TLS/PKI backup (existence only; unread)
       --k3s-encryption-config P   K3s encryption config backup (existence only; unread)
+
+  Preserved Node identities:
+      Imported Nodes keep their UID, spec, and status verbatim, so they may show
+      Ready with stale K3s heartbeats even before any RustKube worker joins.
+      Normal bootstrap-token enrollment for those names is denied with
+      NodeIdentityAlreadyClaimed. Pass SOURCE to inspect preserved Nodes and
+      view the operator-authorized client CSR, pre-seed/rotation, and fresh
+      post-join verification procedure (also summarized in `rustkube agent --help`).
 
   Output:
   -o, --output text|json          output format (default text)
@@ -552,6 +567,11 @@ fn evaluate_snapshot(
             "pass <SOURCE> to validate every object with RustKube's storage codecs",
             json!({ "supplied": false }),
         ));
+        checks.push(unverified_preserved_nodes(
+            "source snapshot not supplied; preserved Node identities were not checked",
+            "pass <SOURCE> to inspect preserved Node identities and stale snapshot status",
+            json!({ "supplied": false }),
+        ));
         return None;
     };
 
@@ -581,6 +601,11 @@ fn evaluate_snapshot(
                 "resolve the snapshot.source blocker first",
                 json!({ "source_loaded": false }),
             ));
+            checks.push(unverified_preserved_nodes(
+                "preserved Node check skipped because the source snapshot could not be read",
+                "resolve the snapshot.source blocker first",
+                json!({ "source_loaded": false }),
+            ));
             return None;
         }
     };
@@ -594,6 +619,7 @@ fn evaluate_snapshot(
     );
     let inv = storage::extract_inventory(&src, &plan);
     evaluate_snapshot_plan(opts, &mut plan, checks);
+    checks.push(evaluate_preserved_nodes(opts, &inv));
     Some((plan, inv))
 }
 
@@ -785,6 +811,169 @@ fn evaluate_snapshot_plan(opts: &Options, plan: &mut Plan, checks: &mut Vec<Chec
             json!({ "secret_count": secret_count, "mode": "plaintext" }),
         ));
     }
+}
+
+fn unverified_preserved_nodes(message: &str, remediation: &str, details: Value) -> Check {
+    Check::unverified(
+        "snapshot.preserved_nodes",
+        "snapshot",
+        message,
+        remediation,
+        details,
+    )
+}
+
+fn format_node_names(nodes: &[storage::NodeInfo]) -> String {
+    const MAX_LISTED: usize = 8;
+    let shown: Vec<&str> = nodes
+        .iter()
+        .take(MAX_LISTED)
+        .map(|n| n.name.as_str())
+        .collect();
+    let extra = nodes.len().saturating_sub(shown.len());
+    if extra > 0 {
+        format!("{} (+{extra} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_preserved_nodes(opts: &Options, inv: &storage::SnapshotInventory) -> Check {
+    if inv.nodes.is_empty() {
+        return Check::new(
+            Status::Pass,
+            "snapshot.preserved_nodes",
+            "snapshot",
+            "no preserved Node objects in snapshot",
+            "",
+            json!({
+                "preserved_count": 0,
+                "stale_ready_count": 0,
+                "nodes": [],
+            }),
+        );
+    }
+
+    let stale_ready_nodes: Vec<&str> = inv
+        .nodes
+        .iter()
+        .filter(|n| n.ready_status.as_deref() == Some("True"))
+        .map(|n| n.name.as_str())
+        .collect();
+    let target_node_preserved = opts
+        .node_name
+        .as_deref()
+        .is_some_and(|target| inv.nodes.iter().any(|n| n.name == target));
+    let nodes_json: Vec<Value> = inv
+        .nodes
+        .iter()
+        .map(|n| {
+            json!({
+                "name": n.name,
+                "uid": n.uid,
+                "ready_status": n.ready_status,
+                "last_heartbeat_time": n.last_heartbeat_time,
+                "kubelet_version": n.kubelet_version,
+            })
+        })
+        .collect();
+    let names = format_node_names(&inv.nodes);
+    let message = if stale_ready_nodes.is_empty() {
+        format!(
+            "{} preserved Node object(s) ({names}) will be imported verbatim (status and \
+             heartbeats come from the snapshot, not a live RustKube worker); normal agent \
+             bootstrap-token enrollment for these names will be denied with \
+             {REASON_NODE_IDENTITY_CLAIMED}",
+            inv.nodes.len(),
+        )
+    } else {
+        format!(
+            "{} preserved Node object(s) ({names}) will be imported verbatim ({} show Ready=True \
+             with stale snapshot heartbeats even before any RustKube worker joins); normal agent \
+             bootstrap-token enrollment for these names will be denied with \
+             {REASON_NODE_IDENTITY_CLAIMED}",
+            inv.nodes.len(),
+            stale_ready_nodes.len(),
+        )
+    };
+
+    let subject_fmt = format!("CN={NODE_CN_PREFIX}<node>, O={NODES_GROUP}");
+    let cert_path_fmt = format!("<agent-data-dir>/pki/{CLIENT_CERT_FILE}");
+    let claim_fmt = format!("{CLAIM_NAMESPACE}/{CLAIM_NAME_PREFIX}<node>");
+    let expected_kubelet_version = default_kubelet_version();
+    let signals = [
+        "Node metadata.uid matches the preserved snapshot UID (not deleted or recreated)".to_owned(),
+        "Node Ready condition lastHeartbeatTime is strictly newer than the snapshot timestamp and cutover start".to_owned(),
+        format!(
+            "Node status.nodeInfo.kubeletVersion updated from the source cluster to RustKube (e.g. {expected_kubelet_version})"
+        ),
+        format!(
+            "Lease {NODE_LEASE_NAMESPACE}/<node> holderIdentity is <node> with spec.renewTime strictly newer than the snapshot timestamp"
+        ),
+        format!("durable node-claim ConfigMap {claim_fmt} exists after operator CSR issuance"),
+    ];
+    let remediation = format!(
+        "do not delete or recreate Nodes, relax identity protection, or approve bootstrap-token \
+         CSRs; for each worker keeping its preserved Node name <node>: \
+         (1) generate a private key and PKCS#10 CSR with subject {subject_fmt}; \
+         (2) as an operator (system:masters), submit a certificates.k8s.io/v1 \
+         CertificateSigningRequest with signerName={SIGNER_KUBE_APISERVER_CLIENT_KUBELET} and \
+         usages [{}, {}], then approve it (`kubectl certificate approve <csr>`) so the signer \
+         issues the certificate and records {claim_fmt}; \
+         (3) pre-seed {cert_path_fmt} (default {DEFAULT_AGENT_DATA_DIR}/pki/{CLIENT_CERT_FILE}, \
+         mode 0600, non-symlink, pki dir 0700) with the signed certificate PEM followed by its \
+         private key PEM, then start `rustkube agent` in bootstrap mode (`--server`, `--ca-cert`, \
+         `--bootstrap-token-file` — unread once the cert exists; avoid `--kubeconfig` if you want \
+         automatic rotation) so it reuses the cert, preserves the Node UID, and rotates via \
+         selfnodeclient; \
+         (4) do not trust imported Ready status: verify unchanged metadata.uid, Ready \
+         lastHeartbeatTime strictly newer than the snapshot timestamp, \
+         status.nodeInfo.kubeletVersion updated to RustKube ({expected_kubelet_version}), and a \
+         fresh {NODE_LEASE_NAMESPACE}/<node> renewTime",
+        usages::DIGITAL_SIGNATURE,
+        usages::CLIENT_AUTH,
+    );
+
+    Check::new(
+        Status::Warn,
+        "snapshot.preserved_nodes",
+        "snapshot",
+        message,
+        remediation,
+        json!({
+            "preserved_count": inv.nodes.len(),
+            "stale_ready_count": stale_ready_nodes.len(),
+            "stale_ready_nodes": stale_ready_nodes,
+            "target_node_preserved": target_node_preserved,
+            "nodes": nodes_json,
+            "bootstrap_denial_reason": REASON_NODE_IDENTITY_CLAIMED,
+            "signer_name": SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+            "subject_format": subject_fmt,
+            "usages": [usages::DIGITAL_SIGNATURE, usages::CLIENT_AUTH],
+            "client_cert_path": cert_path_fmt,
+            "default_agent_data_dir": DEFAULT_AGENT_DATA_DIR,
+            "claim_configmap_format": claim_fmt,
+            "expected_kubelet_version": expected_kubelet_version,
+            "post_join_verification_signals": signals,
+        }),
+    )
+}
+
+/// Concise operator-facing hint appended when a kubelet client CSR is denied
+/// with [`REASON_NODE_IDENTITY_CLAIMED`]; empty for all other reasons.
+#[must_use]
+pub(crate) fn preserved_node_denial_hint(reason: &str, node: &str) -> String {
+    if reason != REASON_NODE_IDENTITY_CLAIMED {
+        return String::new();
+    }
+    format!(
+        " (if `{node}` is a preserved/imported Node, do not delete/recreate it or approve \
+         bootstrap-token CSRs; as system:masters submit and approve a \
+         {SIGNER_KUBE_APISERVER_CLIENT_KUBELET} CSR for CN={NODE_CN_PREFIX}{node}, \
+         O={NODES_GROUP}, pre-seed <data-dir>/pki/{CLIENT_CERT_FILE} (0600, cert+key PEM), \
+         and restart the agent; see `rustkube migrate preflight`)"
+    )
 }
 
 fn seal_and_encode_check(opts: &Options, plan: &mut Plan) -> (String, Option<u64>, Option<String>) {

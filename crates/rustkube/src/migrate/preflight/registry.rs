@@ -840,7 +840,7 @@ mod tests {
             let mut buf = [0u8; 1024];
             let n = sock.read(&mut buf).unwrap_or(0);
             let resp = format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            let _ = sock.write_all(resp.as_bytes());
+            drop(sock.write_all(resp.as_bytes()));
             String::from_utf8_lossy(&buf[..n]).into_owned()
         });
         (addr, handle)
@@ -894,7 +894,7 @@ mod tests {
             &[redir_addr],
             Duration::from_secs(1),
         );
-        let _ = handle.join();
+        drop(handle.join());
         assert!(!res.reachable);
         assert_eq!(res.http_status, Some(302));
     }
@@ -904,7 +904,7 @@ mod tests {
         let (ok_addr, handle) = spawn_once_http("HTTP/1.1 200 OK");
         let authority = format!("localhost:{}", ok_addr.port());
         let res = probe_loopback_http(&authority);
-        let _ = handle.join();
+        drop(handle.join());
         assert!(res.reachable, "{authority}: {res:?}");
         assert_eq!(res.http_status, Some(200));
     }

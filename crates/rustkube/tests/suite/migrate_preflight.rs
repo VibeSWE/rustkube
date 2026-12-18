@@ -1347,3 +1347,261 @@ fn backup_coverage_pv_data_data_dir_and_network_policy() {
     );
     assert_eq!(find_check(&v, "snapshot.plan")["status"], "block");
 }
+
+fn sample_node(
+    name: &str,
+    uid: &str,
+    ready: Option<&str>,
+    heartbeat: Option<&str>,
+    kubelet_version: &str,
+) -> Value {
+    let mut conditions = Vec::new();
+    if let Some(status) = ready {
+        let mut cond = json!({
+            "type": "Ready",
+            "status": status,
+        });
+        if let Some(hb) = heartbeat {
+            cond["lastHeartbeatTime"] = json!(hb);
+        }
+        conditions.push(cond);
+    }
+    json!({
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": { "name": name, "uid": uid },
+        "spec": { "podCIDR": "10.42.0.0/24" },
+        "status": {
+            "conditions": conditions,
+            "nodeInfo": { "kubeletVersion": kubelet_version }
+        }
+    })
+}
+
+#[test]
+fn preserved_nodes_warn_with_operator_csr_and_fresh_post_join_signals() {
+    let root = test_dir("preflight-preserved-nodes");
+    let snap = root.join("three-workers.json");
+    // Deliberately unsorted to verify deterministic sorting by node name.
+    write_bundle(
+        &snap,
+        vec![
+            sample_node(
+                "worker-3",
+                "uid-node-3",
+                Some("True"),
+                Some("2026-01-10T12:00:03Z"),
+                "v1.31.4+k3s1",
+            ),
+            sample_node(
+                "worker-1",
+                "uid-node-1",
+                Some("True"),
+                Some("2026-01-10T12:00:01Z"),
+                "v1.31.4+k3s1",
+            ),
+            sample_node(
+                "worker-2",
+                "uid-node-2",
+                Some("True"),
+                Some("2026-01-10T12:00:02Z"),
+                "v1.31.4+k3s1",
+            ),
+        ],
+    );
+
+    let before = snapshot_tree(&root);
+    let args = [
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--node-name",
+        "worker-2",
+        "-o",
+        "json",
+    ];
+    let o1 = cli(&args);
+    let o2 = cli(&args);
+    assert_eq!(o1.code, 0, "stdout={} stderr={}", o1.stdout, o1.stderr);
+    assert!(o1.stderr.is_empty());
+    assert_eq!(o1.stdout, o2.stdout, "JSON output must be deterministic");
+    assert_eq!(before, snapshot_tree(&root), "preflight must be read-only");
+
+    let v = parse_json(&o1.stdout);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["has_warnings"], true);
+    assert_eq!(v["counts"]["block"], 0);
+    assert_eq!(v["counts"]["warn"], 1);
+    assert!(
+        v["offline_limits"].as_array().unwrap().iter().any(|l| l
+            .as_str()
+            .unwrap_or("")
+            .contains("preserved Node live join")),
+        "missing preserved Node offline limit: {}",
+        v["offline_limits"]
+    );
+
+    let c = find_check(&v, "snapshot.preserved_nodes");
+    assert_eq!(c["status"], "warn");
+    assert_eq!(c["category"], "snapshot");
+    assert_eq!(c["details"]["preserved_count"], 3);
+    assert_eq!(c["details"]["stale_ready_count"], 3);
+    assert_eq!(
+        c["details"]["stale_ready_nodes"],
+        json!(["worker-1", "worker-2", "worker-3"])
+    );
+    assert_eq!(c["details"]["target_node_preserved"], true);
+    assert_eq!(
+        c["details"]["bootstrap_denial_reason"],
+        "NodeIdentityAlreadyClaimed"
+    );
+    assert_eq!(
+        c["details"]["signer_name"],
+        "kubernetes.io/kube-apiserver-client-kubelet"
+    );
+    assert_eq!(
+        c["details"]["client_cert_path"],
+        "<agent-data-dir>/pki/kubelet-client-current.pem"
+    );
+    assert_eq!(
+        c["details"]["claim_configmap_format"],
+        "kube-system/rk-node-claim-<node>"
+    );
+    let nodes = c["details"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0]["name"], "worker-1");
+    assert_eq!(nodes[0]["uid"], "uid-node-1");
+    assert_eq!(nodes[0]["ready_status"], "True");
+    assert_eq!(nodes[0]["last_heartbeat_time"], "2026-01-10T12:00:01Z");
+    assert_eq!(nodes[0]["kubelet_version"], "v1.31.4+k3s1");
+    assert_eq!(nodes[1]["name"], "worker-2");
+    assert_eq!(nodes[2]["name"], "worker-3");
+
+    let msg = c["message"].as_str().unwrap();
+    for needle in [
+        "3 preserved Node",
+        "worker-1, worker-2, worker-3",
+        "3 show Ready=True",
+        "stale snapshot heartbeats",
+        "NodeIdentityAlreadyClaimed",
+    ] {
+        assert!(msg.contains(needle), "message missing `{needle}`: {msg}");
+    }
+
+    let rem = c["remediation"].as_str().unwrap();
+    for needle in [
+        "do not delete or recreate Nodes",
+        "system:masters",
+        "kubernetes.io/kube-apiserver-client-kubelet",
+        "CN=system:node:<node>",
+        "O=system:nodes",
+        "digital signature",
+        "client auth",
+        "kubectl certificate approve",
+        "kube-system/rk-node-claim-<node>",
+        "kubelet-client-current.pem",
+        "0600",
+        "selfnodeclient",
+        "do not trust imported Ready status",
+        "metadata.uid",
+        "lastHeartbeatTime",
+        "kubeletVersion",
+        "kube-node-lease",
+        "renewTime",
+    ] {
+        assert!(
+            rem.contains(needle),
+            "remediation missing `{needle}`: {rem}"
+        );
+    }
+    assert!(
+        !rem.contains("kubectl delete"),
+        "remediation must never advise deleting Nodes: {rem}"
+    );
+
+    // Text output is deterministic and surfaces the warning + remediation.
+    let t1 = cli(&["migrate", "preflight", s(&snap), "--node-name", "worker-2"]);
+    let t2 = cli(&["migrate", "preflight", s(&snap), "--node-name", "worker-2"]);
+    assert_eq!(t1.code, 0);
+    assert_eq!(t1.stdout, t2.stdout);
+    assert!(t1.stdout.contains("snapshot.preserved_nodes"));
+    assert!(t1.stdout.contains("NodeIdentityAlreadyClaimed"));
+    assert!(t1.stdout.contains("kubelet-client-current.pem"));
+
+    // NotReady preserved Node still warns (identity is still claimed), with stale_ready_count=0,
+    // and redacts credential-like strings in kubeletVersion.
+    let not_ready_snap = root.join("not-ready.json");
+    write_bundle(
+        &not_ready_snap,
+        vec![sample_node(
+            "worker-nr",
+            "uid-node-nr",
+            Some("False"),
+            None,
+            "v1.31.4+https://u:NODE_VER_CANARY@example.com",
+        )],
+    );
+    let o_nr = cli(&["migrate", "preflight", s(&not_ready_snap), "-o", "json"]);
+    assert_eq!(o_nr.code, 0, "{}", o_nr.stdout);
+    assert!(!o_nr.stdout.contains("NODE_VER_CANARY"));
+    let v_nr = parse_json(&o_nr.stdout);
+    let c_nr = find_check(&v_nr, "snapshot.preserved_nodes");
+    assert_eq!(c_nr["status"], "warn");
+    assert_eq!(c_nr["details"]["preserved_count"], 1);
+    assert_eq!(c_nr["details"]["stale_ready_count"], 0);
+    assert_eq!(c_nr["details"]["target_node_preserved"], false);
+
+    // Zero Nodes -> pass; no snapshot -> unverified.
+    let empty_snap = root.join("empty.json");
+    write_bundle(&empty_snap, vec![sample_cm("only-cm", "uid-cm-only")]);
+    let o_empty = cli(&["migrate", "preflight", s(&empty_snap), "-o", "json"]);
+    assert_eq!(o_empty.code, 0, "{}", o_empty.stdout);
+    let v_empty = parse_json(&o_empty.stdout);
+    let c_empty = find_check(&v_empty, "snapshot.preserved_nodes");
+    assert_eq!(c_empty["status"], "pass");
+    assert_eq!(c_empty["details"]["preserved_count"], 0);
+
+    let o_none = cli(&["migrate", "preflight", "-o", "json"]);
+    assert_eq!(o_none.code, 0);
+    assert_eq!(
+        find_check(&parse_json(&o_none.stdout), "snapshot.preserved_nodes")["status"],
+        "unverified"
+    );
+
+    // `migrate import-snapshot --precheck` surfaces a concise preserved-Node note in text mode
+    // while keeping `-o json` valid single-line JSON.
+    let pre_txt = cli(&["migrate", "import-snapshot", s(&snap), "--precheck"]);
+    assert_eq!(pre_txt.code, 0, "{}", pre_txt.stderr);
+    assert!(
+        pre_txt.stdout.contains("3 preserved Node(s)")
+            && pre_txt.stdout.contains("NodeIdentityAlreadyClaimed"),
+        "{}",
+        pre_txt.stdout
+    );
+    let pre_json = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&snap),
+        "--precheck",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(pre_json.code, 0, "{}", pre_json.stderr);
+    assert_eq!(parse_json(&pre_json.stdout)["ok"], true);
+
+    // CLI help surfaces preserved Node guidance.
+    assert!(
+        cli(&["migrate", "--help"])
+            .stdout
+            .contains("preserved Node identities")
+    );
+    assert!(
+        cli(&["migrate", "preflight", "--help"])
+            .stdout
+            .contains("NodeIdentityAlreadyClaimed")
+    );
+    let agent_help = cli(&["agent", "--help"]).stdout;
+    assert!(agent_help.contains("NodeIdentityAlreadyClaimed"));
+    assert!(agent_help.contains("kubelet-client-current.pem"));
+    assert!(agent_help.contains("selfnodeclient"));
+}

@@ -290,6 +290,17 @@ options:
                                   /var/lib/kubelet/device-plugins; empty: no device plugins)
   -h, --help                      show this help
 
+preserved / imported Nodes (after `rustkube migrate import-snapshot`):
+  Bootstrap tokens for existing Node names get NodeIdentityAlreadyClaimed. Do
+  not delete/recreate Nodes or approve bootstrap CSRs. As `system:masters`,
+  submit/approve a `kubernetes.io/kube-apiserver-client-kubelet` CSR for
+  `CN=system:node:<NAME>, O=system:nodes` (usages `digital signature`, `client
+  auth`; creates `kube-system/rk-node-claim-<NAME>`), pre-seed
+  `<data-dir>/pki/kubelet-client-current.pem` (0600, cert+key PEM), and start
+  with `--server`/`--ca-cert`/`--bootstrap-token-file` (unread once present) for
+  `selfnodeclient` rotation (`--kubeconfig` stays static). Do not trust stale
+  Ready; verify UID, newer `lastHeartbeatTime`, `kubeletVersion`, and Lease.
+
 commands (talk to the running agent over <data-dir>/agent.sock, root only):
   drain [--grace <DUR>] [--critical <DUR>]
                                   leave but stay connected: cordon the node (it stays
@@ -1933,8 +1944,9 @@ async fn await_issued<C: RkClient>(
             .iter()
             .find(|c| (c.type_ == "Denied" || c.type_ == "Failed") && c.status == "True")
         {
+            let hint = crate::migrate::preflight::preserved_node_denial_hint(&c.reason, node);
             return Err(EnrollFailure::Rejected(agent_err(format!(
-                "CSR {name} {}: {} {}",
+                "CSR {name} {}: {} {}{hint}",
                 c.type_, c.reason, c.message
             ))));
         }
