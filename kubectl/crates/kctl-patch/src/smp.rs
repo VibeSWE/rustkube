@@ -37,6 +37,17 @@ pub trait SmpResolver {
     /// `path` contains the enclosing field names from the document root up to
     /// (but not including) `field`.
     fn field_strategy(&self, field: &str, path: &[&str]) -> SmpFieldStrategy;
+
+    /// Returns `true` when `field` carries Kubernetes' `retainKeys` patch
+    /// strategy (`patchStrategy: retainKeys` or `merge,retainKeys`).
+    ///
+    /// The default recognizes the built-in Kubernetes retainKeys fields so
+    /// existing resolvers still emit `$retainKeys` directives for Deployments
+    /// and pod volumes. Schema-backed resolvers should override this method to
+    /// forward `PatchStrategy::MergeRetainKeys` from OpenAPI metadata.
+    fn field_retain_keys(&self, field: &str, path: &[&str]) -> bool {
+        SmpSchemaLookup::new().retain_keys(field, path)
+    }
 }
 
 /// Built-in Kubernetes strategic merge rules used when no OpenAPI schema is
@@ -50,6 +61,17 @@ impl SmpSchemaLookup {
     pub const fn new() -> Self {
         Self
     }
+
+    /// Returns `true` when the built-in Kubernetes schema marks `field` with
+    /// `retainKeys` inside the object reached through `path`.
+    #[must_use]
+    pub fn retain_keys(&self, field: &str, path: &[&str]) -> bool {
+        match field {
+            "strategy" => path.last().copied() == Some("spec"),
+            "volumes" | "resourceClaims" | "resourceClaimStatuses" => true,
+            _ => false,
+        }
+    }
 }
 
 impl SmpResolver for SmpSchemaLookup {
@@ -60,8 +82,11 @@ impl SmpResolver for SmpSchemaLookup {
             | "ephemeralContainers"
             | "env"
             | "volumes"
+            | "resourceClaims"
+            | "resourceClaimStatuses"
             | "imagePullSecrets" => SmpFieldStrategy::MergeByKey("name"),
             "volumeMounts" => SmpFieldStrategy::MergeByKey("mountPath"),
+            "strategy" if path.last().copied() == Some("spec") => SmpFieldStrategy::Merge,
             "ports" => {
                 let in_pod_container = path.iter().any(|segment| {
                     matches!(
@@ -77,6 +102,10 @@ impl SmpResolver for SmpSchemaLookup {
             }
             _ => SmpFieldStrategy::Replace,
         }
+    }
+
+    fn field_retain_keys(&self, field: &str, path: &[&str]) -> bool {
+        self.retain_keys(field, path)
     }
 }
 
@@ -119,6 +148,10 @@ impl SmpResolver for SmpOverrides<'_> {
         } else {
             SmpFieldStrategy::Replace
         }
+    }
+
+    fn field_retain_keys(&self, field: &str, path: &[&str]) -> bool {
+        self.use_defaults && SmpSchemaLookup::new().retain_keys(field, path)
     }
 }
 
@@ -263,12 +296,21 @@ impl<'a, R: SmpResolver + ?Sized> SmpMerger<'a, '_, R> {
             }
             None => {}
         }
+        let retain_keys = retain_keys_directive(patch, patch_id)?;
+        if let Some(keys) = retain_keys.as_deref() {
+            validate_retain_keys(patch, patch_id, keys)?;
+        }
         let target_object = target_id.filter(|id| target.object(*id).is_some());
         let mut pairs: Vec<(&'a str, NodeId)> = Vec::new();
         if let Some(target_obj_id) = target_object {
             let entries = target.object(target_obj_id).unwrap_or(&[]);
             for entry in entries {
                 let key = target.entry_key(entry);
+                if let Some(keys) = retain_keys.as_deref() {
+                    if !keys.contains(&key) {
+                        continue;
+                    }
+                }
                 match patch.get_field(patch_id, key) {
                     Some(patch_value) => {
                         if patch.is_null(patch_value) {
@@ -543,10 +585,66 @@ impl<'a, R: SmpResolver + ?Sized> SmpMerger<'a, '_, R> {
     }
 }
 
+const RETAIN_KEYS_DIRECTIVE: &str = "$retainKeys";
+
 fn is_directive_key(key: &str) -> bool {
     key == "$patch"
+        || key == RETAIN_KEYS_DIRECTIVE
         || key.starts_with("$deleteFromPrimitiveList/")
         || key.starts_with("$setElementOrder/")
+}
+
+fn retain_keys_directive(doc: &DynDoc, object_id: NodeId) -> Result<Option<Vec<&str>>, PatchError> {
+    let Some(value_id) = doc.get_field(object_id, RETAIN_KEYS_DIRECTIVE) else {
+        return Ok(None);
+    };
+    let Some(items) = doc.array(value_id) else {
+        return Err(err_cold(
+            PatchErrorKind::InvalidDirective,
+            "`$retainKeys` directive must be an array",
+        ));
+    };
+    let mut keys = Vec::with_capacity(items.len());
+    for &item in items {
+        match require_node(doc, item)? {
+            DynNode::Str(_) => {
+                if let Some(key) = doc.as_str(item) {
+                    keys.push(key);
+                }
+            }
+            DynNode::Null | DynNode::Bool(_) | DynNode::Int(_) | DynNode::Float(_) => {}
+            DynNode::Object { .. } | DynNode::Array { .. } => {
+                return Err(err_cold(
+                    PatchErrorKind::InvalidDirective,
+                    "`$retainKeys` entries must be scalar strings",
+                ));
+            }
+        }
+    }
+    Ok(Some(keys))
+}
+
+fn validate_retain_keys(
+    patch: &DynDoc,
+    object_id: NodeId,
+    keys: &[&str],
+) -> Result<(), PatchError> {
+    let Some(entries) = patch.object(object_id) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let key = patch.entry_key(entry);
+        if is_directive_key(key) || patch.is_null(entry.val) {
+            continue;
+        }
+        if !keys.contains(&key) {
+            return Err(err_cold(
+                PatchErrorKind::InvalidDirective,
+                format!("`$retainKeys` does not list patch field `{key}`"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn object_directive(doc: &DynDoc, object_id: NodeId) -> Result<Option<&str>, PatchError> {

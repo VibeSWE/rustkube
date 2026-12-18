@@ -32,13 +32,13 @@ suite = "apps"
 
 [[tests]]
 id = "upstream-cmd/apps/run_deployment_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "apps"
 
 [[tests]]
 id = "upstream-cmd/apps/run_kubectl_apply_deployments_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "apps"
 
@@ -104,7 +104,7 @@ suite = "certificate"
 
 [[tests]]
 id = "upstream-cmd/convert/run_convert_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "convert"
 
@@ -188,7 +188,7 @@ suite = "create"
 
 [[tests]]
 id = "upstream-cmd/create/run_kubectl_create_error_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "create"
 
@@ -290,13 +290,13 @@ suite = "delete"
 
 [[tests]]
 id = "upstream-cmd/delete/run_kubectl_delete_interactive_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "delete"
 
 [[tests]]
 id = "upstream-cmd/diff/run_kubectl_diff_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "diff"
 
@@ -362,7 +362,7 @@ suite = "discovery"
 
 [[tests]]
 id = "upstream-cmd/events/run_kubectl_events_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "events"
 
@@ -398,7 +398,7 @@ suite = "generic-resources"
 
 [[tests]]
 id = "upstream-cmd/get/run_deprecated_api_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "get"
 
@@ -434,7 +434,7 @@ suite = "get"
 
 [[tests]]
 id = "upstream-cmd/help/run_kubectl_help_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "help"
 
@@ -488,7 +488,7 @@ suite = "plugins"
 
 [[tests]]
 id = "upstream-cmd/proxy/run_kubectl_local_proxy_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "proxy"
 
@@ -512,7 +512,7 @@ suite = "request-timeout"
 
 [[tests]]
 id = "upstream-cmd/results/run_kubectl_results_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "results"
 

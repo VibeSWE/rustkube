@@ -1,6 +1,7 @@
 //! Pooled HTTP/2 Kubernetes API client with kubeconfig auth, wire negotiation, and pagination.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -383,6 +384,8 @@ struct ClientInner {
     http: LegacyClient<HttpsConnector, Full<Bytes>>,
     exec_auth: tokio::sync::Mutex<ExecAuth>,
     exec_cluster: ClusterConfig,
+    warning_count: AtomicUsize,
+    seen_warnings: Mutex<Vec<String>>,
 }
 
 /// Pooled HTTP/2 Kubernetes API client.
@@ -454,6 +457,8 @@ impl KubeClient {
                 http,
                 exec_auth: tokio::sync::Mutex::new(exec_auth),
                 exec_cluster,
+                warning_count: AtomicUsize::new(0),
+                seen_warnings: Mutex::new(Vec::new()),
             }),
             verbosity: 0,
         })
@@ -477,6 +482,12 @@ impl KubeClient {
     #[must_use]
     pub fn verbosity(&self) -> u8 {
         self.verbosity
+    }
+
+    /// Returns the total number of HTTP `Warning` headers processed by this client.
+    #[must_use]
+    pub fn warning_count(&self) -> usize {
+        self.inner.warning_count.load(Ordering::Acquire)
     }
 
     /// Returns the default namespace from the resolved kubeconfig context.
@@ -1235,6 +1246,7 @@ impl KubeClient {
             log_request(verbosity, &method, &full_url, status, started.elapsed());
             let headers = response.headers().clone();
             log_response_headers(verbosity, &headers);
+            self.record_response_warnings(&headers);
             let encoded = collect_body(response.into_body(), max_bytes).await?;
             let body = maybe_decompress(encoded, &headers, max_bytes)?;
             if status == StatusCode::NOT_MODIFIED {
@@ -1301,6 +1313,7 @@ impl KubeClient {
         log_request(verbosity, &method, &full_url, status, started.elapsed());
         let headers = response.headers().clone();
         log_response_headers(verbosity, &headers);
+        self.record_response_warnings(&headers);
         if !status.is_success() {
             let max_bytes = self.inner.options.max_response_bytes;
             let encoded = collect_body(response.into_body(), max_bytes).await?;
@@ -1319,6 +1332,102 @@ impl KubeClient {
             self.inner.options.max_watch_frame_bytes,
         ))
     }
+
+    #[allow(clippy::print_stderr)]
+    fn record_response_warnings(&self, headers: &HeaderMap) {
+        let mut seen = match self.inner.seen_warnings.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for warning in parse_warning_headers(headers) {
+            if seen.contains(&warning) {
+                continue;
+            }
+            seen.push(warning.clone());
+            let _previous = self.inner.warning_count.fetch_add(1, Ordering::AcqRel);
+            eprintln!("Warning: {warning}");
+        }
+    }
+}
+
+fn split_warning_segments(header: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                if let Some(segment) = header.get(start..index) {
+                    segments.push(segment);
+                }
+                start = index.saturating_add(ch.len_utf8());
+            }
+            _ => {}
+        }
+    }
+    if let Some(segment) = header.get(start..) {
+        segments.push(segment);
+    }
+    segments
+}
+
+fn parse_warning_segment(segment: &str) -> Option<String> {
+    let trimmed = segment.trim();
+    let mut parts = trimmed.splitn(3, ' ');
+    let code = parts.next()?;
+    let agent = parts.next()?;
+    let rest = parts.next()?.trim_start();
+    if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if code.parse::<u16>().ok() != Some(299) || agent.is_empty() {
+        return None;
+    }
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut text = String::new();
+    let mut escaped = false;
+    let mut closed = false;
+    for ch in chars.by_ref() {
+        if escaped {
+            text.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            closed = true;
+            break;
+        } else {
+            text.push(ch);
+        }
+    }
+    if !closed || text.is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
+fn parse_warning_headers(headers: &HeaderMap) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
+    for value in headers.get_all("warning") {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        for segment in split_warning_segments(text) {
+            if let Some(warning) = parse_warning_segment(segment) {
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+    }
+    warnings
 }
 
 fn format_response_log(

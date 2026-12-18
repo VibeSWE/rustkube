@@ -15,6 +15,7 @@ pub mod plugin;
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use kctl_cmd_core::CmdErrorKind;
 use kctl_kustomize::{BuildOptions, LoadRestrictions, build_yaml};
@@ -27,7 +28,7 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Default maximum retained capacity for [`ScratchBuf`] before shrinking.
 pub const SCRATCH_MAX_RETAIN_BYTES: usize = 64 * 1024;
 
-const HELP_TEXT: &str = concat!(
+const HELP_HEAD: &str = concat!(
     "kctl ",
     env!("CARGO_PKG_VERSION"),
     " — independent Rust kubectl\n\
@@ -45,7 +46,10 @@ diff            Diff the live version against a would-be applied version\n  \
 wait            Wait for a specific condition on one or many resources\n  \
 label           Update the labels on a resource\n  \
 annotate        Update the annotations on a resource\n  \
-config          Modify kubeconfig files\n  \
+config          "
+);
+
+const HELP_TAIL: &str = "\n  \
 api-resources   Print the supported API resources on the server\n  \
 api-versions    Print the supported API versions on the server\n  \
 version         Print the client and server version information\n  \
@@ -88,12 +92,116 @@ Global Flags:\n  \
 --insecure-skip-tls-verify   Skip TLS certificate verification\n  \
 --request-timeout string     Request timeout (for example 30s)\n  \
 --cache-dir string           Discovery cache directory\n  \
+--warnings-as-errors         Treat API warnings as errors\n  \
 -h, --help                   Help for kctl\n\n\
 Examples:\n  \
 kctl kustomize overlays/prod\n  \
 kctl version --client\n  \
-kctl --help"
-);
+kctl --help\n\n\
+Use \"kubectl <command> --help\" for more information about a given command.\n";
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Locale {
+    En,
+    De,
+    Fr,
+    It,
+    Ja,
+    Ko,
+    PtBr,
+    ZhCn,
+    ZhTw,
+}
+
+static LOCALE: OnceLock<Locale> = OnceLock::new();
+
+fn warm_locale() {
+    let _ = current_locale();
+}
+
+fn current_locale() -> Locale {
+    *LOCALE.get_or_init(detect_locale)
+}
+
+fn detect_locale() -> Locale {
+    let non_empty = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let Some(raw) = non_empty("LC_ALL")
+        .or_else(|| non_empty("LC_MESSAGES"))
+        .or_else(|| non_empty("LANG"))
+    else {
+        return Locale::En;
+    };
+    let Some(text) = raw.to_str() else {
+        return Locale::En;
+    };
+    parse_locale(text)
+}
+
+fn parse_locale(raw: &str) -> Locale {
+    let base = raw
+        .split(['.', '@'])
+        .next()
+        .unwrap_or(raw)
+        .replace('-', "_")
+        .to_ascii_lowercase();
+    if base.is_empty() || base == "c" || base == "posix" || base.starts_with("en") {
+        return Locale::En;
+    }
+    if base.starts_with("de") {
+        return Locale::De;
+    }
+    if base.starts_with("fr") {
+        return Locale::Fr;
+    }
+    if base.starts_with("it") {
+        return Locale::It;
+    }
+    if base.starts_with("ja") {
+        return Locale::Ja;
+    }
+    if base.starts_with("ko") {
+        return Locale::Ko;
+    }
+    if base.starts_with("pt") {
+        return Locale::PtBr;
+    }
+    if base.starts_with("zh") {
+        if base.contains("tw")
+            || base.contains("hant")
+            || base.contains("hk")
+            || base.contains("mo")
+        {
+            return Locale::ZhTw;
+        }
+        return Locale::ZhCn;
+    }
+    Locale::En
+}
+
+fn config_description(locale: Locale) -> &'static str {
+    match locale {
+        Locale::En => "Modify kubeconfig files",
+        Locale::De => "Verändere kubeconfig Dateien",
+        Locale::Fr => "Modifier des fichiers kubeconfig",
+        Locale::It => "Modifica i file kubeconfig",
+        Locale::Ja => "kubeconfigを変更する",
+        Locale::Ko => "kubeconfig 파일을 수정합니다",
+        Locale::PtBr => "Edita o arquivo kubeconfig",
+        Locale::ZhCn => "修改 kubeconfig 文件",
+        Locale::ZhTw => "修改 kubeconfig 檔案",
+    }
+}
+
+fn uncordon_description(locale: Locale) -> &'static str {
+    match locale {
+        Locale::En | Locale::Fr | Locale::Ko | Locale::ZhTw => "Mark node as schedulable.",
+        Locale::De => "Markiere Knoten als schedulable.",
+        Locale::It => "Contrassegna il nodo come programmabile.",
+        Locale::Ja => "Nodeをスケジュール可能な状態としてマークする。",
+        Locale::PtBr => "Remove a restrição de execução de workloads no node.",
+        Locale::ZhCn => "标记节点为可调度。",
+    }
+}
 
 /// Compact boxed error (`<= 24 B`) keeping hot `Result` paths small.
 #[derive(Debug)]
@@ -231,6 +339,8 @@ impl Invocation {
 pub enum Command<'a> {
     /// Print top-level usage text.
     Help,
+    /// Print usage text for a built-in subcommand topic.
+    HelpFor(&'static str),
     /// Print client version (`--client`).
     VersionClient,
     /// Build a Kustomize v5 target directory natively (`kctl kustomize [dir]`).
@@ -259,6 +369,7 @@ impl PartialEq for Command<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Help, Self::Help) | (Self::VersionClient, Self::VersionClient) => true,
+            (Self::HelpFor(left), Self::HelpFor(right)) => left == right,
             (
                 Self::Kustomize {
                     dir: left_dir,
@@ -305,6 +416,7 @@ pub fn parse_args_with_bin<'a>(
     bin: &'a str,
     args: &'a [&'a str],
 ) -> Result<Command<'a>, KctlError> {
+    warm_locale();
     let Some((&first, rest)) = args.split_first() else {
         return Ok(Command::Help);
     };
@@ -330,8 +442,11 @@ pub fn parse_args_with_bin<'a>(
         }
         "kustomize" if !parser::contains_global_flag(rest) => parse_kustomize_args(rest),
         _ => {
-            if parser::args_request_help(args) {
-                return Ok(Command::Help);
+            if let Some(request) = parser::help_request(args) {
+                return Ok(match request {
+                    parser::HelpRequest::Root => Command::Help,
+                    parser::HelpRequest::Topic(topic) => Command::HelpFor(topic),
+                });
             }
             if !first.starts_with('-') && !parser::is_builtin_command(first) {
                 if let Some((program, remaining)) = plugin::find_command(args) {
@@ -359,7 +474,7 @@ fn parse_kustomize_args<'a>(rest: &'a [&'a str]) -> Result<Command<'a>, KctlErro
     let mut idx = 0usize;
     while let Some(&arg) = rest.get(idx) {
         if arg == "-h" || arg == "--help" {
-            return Ok(Command::Help);
+            return Ok(Command::HelpFor("kustomize"));
         } else if let Some(val) = arg.strip_prefix("--load-restrictor=") {
             load_restrictions = parse_load_restrictor(val)?;
             idx += 1;
@@ -444,7 +559,8 @@ fn execute_io_inner<W: Write, E: Write>(
     kubectl_path: Option<&Path>,
 ) -> Result<(), KctlError> {
     match cmd {
-        Command::Help => write_static(out, HELP_TEXT),
+        Command::Help => write_root_help(out, current_locale()),
+        Command::HelpFor(topic) => write_topic_help(out, topic, current_locale()),
         Command::VersionClient => writeln!(
             out,
             "Client Version: v{CLIENT_VERSION}\nKustomize Version: v5.8.1"
@@ -471,6 +587,34 @@ fn execute_io_inner<W: Write, E: Write>(
     }
 }
 
+fn write_root_help(out: &mut impl Write, locale: Locale) -> Result<(), KctlError> {
+    write_static(out, HELP_HEAD)?;
+    write_static(out, config_description(locale))?;
+    write_static(out, HELP_TAIL)
+}
+
+fn write_topic_help(
+    out: &mut impl Write,
+    topic: &'static str,
+    locale: Locale,
+) -> Result<(), KctlError> {
+    write_static(out, "kubectl ")?;
+    write_static(out, topic)?;
+    write_static(out, "\n\nUsage:\n  kubectl ")?;
+    write_static(out, topic)?;
+    write_static(out, " [flags]\n\n")?;
+    if topic == "uncordon" {
+        write_static(out, uncordon_description(locale))?;
+        write_static(out, "\n\n")?;
+    }
+    write_static(out, "Use \"kubectl ")?;
+    write_static(out, topic)?;
+    write_static(
+        out,
+        " <command> --help\" for more information about a given command.\n",
+    )
+}
+
 fn write_static(out: &mut impl Write, text: &str) -> Result<(), KctlError> {
     out.write_all(text.as_bytes())
         .map_err(|e| err_cold(1, format!("write failed: {e}")))
@@ -490,9 +634,13 @@ mod tests {
         );
         assert_eq!(
             parse_args(&["create", "cronjob", "--help"]).unwrap(),
-            Command::Help
+            Command::HelpFor("create")
         );
-        assert_eq!(parse_args(&["get", "-h"]).unwrap(), Command::Help);
+        assert_eq!(
+            parse_args(&["create", "secret", "--help"]).unwrap(),
+            Command::HelpFor("create secret")
+        );
+        assert_eq!(parse_args(&["get", "-h"]).unwrap(), Command::HelpFor("get"));
         assert!(matches!(
             parse_args(&["get", "--", "--help"]).unwrap(),
             Command::Invoke(_)
@@ -526,5 +674,35 @@ mod tests {
         buf.reset();
         assert_eq!(buf.as_slice().len(), 0);
         assert_eq!(buf.as_mut_vec().capacity(), 0);
+    }
+    #[test]
+    fn help_localizes_config_and_uncordon_descriptions() {
+        assert_eq!(parse_locale("de_DE.UTF8"), Locale::De);
+        assert_eq!(parse_locale("de_DE.UTF-8"), Locale::De);
+        assert_eq!(parse_locale("fr_FR.UTF8"), Locale::Fr);
+        assert_eq!(parse_locale("it_IT.UTF8"), Locale::It);
+        assert_eq!(parse_locale("ja_JP.UTF8"), Locale::Ja);
+        assert_eq!(parse_locale("ko_KR.UTF8"), Locale::Ko);
+        assert_eq!(parse_locale("pt_BR.UTF8"), Locale::PtBr);
+        assert_eq!(parse_locale("zh_CN.UTF8"), Locale::ZhCn);
+        assert_eq!(parse_locale("zh_TW.UTF8"), Locale::ZhTw);
+        assert_eq!(parse_locale("en_US.UTF8"), Locale::En);
+        assert_eq!(parse_locale("C"), Locale::En);
+
+        let mut root = Vec::new();
+        write_root_help(&mut root, Locale::De).expect("root help");
+        let root_text = String::from_utf8(root).expect("utf8 root");
+        assert!(root_text.contains("Verändere kubeconfig Dateien"));
+        assert!(root_text.contains(
+            "Use \"kubectl <command> --help\" for more information about a given command."
+        ));
+
+        let mut uncordon = Vec::new();
+        write_topic_help(&mut uncordon, "uncordon", Locale::De).expect("uncordon help");
+        let uncordon_text = String::from_utf8(uncordon).expect("utf8 uncordon");
+        assert!(uncordon_text.contains("Markiere Knoten als schedulable."));
+        assert!(uncordon_text.contains(
+            "Use \"kubectl uncordon <command> --help\" for more information about a given command."
+        ));
     }
 }

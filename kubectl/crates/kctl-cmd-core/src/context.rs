@@ -55,6 +55,8 @@ pub struct GlobalFlags {
     pub cluster: Option<String>,
     /// When `true`, disable response compression (`--disable-compression`).
     pub disable_compression: bool,
+    /// When `true`, any API warning causes the command to fail (`--warnings-as-errors`).
+    pub warnings_as_errors: bool,
 }
 
 /// Execution context holding the connected client, REST mapper, namespace, and schema registry.
@@ -70,6 +72,7 @@ pub struct CommandContext {
     schema: SchemaRegistry,
     request_timeout_secs: Option<u64>,
     verbosity: u8,
+    warnings_as_errors: bool,
 }
 
 impl CommandContext {
@@ -93,6 +96,7 @@ impl CommandContext {
             schema: SchemaRegistry::builtin(),
             request_timeout_secs: None,
             verbosity: 0,
+            warnings_as_errors: false,
         }
     }
 
@@ -147,6 +151,7 @@ impl CommandContext {
             schema: SchemaRegistry::builtin(),
             request_timeout_secs: flags.request_timeout_secs,
             verbosity: flags.verbosity,
+            warnings_as_errors: flags.warnings_as_errors,
         })
     }
 
@@ -164,6 +169,7 @@ impl CommandContext {
             schema: SchemaRegistry::builtin(),
             request_timeout_secs: None,
             verbosity: 0,
+            warnings_as_errors: false,
         }
     }
 
@@ -302,6 +308,13 @@ impl CommandContext {
         &self.schema
     }
 
+    /// Overrides the OpenAPI schema registry used for strategic merge and retainKeys rules.
+    #[must_use]
+    pub fn with_schema(mut self, schema: SchemaRegistry) -> Self {
+        self.schema = schema;
+        self
+    }
+
     /// Returns the configured request timeout in seconds, if any.
     #[must_use]
     pub fn request_timeout_secs(&self) -> Option<u64> {
@@ -312,6 +325,40 @@ impl CommandContext {
     #[must_use]
     pub fn verbosity(&self) -> u8 {
         self.verbosity
+    }
+
+    /// Returns `true` when API warnings must be treated as command errors.
+    #[must_use]
+    pub fn warnings_as_errors(&self) -> bool {
+        self.warnings_as_errors
+    }
+
+    /// Overrides whether API warnings must be treated as command errors.
+    #[must_use]
+    pub fn with_warnings_as_errors(mut self, enabled: bool) -> Self {
+        self.warnings_as_errors = enabled;
+        self
+    }
+
+    /// Returns a plain warning summary error when `--warnings-as-errors` is enabled and the
+    /// client observed at least one HTTP `Warning` header.
+    ///
+    /// # Errors
+    /// Returns a [`CmdErrorKind::Plain`] error formatted as `1 warning received` or
+    /// `N warnings received` when warnings are promoted to errors.
+    pub fn check_warnings(&self) -> Result<(), CmdError> {
+        if !self.warnings_as_errors {
+            return Ok(());
+        }
+        let count = self.client.as_ref().map_or(0, KubeClient::warning_count);
+        if count == 0 {
+            return Ok(());
+        }
+        let noun = if count == 1 { "warning" } else { "warnings" };
+        Err(err_cold(
+            CmdErrorKind::Plain,
+            format!("{count} {noun} received"),
+        ))
     }
 
     /// Overrides the request timeout in seconds used by watch streams.

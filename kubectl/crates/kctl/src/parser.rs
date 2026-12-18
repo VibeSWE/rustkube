@@ -346,77 +346,245 @@ pub(crate) fn contains_global_flag(tokens: &[&str]) -> bool {
     tokens.iter().any(|token| is_global_flag_token(token))
 }
 
-/// Returns `true` when `--help`/`-h` is requested before a `--` terminator.
-pub(crate) fn args_request_help(args: &[&str]) -> bool {
-    for &arg in args {
+/// Result of scanning argv for a help request before any `--` terminator.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum HelpRequest {
+    Root,
+    Topic(&'static str),
+}
+
+fn help_flag_index(args: &[&str]) -> Option<usize> {
+    for (index, &arg) in args.iter().enumerate() {
         if arg == "--" {
-            return false;
+            return None;
         }
         if let Some(inline) = match_long(arg, "--help").or_else(|| match_short_bool(arg, "-h")) {
-            match inline {
-                None => return true,
-                Some(raw) => {
-                    if parse_bool_text(raw, "--help").unwrap_or(false) {
-                        return true;
-                    }
-                }
+            let enabled = match inline {
+                None => true,
+                Some(raw) => parse_bool_text(raw, "--help").unwrap_or(false),
+            };
+            if enabled {
+                return Some(index);
             }
         }
     }
-    false
+    None
 }
 
-pub(crate) fn is_builtin_command(command: &str) -> bool {
+fn global_flag_takes_value(token: &str) -> bool {
+    if token.contains('=') {
+        return false;
+    }
     matches!(
-        command,
-        "get"
-            | "apply"
-            | "kustomize"
-            | "delete"
-            | "patch"
-            | "create"
-            | "replace"
-            | "diff"
-            | "wait"
-            | "label"
-            | "annotate"
-            | "config"
-            | "api-resources"
-            | "api-versions"
-            | "version"
-            | "plugin"
-            | "completion"
-            | "describe"
-            | "explain"
-            | "rollout"
-            | "scale"
-            | "autoscale"
-            | "set"
-            | "expose"
-            | "run"
-            | "top"
-            | "events"
-            | "auth"
-            | "certificate"
-            | "cordon"
-            | "uncordon"
-            | "drain"
-            | "taint"
-            | "cluster-info"
-            | "edit"
-            | "logs"
-            | "exec"
-            | "attach"
-            | "port-forward"
-            | "cp"
-            | "debug"
-            | "proxy"
-            | "help"
-            | "-h"
-            | "--help"
-            | "__complete"
-            | "__completeNoDesc"
+        token,
+        "--kubeconfig"
+            | "--context"
+            | "--user"
+            | "--cluster"
+            | "-n"
+            | "--namespace"
+            | "-s"
+            | "--server"
+            | "--token"
+            | "--request-timeout"
+            | "--cache-dir"
+            | "--as"
+            | "--as-group"
+            | "--as-uid"
+            | "--as-user-extra"
+            | "-v"
+            | "--v"
+            | "-f"
+            | "--filename"
+            | "-o"
+            | "--output"
+            | "-l"
+            | "--selector"
+            | "-k"
+            | "--kustomize"
+            | "--template"
+            | "-c"
+            | "--container"
+            | "--from"
+            | "--keys"
+            | "--prefix"
+            | "--field-manager"
+            | "--subresource"
+            | "--reason"
+            | "--type"
+            | "--for"
+            | "--types"
+            | "--sort-by"
+            | "--editor"
     )
+}
+
+fn help_topic_from_tokens(tokens: &[&str]) -> Option<&'static str> {
+    let mut first: Option<&str> = None;
+    let mut second: Option<&str> = None;
+    let mut idx = 0usize;
+    while let Some(&token) = tokens.get(idx) {
+        if token.starts_with('-') {
+            idx += if global_flag_takes_value(token) { 2 } else { 1 };
+            continue;
+        }
+        if first.is_none() {
+            first = Some(token);
+        } else if second.is_none() {
+            second = Some(token);
+            break;
+        }
+        idx += 1;
+    }
+    let first = first?;
+    let canonical = TOP_LEVEL_COMMANDS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == first)?;
+    if canonical == "create" {
+        match second {
+            Some("secret") => return Some("create secret"),
+            Some("service") => return Some("create service"),
+            _ => {}
+        }
+    }
+    Some(canonical)
+}
+
+/// Returns the requested help scope when `--help`/`-h` appears before `--`.
+pub(crate) fn help_request(args: &[&str]) -> Option<HelpRequest> {
+    let index = help_flag_index(args)?;
+    let tokens = args.get(..index).unwrap_or(&[]);
+    Some(match help_topic_from_tokens(tokens) {
+        Some(topic) => HelpRequest::Topic(topic),
+        None => HelpRequest::Root,
+    })
+}
+
+const TOP_LEVEL_COMMANDS: &[&str] = &[
+    "get",
+    "apply",
+    "kustomize",
+    "delete",
+    "patch",
+    "create",
+    "replace",
+    "diff",
+    "wait",
+    "label",
+    "annotate",
+    "config",
+    "api-resources",
+    "api-versions",
+    "version",
+    "plugin",
+    "completion",
+    "describe",
+    "explain",
+    "rollout",
+    "scale",
+    "autoscale",
+    "set",
+    "expose",
+    "run",
+    "top",
+    "events",
+    "auth",
+    "certificate",
+    "cordon",
+    "uncordon",
+    "drain",
+    "taint",
+    "cluster-info",
+    "edit",
+    "logs",
+    "exec",
+    "attach",
+    "port-forward",
+    "cp",
+    "debug",
+    "proxy",
+];
+
+pub(crate) fn is_builtin_command(command: &str) -> bool {
+    TOP_LEVEL_COMMANDS.contains(&command)
+        || matches!(
+            command,
+            "help" | "-h" | "--help" | "__complete" | "__completeNoDesc"
+        )
+}
+
+fn levenshtein(left: &str, right: &str) -> usize {
+    let left_chars: Vec<char> = left.chars().collect();
+    let right_chars: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right_chars.len()).collect();
+    let mut current = vec![0usize; right_chars.len().saturating_add(1)];
+    for (row, &left_char) in left_chars.iter().enumerate() {
+        if let Some(slot) = current.get_mut(0) {
+            *slot = row.saturating_add(1);
+        }
+        for (column, &right_char) in right_chars.iter().enumerate() {
+            let cost = usize::from(left_char != right_char);
+            let deletion = previous
+                .get(column.saturating_add(1))
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let insertion = current
+                .get(column)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let substitution = previous
+                .get(column)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(cost);
+            if let Some(slot) = current.get_mut(column.saturating_add(1)) {
+                *slot = deletion.min(insertion).min(substitution);
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous.get(right_chars.len()).copied().unwrap_or(0)
+}
+
+fn command_suggestions(input: &str) -> Vec<&'static str> {
+    let mut suggestions = Vec::new();
+    if let Some(alias) = match input {
+        "list" | "ls" | "ps" => Some("get"),
+        "rm" => Some("delete"),
+        "update" => Some("apply"),
+        _ => None,
+    } {
+        suggestions.push(alias);
+    }
+    for &candidate in TOP_LEVEL_COMMANDS {
+        if candidate != input
+            && !suggestions.contains(&candidate)
+            && levenshtein(input, candidate) <= 2
+        {
+            suggestions.push(candidate);
+        }
+    }
+    suggestions
+}
+
+fn unknown_command_error(other: &str) -> KctlError {
+    let mut detail = format!("unknown command \"{other}\" for \"kubectl\"");
+    let suggestions = command_suggestions(other);
+    if !suggestions.is_empty() {
+        let prompt = if suggestions.len() == 1 {
+            "Did you mean this?"
+        } else {
+            "Did you mean one of these?"
+        };
+        detail.push_str("\n\n");
+        detail.push_str(prompt);
+        detail.push_str("\n\t");
+        detail.push_str(&suggestions.join("\n\t"));
+    }
+    err_cold(1, detail)
 }
 
 fn is_global_flag_token(token: &str) -> bool {
@@ -446,6 +614,7 @@ fn is_global_flag_token(token: &str) -> bool {
             | "--as-group"
             | "--as-uid"
             | "--as-user-extra"
+            | "--warnings-as-errors"
             | "-v"
             | "--v"
     ) || token
@@ -482,6 +651,126 @@ fn subcommand_owns_user(rest: &[&str]) -> bool {
             && matches!(second_cmd, Some("rolebinding" | "clusterrolebinding")))
 }
 
+fn try_parse_connection_global(
+    arg: &str,
+    args: &[&str],
+    idx: &mut usize,
+    flags: &mut GlobalFlags,
+    insecure_skip_tls_verify_set: &mut bool,
+    seen: &[&str],
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--kubeconfig") {
+        let value = take_value(args, idx, inline, "--kubeconfig")?;
+        flags.kubeconfig = Some(PathBuf::from(value));
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--context") {
+        let value = take_value(args, idx, inline, "--context")?;
+        flags.context = Some(value.to_owned());
+        return Ok(true);
+    }
+    if !subcommand_owns_user(seen) {
+        if let Some(inline) = match_long(arg, "--user") {
+            let value = take_value(args, idx, inline, "--user")?;
+            flags.user = Some(value.to_owned());
+            return Ok(true);
+        }
+    }
+    if seen.first().copied() != Some("config") {
+        if let Some(inline) = match_long(arg, "--cluster") {
+            let value = take_value(args, idx, inline, "--cluster")?;
+            flags.cluster = Some(value.to_owned());
+            return Ok(true);
+        }
+    }
+    if let Some(inline) = match_long(arg, "--disable-compression") {
+        flags.disable_compression = take_bool(idx, inline, "--disable-compression")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--warnings-as-errors") {
+        flags.warnings_as_errors = take_bool(idx, inline, "--warnings-as-errors")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--namespace").or_else(|| match_short_value(arg, "-n")) {
+        let value = take_value(args, idx, inline, "--namespace")?;
+        flags.namespace = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) =
+        match_long(arg, "--all-namespaces").or_else(|| match_short_bool(arg, "-A"))
+    {
+        flags.all_namespaces = take_bool(idx, inline, "--all-namespaces")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--server").or_else(|| match_short_value(arg, "-s")) {
+        let value = take_value(args, idx, inline, "--server")?;
+        flags.server = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--token") {
+        let value = take_value(args, idx, inline, "--token")?;
+        flags.token = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--insecure-skip-tls-verify") {
+        flags.insecure_skip_tls_verify = take_bool(idx, inline, "--insecure-skip-tls-verify")?;
+        *insecure_skip_tls_verify_set = true;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--request-timeout") {
+        let value = take_value(args, idx, inline, "--request-timeout")?;
+        flags.request_timeout_secs = parse_request_timeout(value)?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--cache-dir") {
+        let value = take_value(args, idx, inline, "--cache-dir")?;
+        flags.cache_dir = Some(PathBuf::from(value));
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn try_parse_impersonation_global(
+    arg: &str,
+    args: &[&str],
+    idx: &mut usize,
+    flags: &mut GlobalFlags,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--as") {
+        let value = take_value(args, idx, inline, "--as")?;
+        flags.as_user = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--as-group") {
+        let value = take_value(args, idx, inline, "--as-group")?;
+        flags.as_groups.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--as-uid") {
+        let value = take_value(args, idx, inline, "--as-uid")?;
+        flags.as_uid = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--as-user-extra") {
+        let value = take_value(args, idx, inline, "--as-user-extra")?;
+        let Some((key, val)) = value.split_once('=') else {
+            return Err(err_cold(
+                2,
+                format!("invalid --as-user-extra `{value}`: expected key=value"),
+            ));
+        };
+        if key.is_empty() {
+            return Err(err_cold(
+                2,
+                format!("invalid --as-user-extra `{value}`: key must not be empty"),
+            ));
+        }
+        flags.as_user_extra.push((key.to_owned(), val.to_owned()));
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError> {
     let mut flags = GlobalFlags::default();
@@ -503,109 +792,22 @@ fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError
             continue;
         }
         if let Some(inline) = match_long(arg, "--help").or_else(|| match_short_bool(arg, "-h")) {
-            let enabled = take_bool(&mut idx, inline, "--help")?;
-            if enabled {
+            if take_bool(&mut idx, inline, "--help")? {
                 help = true;
             }
             continue;
         }
-        if let Some(inline) = match_long(arg, "--kubeconfig") {
-            let value = take_value(args, &mut idx, inline, "--kubeconfig")?;
-            flags.kubeconfig = Some(PathBuf::from(value));
+        if try_parse_connection_global(
+            arg,
+            args,
+            &mut idx,
+            &mut flags,
+            &mut insecure_skip_tls_verify_set,
+            &rest,
+        )? {
             continue;
         }
-        if let Some(inline) = match_long(arg, "--context") {
-            let value = take_value(args, &mut idx, inline, "--context")?;
-            flags.context = Some(value.to_owned());
-            continue;
-        }
-        if !subcommand_owns_user(&rest) {
-            if let Some(inline) = match_long(arg, "--user") {
-                let value = take_value(args, &mut idx, inline, "--user")?;
-                flags.user = Some(value.to_owned());
-                continue;
-            }
-        }
-        if rest.first().copied() != Some("config") {
-            if let Some(inline) = match_long(arg, "--cluster") {
-                let value = take_value(args, &mut idx, inline, "--cluster")?;
-                flags.cluster = Some(value.to_owned());
-                continue;
-            }
-        }
-        if let Some(inline) = match_long(arg, "--disable-compression") {
-            flags.disable_compression = take_bool(&mut idx, inline, "--disable-compression")?;
-            continue;
-        }
-        if let Some(inline) =
-            match_long(arg, "--namespace").or_else(|| match_short_value(arg, "-n"))
-        {
-            let value = take_value(args, &mut idx, inline, "--namespace")?;
-            flags.namespace = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) =
-            match_long(arg, "--all-namespaces").or_else(|| match_short_bool(arg, "-A"))
-        {
-            flags.all_namespaces = take_bool(&mut idx, inline, "--all-namespaces")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--server").or_else(|| match_short_value(arg, "-s")) {
-            let value = take_value(args, &mut idx, inline, "--server")?;
-            flags.server = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--token") {
-            let value = take_value(args, &mut idx, inline, "--token")?;
-            flags.token = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--insecure-skip-tls-verify") {
-            flags.insecure_skip_tls_verify =
-                take_bool(&mut idx, inline, "--insecure-skip-tls-verify")?;
-            insecure_skip_tls_verify_set = true;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--request-timeout") {
-            let value = take_value(args, &mut idx, inline, "--request-timeout")?;
-            flags.request_timeout_secs = parse_request_timeout(value)?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--cache-dir") {
-            let value = take_value(args, &mut idx, inline, "--cache-dir")?;
-            flags.cache_dir = Some(PathBuf::from(value));
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--as") {
-            let value = take_value(args, &mut idx, inline, "--as")?;
-            flags.as_user = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--as-group") {
-            let value = take_value(args, &mut idx, inline, "--as-group")?;
-            flags.as_groups.push(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--as-uid") {
-            let value = take_value(args, &mut idx, inline, "--as-uid")?;
-            flags.as_uid = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--as-user-extra") {
-            let value = take_value(args, &mut idx, inline, "--as-user-extra")?;
-            let Some((key, val)) = value.split_once('=') else {
-                return Err(err_cold(
-                    2,
-                    format!("invalid --as-user-extra `{value}`: expected key=value"),
-                ));
-            };
-            if key.is_empty() {
-                return Err(err_cold(
-                    2,
-                    format!("invalid --as-user-extra `{value}`: key must not be empty"),
-                ));
-            }
-            flags.as_user_extra.push((key.to_owned(), val.to_owned()));
+        if try_parse_impersonation_global(arg, args, &mut idx, &mut flags)? {
             continue;
         }
         if let Some(inline) = match_long(arg, "--v").or_else(|| match_short_value(arg, "-v")) {
@@ -689,7 +891,10 @@ pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Comman
 
     let parsed = parse_globals(args)?;
     if parsed.help {
-        return Ok(Command::Help);
+        return Ok(match help_request(raw_args) {
+            Some(HelpRequest::Topic(topic)) => Command::HelpFor(topic),
+            _ => Command::Help,
+        });
     }
     let globals = parsed.flags;
     let insecure_set = parsed.insecure_skip_tls_verify_set;
@@ -757,10 +962,7 @@ pub(crate) fn parse_full<'a>(bin: &'a str, args: &'a [&'a str]) -> Result<Comman
                     args: owned_args,
                 })));
             }
-            return Err(err_cold(
-                1,
-                format!("unknown command \"{other}\" for \"kctl\""),
-            ));
+            return Err(unknown_command_error(other));
         }
     };
     match kind_result {
@@ -1101,12 +1303,126 @@ fn push_filename(primary: &mut Option<PathBuf>, extra: &mut Vec<PathBuf>, value:
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn try_parse_apply_source_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut ApplyArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f")) {
+        let value = take_value(rest, idx, inline, "--filename")?;
+        push_filename(&mut args.filename, &mut args.extra_filenames, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k")) {
+        let value = take_value(rest, idx, inline, "--kustomize")?;
+        args.kustomize = Some(PathBuf::from(value));
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R")) {
+        args.filename_recursive = take_bool(idx, inline, "--recursive")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--server-side") {
+        args.server_side = take_bool(idx, inline, "--server-side")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--force-conflicts") {
+        args.force_conflicts = take_bool(idx, inline, "--force-conflicts")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--field-manager") {
+        let value = take_value(rest, idx, inline, "--field-manager")?;
+        args.field_manager = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--dry-run") {
+        args.dry_run = take_dry_run(rest, idx, inline)?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l")) {
+        let value = take_value(rest, idx, inline, "--selector")?;
+        args.selector = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--prune") {
+        args.prune = take_bool(idx, inline, "--prune")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--prune-allowlist") {
+        let value = take_value(rest, idx, inline, "--prune-allowlist")?;
+        args.prune_allowlist.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--all") {
+        args.all = take_bool(idx, inline, "--all")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--load-restrictor") {
+        let value = take_value(rest, idx, inline, "--load-restrictor")?;
+        args.load_restrictor = Some(value.to_owned());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn try_parse_apply_output_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut ApplyArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+        let value = take_value(rest, idx, inline, "--output")?;
+        args.output = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--template") {
+        let value = take_value(rest, idx, inline, "--template")?;
+        apply_template_flag(&mut args.output, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--subresource") {
+        let value = take_value(rest, idx, inline, "--subresource")?;
+        args.subresource = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--create-annotation") {
+        args.create_annotation = take_bool(idx, inline, "--create-annotation")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--overwrite") {
+        args.overwrite = take_bool(idx, inline, "--overwrite")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--force") {
+        args.force = take_bool(idx, inline, "--force")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--grace-period") {
+        let value = take_value(rest, idx, inline, "--grace-period")?;
+        args.grace_period = Some(parse_i64_flag(value, "--grace-period")?);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--validate") {
+        let value = inline.unwrap_or("strict");
+        *idx += 1;
+        args.field_validation = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--record") {
+        args.record = take_bool(idx, inline, "--record")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = ApplyArgs {
         namespace: globals.namespace.clone(),
         ..ApplyArgs::default()
     };
+    let mut positionals: Vec<&str> = Vec::new();
     let mut idx = 0usize;
     if let Some(&first) = rest.first() {
         match first {
@@ -1122,112 +1438,34 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         }
     }
     while let Some(&arg) = rest.get(idx) {
-        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--filename")?;
-            push_filename(&mut args.filename, &mut args.extra_filenames, value);
-            continue;
-        }
-        if let Some(inline) =
-            match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--kustomize")?;
-            args.kustomize = Some(PathBuf::from(value));
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
-        {
-            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--server-side") {
-            args.server_side = take_bool(&mut idx, inline, "--server-side")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--force-conflicts") {
-            args.force_conflicts = take_bool(&mut idx, inline, "--force-conflicts")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--field-manager") {
-            let value = take_value(rest, &mut idx, inline, "--field-manager")?;
-            args.field_manager = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--dry-run") {
-            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--selector")?;
-            args.selector = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--prune") {
-            args.prune = take_bool(&mut idx, inline, "--prune")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--prune-allowlist") {
-            let value = take_value(rest, &mut idx, inline, "--prune-allowlist")?;
-            args.prune_allowlist.push(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--all") {
-            args.all = take_bool(&mut idx, inline, "--all")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--load-restrictor") {
-            let value = take_value(rest, &mut idx, inline, "--load-restrictor")?;
-            args.load_restrictor = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let value = take_value(rest, &mut idx, inline, "--output")?;
-            args.output = Some(value.to_owned());
-            continue;
-        }
         if arg == "--" {
+            positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
+            break;
+        }
+        if try_parse_apply_source_flag(arg, rest, &mut idx, &mut args)? {
+            continue;
+        }
+        if try_parse_apply_output_flag(arg, rest, &mut idx, &mut args)? {
+            continue;
+        }
+        if !arg.starts_with('-') {
+            positionals.push(arg);
             idx += 1;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--validate") {
-            let value = inline.unwrap_or("strict");
-            idx += 1;
-            args.field_validation = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--record") {
-            args.record = take_bool(&mut idx, inline, "--record")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--template") {
-            let value = take_value(rest, &mut idx, inline, "--template")?;
-            apply_template_flag(&mut args.output, value);
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--subresource") {
-            let value = take_value(rest, &mut idx, inline, "--subresource")?;
-            args.subresource = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--create-annotation") {
-            args.create_annotation = take_bool(&mut idx, inline, "--create-annotation")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--overwrite") {
-            args.overwrite = take_bool(&mut idx, inline, "--overwrite")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--force") {
-            args.force = take_bool(&mut idx, inline, "--force")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--grace-period") {
-            let value = take_value(rest, &mut idx, inline, "--grace-period")?;
-            args.grace_period = Some(parse_i64_flag(value, "--grace-period")?);
             continue;
         }
         return Err(err_cold(2, format!("unknown argument `{arg}` for `apply`")));
+    }
+    if !positionals.is_empty() {
+        if args.subcommand.is_none() {
+            let other = positionals.first().copied().unwrap_or_default();
+            return Err(err_cold(
+                2,
+                format!("unknown argument `{other}` for `apply`"),
+            ));
+        }
+        let (resources, names) = split_positionals(&positionals);
+        args.resources = resources;
+        args.names = names;
     }
     Ok(InvocationKind::Apply {
         flags: globals,
@@ -1299,6 +1537,10 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         }
         if let Some(inline) = match_long(arg, "--force") {
             args.force = take_bool(&mut idx, inline, "--force")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--interactive") {
+            args.interactive = take_bool(&mut idx, inline, "--interactive")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--timeout") {
@@ -1903,7 +2145,61 @@ fn parse_replace(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
     })
 }
 
-#[allow(clippy::too_many_lines)]
+fn try_parse_diff_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut DiffArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f")) {
+        let value = take_value(rest, idx, inline, "--filename")?;
+        args.filename = Some(PathBuf::from(value));
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k")) {
+        let value = take_value(rest, idx, inline, "--kustomize")?;
+        args.kustomize = Some(PathBuf::from(value));
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R")) {
+        args.filename_recursive = take_bool(idx, inline, "--recursive")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--load-restrictor") {
+        let value = take_value(rest, idx, inline, "--load-restrictor")?;
+        args.load_restrictor = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l")) {
+        let value = take_value(rest, idx, inline, "--selector")?;
+        args.selector = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--prune") {
+        args.prune = take_bool(idx, inline, "--prune")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--prune-allowlist") {
+        let value = take_value(rest, idx, inline, "--prune-allowlist")?;
+        args.prune_allowlist.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--server-side") {
+        args.server_side = take_bool(idx, inline, "--server-side")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--force-conflicts") {
+        args.force_conflicts = take_bool(idx, inline, "--force-conflicts")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--field-manager") {
+        let value = take_value(rest, idx, inline, "--field-manager")?;
+        args.field_manager = Some(value.to_owned());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn parse_diff(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = DiffArgs {
         namespace: globals.namespace.clone(),
@@ -1911,35 +2207,7 @@ fn parse_diff(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
     };
     let mut idx = 0usize;
     while let Some(&arg) = rest.get(idx) {
-        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--filename")?;
-            args.filename = Some(PathBuf::from(value));
-            continue;
-        }
-        if let Some(inline) =
-            match_long(arg, "--kustomize").or_else(|| match_short_value(arg, "-k"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--kustomize")?;
-            args.kustomize = Some(PathBuf::from(value));
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
-        {
-            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--load-restrictor") {
-            let value = take_value(rest, &mut idx, inline, "--load-restrictor")?;
-            args.load_restrictor = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--server-side") {
-            let _ = take_bool(&mut idx, inline, "--server-side")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--field-manager") {
-            let _ = take_value(rest, &mut idx, inline, "--field-manager")?;
+        if try_parse_diff_flag(arg, rest, &mut idx, &mut args)? {
             continue;
         }
         return Err(err_cold(2, format!("unknown argument `{arg}` for `diff`")));
@@ -2010,7 +2278,50 @@ fn parse_wait(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
     })
 }
 
-#[allow(clippy::too_many_lines)]
+fn try_parse_meta_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut MetaArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--overwrite") {
+        args.overwrite = take_bool(idx, inline, "--overwrite")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--dry-run") {
+        args.dry_run = take_dry_run(rest, idx, inline)?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+        let value = take_value(rest, idx, inline, "--output")?;
+        args.output = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--template") {
+        let value = take_value(rest, idx, inline, "--template")?;
+        apply_template_flag(&mut args.output, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--record") {
+        args.record = take_bool(idx, inline, "--record")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f")) {
+        let value = take_value(rest, idx, inline, "--filename")?;
+        push_filename(&mut args.filename, &mut args.extra_filenames, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R")) {
+        args.filename_recursive = take_bool(idx, inline, "--recursive")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--local") {
+        args.local = take_bool(idx, inline, "--local")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn parse_meta(
     rest: &[&str],
     globals: GlobalFlags,
@@ -2027,26 +2338,7 @@ fn parse_meta(
             positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
             break;
         }
-        if let Some(inline) = match_long(arg, "--overwrite") {
-            args.overwrite = take_bool(&mut idx, inline, "--overwrite")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--dry-run") {
-            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let value = take_value(rest, &mut idx, inline, "--output")?;
-            args.output = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--template") {
-            let value = take_value(rest, &mut idx, inline, "--template")?;
-            apply_template_flag(&mut args.output, value);
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--record") {
-            args.record = take_bool(&mut idx, inline, "--record")?;
+        if try_parse_meta_flag(arg, rest, &mut idx, &mut args)? {
             continue;
         }
         if arg.starts_with('-') {
@@ -2056,7 +2348,16 @@ fn parse_meta(
         positionals.push(arg);
         idx += 1;
     }
-    if let Some((resource, tail)) = positionals.split_first() {
+    let has_files = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if has_files {
+        for &token in &positionals {
+            if token.contains('=') || token.ends_with('-') {
+                args.updates.push(token.to_owned());
+            } else {
+                args.names.push(token.to_owned());
+            }
+        }
+    } else if let Some((resource, tail)) = positionals.split_first() {
         let matched = match resource.split_once('/') {
             Some((resource_type, name)) if !resource_type.is_empty() && !name.is_empty() => {
                 resource_type.clone_into(&mut args.resource);
@@ -2378,6 +2679,10 @@ fn parse_api_resources(rest: &[&str], globals: GlobalFlags) -> Result<Invocation
         }
         if let Some(inline) = match_long(arg, "--no-headers") {
             args.no_headers = take_bool(&mut idx, inline, "--no-headers")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--cached") {
+            args.cached = take_bool(&mut idx, inline, "--cached")?;
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
@@ -2951,7 +3256,203 @@ fn parse_autoscale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind
     })
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn try_parse_set_env_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut SetArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--env").or_else(|| match_short_value(arg, "-e")) {
+        let value = take_value(rest, idx, inline, "--env")?;
+        args.env.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--from") {
+        let value = take_value(rest, idx, inline, "--from")?;
+        args.from = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--keys") {
+        let value = take_value(rest, idx, inline, "--keys")?;
+        push_comma_values(&mut args.keys, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--prefix") {
+        let value = take_value(rest, idx, inline, "--prefix")?;
+        args.prefix = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--list") {
+        args.list = take_bool(idx, inline, "--list")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--overwrite") {
+        args.overwrite = take_bool(idx, inline, "--overwrite")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--resolve") {
+        args.resolve = take_bool(idx, inline, "--resolve")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn try_parse_set_filter_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut SetArgs,
+    limits: &mut Vec<String>,
+    requests: &mut Vec<String>,
+    subjects: &mut Vec<String>,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--containers").or_else(|| match_short_value(arg, "-c")) {
+        let value = take_value(rest, idx, inline, "--containers")?;
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                args.containers.push(trimmed.to_owned());
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--limits") {
+        let value = take_value(rest, idx, inline, "--limits")?;
+        limits.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--requests") {
+        let value = take_value(rest, idx, inline, "--requests")?;
+        requests.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--subjects") {
+        let value = take_value(rest, idx, inline, "--subjects")?;
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                subjects.push(trimmed.to_owned());
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--user") {
+        let value = take_value(rest, idx, inline, "--user")?;
+        subjects.push(format!("user={value}"));
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--group") {
+        let value = take_value(rest, idx, inline, "--group")?;
+        subjects.push(format!("group={value}"));
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--serviceaccount") {
+        let value = take_value(rest, idx, inline, "--serviceaccount")?;
+        subjects.push(format!("serviceaccount={value}"));
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn try_parse_set_common_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut SetArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--dry-run") {
+        args.dry_run = take_dry_run(rest, idx, inline)?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--all") {
+        args.all = take_bool(idx, inline, "--all")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--local") {
+        args.local = take_bool(idx, inline, "--local")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f")) {
+        let value = take_value(rest, idx, inline, "--filename")?;
+        push_filename(&mut args.filename, &mut args.extra_filenames, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R")) {
+        args.filename_recursive = take_bool(idx, inline, "--recursive")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+        let value = take_value(rest, idx, inline, "--output")?;
+        args.output = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--template") {
+        let value = take_value(rest, idx, inline, "--template")?;
+        apply_template_flag(&mut args.output, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--resource-version") {
+        let value = take_value(rest, idx, inline, "--resource-version")?;
+        args.resource_version = Some(value.to_owned());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn build_set_action(
+    action: &str,
+    tail: Vec<String>,
+    limits: Vec<String>,
+    requests: Vec<String>,
+    mut subjects: Vec<String>,
+) -> Result<SetAction, KctlError> {
+    match action {
+        "image" => Ok(SetAction::Image { updates: tail }),
+        "env" => Ok(SetAction::Env { entries: tail }),
+        "resources" => Ok(SetAction::Resources { limits, requests }),
+        "selector" => {
+            if tail.is_empty() {
+                return Err(err_cold(2, "set selector requires a selector expression"));
+            }
+            let mut selector = tail.join(",");
+            if selector.trim().is_empty() {
+                return Err(err_cold(2, "set selector requires a selector expression"));
+            }
+            selector = selector.trim().to_owned();
+            Ok(SetAction::Selector { selector })
+        }
+        "serviceaccount" => {
+            let Some(service_account) = tail.first() else {
+                return Err(err_cold(
+                    2,
+                    "set serviceaccount requires a service account name",
+                ));
+            };
+            if tail.len() > 1 {
+                return Err(err_cold(
+                    2,
+                    "set serviceaccount accepts one service account",
+                ));
+            }
+            Ok(SetAction::ServiceAccount {
+                service_account: service_account.clone(),
+            })
+        }
+        "subject" => {
+            for item in tail {
+                for part in item.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        subjects.push(trimmed.to_owned());
+                    }
+                }
+            }
+            Ok(SetAction::Subject { subjects })
+        }
+        _ => Err(err_cold(2, format!("unknown set subcommand `{action}`"))),
+    }
+}
+
 fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let Some(&action) = rest.first() else {
         return Err(err_cold(
@@ -2979,89 +3480,26 @@ fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
             break;
         }
-        if let Some(inline) =
-            match_long(arg, "--containers").or_else(|| match_short_value(arg, "-c"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--containers")?;
-            for part in value.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    args.containers.push(trimmed.to_owned());
-                }
-            }
+        if try_parse_set_env_flag(arg, rest, &mut idx, &mut args)? {
             continue;
         }
-        if let Some(inline) = match_long(arg, "--limits") {
-            let value = take_value(rest, &mut idx, inline, "--limits")?;
-            limits.push(value.to_owned());
+        if try_parse_set_filter_flag(
+            arg,
+            rest,
+            &mut idx,
+            &mut args,
+            &mut limits,
+            &mut requests,
+            &mut subjects,
+        )? {
             continue;
         }
-        if let Some(inline) = match_long(arg, "--requests") {
-            let value = take_value(rest, &mut idx, inline, "--requests")?;
-            requests.push(value.to_owned());
+        if try_parse_set_common_flag(arg, rest, &mut idx, &mut args)? {
             continue;
         }
-        if let Some(inline) = match_long(arg, "--subjects") {
-            let value = take_value(rest, &mut idx, inline, "--subjects")?;
-            for part in value.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    subjects.push(trimmed.to_owned());
-                }
-            }
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--user") {
-            let value = take_value(rest, &mut idx, inline, "--user")?;
-            subjects.push(format!("user={value}"));
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--group") {
-            let value = take_value(rest, &mut idx, inline, "--group")?;
-            subjects.push(format!("group={value}"));
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--serviceaccount") {
-            let value = take_value(rest, &mut idx, inline, "--serviceaccount")?;
-            subjects.push(format!("serviceaccount={value}"));
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--dry-run") {
-            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--all") {
-            args.all = take_bool(&mut idx, inline, "--all")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--local") {
-            args.local = take_bool(&mut idx, inline, "--local")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--filename")?;
-            push_filename(&mut args.filename, &mut args.extra_filenames, value);
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
-        {
-            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let value = take_value(rest, &mut idx, inline, "--output")?;
-            args.output = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--template") {
-            let value = take_value(rest, &mut idx, inline, "--template")?;
-            apply_template_flag(&mut args.output, value);
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--resource-version") {
-            let value = take_value(rest, &mut idx, inline, "--resource-version")?;
-            args.resource_version = Some(value.to_owned());
+        if arg == "-" {
+            positionals.push(arg);
+            idx += 1;
             continue;
         }
         if arg.starts_with('-') {
@@ -3091,59 +3529,148 @@ fn parse_set(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
     };
     args.resource = resource;
     args.name = name;
-    let set_action = match action {
-        "image" => SetAction::Image { updates: tail },
-        "env" => SetAction::Env { entries: tail },
-        "resources" => SetAction::Resources { limits, requests },
-        "selector" => {
-            if tail.is_empty() {
-                return Err(err_cold(2, "set selector requires a selector expression"));
-            }
-            let mut selector = tail.join(",");
-            if selector.trim().is_empty() {
-                return Err(err_cold(2, "set selector requires a selector expression"));
-            }
-            selector = selector.trim().to_owned();
-            SetAction::Selector { selector }
-        }
-        "serviceaccount" => {
-            let Some(service_account) = tail.first() else {
-                return Err(err_cold(
-                    2,
-                    "set serviceaccount requires a service account name",
-                ));
-            };
-            if tail.len() > 1 {
-                return Err(err_cold(
-                    2,
-                    "set serviceaccount accepts one service account",
-                ));
-            }
-            SetAction::ServiceAccount {
-                service_account: service_account.clone(),
-            }
-        }
-        "subject" => {
-            for item in tail {
-                for part in item.split(',') {
-                    let trimmed = part.trim();
-                    if !trimmed.is_empty() {
-                        subjects.push(trimmed.to_owned());
-                    }
-                }
-            }
-            SetAction::Subject { subjects }
-        }
-        _ => return Err(err_cold(2, format!("unknown set subcommand `{action}`"))),
-    };
-    args.action = Some(set_action);
+    args.action = Some(build_set_action(action, tail, limits, requests, subjects)?);
     Ok(InvocationKind::Set {
         flags: globals,
         args,
     })
 }
 
-#[allow(clippy::too_many_lines)]
+fn parse_expose_ports(args: &mut ExposeArgs, value: &str) -> Result<(), KctlError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains(',') {
+        let mut ports = Vec::new();
+        for part in trimmed.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            ports.push(parse_i64_flag(item, "--port")?);
+        }
+        args.ports = ports;
+    } else {
+        args.port = parse_i64_flag(trimmed, "--port")?;
+    }
+    Ok(())
+}
+
+fn looks_like_port_list(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == ',' || ch == ' ')
+}
+
+fn try_parse_expose_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut ExposeArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--port") {
+        if let Some(raw) = inline {
+            *idx += 1;
+            parse_expose_ports(args, raw)?;
+            return Ok(true);
+        }
+        if let Some(&next) = rest.get(*idx + 1) {
+            if looks_like_port_list(next) {
+                *idx += 2;
+                parse_expose_ports(args, next)?;
+                return Ok(true);
+            }
+        }
+        *idx += 1;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--target-port") {
+        let value = take_value(rest, idx, inline, "--target-port")?;
+        args.target_port = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--name").or_else(|| match_long(arg, "--service-name")) {
+        let value = take_value(rest, idx, inline, "--name")?;
+        args.service_name = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--protocol") {
+        let value = take_value(rest, idx, inline, "--protocol")?;
+        args.protocol = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--type") {
+        let value = take_value(rest, idx, inline, "--type")?;
+        args.service_type = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--selector") {
+        let value = take_value(rest, idx, inline, "--selector")?;
+        args.selector = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--labels").or_else(|| match_short_value(arg, "-l")) {
+        let value = take_value(rest, idx, inline, "--labels")?;
+        args.labels.push(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--external-ip") {
+        let value = take_value(rest, idx, inline, "--external-ip")?;
+        args.external_ip = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--load-balancer-ip") {
+        let value = take_value(rest, idx, inline, "--load-balancer-ip")?;
+        args.load_balancer_ip = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--session-affinity") {
+        let value = take_value(rest, idx, inline, "--session-affinity")?;
+        args.session_affinity = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--cluster-ip") {
+        let value = take_value(rest, idx, inline, "--cluster-ip")?;
+        args.cluster_ip = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--save-config") {
+        args.save_config = take_bool(idx, inline, "--save-config")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--dry-run") {
+        args.dry_run = take_dry_run(rest, idx, inline)?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+        let value = take_value(rest, idx, inline, "--output")?;
+        args.output = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--template") {
+        let value = take_value(rest, idx, inline, "--template")?;
+        apply_template_flag(&mut args.output, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f")) {
+        let value = take_value(rest, idx, inline, "--filename")?;
+        push_filename(&mut args.filename, &mut args.extra_filenames, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R")) {
+        args.filename_recursive = take_bool(idx, inline, "--recursive")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--overrides") {
+        let value = take_value(rest, idx, inline, "--overrides")?;
+        args.overrides = Some(value.to_owned());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn parse_expose(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = ExposeArgs {
         namespace: globals.namespace.clone(),
@@ -3156,65 +3683,7 @@ fn parse_expose(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
             break;
         }
-        if let Some(inline) = match_long(arg, "--port") {
-            let value = take_value(rest, &mut idx, inline, "--port")?;
-            args.port = parse_i64_flag(value, "--port")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--target-port") {
-            let value = take_value(rest, &mut idx, inline, "--target-port")?;
-            args.target_port = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) =
-            match_long(arg, "--name").or_else(|| match_long(arg, "--service-name"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--name")?;
-            args.service_name = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--protocol") {
-            let value = take_value(rest, &mut idx, inline, "--protocol")?;
-            args.protocol = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--type") {
-            let value = take_value(rest, &mut idx, inline, "--type")?;
-            args.service_type = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--save-config") {
-            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--dry-run") {
-            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let value = take_value(rest, &mut idx, inline, "--output")?;
-            args.output = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--template") {
-            let value = take_value(rest, &mut idx, inline, "--template")?;
-            apply_template_flag(&mut args.output, value);
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
-        {
-            let value = take_value(rest, &mut idx, inline, "--filename")?;
-            push_filename(&mut args.filename, &mut args.extra_filenames, value);
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
-        {
-            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--overrides") {
-            let value = take_value(rest, &mut idx, inline, "--overrides")?;
-            args.overrides = Some(value.to_owned());
+        if try_parse_expose_flag(arg, rest, &mut idx, &mut args)? {
             continue;
         }
         if arg.starts_with('-') {
@@ -3223,7 +3692,8 @@ fn parse_expose(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         positionals.push(arg);
         idx += 1;
     }
-    if args.filename.is_none() || !positionals.is_empty() {
+    let has_files = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if !has_files || !positionals.is_empty() {
         let (resource, name) = parse_type_name(&positionals, "expose")?;
         args.resource = resource;
         args.name = name;
@@ -3425,6 +3895,15 @@ fn parse_events(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         }
         if let Some(inline) = match_long(arg, "--watch").or_else(|| match_short_bool(arg, "-w")) {
             args.watch = take_bool(&mut idx, inline, "--watch")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--no-headers") {
+            args.no_headers = take_bool(&mut idx, inline, "--no-headers")?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
             continue;
         }
         return Err(err_cold(
@@ -3919,7 +4398,96 @@ fn parse_cluster_info(rest: &[&str], globals: GlobalFlags) -> Result<InvocationK
     Ok(InvocationKind::ClusterInfo { flags: globals })
 }
 
-#[allow(clippy::too_many_lines)]
+fn try_parse_edit_flag(
+    arg: &str,
+    rest: &[&str],
+    idx: &mut usize,
+    args: &mut EditArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--subresource") {
+        let value = take_value(rest, idx, inline, "--subresource")?;
+        args.subresource = Some(value.to_owned());
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--editor") {
+        let value = take_value(rest, idx, inline, "--editor")?;
+        args.editor = Some(vec![value.to_owned()]);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--save-config") {
+        args.save_config = take_bool(idx, inline, "--save-config")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f")) {
+        let value = take_value(rest, idx, inline, "--filename")?;
+        push_filename(&mut args.filename, &mut args.extra_filenames, value);
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R")) {
+        args.filename_recursive = take_bool(idx, inline, "--recursive")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--windows-line-endings") {
+        args.windows_line_endings = take_bool(idx, inline, "--windows-line-endings")?;
+        return Ok(true);
+    }
+    if let Some(inline) = match_long(arg, "--output-patch") {
+        args.output_patch = take_bool(idx, inline, "--output-patch")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn parse_edit_targets(
+    positionals: &[&str],
+    has_files: bool,
+    args: &mut EditArgs,
+) -> Result<(), KctlError> {
+    if positionals.is_empty() {
+        if has_files {
+            return Ok(());
+        }
+        return Err(err_cold(2, "edit requires a resource type"));
+    }
+    if positionals.len() == 1 {
+        let Some(&token) = positionals.first() else {
+            return Ok(());
+        };
+        if let Some((resource, name)) = token.split_once('/') {
+            if resource.is_empty() || name.is_empty() {
+                return Err(err_cold(2, "edit requires a resource type and object name"));
+            }
+            resource.clone_into(&mut args.resource);
+            name.clone_into(&mut args.name);
+            return Ok(());
+        }
+        token.clone_into(&mut args.resource);
+        args.name.clear();
+        return Ok(());
+    }
+    let Some(&resource) = positionals.first() else {
+        return Ok(());
+    };
+    let Some(&name) = positionals.get(1) else {
+        return Ok(());
+    };
+    if let Some(&extra) = positionals.get(2) {
+        return Err(err_cold(
+            2,
+            format!("unexpected extra argument `{extra}` for `edit`"),
+        ));
+    }
+    if resource.contains('/') {
+        return Err(err_cold(
+            2,
+            format!("unexpected argument `{name}` after `{resource}` for `edit`"),
+        ));
+    }
+    resource.clone_into(&mut args.resource);
+    name.clone_into(&mut args.name);
+    Ok(())
+}
+
 fn parse_edit(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = EditArgs {
         namespace: globals.namespace.clone(),
@@ -3932,18 +4500,7 @@ fn parse_edit(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
             positionals.extend_from_slice(rest.get(idx + 1..).unwrap_or(&[]));
             break;
         }
-        if let Some(inline) = match_long(arg, "--subresource") {
-            let value = take_value(rest, &mut idx, inline, "--subresource")?;
-            args.subresource = Some(value.to_owned());
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--editor") {
-            let value = take_value(rest, &mut idx, inline, "--editor")?;
-            args.editor = Some(vec![value.to_owned()]);
-            continue;
-        }
-        if let Some(inline) = match_long(arg, "--save-config") {
-            args.save_config = take_bool(&mut idx, inline, "--save-config")?;
+        if try_parse_edit_flag(arg, rest, &mut idx, &mut args)? {
             continue;
         }
         if arg.starts_with('-') {
@@ -3952,9 +4509,8 @@ fn parse_edit(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
         positionals.push(arg);
         idx += 1;
     }
-    let (resource, name) = parse_type_name(&positionals, "edit")?;
-    args.resource = resource;
-    args.name = name;
+    let has_files = args.filename.is_some() || !args.extra_filenames.is_empty();
+    parse_edit_targets(&positionals, has_files, &mut args)?;
     Ok(InvocationKind::Edit {
         flags: globals,
         args,
@@ -4675,5 +5231,314 @@ mod tests {
                 Some(format!("kubectl {}", argv.join(" "))).as_deref()
             );
         }
+    }
+    fn parse_invocation(args: &[&str]) -> Invocation {
+        match parse_full("kubectl", args) {
+            Ok(Command::Invoke(invocation)) => invocation,
+            Ok(other) => panic!("expected invocation, got {other:?}"),
+            Err(error) => panic!("parse failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn parses_global_api_resources_and_delete_flags() {
+        for argv in [
+            &["get", "pod", "--warnings-as-errors"][..],
+            &["--warnings-as-errors", "get", "pod"][..],
+        ] {
+            let invocation = parse_invocation(argv);
+            let InvocationKind::Get { flags, .. } = invocation.kind() else {
+                panic!("expected get");
+            };
+            assert!(flags.warnings_as_errors);
+        }
+        let invocation = parse_invocation(&["--warnings-as-errors=false", "get", "pod"]);
+        let InvocationKind::Get { flags, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert!(!flags.warnings_as_errors);
+
+        let invocation = parse_invocation(&["api-resources", "--cached"]);
+        let InvocationKind::ApiResources { args, .. } = invocation.kind() else {
+            panic!("expected api-resources");
+        };
+        assert!(args.cached);
+        let invocation = parse_invocation(&["api-resources", "--cached=false"]);
+        let InvocationKind::ApiResources { args, .. } = invocation.kind() else {
+            panic!("expected api-resources");
+        };
+        assert!(!args.cached);
+
+        let invocation = parse_invocation(&["delete", "pod/x", "--interactive"]);
+        let InvocationKind::Delete { args, .. } = invocation.kind() else {
+            panic!("expected delete");
+        };
+        assert!(args.interactive);
+        let invocation = parse_invocation(&["delete", "pod/x", "--interactive=false"]);
+        let InvocationKind::Delete { args, .. } = invocation.kind() else {
+            panic!("expected delete");
+        };
+        assert!(!args.interactive);
+    }
+
+    #[test]
+    fn parses_label_and_annotate_file_flags() {
+        let invocation = parse_invocation(&[
+            "label", "-f", "a.yaml", "-f", "b.yaml", "-R", "--local", "app=web",
+        ]);
+        let InvocationKind::Label { args, .. } = invocation.kind() else {
+            panic!("expected label");
+        };
+        assert_eq!(
+            args.filename.as_deref(),
+            Some(std::path::Path::new("a.yaml"))
+        );
+        assert_eq!(
+            args.extra_filenames,
+            vec![std::path::PathBuf::from("b.yaml")]
+        );
+        assert!(args.filename_recursive);
+        assert!(args.local);
+        assert!(args.resource.is_empty());
+        assert!(args.names.is_empty());
+        assert_eq!(args.updates, vec!["app=web"]);
+
+        let invocation = parse_invocation(&[
+            "annotate",
+            "-f",
+            "pod.yaml",
+            "--recursive=true",
+            "note=hello",
+        ]);
+        let InvocationKind::Annotate { args, .. } = invocation.kind() else {
+            panic!("expected annotate");
+        };
+        assert_eq!(
+            args.filename.as_deref(),
+            Some(std::path::Path::new("pod.yaml"))
+        );
+        assert!(args.filename_recursive);
+        assert!(args.resource.is_empty());
+        assert_eq!(args.updates, vec!["note=hello"]);
+    }
+
+    #[test]
+    fn parses_apply_last_applied_positionals() {
+        let invocation =
+            parse_invocation(&["apply", "view-last-applied", "pod/test-pod", "-o", "json"]);
+        let InvocationKind::Apply { args, .. } = invocation.kind() else {
+            panic!("expected apply");
+        };
+        assert_eq!(args.subcommand, Some(ApplySubcommand::ViewLastApplied));
+        assert_eq!(args.resources, vec!["pod/test-pod"]);
+        assert!(args.names.is_empty());
+        assert_eq!(args.output.as_deref(), Some("json"));
+
+        let invocation = parse_invocation(&["apply", "view-last-applied", "pod", "test-pod"]);
+        let InvocationKind::Apply { args, .. } = invocation.kind() else {
+            panic!("expected apply");
+        };
+        assert_eq!(args.resources, vec!["pod"]);
+        assert_eq!(args.names, vec!["test-pod"]);
+
+        let invocation = parse_invocation(&["apply", "set-last-applied", "deploy/nginx"]);
+        let InvocationKind::Apply { args, .. } = invocation.kind() else {
+            panic!("expected apply");
+        };
+        assert_eq!(args.subcommand, Some(ApplySubcommand::SetLastApplied));
+        assert_eq!(args.resources, vec!["deploy/nginx"]);
+    }
+
+    #[test]
+    fn parses_diff_flags() {
+        let invocation = parse_invocation(&[
+            "diff",
+            "-l",
+            "app=demo",
+            "--prune",
+            "--prune-allowlist=core/v1/ConfigMap",
+            "--prune-allowlist",
+            "apps/v1/Deployment",
+            "--server-side",
+            "--force-conflicts",
+            "--field-manager=kctl",
+            "-f",
+            "pod.yaml",
+        ]);
+        let InvocationKind::Diff { args, .. } = invocation.kind() else {
+            panic!("expected diff");
+        };
+        assert_eq!(args.selector.as_deref(), Some("app=demo"));
+        assert!(args.prune);
+        assert_eq!(
+            args.prune_allowlist,
+            vec!["core/v1/ConfigMap", "apps/v1/Deployment"]
+        );
+        assert!(args.server_side);
+        assert!(args.force_conflicts);
+        assert_eq!(args.field_manager.as_deref(), Some("kctl"));
+    }
+
+    #[test]
+    fn parses_set_env_flags_and_bare_dash() {
+        let invocation = parse_invocation(&[
+            "set",
+            "env",
+            "deployment/foo",
+            "-e",
+            "A=1",
+            "--env",
+            "B=2",
+            "--from=configmap/src",
+            "--keys=k1,k2",
+            "--keys",
+            "k3",
+            "--prefix=P_",
+            "--list",
+            "--overwrite=false",
+            "--resolve",
+        ]);
+        let InvocationKind::Set { args, .. } = invocation.kind() else {
+            panic!("expected set");
+        };
+        assert_eq!(args.resource, "deployment");
+        assert_eq!(args.name, "foo");
+        assert_eq!(args.env, vec!["A=1", "B=2"]);
+        assert_eq!(args.from.as_deref(), Some("configmap/src"));
+        assert_eq!(args.keys, vec!["k1", "k2", "k3"]);
+        assert_eq!(args.prefix.as_deref(), Some("P_"));
+        assert!(args.list);
+        assert!(!args.overwrite);
+        assert!(args.resolve);
+
+        let invocation = parse_invocation(&["set", "env", "deployment/foo", "-"]);
+        let InvocationKind::Set { args, .. } = invocation.kind() else {
+            panic!("expected set");
+        };
+        let Some(SetAction::Env { entries }) = args.action.as_ref() else {
+            panic!("expected env action");
+        };
+        assert_eq!(entries, &vec!["-".to_owned()]);
+
+        let invocation = parse_invocation(&["set", "env", "-f", "-", "-"]);
+        let InvocationKind::Set { args, .. } = invocation.kind() else {
+            panic!("expected set");
+        };
+        assert_eq!(args.filename.as_deref(), Some(std::path::Path::new("-")));
+        let Some(SetAction::Env { entries }) = args.action.as_ref() else {
+            panic!("expected env action");
+        };
+        assert_eq!(entries, &vec!["-".to_owned()]);
+    }
+
+    #[test]
+    fn parses_expose_ports_and_service_flags() {
+        let invocation = parse_invocation(&[
+            "expose",
+            "pod",
+            "demo",
+            "--port=80,443",
+            "--selector=app=demo",
+            "-l",
+            "a=b",
+            "--labels",
+            "c=d",
+            "--external-ip=1.2.3.4",
+            "--load-balancer-ip=5.6.7.8",
+            "--session-affinity=ClientIP",
+            "--cluster-ip=None",
+            "--type=LoadBalancer",
+        ]);
+        let InvocationKind::Expose { args, .. } = invocation.kind() else {
+            panic!("expected expose");
+        };
+        assert_eq!(args.port, 0);
+        assert_eq!(args.ports, vec![80, 443]);
+        assert_eq!(args.selector.as_deref(), Some("app=demo"));
+        assert_eq!(args.labels, vec!["a=b", "c=d"]);
+        assert_eq!(args.external_ip.as_deref(), Some("1.2.3.4"));
+        assert_eq!(args.load_balancer_ip.as_deref(), Some("5.6.7.8"));
+        assert_eq!(args.session_affinity.as_deref(), Some("ClientIP"));
+        assert_eq!(args.cluster_ip.as_deref(), Some("None"));
+
+        let invocation = parse_invocation(&["expose", "pod", "demo", "--port=80"]);
+        let InvocationKind::Expose { args, .. } = invocation.kind() else {
+            panic!("expected expose");
+        };
+        assert_eq!(args.port, 80);
+        assert!(args.ports.is_empty());
+
+        let invocation = parse_invocation(&["expose", "pod", "demo", "--port="]);
+        let InvocationKind::Expose { args, .. } = invocation.kind() else {
+            panic!("expected expose");
+        };
+        assert_eq!(args.port, 0);
+        assert!(args.ports.is_empty());
+    }
+
+    #[test]
+    fn parses_edit_and_events_flags() {
+        let invocation = parse_invocation(&[
+            "edit",
+            "-f",
+            "a.yaml",
+            "-f",
+            "b.yaml",
+            "-R",
+            "--windows-line-endings",
+            "--output-patch",
+        ]);
+        let InvocationKind::Edit { args, .. } = invocation.kind() else {
+            panic!("expected edit");
+        };
+        assert_eq!(
+            args.filename.as_deref(),
+            Some(std::path::Path::new("a.yaml"))
+        );
+        assert_eq!(
+            args.extra_filenames,
+            vec![std::path::PathBuf::from("b.yaml")]
+        );
+        assert!(args.filename_recursive);
+        assert!(args.windows_line_endings);
+        assert!(args.output_patch);
+        assert!(args.resource.is_empty());
+
+        let invocation = parse_invocation(&["edit", "ns"]);
+        let InvocationKind::Edit { args, .. } = invocation.kind() else {
+            panic!("expected edit");
+        };
+        assert_eq!(args.resource, "ns");
+        assert!(args.name.is_empty());
+
+        let invocation = parse_invocation(&[
+            "edit",
+            "pods/valid-pod",
+            "--windows-line-endings=false",
+            "--output-patch=true",
+        ]);
+        let InvocationKind::Edit { args, .. } = invocation.kind() else {
+            panic!("expected edit");
+        };
+        assert_eq!(args.resource, "pods");
+        assert_eq!(args.name, "valid-pod");
+        assert!(!args.windows_line_endings);
+        assert!(args.output_patch);
+
+        let invocation = parse_invocation(&["events", "--no-headers", "-o", "json"]);
+        let InvocationKind::Events { args, .. } = invocation.kind() else {
+            panic!("expected events");
+        };
+        assert!(args.no_headers);
+        assert_eq!(args.output.as_deref(), Some("json"));
+    }
+
+    #[test]
+    fn unknown_command_reports_kubectl_and_suggests_get() {
+        let error = parse_full("kubelet", &["list"]).expect_err("unknown command");
+        assert_eq!(
+            error.to_string(),
+            "unknown command \"list\" for \"kubectl\"\n\nDid you mean this?\n\tget"
+        );
     }
 }

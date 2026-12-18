@@ -2625,6 +2625,7 @@ async fn edit_subresource_status_hits_status_path() {
             editor: Some(vec![script.to_string_lossy().into_owned()]),
             subresource: Some("status".to_owned()),
             save_config: false,
+            ..EditArgs::default()
         },
         &mut out,
     )
@@ -5725,6 +5726,354 @@ async fn set_env_client_dry_run_template_output() {
     );
 }
 
+#[tokio::test]
+async fn set_env_from_configmap_secret_remove_dry_run_and_manifest() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"set-env-dep","namespace":"default"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"set-env-dep"}},"template":{"metadata":{"labels":{"app":"set-env-dep"}},"spec":{"containers":[{"name":"nginx","image":"nginx:1.25"},{"name":"perl","image":"perl"}]}}}}"#,
+    );
+    mock.seed(
+        "",
+        "configmaps",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"test-set-env-config","namespace":"default"},"data":{"key-1":"value-1","key-2":"value-2"}}"#,
+    );
+    mock.seed(
+        "",
+        "secrets",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Secret","metadata":{"name":"test-set-env-secret","namespace":"default"},"data":{"username":"dmFsdWUtMQ0K","password":"dmFsdWUtMg0K"}}"#,
+    );
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "set-env-dep".to_owned(),
+            keys: vec!["key-2".to_owned()],
+            from: Some("configmap/test-set-env-config".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env configmap keys");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "set-env-dep");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = dep.array(containers).unwrap()[0];
+    let env = dep.get_field(first, "env").unwrap();
+    let items = dep.array(env).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(jstr_pod(&dep, items[0], "name"), Some("KEY_2"));
+    let value_from = dep.get_field(items[0], "valueFrom").unwrap();
+    let cm_ref = dep.get_field(value_from, "configMapKeyRef").unwrap();
+    assert_eq!(jstr_pod(&dep, cm_ref, "name"), Some("test-set-env-config"));
+    assert_eq!(jstr_pod(&dep, cm_ref, "key"), Some("key-2"));
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "set-env-dep".to_owned(),
+            from: Some("configmap/test-set-env-config".to_owned()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env configmap all keys");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "set-env-dep");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = dep.array(containers).unwrap()[0];
+    let env = dep.get_field(first, "env").unwrap();
+    let items = dep.array(env).unwrap();
+    assert_eq!(items.len(), 2);
+    let names: Vec<Option<&str>> = items
+        .iter()
+        .map(|node| jstr_pod(&dep, *node, "name"))
+        .collect();
+    assert!(names.contains(&Some("KEY_1")), "{names:?}");
+    assert!(names.contains(&Some("KEY_2")), "{names:?}");
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "set-env-dep".to_owned(),
+            keys: vec!["username".to_owned()],
+            from: Some("secret/test-set-env-secret".to_owned()),
+            containers: vec!["nginx".to_owned()],
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env secret keys");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "set-env-dep");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = dep.array(containers).unwrap()[0];
+    let env = dep.get_field(first, "env").unwrap();
+    let items = dep.array(env).unwrap();
+    let username = items
+        .iter()
+        .copied()
+        .find(|node| jstr_pod(&dep, *node, "name") == Some("USERNAME"))
+        .expect("USERNAME env");
+    let value_from = dep.get_field(username, "valueFrom").unwrap();
+    let secret_ref = dep.get_field(value_from, "secretKeyRef").unwrap();
+    assert_eq!(
+        jstr_pod(&dep, secret_ref, "name"),
+        Some("test-set-env-secret")
+    );
+    assert_eq!(jstr_pod(&dep, secret_ref, "key"), Some("username"));
+
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: Vec::new(),
+            }),
+            resource: "deployment".to_owned(),
+            name: "set-env-dep".to_owned(),
+            from: Some("configmap/test-set-env-config".to_owned()),
+            prefix: Some("APP_".to_owned()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env dry run client");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "client dry run must not PATCH"
+    );
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "set-env-dep");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = dep.array(containers).unwrap()[0];
+    let env = dep.get_field(first, "env").unwrap();
+    assert!(
+        dep.array(env)
+            .unwrap()
+            .iter()
+            .all(|node| jstr_pod(&dep, *node, "name") != Some("APP_KEY_1")),
+        "client dry run must not persist prefixed env"
+    );
+
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: vec!["KEY_1-".to_owned()],
+            }),
+            resource: "deployment".to_owned(),
+            name: "set-env-dep".to_owned(),
+            containers: vec!["nginx".to_owned()],
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env remove key");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "set-env-dep");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = dep.array(containers).unwrap()[0];
+    let env = dep.get_field(first, "env").unwrap();
+    assert!(
+        dep.array(env)
+            .unwrap()
+            .iter()
+            .all(|node| jstr_pod(&dep, *node, "name") != Some("KEY_1")),
+        "KEY_1 should be removed"
+    );
+
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"set-env-manifest","namespace":"default"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"set-env-manifest"}},"template":{"metadata":{"labels":{"app":"set-env-manifest"}},"spec":{"containers":[{"name":"nginx","image":"nginx:1.25"}]}}}}"#,
+    );
+    let manifest = write_manifest(
+        "set-env-manifest.yaml",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: set-env-manifest\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: set-env-manifest\n  template:\n    metadata:\n      labels:\n        app: set-env-manifest\n    spec:\n      containers:\n      - name: nginx\n        image: nginx:1.25\n",
+    );
+    let mut out = Vec::new();
+    run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: vec!["MANIFEST_KEY=manifest-value".to_owned()],
+            }),
+            filename: Some(manifest.clone()),
+            ..SetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("set env manifest patch");
+    let dep = mock.stored_doc("apps", "deployments", Some("default"), "set-env-manifest");
+    let containers = jnode(&dep, &["spec", "template", "spec", "containers"]).unwrap();
+    let first = dep.array(containers).unwrap()[0];
+    let env = dep.get_field(first, "env").unwrap();
+    let items = dep.array(env).unwrap();
+    assert!(items.iter().any(|node| {
+        jstr_pod(&dep, *node, "name") == Some("MANIFEST_KEY")
+            && jstr_pod(&dep, *node, "value") == Some("manifest-value")
+    }));
+
+    let error = run_set(
+        &ctx,
+        &SetArgs {
+            action: Some(SetAction::Env {
+                entries: vec!["-".to_owned()],
+            }),
+            filename: Some(PathBuf::from("-")),
+            ..SetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("stdin conflict");
+    assert!(
+        error
+            .to_string()
+            .contains("standard input cannot be used for multiple arguments"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn edit_from_filename_and_missing_kind() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "pods",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"edit-file-pod","namespace":"default"},"spec":{"containers":[{"name":"app","image":"busybox"}]}}"#,
+    );
+    let editor = temp_path("editor-edit-file.sh");
+    let editor_text = "#!/bin/sh\nprintf 'apiVersion: v1\\nkind: Pod\\nmetadata:\\n  name: edit-file-pod\\n  namespace: default\\nspec:\\n  containers:\\n  - name: app\\n    image: prom/busybox\\n' > \"$1\"\n";
+    fs::write(&editor, editor_text).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&editor).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&editor, perms).expect("chmod");
+    }
+    let manifest = write_manifest(
+        "edit-file-pod.yaml",
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: edit-file-pod\n  namespace: default\nspec:\n  containers:\n  - name: app\n    image: busybox\n",
+    );
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            filename: Some(manifest.clone()),
+            editor: Some(vec![editor.to_string_lossy().into_owned()]),
+            ..EditArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit from filename");
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(text.contains("pod/edit-file-pod edited"), "{text}");
+    let pod = mock.stored_doc("", "pods", Some("default"), "edit-file-pod");
+    let containers = jnode(&pod, &["spec", "containers"]).unwrap();
+    let first = pod.array(containers).unwrap()[0];
+    assert_eq!(jstr_pod(&pod, first, "image"), Some("prom/busybox"));
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == Method::PATCH
+                && request.uri.contains("fieldManager=kubectl-edit")),
+        "expected PATCH with kubectl-edit field manager, got {requests:?}"
+    );
+
+    let bad_manifest = temp_path("edit-missing-kind.yaml");
+    fs::write(
+        &bad_manifest,
+        "apiVersion: v1\nmetadata:\n  name: missing-kind\n",
+    )
+    .expect("write bad manifest");
+    let before = server.requests().len();
+    let error = run_edit(
+        &ctx,
+        &EditArgs {
+            filename: Some(bad_manifest.clone()),
+            editor: Some(vec![editor.to_string_lossy().into_owned()]),
+            ..EditArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("missing kind");
+    assert!(
+        error.to_string().contains("Object 'Kind' is missing"),
+        "{error}"
+    );
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "missing kind must not PATCH"
+    );
+    if let Err(_error) = fs::remove_file(&manifest) {}
+    if let Err(_error) = fs::remove_file(&bad_manifest) {}
+    if let Err(_error) = fs::remove_file(&editor) {}
+}
+
+#[tokio::test]
+async fn expose_manifest_without_selector_reports_invalid_resource() {
+    let (_server, _mock, ctx) = harness().await;
+    let manifest = write_manifest(
+        "expose-no-selectors.yaml",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: expose-test-deployment\nspec:\n  replicas: 3\n  template:\n    metadata:\n      labels:\n        name: nginx\n    spec:\n      containers:\n      - name: nginx\n        image: nginx\n        ports:\n        - containerPort: 80\n",
+    );
+    let mut out = Vec::new();
+    let error = run_expose(
+        &ctx,
+        &ExposeArgs {
+            filename: Some(manifest.clone()),
+            port: 80,
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("manifest without selectors");
+    assert!(
+        error
+            .to_string()
+            .contains("invalid deployment: no selectors"),
+        "{error}"
+    );
+    if let Err(_error) = fs::remove_file(&manifest) {}
+}
+
 #[allow(unsafe_code)]
 fn set_drain_conditions_env(value: Option<&str>) {
     match value {
@@ -6186,4 +6535,542 @@ async fn set_image_rejects_missing_container_and_supports_local_manifest() {
                 && request.method != Method::POST),
         "local manifest update must not mutate the server"
     );
+}
+
+fn write_editor_script(tag: &str, body: &str) -> PathBuf {
+    let path = temp_path(tag);
+    fs::write(&path, body).expect("write editor script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod");
+    }
+    path
+}
+
+#[tokio::test]
+async fn expose_infers_ports_from_deployment_service_and_rejects_missing() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"infer-dep","namespace":"default","labels":{"app":"infer"}},"spec":{"selector":{"matchLabels":{"app":"infer"}},"template":{"metadata":{"labels":{"app":"infer"}},"spec":{"containers":[{"name":"web","image":"nginx","ports":[{"containerPort":80,"protocol":"TCP","name":"http"},{"containerPort":443,"protocol":"TCP","name":"https"}]}]}}}}"#,
+    );
+    let mut out = Vec::new();
+    run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "deployment".to_owned(),
+            name: "infer-dep".to_owned(),
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("expose deployment inferred ports");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("service/infer-dep exposed"), "{text}");
+    let svc = mock.stored_doc("", "services", Some("default"), "infer-dep");
+    assert_eq!(jstr(&svc, &["spec", "selector", "app"]), Some("infer"));
+    assert_eq!(jstr(&svc, &["metadata", "labels", "app"]), Some("infer"));
+    let ports = jnode(&svc, &["spec", "ports"]).unwrap();
+    let items = svc.array(ports).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        jstr_pod(&svc, items[0], "name"),
+        Some("port-1"),
+        "{}",
+        doc_json(&svc)
+    );
+    assert_eq!(
+        svc.get_field(items[0], "port")
+            .and_then(|id| svc.as_i64(id)),
+        Some(80)
+    );
+    assert_eq!(
+        svc.get_field(items[0], "targetPort")
+            .and_then(|id| svc.as_i64(id)),
+        Some(80)
+    );
+    assert_eq!(jstr_pod(&svc, items[1], "name"), Some("port-2"));
+    assert_eq!(
+        svc.get_field(items[1], "port")
+            .and_then(|id| svc.as_i64(id)),
+        Some(443)
+    );
+    assert_eq!(jstr_pod(&svc, items[0], "protocol"), Some("TCP"));
+
+    let mut out = Vec::new();
+    run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "deployment".to_owned(),
+            name: "infer-dep".to_owned(),
+            ports: vec![80, 443],
+            service_name: Some("infer-explicit".to_owned()),
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("expose comma-separated ports");
+    let svc = mock.stored_doc("", "services", Some("default"), "infer-explicit");
+    let ports = jnode(&svc, &["spec", "ports"]).unwrap();
+    let items = svc.array(ports).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(jstr_pod(&svc, items[0], "name"), Some("port-1"));
+    assert_eq!(jstr_pod(&svc, items[1], "name"), Some("port-2"));
+
+    mock.seed(
+        "",
+        "services",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"front-svc","namespace":"default"},"spec":{"selector":{"app":"infer"},"ports":[{"name":"http","port":80,"targetPort":8080,"protocol":"TCP"}]}}"#,
+    );
+    let mut out = Vec::new();
+    run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "service".to_owned(),
+            name: "front-svc".to_owned(),
+            service_name: Some("front-copy".to_owned()),
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("expose service inferred port");
+    let svc = mock.stored_doc("", "services", Some("default"), "front-copy");
+    let ports = jnode(&svc, &["spec", "ports"]).unwrap();
+    let items = svc.array(ports).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        svc.get_field(items[0], "port")
+            .and_then(|id| svc.as_i64(id)),
+        Some(80)
+    );
+    assert_eq!(
+        svc.get_field(items[0], "targetPort")
+            .and_then(|id| svc.as_i64(id)),
+        Some(8080)
+    );
+    assert_eq!(jstr_pod(&svc, items[0], "name"), Some("http"));
+    assert_eq!(jstr_pod(&svc, items[0], "protocol"), Some("TCP"));
+
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"no-port-dep","namespace":"default"},"spec":{"selector":{"matchLabels":{"app":"none"}},"template":{"metadata":{"labels":{"app":"none"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}}}}"#,
+    );
+    let mut out = Vec::new();
+    let error = run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "deployment".to_owned(),
+            name: "no-port-dep".to_owned(),
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("missing inferred port");
+    assert!(
+        error
+            .to_string()
+            .contains("couldn't find port via --port flag or introspection"),
+        "{error}"
+    );
+
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-expose"}}"#,
+    );
+    let mut out = Vec::new();
+    let error = run_expose(
+        &ctx,
+        &ExposeArgs {
+            resource: "node".to_owned(),
+            name: "node-expose".to_owned(),
+            port: 80,
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("unsupported expose kind");
+    assert!(error.to_string().contains("cannot expose"), "{error}");
+}
+
+#[tokio::test]
+async fn edit_windows_line_endings_controls_crlf() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "configmaps",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"edit-crlf","namespace":"default"},"data":{"key":"value"}}"#,
+    );
+    let script = write_editor_script("editor-capture.sh", "#!/bin/sh\ncp \"$2\" \"$1\"\n");
+    let script_arg = script.to_string_lossy().into_owned();
+    let capture_crlf = temp_path("edit-capture-crlf.yaml");
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "configmap".to_owned(),
+            name: "edit-crlf".to_owned(),
+            editor: Some(vec![
+                script_arg.clone(),
+                capture_crlf.to_string_lossy().into_owned(),
+            ]),
+            windows_line_endings: true,
+            ..EditArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit with CRLF");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("Edit cancelled, no changes made."), "{text}");
+    let crlf_bytes = fs::read(&capture_crlf).expect("read crlf capture");
+    assert!(
+        crlf_bytes.windows(2).any(|window| window == b"\r\n"),
+        "expected CRLF temp file, got {:?}",
+        String::from_utf8_lossy(&crlf_bytes)
+    );
+    assert!(
+        !crlf_bytes
+            .iter()
+            .enumerate()
+            .any(|(index, byte)| *byte == b'\n'
+                && (index == 0 || crlf_bytes.get(index - 1) != Some(&b'\r'))),
+        "expected every LF to be preceded by CR"
+    );
+
+    let capture_lf = temp_path("edit-capture-lf.yaml");
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "configmap".to_owned(),
+            name: "edit-crlf".to_owned(),
+            editor: Some(vec![script_arg, capture_lf.to_string_lossy().into_owned()]),
+            windows_line_endings: false,
+            ..EditArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit with LF");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("Edit cancelled, no changes made."), "{text}");
+    let lf_bytes = fs::read(&capture_lf).expect("read lf capture");
+    assert!(lf_bytes.contains(&b'\n'));
+    assert!(!lf_bytes.contains(&b'\r'));
+    if let Err(_error) = fs::remove_file(&script) {}
+    if let Err(_error) = fs::remove_file(&capture_crlf) {}
+    if let Err(_error) = fs::remove_file(&capture_lf) {}
+}
+
+#[tokio::test]
+async fn edit_namespace_collection_renders_list_and_patches_changed_items() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "namespaces",
+        None,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"default"}}"#,
+    );
+    mock.seed(
+        "",
+        "namespaces",
+        None,
+        r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system"}}"#,
+    );
+    let capture_script =
+        write_editor_script("editor-capture-list.sh", "#!/bin/sh\ncp \"$2\" \"$1\"\n");
+    let capture = temp_path("edit-ns-list.yaml");
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "namespace".to_owned(),
+            editor: Some(vec![
+                capture_script.to_string_lossy().into_owned(),
+                capture.to_string_lossy().into_owned(),
+            ]),
+            ..EditArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit namespaces list");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("Edit cancelled, no changes made."), "{text}");
+    let captured = fs::read_to_string(&capture).expect("read captured list");
+    assert!(captured.contains("kind: List"), "{captured}");
+    assert!(captured.contains("apiVersion: v1"), "{captured}");
+    assert!(captured.contains("items:"), "{captured}");
+    assert!(captured.contains("name: default"), "{captured}");
+    assert!(captured.contains("name: kube-system"), "{captured}");
+
+    mock.seed(
+        "",
+        "configmaps",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"list-cm-a","namespace":"default"},"data":{"key":"old"}}"#,
+    );
+    mock.seed(
+        "",
+        "configmaps",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"list-cm-b","namespace":"default"},"data":{"key":"old"}}"#,
+    );
+    let sed_script = write_editor_script(
+        "editor-sed-list.sh",
+        "#!/bin/sh\nsed -i 's/old/new/g' \"$1\"\n",
+    );
+    let mut out = Vec::new();
+    run_edit(
+        &ctx,
+        &EditArgs {
+            resource: "configmap".to_owned(),
+            editor: Some(vec![sed_script.to_string_lossy().into_owned()]),
+            output_patch: true,
+            ..EditArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("edit configmaps list");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("Patch:"), "{text}");
+    assert!(text.contains("configmap/list-cm-a edited"), "{text}");
+    assert!(text.contains("configmap/list-cm-b edited"), "{text}");
+    let cm_a = mock.stored_doc("", "configmaps", Some("default"), "list-cm-a");
+    let cm_b = mock.stored_doc("", "configmaps", Some("default"), "list-cm-b");
+    assert_eq!(jstr(&cm_a, &["data", "key"]), Some("new"));
+    assert_eq!(jstr(&cm_b, &["data", "key"]), Some("new"));
+    if let Err(_error) = fs::remove_file(&capture_script) {}
+    if let Err(_error) = fs::remove_file(&capture) {}
+    if let Err(_error) = fs::remove_file(&sed_script) {}
+}
+
+#[tokio::test]
+async fn events_watch_request_timeout_exits_cleanly() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind watch server");
+    let addr = listener.local_addr().expect("watch server addr");
+    let _handle = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let Ok(count) = socket.read(&mut buf) else {
+                return;
+            };
+            let request = String::from_utf8_lossy(buf.get(..count).unwrap_or(&[])).into_owned();
+            if request.contains("watch=true") {
+                if socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                if socket.flush().is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                return;
+            }
+            let body = r#"{"apiVersion":"v1","kind":"List","metadata":{"resourceVersion":"7"},"items":[{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev","namespace":"default"},"involvedObject":{"kind":"CronJob","apiVersion":"batch/v1","name":"pi"},"type":"Warning","reason":"InvalidSchedule","message":"bad schedule","lastTimestamp":"2026-01-01T00:00:00Z"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            if socket.write_all(response.as_bytes()).is_err() {
+                return;
+            }
+            if socket.flush().is_err() {
+                return;
+            }
+        }
+    });
+    let client = KubeClient::from_config(
+        ResolvedClientConfig {
+            server: format!("http://{addr}"),
+            namespace: "default".to_owned(),
+            ..ResolvedClientConfig::default()
+        },
+        ClientOptions::default(),
+    )
+    .expect("watch client");
+    let ctx = CommandContext::from_client_and_mapper(
+        Some(client),
+        RestMapper::builtin_offline(),
+        "default",
+    )
+    .with_request_timeout_secs(Some(1));
+    let mut out = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        run_events(
+            &ctx,
+            &EventsArgs {
+                for_object: Some("CronJob/pi".to_owned()),
+                watch: true,
+                ..EventsArgs::default()
+            },
+            &mut out,
+        ),
+    )
+    .await
+    .expect("events --watch must exit after request timeout");
+    assert!(
+        result.is_ok(),
+        "watch timeout must exit cleanly: {result:?}"
+    );
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("InvalidSchedule"), "{text}");
+    assert!(text.contains("CronJob/pi"), "{text}");
+}
+
+#[tokio::test]
+async fn events_formats_headers_multiline_and_qualified_for_filters() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-cron","namespace":"default"},"involvedObject":{"kind":"CronJob","apiVersion":"batch/v1","name":"pi"},"type":"Warning","reason":"InvalidSchedule","message":"bad schedule\nsecond line","lastTimestamp":"2026-12-17T09:00:00Z"}"#,
+    );
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"ev-multiline","namespace":"default"},"involvedObject":{"kind":"Pod","apiVersion":"v1","name":"multiline"},"type":"Warning","reason":"Unhealthy","message":"Readiness probe failed: first line\nsecond line","lastTimestamp":"2026-12-17T09:05:00Z"}"#,
+    );
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            for_object: Some("Cronjob.v1.batch/pi".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events qualified for");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("InvalidSchedule"), "{text}");
+    assert!(text.contains("CronJob/pi"), "{text}");
+    assert!(text.contains("bad schedule..."), "{text}");
+    assert!(!text.contains("second line"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            for_object: Some("Cronjob.v1.example.com/pi".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events other group for");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(!text.contains("InvalidSchedule"), "{text}");
+    assert!(!text.contains("CronJob/pi"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            for_object: Some("Pod/multiline".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events multiline");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("Readiness probe failed: first line..."),
+        "{text}"
+    );
+    assert!(!text.contains("second line"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            no_headers: true,
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events no headers");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(!text.contains("LAST SEEN"), "{text}");
+    assert!(text.contains("InvalidSchedule"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            all_namespaces: true,
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events all namespaces");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("NAMESPACE"), "{text}");
+    assert!(text.contains("default"), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            for_object: Some("CronJob/pi".to_owned()),
+            output: Some("json".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events json");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("\"reason\": \"InvalidSchedule\""), "{text}");
+    assert!(text.contains("\"kind\": \"CronJob\""), "{text}");
+    assert!(text.contains("\"name\": \"pi\""), "{text}");
+
+    let mut out = Vec::new();
+    run_events(
+        &ctx,
+        &EventsArgs {
+            for_object: Some("CronJob/pi".to_owned()),
+            output: Some("yaml".to_owned()),
+            ..EventsArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("events yaml");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("reason: InvalidSchedule"), "{text}");
+    assert!(text.contains("kind: CronJob"), "{text}");
+    assert!(text.contains("name: pi"), "{text}");
 }

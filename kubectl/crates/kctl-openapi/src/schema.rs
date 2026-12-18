@@ -53,7 +53,7 @@ impl PatchStrategy {
                 _ => {}
             }
         }
-        if merge && retain_keys {
+        if retain_keys {
             Some(Self::MergeRetainKeys)
         } else if merge {
             Some(Self::Merge)

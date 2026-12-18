@@ -1,5 +1,7 @@
 //! `kctl label` and `kctl annotate` commands implemented via JSON merge patch.
 
+use std::path::PathBuf;
+
 use kctl_client::{GetOptions, KubeClient, PatchOptions, PatchType};
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, NodeId};
@@ -9,8 +11,10 @@ use kctl_wire::MIME_JSON;
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, doc_annotation, doc_labels, doc_to_json_bytes,
-    qualified_singular_name, set_annotation, singular_name, write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_annotation, doc_kind,
+    doc_labels, doc_namespace, doc_to_json_bytes, namespace_for, qualified_singular_name,
+    require_doc_name, resolve_doc_resource, resolve_doc_resource_async, set_annotation,
+    singular_name, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -35,12 +39,26 @@ pub struct MetaArgs {
     pub record: bool,
     /// Full command string recorded when `record` is `true`.
     pub record_command: Option<String>,
+    /// Manifest file, directory, or `-` for stdin (`-f`).
+    pub filename: Option<PathBuf>,
+    /// Additional manifest source files passed via repeated `-f`.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recursively traverse directories passed to `filename` (`-R`).
+    pub filename_recursive: bool,
+    /// Mutate loaded files locally without contacting the API server (`--local`).
+    pub local: bool,
 }
 
 /// Alias for [`MetaArgs`] used by `label`.
 pub type LabelArgs = MetaArgs;
 /// Alias for [`MetaArgs`] used by `annotate`.
 pub type AnnotateArgs = MetaArgs;
+
+struct MetaTarget {
+    resource: ApiResource,
+    namespace: Option<String>,
+    name: String,
+}
 
 fn parse_updates(updates: &[String]) -> Result<Vec<(String, Option<String>)>, CmdError> {
     let mut parsed = Vec::with_capacity(updates.len());
@@ -103,27 +121,12 @@ fn build_patch_doc(
     Ok(patch)
 }
 
-async fn run_meta_op(
-    ctx: &CommandContext,
-    args: &MetaArgs,
+fn build_meta_patch(
     map_field: &str,
-    verb: &str,
-    out: &mut impl std::io::Write,
-) -> Result<(), CmdError> {
-    let client = ctx.require_client()?;
-    let output_format = match args.output.as_deref() {
-        Some(raw) => Some(OutputFormat::parse(raw)?),
-        None => None,
-    };
-    if args.resource.is_empty() || args.names.is_empty() {
-        return Err(err_cold(
-            CmdErrorKind::Usage,
-            "meta command requires a resource type and at least one name",
-        ));
-    }
-    let resource = ctx.resolve_resource(&args.resource).await?;
-    let updates = parse_updates(&args.updates)?;
-    let mut patch_doc = build_patch_doc(map_field, &updates)?;
+    updates: &[(String, Option<String>)],
+    args: &MetaArgs,
+) -> Result<DynDoc, CmdError> {
+    let mut patch_doc = build_patch_doc(map_field, updates)?;
     if args.record {
         if let Some(command) = args
             .record_command
@@ -133,68 +136,277 @@ async fn run_meta_op(
             patch_doc = set_annotation(&patch_doc, CHANGE_CAUSE_ANNOTATION, command)?;
         }
     }
-    let body = doc_to_json_bytes(&patch_doc)?;
-    let namespace = if resource.is_namespaced() {
-        Some(ctx.effective_namespace(args.namespace.as_deref()))
-    } else {
-        None
+    Ok(patch_doc)
+}
+
+fn has_file_sources(args: &MetaArgs) -> bool {
+    args.filename.is_some() || !args.extra_filenames.is_empty()
+}
+
+async fn run_meta_op(
+    ctx: &CommandContext,
+    args: &MetaArgs,
+    map_field: &str,
+    verb: &str,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
     };
-    let resource_name = qualified_singular_name(&resource);
+    let updates = parse_updates(&args.updates)?;
+    let patch_doc = build_meta_patch(map_field, &updates, args)?;
+    if args.local {
+        return run_meta_local(
+            ctx,
+            args,
+            map_field,
+            verb,
+            &updates,
+            &patch_doc,
+            output_format.as_ref(),
+            out,
+        );
+    }
+    let client = ctx.require_client()?;
+    let targets = collect_meta_targets(ctx, args).await?;
+    let body = doc_to_json_bytes(&patch_doc)?;
     let field_manager = if map_field == "labels" {
         "kubectl-label"
     } else {
         "kubectl-annotate"
     };
-    for name in &args.names {
+    for target in &targets {
+        apply_meta_target(
+            client,
+            target,
+            args,
+            map_field,
+            verb,
+            field_manager,
+            &updates,
+            &patch_doc,
+            &body,
+            output_format.as_ref(),
+            out,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_meta_local(
+    ctx: &CommandContext,
+    args: &MetaArgs,
+    map_field: &str,
+    verb: &str,
+    updates: &[(String, Option<String>)],
+    patch_doc: &DynDoc,
+    output_format: Option<&OutputFormat>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if args.dry_run == DryRunMode::Server {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "cannot specify --local and --dry-run=server - did you mean --dry-run=client?",
+        ));
+    }
+    if !args.resource.is_empty() || !args.names.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "can only use local files by -f rsrc.yaml or --filename=rsrc.json when --local=true is set",
+        ));
+    }
+    if !has_file_sources(args) {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "one or more files must be specified as -f rsrc.yaml or --filename=rsrc.json",
+        ));
+    }
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    for doc in docs {
         if !args.overwrite {
-            check_conflicts(
-                client,
-                &resource,
-                namespace.as_deref(),
-                name,
-                map_field,
-                &updates,
-            )
-            .await?;
+            check_doc_conflicts(&doc, map_field, updates)?;
         }
-        let mut rendered_doc: Option<DynDoc> = None;
-        if args.dry_run != DryRunMode::Client {
-            let options = PatchOptions {
-                patch_type: PatchType::Merge,
-                dry_run: args.dry_run.api_value().map(str::to_owned),
-                field_manager: Some(field_manager.to_owned()),
-                accept: Some(MIME_JSON.to_owned()),
-                ..PatchOptions::default()
-            };
-            let response = client
-                .patch(&resource.gvr(), namespace.as_deref(), name, &body, &options)
-                .await?;
-            if output_format.is_some() {
-                rendered_doc = Some(response.json_doc()?);
-            }
-        } else if output_format.is_some() {
-            let options = GetOptions {
-                accept: Some(MIME_JSON.to_owned()),
-                ..GetOptions::default()
-            };
-            let response = client
-                .get(&resource.gvr(), namespace.as_deref(), name, &options)
-                .await?;
-            let live = response.json_doc()?;
-            rendered_doc = Some(apply_merge_patch(&live, &patch_doc)?);
-        }
-        if let Some(format) = output_format.clone() {
-            if let Some(doc) = rendered_doc {
-                render_doc_output(&doc, &resource_name, format, out)?;
-            }
+        let mutated = apply_merge_patch(&doc, patch_doc)?;
+        let (resource_name, display_name) = local_doc_identity(ctx, &doc);
+        if let Some(format) = output_format {
+            render_doc_output(&mutated, &resource_name, format.clone(), out)?;
             continue;
         }
+        let name = crate::manifest::doc_name(&mutated).unwrap_or("");
         let line = format!(
-            "{}/{name} {verb}{}",
-            singular_name(&resource),
+            "{display_name}/{name} {verb}{}",
             args.dry_run.status_suffix()
         );
         write_status_line(out, &line)?;
+    }
+    Ok(())
+}
+
+fn local_doc_identity(ctx: &CommandContext, doc: &DynDoc) -> (String, String) {
+    match resolve_doc_resource(ctx, doc) {
+        Ok(resource) => (
+            qualified_singular_name(&resource),
+            singular_name(&resource).to_owned(),
+        ),
+        Err(_error) => {
+            let lower = doc_kind(doc).unwrap_or("resource").to_ascii_lowercase();
+            (lower.clone(), lower)
+        }
+    }
+}
+
+async fn collect_meta_targets(
+    ctx: &CommandContext,
+    args: &MetaArgs,
+) -> Result<Vec<MetaTarget>, CmdError> {
+    if has_file_sources(args) {
+        return collect_meta_file_targets(ctx, args).await;
+    }
+    if args.resource.is_empty() || args.names.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "meta command requires a resource type and at least one name",
+        ));
+    }
+    let resource = ctx.resolve_resource(&args.resource).await?;
+    let namespace = if resource.is_namespaced() {
+        Some(ctx.effective_namespace(args.namespace.as_deref()))
+    } else {
+        None
+    };
+    Ok(args
+        .names
+        .iter()
+        .map(|name| MetaTarget {
+            resource: resource.clone(),
+            namespace: namespace.clone(),
+            name: name.clone(),
+        })
+        .collect())
+}
+
+async fn collect_meta_file_targets(
+    ctx: &CommandContext,
+    args: &MetaArgs,
+) -> Result<Vec<MetaTarget>, CmdError> {
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    let mut targets = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        let resource = resolve_doc_resource_async(ctx, doc).await?;
+        let name = require_doc_name(doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(doc),
+        );
+        targets.push(MetaTarget {
+            resource,
+            namespace,
+            name,
+        });
+    }
+    Ok(targets)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_meta_target(
+    client: &KubeClient,
+    target: &MetaTarget,
+    args: &MetaArgs,
+    map_field: &str,
+    verb: &str,
+    field_manager: &str,
+    updates: &[(String, Option<String>)],
+    patch_doc: &DynDoc,
+    body: &[u8],
+    output_format: Option<&OutputFormat>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let resource = &target.resource;
+    let namespace = target.namespace.as_deref();
+    let name = target.name.as_str();
+    if !args.overwrite {
+        check_conflicts(client, resource, namespace, name, map_field, updates).await?;
+    }
+    let mut rendered_doc: Option<DynDoc> = None;
+    if args.dry_run != DryRunMode::Client {
+        let options = PatchOptions {
+            patch_type: PatchType::Merge,
+            dry_run: args.dry_run.api_value().map(str::to_owned),
+            field_manager: Some(field_manager.to_owned()),
+            accept: Some(MIME_JSON.to_owned()),
+            ..PatchOptions::default()
+        };
+        let response = client
+            .patch(&resource.gvr(), namespace, name, body, &options)
+            .await?;
+        if output_format.is_some() {
+            rendered_doc = Some(response.json_doc()?);
+        }
+    } else if output_format.is_some() {
+        let options = GetOptions {
+            accept: Some(MIME_JSON.to_owned()),
+            ..GetOptions::default()
+        };
+        let response = client
+            .get(&resource.gvr(), namespace, name, &options)
+            .await?;
+        let live = response.json_doc()?;
+        rendered_doc = Some(apply_merge_patch(&live, patch_doc)?);
+    }
+    if let Some(format) = output_format.cloned() {
+        if let Some(doc) = rendered_doc {
+            render_doc_output(&doc, &qualified_singular_name(resource), format, out)?;
+        }
+        return Ok(());
+    }
+    let line = format!(
+        "{}/{name} {verb}{}",
+        singular_name(resource),
+        args.dry_run.status_suffix()
+    );
+    write_status_line(out, &line)
+}
+
+fn check_doc_conflicts(
+    doc: &DynDoc,
+    map_field: &str,
+    updates: &[(String, Option<String>)],
+) -> Result<(), CmdError> {
+    for (key, value) in updates {
+        let Some(new_value) = value else {
+            continue;
+        };
+        let existing = if map_field == "labels" {
+            doc_labels(doc, key)
+        } else {
+            doc_annotation(doc, key)
+        };
+        if let Some(current) = existing {
+            if current != new_value {
+                return Err(err_cold(
+                    CmdErrorKind::Conflict,
+                    format!("'{key}' already has a value ({current}), and --overwrite is false"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -215,25 +427,7 @@ async fn check_conflicts(
         .get(&resource.gvr(), namespace, name, &options)
         .await?;
     let live = response.json_doc()?;
-    for (key, value) in updates {
-        let Some(new_value) = value else {
-            continue;
-        };
-        let existing = if map_field == "labels" {
-            doc_labels(&live, key)
-        } else {
-            doc_annotation(&live, key)
-        };
-        if let Some(current) = existing {
-            if current != new_value {
-                return Err(err_cold(
-                    CmdErrorKind::Conflict,
-                    format!("'{key}' already has a value ({current}), and --overwrite is false"),
-                ));
-            }
-        }
-    }
-    Ok(())
+    check_doc_conflicts(&live, map_field, updates)
 }
 
 /// Executes `label` and writes `<resource>/<name> labeled` per object.

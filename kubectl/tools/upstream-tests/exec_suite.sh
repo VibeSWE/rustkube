@@ -13,7 +13,9 @@ set -o pipefail
 : "${SUITE_FUNCTION:?SUITE_FUNCTION is required}"
 
 export LANG=C
-export LC_ALL=C
+# Do not force LC_ALL/LC_MESSAGES: upstream test/cmd/legacy-script.sh only
+# exports LANG=C, and help.sh overrides LANG per command to test translations.
+unset LC_ALL LC_MESSAGES
 export PATH="${HARNESS_BIN_DIR}:${PATH}"
 export KUBE_OUTPUT_HOSTBIN="${KUBE_OUTPUT_HOSTBIN:-${HARNESS_BIN_DIR}}"
 export KUBE_OUTPUT_BINPATH="${KUBE_OUTPUT_BINPATH:-${HARNESS_BIN_DIR}}"
@@ -142,7 +144,7 @@ export image_field1="(index .spec.template.spec.containers 1).image"
 CONTEXT="test"
 kube_flags=( '--kubeconfig' "${KUBECONFIG:?KUBECONFIG is required}" )
 if [[ -n "${KUBE_MASTER_URL:-}" ]]; then
-  kube_flags=( '-s' "${KUBE_MASTER_URL}" "${kube_flags[@]}" )
+  kube_flags=( '-s' "${KUBE_MASTER_URL}" '--insecure-skip-tls-verify' "${kube_flags[@]}" )
 fi
 if [[ -z "${ALLOW_SKEW:-}" ]]; then
   kube_flags+=('--match-server-version')
@@ -271,6 +273,13 @@ set -o pipefail
 if ! declare -F "${SUITE_FUNCTION}" >/dev/null 2>&1; then
   echo "exec_suite: function ${SUITE_FUNCTION} not defined by ${SUITE_FILE}" >&2
   exit 127
+fi
+
+# Some upstream suites omit create_and_use_new_namespace and rely on the
+# namespace left active by the previous suite in legacy-script.sh. Our harness
+# starts each suite in the default namespace, so reproduce that precondition.
+if [[ "${SUITE_NEW_NAMESPACE:-0}" == "1" ]]; then
+  create_and_use_new_namespace
 fi
 
 (

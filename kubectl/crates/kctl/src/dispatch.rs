@@ -31,6 +31,13 @@ fn build_runtime() -> Result<tokio::runtime::Runtime, KctlError> {
         .map_err(|error| err_cold(1, format!("failed to start async runtime: {error}")))
 }
 
+fn ensure_clean_warnings(ctx: &CommandContext) -> Result<(), KctlError> {
+    if ctx.warnings_as_errors() {
+        ctx.check_warnings()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_invocation<W: Write, E: Write>(
     kind: &InvocationKind,
     out: &mut W,
@@ -113,7 +120,8 @@ fn run_get<W: Write>(flags: &GlobalFlags, args: &GetArgs, out: &mut W) -> Result
     let runtime = build_runtime()?;
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_core::run_get(&ctx, args, out).await?;
+        Box::pin(kctl_cmd_core::run_get(&ctx, args, out)).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -126,7 +134,8 @@ fn run_apply<W: Write>(
     let runtime = build_runtime()?;
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_core::run_apply(&ctx, args, out).await?;
+        Box::pin(kctl_cmd_core::run_apply(&ctx, args, out)).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -140,6 +149,7 @@ fn run_delete<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_delete(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -153,6 +163,7 @@ fn run_patch<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_patch(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -166,6 +177,7 @@ fn run_create<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         Box::pin(kctl_cmd_core::run_create(&ctx, args, out)).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -179,6 +191,7 @@ fn run_replace<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_replace(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -188,6 +201,7 @@ fn run_diff<W: Write>(flags: &GlobalFlags, args: &DiffArgs, out: &mut W) -> Resu
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_diff(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -197,6 +211,7 @@ fn run_wait<W: Write>(flags: &GlobalFlags, args: &WaitArgs, out: &mut W) -> Resu
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_wait(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -206,6 +221,7 @@ fn run_label<W: Write>(flags: &GlobalFlags, args: &MetaArgs, out: &mut W) -> Res
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_label(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -219,6 +235,7 @@ fn run_annotate<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_annotate(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -231,7 +248,8 @@ fn run_api_resources<W: Write>(
     let runtime = build_runtime()?;
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
-        kctl_cmd_core::run_api_resources(&ctx, args, out)?;
+        kctl_cmd_core::run_api_resources_async(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -241,6 +259,7 @@ fn run_api_versions<W: Write>(flags: &GlobalFlags, out: &mut W) -> Result<(), Kc
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_core::run_api_versions(&ctx, out)?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -292,6 +311,7 @@ fn run_version_command<W: Write>(
             CommandContext::connect(flags).await?
         };
         kctl_cmd_core::run_version(&ctx, &effective, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -305,6 +325,7 @@ fn run_describe<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_describe(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -322,7 +343,9 @@ fn run_explain<W: Write>(
         };
         kctl_cmd_workloads::run_explain_async(&ctx, args, out)
             .await
-            .map_err(KctlError::from)
+            .map_err(KctlError::from)?;
+        ensure_clean_warnings(&ctx)?;
+        Ok(())
     })
 }
 
@@ -335,6 +358,7 @@ fn run_rollout<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_rollout(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -348,6 +372,7 @@ fn run_scale<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_scale(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -361,6 +386,7 @@ fn run_autoscale<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_autoscale(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -374,6 +400,7 @@ fn run_set<W: Write>(flags: &GlobalFlags, args: &SetArgs, out: &mut W) -> Result
             CommandContext::connect(flags).await?
         };
         kctl_cmd_workloads::run_set(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -387,6 +414,7 @@ fn run_expose<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_expose(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -396,6 +424,7 @@ fn run_run<W: Write>(flags: &GlobalFlags, args: &RunArgs, out: &mut W) -> Result
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_run(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -405,6 +434,7 @@ fn run_top<W: Write>(flags: &GlobalFlags, args: &TopArgs, out: &mut W) -> Result
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_top(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -418,6 +448,7 @@ fn run_events<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_events(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -431,6 +462,7 @@ fn run_auth_can_i<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_auth_can_i(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -444,6 +476,7 @@ fn run_auth_whoami<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_auth_whoami(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -457,6 +490,7 @@ fn run_auth_reconcile<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_auth_reconcile(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -470,6 +504,7 @@ fn run_certificate<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_certificate(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -483,6 +518,7 @@ fn run_cordon<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_cordon(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -496,6 +532,7 @@ fn run_uncordon<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_uncordon(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -509,6 +546,7 @@ fn run_drain<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_drain(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -522,6 +560,7 @@ fn run_taint<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_taint(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -531,6 +570,7 @@ fn run_cluster_info<W: Write>(flags: &GlobalFlags, out: &mut W) -> Result<(), Kc
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_cluster_info(&ctx, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -540,6 +580,7 @@ fn run_edit<W: Write>(flags: &GlobalFlags, args: &EditArgs, out: &mut W) -> Resu
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_workloads::run_edit(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -549,6 +590,7 @@ fn run_logs<W: Write>(flags: &GlobalFlags, args: &LogsArgs, out: &mut W) -> Resu
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_stream::run_logs(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -562,6 +604,7 @@ fn run_port_forward<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         let _mappings = kctl_cmd_stream::run_port_forward(&ctx, args, out, None).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -571,6 +614,7 @@ fn run_cp<W: Write>(flags: &GlobalFlags, args: &CpArgs, out: &mut W) -> Result<(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_stream::run_cp(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -584,6 +628,7 @@ fn run_debug<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         kctl_cmd_stream::run_debug(&ctx, args, out).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -597,6 +642,7 @@ fn run_proxy<W: Write>(
     runtime.block_on(async {
         let ctx = CommandContext::connect(flags).await?;
         let _addr = kctl_cmd_stream::run_proxy(&ctx, args, out, None).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok(())
     })
 }
@@ -614,6 +660,7 @@ fn run_exec<W: Write, E: Write>(
         let stdout = BlockingWriter(out);
         let stderr = BlockingWriter(err);
         let code = kctl_cmd_stream::run_exec(&ctx, args, stdin, stdout, stderr).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok::<u8, KctlError>(code)
     })?;
     if exit_code == 0 {
@@ -636,6 +683,7 @@ fn run_attach<W: Write, E: Write>(
         let stdout = BlockingWriter(out);
         let stderr = BlockingWriter(err);
         let code = kctl_cmd_stream::run_attach(&ctx, args, stdin, stdout, stderr).await?;
+        ensure_clean_warnings(&ctx)?;
         Ok::<u8, KctlError>(code)
     })?;
     if exit_code == 0 {

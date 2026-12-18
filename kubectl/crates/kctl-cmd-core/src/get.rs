@@ -805,6 +805,15 @@ async fn run_get_from_sources(
         args.kustomize.as_deref(),
         args.load_restrictor.as_deref(),
     )?;
+    if (args.watch || args.watch_only) && docs.len() > 1 {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!(
+                "watch is only supported on individual resources and resource collections - {} resources were found",
+                docs.len()
+            ),
+        ));
+    }
     let mut groups: Vec<SourceGroup> = Vec::new();
     for doc in &docs {
         let resource = resolve_doc_resource_async(ctx, doc).await?;
@@ -849,6 +858,22 @@ async fn run_get_from_sources(
         } else {
             OutputSink::Direct(out)
         };
+        if args.watch_only {
+            if let Some(target) = group.targets.first() {
+                watch_resource(
+                    client,
+                    &group.resource,
+                    &gvr,
+                    target.namespace.as_deref(),
+                    args,
+                    &request_output,
+                    ctx.request_timeout_secs(),
+                    &mut sink,
+                )
+                .await?;
+            }
+            continue;
+        }
         let table_request =
             request_output.is_table() && args.subresource.is_none() && args.server_print;
         let mut docs: Vec<DynDoc> = Vec::new();
@@ -899,6 +924,21 @@ async fn run_get_from_sources(
             &request_output,
             &mut sink,
         )?;
+        if args.watch {
+            if let Some(target) = group.targets.first() {
+                watch_resource(
+                    client,
+                    &group.resource,
+                    &gvr,
+                    target.namespace.as_deref(),
+                    args,
+                    &request_output,
+                    ctx.request_timeout_secs(),
+                    &mut sink,
+                )
+                .await?;
+            }
+        }
         match sink {
             OutputSink::Direct(_) => {}
             OutputSink::Buffered(buffer) => {
@@ -1120,7 +1160,12 @@ fn kctl_dyndoc_root_str<'a>(doc: &'a DynDoc, key: &str) -> Option<&'a str> {
     doc.get_field(root, key).and_then(|id| doc.as_str(id))
 }
 
-#[allow(clippy::too_many_arguments, clippy::print_stderr)]
+#[allow(clippy::print_stderr)]
+fn report_watch_timeout() {
+    eprintln!("I0000 00:00:00.000000       1 watch.go:1] context deadline exceeded");
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn watch_resource(
     client: &KubeClient,
     resource: &ApiResource,
@@ -1139,22 +1184,39 @@ async fn watch_resource(
         allow_watch_bookmarks: true,
         ..WatchOptions::default()
     };
-    let mut stream = client.watch(gvr, namespace, &opts).await?;
     let deadline = request_timeout_secs
         .filter(|seconds| *seconds > 0)
         .map(|seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(seconds));
+    let mut stream = match client.watch(gvr, namespace, &opts).await {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == kctl_client::ClientErrorKind::Timeout => {
+            report_watch_timeout();
+            return Ok(());
+        }
+        Err(error) => return Err(CmdError::from(error)),
+    };
     loop {
         let next = match deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, stream.next_event()).await {
-                Ok(result) => result?,
+                Ok(Ok(next)) => next,
+                Ok(Err(error)) if error.kind() == kctl_client::ClientErrorKind::Timeout => {
+                    report_watch_timeout();
+                    return Ok(());
+                }
+                Ok(Err(error)) => return Err(CmdError::from(error)),
                 Err(_elapsed) => {
-                    eprintln!(
-                        "I0000 00:00:00.000000       1 watch.go:1] context deadline exceeded"
-                    );
+                    report_watch_timeout();
                     return Ok(());
                 }
             },
-            None => stream.next_event().await?,
+            None => match stream.next_event().await {
+                Ok(next) => next,
+                Err(error) if error.kind() == kctl_client::ClientErrorKind::Timeout => {
+                    report_watch_timeout();
+                    return Ok(());
+                }
+                Err(error) => return Err(CmdError::from(error)),
+            },
         };
         let Some(event) = next else {
             break;

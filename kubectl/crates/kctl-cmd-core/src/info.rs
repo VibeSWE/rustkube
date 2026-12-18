@@ -52,6 +52,34 @@ pub struct ApiResourcesArgs {
     pub no_headers: bool,
     /// Output format.
     pub output: ApiResourcesFormat,
+    /// Use cached discovery instead of refreshing from the API server (`--cached`).
+    pub cached: bool,
+}
+
+fn refresh_discovery_blocking(ctx: &CommandContext) -> bool {
+    if ctx.client().is_none() {
+        return false;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            // A current-thread runtime cannot make progress while blocked on a new thread.
+            return false;
+        }
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return false;
+                };
+                runtime.block_on(ctx.refresh_discovery())
+            })
+            .join()
+            .unwrap_or(false)
+    })
 }
 
 /// Arguments for the `version` command.
@@ -139,11 +167,40 @@ fn select_resources(ctx: &CommandContext, args: &ApiResourcesArgs) -> Vec<ApiRes
     chosen.into_values().cloned().collect()
 }
 
+/// Executes `api-resources` asynchronously, refreshing discovery unless `--cached` is set.
+///
+/// # Errors
+/// Returns a command error for argument or I/O failures.
+pub async fn run_api_resources_async(
+    ctx: &CommandContext,
+    args: &ApiResourcesArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if !args.cached && ctx.client().is_some() {
+        let _ = ctx.refresh_discovery().await;
+    }
+    render_api_resources(ctx, args, out)
+}
+
 /// Executes `api-resources` and writes the formatted catalog to `out`.
+///
+/// Inside a current-thread Tokio runtime, call [`run_api_resources_async`] so discovery can be
+/// refreshed without blocking the runtime.
 ///
 /// # Errors
 /// Returns a command error for argument or I/O failures.
 pub fn run_api_resources(
+    ctx: &CommandContext,
+    args: &ApiResourcesArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if !args.cached {
+        let _ = refresh_discovery_blocking(ctx);
+    }
+    render_api_resources(ctx, args, out)
+}
+
+fn render_api_resources(
     ctx: &CommandContext,
     args: &ApiResourcesArgs,
     out: &mut impl std::io::Write,
@@ -206,6 +263,7 @@ pub fn run_api_versions(
     ctx: &CommandContext,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    let _ = refresh_discovery_blocking(ctx);
     let mut text = String::new();
     for version in ctx.mapper().list_api_versions() {
         text.push_str(&version);

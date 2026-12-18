@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kctl_client::{
     ApplyBatchOptions, BatchObject, CreateOptions, DEFAULT_BATCH_CONCURRENCY, DeleteOptions,
-    GetOptions, KubeClient, ListOptions, PatchOptions, PatchType, batch_wave_for_gvr,
+    GetOptions, KubeClient, ListOptions, PatchOptions, PatchType, RawResponse, batch_wave_for_gvr,
 };
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::{DynDoc, ParseLimits, parse_json};
@@ -28,7 +28,7 @@ use crate::manifest::{
 };
 use crate::output::{OutputFormat, render_doc_output};
 
-const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
+pub(crate) const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
     ("", "v1", "ConfigMap"),
     ("", "v1", "Endpoints"),
     ("", "v1", "Namespace"),
@@ -72,6 +72,10 @@ pub struct ApplyArgs {
     pub extra_filenames: Vec<PathBuf>,
     /// Recursively traverse directories passed to `filename`.
     pub filename_recursive: bool,
+    /// Positional resource references such as `configmap/name` for last-applied subcommands.
+    pub resources: Vec<String>,
+    /// Positional object names paired with `resources` for last-applied subcommands.
+    pub names: Vec<String>,
     /// Kustomize directory to build and apply (`-k`).
     pub kustomize: Option<PathBuf>,
     /// Optional `--load-restrictor` value for `-k`.
@@ -120,6 +124,8 @@ impl Default for ApplyArgs {
             filename: None,
             extra_filenames: Vec::new(),
             filename_recursive: false,
+            resources: Vec::new(),
+            names: Vec::new(),
             kustomize: None,
             load_restrictor: None,
             namespace: None,
@@ -167,19 +173,24 @@ fn static_merge_key(key: &str) -> Option<&'static str> {
     }
 }
 
-impl SmpResolver for RegistryResolver<'_> {
-    fn field_strategy(&self, field: &str, path: &[&str]) -> SmpFieldStrategy {
-        let mut dotted = String::new();
-        for segment in path {
-            if !dotted.is_empty() {
-                dotted.push('.');
-            }
-            dotted.push_str(segment);
-        }
+fn dotted_field_path(field: &str, path: &[&str]) -> String {
+    let mut dotted = String::new();
+    for segment in path {
         if !dotted.is_empty() {
             dotted.push('.');
         }
-        dotted.push_str(field);
+        dotted.push_str(segment);
+    }
+    if !dotted.is_empty() {
+        dotted.push('.');
+    }
+    dotted.push_str(field);
+    dotted
+}
+
+impl SmpResolver for RegistryResolver<'_> {
+    fn field_strategy(&self, field: &str, path: &[&str]) -> SmpFieldStrategy {
+        let dotted = dotted_field_path(field, path);
         if let Some(descriptor) = self.schema.smp(self.gvk, &dotted) {
             return match descriptor.patch_strategy {
                 PatchStrategy::Replace => SmpFieldStrategy::Replace,
@@ -192,6 +203,14 @@ impl SmpResolver for RegistryResolver<'_> {
             };
         }
         SmpSchemaLookup::new().field_strategy(field, path)
+    }
+
+    fn field_retain_keys(&self, field: &str, path: &[&str]) -> bool {
+        let dotted = dotted_field_path(field, path);
+        if let Some(descriptor) = self.schema.smp(self.gvk, &dotted) {
+            return descriptor.patch_strategy == PatchStrategy::MergeRetainKeys;
+        }
+        SmpSchemaLookup::new().retain_keys(field, path)
     }
 }
 
@@ -306,6 +325,46 @@ pub async fn run_apply(
     Ok(())
 }
 
+async fn refresh_last_applied_after_ssa(
+    client: &KubeClient,
+    item: &Prepared,
+    response: RawResponse,
+    field_manager: &str,
+    args: &ApplyArgs,
+    field_validation: Option<&str>,
+) -> Result<RawResponse, CmdError> {
+    if field_manager != "kubectl" || args.subresource.is_some() {
+        return Ok(response);
+    }
+    let live = response.json_doc()?;
+    let Some(existing) = doc_annotation(&live, LAST_APPLIED_ANNOTATION) else {
+        return Ok(response);
+    };
+    let desired_json = doc_to_json_string(&item.desired)?;
+    if existing == desired_json {
+        return Ok(response);
+    }
+    let patch_doc = set_annotation(&empty_object_doc(), LAST_APPLIED_ANNOTATION, &desired_json)?;
+    let body = doc_to_json_bytes(&patch_doc)?;
+    let options = PatchOptions {
+        patch_type: PatchType::Merge,
+        dry_run: args.dry_run.api_value().map(str::to_owned),
+        field_manager: Some(field_manager.to_owned()),
+        field_validation: field_validation.map(str::to_owned),
+        accept: Some(MIME_JSON.to_owned()),
+        ..PatchOptions::default()
+    };
+    Ok(client
+        .patch(
+            &item.resource.gvr(),
+            item.namespace.as_deref(),
+            &item.name,
+            &body,
+            &options,
+        )
+        .await?)
+}
+
 async fn run_server_side_apply(
     client: &KubeClient,
     prepared: &[Prepared],
@@ -334,7 +393,7 @@ async fn run_server_side_apply(
         let patch = PatchOptions {
             subresource: args.subresource.clone(),
             patch_type: PatchType::Apply,
-            field_manager: Some(field_manager),
+            field_manager: Some(field_manager.clone()),
             field_validation: field_validation.map(str::to_owned),
             force: args.force_conflicts,
             dry_run: args.dry_run.api_value().map(str::to_owned),
@@ -362,8 +421,17 @@ async fn run_server_side_apply(
                 concurrency: DEFAULT_BATCH_CONCURRENCY,
             };
             let responses = client.apply_batch(&objects, &batch_options).await?;
-            if output_format.is_some() {
-                for response in &responses {
+            for (item, response) in prepared.iter().zip(responses) {
+                let response = refresh_last_applied_after_ssa(
+                    client,
+                    item,
+                    response,
+                    &field_manager,
+                    args,
+                    field_validation,
+                )
+                .await?;
+                if output_format.is_some() {
                     response_docs.push(response.json_doc()?);
                 }
             }
@@ -466,7 +534,13 @@ async fn run_client_side_apply(
             write_status_line(out, &line)?;
             continue;
         }
+        let live_existed = live.is_some();
         let live_doc = live.unwrap_or_else(empty_object_doc);
+        let saved_live = if live_existed {
+            Some(copy_doc(&live_doc)?)
+        } else {
+            None
+        };
         let previous_json = doc_annotation(&live_doc, LAST_APPLIED_ANNOTATION);
         let original = match previous_json {
             Some(text) => parse_json(text.as_bytes(), ParseLimits::default())
@@ -526,7 +600,13 @@ async fn run_client_side_apply(
                         }
                         let cleaned = strip_metadata_fields(
                             &item.desired,
-                            &["resourceVersion", "uid", "creationTimestamp", "generation"],
+                            &[
+                                "resourceVersion",
+                                "uid",
+                                "creationTimestamp",
+                                "generation",
+                                "managedFields",
+                            ],
                         )?;
                         let cleaned = remove_root_field(&cleaned, "status")?;
                         let create_doc =
@@ -539,9 +619,44 @@ async fn run_client_side_apply(
                             accept: Some(MIME_JSON.to_owned()),
                             ..CreateOptions::default()
                         };
-                        client
+                        match client
                             .create(&gvr, item.namespace.as_deref(), &create_body, &create_opts)
-                            .await?
+                            .await
+                        {
+                            Ok(response) => response,
+                            Err(create_error) => {
+                                if let Some(saved) = &saved_live {
+                                    let restored = strip_metadata_fields(
+                                        saved,
+                                        &[
+                                            "resourceVersion",
+                                            "uid",
+                                            "creationTimestamp",
+                                            "generation",
+                                            "managedFields",
+                                        ],
+                                    )?;
+                                    let restored = remove_root_field(&restored, "status")?;
+                                    let restore_body = doc_to_json_bytes(&restored)?;
+                                    let restore_opts = CreateOptions {
+                                        dry_run: args.dry_run.api_value().map(str::to_owned),
+                                        accept: Some(MIME_JSON.to_owned()),
+                                        ..CreateOptions::default()
+                                    };
+                                    drop(
+                                        client
+                                            .create(
+                                                &gvr,
+                                                item.namespace.as_deref(),
+                                                &restore_body,
+                                                &restore_opts,
+                                            )
+                                            .await,
+                                    );
+                                }
+                                return Err(CmdError::from(create_error));
+                            }
+                        }
                     }
                     Err(error) => return Err(CmdError::from(error)),
                 };
@@ -574,6 +689,69 @@ async fn run_client_side_apply(
     Ok(())
 }
 
+async fn prepare_resource_refs(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &ApplyArgs,
+    subcommand: ApplySubcommand,
+) -> Result<Vec<Prepared>, CmdError> {
+    let mut prepared = Vec::new();
+    for raw in &args.resources {
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let (resource_token, inline_name) = match token.split_once('/') {
+                Some((resource, name)) if !resource.is_empty() && !name.is_empty() => {
+                    (resource, Some(name.to_owned()))
+                }
+                _ => (token, None),
+            };
+            let resource = ctx.resolve_resource(resource_token).await?;
+            let names = match inline_name {
+                Some(name) => vec![name],
+                None => args.names.clone(),
+            };
+            if names.is_empty() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "resource name may not be empty",
+                ));
+            }
+            for name in names {
+                let namespace = namespace_for(
+                    &resource,
+                    args.namespace.as_deref(),
+                    false,
+                    ctx.default_namespace(),
+                    None,
+                );
+                let desired = match subcommand {
+                    ApplySubcommand::ViewLastApplied => empty_object_doc(),
+                    ApplySubcommand::SetLastApplied => {
+                        let opts = GetOptions {
+                            accept: Some(MIME_JSON.to_owned()),
+                            ..GetOptions::default()
+                        };
+                        let response = client
+                            .get(&resource.gvr(), namespace.as_deref(), &name, &opts)
+                            .await?;
+                        response.json_doc()?
+                    }
+                };
+                prepared.push(Prepared {
+                    resource: resource.clone(),
+                    namespace,
+                    name,
+                    desired,
+                });
+            }
+        }
+    }
+    Ok(prepared)
+}
+
 async fn run_apply_subcommand(
     ctx: &CommandContext,
     client: &KubeClient,
@@ -582,14 +760,28 @@ async fn run_apply_subcommand(
     output_format: Option<&OutputFormat>,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let docs = collect_all_source_docs(
-        args.filename.as_deref(),
-        &args.extra_filenames,
-        args.filename_recursive,
-        args.kustomize.as_deref(),
-        args.load_restrictor.as_deref(),
-    )?;
-    let prepared = prepare_docs(ctx, docs, args.namespace.as_deref()).await?;
+    let has_sources =
+        args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some();
+    if !has_sources && args.resources.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "must specify one of -f/--filename or -k/--kustomize",
+        ));
+    }
+    let mut prepared = Vec::new();
+    if has_sources {
+        let docs = collect_all_source_docs(
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            args.kustomize.as_deref(),
+            args.load_restrictor.as_deref(),
+        )?;
+        prepared.extend(prepare_docs(ctx, docs, args.namespace.as_deref()).await?);
+    }
+    if !args.resources.is_empty() {
+        prepared.extend(prepare_resource_refs(ctx, client, args, subcommand).await?);
+    }
     match subcommand {
         ApplySubcommand::SetLastApplied => {
             set_last_applied(client, &prepared, args, output_format, out).await
@@ -776,12 +968,11 @@ fn parse_prune_allowlist_entry(raw: &str) -> Result<(String, String, String), Cm
     Ok((group, version.to_owned(), kind.to_owned()))
 }
 
-async fn prune_targets(
+pub(crate) async fn resolve_prune_targets(
     ctx: &CommandContext,
-    args: &ApplyArgs,
+    prune_allowlist: &[String],
 ) -> Result<Vec<ApiResource>, CmdError> {
-    let explicit_values: Vec<String> = args
-        .prune_allowlist
+    let explicit_values: Vec<String> = prune_allowlist
         .iter()
         .flat_map(|entry| entry.split(','))
         .map(str::trim)
@@ -859,7 +1050,7 @@ async fn prune_applied(
     let list_selector = selector.map(str::to_owned);
     let delete_dry_run = args.dry_run.api_value().map(str::to_owned);
     let suffix = args.dry_run.status_suffix();
-    for resource in prune_targets(ctx, args).await? {
+    for resource in resolve_prune_targets(ctx, &args.prune_allowlist).await? {
         let scopes: Vec<Option<String>> = if resource.is_namespaced() {
             touched_namespaces.iter().cloned().map(Some).collect()
         } else {

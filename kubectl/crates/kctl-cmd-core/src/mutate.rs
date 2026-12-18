@@ -7,11 +7,10 @@ use std::path::{Path, PathBuf};
 
 use kctl_client::{CreateOptions, DeleteOptions, GetOptions, KubeClient, UpdateOptions};
 use kctl_discovery::ApiResource;
-use kctl_dyndoc::{DynDoc, NodeId, ParseLimits, parse_json};
+use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_kubeconfig::encode_base64;
 use kctl_patch::LAST_APPLIED_ANNOTATION;
 use kctl_wire::MIME_JSON;
-use kctl_yaml::{YamlLimits, parse_yaml};
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
@@ -395,7 +394,7 @@ enum LabelSelectorOp {
     NotIn(Vec<String>),
 }
 
-struct LabelRequirement {
+pub(crate) struct LabelRequirement {
     key: String,
     op: LabelSelectorOp,
 }
@@ -536,7 +535,7 @@ fn parse_label_requirement(term: &str) -> Result<LabelRequirement, CmdError> {
     Err(malformed_selector(term))
 }
 
-fn parse_label_selector(raw: &str) -> Result<Vec<LabelRequirement>, CmdError> {
+pub(crate) fn parse_label_selector(raw: &str) -> Result<Vec<LabelRequirement>, CmdError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -625,7 +624,7 @@ fn label_requirement_matches(
     }
 }
 
-fn manifest_matches_selector(doc: &DynDoc, requirements: &[LabelRequirement]) -> bool {
+pub(crate) fn manifest_matches_selector(doc: &DynDoc, requirements: &[LabelRequirement]) -> bool {
     if requirements.is_empty() {
         return true;
     }
@@ -2660,21 +2659,6 @@ fn read_raw_input(
     })
 }
 
-fn raw_request_body(bytes: Vec<u8>) -> Result<Vec<u8>, CmdError> {
-    if parse_json(&bytes, ParseLimits::default()).is_ok() {
-        return Ok(bytes);
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|error| {
-        err_cold(
-            CmdErrorKind::Decode,
-            format!("raw input is not valid JSON or UTF-8 YAML: {error}"),
-        )
-    })?;
-    let doc = parse_yaml(text, YamlLimits::default())
-        .map_err(|error| err_cold(CmdErrorKind::Decode, format!("invalid raw input: {error}")))?;
-    crate::manifest::doc_to_json_bytes(&doc)
-}
-
 async fn run_raw_create(
     client: &KubeClient,
     path: &str,
@@ -2682,8 +2666,7 @@ async fn run_raw_create(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     validate_raw_path(path)?;
-    let bytes = read_raw_input(args.filename.as_deref(), &args.extra_filenames, "create")?;
-    let body = raw_request_body(bytes)?;
+    let body = read_raw_input(args.filename.as_deref(), &args.extra_filenames, "create")?;
     let response = client.post_raw(path, body).await?;
     if !response.body().is_empty() {
         out.write_all(response.body()).map_err(|error| {
@@ -2700,8 +2683,7 @@ async fn run_raw_replace(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     validate_raw_path(path)?;
-    let bytes = read_raw_input(args.filename.as_deref(), &args.extra_filenames, "replace")?;
-    let body = raw_request_body(bytes)?;
+    let body = read_raw_input(args.filename.as_deref(), &args.extra_filenames, "replace")?;
     let response = client.put_raw(path, body).await?;
     if !response.body().is_empty() {
         out.write_all(response.body()).map_err(|error| {

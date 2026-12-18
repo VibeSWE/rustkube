@@ -179,6 +179,15 @@ const FOO_API_RESOURCES_JSON: &str = r#"{
     {"name":"foos","singularName":"foo","namespaced":true,"kind":"Foo","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["f"]}
   ]
 }"#;
+const MYGROUP_API_GROUP_JSON: &str = r#"{"name":"mygroup.example.com","versions":[{"groupVersion":"mygroup.example.com/v1","version":"v1"}],"preferredVersion":{"groupVersion":"mygroup.example.com/v1","version":"v1"}}"#;
+const MYGROUP_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"mygroup.example.com/v1",
+  "resources":[
+    {"name":"resources","singularName":"resource","namespaced":true,"kind":"Kind","verbs":["get","list","watch","create","update","patch","delete"]}
+  ]
+}"#;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ObjKey {
@@ -263,9 +272,13 @@ struct MockState {
     watch_events: BTreeMap<ObjKey, Vec<String>>,
     server_defaults: Option<String>,
     foo_discovery: bool,
+    mygroup_discovery: bool,
     raw_list_responses: BTreeMap<String, String>,
     request_headers: Vec<RequestHeaderEntry>,
     patch_failures: BTreeMap<ObjKey, Vec<(u16, String, String)>>,
+    delete_failures: BTreeMap<ObjKey, Vec<(u16, String, String)>>,
+    create_failures: BTreeMap<ObjKey, Vec<(u16, String, String)>>,
+    warning_headers: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -284,9 +297,13 @@ impl MockServer {
                 watch_events: BTreeMap::new(),
                 server_defaults: None,
                 foo_discovery: false,
+                mygroup_discovery: false,
                 raw_list_responses: BTreeMap::new(),
                 request_headers: Vec::new(),
                 patch_failures: BTreeMap::new(),
+                delete_failures: BTreeMap::new(),
+                create_failures: BTreeMap::new(),
+                warning_headers: Vec::new(),
             })),
         }
     }
@@ -297,6 +314,10 @@ impl MockServer {
 
     fn enable_foo_discovery(&self) {
         self.inner.lock().unwrap().foo_discovery = true;
+    }
+
+    fn enable_mygroup_discovery(&self) {
+        self.inner.lock().unwrap().mygroup_discovery = true;
     }
 
     fn set_raw_list_response(&self, resource: &str, json: &str) {
@@ -474,6 +495,67 @@ impl MockServer {
             .entry(key)
             .or_default()
             .push((code, reason.to_owned(), message.to_owned()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_next_delete(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        name: &str,
+        code: u16,
+        reason: &str,
+        message: &str,
+    ) {
+        let key = ObjKey {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .delete_failures
+            .entry(key)
+            .or_default()
+            .push((code, reason.to_owned(), message.to_owned()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_next_create(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        name: &str,
+        code: u16,
+        reason: &str,
+        message: &str,
+    ) {
+        let key = ObjKey {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .create_failures
+            .entry(key)
+            .or_default()
+            .push((code, reason.to_owned(), message.to_owned()));
+    }
+
+    fn set_warning_headers(&self, warnings: &[&str]) {
+        let mut state = self.inner.lock().unwrap();
+        state.warning_headers = warnings.iter().map(|value| (*value).to_owned()).collect();
     }
 }
 
@@ -961,20 +1043,29 @@ async fn handle_request(
         ));
     }
 
-    let foo_discovery = server.inner.lock().unwrap().foo_discovery;
+    let (foo_discovery, mygroup_discovery) = {
+        let state = server.inner.lock().unwrap();
+        (state.foo_discovery, state.mygroup_discovery)
+    };
     let response = match path.as_str() {
         "/api" => json_response(200, API_VERSIONS_JSON.to_owned()),
         "/apis" => {
+            let mut body = API_GROUPS_JSON.to_owned();
             if foo_discovery {
-                let body = API_GROUPS_JSON.replacen(
+                body = body.replacen(
                     "\"groups\":[",
                     &format!("\"groups\":[{FOO_API_GROUP_JSON},"),
                     1,
                 );
-                json_response(200, body)
-            } else {
-                json_response(200, API_GROUPS_JSON.to_owned())
             }
+            if mygroup_discovery {
+                body = body.replacen(
+                    "\"groups\":[",
+                    &format!("\"groups\":[{MYGROUP_API_GROUP_JSON},"),
+                    1,
+                );
+            }
+            json_response(200, body)
         }
         "/api/v1" => json_response(200, CORE_API_RESOURCES_JSON.to_owned()),
         "/apis/apps/v1" => json_response(200, APPS_API_RESOURCES_JSON.to_owned()),
@@ -987,6 +1078,9 @@ async fn handle_request(
         }
         "/apis/foo.example.com/v1" if foo_discovery => {
             json_response(200, FOO_API_RESOURCES_JSON.to_owned())
+        }
+        "/apis/mygroup.example.com/v1" if mygroup_discovery => {
+            json_response(200, MYGROUP_API_RESOURCES_JSON.to_owned())
         }
         "/apis/authorization.k8s.io/v1" => json_response(200, AUTHZ_API_RESOURCES_JSON.to_owned()),
         "/apis/policy/v1" => json_response(200, POLICY_API_RESOURCES_JSON.to_owned()),
@@ -1007,6 +1101,15 @@ async fn handle_request(
             ),
         },
     };
+    let mut response = response;
+    {
+        let state = server.inner.lock().unwrap();
+        for warning in &state.warning_headers {
+            if let Ok(value) = http::HeaderValue::from_str(warning) {
+                response.headers_mut().append("warning", value);
+            }
+        }
+    }
     Ok(response)
 }
 
@@ -1121,6 +1224,16 @@ fn handle_resource(
                 namespace: route.namespace.clone(),
                 name: name.clone(),
             };
+            let injected_failure = state.create_failures.get_mut(&key).and_then(|failures| {
+                if failures.is_empty() {
+                    None
+                } else {
+                    Some(failures.remove(0))
+                }
+            });
+            if let Some((code, reason, message)) = injected_failure {
+                return status_error(code, &reason, &message);
+            }
             if state.store.contains_key(&key) {
                 return status_error(
                     409,
@@ -1239,6 +1352,16 @@ fn handle_resource(
                 namespace: route.namespace.clone(),
                 name: name.to_owned(),
             };
+            let injected_failure = state.delete_failures.get_mut(&key).and_then(|failures| {
+                if failures.is_empty() {
+                    None
+                } else {
+                    Some(failures.remove(0))
+                }
+            });
+            if let Some((code, reason, message)) = injected_failure {
+                return status_error(code, &reason, &message);
+            }
             if !state.store.contains_key(&key) {
                 return status_error(
                     404,
@@ -8236,5 +8359,1006 @@ async fn delete_rejects_all_with_selector() {
     assert_eq!(
         error.detail(),
         "cannot set --all and other filters at the same time"
+    );
+}
+
+#[tokio::test]
+async fn get_crd_output_name_uses_lowercase_kind_with_group() {
+    let env = setup_env().await;
+    env.server.enable_mygroup_discovery();
+    env.server.seed_object(
+        "mygroup.example.com",
+        "v1",
+        "resources",
+        Some("default"),
+        "myobj",
+        r#"{"apiVersion":"mygroup.example.com/v1","kind":"Kind","metadata":{"name":"myobj","namespace":"default"}}"#,
+    );
+
+    for resource_token in ["resource", "resources"] {
+        let mut out = Vec::new();
+        run_get(
+            &env.ctx,
+            &GetArgs {
+                resources: vec![resource_token.to_owned()],
+                names: vec!["myobj".to_owned()],
+                output: OutputOptions {
+                    format: OutputFormat::Name,
+                    ..OutputOptions::default()
+                },
+                ..GetArgs::default()
+            },
+            &mut out,
+        )
+        .await
+        .expect("get CRD -o name");
+        assert_eq!(text_of(&out), "kind.mygroup.example.com/myobj\n");
+    }
+
+    // Core and built-in grouped resources keep their existing lowercase kind prefixes.
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-core",
+        &pod_json("pod-core", "web", "Running", "", 0, true),
+    );
+    let mut pod_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pod".to_owned()],
+            names: vec!["pod-core".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut pod_out,
+    )
+    .await
+    .expect("get core resource -o name");
+    assert_eq!(text_of(&pod_out), "pod/pod-core\n");
+}
+
+#[tokio::test]
+async fn delete_all_continues_past_forbidden_and_deletes_remaining() {
+    let env = setup_env().await;
+    for name in ["default", "kube-system", "my-namespace"] {
+        env.server.seed_object(
+            "",
+            "v1",
+            "namespaces",
+            None,
+            name,
+            &format!(r#"{{"apiVersion":"v1","kind":"Namespace","metadata":{{"name":"{name}"}}}}"#),
+        );
+    }
+    env.server.fail_next_delete(
+        "",
+        "v1",
+        "namespaces",
+        None,
+        "default",
+        403,
+        "Forbidden",
+        "namespaces \"default\" is forbidden: protected",
+    );
+    env.server.fail_next_delete(
+        "",
+        "v1",
+        "namespaces",
+        None,
+        "kube-system",
+        403,
+        "Forbidden",
+        "namespaces \"kube-system\" is forbidden: protected",
+    );
+
+    let mut out = Vec::new();
+    let error = run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["namespace".to_owned()],
+            all: true,
+            namespace: Some("my-namespace".to_owned()),
+            ..DeleteArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("forbidden deletions must return an error at the end");
+    assert_eq!(error.kind(), CmdErrorKind::Api);
+    assert!(
+        error.detail().contains("default"),
+        "missing default forbidden error: {}",
+        error.detail()
+    );
+    assert!(
+        error.detail().contains("kube-system"),
+        "missing kube-system forbidden error: {}",
+        error.detail()
+    );
+    assert_eq!(text_of(&out), "namespace \"my-namespace\" deleted\n");
+    assert!(
+        env.server
+            .stored_json("namespaces", "my-namespace")
+            .is_none()
+    );
+    assert!(env.server.stored_json("namespaces", "default").is_some());
+    assert!(
+        env.server
+            .stored_json("namespaces", "kube-system")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn annotate_and_label_support_manifest_and_local_mutations() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "test-pod",
+        r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"test-pod","namespace":"default"}}"#,
+    );
+    let tmp = TempDir::new("meta-local");
+    let manifest = tmp.path().join("pod.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: test-pod\n  namespace: default\n",
+    )
+    .unwrap();
+
+    let mut annotate_out = Vec::new();
+    run_annotate(
+        &env.ctx,
+        &MetaArgs {
+            filename: Some(manifest.clone()),
+            updates: vec!["annotatekey=annotatevalue".to_owned()],
+            ..MetaArgs::default()
+        },
+        &mut annotate_out,
+    )
+    .await
+    .expect("annotate -f");
+    assert_eq!(text_of(&annotate_out), "pod/test-pod annotated\n");
+    let live = stored_doc(&env.server, "pods", "test-pod");
+    assert_eq!(
+        str_at(&live, &["metadata", "annotations", "annotatekey"]).as_deref(),
+        Some("annotatevalue")
+    );
+
+    env.server.clear_log();
+    let mut local_out = Vec::new();
+    run_annotate(
+        &env.ctx,
+        &MetaArgs {
+            filename: Some(manifest.clone()),
+            updates: vec!["annotatekey=localvalue".to_owned()],
+            local: true,
+            output: Some("yaml".to_owned()),
+            ..MetaArgs::default()
+        },
+        &mut local_out,
+    )
+    .await
+    .expect("annotate --local -f -o yaml");
+    assert!(text_of(&local_out).contains("localvalue"));
+    let log = env.server.request_log();
+    assert!(
+        log.is_empty(),
+        "--local must not contact the API server: {log:?}"
+    );
+    let live = stored_doc(&env.server, "pods", "test-pod");
+    assert_eq!(
+        str_at(&live, &["metadata", "annotations", "annotatekey"]).as_deref(),
+        Some("annotatevalue")
+    );
+
+    let mut label_local_out = Vec::new();
+    run_label(
+        &env.ctx,
+        &MetaArgs {
+            filename: Some(manifest.clone()),
+            updates: vec!["name=localonlyvalue".to_owned()],
+            local: true,
+            overwrite: true,
+            output: Some("yaml".to_owned()),
+            ..MetaArgs::default()
+        },
+        &mut label_local_out,
+    )
+    .await
+    .expect("label --local -f -o yaml");
+    assert!(text_of(&label_local_out).contains("localonlyvalue"));
+
+    let mut label_out = Vec::new();
+    run_label(
+        &env.ctx,
+        &MetaArgs {
+            filename: Some(manifest.clone()),
+            updates: vec!["tier=frontend".to_owned()],
+            ..MetaArgs::default()
+        },
+        &mut label_out,
+    )
+    .await
+    .expect("label -f");
+    assert_eq!(text_of(&label_out), "pod/test-pod labeled\n");
+    let live = stored_doc(&env.server, "pods", "test-pod");
+    assert_eq!(
+        str_at(&live, &["metadata", "labels", "tier"]).as_deref(),
+        Some("frontend")
+    );
+
+    let missing_file = run_annotate(
+        &env.ctx,
+        &MetaArgs {
+            updates: vec!["key=value".to_owned()],
+            local: true,
+            ..MetaArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("--local without -f must fail");
+    assert_eq!(missing_file.kind(), CmdErrorKind::Usage);
+}
+
+#[tokio::test]
+async fn delete_interactive_prompts_and_respects_answer() {
+    let env = setup_env().await;
+    for (namespace, name) in [("ns-a", "cm-one"), ("ns-b", "cm-two")] {
+        env.server.seed_object(
+            "",
+            "v1",
+            "configmaps",
+            Some(namespace),
+            name,
+            &format!(
+                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"{name}","namespace":"{namespace}","labels":{{"deletetest":"true"}}}}}}"#
+            ),
+        );
+    }
+    let args = DeleteArgs {
+        resources: vec!["configmap".to_owned()],
+        selector: Some("deletetest=true".to_owned()),
+        all_namespaces: true,
+        interactive: true,
+        ..DeleteArgs::default()
+    };
+
+    for answer in ["n\n", "yes\n", ""] {
+        env.server.clear_log();
+        let mut out = Vec::new();
+        let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+        run_delete_with_reader(&env.ctx, &args, &mut out, &mut input)
+            .await
+            .expect("decline interactive delete");
+        let text = text_of(&out);
+        assert!(text.starts_with("You are about to delete the following 2 resource(s):\n"));
+        assert!(text.contains("configmap/cm-one\n"));
+        assert!(text.contains("configmap/cm-two\n"));
+        assert!(
+            text.ends_with("Do you want to continue? (y/N): deletion is cancelled\n"),
+            "unexpected prompt output for {answer:?}: {text}"
+        );
+        let log = env.server.request_log();
+        assert!(
+            log.iter().all(|(method, _target)| method != "DELETE"),
+            "declined delete must not send DELETE requests: {log:?}"
+        );
+        assert!(env.server.stored_json("configmaps", "cm-one").is_some());
+        assert!(env.server.stored_json("configmaps", "cm-two").is_some());
+    }
+
+    let mut out = Vec::new();
+    let mut input = std::io::Cursor::new(b"Y\n".to_vec());
+    run_delete_with_reader(&env.ctx, &args, &mut out, &mut input)
+        .await
+        .expect("confirm interactive delete");
+    let text = text_of(&out);
+    assert!(text.starts_with("You are about to delete the following 2 resource(s):\n"));
+    assert!(text.contains("Do you want to continue? (y/N): "));
+    assert!(text.contains("configmap \"cm-one\" deleted\n"));
+    assert!(text.contains("configmap \"cm-two\" deleted\n"));
+    assert!(env.server.stored_json("configmaps", "cm-one").is_none());
+    assert!(env.server.stored_json("configmaps", "cm-two").is_none());
+}
+
+#[tokio::test]
+async fn apply_server_side_upgrades_and_updates_csa_last_applied_annotation() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("ssa-upgrade");
+    let manifest = tmp.path().join("cm.yaml");
+    let write_manifest = |value: &str| {
+        fs::write(
+            &manifest,
+            format!(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-ssa-upgrade\n  namespace: default\ndata:\n  A: {value}\n"
+            ),
+        )
+        .expect("write manifest");
+    };
+
+    write_manifest("old");
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("client-side apply");
+    let applied_annotation = |server: &MockServer| {
+        let live = stored_doc(server, "configmaps", "cm-ssa-upgrade");
+        str_at(
+            &live,
+            &[
+                "metadata",
+                "annotations",
+                "kubectl.kubernetes.io/last-applied-configuration",
+            ],
+        )
+        .expect("last-applied annotation")
+    };
+    let old_annotation = applied_annotation(&env.server);
+    let old_doc = parse_json(old_annotation.as_bytes(), ParseLimits::default()).unwrap();
+    assert_eq!(str_at(&old_doc, &["data", "A"]).as_deref(), Some("old"));
+
+    write_manifest("other");
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            server_side: true,
+            field_manager: Some("not-kubectl".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("non-default field manager SSA");
+    assert_eq!(
+        applied_annotation(&env.server),
+        old_annotation,
+        "non-kubectl field manager must not rewrite last-applied annotation"
+    );
+
+    write_manifest("new");
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            server_side: true,
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("server-side apply upgrade");
+    let new_doc = parse_json(
+        applied_annotation(&env.server).as_bytes(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(str_at(&new_doc, &["data", "A"]).as_deref(), Some("new"));
+
+    let mut view_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            subcommand: Some(ApplySubcommand::ViewLastApplied),
+            resources: vec!["configmap/cm-ssa-upgrade".to_owned()],
+            output: Some("json".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut view_out,
+    )
+    .await
+    .expect("view-last-applied by resource/name");
+    let viewed = text_of(&view_out);
+    assert!(viewed.contains("\"name\": \"cm-ssa-upgrade\""), "{viewed}");
+    assert!(viewed.contains("\"A\": \"new\""), "{viewed}");
+
+    write_manifest("old");
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            server_side: true,
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("server-side apply downgrade prep");
+    let downgraded = parse_json(
+        applied_annotation(&env.server).as_bytes(),
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(str_at(&downgraded, &["data", "A"]).as_deref(), Some("old"));
+}
+
+#[tokio::test]
+async fn apply_force_restores_saved_object_when_recreate_fails() {
+    let env = setup_env().await;
+    let existing = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-force-rollback","namespace":"default","resourceVersion":"42","uid":"uid-old","creationTimestamp":"2024-01-01T00:00:00Z","generation":7,"managedFields":[{"manager":"kubectl-client-side-apply"}]},"data":{"A":"old"},"status":{"phase":"old"}}"#;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-force-rollback",
+        existing,
+    );
+    let tmp = TempDir::new("apply-force-rollback");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-force-rollback\n  namespace: default\ndata:\n  A: invalid\n",
+    )
+    .expect("write manifest");
+    env.server.fail_next_patch(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-force-rollback",
+        409,
+        "Conflict",
+        "injected conflict",
+    );
+    env.server.fail_next_create(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-force-rollback",
+        422,
+        "Invalid",
+        "Invalid value: spec.data",
+    );
+    env.server.clear_log();
+    let error = run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            force: true,
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("recreate failure must surface");
+    assert!(
+        error.to_string().contains("Invalid value: spec.data"),
+        "{error}"
+    );
+    let log = env.server.request_log();
+    let methods: Vec<&str> = log
+        .iter()
+        .map(|(method, _target)| method.as_str())
+        .collect();
+    assert_eq!(
+        methods.iter().filter(|method| **method == "POST").count(),
+        2,
+        "expected recreate POST followed by restore POST: {log:?}"
+    );
+    let restore_body = env
+        .server
+        .request_body_log()
+        .into_iter()
+        .filter(|(method, _target, _body)| method == "POST")
+        .map(|(_method, _target, body)| body)
+        .next_back()
+        .expect("restore POST body");
+    let restore_doc = parse_json(restore_body.as_bytes(), ParseLimits::default()).unwrap();
+    let metadata = restore_doc
+        .get_field(restore_doc.root(), "metadata")
+        .expect("restore metadata");
+    for field in [
+        "resourceVersion",
+        "uid",
+        "creationTimestamp",
+        "generation",
+        "managedFields",
+    ] {
+        assert!(
+            restore_doc.get_field(metadata, field).is_none(),
+            "restore POST must strip metadata.{field}: {restore_body}"
+        );
+    }
+    assert!(
+        restore_doc
+            .get_field(restore_doc.root(), "status")
+            .is_none(),
+        "restore POST must strip status: {restore_body}"
+    );
+    assert_eq!(str_at(&restore_doc, &["data", "A"]).as_deref(), Some("old"));
+    let stored = stored_doc(&env.server, "configmaps", "cm-force-rollback");
+    assert_eq!(str_at(&stored, &["data", "A"]).as_deref(), Some("old"));
+}
+
+#[tokio::test]
+async fn get_watch_only_request_timeout_exits_cleanly() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind watch server");
+    let addr = listener.local_addr().expect("watch server addr");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let Ok((mut socket, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let Ok(count) = socket.read(&mut buf) else {
+            return;
+        };
+        let request = String::from_utf8_lossy(buf.get(..count).unwrap_or(&[])).into_owned();
+        if !request.contains("watch=true") {
+            return;
+        }
+        if socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
+            )
+            .is_err()
+        {
+            return;
+        }
+        if socket.flush().is_err() {
+            return;
+        }
+        for _ in 0..100 {
+            if stop_thread.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let client = kctl_client::KubeClient::from_config(
+        kctl_client::ResolvedClientConfig {
+            server: format!("http://{addr}"),
+            namespace: "default".to_owned(),
+            ..Default::default()
+        },
+        kctl_client::ClientOptions::default(),
+    )
+    .expect("watch client");
+    let ctx = CommandContext::from_client_and_mapper(
+        Some(client),
+        kctl_discovery::RestMapper::builtin_offline(),
+        "default",
+    )
+    .with_request_timeout_secs(Some(1));
+    let mut out = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        run_get(
+            &ctx,
+            &GetArgs {
+                resources: vec!["pods".to_owned()],
+                watch_only: true,
+                output: OutputOptions {
+                    format: OutputFormat::Name,
+                    ..OutputOptions::default()
+                },
+                ..GetArgs::default()
+            },
+            &mut out,
+        ),
+    )
+    .await
+    .expect("get --watch-only must exit after request timeout");
+    assert!(
+        result.is_ok(),
+        "watch-only timeout must exit cleanly: {result:?}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("watch server thread");
+}
+
+#[tokio::test]
+async fn command_context_check_warnings_promotes_http_warnings() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-warn",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-warn","namespace":"default"},"data":{"A":"one"}}"#,
+    );
+    env.server
+        .set_warning_headers(&["299 - \"deprecated API\"", "299 - \"deprecated API\""]);
+    let client = env.ctx.client().expect("client").clone();
+    let ctx = CommandContext::from_client_and_mapper(
+        Some(client),
+        kctl_discovery::RestMapper::builtin_offline(),
+        "default",
+    )
+    .with_warnings_as_errors(true);
+    run_get(
+        &ctx,
+        &GetArgs {
+            resources: vec!["configmap/cm-warn".to_owned()],
+            ..GetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("get with warning");
+    assert_eq!(ctx.client().expect("client").warning_count(), 1);
+    let error = ctx.check_warnings().expect_err("warning must fail command");
+    assert_eq!(error.kind(), CmdErrorKind::Plain);
+    assert_eq!(error.to_string(), "1 warning received");
+    assert_eq!(error.exit_code(), 1);
+    assert!(
+        env.ctx.check_warnings().is_ok(),
+        "warnings-as-errors is disabled by default"
+    );
+
+    env.server
+        .set_warning_headers(&["299 - \"first\"", "299 - \"second\""]);
+    run_get(
+        &ctx,
+        &GetArgs {
+            resources: vec!["configmap/cm-warn".to_owned()],
+            ..GetArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("get with two warnings");
+    let error = ctx
+        .check_warnings()
+        .expect_err("warnings must fail command");
+    assert_eq!(error.to_string(), "3 warnings received");
+}
+
+#[tokio::test]
+async fn api_resources_refreshes_discovery_unless_cached() {
+    let env = setup_env().await;
+    env.server.enable_foo_discovery();
+    let mut fresh_out = Vec::new();
+    run_api_resources_async(
+        &env.ctx,
+        &ApiResourcesArgs {
+            api_group: Some("foo.example.com".to_owned()),
+            output: ApiResourcesFormat::Name,
+            ..ApiResourcesArgs::default()
+        },
+        &mut fresh_out,
+    )
+    .await
+    .expect("fresh api-resources");
+    assert_eq!(text_of(&fresh_out), "foos.foo.example.com\n");
+
+    let cached_env = setup_env().await;
+    cached_env.server.enable_foo_discovery();
+    let mut cached_out = Vec::new();
+    run_api_resources(
+        &cached_env.ctx,
+        &ApiResourcesArgs {
+            api_group: Some("foo.example.com".to_owned()),
+            output: ApiResourcesFormat::Name,
+            cached: true,
+            ..ApiResourcesArgs::default()
+        },
+        &mut cached_out,
+    )
+    .expect("cached api-resources");
+    assert_eq!(text_of(&cached_out), "");
+}
+
+#[tokio::test]
+async fn create_raw_forwards_yaml_body_without_json_conversion() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("raw-yaml");
+    let manifest = tmp.path().join("raw-cm.yaml");
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: raw-cm\n  namespace: default\ndata:\n  key: value\n";
+    fs::write(&manifest, yaml).expect("write raw yaml");
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            raw: Some("/api/v1/namespaces/default/configmaps".to_owned()),
+            filename: Some(manifest),
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create --raw with yaml");
+    let bodies = env.server.request_body_log();
+    let (_, _, body) = bodies
+        .iter()
+        .find(|(method, target, _)| {
+            method == "POST" && target == "/api/v1/namespaces/default/configmaps"
+        })
+        .expect("raw create POST body");
+    assert_eq!(
+        body, yaml,
+        "create --raw must forward the raw YAML bytes without JSON conversion"
+    );
+    let stored = stored_doc(&env.server, "configmaps", "raw-cm");
+    assert_eq!(
+        str_at(&stored, &["metadata", "name"]).as_deref(),
+        Some("raw-cm")
+    );
+}
+
+#[tokio::test]
+async fn get_source_watch_rejects_multiple_resources() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("get-watch-source");
+    let manifest = tmp.path().join("multi.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: Service\nmetadata:\n  name: mock\nspec:\n  ports:\n  - port: 99\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: mock\ndata:\n  key: value\n",
+    )
+    .expect("write multi-doc manifest");
+    env.server.clear_log();
+    let mut out = Vec::new();
+    let error = run_get(
+        &env.ctx,
+        &GetArgs {
+            filename: Some(manifest),
+            watch: true,
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("get -f --watch with multiple resources must fail");
+    assert_eq!(error.kind(), CmdErrorKind::Usage);
+    assert!(
+        error
+            .detail()
+            .contains("watch is only supported on individual resources and resource collections"),
+        "{}",
+        error.detail()
+    );
+    assert!(
+        env.server.request_log().is_empty(),
+        "multi-resource watch must fail before fetching: {:?}",
+        env.server.request_log()
+    );
+}
+
+#[tokio::test]
+async fn diff_validation_error_returns_exit_code_two() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("diff-invalid");
+    let manifest = tmp.path().join("invalid-pod.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: bad-pod\nspec:\n  containers:\n  - name:\n    image: nginx\n",
+    )
+    .expect("write invalid pod");
+    env.server.fail_next_patch(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "bad-pod",
+        422,
+        "Invalid",
+        r#"Pod "bad-pod" is invalid: spec.containers[0].name: Required value"#,
+    );
+    env.server.clear_log();
+    let mut out = Vec::new();
+    let error = run_diff(
+        &env.ctx,
+        &DiffArgs {
+            filename: Some(manifest),
+            ..DiffArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("invalid pod must fail diff validation");
+    assert_eq!(error.exit_code(), 2, "{error}");
+    assert_ne!(error.kind(), CmdErrorKind::DiffFound);
+    assert!(
+        error.to_string().contains("Required value"),
+        "{}",
+        error.to_string()
+    );
+    assert!(
+        out.is_empty(),
+        "validation error must not print a diff: {}",
+        text_of(&out)
+    );
+    assert!(
+        env.server.request_log().iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.contains("/api/v1/namespaces/default/pods/bad-pod")
+                && target.contains("dryRun=All")
+        }),
+        "missing dry-run apply validation PATCH: {:?}",
+        env.server.request_log()
+    );
+}
+
+#[tokio::test]
+async fn diff_prune_and_selector_include_extra_applied_objects() {
+    let env = setup_env().await;
+    let last_applied = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"a","namespace":"nsb","labels":{"prune-group":"true"}},"spec":{"containers":[{"name":"main","image":"pause"}]}}"#;
+    let escaped_a = last_applied.replace('"', "\\\"");
+    let live_a = format!(
+        r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"a","namespace":"nsb","labels":{{"prune-group":"true"}},"annotations":{{"kubectl.kubernetes.io/last-applied-configuration":"{escaped_a}"}}}},"spec":{{"containers":[{{"name":"main","image":"pause"}}]}}}}"#
+    );
+    env.server
+        .seed_object("", "v1", "pods", Some("nsb"), "a", &live_a);
+    let last_applied_c = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"c","namespace":"nsb","labels":{"prune-group":"false"}},"spec":{"containers":[{"name":"main","image":"pause"}]}}"#;
+    let escaped_c = last_applied_c.replace('"', "\\\"");
+    let live_c = format!(
+        r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"c","namespace":"nsb","labels":{{"prune-group":"false"}},"annotations":{{"kubectl.kubernetes.io/last-applied-configuration":"{escaped_c}"}}}},"spec":{{"containers":[{{"name":"main","image":"pause"}}]}}}}"#
+    );
+    env.server
+        .seed_object("", "v1", "pods", Some("nsb"), "c", &live_c);
+    let tmp = TempDir::new("diff-prune");
+    let manifest = tmp.path().join("b.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: b\n  namespace: nsb\n  labels:\n    prune-group: \"true\"\nspec:\n  containers:\n  - name: main\n    image: pause\n",
+    )
+    .expect("write b pod");
+
+    let mut out = Vec::new();
+    let error = run_diff(
+        &env.ctx,
+        &DiffArgs {
+            filename: Some(manifest.clone()),
+            selector: Some("prune-group=true".to_owned()),
+            ..DiffArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("missing pod b produces a diff");
+    assert_eq!(error.kind(), CmdErrorKind::DiffFound);
+    let text = text_of(&out);
+    assert!(text.contains("name: b"), "{text}");
+    assert!(
+        !text.contains("name: a"),
+        "prune candidates must be absent without --prune: {text}"
+    );
+
+    env.server.clear_log();
+    let mut out = Vec::new();
+    let error = run_diff(
+        &env.ctx,
+        &DiffArgs {
+            filename: Some(manifest),
+            selector: Some("prune-group=true".to_owned()),
+            prune: true,
+            ..DiffArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("prune candidate produces a diff");
+    assert_eq!(error.kind(), CmdErrorKind::DiffFound);
+    let text = text_of(&out);
+    assert!(
+        text.contains("name: a"),
+        "pruned pod a must appear in diff: {text}"
+    );
+    assert!(
+        !text.contains("name: c"),
+        "selector must exclude non-matching pod c: {text}"
+    );
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "GET"
+                && target.starts_with("/api/v1/namespaces/nsb/pods")
+                && target.contains("labelSelector=prune-group%3Dtrue")
+        }),
+        "missing selector on prune list request: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn apply_retain_keys_hooks_into_schema_registry() {
+    let mut schema = kctl_openapi::SchemaRegistry::new();
+    let loaded = schema
+        .load_openapi_v3_json(
+            br##"{
+      "openapi": "3.0.0",
+      "components": {
+        "schemas": {
+          "apps.v1.Deployment": {
+            "type": "object",
+            "x-kubernetes-group-version-kind": [
+              {"group": "apps", "version": "v1", "kind": "Deployment"}
+            ],
+            "properties": {
+              "spec": {
+                "type": "object",
+                "properties": {
+                  "replicas": {"type": "integer"},
+                  "mystery": {
+                    "type": "object",
+                    "x-kubernetes-patch-strategy": "retainKeys",
+                    "properties": {
+                      "type": {"type": "string"},
+                      "stale": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }"##,
+        )
+        .expect("load custom openapi schema");
+    assert_eq!(loaded, 1);
+    let TestEnv { server, ctx, .. } = setup_env().await;
+    let ctx = ctx.with_schema(schema);
+    let last_applied = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"retain-demo","namespace":"default"},"spec":{"mystery":{"type":"Old"}}}"#;
+    let escaped = last_applied.replace('"', "\\\"");
+    let live = format!(
+        r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"retain-demo","namespace":"default","annotations":{{"kubectl.kubernetes.io/last-applied-configuration":"{escaped}"}}}},"spec":{{"mystery":{{"type":"Old","stale":"drop-me"}}}}}}"#
+    );
+    server.seed_object(
+        "apps",
+        "v1",
+        "deployments",
+        Some("default"),
+        "retain-demo",
+        &live,
+    );
+    let tmp = TempDir::new("apply-retain-keys");
+    let manifest = tmp.path().join("deployment.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: retain-demo\n  namespace: default\nspec:\n  mystery:\n    type: New\n",
+    )
+    .expect("write deployment");
+    server.clear_log();
+    let mut out = Vec::new();
+    run_apply(
+        &ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            ..ApplyArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("apply with retainKeys schema");
+    let bodies = server.request_body_log();
+    let (_, _, patch_body) = bodies
+        .iter()
+        .find(|(method, target, _)| {
+            method == "PATCH"
+                && target.starts_with("/apis/apps/v1/namespaces/default/deployments/retain-demo")
+        })
+        .expect("deployment strategic merge patch body");
+    assert!(
+        patch_body.contains(r#""$retainKeys":["type"]"#),
+        "field_retain_keys must emit retainKeys from the schema descriptor: {patch_body}"
+    );
+    let stored = stored_doc(&server, "deployments", "retain-demo");
+    let mystery = node_at(&stored, stored.root(), &["spec", "mystery"]);
+    assert_eq!(str_field(&stored, mystery, "type"), Some("New"));
+    assert!(
+        str_field(&stored, mystery, "stale").is_none(),
+        "retainKeys must clear extra live keys"
     );
 }

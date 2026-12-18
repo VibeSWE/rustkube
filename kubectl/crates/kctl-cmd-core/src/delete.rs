@@ -1,5 +1,6 @@
 //! `kctl delete` command for named resources, selectors, `--all`, and manifest sources.
 
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,8 @@ pub struct DeleteArgs {
     pub raw: Option<String>,
     /// Delete immediately with a grace period of 1 second unless overridden (`--now`).
     pub now: bool,
+    /// Prompt for confirmation before deleting resolved resources (`--interactive`).
+    pub interactive: bool,
 }
 
 impl Default for DeleteArgs {
@@ -89,8 +92,15 @@ impl Default for DeleteArgs {
             output: None,
             raw: None,
             now: false,
+            interactive: false,
         }
     }
+}
+
+struct DeleteTarget {
+    resource: ApiResource,
+    namespace: Option<String>,
+    name: String,
 }
 
 fn parse_cascade(value: Option<&str>) -> Result<Option<String>, CmdError> {
@@ -129,16 +139,38 @@ fn parse_delete_timeout(raw: &str) -> Result<Option<u32>, CmdError> {
 ///
 /// # Errors
 /// Returns a command error for argument, resolution, API, decode, or I/O failures.
-#[allow(clippy::too_many_lines)]
 pub async fn run_delete(
     ctx: &CommandContext,
     args: &DeleteArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    if args.interactive {
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        return run_delete_with_reader(ctx, args, out, &mut input).await;
+    }
+    let mut empty: &[u8] = &[];
+    run_delete_with_reader(ctx, args, out, &mut empty).await
+}
+
+/// Executes `delete`, reading interactive confirmation from `input`.
+///
+/// # Errors
+/// Returns a command error for argument, resolution, API, decode, or I/O failures.
+#[allow(clippy::too_many_lines)]
+pub async fn run_delete_with_reader(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+    out: &mut impl std::io::Write,
+    input: &mut impl BufRead,
+) -> Result<(), CmdError> {
     if args.all && args.selector.is_some() {
         return Err(CmdError::usage(
             "cannot set --all and other filters at the same time",
         ));
+    }
+    if args.interactive && args.raw.is_some() {
+        return Err(CmdError::usage("--interactive can not be used with --raw"));
     }
     let client = ctx.require_client()?;
     if let Some(raw) = args.raw.as_deref() {
@@ -158,6 +190,32 @@ pub async fn run_delete(
         Some(raw) => Some(OutputFormat::parse(raw)?),
         None => None,
     };
+    let delete_options = build_delete_options(args, output_format.as_ref())?;
+    let targets = collect_delete_targets(ctx, client, args).await?;
+    if args.interactive {
+        if targets.is_empty() {
+            return write_status_line(out, "No resources found");
+        }
+        if !confirm_delete(&targets, out, input)? {
+            return write_status_line(out, "deletion is cancelled");
+        }
+    }
+    execute_delete_targets(
+        ctx,
+        client,
+        &targets,
+        &delete_options,
+        output_format.as_ref(),
+        args,
+        out,
+    )
+    .await
+}
+
+fn build_delete_options(
+    args: &DeleteArgs,
+    output_format: Option<&OutputFormat>,
+) -> Result<DeleteOptions, CmdError> {
     let mut delete_options = DeleteOptions {
         dry_run: args.dry_run.api_value().map(str::to_owned),
         grace_period_seconds: args
@@ -175,38 +233,16 @@ pub async fn run_delete(
                 .push(("timeoutSeconds".to_owned(), timeout_seconds.to_string()));
         }
     }
+    Ok(delete_options)
+}
+
+async fn collect_delete_targets(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &DeleteArgs,
+) -> Result<Vec<DeleteTarget>, CmdError> {
     if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
-        let docs = collect_all_source_docs(
-            args.filename.as_deref(),
-            &args.extra_filenames,
-            args.filename_recursive,
-            args.kustomize.as_deref(),
-            args.load_restrictor.as_deref(),
-        )?;
-        for doc in docs {
-            let resource = resolve_doc_resource_async(ctx, &doc).await?;
-            let name = require_doc_name(&doc)?;
-            let namespace = namespace_for(
-                &resource,
-                args.namespace.as_deref(),
-                false,
-                ctx.default_namespace(),
-                doc_namespace(&doc),
-            );
-            delete_one(
-                ctx,
-                client,
-                &resource,
-                namespace.as_deref(),
-                &name,
-                &delete_options,
-                output_format.as_ref(),
-                args,
-                out,
-            )
-            .await?;
-        }
-        return Ok(());
+        return collect_manifest_targets(ctx, args).await;
     }
     if args.resources.is_empty() {
         return Err(err_cold(
@@ -214,6 +250,7 @@ pub async fn run_delete(
             "you must specify the type of resource to delete",
         ));
     }
+    let mut targets = Vec::new();
     let any_names = !args.names.is_empty();
     for raw in &args.resources {
         for part in raw.split(',') {
@@ -229,16 +266,14 @@ pub async fn run_delete(
             };
             match ctx.resolve_resource(resource_token).await {
                 Ok(resource) => {
-                    delete_resource(
+                    collect_resource_targets(
                         ctx,
                         client,
                         &resource,
                         inline_name,
                         any_names,
                         args,
-                        &delete_options,
-                        output_format.as_ref(),
-                        out,
+                        &mut targets,
                     )
                     .await?;
                 }
@@ -248,17 +283,14 @@ pub async fn run_delete(
                         return Err(resolve_err);
                     }
                     for resource in expanded {
-                        let resource = resource.clone();
-                        delete_resource(
+                        collect_resource_targets(
                             ctx,
                             client,
-                            &resource,
+                            &resource.clone(),
                             inline_name.clone(),
                             any_names,
                             args,
-                            &delete_options,
-                            output_format.as_ref(),
-                            out,
+                            &mut targets,
                         )
                         .await?;
                     }
@@ -266,20 +298,49 @@ pub async fn run_delete(
             }
         }
     }
-    Ok(())
+    Ok(targets)
+}
+
+async fn collect_manifest_targets(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+) -> Result<Vec<DeleteTarget>, CmdError> {
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        args.kustomize.as_deref(),
+        args.load_restrictor.as_deref(),
+    )?;
+    let mut targets = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let resource = resolve_doc_resource_async(ctx, &doc).await?;
+        let name = require_doc_name(&doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(&doc),
+        );
+        targets.push(DeleteTarget {
+            resource,
+            namespace,
+            name,
+        });
+    }
+    Ok(targets)
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn delete_resource(
+async fn collect_resource_targets(
     ctx: &CommandContext,
     client: &KubeClient,
     resource: &ApiResource,
     inline_name: Option<String>,
     any_names: bool,
     args: &DeleteArgs,
-    delete_options: &DeleteOptions,
-    output_format: Option<&OutputFormat>,
-    out: &mut impl std::io::Write,
+    targets: &mut Vec<DeleteTarget>,
 ) -> Result<(), CmdError> {
     let namespace = if resource.is_namespaced() {
         if args.all_namespaces {
@@ -291,33 +352,20 @@ async fn delete_resource(
         None
     };
     if let Some(name) = inline_name {
-        return delete_one(
-            ctx,
-            client,
-            resource,
-            namespace.as_deref(),
-            &name,
-            delete_options,
-            output_format,
-            args,
-            out,
-        )
-        .await;
+        targets.push(DeleteTarget {
+            resource: resource.clone(),
+            namespace,
+            name,
+        });
+        return Ok(());
     }
     if any_names {
         for name in &args.names {
-            delete_one(
-                ctx,
-                client,
-                resource,
-                namespace.as_deref(),
-                name,
-                delete_options,
-                output_format,
-                args,
-                out,
-            )
-            .await?;
+            targets.push(DeleteTarget {
+                resource: resource.clone(),
+                namespace: namespace.clone(),
+                name: name.clone(),
+            });
         }
         return Ok(());
     }
@@ -343,20 +391,84 @@ async fn delete_resource(
         } else {
             None
         };
-        delete_one(
+        targets.push(DeleteTarget {
+            resource: resource.clone(),
+            namespace: item_ns.map(str::to_owned),
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn confirm_delete(
+    targets: &[DeleteTarget],
+    out: &mut impl std::io::Write,
+    input: &mut impl BufRead,
+) -> Result<bool, CmdError> {
+    let mut prompt = format!(
+        "You are about to delete the following {} resource(s):\n",
+        targets.len()
+    );
+    for target in targets {
+        let prefix = qualified_singular_name(&target.resource);
+        prompt.push_str(&prefix);
+        prompt.push('/');
+        prompt.push_str(&target.name);
+        prompt.push('\n');
+    }
+    prompt.push_str("Do you want to continue? (y/N): ");
+    out.write_all(prompt.as_bytes())
+        .map_err(|error| err_cold(CmdErrorKind::Io, format!("failed to write output: {error}")))?;
+    out.flush()
+        .map_err(|error| err_cold(CmdErrorKind::Io, format!("failed to flush output: {error}")))?;
+    let mut line = String::new();
+    let read = input.read_line(&mut line).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Io,
+            format!("failed to read confirmation: {error}"),
+        )
+    })?;
+    if read == 0 {
+        return Ok(false);
+    }
+    let answer = line.split_whitespace().next().unwrap_or("");
+    Ok(answer.eq_ignore_ascii_case("y"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_delete_targets(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    targets: &[DeleteTarget],
+    delete_options: &DeleteOptions,
+    output_format: Option<&OutputFormat>,
+    args: &DeleteArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let mut errors = Vec::new();
+    let mut warned_cluster_scope = false;
+    for target in targets {
+        let result = delete_one(
             ctx,
             client,
-            resource,
-            item_ns,
-            name,
+            &target.resource,
+            target.namespace.as_deref(),
+            &target.name,
             delete_options,
             output_format,
             args,
             out,
+            &mut warned_cluster_scope,
         )
-        .await?;
+        .await;
+        if let Err(error) = result {
+            errors.push(error);
+        }
     }
-    Ok(())
+    match CmdError::aggregate(errors) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::print_stderr)]
@@ -370,8 +482,10 @@ async fn delete_one(
     output_format: Option<&OutputFormat>,
     args: &DeleteArgs,
     out: &mut impl std::io::Write,
+    warned_cluster_scope: &mut bool,
 ) -> Result<(), CmdError> {
-    if !resource.is_namespaced() && args.namespace.is_some() {
+    if !resource.is_namespaced() && args.namespace.is_some() && !*warned_cluster_scope {
+        *warned_cluster_scope = true;
         eprintln!(
             "Warning: deleting cluster-scoped resources, not scoped to the provided namespace"
         );

@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_NONE_MATCH, TE, TRANSFER_ENCODING,
-    UPGRADE,
+    ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, IF_NONE_MATCH, LOCATION, TE,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -206,8 +206,16 @@ async fn handle_request(
     config: &ProxyConfig,
 ) -> Response<Full<Bytes>> {
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let raw_path = request_path(request.uri());
+    let query = request.uri().query().map(str::to_owned);
+    let path = collapse_duplicate_slashes(&raw_path);
+    if path != raw_path {
+        return redirect_to_path(&path, query.as_deref());
+    }
     if let Some(root) = config.www_root.as_deref() {
+        if prefix_base(&config.www_prefix) == Some(path.as_str()) {
+            return redirect_to_path(&config.www_prefix, query.as_deref());
+        }
         if let Some(relative) = static_relative(&path, &config.www_prefix) {
             return serve_static(root, relative, &method);
         }
@@ -218,10 +226,13 @@ async fn handle_request(
             "path is not allowed by proxy filter",
         );
     }
+    if prefix_base(&config.api_prefix) == Some(path.as_str()) {
+        return redirect_to_path(&config.api_prefix, query.as_deref());
+    }
     let Some(mut path_and_query) = strip_api_prefix(&path, &config.api_prefix) else {
         return plain_error(StatusCode::NOT_FOUND, "not found");
     };
-    if let Some(query) = request.uri().query() {
+    if let Some(query) = query.as_deref() {
         path_and_query.push('?');
         path_and_query.push_str(query);
     }
@@ -284,6 +295,63 @@ async fn handle_request(
         Ok(response) => response,
         Err(_error) => plain_error(StatusCode::INTERNAL_SERVER_ERROR, "invalid response"),
     }
+}
+
+fn request_path(uri: &http::Uri) -> String {
+    if uri.scheme().is_none() {
+        if let Some(authority) = uri.authority() {
+            return format!("//{authority}{}", uri.path());
+        }
+    }
+    uri.path().to_owned()
+}
+
+fn collapse_duplicate_slashes(path: &str) -> String {
+    let mut cleaned = String::with_capacity(path.len());
+    let mut previous_was_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if previous_was_slash {
+                continue;
+            }
+            previous_was_slash = true;
+        } else {
+            previous_was_slash = false;
+        }
+        cleaned.push(ch);
+    }
+    cleaned
+}
+
+fn prefix_base(prefix: &str) -> Option<&str> {
+    if prefix == "/" {
+        return None;
+    }
+    let base = prefix.strip_suffix('/')?;
+    if base.is_empty() { None } else { Some(base) }
+}
+
+fn redirect_to_path(path: &str, query: Option<&str>) -> Response<Full<Bytes>> {
+    let query_len = query.map_or(0, str::len);
+    let mut location =
+        String::with_capacity(path.len().saturating_add(query_len).saturating_add(1));
+    location.push_str(path);
+    if let Some(query) = query {
+        if !query.is_empty() {
+            location.push('?');
+            location.push_str(query);
+        }
+    }
+    let Ok(location_value) = http::HeaderValue::from_str(&location) else {
+        return plain_error(StatusCode::BAD_REQUEST, "invalid redirect location");
+    };
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    response.headers_mut().insert(LOCATION, location_value);
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, http::HeaderValue::from_static("0"));
+    response
 }
 
 fn strip_api_prefix(path: &str, prefix: &str) -> Option<String> {

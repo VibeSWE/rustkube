@@ -91,6 +91,7 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             modified.root(),
             current_obj,
             SmpFieldStrategy::Replace,
+            false,
             builder,
         )? {
             Ok(changed)
@@ -105,6 +106,7 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
         mod_id: NodeId,
         current_id: Option<NodeId>,
         strategy: SmpFieldStrategy,
+        retain_keys: bool,
         builder: &mut DocBuilder<'_>,
     ) -> Result<Option<NodeId>, PatchError> {
         let original = self.original;
@@ -112,7 +114,11 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
         let current = self.current;
         let mod_node = require_node(modified, mod_id)?;
         let Some(orig_id) = orig_id else {
-            let copied = builder.copy_subtree(modified, mod_id);
+            let copied = if retain_keys {
+                copy_with_retain_keys(modified, mod_id, builder)?
+            } else {
+                builder.copy_subtree(modified, mod_id)
+            };
             return Ok(Some(copied));
         };
         if nodes_equal(original, orig_id, modified, mod_id) {
@@ -123,11 +129,28 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             (DynNode::Object { .. }, DynNode::Object { .. }) => {
                 let current_obj = current_id.filter(|id| current.object(*id).is_some());
                 let Some(current_obj) = current_obj else {
-                    let copied = builder.copy_subtree(modified, mod_id);
+                    let copied = if retain_keys {
+                        copy_with_retain_keys(modified, mod_id, builder)?
+                    } else {
+                        builder.copy_subtree(modified, mod_id)
+                    };
                     return Ok(Some(copied));
                 };
-                let entries =
+                let mut entries =
                     self.diff_object_entries(orig_id, mod_id, Some(current_obj), builder)?;
+                let extra_current =
+                    retain_keys && has_extra_current_keys(current, current_obj, modified, mod_id);
+                if entries.is_empty() && !extra_current {
+                    return Ok(None);
+                }
+                if retain_keys {
+                    let keys = retain_keys_list(modified, mod_id);
+                    if !keys.is_empty() {
+                        entries.retain(|(key, _)| *key != RETAIN_KEYS_DIRECTIVE);
+                        let list = push_string_array(builder, &keys);
+                        entries.push((RETAIN_KEYS_DIRECTIVE, list));
+                    }
+                }
                 if entries.is_empty() {
                     return Ok(None);
                 }
@@ -137,12 +160,27 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
                 if let SmpFieldStrategy::MergeByKey(key) = strategy {
                     let current_is_array = current_id.is_some_and(|id| current.array(id).is_some());
                     if !current_is_array {
-                        let copied = builder.copy_subtree(modified, mod_id);
+                        let copied = if retain_keys {
+                            copy_with_retain_keys(modified, mod_id, builder)?
+                        } else {
+                            builder.copy_subtree(modified, mod_id)
+                        };
                         return Ok(Some(copied));
                     }
-                    return self.diff_list_by_key(orig_id, mod_id, current_id, key, builder);
+                    return self.diff_list_by_key(
+                        orig_id,
+                        mod_id,
+                        current_id,
+                        key,
+                        retain_keys,
+                        builder,
+                    );
                 }
-                let copied = builder.copy_subtree(modified, mod_id);
+                let copied = if retain_keys {
+                    copy_with_retain_keys(modified, mod_id, builder)?
+                } else {
+                    builder.copy_subtree(modified, mod_id)
+                };
                 Ok(Some(copied))
             }
             _ => {
@@ -181,17 +219,49 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             let orig_val = original.get_field(orig_obj_id, key);
             let current_val =
                 current_obj_id.and_then(|current_obj| current.get_field(current_obj, key));
+            let retain_candidate = self.lookup.field_retain_keys(key, self.path.as_slice());
             let Some(orig_val_id) = orig_val else {
-                let copied = builder.copy_subtree(modified, entry.val);
+                let copied = if retain_candidate {
+                    let strategy = self.lookup.field_strategy(key, self.path.as_slice());
+                    if matches!(strategy, SmpFieldStrategy::Replace) {
+                        builder.copy_subtree(modified, entry.val)
+                    } else {
+                        copy_with_retain_keys(modified, entry.val, builder)?
+                    }
+                } else {
+                    builder.copy_subtree(modified, entry.val)
+                };
                 pairs.push((key, copied));
                 continue;
             };
             if nodes_equal(original, orig_val_id, modified, entry.val) {
+                if retain_candidate {
+                    let strategy = self.lookup.field_strategy(key, self.path.as_slice());
+                    if !matches!(strategy, SmpFieldStrategy::Replace) {
+                        if let Some(clear) = self.equality_clear_patch(
+                            modified,
+                            entry.val,
+                            current_val,
+                            strategy,
+                            builder,
+                        )? {
+                            pairs.push((key, clear));
+                        }
+                    }
+                }
                 continue;
             }
             let strategy = self.lookup.field_strategy(key, self.path.as_slice());
+            let retain_keys = retain_candidate && !matches!(strategy, SmpFieldStrategy::Replace);
             self.path.push(key);
-            let diff = self.diff_node(Some(orig_val_id), entry.val, current_val, strategy, builder);
+            let diff = self.diff_node(
+                Some(orig_val_id),
+                entry.val,
+                current_val,
+                strategy,
+                retain_keys,
+                builder,
+            );
             self.path.pop();
             if let Some(child_id) = diff? {
                 pairs.push((key, child_id));
@@ -228,6 +298,7 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
         mod_id: NodeId,
         current_id: Option<NodeId>,
         merge_key: &'a str,
+        retain_keys: bool,
         builder: &mut DocBuilder<'_>,
     ) -> Result<Option<NodeId>, PatchError> {
         let original = self.original;
@@ -270,6 +341,22 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
                 continue;
             };
             if nodes_equal(original, orig_item, modified, mod_item) {
+                if retain_keys {
+                    let current_item = current_items.and_then(|items| {
+                        find_list_item_by_key(current, items, merge_key, original, orig_key)
+                    });
+                    if let Some(current_item) = current_item {
+                        if let Some(clear) = self.retain_only_list_item_patch(
+                            modified,
+                            mod_item,
+                            current_item,
+                            merge_key,
+                            builder,
+                        )? {
+                            out.push(clear);
+                        }
+                    }
+                }
                 continue;
             }
             self.emit_list_modification(
@@ -279,6 +366,7 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
                 mod_item,
                 merge_key,
                 current_items,
+                retain_keys,
                 &mut out,
                 builder,
             )?;
@@ -287,7 +375,11 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             if mod_matched.get(index).copied().unwrap_or(false) {
                 continue;
             }
-            let copied = builder.copy_subtree(modified, mod_item);
+            let copied = if retain_keys {
+                copy_with_retain_keys(modified, mod_item, builder)?
+            } else {
+                builder.copy_subtree(modified, mod_item)
+            };
             out.push(copied);
         }
         if out.is_empty() {
@@ -328,6 +420,7 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
         mod_item: NodeId,
         merge_key: &'a str,
         current_items: Option<&[NodeId]>,
+        retain_keys: bool,
         out: &mut Vec<NodeId>,
         builder: &mut DocBuilder<'_>,
     ) -> Result<(), PatchError> {
@@ -342,13 +435,19 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             original.object(orig_item).is_some() && modified.object(mod_item).is_some();
         if both_objects {
             let Some(current_item) = current_item else {
-                let copied = builder.copy_subtree(modified, mod_item);
+                let copied = if retain_keys {
+                    copy_with_retain_keys(modified, mod_item, builder)?
+                } else {
+                    builder.copy_subtree(modified, mod_item)
+                };
                 out.push(copied);
                 return Ok(());
             };
             let entries =
                 self.diff_object_entries(orig_item, mod_item, Some(current_item), builder)?;
-            if entries.is_empty() {
+            let extra_current =
+                retain_keys && has_extra_current_keys(current, current_item, modified, mod_item);
+            if entries.is_empty() && !extra_current {
                 return Ok(());
             }
             let Some(mod_key) = modified.get_field(mod_item, merge_key) else {
@@ -356,11 +455,18 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             };
             let key_node = builder.copy_subtree(modified, mod_key);
             let mut item_pairs: Vec<(&str, NodeId)> =
-                Vec::with_capacity(entries.len().saturating_add(1));
+                Vec::with_capacity(entries.len().saturating_add(2));
             item_pairs.push((merge_key, key_node));
             for (key, value) in entries {
-                if key != merge_key {
+                if key != merge_key && key != RETAIN_KEYS_DIRECTIVE {
                     item_pairs.push((key, value));
+                }
+            }
+            if retain_keys {
+                let keys = retain_keys_list(modified, mod_item);
+                if !keys.is_empty() {
+                    let list = push_string_array(builder, &keys);
+                    item_pairs.push((RETAIN_KEYS_DIRECTIVE, list));
                 }
             }
             let item_patch = push_object(builder, &item_pairs)?;
@@ -370,6 +476,128 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
         let copied = builder.copy_subtree(modified, mod_item);
         out.push(copied);
         Ok(())
+    }
+
+    fn equality_clear_patch(
+        &self,
+        modified: &'a DynDoc,
+        mod_id: NodeId,
+        current_id: Option<NodeId>,
+        strategy: SmpFieldStrategy,
+        builder: &mut DocBuilder<'_>,
+    ) -> Result<Option<NodeId>, PatchError> {
+        let current = self.current;
+        match require_node(modified, mod_id)? {
+            DynNode::Object { .. } => {
+                let Some(current_id) = current_id else {
+                    return Ok(None);
+                };
+                if current.object(current_id).is_none() {
+                    return Ok(None);
+                }
+                if !has_extra_current_keys(current, current_id, modified, mod_id) {
+                    return Ok(None);
+                }
+                retain_only_object_patch(modified, mod_id, builder)
+            }
+            DynNode::Array { .. } => match strategy {
+                SmpFieldStrategy::MergeByKey(key) => {
+                    self.retain_only_list_patch(modified, mod_id, current_id, key, builder)
+                }
+                SmpFieldStrategy::Replace | SmpFieldStrategy::Merge => Ok(None),
+            },
+            DynNode::Null
+            | DynNode::Bool(_)
+            | DynNode::Int(_)
+            | DynNode::Float(_)
+            | DynNode::Str(_) => Ok(None),
+        }
+    }
+
+    fn retain_only_list_patch(
+        &self,
+        modified: &'a DynDoc,
+        modified_id: NodeId,
+        current_id: Option<NodeId>,
+        merge_key: &str,
+        builder: &mut DocBuilder<'_>,
+    ) -> Result<Option<NodeId>, PatchError> {
+        let current = self.current;
+        let Some(current_id) = current_id else {
+            return Ok(None);
+        };
+        let Some(current_items) = current.array(current_id) else {
+            return Ok(None);
+        };
+        let mod_items = modified.array(modified_id).unwrap_or(&[]);
+        let mut out = Vec::new();
+        for &mod_item in mod_items {
+            if modified.object(mod_item).is_none() {
+                continue;
+            }
+            let Some(mod_key) = modified.get_field(mod_item, merge_key) else {
+                continue;
+            };
+            let mut matched = None;
+            for &current_item in current_items {
+                if current.object(current_item).is_none() {
+                    continue;
+                }
+                let Some(current_key) = current.get_field(current_item, merge_key) else {
+                    continue;
+                };
+                if nodes_equal(current, current_key, modified, mod_key) {
+                    matched = Some(current_item);
+                    break;
+                }
+            }
+            let Some(current_item) = matched else {
+                continue;
+            };
+            if let Some(item_patch) = self.retain_only_list_item_patch(
+                modified,
+                mod_item,
+                current_item,
+                merge_key,
+                builder,
+            )? {
+                out.push(item_patch);
+            }
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(builder.push_array(&out)))
+    }
+
+    fn retain_only_list_item_patch(
+        &self,
+        modified: &'a DynDoc,
+        mod_item: NodeId,
+        current_item: NodeId,
+        merge_key: &str,
+        builder: &mut DocBuilder<'_>,
+    ) -> Result<Option<NodeId>, PatchError> {
+        let current = self.current;
+        if modified.object(mod_item).is_none() || current.object(current_item).is_none() {
+            return Ok(None);
+        }
+        if !has_extra_current_keys(current, current_item, modified, mod_item) {
+            return Ok(None);
+        }
+        let keys = retain_keys_list(modified, mod_item);
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let Some(mod_key) = modified.get_field(mod_item, merge_key) else {
+            return Ok(None);
+        };
+        let key_node = builder.copy_subtree(modified, mod_key);
+        let list = push_string_array(builder, &keys);
+        Ok(Some(push_object(
+            builder,
+            &[(merge_key, key_node), (RETAIN_KEYS_DIRECTIVE, list)],
+        )?))
     }
 }
 
@@ -389,4 +617,116 @@ fn find_list_item_by_key(
         }
     }
     None
+}
+
+const RETAIN_KEYS_DIRECTIVE: &str = "$retainKeys";
+
+/// Sorted non-null keys of `object_id`, used for `$retainKeys` directives.
+fn retain_keys_list(doc: &DynDoc, object_id: NodeId) -> Vec<&str> {
+    let entries = doc.object(object_id).unwrap_or(&[]);
+    let mut keys: Vec<&str> = entries
+        .iter()
+        .filter(|entry| !doc.is_null(entry.val))
+        .map(|entry| doc.entry_key(entry))
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+fn push_string_array(builder: &mut DocBuilder<'_>, values: &[&str]) -> NodeId {
+    let mut items = Vec::with_capacity(values.len());
+    for &value in values {
+        items.push(builder.push_str(value));
+    }
+    builder.push_array(&items)
+}
+
+/// Builds a patch object that keeps only the non-null keys listed in its
+/// synthesized `$retainKeys` directive.
+fn retain_only_object_patch(
+    modified: &DynDoc,
+    object_id: NodeId,
+    builder: &mut DocBuilder<'_>,
+) -> Result<Option<NodeId>, PatchError> {
+    let keys = retain_keys_list(modified, object_id);
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let list = push_string_array(builder, &keys);
+    Ok(Some(push_object(
+        builder,
+        &[(RETAIN_KEYS_DIRECTIVE, list)],
+    )?))
+}
+
+/// Copies a modified value, adding a sorted `$retainKeys` directive to the map
+/// itself (or to each map item of a merge list).
+fn copy_with_retain_keys(
+    doc: &DynDoc,
+    value_id: NodeId,
+    builder: &mut DocBuilder<'_>,
+) -> Result<NodeId, PatchError> {
+    match require_node(doc, value_id)? {
+        DynNode::Object { .. } => {
+            if doc.get_field(value_id, "$patch").is_some() {
+                return Ok(builder.copy_subtree(doc, value_id));
+            }
+            let entries = doc.object(value_id).unwrap_or(&[]);
+            let mut pairs: Vec<(&str, NodeId)> = Vec::with_capacity(entries.len() + 1);
+            for entry in entries {
+                let key = doc.entry_key(entry);
+                if key == RETAIN_KEYS_DIRECTIVE {
+                    continue;
+                }
+                let copied = builder.copy_subtree(doc, entry.val);
+                pairs.push((key, copied));
+            }
+            let keys = retain_keys_list(doc, value_id);
+            if !keys.is_empty() {
+                let list = push_string_array(builder, &keys);
+                pairs.push((RETAIN_KEYS_DIRECTIVE, list));
+            }
+            push_object(builder, &pairs)
+        }
+        DynNode::Array { .. } => {
+            let items = doc.array(value_id).unwrap_or(&[]);
+            let mut out = Vec::with_capacity(items.len());
+            for &item in items {
+                let copied =
+                    if doc.object(item).is_some() && doc.get_field(item, "$patch").is_none() {
+                        copy_with_retain_keys(doc, item, builder)?
+                    } else {
+                        builder.copy_subtree(doc, item)
+                    };
+                out.push(copied);
+            }
+            Ok(builder.push_array(&out))
+        }
+        DynNode::Null
+        | DynNode::Bool(_)
+        | DynNode::Int(_)
+        | DynNode::Float(_)
+        | DynNode::Str(_) => Ok(builder.copy_subtree(doc, value_id)),
+    }
+}
+
+/// Upstream `hasAdditionalNewField`: a live map has a non-null key absent from
+/// the modified map, which `$retainKeys` must clear.
+fn has_extra_current_keys(
+    current: &DynDoc,
+    current_obj: NodeId,
+    modified: &DynDoc,
+    modified_obj: NodeId,
+) -> bool {
+    let entries = current.object(current_obj).unwrap_or(&[]);
+    for entry in entries {
+        let key = current.entry_key(entry);
+        if key == RETAIN_KEYS_DIRECTIVE || current.is_null(entry.val) {
+            continue;
+        }
+        if modified.get_field(modified_obj, key).is_none() {
+            return true;
+        }
+    }
+    false
 }

@@ -205,7 +205,7 @@ fn builtin_smp_resolution_across_workloads_and_services() {
         &registry,
         deployment,
         "spec.template.spec.volumes",
-        PatchStrategy::Merge,
+        PatchStrategy::MergeRetainKeys,
         Some("name"),
     );
     assert_smp(
@@ -263,7 +263,7 @@ fn builtin_smp_resolution_across_workloads_and_services() {
         &registry,
         gvk("apps", "v1", "DaemonSet"),
         "spec.template.spec.volumes",
-        PatchStrategy::Merge,
+        PatchStrategy::MergeRetainKeys,
         Some("name"),
     );
     assert_smp(
@@ -302,6 +302,33 @@ fn builtin_smp_resolution_across_workloads_and_services() {
         registry.smp(gvk("", "v1", "Service"), "spec.selector"),
         None
     );
+}
+
+#[test]
+fn builtin_retain_keys_schema_paths_cover_volume_and_env_sources() {
+    let registry = SchemaRegistry::builtin();
+    let deployment = gvk("apps", "v1", "Deployment");
+    assert_smp(
+        &registry,
+        deployment,
+        "spec.strategy",
+        PatchStrategy::MergeRetainKeys,
+        None,
+    );
+    for path in [
+        "spec.template.spec.volumes.hostPath",
+        "spec.template.spec.volumes.emptyDir",
+        "spec.template.spec.volumes.configMap",
+        "spec.template.spec.containers.env.valueFrom",
+        "spec.template.spec.containers.env.valueFrom.configMapKeyRef",
+        "spec.template.spec.containers.env.valueFrom.secretKeyRef",
+    ] {
+        assert!(
+            registry.field(deployment, path).is_some(),
+            "missing built-in schema path `{path}`"
+        );
+    }
+    assert_eq!(PatchStrategy::MergeRetainKeys.as_str(), "merge,retainKeys");
 }
 
 #[test]
@@ -467,6 +494,76 @@ fn live_openapi_v3_ingestion_extracts_crd_schema_and_smp() {
         registry
             .field(gvk("example.com", "v1", "WidgetSet"), "spec")
             .is_some()
+    );
+}
+
+#[test]
+fn live_openapi_v3_ingestion_recognizes_retain_keys_wire_strategy() {
+    let mut registry = SchemaRegistry::new();
+    let loaded = registry.load_openapi_v3_json(
+        br##"{
+      "openapi": "3.0.0",
+      "components": {
+        "schemas": {
+          "apps.v1.Deployment": {
+            "type": "object",
+            "x-kubernetes-group-version-kind": [
+              {"group": "apps", "version": "v1", "kind": "Deployment"}
+            ],
+            "properties": {
+              "spec": {
+                "type": "object",
+                "properties": {
+                  "strategy": {
+                    "type": "object",
+                    "x-kubernetes-patch-strategy": "retainKeys",
+                    "properties": {
+                      "type": {"type": "string"},
+                      "rollingUpdate": {"type": "object"}
+                    }
+                  },
+                  "template": {
+                    "type": "object",
+                    "properties": {
+                      "spec": {
+                        "type": "object",
+                        "properties": {
+                          "volumes": {
+                            "type": "array",
+                            "x-kubernetes-patch-strategy": "merge,retainKeys",
+                            "x-kubernetes-patch-merge-key": "name",
+                            "items": {
+                              "type": "object",
+                              "properties": {"name": {"type": "string"}}
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }"##,
+    );
+    assert_eq!(loaded.ok(), Some(1));
+    let deployment = gvk("apps", "v1", "Deployment");
+    assert_smp(
+        &registry,
+        deployment,
+        "spec.strategy",
+        PatchStrategy::MergeRetainKeys,
+        None,
+    );
+    assert_smp(
+        &registry,
+        deployment,
+        "spec.template.spec.volumes",
+        PatchStrategy::MergeRetainKeys,
+        Some("name"),
     );
 }
 

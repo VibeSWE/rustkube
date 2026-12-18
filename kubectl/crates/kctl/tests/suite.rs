@@ -2032,3 +2032,137 @@ fn kubectl_path_env_is_injected_from_invoked_symlink() {
         "{direct_out}"
     );
 }
+
+#[test]
+fn unknown_command_and_help_localization_match_upstream() {
+    let temp = TempDir::new("results-help");
+    let list = run_cli(&["list"], temp.path(), Some(""));
+    assert_eq!(list.status.code(), Some(1));
+    assert!(list.stdout.is_empty(), "{}", stdout_of(&list));
+    assert_eq!(
+        stderr_of(&list),
+        "error: unknown command \"list\" for \"kubectl\"\n\nDid you mean this?\n\tget\n"
+    );
+
+    let run_lang = |args: &[&str], lang: &str| -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kctl"));
+        command
+            .args(args)
+            .env("HOME", temp.path())
+            .env_remove("KUBECONFIG")
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES")
+            .env("LANG", lang)
+            .env("PATH", "");
+        command.output().expect("run kctl")
+    };
+    let help_en = run_lang(&["help"], "C");
+    assert!(help_en.status.success(), "{}", stderr_of(&help_en));
+    assert!(stdout_of(&help_en).contains("Modify kubeconfig files"));
+
+    for (lang, expected) in [
+        ("de_DE.UTF8", "Verändere kubeconfig Dateien"),
+        ("en_US.UTF8", "Modify kubeconfig files"),
+        ("fr_FR.UTF8", "Modifier des fichiers kubeconfig"),
+        ("it_IT.UTF8", "Modifica i file kubeconfig"),
+        ("ja_JP.UTF8", "kubeconfigを変更する"),
+        ("ko_KR.UTF8", "kubeconfig 파일을 수정합니다"),
+        ("pt_BR.UTF8", "Edita o arquivo kubeconfig"),
+        ("zh_CN.UTF8", "修改 kubeconfig 文件"),
+        ("zh_TW.UTF8", "修改 kubeconfig 檔案"),
+    ] {
+        let output = run_lang(&["help"], lang);
+        assert!(output.status.success(), "{lang}: {}", stderr_of(&output));
+        assert!(stdout_of(&output).contains(expected), "{lang}");
+    }
+
+    for (lang, expected) in [
+        ("C", "Mark node as schedulable."),
+        ("de_DE.UTF-8", "Markiere Knoten als schedulable."),
+        ("fr_FR.UTF-8", "Mark node as schedulable."),
+        ("it_IT.UTF-8", "Contrassegna il nodo come programmabile."),
+        (
+            "ja_JP.UTF-8",
+            "Nodeをスケジュール可能な状態としてマークする。",
+        ),
+        ("ko_KR.UTF-8", "Mark node as schedulable."),
+        (
+            "pt_BR.UTF-8",
+            "Remove a restrição de execução de workloads no node.",
+        ),
+        ("zh_CN.UTF-8", "标记节点为可调度。"),
+        ("zh_TW.UTF-8", "Mark node as schedulable."),
+    ] {
+        let output = run_lang(&["uncordon", "--help"], lang);
+        assert!(output.status.success(), "{lang}: {}", stderr_of(&output));
+        assert!(stdout_of(&output).contains(expected), "{lang}");
+    }
+}
+
+#[test]
+fn subcommand_help_emits_upstream_footer_lines() {
+    let temp = TempDir::new("help-footer");
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["--help"],
+            "Use \"kubectl <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["help"],
+            "Use \"kubectl <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["apply", "--help"],
+            "Use \"kubectl apply <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["auth", "--help"],
+            "Use \"kubectl auth <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["certificate", "--help"],
+            "Use \"kubectl certificate <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["cluster-info", "--help"],
+            "Use \"kubectl cluster-info <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["config", "--help"],
+            "Use \"kubectl config <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["create", "--help"],
+            "Use \"kubectl create <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["create", "secret", "--help"],
+            "Use \"kubectl create secret <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["create", "service", "--help"],
+            "Use \"kubectl create service <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["plugin", "--help"],
+            "Use \"kubectl plugin <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["rollout", "--help"],
+            "Use \"kubectl rollout <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["set", "--help"],
+            "Use \"kubectl set <command> --help\" for more information about a given command.",
+        ),
+        (
+            &["top", "--help"],
+            "Use \"kubectl top <command> --help\" for more information about a given command.",
+        ),
+    ];
+    for &(args, expected) in cases {
+        let output = run_cli(args, temp.path(), Some(""));
+        assert!(output.status.success(), "{args:?}: {}", stderr_of(&output));
+        assert!(stdout_of(&output).contains(expected), "{args:?}");
+    }
+}

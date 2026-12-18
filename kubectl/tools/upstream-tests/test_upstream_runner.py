@@ -184,7 +184,6 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
                 cluster.reset_default_namespace(
                     kubeconfig, failed=True, kctl_path=str(kctl)
                 )
-            self.assertEqual(run.call_count, 3)
             commands = [call.args[0] for call in run.call_args_list]
             # Prefer the upstream Go kubectl when present in --k8s-bin-dir.
             self.assertTrue(all(cmd[0] == str(go_kubectl) for cmd in commands))
@@ -201,16 +200,93 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
             self.assertIn("--all", commands[1])
             self.assertIn("--ignore-not-found=true", commands[1])
             self.assertIn("--wait=false", commands[1])
-            self.assertEqual(commands[2][1:4], [
+            self.assertEqual(commands[2][1:3], ["delete", (
+                "roles,rolebindings,ingresses,horizontalpodautoscalers,"
+                "poddisruptionbudgets,resourcequotas,limitranges"
+            )])
+            self.assertIn("--namespace=default", commands[2])
+            self.assertIn("--all", commands[2])
+            self.assertEqual(commands[3][1:4], [
+                "delete", "serviceaccounts", "--namespace=default"
+            ])
+            self.assertIn("metadata.name!=default", commands[3])
+            self.assertEqual(commands[4][1:4], [
                 "delete", "services", "--namespace=default"
             ])
-            self.assertIn("metadata.name!=kubernetes", commands[2])
-            self.assertIn("--ignore-not-found=true", commands[2])
-            self.assertIn("--wait=false", commands[2])
+            self.assertIn("metadata.name!=kubernetes", commands[4])
+            self.assertEqual(commands[5][1:4], [
+                "get", "namespaces", "-o"
+            ])
+            # The final cleanup deletes CRDs even when there are no namespaces.
+            self.assertEqual(commands[6][1:3], [
+                "delete", "customresourcedefinitions"
+            ])
+            self.assertIn("--all", commands[6])
+            self.assertIn("--ignore-not-found=true", commands[6])
+            self.assertIn("--wait=true", commands[6])
+            self.assertIn("--timeout=15s", commands[6])
             for call in run.call_args_list:
                 kwargs = call.kwargs
                 self.assertEqual(kwargs["env"]["KUBECONFIG"], str(kubeconfig))
-                self.assertLessEqual(kwargs["timeout"], 10.0)
+                self.assertLessEqual(kwargs["timeout"], 20.0)
+
+    def test_reset_default_namespace_deletes_leftover_namespaces(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            k8s_bin_dir = tmp / "k8s-bin"
+            k8s_bin_dir.mkdir()
+            go_kubectl = k8s_bin_dir / "kubectl"
+            write_executable(go_kubectl, "#!/usr/bin/env bash\nexit 0\n")
+            cluster = runner.UpstreamCluster(tmp / "work", k8s_bin_dir)
+            kubeconfig = tmp / "suite.kubeconfig"
+            kctl = tmp / "kctl"
+            responses = [
+                subprocess.CompletedProcess(["kubectl"], 0),
+                subprocess.CompletedProcess(["kubectl"], 0),
+                subprocess.CompletedProcess(["kubectl"], 0),
+                subprocess.CompletedProcess(["kubectl"], 0),
+                subprocess.CompletedProcess(["kubectl"], 0),
+                subprocess.CompletedProcess(
+                    ["kubectl"],
+                    0,
+                    stdout=(
+                        "namespace/default\n"
+                        "namespace/kube-system\n"
+                        "namespace/kube-public\n"
+                        "namespace/kube-node-lease\n"
+                        "namespace/nsb\n"
+                        "namespace/test-events\n"
+                    ),
+                ),
+                subprocess.CompletedProcess(["kubectl"], 0),
+                subprocess.CompletedProcess(["kubectl"], 0),
+            ]
+            with mock.patch.object(
+                runner.subprocess, "run", side_effect=responses
+            ) as run:
+                cluster.reset_default_namespace(
+                    kubeconfig, failed=True, kctl_path=str(kctl), timeout=4.0
+                )
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(len(commands), 8)
+            ns_delete = commands[6]
+            self.assertEqual(ns_delete[1:4], ["delete", "namespaces", "nsb"])
+            self.assertIn("test-events", ns_delete)
+            self.assertNotIn("default", ns_delete)
+            self.assertNotIn("kube-system", ns_delete)
+            self.assertIn("--ignore-not-found=true", ns_delete)
+            self.assertIn("--wait=true", ns_delete)
+            self.assertIn("--timeout=15s", ns_delete)
+            self.assertEqual(commands[7][1:3], [
+                "delete", "customresourcedefinitions"
+            ])
+            # The namespace lookup must capture stdout with text mode.
+            get_kwargs = run.call_args_list[5].kwargs
+            self.assertEqual(get_kwargs["stdout"], subprocess.PIPE)
+            self.assertTrue(get_kwargs["text"])
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs["env"]["KUBECONFIG"], str(kubeconfig))
+                self.assertEqual(call.kwargs["timeout"], 4.0)
 
     def test_reset_default_namespace_swallows_errors(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -226,6 +302,145 @@ class ControllerManagerAndNamespaceResetTest(unittest.TestCase):
                     failed=True,
                     kctl_path=str(tmp / "kctl"),
                 )
+
+
+class HarnessConfigTest(unittest.TestCase):
+    def test_ca_certificate_uses_upstream_expected_cn(self) -> None:
+        source = inspect.getsource(runner.generate_certs)
+        self.assertIn('"-subj", "/CN=127.0.0.1"', source)
+        self.assertNotIn("kctl-upstream-ca", source)
+
+    def test_generated_ca_certificate_subject_is_127_0_0_1(self) -> None:
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl not available")
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            certs = runner.generate_certs(Path(raw_tmp) / "certs")
+            proc = subprocess.run(
+                [
+                    "openssl", "x509", "-in", str(certs["ca_crt"]),
+                    "-noout", "-subject",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("CN=127.0.0.1", proc.stdout.replace(" ", ""))
+
+    def test_build_base_env_clears_locale_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            env = runner.build_base_env(
+                tmp / "k8s",
+                tmp / "workdir",
+                tmp / "kubeconfig",
+                6443,
+                base_env={
+                    "PATH": "/usr/bin",
+                    "LANG": "en_US.UTF-8",
+                    "LC_ALL": "C",
+                    "LC_MESSAGES": "C",
+                },
+            )
+            self.assertEqual(env["LANG"], "C")
+            self.assertNotIn("LC_ALL", env)
+            self.assertNotIn("LC_MESSAGES", env)
+
+    def test_exec_suite_locale_tls_and_namespace_prelude(self) -> None:
+        script = (HERE / "exec_suite.sh").read_text(encoding="utf-8")
+        self.assertIn("unset LC_ALL LC_MESSAGES", script)
+        self.assertNotIn("export LC_ALL=C", script)
+        self.assertIn("--insecure-skip-tls-verify", script)
+        self.assertIn("SUITE_NEW_NAMESPACE", script)
+        self.assertIn("create_and_use_new_namespace", script)
+
+    def test_suite_needs_new_namespace_prelude(self) -> None:
+        kustomization = {
+            "file_stem": "create",
+            "function": "run_kubectl_create_kustomization_directory_tests",
+        }
+        convert = {"file_stem": "convert", "function": "run_convert_tests"}
+        self.assertTrue(runner.suite_needs_new_namespace_prelude(kustomization))
+        self.assertFalse(runner.suite_needs_new_namespace_prelude(convert))
+
+
+class CompareGoCleanupTest(unittest.TestCase):
+    def test_cleanup_runs_between_kctl_and_compare_go_and_after_go(self) -> None:
+        class FakeCluster:
+            instances: list["FakeCluster"] = []
+
+            def __init__(
+                self, workdir, k8s_bin_dir, *, k8s_src=None, skip_cluster=False
+            ) -> None:
+                self.workdir = workdir
+                self.k8s_bin_dir = k8s_bin_dir
+                self.kubeconfig = workdir / "kubeconfig"
+                self.api_port = 6443
+                self.etcd_port = 2379
+                self.ctrlmgr_port = 10257
+                self.reset_calls: list[tuple[str, bool]] = []
+                FakeCluster.instances.append(self)
+
+            def start(self) -> None:
+                self.kubeconfig.write_text("apiVersion: v1\n", encoding="utf-8")
+
+            def bootstrap_node(self, kubectl_path: str) -> None:
+                pass
+
+            def reset_default_namespace(
+                self,
+                kubeconfig=None,
+                *,
+                failed: bool = False,
+                kctl_path: str | None = None,
+                timeout: float = 20.0,
+            ) -> None:
+                self.reset_calls.append((Path(kubeconfig).name, failed))
+
+            def stop(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            src = make_fake_k8s_src(
+                tmp / "k8s",
+                {"compare.sh": "run_compare_tests() {\n  :\n}\n"},
+            )
+            kctl = tmp / "fake-kctl"
+            write_executable(kctl, "#!/usr/bin/env bash\nexit 0\n")
+            go_kubectl = tmp / "go-kubectl"
+            write_executable(go_kubectl, "#!/usr/bin/env bash\nexit 0\n")
+            k8s_bin_dir = tmp / "k8s-bin"
+            k8s_bin_dir.mkdir()
+            results = [
+                runner.SuiteResult("fail", 1, 1.0, "kctl failed"),
+                runner.SuiteResult("timeout", 124, 2.0, "go timed out"),
+            ]
+            FakeCluster.instances = []
+            with mock.patch.object(runner, "UpstreamCluster", FakeCluster), \
+                 mock.patch.object(
+                     runner, "run_suite_process", side_effect=results
+                 ), mock.patch.object(runner, "_link_kubectl"):
+                code = runner.main(
+                    [
+                        "run",
+                        "--kctl", str(kctl),
+                        "--k8s-src", str(src),
+                        "--k8s-bin-dir", str(k8s_bin_dir),
+                        "--suite", "compare",
+                        "--compare-go", str(go_kubectl),
+                        "--allow-failures",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            cluster = FakeCluster.instances[0]
+            self.assertEqual(len(cluster.reset_calls), 2)
+            self.assertEqual(cluster.reset_calls[0][1], True)
+            self.assertTrue(cluster.reset_calls[0][0].endswith(".kubeconfig"))
+            self.assertNotIn("__go", cluster.reset_calls[0][0])
+            self.assertEqual(cluster.reset_calls[1][1], True)
+            self.assertIn("__go", cluster.reset_calls[1][0])
 
 
 class ReportAndExcerptTest(unittest.TestCase):
@@ -556,6 +771,7 @@ class EndToEndRunTest(unittest.TestCase):
                         "  echo \"THIS_PLATFORM_BIN=${THIS_PLATFORM_BIN}\"\n"
                         "  kubectl --help\n"
                         "  echo \"id_field=${id_field}\"\n"
+                        "  echo \"SUITE_NEW_NAMESPACE=${SUITE_NEW_NAMESPACE}\"\n"
                         "  return 9\n"
                         "}\n"
                     ),
@@ -594,6 +810,7 @@ class EndToEndRunTest(unittest.TestCase):
             self.assertRegex(excerpt, r"THIS_PLATFORM_BIN=.*/bin")
             self.assertIn("fake-kctl --help", excerpt)
             self.assertIn("id_field=.metadata.name", excerpt)
+            self.assertIn("SUITE_NEW_NAMESPACE=0", excerpt)
 
     def test_compare_go_reruns_failed_suite(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -684,6 +901,44 @@ class EndToEndRunTest(unittest.TestCase):
             self.assertIn("kctl-boom", entry["failure_excerpt"])
             self.assertLessEqual(len(go_excerpt), 1500)
             self.assertEqual(len(go_excerpt.splitlines()), 40)
+
+
+    def test_new_namespace_prelude_env_is_set_for_kustomization_suite(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            src = make_fake_k8s_src(
+                tmp / "k8s",
+                {
+                    "create.sh": (
+                        "run_kubectl_create_kustomization_directory_tests() {\n"
+                        "  echo \"SUITE_NEW_NAMESPACE=${SUITE_NEW_NAMESPACE}\"\n"
+                        "  return 9\n"
+                        "}\n"
+                        "run_kubectl_create_validate_tests() {\n"
+                        "  echo \"SUITE_NEW_NAMESPACE=${SUITE_NEW_NAMESPACE}\"\n"
+                        "  return 9\n"
+                        "}\n"
+                    ),
+                },
+            )
+            kctl = tmp / "fake-kctl"
+            write_executable(kctl, "#!/usr/bin/env bash\nexit 0\n")
+            k8s_bin_dir = tmp / "k8s-bin"
+            k8s_bin_dir.mkdir()
+            report_path = tmp / "prelude-report.json"
+            proc = run_cli(
+                "run",
+                "--kctl", str(kctl),
+                "--k8s-src", str(src),
+                "--k8s-bin-dir", str(k8s_bin_dir),
+                "--suite", "create:run_kubectl_create_kustomization_directory_tests",
+                "--report", str(report_path),
+                "--skip-cluster",
+                "--allow-failures",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            entry = json.loads(report_path.read_text(encoding="utf-8"))["tests"][0]
+            self.assertIn("SUITE_NEW_NAMESPACE=1", entry["failure_excerpt"])
 
 
 if __name__ == "__main__":

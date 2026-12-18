@@ -1,8 +1,9 @@
 //! `top` and `events` observability commands.
 
-use kctl_client::{Gvr, ListOptions, WatchEventType, WatchOptions};
+use kctl_client::{ClientErrorKind, Gvr, ListOptions, WatchEventType, WatchOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
+use kctl_cmd_core::output::{OutputFormat, OutputOptions, render_output_list};
 use kctl_dyndoc::{DynDoc, ScratchBuf};
 use kctl_query::sort_list_indices;
 use kctl_table::{format_quantity, parse_quantity};
@@ -10,7 +11,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     array_nodes, doc_name, doc_namespace, field_str, format_age, path_str, subtree_doc,
-    usage_error, write_line, write_table, write_table_with_options,
+    usage_error, write_line, write_table_with_options,
 };
 
 /// Target of the `top` command.
@@ -57,6 +58,10 @@ pub struct EventsArgs {
     pub all_namespaces: bool,
     /// Stream events after printing the initial list.
     pub watch: bool,
+    /// Suppress the default table header row (`--no-headers`).
+    pub no_headers: bool,
+    /// Optional output format (`json`, `yaml`, ...); defaults to the events table.
+    pub output: Option<String>,
 }
 
 fn parse_number(raw: &str) -> Option<f64> {
@@ -363,24 +368,42 @@ fn sort_docs(docs: &[DynDoc], expr: &str) -> Result<Vec<DynDoc>, CmdError> {
     Ok(sorted)
 }
 
-fn event_cells(doc: &DynDoc) -> Vec<String> {
+fn escape_event_cell(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let first_line = trimmed.split(['\x0c', '\n', '\r']).next().unwrap_or("");
+    if first_line.len() < trimmed.len() {
+        format!("{first_line}...")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn event_cells(doc: &DynDoc, all_namespaces: bool) -> Vec<String> {
     let timestamp = path_str(doc, &["lastTimestamp"])
         .or_else(|| path_str(doc, &["eventTime"]))
         .or_else(|| path_str(doc, &["metadata", "creationTimestamp"]))
         .unwrap_or("");
     let age = format_age(timestamp);
-    let event_type = path_str(doc, &["type"]).unwrap_or("Normal").to_owned();
-    let reason = path_str(doc, &["reason"]).unwrap_or("").to_owned();
+    let event_type = escape_event_cell(path_str(doc, &["type"]).unwrap_or("Normal"));
+    let reason = escape_event_cell(path_str(doc, &["reason"]).unwrap_or(""));
     let object = match (
         path_str(doc, &["involvedObject", "kind"]),
         path_str(doc, &["involvedObject", "name"]),
     ) {
-        (Some(kind), Some(name)) => format!("{kind}/{name}"),
-        (_, Some(name)) => name.to_owned(),
+        (Some(kind), Some(name)) => {
+            format!("{}/{}", escape_event_cell(kind), escape_event_cell(name))
+        }
+        (_, Some(name)) => escape_event_cell(name),
         _ => String::new(),
     };
-    let message = path_str(doc, &["message"]).unwrap_or("").to_owned();
-    vec![age, event_type, reason, object, message]
+    let message = escape_event_cell(path_str(doc, &["message"]).unwrap_or(""));
+    let mut cells = Vec::with_capacity(if all_namespaces { 6 } else { 5 });
+    if all_namespaces {
+        let namespace = path_str(doc, &["metadata", "namespace"]).unwrap_or("");
+        cells.push(escape_event_cell(namespace));
+    }
+    cells.extend([age, event_type, reason, object, message]);
+    cells
 }
 
 fn event_type_allowed(doc: &DynDoc, allowed_types: &[String]) -> bool {
@@ -393,12 +416,147 @@ fn event_type_allowed(doc: &DynDoc, allowed_types: &[String]) -> bool {
     allowed_types.contains(&event_type)
 }
 
-fn event_object_allowed(doc: &DynDoc, object_filter: Option<&(String, String)>) -> bool {
-    let Some((kind, name)) = object_filter else {
+struct EventObjectFilter {
+    kind: String,
+    name: String,
+    api_version: Option<String>,
+}
+
+fn event_object_allowed(doc: &DynDoc, object_filter: Option<&EventObjectFilter>) -> bool {
+    let Some(filter) = object_filter else {
         return true;
     };
-    path_str(doc, &["involvedObject", "kind"]) == Some(kind.as_str())
-        && path_str(doc, &["involvedObject", "name"]) == Some(name.as_str())
+    let kind_ok = path_str(doc, &["involvedObject", "kind"])
+        .is_some_and(|kind| kind.eq_ignore_ascii_case(&filter.kind));
+    let name_ok = path_str(doc, &["involvedObject", "name"]) == Some(filter.name.as_str());
+    let version_ok = match (
+        filter.api_version.as_deref(),
+        path_str(doc, &["involvedObject", "apiVersion"]),
+    ) {
+        (Some(expected), Some(actual)) => expected == actual,
+        _ => true,
+    };
+    kind_ok && name_ok && version_ok
+}
+
+fn is_version_like(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    matches!(chars.next(), Some('v')) && matches!(chars.next(), Some(byte) if byte.is_ascii_digit())
+}
+
+fn fallback_kind_identity(token: &str) -> (String, Option<String>) {
+    let mut segments = token.split('.');
+    let kind = segments.next().unwrap_or(token).to_owned();
+    let rest: Vec<&str> = segments.collect();
+    let (version, group) = match rest.as_slice() {
+        [] => (None, None),
+        [first, tail @ ..] if is_version_like(first) => {
+            let group = tail.join(".");
+            (
+                Some((*first).to_owned()),
+                if group.is_empty() { None } else { Some(group) },
+            )
+        }
+        _ => (None, Some(rest.join("."))),
+    };
+    let api_version = version.map(|version| match group {
+        Some(group) if !group.is_empty() => format!("{group}/{version}"),
+        _ => version,
+    });
+    (kind, api_version)
+}
+
+async fn resolve_event_filter(
+    ctx: &CommandContext,
+    raw: &str,
+) -> Result<(Option<String>, EventObjectFilter), CmdError> {
+    let mut segments = raw.split('/');
+    let Some(kind_token) = segments.next() else {
+        return Err(usage_error(
+            "--for must be in the form <kind-or-resource>/<name>",
+        ));
+    };
+    let Some(name) = segments.next() else {
+        return Err(usage_error(
+            "--for must be in the form <kind-or-resource>/<name>",
+        ));
+    };
+    if segments.next().is_some() {
+        return Err(usage_error(
+            "arguments in resource/name form may not have more than one slash",
+        ));
+    }
+    if kind_token.is_empty() || name.is_empty() {
+        return Err(usage_error(
+            "--for must be in the form <kind-or-resource>/<name>",
+        ));
+    }
+    let (kind, api_version) = match ctx.resolve_resource(kind_token).await {
+        Ok(resource) => {
+            let api_version = resource.api_version();
+            (resource.kind, Some(api_version))
+        }
+        Err(_) => fallback_kind_identity(kind_token),
+    };
+    let field_selector = Some(format!(
+        "involvedObject.kind={kind},involvedObject.name={name}"
+    ));
+    Ok((
+        field_selector,
+        EventObjectFilter {
+            kind,
+            name: name.to_owned(),
+            api_version,
+        },
+    ))
+}
+
+fn render_events_output(
+    docs: &[DynDoc],
+    args: &EventsArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if let Some(raw) = args
+        .output
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let format = OutputFormat::parse(raw)?;
+        if !matches!(&format, OutputFormat::Default | OutputFormat::Wide) {
+            let options = OutputOptions {
+                format,
+                no_headers: args.no_headers,
+                ..OutputOptions::default()
+            };
+            return render_output_list(
+                docs,
+                None,
+                "events",
+                args.all_namespaces,
+                true,
+                &options,
+                out,
+            );
+        }
+    }
+    let rows: Vec<Vec<String>> = docs
+        .iter()
+        .map(|doc| event_cells(doc, args.all_namespaces))
+        .collect();
+    let headers: &[&str] = if args.all_namespaces {
+        &[
+            "NAMESPACE",
+            "LAST SEEN",
+            "TYPE",
+            "REASON",
+            "OBJECT",
+            "MESSAGE",
+        ]
+    } else {
+        &["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"]
+    };
+    write_table_with_options(out, headers, &rows, 0, !args.no_headers)
 }
 
 /// Executes `events` with optional object, type, sort, and watch filters.
@@ -413,33 +571,18 @@ pub async fn run_events(
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
     let events_resource = ctx.resolve_resource("event").await?;
-    let mut field_selector: Option<String> = None;
-    let mut object_filter: Option<(String, String)> = None;
-    if let Some(filter) = args
+    let (field_selector, object_filter) = match args
         .for_object
         .as_deref()
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|value| !value.is_empty())
     {
-        let Some((kind_token, name)) = filter.split_once('/') else {
-            return Err(usage_error(
-                "--for must be in the form <kind-or-resource>/<name>",
-            ));
-        };
-        if name.is_empty() || kind_token.is_empty() {
-            return Err(usage_error(
-                "--for must be in the form <kind-or-resource>/<name>",
-            ));
+        Some(filter) => {
+            let (selector, parsed) = resolve_event_filter(ctx, filter).await?;
+            (selector, Some(parsed))
         }
-        let kind = ctx
-            .resolve_resource(kind_token)
-            .await
-            .map_or_else(|_| kind_token.to_owned(), |resource| resource.kind);
-        field_selector = Some(format!(
-            "involvedObject.kind={kind},involvedObject.name={name}"
-        ));
-        object_filter = Some((kind, name.to_owned()));
-    }
+        None => (None, None),
+    };
     let namespace = if args.all_namespaces {
         None
     } else {
@@ -486,13 +629,11 @@ pub async fn run_events(
         .sort_by
         .as_deref()
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|value| !value.is_empty())
     {
         docs = sort_docs(&docs, expr)?;
     }
-    let rows: Vec<Vec<String>> = docs.iter().map(event_cells).collect();
-    let headers = ["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"];
-    write_table(out, &headers, &rows, 0)?;
+    render_events_output(&docs, args, out)?;
     if !args.watch {
         return Ok(());
     }
@@ -505,10 +646,35 @@ pub async fn run_events(
         accept: Some(MIME_JSON.to_owned()),
         ..WatchOptions::default()
     };
-    let mut stream = client
+    let deadline = ctx
+        .request_timeout_secs()
+        .filter(|seconds| *seconds > 0)
+        .map(|seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(seconds));
+    let mut stream = match client
         .watch(&events_resource.gvr(), namespace.as_deref(), &watch_options)
-        .await?;
-    while let Some(event) = stream.next_event().await? {
+        .await
+    {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == ClientErrorKind::Timeout => return Ok(()),
+        Err(error) => return Err(CmdError::from(error)),
+    };
+    loop {
+        let next = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, stream.next_event()).await {
+                Ok(Ok(next)) => next,
+                Ok(Err(error)) if error.kind() == ClientErrorKind::Timeout => return Ok(()),
+                Ok(Err(error)) => return Err(CmdError::from(error)),
+                Err(_elapsed) => return Ok(()),
+            },
+            None => match stream.next_event().await {
+                Ok(next) => next,
+                Err(error) if error.kind() == ClientErrorKind::Timeout => return Ok(()),
+                Err(error) => return Err(CmdError::from(error)),
+            },
+        };
+        let Some(event) = next else {
+            break;
+        };
         if event.event_type == WatchEventType::Bookmark {
             continue;
         }
@@ -527,7 +693,7 @@ pub async fn run_events(
         {
             continue;
         }
-        let cells = event_cells(&doc);
+        let cells = event_cells(&doc, args.all_namespaces);
         write_line(out, &cells.join("  "))?;
         out.flush()
             .map_err(|error| usage_error(format!("failed to flush output: {error}")))?;

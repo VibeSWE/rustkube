@@ -59,6 +59,17 @@ EXCLUDED_SCRIPT_FILES = {"legacy-script.sh", "util.sh"}
 SUITE_CLASS = "upstream-cmd"
 EXIT_SKIPPED = 77
 TIMEOUT_EXIT_CODE = 124
+SYSTEM_NAMESPACES = frozenset(
+    {"default", "kube-system", "kube-public", "kube-node-lease"}
+)
+# Suites that omit create_and_use_new_namespace even though upstream
+# test/cmd/legacy-script.sh runs them after another suite switched the shared
+# kubeconfig context to a fresh random namespace. Give them the same fresh
+# namespace instead of the default namespace (which contains the built-in
+# "kubernetes" service).
+NEW_NAMESPACE_PRELUDE_SUITES = frozenset(
+    {"create:run_kubectl_create_kustomization_directory_tests"}
+)
 
 HERE = Path(__file__).resolve().parent
 EXEC_SUITE_SH = HERE / "exec_suite.sh"
@@ -343,7 +354,7 @@ def generate_certs(cert_dir: Path) -> dict[str, Path]:
         [
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
             "-days", "2", "-keyout", str(ca_key), "-out", str(ca_crt),
-            "-subj", "/CN=kctl-upstream-ca",
+            "-subj", "/CN=127.0.0.1",
         ]
     )
     _run_openssl(
@@ -717,13 +728,13 @@ class UpstreamCluster:
         *,
         failed: bool = False,
         kctl_path: str | None = None,
-        timeout: float = 10.0,
+        timeout: float = 20.0,
     ) -> None:
         """Best-effort reset of the suite kubeconfig's namespace to default.
 
-        On failed/timed-out suites, also delete namespaced leftovers in
-        ``default`` so subsequent suites that omit create_and_use_new_namespace
-        are not poisoned. All errors are swallowed.
+        On failed/timed-out suites, also delete leftover cluster state so
+        subsequent suites are not poisoned: namespaced objects in ``default``,
+        non-system namespaces, and CRDs. All errors are swallowed.
         """
         kubectl = self._cleanup_kubectl(kctl_path)
         if not kubectl:
@@ -732,19 +743,23 @@ class UpstreamCluster:
         env = dict(os.environ)
         env["KUBECONFIG"] = str(target_kubeconfig)
 
-        def _run(args: list[str]) -> None:
+        def _run(args: list[str], *, capture: bool = False) -> str:
             try:
-                subprocess.run(
+                proc = subprocess.run(
                     [kubectl, *args],
                     env=env,
-                    stdout=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
+                    text=capture,
                     timeout=timeout,
                     check=False,
                 )
             except Exception:
-                pass
+                return ""
+            if capture:
+                return proc.stdout or ""
+            return ""
 
         _run(["config", "set-context", "--current", "--namespace=default"])
         if not failed:
@@ -764,12 +779,63 @@ class UpstreamCluster:
         _run(
             [
                 "delete",
+                "roles,rolebindings,ingresses,horizontalpodautoscalers,"
+                "poddisruptionbudgets,resourcequotas,limitranges",
+                "--namespace=default",
+                "--all",
+                "--ignore-not-found=true",
+                "--wait=false",
+            ]
+        )
+        _run(
+            [
+                "delete",
+                "serviceaccounts",
+                "--namespace=default",
+                "--field-selector",
+                "metadata.name!=default",
+                "--ignore-not-found=true",
+                "--wait=false",
+            ]
+        )
+        _run(
+            [
+                "delete",
                 "services",
                 "--namespace=default",
                 "--field-selector",
                 "metadata.name!=kubernetes",
                 "--ignore-not-found=true",
                 "--wait=false",
+            ]
+        )
+        namespace_names = _run(["get", "namespaces", "-o", "name"], capture=True)
+        leftover_namespaces: list[str] = []
+        for line in namespace_names.splitlines():
+            name = line.strip()
+            if name.startswith("namespace/"):
+                name = name[len("namespace/"):]
+            if name and name not in SYSTEM_NAMESPACES:
+                leftover_namespaces.append(name)
+        if leftover_namespaces:
+            _run(
+                [
+                    "delete",
+                    "namespaces",
+                    *leftover_namespaces,
+                    "--ignore-not-found=true",
+                    "--wait=true",
+                    "--timeout=15s",
+                ]
+            )
+        _run(
+            [
+                "delete",
+                "customresourcedefinitions",
+                "--all",
+                "--ignore-not-found=true",
+                "--wait=true",
+                "--timeout=15s",
             ]
         )
 
@@ -845,10 +911,14 @@ def build_base_env(
             "PATH": f"{bin_dir}:{env.get('PATH', '')}",
             "SUPPORTED_RESOURCES": "*",
             "LANG": "C",
-            "LC_ALL": "C",
             "PROXY_HOST": "127.0.0.1",
         }
     )
+    # Match upstream test-cmd.sh: only LANG=C is set. Keeping LC_ALL or
+    # LC_MESSAGES would override the per-command LANG=... locales used by
+    # help/run_kubectl_help_tests.
+    env.pop("LC_ALL", None)
+    env.pop("LC_MESSAGES", None)
     if not env.get("ALLOW_SKEW"):
         env["ALLOW_SKEW"] = "1"
     return env
@@ -940,6 +1010,10 @@ def _copy_kubeconfig(source: Path, target: Path) -> None:
 
 def _safe_suite_name(entry: dict[str, str]) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{entry['file_stem']}__{entry['function']}")
+
+
+def suite_needs_new_namespace_prelude(entry: dict[str, str]) -> bool:
+    return f"{entry['file_stem']}:{entry['function']}" in NEW_NAMESPACE_PRELUDE_SUITES
 
 
 # ---------------------------------------------------------------------------
@@ -1048,6 +1122,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             suite_home.mkdir(parents=True, exist_ok=True)
             suite_kubeconfig = workdir / "kubeconfigs" / f"{safe_name}.kubeconfig"
             _copy_kubeconfig(cluster.kubeconfig, suite_kubeconfig)
+            new_namespace_prelude = "1" if suite_needs_new_namespace_prelude(entry) else "0"
             env = dict(base_env)
             env.update(
                 {
@@ -1055,10 +1130,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "KUBECONFIG": str(suite_kubeconfig),
                     "SUITE_FILE": entry["file"],
                     "SUITE_FUNCTION": entry["function"],
+                    "SUITE_NEW_NAMESPACE": new_namespace_prelude,
                 }
             )
             result = run_suite_process(env, timeout_secs, workdir)
-            suite_failed = result.status in ("fail", "timeout")
+            kctl_failed = result.status in ("fail", "timeout")
+            suite_failed = kctl_failed
             entry_report: dict[str, Any] = {
                 "id": entry["id"],
                 "status": result.status,
@@ -1070,7 +1147,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                     else ""
                 ),
             }
-            if compare_go and result.status in ("fail", "timeout"):
+            if not args.skip_cluster:
+                # Reset the suite kubeconfig's namespace to default; on failure
+                # also clean up cluster leftovers before any Go comparison run.
+                cluster.reset_default_namespace(
+                    suite_kubeconfig,
+                    failed=kctl_failed,
+                    kctl_path=kctl_abs,
+                )
+            if compare_go and kctl_failed:
                 go_home = workdir / "home" / f"{safe_name}__go"
                 go_home.mkdir(parents=True, exist_ok=True)
                 go_kubeconfig = (
@@ -1084,15 +1169,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "KUBECONFIG": str(go_kubeconfig),
                         "SUITE_FILE": entry["file"],
                         "SUITE_FUNCTION": entry["function"],
+                        "SUITE_NEW_NAMESPACE": new_namespace_prelude,
                     }
                 )
+                go_failed = False
                 try:
                     _link_kubectl(bin_dir, compare_go)
                     go_result = run_suite_process(go_env, timeout_secs, workdir)
-                    suite_failed = suite_failed or go_result.status in (
-                        "fail",
-                        "timeout",
-                    )
+                    go_failed = go_result.status in ("fail", "timeout")
+                    suite_failed = suite_failed or go_failed
                     entry_report["go_kubectl_status"] = (
                         "pass"
                         if go_result.status in ("pass", "skipped")
@@ -1105,12 +1190,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     )
                 finally:
                     _link_kubectl(bin_dir, kctl_abs)
-            if not args.skip_cluster:
-                cluster.reset_default_namespace(
-                    suite_kubeconfig,
-                    failed=suite_failed,
-                    kctl_path=kctl_abs,
-                )
+                if not args.skip_cluster:
+                    cluster.reset_default_namespace(
+                        go_kubeconfig,
+                        failed=go_failed,
+                        kctl_path=kctl_abs,
+                    )
             results.append(entry_report)
     finally:
         cluster.stop()

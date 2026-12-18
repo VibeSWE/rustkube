@@ -1710,3 +1710,45 @@ async fn list_include_object_emits_query_parameter() {
         "/api/v1/namespaces/demo/pods?includeObject=Object"
     );
 }
+
+#[tokio::test]
+async fn warning_headers_are_parsed_deduped_and_counted() {
+    let server = TestServer::start(|req| {
+        if req.method == Method::GET && req.uri.starts_with("/api/v1/namespaces/demo/pods/pod-1") {
+            return MockResponse::json(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"pod-1\",\"namespace\":\"demo\"}}",
+            )
+            .header("warning", "299 - \"deprecated API\"")
+            .header("warning", "299 kube-apiserver \"second warning\"")
+            .header("warning", "299 - \"deprecated API\"")
+            .header("warning", "299 - \"alpha\", 299 - \"beta\"")
+            .header("warning", "not a warning")
+            .header("warning", "199 - \"informational\"");
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let client = test_client(&server.base_url);
+    assert_eq!(client.warning_count(), 0);
+    client
+        .get(
+            &Gvr::core("pods"),
+            Some("demo"),
+            "pod-1",
+            &GetOptions::default(),
+        )
+        .await
+        .expect("get with warnings");
+    assert_eq!(client.warning_count(), 4);
+    client
+        .get(
+            &Gvr::core("pods"),
+            Some("demo"),
+            "pod-1",
+            &GetOptions::default(),
+        )
+        .await
+        .expect("second get with duplicate warnings");
+    assert_eq!(client.warning_count(), 4);
+}

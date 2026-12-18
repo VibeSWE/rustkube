@@ -603,7 +603,7 @@ fn pod_spec_fields() -> Vec<SchemaNode> {
             ],
         ),
         array_of("volumes", "Volumes available to the pod.", volume_schema())
-            .pipe(|node| patched(node, PatchStrategy::Merge, Some("name"))),
+            .pipe(|node| patched(node, PatchStrategy::MergeRetainKeys, Some("name"))),
     ]
 }
 
@@ -1002,7 +1002,8 @@ fn deployment_schema() -> SchemaNode {
                             ),
                             string("type", "Deployment strategy type."),
                         ],
-                    ),
+                    )
+                    .pipe(|node| patched(node, PatchStrategy::MergeRetainKeys, None)),
                     required(pod_template_spec(
                         "Template describes pods that will be created.",
                     )),

@@ -556,14 +556,22 @@ pub fn singular_name(resource: &ApiResource) -> &str {
     }
 }
 
-/// Returns the group-qualified singular resource name (`pod`, `deployment.apps`).
+/// Returns the group-qualified resource name used by `-o name` and status lines.
+///
+/// Kubectl derives the prefix from the lowercase Kind when available (for example
+/// `kind.mygroup.example.com` for a CRD with `kind: Kind`, `singularName: resource`),
+/// falling back to the singular or plural resource name when Kind is empty.
 #[must_use]
 pub fn qualified_singular_name(resource: &ApiResource) -> String {
-    let singular = singular_name(resource);
-    if resource.group.is_empty() {
-        singular.to_owned()
+    let base = if resource.kind.is_empty() {
+        singular_name(resource).to_owned()
     } else {
-        format!("{singular}.{}", resource.group)
+        resource.kind.to_ascii_lowercase()
+    };
+    if resource.group.is_empty() {
+        base
+    } else {
+        format!("{base}.{}", resource.group)
     }
 }
 

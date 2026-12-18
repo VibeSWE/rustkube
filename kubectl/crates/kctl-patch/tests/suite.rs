@@ -5,7 +5,7 @@
 use kctl_dyndoc::{DynDoc, NodeId, ParseLimits, ScratchBuf, encode_json, parse_json};
 use kctl_patch::{
     LAST_APPLIED_ANNOTATION, MergeRule, PatchErrorKind, PatchOp, PatchType, SmpFieldStrategy,
-    SmpOverrides, SmpSchemaLookup, apply_json_patch, apply_merge_patch,
+    SmpOverrides, SmpResolver, SmpSchemaLookup, apply_json_patch, apply_merge_patch,
     apply_strategic_merge_patch, apply_three_way_merge, classify_patch_op, compute_three_way_patch,
     diff_fields_v1, extract_fields_v1, parse_pointer, unescape_pointer_token_into,
 };
@@ -180,6 +180,401 @@ fn merge_patch_replaces_non_object_targets() {
     let patch = parse(r#"{"spec":{"template":{"spec":{"containers":[{"name":"app"}]}}}}"#);
     let result = apply_merge_patch(&nested, &patch).expect("merge nested");
     assert_doc_eq(&result, &patch, "merge patch replaces arrays wholesale");
+}
+
+#[test]
+fn smp_apply_retain_keys_clears_unlisted_target_keys() {
+    let target = parse(
+        r#"{
+            "spec":{
+                "strategy":{
+                    "type":"RollingUpdate",
+                    "rollingUpdate":{"maxSurge":"25%","maxUnavailable":"25%"}
+                },
+                "template":{"spec":{"volumes":[{"name":"test-volume","emptyDir":{}}]}}
+            }
+        }"#,
+    );
+    let patch = parse(
+        r#"{
+            "spec":{
+                "strategy":{"$retainKeys":["type"],"type":"Recreate"},
+                "template":{"spec":{"volumes":[
+                    {
+                        "name":"test-volume",
+                        "$retainKeys":["hostPath","name"],
+                        "hostPath":{"path":"/data"}
+                    }
+                ]}}
+            }
+        }"#,
+    );
+    let result = apply_strategic_merge_patch(&target, &patch, &SmpSchemaLookup::new())
+        .expect("apply $retainKeys");
+    let expected = parse(
+        r#"{
+            "spec":{
+                "strategy":{"type":"Recreate"},
+                "template":{"spec":{"volumes":[
+                    {"name":"test-volume","hostPath":{"path":"/data"}}
+                ]}}
+            }
+        }"#,
+    );
+    assert_doc_eq(
+        &result,
+        &expected,
+        "$retainKeys drops emptyDir and rollingUpdate",
+    );
+
+    // Null fields are valid deletions and need not appear in `$retainKeys`.
+    let with_null = parse(
+        r#"{
+            "spec":{
+                "strategy":{
+                    "$retainKeys":["type"],
+                    "type":"Recreate",
+                    "rollingUpdate":null
+                }
+            }
+        }"#,
+    );
+    let null_result = apply_strategic_merge_patch(&target, &with_null, &SmpSchemaLookup::new())
+        .expect("apply $retainKeys with null deletion");
+    let null_expected = parse(
+        r#"{
+            "spec":{
+                "strategy":{"type":"Recreate"},
+                "template":{"spec":{"volumes":[{"name":"test-volume","emptyDir":{}}]}}
+            }
+        }"#,
+    );
+    assert_doc_eq(
+        &null_result,
+        &null_expected,
+        "null deletion with retainKeys",
+    );
+
+    let bad_shape = parse(r#"{"spec":{"strategy":{"$retainKeys":"type"}}}"#);
+    let err = apply_strategic_merge_patch(&target, &bad_shape, &SmpSchemaLookup::new())
+        .expect_err("$retainKeys must be an array");
+    assert_eq!(err.kind(), PatchErrorKind::InvalidDirective);
+
+    let missing_key =
+        parse(r#"{"spec":{"strategy":{"$retainKeys":["type"],"rollingUpdate":{"maxSurge":"1"}}}}"#);
+    let err = apply_strategic_merge_patch(&target, &missing_key, &SmpSchemaLookup::new())
+        .expect_err("patch keys must be listed by $retainKeys");
+    assert_eq!(err.kind(), PatchErrorKind::InvalidDirective);
+}
+
+#[test]
+fn three_way_retain_keys_switches_deployment_strategy_and_volume_type() {
+    let original = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"test-deployment-retainkeys","labels":{"app":"nginx"}},
+            "spec":{
+                "replicas":1,
+                "selector":{"matchLabels":{"app":"nginx"}},
+                "template":{
+                    "metadata":{"labels":{"app":"nginx"}},
+                    "spec":{
+                        "containers":[{"name":"nginx","image":"nginx","ports":[{"containerPort":80}]}],
+                        "volumes":[{"name":"test-volume"}]
+                    }
+                }
+            }
+        }"#,
+    );
+    let modified = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"test-deployment-retainkeys","labels":{"app":"nginx"}},
+            "spec":{
+                "strategy":{"type":"Recreate"},
+                "replicas":1,
+                "selector":{"matchLabels":{"app":"nginx"}},
+                "template":{
+                    "metadata":{"labels":{"app":"nginx"}},
+                    "spec":{
+                        "containers":[{"name":"nginx","image":"nginx","ports":[{"containerPort":80}]}],
+                        "volumes":[{"name":"test-volume","hostPath":{"path":"/data"}}]
+                    }
+                }
+            }
+        }"#,
+    );
+    let current = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"test-deployment-retainkeys","labels":{"app":"nginx"}},
+            "spec":{
+                "strategy":{
+                    "type":"RollingUpdate",
+                    "rollingUpdate":{"maxSurge":"25%","maxUnavailable":"25%"}
+                },
+                "replicas":1,
+                "selector":{"matchLabels":{"app":"nginx"}},
+                "template":{
+                    "metadata":{"labels":{"app":"nginx"}},
+                    "spec":{
+                        "containers":[{"name":"nginx","image":"nginx","ports":[{"containerPort":80}]}],
+                        "volumes":[{"name":"test-volume","emptyDir":{}}]
+                    }
+                }
+            }
+        }"#,
+    );
+    let lookup = SmpSchemaLookup::new();
+    let delta = compute_three_way_patch(&original, &modified, &current, &lookup)
+        .expect("compute three-way retainKeys patch");
+    let delta_text = doc_text(&delta);
+    assert!(
+        delta_text.contains(r#""$retainKeys":["type"]"#),
+        "strategy directive missing: {delta_text}"
+    );
+    assert!(
+        delta_text.contains(r#""$retainKeys":["hostPath","name"]"#),
+        "volume item directive missing: {delta_text}"
+    );
+    let strategy = delta
+        .get_field(delta.root(), "spec")
+        .and_then(|spec| delta.get_field(spec, "strategy"))
+        .expect("delta spec.strategy");
+    assert!(
+        delta.get_field(strategy, "rollingUpdate").is_none(),
+        "strategy patch should not carry rollingUpdate"
+    );
+
+    let expected = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"test-deployment-retainkeys","labels":{"app":"nginx"}},
+            "spec":{
+                "strategy":{"type":"Recreate"},
+                "replicas":1,
+                "selector":{"matchLabels":{"app":"nginx"}},
+                "template":{
+                    "metadata":{"labels":{"app":"nginx"}},
+                    "spec":{
+                        "containers":[{"name":"nginx","image":"nginx","ports":[{"containerPort":80}]}],
+                        "volumes":[{"name":"test-volume","hostPath":{"path":"/data"}}]
+                    }
+                }
+            }
+        }"#,
+    );
+    let applied = apply_strategic_merge_patch(&current, &delta, &lookup)
+        .expect("apply three-way retainKeys delta");
+    assert_doc_eq(&applied, &expected, "retainKeys delta clears live defaults");
+    let merged = apply_three_way_merge(&original, &modified, &current, &lookup)
+        .expect("three-way merge with retainKeys");
+    assert_doc_eq(&merged, &expected, "three-way merge clears live defaults");
+}
+
+#[test]
+fn three_way_retain_keys_switches_volume_source_types() {
+    let original = parse(
+        r#"{
+            "apiVersion":"v1",
+            "kind":"Pod",
+            "metadata":{"name":"volumes"},
+            "spec":{"volumes":[{"name":"data","hostPath":{"path":"/data"}}]}
+        }"#,
+    );
+    let modified = parse(
+        r#"{
+            "apiVersion":"v1",
+            "kind":"Pod",
+            "metadata":{"name":"volumes"},
+            "spec":{"volumes":[{"name":"data","configMap":{"name":"cfg"}}]}
+        }"#,
+    );
+    let current = parse(
+        r#"{
+            "apiVersion":"v1",
+            "kind":"Pod",
+            "metadata":{"name":"volumes"},
+            "spec":{"volumes":[{"name":"data","hostPath":{"path":"/data"}}]}
+        }"#,
+    );
+    let lookup = SmpSchemaLookup::new();
+    let delta = compute_three_way_patch(&original, &modified, &current, &lookup)
+        .expect("compute volume source switch patch");
+    let delta_text = doc_text(&delta);
+    assert!(
+        delta_text.contains(r#""$retainKeys":["configMap","name"]"#),
+        "configMap switch directive missing: {delta_text}"
+    );
+    let expected = parse(
+        r#"{
+            "apiVersion":"v1",
+            "kind":"Pod",
+            "metadata":{"name":"volumes"},
+            "spec":{"volumes":[{"name":"data","configMap":{"name":"cfg"}}]}
+        }"#,
+    );
+    let merged = apply_three_way_merge(&original, &modified, &current, &lookup)
+        .expect("three-way volume source switch");
+    assert_doc_eq(&merged, &expected, "hostPath cleared for configMap");
+}
+
+#[test]
+fn three_way_retain_keys_clears_extra_live_keys_when_field_unchanged() {
+    let original = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"retained"},
+            "spec":{
+                "replicas":1,
+                "strategy":{"type":"Recreate"},
+                "template":{"spec":{
+                    "containers":[{"name":"app","image":"app:1"}],
+                    "volumes":[{"name":"data"}]
+                }}
+            }
+        }"#,
+    );
+    let modified = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"retained"},
+            "spec":{
+                "replicas":2,
+                "strategy":{"type":"Recreate"},
+                "template":{"spec":{
+                    "containers":[{"name":"app","image":"app:2"}],
+                    "volumes":[{"name":"data"}]
+                }}
+            }
+        }"#,
+    );
+    let current = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"retained"},
+            "spec":{
+                "replicas":1,
+                "strategy":{"type":"Recreate","rollingUpdate":{"maxSurge":1}},
+                "template":{"spec":{
+                    "containers":[{"name":"app","image":"app:1"}],
+                    "volumes":[{"name":"data","emptyDir":{}}]
+                }}
+            }
+        }"#,
+    );
+    let lookup = SmpSchemaLookup::new();
+    let delta = compute_three_way_patch(&original, &modified, &current, &lookup)
+        .expect("compute retainKeys cleanup patch");
+    let delta_text = doc_text(&delta);
+    assert!(
+        delta_text.contains(r#""strategy":{"$retainKeys":["type"]}"#),
+        "strategy cleanup directive missing: {delta_text}"
+    );
+    assert!(
+        delta_text.contains(r#""$retainKeys":["name"]"#),
+        "volume cleanup directive missing: {delta_text}"
+    );
+    let expected = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"retained"},
+            "spec":{
+                "replicas":2,
+                "strategy":{"type":"Recreate"},
+                "template":{"spec":{
+                    "containers":[{"name":"app","image":"app:2"}],
+                    "volumes":[{"name":"data"}]
+                }}
+            }
+        }"#,
+    );
+    let merged = apply_three_way_merge(&original, &modified, &current, &lookup)
+        .expect("three-way cleanup merge");
+    assert_doc_eq(&merged, &expected, "extra live retainKeys fields cleared");
+}
+
+struct SchemaForwardingResolver;
+
+impl SmpResolver for SchemaForwardingResolver {
+    fn field_strategy(&self, field: &str, path: &[&str]) -> SmpFieldStrategy {
+        match field {
+            "strategy" if path.last().copied() == Some("spec") => SmpFieldStrategy::Merge,
+            "volumes" => SmpFieldStrategy::MergeByKey("name"),
+            _ => SmpSchemaLookup::new().field_strategy(field, path),
+        }
+    }
+}
+
+#[test]
+fn three_way_retain_keys_default_resolver_compatibility() {
+    let original = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"compat"},
+            "spec":{"volumes":[{"name":"data"}]}
+        }"#,
+    );
+    let modified = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"compat"},
+            "spec":{
+                "strategy":{"type":"Recreate"},
+                "volumes":[{"name":"data","configMap":{"name":"cfg"}}]
+            }
+        }"#,
+    );
+    let current = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"compat"},
+            "spec":{
+                "strategy":{
+                    "type":"RollingUpdate",
+                    "rollingUpdate":{"maxSurge":"25%","maxUnavailable":"25%"}
+                },
+                "volumes":[{"name":"data","emptyDir":{}}]
+            }
+        }"#,
+    );
+    let delta = compute_three_way_patch(&original, &modified, &current, &SchemaForwardingResolver)
+        .expect("compute patch with legacy resolver");
+    let text = doc_text(&delta);
+    assert!(text.contains(r#""$retainKeys":["type"]"#), "{text}");
+    assert!(
+        text.contains(r#""$retainKeys":["configMap","name"]"#),
+        "{text}"
+    );
+    let expected = parse(
+        r#"{
+            "apiVersion":"apps/v1",
+            "kind":"Deployment",
+            "metadata":{"name":"compat"},
+            "spec":{
+                "strategy":{"type":"Recreate"},
+                "volumes":[{"name":"data","configMap":{"name":"cfg"}}]
+            }
+        }"#,
+    );
+    let merged = apply_three_way_merge(&original, &modified, &current, &SchemaForwardingResolver)
+        .expect("three-way merge with legacy resolver");
+    assert_doc_eq(
+        &merged,
+        &expected,
+        "default retainKeys resolution survives resolver",
+    );
 }
 
 #[test]

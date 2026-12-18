@@ -132,6 +132,23 @@ impl CmdError {
         self.0.exit_code = exit_code;
         self
     }
+
+    /// Combines multiple command errors into one preserving the first error's kind.
+    pub(crate) fn aggregate(mut errors: Vec<Self>) -> Option<Self> {
+        if errors.is_empty() {
+            return None;
+        }
+        if errors.len() == 1 {
+            return errors.pop();
+        }
+        let kind = errors.first().map_or(CmdErrorKind::Other, CmdError::kind);
+        let detail = errors
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(err_cold(kind, detail))
+    }
 }
 
 impl fmt::Display for CmdError {

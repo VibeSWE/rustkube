@@ -25,13 +25,13 @@ pub mod wait;
 pub use apply::{ApplyArgs, ApplySubcommand, run_apply};
 pub use config_cmd::{ConfigAction, ConfigArgs, run_config};
 pub use context::{CommandContext, GlobalFlags};
-pub use delete::{DeleteArgs, run_delete};
+pub use delete::{DeleteArgs, run_delete, run_delete_with_reader};
 pub use diff::{DiffArgs, run_diff};
 pub use error::{CmdError, CmdErrorKind};
 pub use get::{GetArgs, run_get};
 pub use info::{
-    ApiResourcesArgs, ApiResourcesFormat, VersionArgs, run_api_resources, run_api_versions,
-    run_version,
+    ApiResourcesArgs, ApiResourcesFormat, VersionArgs, run_api_resources, run_api_resources_async,
+    run_api_versions, run_version,
 };
 pub use kustomize::{KustomizeArgs, run_kustomize};
 pub use manifest::{DryRunMode, parse_load_restrictor};

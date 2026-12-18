@@ -238,6 +238,14 @@ async fn handle_request(
     if method == http::Method::GET && path == "/version" {
         return json_response(200, VERSION_JSON);
     }
+    if method == http::Method::GET
+        && matches!(
+            path.as_str(),
+            "/healthz" | "/metrics" | "/apis" | "/apis/apps/" | "/api/v1/namespaces"
+        )
+    {
+        return json_response(200, "{\"ok\":true}");
+    }
     if method == http::Method::GET && path.ends_with("/log") && segments.len() >= 7 {
         let pod = pod_from_path(&path);
         if pod == "bad-pod" {
@@ -2954,6 +2962,251 @@ async fn proxy_api_prefix_www_and_traversal_rejection() {
         "response: {encoded_traversal}"
     );
     assert!(!encoded_traversal.contains("top secret"));
+
+    shutdown_tx.send(()).expect("proxy shutdown send");
+    let _addr = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy shutdown timeout")
+        .expect("proxy task join")
+        .expect("proxy result");
+    drop(fs::remove_dir_all(&www_base));
+}
+
+#[tokio::test]
+async fn proxy_default_paths_match_upstream_proxy_sh() {
+    let (server, url) = MockServer::start().await;
+    let ctx = Arc::new(test_context_with_token(&url, "test-token"));
+    let www_base = temp_path("proxy-sh-default-www");
+    let www_root = www_base.join("public");
+    fs::create_dir_all(&www_root).expect("create www dir");
+    fs::write(www_root.join("index.html"), b"<h1>default</h1>").expect("write index");
+    let args = ProxyArgs {
+        address: "127.0.0.1".to_owned(),
+        port: 0,
+        www: Some(www_root),
+        ..ProxyArgs::default()
+    };
+    let writer = SharedWriter::new();
+    let mut task_writer = writer.clone();
+    let task_ctx = Arc::clone(&ctx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_proxy(&task_ctx, &args, &mut task_writer, Some(shutdown_rx)).await
+    });
+    let output = wait_for_output(&writer, "Starting to serve on ").await;
+    let port = parse_port_after(&output, "Starting to serve on 127.0.0.1:");
+
+    let missing = raw_proxy_request(port, "/api/kubernetes").await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "response: {missing}");
+    assert!(
+        missing.to_ascii_lowercase().contains("content-length:"),
+        "proxied error must be framed for keep-alive clients: {missing}"
+    );
+    let namespaces = raw_proxy_request(port, "/api/v1/namespaces").await;
+    assert!(
+        namespaces.starts_with("HTTP/1.1 200"),
+        "response: {namespaces}"
+    );
+    assert!(
+        namespaces.to_ascii_lowercase().contains("content-length:"),
+        "proxied response must be framed for keep-alive clients: {namespaces}"
+    );
+    let metrics = raw_proxy_request(port, "/metrics").await;
+    assert!(metrics.starts_with("HTTP/1.1 200"), "response: {metrics}");
+    let static_index = raw_proxy_request(port, "/static/").await;
+    assert!(
+        static_index.starts_with("HTTP/1.1 200"),
+        "response: {static_index}"
+    );
+    assert!(static_index.contains("<h1>default</h1>"));
+    let apis = raw_proxy_request(port, "/apis").await;
+    assert!(apis.starts_with("HTTP/1.1 200"), "response: {apis}");
+    let apis_apps = raw_proxy_request(port, "/apis/apps/").await;
+    assert!(
+        apis_apps.starts_with("HTTP/1.1 200"),
+        "response: {apis_apps}"
+    );
+    let healthz = raw_proxy_request(port, "/healthz").await;
+    assert!(healthz.starts_with("HTTP/1.1 200"), "response: {healthz}");
+
+    let double_slash = raw_proxy_request(port, "//healthz?probe=1").await;
+    assert!(
+        double_slash.starts_with("HTTP/1.1 301"),
+        "response: {double_slash}"
+    );
+    assert!(
+        double_slash.contains("location: /healthz?probe=1"),
+        "response: {double_slash}"
+    );
+    assert!(
+        double_slash
+            .to_ascii_lowercase()
+            .contains("content-length: 0"),
+        "redirect must be bodyless and framed: {double_slash}"
+    );
+
+    {
+        let state = server.state();
+        for expected in [
+            "/api/kubernetes",
+            "/api/v1/namespaces",
+            "/metrics",
+            "/apis",
+            "/apis/apps/",
+            "/healthz",
+        ] {
+            assert!(
+                state
+                    .requests
+                    .iter()
+                    .any(|(method, target)| { method == "GET" && target == expected }),
+                "expected forwarded request {expected}, got {:?}",
+                state.requests
+            );
+        }
+    }
+
+    shutdown_tx.send(()).expect("proxy shutdown send");
+    let _addr = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy shutdown timeout")
+        .expect("proxy task join")
+        .expect("proxy result");
+    drop(fs::remove_dir_all(&www_base));
+}
+
+#[tokio::test]
+async fn proxy_custom_api_prefix_readiness_and_trailing_slashes() {
+    let (_server, url) = MockServer::start().await;
+    let ctx = Arc::new(test_context_with_token(&url, "test-token"));
+    let www_base = temp_path("proxy-sh-custom-www");
+    let www_root = www_base.join("public");
+    fs::create_dir_all(&www_root).expect("create www dir");
+    fs::write(www_root.join("index.html"), b"<h1>custom</h1>").expect("write index");
+    let args = ProxyArgs {
+        address: "127.0.0.1".to_owned(),
+        port: 0,
+        api_prefix: Some("/custom".to_owned()),
+        www: Some(www_root),
+        www_prefix: Some("/static/".to_owned()),
+        disable_filter: false,
+    };
+    let writer = SharedWriter::new();
+    let mut task_writer = writer.clone();
+    let task_ctx = Arc::clone(&ctx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_proxy(&task_ctx, &args, &mut task_writer, Some(shutdown_rx)).await
+    });
+    let output = wait_for_output(&writer, "Starting to serve on ").await;
+    let port = parse_port_after(&output, "Starting to serve on 127.0.0.1:");
+
+    // `start-proxy /custom` in upstream proxy.sh probes `/$1/healthz`, i.e.
+    // `//custom/healthz`. Prefixed readiness must succeed (via clean-path redirect).
+    let double_slash_readiness = raw_proxy_request(port, "//custom/healthz").await;
+    assert!(
+        double_slash_readiness.starts_with("HTTP/1.1 301"),
+        "response: {double_slash_readiness}"
+    );
+    assert!(
+        double_slash_readiness.contains("location: /custom/healthz"),
+        "response: {double_slash_readiness}"
+    );
+    let readiness_query = raw_proxy_request(port, "//custom/healthz?probe=1").await;
+    assert!(
+        readiness_query.contains("location: /custom/healthz?probe=1"),
+        "response: {readiness_query}"
+    );
+    let readiness = raw_proxy_request(port, "/custom/healthz").await;
+    assert!(
+        readiness.starts_with("HTTP/1.1 200"),
+        "response: {readiness}"
+    );
+
+    let base_redirect = raw_proxy_request(port, "/custom").await;
+    assert!(
+        base_redirect.starts_with("HTTP/1.1 301"),
+        "response: {base_redirect}"
+    );
+    assert!(
+        base_redirect.contains("location: /custom/"),
+        "response: {base_redirect}"
+    );
+
+    let missing = raw_proxy_request(port, "/custom/api/kubernetes").await;
+    assert!(missing.starts_with("HTTP/1.1 404"), "response: {missing}");
+    let namespaces = raw_proxy_request(port, "/custom/api/v1/namespaces").await;
+    assert!(
+        namespaces.starts_with("HTTP/1.1 200"),
+        "response: {namespaces}"
+    );
+    let metrics = raw_proxy_request(port, "/custom/metrics").await;
+    assert!(metrics.starts_with("HTTP/1.1 200"), "response: {metrics}");
+    let again = raw_proxy_request(port, "/custom/api/v1/namespaces").await;
+    assert!(again.starts_with("HTTP/1.1 200"), "response: {again}");
+    let outside = raw_proxy_request(port, "/version").await;
+    assert!(outside.starts_with("HTTP/1.1 404"), "response: {outside}");
+
+    let static_redirect = raw_proxy_request(port, "/static").await;
+    assert!(
+        static_redirect.starts_with("HTTP/1.1 301"),
+        "response: {static_redirect}"
+    );
+    assert!(
+        static_redirect.contains("location: /static/"),
+        "response: {static_redirect}"
+    );
+    let static_index = raw_proxy_request(port, "/static/").await;
+    assert!(
+        static_index.starts_with("HTTP/1.1 200"),
+        "response: {static_index}"
+    );
+    assert!(static_index.contains("<h1>custom</h1>"));
+
+    shutdown_tx.send(()).expect("proxy shutdown send");
+    let _addr = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy shutdown timeout")
+        .expect("proxy task join")
+        .expect("proxy result");
+    drop(fs::remove_dir_all(&www_base));
+}
+
+#[tokio::test]
+async fn proxy_www_prefix_without_trailing_slash_is_normalized() {
+    let (_server, url) = MockServer::start().await;
+    let ctx = Arc::new(test_context_with_token(&url, "test-token"));
+    let www_base = temp_path("proxy-www-prefix-www");
+    let www_root = www_base.join("public");
+    fs::create_dir_all(&www_root).expect("create www dir");
+    fs::write(www_root.join("hello.txt"), b"hello assets").expect("write static file");
+    let args = ProxyArgs {
+        address: "127.0.0.1".to_owned(),
+        port: 0,
+        api_prefix: Some("/custom".to_owned()),
+        www: Some(www_root),
+        www_prefix: Some("/assets".to_owned()),
+        disable_filter: false,
+    };
+    let writer = SharedWriter::new();
+    let mut task_writer = writer.clone();
+    let task_ctx = Arc::clone(&ctx);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_proxy(&task_ctx, &args, &mut task_writer, Some(shutdown_rx)).await
+    });
+    let output = wait_for_output(&writer, "Starting to serve on ").await;
+    let port = parse_port_after(&output, "Starting to serve on 127.0.0.1:");
+
+    let file = raw_proxy_request(port, "/assets/hello.txt").await;
+    assert!(file.starts_with("HTTP/1.1 200"), "response: {file}");
+    assert!(file.contains("hello assets"));
+    let base = raw_proxy_request(port, "/assets").await;
+    assert!(base.starts_with("HTTP/1.1 301"), "response: {base}");
+    assert!(base.contains("location: /assets/"), "response: {base}");
+    let listing = raw_proxy_request(port, "/assets/").await;
+    assert!(listing.starts_with("HTTP/1.1 200"), "response: {listing}");
+    assert!(listing.contains("hello.txt"));
 
     shutdown_tx.send(()).expect("proxy shutdown send");
     let _addr = tokio::time::timeout(Duration::from_secs(5), task)
