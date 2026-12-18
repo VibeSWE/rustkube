@@ -34,6 +34,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+use rk_apiserver::aggregation::BUILTIN_METRICS_API_SERVICE;
+use rk_apiserver::kind::types::APIService;
+use rk_apiserver::registry as apiserver_registry;
 use rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
 use rk_authn::csr::{NODE_CN_PREFIX, NODES_GROUP, usages};
 use rk_controller_manager::csr::{
@@ -132,6 +135,16 @@ usage: rustkube migrate preflight [SOURCE] [flags]
       NodeIdentityAlreadyClaimed. Pass SOURCE to inspect preserved Nodes and
       view the operator-authorized client CSR, pre-seed/rotation, and fresh
       post-join verification procedure (also summarized in `rustkube agent --help`).
+
+  Aggregated APIServices:
+      External apiregistration.k8s.io/v1 APIServices are imported unchanged and
+      never automatically deleted or mutated. RustKube's strict TLS policy
+      rejects insecureSkipTLSVerify=true by default (Available=False /
+      FailedDiscoveryCheck, 503). K3s's default v1beta1.metrics.k8s.io pointing
+      at kube-system/metrics-server with insecureSkipTLSVerify=true overrides
+      RustKube's built-in local metrics API and breaks `kubectl top` until the
+      old registration alone is backed up and removed (or given a verified
+      spec.caBundle). Custom verified aggregation providers are preserved.
 
   Output:
   -o, --output text|json          output format (default text)
@@ -573,6 +586,11 @@ fn evaluate_snapshot(
             "pass <SOURCE> to inspect preserved Node identities and stale snapshot status",
             json!({ "supplied": false }),
         ));
+        checks.push(unverified_api_services(
+            "source snapshot not supplied; external APIService TLS settings were not checked",
+            "pass <SOURCE> to inspect aggregated APIServices for insecureSkipTLSVerify=true",
+            json!({ "supplied": false }),
+        ));
         return None;
     };
 
@@ -607,6 +625,11 @@ fn evaluate_snapshot(
                 "resolve the snapshot.source blocker first",
                 json!({ "source_loaded": false }),
             ));
+            checks.push(unverified_api_services(
+                "external APIService check skipped because the source snapshot could not be read",
+                "resolve the snapshot.source blocker first",
+                json!({ "source_loaded": false }),
+            ));
             return None;
         }
     };
@@ -621,6 +644,7 @@ fn evaluate_snapshot(
     let inv = storage::extract_inventory(&src, &plan);
     evaluate_snapshot_plan(opts, &mut plan, checks);
     checks.push(evaluate_preserved_nodes(opts, &inv));
+    checks.push(evaluate_api_services(&inv));
     Some((plan, inv))
 }
 
@@ -959,6 +983,269 @@ fn evaluate_preserved_nodes(opts: &Options, inv: &storage::SnapshotInventory) ->
             "post_join_verification_signals": signals,
         }),
     )
+}
+
+fn unverified_api_services(message: &str, remediation: &str, details: Value) -> Check {
+    Check::unverified(
+        "snapshot.api_services",
+        "snapshot",
+        message,
+        remediation,
+        details,
+    )
+}
+
+fn is_default_k3s_metrics_api_service(a: &storage::ApiServiceInfo) -> bool {
+    a.name == BUILTIN_METRICS_API_SERVICE
+        && a.service_namespace == storage::K3S_METRICS_SERVER_NAMESPACE
+        && a.service_name == storage::K3S_METRICS_SERVER_NAME
+}
+
+fn format_service_ref(a: &storage::ApiServiceInfo) -> String {
+    match a.service_port {
+        Some(port) if port != 443 => format!("{}/{}:{port}", a.service_namespace, a.service_name),
+        _ => format!("{}/{}", a.service_namespace, a.service_name),
+    }
+}
+
+fn api_service_json(a: &storage::ApiServiceInfo) -> Value {
+    json!({
+        "name": a.name,
+        "group": a.group,
+        "version": a.version,
+        "service": format!("{}/{}", a.service_namespace, a.service_name),
+        "port": a.service_port,
+        "insecure_skip_tls_verify": a.insecure_skip_tls_verify,
+        "has_ca_bundle": a.has_ca_bundle,
+        "overrides_builtin_metrics": a.name == BUILTIN_METRICS_API_SERVICE,
+        "is_default_k3s_metrics_server": is_default_k3s_metrics_api_service(a),
+    })
+}
+
+fn format_api_service_names(items: &[&storage::ApiServiceInfo]) -> String {
+    const MAX_LISTED: usize = 8;
+    let shown: Vec<&str> = items
+        .iter()
+        .take(MAX_LISTED)
+        .map(|a| a.name.as_str())
+        .collect();
+    let extra = items.len().saturating_sub(shown.len());
+    if extra > 0 {
+        format!("{} (+{extra} more)", shown.join(", "))
+    } else {
+        shown.join(", ")
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_api_services(inv: &storage::SnapshotInventory) -> Check {
+    let default_k3s_insecure = inv
+        .api_services
+        .iter()
+        .find(|a| a.insecure_skip_tls_verify && is_default_k3s_metrics_api_service(a));
+    let other_metrics_insecure = inv.api_services.iter().find(|a| {
+        a.insecure_skip_tls_verify
+            && a.name == BUILTIN_METRICS_API_SERVICE
+            && !is_default_k3s_metrics_api_service(a)
+    });
+    let other_insecure: Vec<&storage::ApiServiceInfo> = inv
+        .api_services
+        .iter()
+        .filter(|a| a.insecure_skip_tls_verify && a.name != BUILTIN_METRICS_API_SERVICE)
+        .collect();
+    let preserved: Vec<&storage::ApiServiceInfo> = inv
+        .api_services
+        .iter()
+        .filter(|a| !a.insecure_skip_tls_verify)
+        .collect();
+    let insecure_all: Vec<&storage::ApiServiceInfo> = inv
+        .api_services
+        .iter()
+        .filter(|a| a.insecure_skip_tls_verify)
+        .collect();
+    let with_ca_count = preserved.iter().filter(|a| a.has_ca_bundle).count();
+
+    let details = json!({
+        "remote_count": inv.api_services.len(),
+        "insecure_count": insecure_all.len(),
+        "verified_count": preserved.len(),
+        "verified_with_ca_bundle_count": with_ca_count,
+        "default_k3s_metrics_server_insecure": default_k3s_insecure.is_some(),
+        "overrides_builtin_metrics_insecure": default_k3s_insecure.is_some() || other_metrics_insecure.is_some(),
+        "metrics_server_deployment_present": inv.metrics_server_deployment,
+        "strict_tls_default": true,
+        "insecure_apiservices": insecure_all.iter().map(|a| api_service_json(a)).collect::<Vec<_>>(),
+        "preserved_apiservices": preserved.iter().map(|a| api_service_json(a)).collect::<Vec<_>>(),
+    });
+
+    if inv.api_services.is_empty() {
+        return Check::new(
+            Status::Pass,
+            "snapshot.api_services",
+            "snapshot",
+            "no external APIService registrations in snapshot",
+            "",
+            details,
+        );
+    }
+    if insecure_all.is_empty() {
+        return Check::new(
+            Status::Pass,
+            "snapshot.api_services",
+            "snapshot",
+            format!(
+                "no external APIService sets insecureSkipTLSVerify=true ({} external \
+                 registration(s) preserved; {with_ca_count} with caBundle set)",
+                preserved.len(),
+            ),
+            "",
+            details,
+        );
+    }
+
+    let mut msg_parts = Vec::new();
+    let mut rem_parts = vec![
+        "keep RustKube's strict aggregation TLS policy enabled (do not pass \
+         --allow-insecure-apiservice-tls); RustKube imports APIServices unchanged and never \
+         automatically deletes or mutates them"
+            .to_owned(),
+    ];
+
+    if let Some(m) = default_k3s_insecure {
+        let svc = format_service_ref(m);
+        let deploy_note = if inv.metrics_server_deployment {
+            format!(
+                " (Deployment {}/{} is also present in the snapshot)",
+                storage::K3S_METRICS_SERVER_NAMESPACE,
+                storage::K3S_METRICS_SERVER_NAME
+            )
+        } else {
+            String::new()
+        };
+        msg_parts.push(format!(
+            "apiregistration.k8s.io/v1 APIService {BUILTIN_METRICS_API_SERVICE} points at \
+             {svc}{deploy_note} with insecureSkipTLSVerify=true; it overrides RustKube's built-in \
+             local metrics API but is rejected by default strict TLS \
+             (allow_insecure_apiservice_tls=false, Available=False / FailedDiscoveryCheck, 503, \
+             without presenting the front-proxy client certificate), breaking `kubectl top` until \
+             the old registration alone is backed up and removed"
+        ));
+        rem_parts.push(format!(
+            "to use RustKube's built-in local metrics API after cutover, back up and remove only \
+             the {BUILTIN_METRICS_API_SERVICE} APIService registration (do not delete the \
+             {}/{} Deployment or Service): \
+             (1) `kubectl get apiservice {BUILTIN_METRICS_API_SERVICE} -o yaml > \
+             {BUILTIN_METRICS_API_SERVICE}.backup.yaml`; \
+             (2) `kubectl delete apiservice {BUILTIN_METRICS_API_SERVICE}`; \
+             (3) verify the local controller re-registers {BUILTIN_METRICS_API_SERVICE} as \
+             Available=True (Local, spec.service unset) via \
+             `kubectl get apiservice {BUILTIN_METRICS_API_SERVICE}` and confirm `kubectl top \
+             nodes` / `kubectl top pods` succeed; alternatively, to keep an external \
+             metrics-server, configure a verified spec.caBundle with insecureSkipTLSVerify=false",
+            storage::K3S_METRICS_SERVER_NAMESPACE,
+            storage::K3S_METRICS_SERVER_NAME,
+        ));
+    } else if let Some(m) = other_metrics_insecure {
+        let svc = format_service_ref(m);
+        msg_parts.push(format!(
+            "non-default apiregistration.k8s.io/v1 APIService {BUILTIN_METRICS_API_SERVICE} \
+             points at {svc} with insecureSkipTLSVerify=true; it overrides RustKube's built-in \
+             local metrics API but is rejected by default strict TLS \
+             (allow_insecure_apiservice_tls=false, Available=False / FailedDiscoveryCheck, 503), \
+             breaking `kubectl top`"
+        ));
+        rem_parts.push(format!(
+            "for {BUILTIN_METRICS_API_SERVICE} ({svc}), either configure a verified spec.caBundle \
+             with insecureSkipTLSVerify=false to keep that custom provider, or to switch to \
+             RustKube's built-in local metrics API back up and delete only the APIService \
+             registration (`kubectl get apiservice {BUILTIN_METRICS_API_SERVICE} -o yaml > \
+             {BUILTIN_METRICS_API_SERVICE}.backup.yaml` then \
+             `kubectl delete apiservice {BUILTIN_METRICS_API_SERVICE}`) and verify Available=True \
+             (Local) and `kubectl top`"
+        ));
+    }
+
+    if !other_insecure.is_empty() {
+        let listed = other_insecure
+            .iter()
+            .take(8)
+            .map(|a| format!("{} ({})", a.name, format_service_ref(a)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = other_insecure.len().saturating_sub(8);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        msg_parts.push(format!(
+            "{} other external APIService registration(s) ({listed}{suffix}) set \
+             insecureSkipTLSVerify=true and will be rejected by default strict TLS \
+             (Available=False / FailedDiscoveryCheck, 503)",
+            other_insecure.len(),
+        ));
+        rem_parts.push(format!(
+            "for {}, configure a verified spec.caBundle with insecureSkipTLSVerify=false (do not \
+             delete custom aggregation providers; no local controller will re-register them)",
+            format_api_service_names(&other_insecure),
+        ));
+    }
+
+    if !preserved.is_empty() {
+        let names = format_api_service_names(&preserved);
+        msg_parts.push(format!(
+            "{} external APIService registration(s) ({names}) do not set \
+             insecureSkipTLSVerify=true and are preserved as imported",
+            preserved.len(),
+        ));
+        rem_parts.push(format!(
+            "leave custom verified aggregation provider(s) ({names}) untouched (never run \
+             wildcard deletes against APIServices)"
+        ));
+    }
+
+    Check::new(
+        Status::Warn,
+        "snapshot.api_services",
+        "snapshot",
+        msg_parts.join("; "),
+        rem_parts.join("; "),
+        details,
+    )
+}
+
+/// Returns `(names, has_default_k3s_metrics)` for all remote `APIService`
+/// entries in `plan` that set `insecureSkipTLSVerify: true`.
+#[must_use]
+pub(super) fn insecure_remote_apiservices(plan: &Plan) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut has_default_k3s_metrics = false;
+    for entry in &plan.entries {
+        let Ok(key) = core::str::from_utf8(&entry.key) else {
+            continue;
+        };
+        if !key.starts_with(apiserver_registry::APISERVICES.prefix) {
+            continue;
+        }
+        let Ok((api_svc, _)) = plan::decode_typed::<APIService>(&entry.value) else {
+            continue;
+        };
+        let Some(svc) = api_svc.spec.service.as_deref() else {
+            continue;
+        };
+        if !api_svc.spec.insecure_skip_tls_verify {
+            continue;
+        }
+        if api_svc.metadata.name == BUILTIN_METRICS_API_SERVICE
+            && svc.namespace == storage::K3S_METRICS_SERVER_NAMESPACE
+            && svc.name == storage::K3S_METRICS_SERVER_NAME
+        {
+            has_default_k3s_metrics = true;
+        }
+        names.push(api_svc.metadata.name);
+    }
+    names.sort();
+    (names, has_default_k3s_metrics)
 }
 
 /// Concise operator-facing hint appended when a kubelet client CSR is denied

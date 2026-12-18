@@ -62,9 +62,10 @@ usage:
   rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [flags]
 
   `preflight` runs a strictly read-only, offline-capable cutover readiness check
-  (preserved Node identities, CNI, registries, local-path PVs, ownership handoff,
-  hostPath inventory, legacy SA tokens, K3s HelmCharts, duplicate provisioners,
-  and backup coverage). Run `rustkube migrate preflight --help` for details.
+  (preserved Node identities, aggregated APIServices, CNI, registries, local-path
+  PVs, ownership handoff, hostPath inventory, legacy SA tokens, K3s HelmCharts,
+  duplicate provisioners, and backup coverage). Run `rustkube migrate preflight --help`
+  for details.
 
   Imports a cluster snapshot into a fresh rustkube-server-single data dir
   (<DIR>/store plus a sealed <DIR>/rk-cluster.manifest binding its checkpoint), then
@@ -898,6 +899,29 @@ fn write_preserved_nodes_note(out: &mut dyn Write, r: &plan::Report) -> std::io:
     Ok(())
 }
 
+fn write_insecure_apiservices_note(out: &mut dyn Write, p: &plan::Plan) -> std::io::Result<()> {
+    let (names, has_default_k3s_metrics) = preflight::insecure_remote_apiservices(p);
+    if names.is_empty() {
+        return Ok(());
+    }
+    let metrics_hint = if has_default_k3s_metrics {
+        "; K3s's default v1beta1.metrics.k8s.io overrides RustKube's local metrics API and breaks \
+         `kubectl top` until that registration alone is backed up and removed (or given a verified \
+         spec.caBundle)"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "  note: {} external APIService(s) ({}) set insecureSkipTLSVerify=true and will be \
+         rejected by default strict TLS (Available=False / FailedDiscoveryCheck, 503); imported \
+         unchanged without relaxing TLS{metrics_hint} — run `rustkube migrate preflight` for \
+         exact remediation",
+        names.len(),
+        names.join(", "),
+    )
+}
+
 fn print_outcome(
     out: &mut dyn Write,
     ctx: &OutputCtx<'_>,
@@ -962,6 +986,7 @@ fn print_outcome(
         }
     }
     write_preserved_nodes_note(out, r)?;
+    write_insecure_apiservices_note(out, &o.plan)?;
     let policies = network_policy_count(r);
     if policies > 0 {
         writeln!(

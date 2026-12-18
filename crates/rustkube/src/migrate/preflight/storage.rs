@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 
 use rk_api_core::{Container, EphemeralContainer, PodSpec, VolumeMount};
 use rk_apiserver::kind::types::{
-    CronJob, DaemonSet, Deployment, Job, Node, PersistentVolume, Pod, PodTemplate, ReplicaSet,
-    ReplicationController, Secret, StatefulSet, StorageClass,
+    APIService, CronJob, DaemonSet, Deployment, Job, Node, PersistentVolume, Pod, PodTemplate,
+    ReplicaSet, ReplicationController, Secret, StatefulSet, StorageClass,
 };
 use rk_apiserver::registry::{self, ResourceId};
 use rk_csi_local::DRIVER_NAME;
@@ -38,11 +38,15 @@ use super::registry::ImageUsage;
 use super::{Check, Status};
 
 const K3S_CATTLE_GROUP: &str = "k3s.cattle.io";
+pub(super) const K3S_METRICS_SERVER_NAMESPACE: &str = "kube-system";
+pub(super) const K3S_METRICS_SERVER_NAME: &str = "metrics-server";
 
 /// Extracted, read-only, secret-free inventory of a loaded snapshot.
 #[derive(Default)]
 pub(super) struct SnapshotInventory {
     pub(super) nodes: Vec<NodeInfo>,
+    pub(super) api_services: Vec<ApiServiceInfo>,
+    pub(super) metrics_server_deployment: bool,
     pub(super) pvs: Vec<PvInfo>,
     pub(super) storage_classes: Vec<StorageClassInfo>,
     pub(super) host_paths: Vec<HostPathInfo>,
@@ -64,6 +68,19 @@ pub(super) struct NodeInfo {
     pub(super) ready_status: Option<String>,
     pub(super) last_heartbeat_time: Option<String>,
     pub(super) kubelet_version: String,
+}
+
+/// Non-secret metadata for one remote (service-backed) `APIService` in the snapshot.
+#[derive(Clone, Debug)]
+pub(super) struct ApiServiceInfo {
+    pub(super) name: String,
+    pub(super) group: String,
+    pub(super) version: String,
+    pub(super) service_namespace: String,
+    pub(super) service_name: String,
+    pub(super) service_port: Option<i32>,
+    pub(super) insecure_skip_tls_verify: bool,
+    pub(super) has_ca_bundle: bool,
 }
 
 /// Non-secret metadata for one PersistentVolume.
@@ -149,6 +166,12 @@ pub(super) fn extract_inventory(src: &Source, plan: &Plan) -> SnapshotInventory 
         let Ok(key) = core::str::from_utf8(&entry.key) else {
             continue;
         };
+        if key.starts_with(registry::APISERVICES.prefix) {
+            if let Ok((api_svc, _)) = decode_typed::<APIService>(&entry.value) {
+                record_api_service(&api_svc, &mut inv);
+            }
+            continue;
+        }
         let Some(def) = crate::migrate::plan::builtin_def(key) else {
             continue;
         };
@@ -184,6 +207,11 @@ pub(super) fn extract_inventory(src: &Source, plan: &Plan) -> SnapshotInventory 
             }
             ResourceId::Deployments => {
                 if let Ok((d, _)) = decode_typed::<Deployment>(&entry.value) {
+                    if d.metadata.namespace == K3S_METRICS_SERVER_NAMESPACE
+                        && d.metadata.name == K3S_METRICS_SERVER_NAME
+                    {
+                        inv.metrics_server_deployment = true;
+                    }
                     let active = d.spec.replicas.unwrap_or(1) > 0;
                     record_pod_spec(
                         "Deployment",
@@ -308,6 +336,7 @@ pub(super) fn extract_inventory(src: &Source, plan: &Plan) -> SnapshotInventory 
     }
 
     inv.nodes.sort_by(|a, b| a.name.cmp(&b.name));
+    inv.api_services.sort_by(|a, b| a.name.cmp(&b.name));
     inv.pvs.sort_by(|a, b| a.name.cmp(&b.name));
     inv.storage_classes.sort_by(|a, b| a.name.cmp(&b.name));
     inv.host_paths.sort_by(|a, b| {
@@ -390,6 +419,27 @@ fn record_node(node: &Node, inv: &mut SnapshotInventory) {
         ready_status,
         last_heartbeat_time,
         kubelet_version: redact_text(&node.status.node_info.kubelet_version).into_owned(),
+    });
+}
+
+fn record_api_service(api_svc: &APIService, inv: &mut SnapshotInventory) {
+    let Some(svc) = api_svc.spec.service.as_deref() else {
+        return;
+    };
+    let has_ca_bundle = api_svc
+        .spec
+        .ca_bundle
+        .as_deref()
+        .is_some_and(|b| !b.is_empty());
+    inv.api_services.push(ApiServiceInfo {
+        name: api_svc.metadata.name.clone(),
+        group: api_svc.spec.group.clone(),
+        version: api_svc.spec.version.clone(),
+        service_namespace: svc.namespace.clone(),
+        service_name: svc.name.clone(),
+        service_port: svc.port,
+        insecure_skip_tls_verify: api_svc.spec.insecure_skip_tls_verify,
+        has_ca_bundle,
     });
 }
 

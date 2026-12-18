@@ -1897,3 +1897,463 @@ fn kernel_interface_mounts_and_intel_gpu_plugin_preflight() {
         assert_eq!(it["redundant_ro_sysfs"], false, "{it:#}");
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn sample_remote_apiservice(
+    name: &str,
+    group: &str,
+    version: &str,
+    uid: &str,
+    svc_ns: &str,
+    svc_name: &str,
+    port: i32,
+    insecure: bool,
+    ca_bundle_b64: Option<&str>,
+) -> Value {
+    let mut spec = json!({
+        "group": group,
+        "version": version,
+        "service": { "namespace": svc_ns, "name": svc_name, "port": port },
+        "insecureSkipTLSVerify": insecure,
+        "groupPriorityMinimum": 100,
+        "versionPriority": 100
+    });
+    if let Some(ca) = ca_bundle_b64 {
+        spec["caBundle"] = json!(ca);
+    }
+    json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": { "name": name, "uid": uid },
+        "spec": spec
+    })
+}
+
+fn sample_local_apiservice(name: &str, group: &str, version: &str, uid: &str) -> Value {
+    json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+            "name": name,
+            "uid": uid,
+            "labels": { "kube-aggregator.kubernetes.io/automanaged": "onstart" }
+        },
+        "spec": {
+            "group": group,
+            "version": version,
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100
+        }
+    })
+}
+
+fn sample_metrics_server_deployment() -> Value {
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": "metrics-server",
+            "namespace": "kube-system",
+            "uid": "uid-deploy-metrics-server"
+        },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": { "k8s-app": "metrics-server" } },
+            "template": {
+                "metadata": { "labels": { "k8s-app": "metrics-server" } },
+                "spec": {
+                    "containers": [{
+                        "name": "metrics-server",
+                        "image": "rancher/mirrored-metrics-server:v0.7.0"
+                    }]
+                }
+            }
+        }
+    })
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn api_services_warn_on_insecure_tls_and_preserve_verified_providers() {
+    // Base64 of "CA_BUNDLE_CANARY_12345" — must never leak in preflight output.
+    const CA_B64: &str = "Q0FfQlVORExFX0NBTkFSWV8xMjM0NQ==";
+    const CA_RAW: &str = "CA_BUNDLE_CANARY_12345";
+
+    let root = test_dir("preflight-api-services");
+
+    // 1. Default K3s v1beta1.metrics.k8s.io (insecureSkipTLSVerify=true) + Deployment
+    //    + custom verified KEDA APIService + server-managed local v1.apps (skipped).
+    let k3s_snap = root.join("k3s-metrics-and-keda.json");
+    write_bundle(
+        &k3s_snap,
+        vec![
+            sample_local_apiservice("v1.apps", "apps", "v1", "uid-local-apps"),
+            sample_metrics_server_deployment(),
+            sample_remote_apiservice(
+                "v1beta1.external.metrics.k8s.io",
+                "external.metrics.k8s.io",
+                "v1beta1",
+                "uid-as-keda",
+                "keda",
+                "keda-operator-metrics-apiserver",
+                443,
+                false,
+                Some(CA_B64),
+            ),
+            sample_remote_apiservice(
+                "v1beta1.metrics.k8s.io",
+                "metrics.k8s.io",
+                "v1beta1",
+                "uid-as-metrics",
+                "kube-system",
+                "metrics-server",
+                443,
+                true,
+                None,
+            ),
+        ],
+    );
+
+    let before = snapshot_tree(&root);
+    let args = ["migrate", "preflight", s(&k3s_snap), "-o", "json"];
+    let o1 = cli(&args);
+    let o2 = cli(&args);
+    assert_eq!(o1.code, 0, "stdout={} stderr={}", o1.stdout, o1.stderr);
+    assert!(o1.stderr.is_empty());
+    assert_eq!(o1.stdout, o2.stdout, "JSON output must be deterministic");
+    assert_eq!(before, snapshot_tree(&root), "preflight must be read-only");
+    assert!(!o1.stdout.contains(CA_B64), "caBundle base64 must not leak");
+    assert!(!o1.stdout.contains(CA_RAW), "caBundle bytes must not leak");
+
+    let v = parse_json(&o1.stdout);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["has_warnings"], true);
+    assert_eq!(v["counts"]["block"], 0);
+    assert!(
+        v["offline_limits"].as_array().unwrap().iter().any(|l| l
+            .as_str()
+            .unwrap_or("")
+            .contains("remote APIService TLS reachability")),
+        "missing APIService offline limit: {}",
+        v["offline_limits"]
+    );
+
+    let c = find_check(&v, "snapshot.api_services");
+    assert_eq!(c["status"], "warn");
+    assert_eq!(c["category"], "snapshot");
+    let d = &c["details"];
+    assert_eq!(d["remote_count"], 2);
+    assert_eq!(d["insecure_count"], 1);
+    assert_eq!(d["verified_count"], 1);
+    assert_eq!(d["verified_with_ca_bundle_count"], 1);
+    assert_eq!(d["default_k3s_metrics_server_insecure"], true);
+    assert_eq!(d["overrides_builtin_metrics_insecure"], true);
+    assert_eq!(d["metrics_server_deployment_present"], true);
+    assert_eq!(d["strict_tls_default"], true);
+    let insec = d["insecure_apiservices"].as_array().unwrap();
+    assert_eq!(insec.len(), 1);
+    assert_eq!(insec[0]["name"], "v1beta1.metrics.k8s.io");
+    assert_eq!(insec[0]["service"], "kube-system/metrics-server");
+    assert_eq!(insec[0]["is_default_k3s_metrics_server"], true);
+    assert_eq!(insec[0]["overrides_builtin_metrics"], true);
+    assert_eq!(insec[0]["insecure_skip_tls_verify"], true);
+    let pres = d["preserved_apiservices"].as_array().unwrap();
+    assert_eq!(pres.len(), 1);
+    assert_eq!(pres[0]["name"], "v1beta1.external.metrics.k8s.io");
+    assert_eq!(pres[0]["has_ca_bundle"], true);
+    assert_eq!(pres[0]["insecure_skip_tls_verify"], false);
+
+    let msg = c["message"].as_str().unwrap();
+    for needle in [
+        "apiregistration.k8s.io/v1 APIService v1beta1.metrics.k8s.io",
+        "kube-system/metrics-server",
+        "Deployment kube-system/metrics-server",
+        "insecureSkipTLSVerify=true",
+        "overrides RustKube's built-in local metrics API",
+        "allow_insecure_apiservice_tls=false",
+        "Available=False / FailedDiscoveryCheck",
+        "503",
+        "kubectl top",
+        "v1beta1.external.metrics.k8s.io",
+        "preserved as imported",
+    ] {
+        assert!(msg.contains(needle), "message missing `{needle}`: {msg}");
+    }
+
+    let rem = c["remediation"].as_str().unwrap();
+    for needle in [
+        "do not pass --allow-insecure-apiservice-tls",
+        "never automatically deletes or mutates",
+        "do not delete the kube-system/metrics-server Deployment or Service",
+        "kubectl get apiservice v1beta1.metrics.k8s.io -o yaml > v1beta1.metrics.k8s.io.backup.yaml",
+        "kubectl delete apiservice v1beta1.metrics.k8s.io",
+        "Available=True (Local",
+        "kubectl top nodes",
+        "spec.caBundle",
+        "v1beta1.external.metrics.k8s.io",
+        "untouched",
+    ] {
+        assert!(
+            rem.contains(needle),
+            "remediation missing `{needle}`: {rem}"
+        );
+    }
+
+    // Text output is deterministic and includes the check + remediation.
+    let t1 = cli(&["migrate", "preflight", s(&k3s_snap)]);
+    let t2 = cli(&["migrate", "preflight", s(&k3s_snap)]);
+    assert_eq!(t1.code, 0);
+    assert_eq!(t1.stdout, t2.stdout);
+    assert!(t1.stdout.contains("snapshot.api_services"));
+    assert!(t1.stdout.contains("v1beta1.metrics.k8s.io.backup.yaml"));
+    assert!(!t1.stdout.contains(CA_B64));
+
+    // `migrate import-snapshot --precheck` prints a concise note in text mode and still
+    // plans importing both external APIServices unchanged (no automatic deletion/mutation).
+    let pre_txt = cli(&["migrate", "import-snapshot", s(&k3s_snap), "--precheck"]);
+    assert_eq!(pre_txt.code, 0, "{}", pre_txt.stderr);
+    assert!(
+        pre_txt.stdout.contains("insecureSkipTLSVerify=true")
+            && pre_txt.stdout.contains("v1beta1.metrics.k8s.io")
+            && pre_txt.stdout.contains("kubectl top"),
+        "{}",
+        pre_txt.stdout
+    );
+    let pre_json = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&k3s_snap),
+        "--precheck",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(pre_json.code, 0, "{}", pre_json.stderr);
+    let pre_v = parse_json(&pre_json.stdout);
+    assert_eq!(pre_v["ok"], true);
+    assert_eq!(pre_v["resources"]["apiservices.apiregistration.k8s.io"], 2);
+
+    // 1b. Default K3s v1beta1.metrics.k8s.io without the Deployment in the snapshot still warns
+    //     with default_k3s_metrics_server_insecure=true and metrics_server_deployment_present=false.
+    let k3s_no_dep = root.join("k3s-metrics-no-dep.json");
+    write_bundle(
+        &k3s_no_dep,
+        vec![sample_remote_apiservice(
+            "v1beta1.metrics.k8s.io",
+            "metrics.k8s.io",
+            "v1beta1",
+            "uid-as-metrics-nodep",
+            "kube-system",
+            "metrics-server",
+            443,
+            true,
+            None,
+        )],
+    );
+    let o_nodep = cli(&["migrate", "preflight", s(&k3s_no_dep), "-o", "json"]);
+    assert_eq!(o_nodep.code, 0, "{}", o_nodep.stdout);
+    let v_nodep = parse_json(&o_nodep.stdout);
+    let c_nodep = find_check(&v_nodep, "snapshot.api_services");
+    assert_eq!(c_nodep["status"], "warn");
+    assert_eq!(
+        c_nodep["details"]["default_k3s_metrics_server_insecure"],
+        true
+    );
+    assert_eq!(
+        c_nodep["details"]["metrics_server_deployment_present"],
+        false
+    );
+    assert!(
+        !c_nodep["message"]
+            .as_str()
+            .unwrap()
+            .contains("Deployment kube-system/metrics-server")
+    );
+
+    // 2. Only verified remote APIServices (including verified v1beta1.metrics.k8s.io) -> pass.
+    let verified_snap = root.join("verified-only.json");
+    write_bundle(
+        &verified_snap,
+        vec![
+            sample_remote_apiservice(
+                "v1beta1.metrics.k8s.io",
+                "metrics.k8s.io",
+                "v1beta1",
+                "uid-as-metrics-ok",
+                "kube-system",
+                "metrics-server",
+                443,
+                false,
+                Some(CA_B64),
+            ),
+            sample_remote_apiservice(
+                "v1beta1.external.metrics.k8s.io",
+                "external.metrics.k8s.io",
+                "v1beta1",
+                "uid-as-keda-ok",
+                "keda",
+                "keda-operator-metrics-apiserver",
+                443,
+                false,
+                Some(CA_B64),
+            ),
+        ],
+    );
+    let o_ver = cli(&["migrate", "preflight", s(&verified_snap), "-o", "json"]);
+    assert_eq!(o_ver.code, 0, "{}", o_ver.stdout);
+    let v_ver = parse_json(&o_ver.stdout);
+    let c_ver = find_check(&v_ver, "snapshot.api_services");
+    assert_eq!(c_ver["status"], "pass");
+    assert_eq!(c_ver["details"]["insecure_count"], 0);
+    assert_eq!(c_ver["details"]["verified_count"], 2);
+    assert_eq!(c_ver["details"]["verified_with_ca_bundle_count"], 2);
+    assert_eq!(c_ver["remediation"], "");
+    let pre_ver = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&verified_snap),
+        "--precheck",
+    ]);
+    assert_eq!(pre_ver.code, 0);
+    assert!(!pre_ver.stdout.contains("insecureSkipTLSVerify"));
+
+    // 3. Non-default insecure v1beta1.metrics.k8s.io + non-metrics insecure APIService.
+    let other_snap = root.join("other-insecure.json");
+    write_bundle(
+        &other_snap,
+        vec![
+            sample_remote_apiservice(
+                "v1alpha1.wardle.example.com",
+                "wardle.example.com",
+                "v1alpha1",
+                "uid-as-wardle",
+                "wardle",
+                "api",
+                8443,
+                true,
+                None,
+            ),
+            sample_remote_apiservice(
+                "v1beta1.metrics.k8s.io",
+                "metrics.k8s.io",
+                "v1beta1",
+                "uid-as-custom-metrics",
+                "monitoring",
+                "custom-metrics-server",
+                443,
+                true,
+                None,
+            ),
+        ],
+    );
+    let o_other = cli(&["migrate", "preflight", s(&other_snap), "-o", "json"]);
+    assert_eq!(o_other.code, 0, "{}", o_other.stdout);
+    let v_other = parse_json(&o_other.stdout);
+    let c_other = find_check(&v_other, "snapshot.api_services");
+    assert_eq!(c_other["status"], "warn");
+    assert_eq!(
+        c_other["details"]["default_k3s_metrics_server_insecure"],
+        false
+    );
+    assert_eq!(
+        c_other["details"]["overrides_builtin_metrics_insecure"],
+        true
+    );
+    assert_eq!(c_other["details"]["insecure_count"], 2);
+    let rem_other = c_other["remediation"].as_str().unwrap();
+    assert!(
+        rem_other.contains("monitoring/custom-metrics-server"),
+        "{rem_other}"
+    );
+    assert!(
+        rem_other.contains("v1alpha1.wardle.example.com"),
+        "{rem_other}"
+    );
+    assert!(
+        rem_other.contains("no local controller will re-register them"),
+        "{rem_other}"
+    );
+
+    // 4. Non-metrics insecure APIService alone -> must not suggest deleting any APIService.
+    let wardle_only = root.join("wardle-only.json");
+    write_bundle(
+        &wardle_only,
+        vec![sample_remote_apiservice(
+            "v1alpha1.wardle.example.com",
+            "wardle.example.com",
+            "v1alpha1",
+            "uid-as-wardle-only",
+            "wardle",
+            "api",
+            8443,
+            true,
+            None,
+        )],
+    );
+    let o_w = cli(&["migrate", "preflight", s(&wardle_only), "-o", "json"]);
+    assert_eq!(o_w.code, 0, "{}", o_w.stdout);
+    let v_w = parse_json(&o_w.stdout);
+    let c_w = find_check(&v_w, "snapshot.api_services");
+    assert_eq!(c_w["status"], "warn");
+    assert_eq!(c_w["details"]["overrides_builtin_metrics_insecure"], false);
+    assert!(
+        !c_w["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("kubectl delete apiservice"),
+        "must not advise deleting non-metrics APIService: {}",
+        c_w["remediation"]
+    );
+
+    // 5. Zero remote APIServices (only local automanaged) -> pass; no/missing snapshot -> unverified.
+    let empty_snap = root.join("empty.json");
+    write_bundle(
+        &empty_snap,
+        vec![
+            sample_cm("only-cm", "uid-cm-only"),
+            sample_local_apiservice(
+                "v1beta1.metrics.k8s.io",
+                "metrics.k8s.io",
+                "v1beta1",
+                "uid-loc-m",
+            ),
+        ],
+    );
+    let o_empty = cli(&["migrate", "preflight", s(&empty_snap), "-o", "json"]);
+    assert_eq!(o_empty.code, 0, "{}", o_empty.stdout);
+    let v_empty = parse_json(&o_empty.stdout);
+    let c_empty = find_check(&v_empty, "snapshot.api_services");
+    assert_eq!(c_empty["status"], "pass");
+    assert_eq!(c_empty["details"]["remote_count"], 0);
+
+    let o_none = cli(&["migrate", "preflight", "-o", "json"]);
+    assert_eq!(o_none.code, 0);
+    assert_eq!(
+        find_check(&parse_json(&o_none.stdout), "snapshot.api_services")["status"],
+        "unverified"
+    );
+
+    let o_miss = cli(&[
+        "migrate",
+        "preflight",
+        s(&root.join("missing.db")),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o_miss.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o_miss.stdout), "snapshot.api_services")["status"],
+        "unverified"
+    );
+
+    // 6. CLI help surfaces aggregated APIService guidance.
+    assert!(
+        cli(&["migrate", "--help"])
+            .stdout
+            .contains("aggregated APIServices")
+    );
+    assert!(
+        cli(&["migrate", "preflight", "--help"])
+            .stdout
+            .contains("v1beta1.metrics.k8s.io")
+    );
+}

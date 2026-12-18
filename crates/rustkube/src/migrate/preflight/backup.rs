@@ -18,7 +18,7 @@ use super::storage::{SnapshotInventory, path_within};
 use super::{Check, Status};
 
 /// Evidence that cannot be established by an offline, read-only preflight.
-pub(super) const OFFLINE_LIMITS: [&str; 7] = [
+pub(super) const OFFLINE_LIMITS: [&str; 8] = [
     "restore drill not executed: checking backup presence or checksums does not prove the backup can be restored cleanly",
     "off-host durability not verified: confirm backups are replicated outside the target host failure domain",
     "point-in-time consistency between the control-plane snapshot and separate PV/hostPath backups is not verified",
@@ -26,6 +26,7 @@ pub(super) const OFFLINE_LIMITS: [&str; 7] = [
     "live image pullability from external or unprobed registries (including private credentials) is not verified",
     "external consumers of legacy ServiceAccount tokens (CI/CD, scripts, monitoring) cannot be discovered from cluster state",
     "preserved Node live join is not verified: imported Nodes may initially report Ready with stale snapshot heartbeats; confirm unchanged metadata.uid, a strictly newer Ready lastHeartbeatTime, a RustKube kubeletVersion, and a fresh kube-node-lease renewTime",
+    "remote APIService TLS reachability is not verified offline: after cutover confirm custom verified providers report Available=True and v1beta1.metrics.k8s.io reports Available=True (Local or verified remote) before relying on kubectl top",
 ];
 
 /// Inputs for backup preflight checks.
