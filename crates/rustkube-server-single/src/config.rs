@@ -765,6 +765,10 @@ pub struct AuthAuditFilePaths {
     /// Optional `SubjectAccessReview` webhook kubeconfig file
     /// (`--authorization-webhook-config-file`).
     pub authorization_webhook_config_file: Option<PathBuf>,
+    /// `true` when `--anonymous-auth` was explicitly passed on the CLI / config file
+    /// (upstream rejects combining `--anonymous-auth` with `anonymous` inside
+    /// `--authentication-config`).
+    pub anonymous_auth_explicit: bool,
 }
 
 /// Upstream `--authorization-mode` choices supported on the external API listener.

@@ -58,6 +58,7 @@ mimalloc = { workspace = true, optional = true }
 rk-admission.workspace = true
 rk-apf.workspace = true
 rk-api-apps.workspace = true
+rk-api-authentication.workspace = true
 rk-api-certificates.workspace = true
 rk-api-coordination.workspace = true
 rk-api-core.workspace = true
@@ -129,6 +130,7 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 # The `--features cri` gate test serves a mock CRI v1 runtime (`tonic` server)
 # on a real Unix socket; dev-only, never in a shipped closure.
 prost = "0.13"
+proptest.workspace = true
 rk-api-admissionregistration.workspace = true
 rk-api-autoscaling.workspace = true
 rk-api-batch.workspace = true

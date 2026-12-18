@@ -15,7 +15,6 @@ use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use ring::rand::SecureRandom as _;
-use rk_authn::AuthenticationConfiguration;
 use rk_authz::{Attributes, Authorizer, AuthorizerResult, Decision, Target};
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity};
 use tokio::net::TcpStream;
@@ -64,7 +63,7 @@ pub enum AuthorizerType {
 
 /// Reads a bounded regular config file (`fstat` + `Read::take`), failing closed
 /// before allocating unbounded memory on oversized or special files.
-fn read_bounded_config_file(path: &Path, label: &str) -> Result<String, ServerError> {
+pub(crate) fn read_bounded_config_file(path: &Path, label: &str) -> Result<String, ServerError> {
     let file = std::fs::File::open(path)
         .map_err(|e| err_config(format!("read {label} {}: {e}", path.display())))?;
     let meta = file
@@ -110,6 +109,10 @@ pub struct WebhookEndpoint {
     pub bearer_token: Option<Zeroizing<String>>,
     /// Optional CA PEM from kubeconfig `certificate-authority-data` or file.
     pub ca_pem: Option<String>,
+    /// Optional client certificate chain PEM for mTLS webhooks.
+    pub client_cert_pem: Option<String>,
+    /// Optional client private key PEM for mTLS webhooks (zeroized on drop).
+    pub client_key_pem: Option<Zeroizing<String>>,
     /// Whether TLS certificate verification is skipped (`insecure-skip-tls-verify`).
     pub insecure_skip_tls_verify: bool,
     /// Pre-built TLS connector cached for HTTPS endpoints (avoids per-request PEM decode).
@@ -131,6 +134,11 @@ impl core::fmt::Debug for WebhookEndpoint {
                 &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("ca_pem_present", &self.ca_pem.is_some())
+            .field("client_cert_present", &self.client_cert_pem.is_some())
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("insecure_skip_tls_verify", &self.insecure_skip_tls_verify)
             .field("tls_connector_cached", &self.tls_connector.is_some())
             .finish()
@@ -142,6 +150,8 @@ impl PartialEq for WebhookEndpoint {
         self.server == other.server
             && self.bearer_token == other.bearer_token
             && self.ca_pem == other.ca_pem
+            && self.client_cert_pem == other.client_cert_pem
+            && self.client_key_pem == other.client_key_pem
             && self.insecure_skip_tls_verify == other.insecure_skip_tls_verify
     }
 }
@@ -160,31 +170,61 @@ impl WebhookEndpoint {
         ca_pem: Option<String>,
         insecure_skip_tls_verify: bool,
     ) -> Result<Self, ServerError> {
+        crate::webhook_kubeconfig::validate_webhook_url(&server)?;
         let mut ep = Self {
             server,
             bearer_token: bearer_token.map(Zeroizing::new),
             ca_pem,
+            client_cert_pem: None,
+            client_key_pem: None,
             insecure_skip_tls_verify,
             tls_connector: None,
             cached_trust_digest: [0u8; 32],
             pool: Arc::new(WebhookConnPool::new()),
         };
-        ep.cached_trust_digest = ep.trust_digest();
-        if !ep.server.starts_with("http://") {
-            let cfg = build_webhook_tls_config(&ep).map_err(err_config)?;
-            ep.tls_connector = Some(tokio_rustls::TlsConnector::from(Arc::new(cfg)));
-        }
+        ep.refresh_tls()?;
         Ok(ep)
+    }
+
+    /// Attaches a client certificate chain and private key for mTLS webhook requests.
+    ///
+    /// # Errors
+    /// [`ServerError`] if the PEM material or resulting TLS configuration is invalid.
+    pub fn with_client_cert(
+        mut self,
+        cert_pem: String,
+        key_pem: String,
+    ) -> Result<Self, ServerError> {
+        self.client_cert_pem = Some(cert_pem);
+        self.client_key_pem = Some(Zeroizing::new(key_pem));
+        self.refresh_tls()?;
+        Ok(self)
+    }
+
+    fn refresh_tls(&mut self) -> Result<(), ServerError> {
+        self.cached_trust_digest = self.trust_digest();
+        if !self.server.starts_with("http://") {
+            let cfg = build_webhook_tls_config(self).map_err(err_config)?;
+            self.tls_connector = Some(tokio_rustls::TlsConnector::from(Arc::new(cfg)));
+        }
+        Ok(())
     }
 
     fn trust_digest(&self) -> [u8; 32] {
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
         ctx.update(&[u8::from(self.insecure_skip_tls_verify)]);
-        if let Some(pem) = &self.ca_pem {
-            ctx.update(&[1]);
-            ctx.update(pem.as_bytes());
-        } else {
-            ctx.update(&[0]);
+        for opt in [
+            self.ca_pem.as_deref(),
+            self.client_cert_pem.as_deref(),
+            self.client_key_pem.as_deref().map(String::as_str),
+        ] {
+            if let Some(pem) = opt {
+                ctx.update(&[1]);
+                ctx.update(&(pem.len() as u64).to_le_bytes());
+                ctx.update(pem.as_bytes());
+            } else {
+                ctx.update(&[0]);
+            }
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(ctx.finish().as_ref());
@@ -209,45 +249,15 @@ impl WebhookEndpoint {
     /// [`ServerError`] on missing server URL or malformed kubeconfig.
     pub fn from_kubeconfig_file(path: &Path) -> Result<Self, ServerError> {
         let raw = read_bounded_config_file(path, "webhook kubeconfig")?;
-        Self::parse_kubeconfig(&raw)
+        crate::webhook_kubeconfig::parse_kubeconfig_with_base(&raw, path.parent())
     }
 
     /// Parses a Kubernetes webhook kubeconfig string (YAML or JSON).
     ///
     /// # Errors
-    /// [`ServerError`] on missing `clusters[0].cluster.server` or invalid CA PEM.
+    /// [`ServerError`] on malformed kubeconfig, invalid URL, or invalid TLS material.
     pub fn parse_kubeconfig(raw: &str) -> Result<Self, ServerError> {
-        let val = parse_yaml_or_json(raw)?;
-        let cluster = val
-            .get("clusters")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("cluster"))
-            .ok_or_else(|| err_config("webhook kubeconfig missing clusters[0].cluster"))?;
-        let server = cluster
-            .get("server")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| err_config("webhook kubeconfig missing cluster.server"))?
-            .to_owned();
-        let insecure_skip_tls_verify = cluster
-            .get("insecure-skip-tls-verify")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let ca_pem = cluster
-            .get("certificate-authority-data")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|b64| decode_base64_standard(b64).ok())
-            .and_then(|b| String::from_utf8(b).ok());
-        let bearer_token = val
-            .get("users")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(|u| u.get("user"))
-            .and_then(|u| u.get("token"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        Self::new(server, bearer_token, ca_pem, insecure_skip_tls_verify)
+        crate::webhook_kubeconfig::parse_kubeconfig_with_base(raw, None)
     }
 }
 
@@ -424,21 +434,7 @@ fn parse_authorizer_entry(val: &serde_json::Value) -> Result<AuthorizerConfigEnt
     }
 }
 
-/// Loads an upstream `apiserver.config.k8s.io/v1` `AuthenticationConfiguration`
-/// from either YAML or JSON.
-///
-/// # Errors
-/// [`ServerError`] on read, parse, or validation error.
-pub fn load_authentication_config_file(
-    path: &Path,
-) -> Result<AuthenticationConfiguration, ServerError> {
-    let raw = read_bounded_config_file(path, "--authentication-config")?;
-    let val = parse_yaml_or_json(&raw)?;
-    let json = serde_json::to_string(&val)
-        .map_err(|e| err_config(format!("convert AuthenticationConfiguration: {e}")))?;
-    AuthenticationConfiguration::from_json(&json)
-        .map_err(|e| err_config(format!("invalid --authentication-config: {e}")))
-}
+pub use crate::external_auth::load_authentication_config_file;
 
 // ============================================================================
 // WebhookAuthorizer (`authorization.k8s.io/v1` SubjectAccessReview)
@@ -1366,6 +1362,7 @@ async fn acquire_webhook_sender(
 
 fn build_webhook_request(
     endpoint: &WebhookEndpoint,
+    method: &http::Method,
     host: &str,
     port: u16,
     path_and_query: &str,
@@ -1373,9 +1370,11 @@ fn build_webhook_request(
     is_h2: bool,
 ) -> Result<http::Request<Full<Bytes>>, String> {
     let mut req_builder = http::Request::builder()
-        .method(http::Method::POST)
-        .header(http::header::CONTENT_TYPE, "application/json")
+        .method(method.clone())
         .header(http::header::ACCEPT, "application/json");
+    if *method == http::Method::POST {
+        req_builder = req_builder.header(http::header::CONTENT_TYPE, "application/json");
+    }
     if is_h2 {
         req_builder = req_builder
             .version(http::Version::HTTP_2)
@@ -1397,11 +1396,12 @@ fn build_webhook_request(
         .map_err(|e| format!("build webhook request: {e}"))
 }
 
-async fn post_webhook_json(
+pub(crate) async fn send_webhook_request(
     endpoint: &WebhookEndpoint,
-    json_body: &str,
+    method: http::Method,
+    payload: Bytes,
     timeout: Duration,
-) -> Result<serde_json::Value, String> {
+) -> Result<Bytes, String> {
     let uri: http::Uri = endpoint
         .server
         .parse()
@@ -1426,7 +1426,6 @@ async fn post_webhook_json(
     let path_and_query = uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
-    let payload = Bytes::from(json_body.to_owned());
     let trust = endpoint.trust_digest();
 
     tokio::time::timeout(timeout, async move {
@@ -1434,6 +1433,7 @@ async fn post_webhook_json(
             acquire_webhook_sender(endpoint, scheme, host, port, trust).await?;
         let req = build_webhook_request(
             endpoint,
+            &method,
             host,
             port,
             path_and_query,
@@ -1464,6 +1464,7 @@ async fn post_webhook_json(
                 }
                 let retry_req = build_webhook_request(
                     endpoint,
+                    &method,
                     host,
                     port,
                     path_and_query,
@@ -1491,32 +1492,28 @@ async fn post_webhook_json(
             return Err(format!("webhook returned HTTP {}", status.as_u16()));
         }
         endpoint.pool.put_idle(scheme, host, port, trust, sender);
-        serde_json::from_slice(&collected).map_err(|e| format!("parse webhook JSON response: {e}"))
+        Ok(collected)
     })
     .await
     .map_err(|_err| format!("webhook timed out after {}ms", timeout.as_millis()))?
 }
 
+async fn post_webhook_json(
+    endpoint: &WebhookEndpoint,
+    json_body: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let body = Bytes::from(json_body.to_owned());
+    let collected = send_webhook_request(endpoint, http::Method::POST, body, timeout).await?;
+    serde_json::from_slice(&collected).map_err(|e| format!("parse webhook JSON response: {e}"))
+}
+
 fn build_webhook_tls_config(endpoint: &WebhookEndpoint) -> Result<rustls::ClientConfig, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    if let Some(pem) = &endpoint.ca_pem {
-        for cert in rk_authn::decode_pem_all(pem, "CERTIFICATE")
-            .map_err(|e| format!("decode webhook CA PEM: {e}"))?
-        {
-            roots
-                .add(rustls_pki_types::CertificateDer::from(cert))
-                .map_err(|e| format!("add webhook CA cert: {e}"))?;
-        }
-    }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(cfg)
+    crate::webhook_kubeconfig::build_tls_config(
+        endpoint.ca_pem.as_deref(),
+        endpoint.client_cert_pem.as_deref(),
+        endpoint.client_key_pem.as_ref(),
+    )
 }
 
 pub(crate) fn parse_go_duration(s: &str) -> Result<Duration, ServerError> {

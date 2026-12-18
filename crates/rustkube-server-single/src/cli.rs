@@ -191,6 +191,9 @@ Options:
   --kms-socket <PATH>          Encrypt Secrets at rest via external KMS v2 gRPC Unix socket
   --kms-config <PATH>          JSON KMS encryption-at-rest config file (local keyFile/keyId may
                                list decrypt-only `previousKeys` for a KEK rotation)
+  --encryption-provider-config <PATH>
+                               Upstream apiserver.config.k8s.io/v1 EncryptionConfiguration file
+                               (mutually exclusive with --kms-key-file / --kms-socket / --kms-config)
   --reseal-encryption-marker   KMS key rotation: open the store with the same flags, re-seal the
                                cluster KMS canary under the CURRENT KMS write key, then exit
                                without serving (HA: stop every voter, run each once with this)
@@ -269,8 +272,12 @@ Options:
   --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
                                built-in local.csi.rustkube.io driver (Retain policy; requires
                                source PVs patched to Retain and per-PV ownership-handoff)
-  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema,
-                               not Kubernetes audit.k8s.io/v1 Event)
+  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema, or
+                               upstream audit.k8s.io/v1 Event when --audit-policy-file is set)
+  --audit-policy-file <PATH>   Upstream audit.k8s.io/v1 Policy YAML/JSON filtering audit events
+  --audit-webhook-config-file <PATH>
+                               Kubeconfig file for batched async audit.k8s.io/v1 EventList POSTs
+                               (defaults to Metadata level when --audit-policy-file is unset)
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
@@ -330,14 +337,23 @@ Options:
   --admission-webhook-client-key <PATH>
                                PEM private key for --admission-webhook-client-cert (0600)
   --token-auth-file <PATH>     CSV static bearer token file (`token,user,uid[,groups]`)
+  --authentication-config <PATH>
+                               Upstream AuthenticationConfiguration (OIDC JWT & anonymous rules)
+  --authentication-token-webhook-config-file <PATH>
+                               Kubeconfig for external TokenReview webhook authenticator
   --client-ca-file <PATH>      Extra PEM client CA bundle trusted for mTLS authn (repeatable)
   --enable-admission-plugins <LIST>
                                Admission plugins to enable, comma-separated / repeatable
   --disable-admission-plugins <LIST>
                                Admission plugins to disable, comma-separated / repeatable
                                (must not overlap --enable-admission-plugins)
-  --authorization-mode <LIST>  Ordered external authorization modes: Node, RBAC, AlwaysAllow,
-                               AlwaysDeny (comma-separated / repeatable; default: Node,RBAC)
+  --authorization-mode <LIST>  Ordered modes: Node, RBAC, Webhook, AlwaysAllow, AlwaysDeny
+                               (comma-separated / repeatable; default: Node,RBAC)
+  --authorization-config <PATH>
+                               Upstream apiserver.config.k8s.io/v1 AuthorizationConfiguration
+  --authorization-webhook-config-file <PATH>
+                               Kubeconfig file for an external authorization.k8s.io/v1
+                               SubjectAccessReview webhook authorizer
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
@@ -1158,7 +1174,10 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--allow-absolute-oci-tar-paths" => |c, on| c.allow_absolute_oci_tar_paths = on,
         "--clear-device-plugin-sockets" => |c, on| c.clear_device_plugin_sockets = on,
         "--allow-volatile-wal" => |c, on| c.wal.allow_volatile = on,
-        "--anonymous-auth" => |c, on| c.anonymous_auth = on,
+        "--anonymous-auth" => |c, on| {
+            c.anonymous_auth = on;
+            c.auth_audit_files.anonymous_auth_explicit = true;
+        },
         "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,
         "--no-local-csi" => |c, on| c.local_csi = !on,
         "--adopt-k3s-local-path" => |c, on| c.adopt_k3s_local_path = on,
@@ -2902,6 +2921,7 @@ mod tests {
         assert!(!parse("enable-metrics-api: true\n", &["--no-metrics-api"]));
     }
 
+    mod auth_audit_tests;
     mod device_plugin_tests;
 
     #[test]

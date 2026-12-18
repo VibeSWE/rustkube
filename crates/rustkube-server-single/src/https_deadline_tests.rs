@@ -222,6 +222,7 @@ fn listener<S: rk_store_api::KvStore>(
         node_proxy: None,
         apf,
         body_read_timeout: Duration::from_secs(10),
+        anonymous_conditions: None,
         stop,
     })
 }
