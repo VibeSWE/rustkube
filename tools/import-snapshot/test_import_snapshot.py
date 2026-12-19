@@ -171,7 +171,8 @@ def check_report(name: str, rc: int, rep: dict[str, Any], fx: Fixture, *, bundle
         f"{name}: import_baseline_records {baseline_records!r} < 4 (4 RBAC objects in fixture)",
     )
     # + bootstrap marker + rollback import-baseline records + baseline-complete marker
-    total = fixture.CRD_COUNT + custom + builtin + 3 + 1 + baseline_records + 1
+    # + secrets-encryption marker (import_kms::seal_plan)
+    total = fixture.CRD_COUNT + custom + builtin + 3 + 1 + baseline_records + 1 + 1
     expect(rep.get("store_keys") == total, f"{name}: store_keys {rep.get('store_keys')} != {total}")
     if not bundle:
         skipped = sorted(i["key"] for i in rep.get("skipped_keys", []))
@@ -190,9 +191,37 @@ def checkpoint_bytes(data_dir: Path) -> bytes:
     return files[0].read_bytes()
 
 
+def checkpoint_sqlite_copy(src: Path, dst_dir: Path) -> Path:
+    """Operator workflow (RC16FA-03-E): copy state.db + state.db-wal together and checkpoint."""
+    shutil.rmtree(dst_dir, ignore_errors=True)
+    dst_dir.mkdir(parents=True)
+    dst = dst_dir / src.name
+    shutil.copyfile(src, dst)
+    wal = Path(str(src) + "-wal")
+    if wal.exists():
+        shutil.copyfile(wal, Path(str(dst) + "-wal"))
+    con = sqlite3.connect(str(dst), isolation_level=None)
+    try:
+        res = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        expect(res is not None and res[0] == 0, f"sqlite wal_checkpoint failed: {res}")
+    finally:
+        con.close()
+    return dst
+
+
 def run_imports(imp: Importer, fx: Fixture, srcs: dict[str, Path], bad: Path, work: Path) -> tuple[Path, str]:
+    # RC16FA-03-D / RC16FA-03-E: an uncheckpointed state.db-wal sidecar must be refused.
+    dd_wal = work / "dry-sqlite-wal"
+    rc, rep = imp.run(srcs["sqlite"], dd_wal, "--dry-run")
+    expect(rc == EXIT_REFUSED and not dd_wal.exists(), f"uncheckpointed sqlite WAL: exit {rc}, want {EXIT_REFUSED}")
+    log("PASS uncheckpointed kine state.db-wal is refused (exit 4) and writes nothing")
+
+    # Follow the documented operator workflow: copy state.db + state.db-wal and checkpoint the copy.
+    sqlite_clean = checkpoint_sqlite_copy(srcs["sqlite"], work / "sqlite-checkpointed")
+    run_srcs = {"etcd": srcs["etcd"], "sqlite": sqlite_clean, "bundle": srcs["bundle"]}
+
     shas: dict[str, str] = {}
-    for fmt, src in srcs.items():
+    for fmt, src in run_srcs.items():
         dd = work / f"dry-{fmt}"
         rc, rep = imp.run(src, dd, "--dry-run")
         check_report(f"dry-run {fmt}", rc, rep, fx, bundle=fmt == "bundle")
@@ -211,28 +240,28 @@ def run_imports(imp: Importer, fx: Fixture, srcs: dict[str, Path], bad: Path, wo
     log("PASS a schema-invalid custom resource fails closed (exit 6) and is listed")
 
     data = work / "data"
-    rc, rep = imp.run(srcs["etcd"], data)
+    rc, rep = imp.run(run_srcs["etcd"], data)
     check_report("import etcd", rc, rep, fx, bundle=False)
     expect(rep.get("checkpoint_sha256") == shas["etcd"], "import sha != dry-run sha")
     expect(rep.get("replaced_store") in (None, ""), f"fresh import replaced {rep.get('replaced_store')}")
     first = checkpoint_bytes(data)
-    rc, rep = imp.run(srcs["etcd"], data)
+    rc, rep = imp.run(run_srcs["etcd"], data)
     expect(rc == EXIT_REFUSED, f"re-import without --force: exit {rc}, want {EXIT_REFUSED}")
     expect(checkpoint_bytes(data) == first, "refused re-import changed the store")
-    rc, rep = imp.run(srcs["etcd"], data, "--force")
-    check_report("re-import --force", rc, rep, fx, bundle=False)
-    expect(rep.get("previous_identical") is True, "--force re-import: previous_identical != true")
-    expect(checkpoint_bytes(data) == first, "--force re-import is not byte-identical")
-    for old in data.glob("store.pre-import-*"):
-        shutil.rmtree(old)
-    log("PASS import, refused re-import (exit 4), byte-identical --force re-import")
+    rc, rep = imp.run(run_srcs["etcd"], data, "--force")
+    expect(rc == EXIT_REFUSED, f"re-import --force over live store: exit {rc}, want {EXIT_REFUSED}")
+    expect(checkpoint_bytes(data) == first, "refused --force re-import changed the store")
+    rc, rep = imp.run(run_srcs["etcd"], work / "data-repeat")
+    check_report("repeat import etcd", rc, rep, fx, bundle=False)
+    expect(checkpoint_bytes(work / "data-repeat") == first, "repeat etcd import is not byte-identical")
+    log("PASS import, refused overwrite (with and without --force, exit 4), byte-identical repeat import")
 
-    rc, rep = imp.run(srcs["sqlite"], work / "data-kine")
+    rc, rep = imp.run(run_srcs["sqlite"], work / "data-kine")
     check_report("import kine", rc, rep, fx, bundle=False)
     expect(checkpoint_bytes(work / "data-kine") == first, "kine import differs from the etcd import")
-    rc, rep = imp.run(srcs["bundle"], work / "data-bundle")
+    rc, rep = imp.run(run_srcs["bundle"], work / "data-bundle")
     check_report("import bundle", rc, rep, fx, bundle=True)
-    log("PASS kine state.db(+WAL) import is byte-identical to the etcd import; bundle imports")
+    log("PASS checkpointed kine state.db import is byte-identical to the etcd import; bundle imports")
     return data, shas["etcd"]
 
 
