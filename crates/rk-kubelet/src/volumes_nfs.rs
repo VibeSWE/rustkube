@@ -236,7 +236,7 @@ pub(crate) fn nfs_claim(
         server: nfs.server.clone(),
         path: nfs.path.clone(),
         read_only: nfs.read_only,
-        mount_options: pv.spec.mount_options.clone(),
+        mount_options: crate::csi_claim::pv_mount_options(pv),
     }))
 }
 
@@ -728,5 +728,29 @@ mod tests {
         assert_eq!(m.mounts.borrow().len(), 2);
 
         let _cleanup = std::fs::remove_dir_all(&root).is_err();
+    }
+
+    #[test]
+    fn nfs_claim_reads_beta_mount_options_annotation() {
+        let nfs = v1::NFSVolumeSource {
+            server: "10.244.0.9".to_owned(),
+            path: "/export/pvc-123".to_owned(),
+            read_only: false,
+        };
+        let mut pv = v1::PersistentVolume::default();
+        pv.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            crate::csi_claim::MOUNT_OPTION_ANNOTATION.to_owned(),
+            "vers=3,ro".to_owned(),
+        )]));
+        let ClaimSource::Nfs(nv) = nfs_claim("pv-nfs", &pv, &nfs) else {
+            panic!("expected ClaimSource::Nfs");
+        };
+        assert_eq!(nv.mount_options, vec!["vers=3", "ro"]);
+        let pod = v1::Pod::default();
+        let VolumeKind::Nfs(planned) = plan_claim(&pod, "data", &nv, false).expect("plan") else {
+            panic!("expected VolumeKind::Nfs");
+        };
+        assert!(planned.read_only);
+        assert_eq!(build_mount_options(&planned).as_deref(), Some("vers=3,ro"));
     }
 }

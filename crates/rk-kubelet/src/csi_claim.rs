@@ -510,6 +510,39 @@ impl core::fmt::Debug for crate::volumes::CsiVolume {
     }
 }
 
+/// Upstream `v1.MountOptionAnnotation` (`pkg/apis/core/types.go`): legacy
+/// comma-separated mount options annotation honoured by `MountOptionFromSpec`
+/// ahead of `pv.spec.mountOptions` (used e.g. by `sig-storage/nfs-provisioner`
+/// when `StorageClass.mountOptions` is unset).
+pub(crate) const MOUNT_OPTION_ANNOTATION: &str = "volume.beta.kubernetes.io/mount-options";
+
+/// Resolves a PV's effective mount options, matching upstream
+/// `pkg/volume/util/util.go` `MountOptionFromSpec`: the legacy
+/// `volume.beta.kubernetes.io/mount-options` annotation takes precedence over
+/// `pv.spec.mountOptions` when present, splitting on `,` and dropping empty
+/// entries.
+#[must_use]
+pub(crate) fn pv_mount_options(pv: &v1::PersistentVolume) -> Vec<String> {
+    if let Some(mo) = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(MOUNT_OPTION_ANNOTATION))
+    {
+        return mo
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    pv.spec
+        .mount_options
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect()
+}
+
 /// Upstream `v1.BetaStorageAnnotation` / `util.VolumeGidAnnotationKey`:
 /// supplementary GID added to containers of pods using a bound PV.
 pub const VOLUME_GID_ANNOTATION: &str = "pv.beta.kubernetes.io/gid";
@@ -595,5 +628,26 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Unsupported);
         assert!(e.detail().contains("volumeMode Filesystem"), "{e}");
         assert!(e.detail().contains("specified in volumeDevices"), "{e}");
+    }
+
+    #[test]
+    fn pv_mount_options_honours_beta_annotation_over_spec() {
+        let mut pv = v1::PersistentVolume::default();
+        pv.spec.mount_options = vec!["hard".to_owned(), String::new(), "vers=4.1".to_owned()];
+        assert_eq!(pv_mount_options(&pv), vec!["hard", "vers=4.1"]);
+
+        pv.metadata.annotations = Some(BTreeMap::from([(
+            MOUNT_OPTION_ANNOTATION.to_owned(),
+            "vers=4.0,,nolock".to_owned(),
+        )]));
+        assert_eq!(pv_mount_options(&pv), vec!["vers=4.0", "nolock"]);
+
+        // Upstream MountOptionFromSpec: presence of the beta annotation (even empty)
+        // takes precedence over spec.mountOptions.
+        pv.metadata.annotations = Some(BTreeMap::from([(
+            MOUNT_OPTION_ANNOTATION.to_owned(),
+            String::new(),
+        )]));
+        assert!(pv_mount_options(&pv).is_empty());
     }
 }

@@ -465,6 +465,137 @@ async fn binder_static_binding_reclaim_and_recreated_claim_safety() {
     stop(h).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nfs_pv_recycle_runs_recycler_pod_and_unbinds_to_available() {
+    let server = FakeServer::new();
+    make_ns(&server, "default").await;
+    make_ns(&server, "nfs-ns").await;
+    server.create_now(class("nfs-sc", "Immediate", "kubernetes.io/no-provisioner"));
+
+    let mut nfs_pv = PersistentVolume {
+        metadata: meta("", "nfs-recycle"),
+        ..PersistentVolume::default()
+    };
+    nfs_pv.spec.capacity = Some(BTreeMap::from([("storage".to_owned(), q("1Gi"))]));
+    nfs_pv.spec.access_modes = vec!["ReadWriteMany".to_owned()];
+    "nfs-sc".clone_into(&mut nfs_pv.spec.storage_class_name);
+    "Recycle".clone_into(&mut nfs_pv.spec.persistent_volume_reclaim_policy);
+    nfs_pv.spec.persistent_volume_source.nfs = Some(Box::new(rk_api_core::NFSVolumeSource {
+        server: "10.96.0.42".to_owned(),
+        path: "/exports".to_owned(),
+        read_only: false,
+    }));
+    server.create_now(nfs_pv);
+
+    // Pre-existing unrelated/forged pod with the recycler name must be deleted
+    // and replaced rather than trusted.
+    let mut forged = Pod {
+        metadata: meta("default", "recycler-for-nfs-recycle"),
+        ..Pod::default()
+    };
+    "Succeeded".clone_into(&mut forged.status.phase);
+    server.create_now(forged);
+
+    let h = start(
+        &server,
+        storage_config(&[
+            ControllerName::PersistentVolumeBinder,
+            ControllerName::PvcProtection,
+            ControllerName::PvProtection,
+        ]),
+    )
+    .await;
+
+    eventually(&server, "nfs-ns", "nfs-recycle Available", || {
+        pv_of(&server, "nfs-recycle").is_some_and(|p| p.status.phase == "Available")
+    })
+    .await;
+
+    let mut claim1 = pvc("nfs-ns", "c1", "1Gi", "nfs-sc");
+    claim1.spec.access_modes = vec!["ReadWriteMany".to_owned()];
+    server.create_now(claim1);
+    eventually(&server, "nfs-ns", "c1 Bound", || {
+        pvc_of(&server, "nfs-ns", "c1").is_some_and(|c| c.status.phase == "Bound")
+            && pv_of(&server, "nfs-recycle").is_some_and(|p| p.status.phase == "Bound")
+    })
+    .await;
+
+    // Delete claim -> PV becomes Released, forged pod is replaced by real recycler pod.
+    server.delete_now::<PersistentVolumeClaim>("nfs-ns", "c1");
+    eventually(&server, "default", "real recycler pod created", || {
+        server
+            .get::<Pod>("default", "recycler-for-nfs-recycle")
+            .is_some_and(|p| {
+                p.metadata
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.contains_key("pv.kubernetes.io/recycler-pv-uid"))
+                    && p.spec
+                        .volumes
+                        .first()
+                        .and_then(|v| v.volume_source.nfs.as_deref())
+                        .is_some_and(|n| n.server == "10.96.0.42" && n.path == "/exports")
+            })
+    })
+    .await;
+
+    // Complete the recycler pod -> pod deleted, PV unbound and Available again.
+    let mut rec = server
+        .get::<Pod>("default", "recycler-for-nfs-recycle")
+        .unwrap();
+    "Succeeded".clone_into(&mut rec.status.phase);
+    server.update_status_now(rec);
+
+    eventually(
+        &server,
+        "nfs-ns",
+        "nfs-recycle Available & pod deleted",
+        || {
+            pv_of(&server, "nfs-recycle")
+                .is_some_and(|p| p.status.phase == "Available" && p.spec.claim_ref.is_none())
+                && server
+                    .get::<Pod>("default", "recycler-for-nfs-recycle")
+                    .is_none()
+        },
+    )
+    .await;
+
+    // Second bind + Failed recycler pod -> PV becomes Failed (VolumeFailedRecycle).
+    let mut claim2 = pvc("nfs-ns", "c2", "1Gi", "nfs-sc");
+    claim2.spec.access_modes = vec!["ReadWriteMany".to_owned()];
+    server.create_now(claim2);
+    eventually(&server, "nfs-ns", "c2 Bound", || {
+        pvc_of(&server, "nfs-ns", "c2").is_some_and(|c| c.status.phase == "Bound")
+    })
+    .await;
+    server.delete_now::<PersistentVolumeClaim>("nfs-ns", "c2");
+    eventually(&server, "default", "second recycler pod created", || {
+        server
+            .get::<Pod>("default", "recycler-for-nfs-recycle")
+            .is_some()
+    })
+    .await;
+    let mut rec2 = server
+        .get::<Pod>("default", "recycler-for-nfs-recycle")
+        .unwrap();
+    "Failed".clone_into(&mut rec2.status.phase);
+    "scrub exited 1".clone_into(&mut rec2.status.message);
+    server.update_status_now(rec2);
+
+    eventually(&server, "nfs-ns", "nfs-recycle Failed", || {
+        pv_of(&server, "nfs-recycle").is_some_and(|p| {
+            p.status.phase == "Failed"
+                && p.status.reason == "VolumeFailedRecycle"
+                && p.status.message.contains("scrub exited 1")
+        }) && server
+            .get::<Pod>("default", "recycler-for-nfs-recycle")
+            .is_none()
+    })
+    .await;
+
+    stop(h).await;
+}
+
 // ---------------------------------------------------------------------------
 // Exit criterion 3: PVC / PV protection finalizers
 // ---------------------------------------------------------------------------

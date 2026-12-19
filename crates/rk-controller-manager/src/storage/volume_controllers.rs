@@ -178,6 +178,7 @@ pub fn start_volume_controllers<C: RkClient + Clone + 'static>(
             &pvcs,
             &classes,
         )?;
+    PersistentVolumeController::watch_recycler_pods(&binder, &attach.pods);
     let attach_detach = AttachDetachController::new(ctx, &attach)
         .with_max_wait_for_unmount(cfg.max_wait_for_unmount)
         .with_ambiguous_create_fence(cfg.ambiguous_create_fence)

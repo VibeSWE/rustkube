@@ -2094,7 +2094,9 @@ where
         ControllerName::PersistentVolumeBinder => {
             let classes = s.classes.as_ref().ok_or_else(missing)?;
             let r = PersistentVolumeController::new(ctx.clone(), pvs, pvcs, classes);
-            entry(name, r.into_controller(config, pvs, pvcs, classes)?)
+            let ctrl = r.into_controller(config, pvs, pvcs, classes)?;
+            PersistentVolumeController::watch_recycler_pods(&ctrl, &inf.pods);
+            entry(name, ctrl)
         }
         ControllerName::PvcProtection => {
             let r = PvcProtectionController::new(ctx.clone(), pvcs, &inf.pods);

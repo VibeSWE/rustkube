@@ -15,7 +15,7 @@
 
 use rk_store_api::{KvStore as _, TxnRequest};
 use rustkube_server_single::authz::{
-    KEY_RBAC_MIGRATION_MARKER, MIGRATION_V19_VAP_STATUS, MIGRATION_V21_PVC_UNUSED_STATUS,
+    KEY_RBAC_MIGRATION_MARKER, MIGRATION_V19_VAP_STATUS, MIGRATION_V22_PV_RECYCLER,
     read_rbac_migration_marker,
 };
 use rustkube_server_single::log::{LogLevel, cursor as log_cursor, entries_since};
@@ -266,10 +266,7 @@ async fn ha_mixed_version_follower_reports_pending_rbac_migrations_until_leader_
     );
     assert!(node3.bootstrap_reconciled());
     let applied_marker = read_rbac_migration_marker(node3.store()).await.unwrap();
-    assert_eq!(
-        applied_marker.as_deref(),
-        Some(MIGRATION_V21_PVC_UNUSED_STATUS)
-    );
+    assert_eq!(applied_marker.as_deref(), Some(MIGRATION_V22_PV_RECYCLER));
     assert!(
         entries_since(mark).iter().any(|e| {
             e.level == LogLevel::Info

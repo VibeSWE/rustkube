@@ -30,3 +30,4 @@
 19 = "v19-validatingadmissionpolicy-status-controller"
 20 = "v20-resourcequota-controller"
 21 = "v21-pvc-protection-unused-status"
+22 = "v22-pv-recycler-pods"
