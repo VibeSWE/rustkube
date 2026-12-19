@@ -400,7 +400,10 @@ async fn volume_plugin_counts_report_csi_and_builtins_in_dsw_and_asw() {
     assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
     let counts = mgr.volume_plugin_counts();
     assert!(counts.desired_state_of_world.is_empty(), "{counts:?}");
-    assert!(counts.actual_state_of_world.is_empty(), "{counts:?}");
+    wait_until("actual_state_of_world empty after global unstage", || {
+        mgr.volume_plugin_counts().actual_state_of_world.is_empty()
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
