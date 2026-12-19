@@ -615,7 +615,24 @@ impl KubeletServer {
     /// # Errors
     /// Reading `listener.local_addr()`.
     pub fn serve_on(self, listener: TcpListener) -> io::Result<ServerHandle> {
-        let addr = listener.local_addr()?;
+        self.serve_on_listeners(vec![listener])
+    }
+
+    /// Start serving HTTPS on one or more already-bound `listeners` sharing
+    /// the same TLS configuration, authenticator, authorizer, and backend.
+    ///
+    /// The first listener's address is reported by [`ServerHandle::local_addr`].
+    ///
+    /// # Errors
+    /// Empty `listeners` or reading the first listener's `local_addr()`.
+    pub fn serve_on_listeners(self, listeners: Vec<TcpListener>) -> io::Result<ServerHandle> {
+        let Some(first) = listeners.first() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "at least one listener is required",
+            ));
+        };
+        let addr = first.local_addr()?;
         let (stop_tx, stop_rx) = watch::channel(false);
         let dialer = self
             .dialer
@@ -640,11 +657,21 @@ impl KubeletServer {
             tasks: Arc::new(TaskTracker::new()),
         });
         let acceptor = TlsAcceptor::from(self.tls);
-        let task = tokio::spawn(accept_loop(listener, acceptor, state, stop_rx));
+        let tasks = listeners
+            .into_iter()
+            .map(|listener| {
+                tokio::spawn(accept_loop(
+                    listener,
+                    acceptor.clone(),
+                    Arc::clone(&state),
+                    stop_rx.clone(),
+                ))
+            })
+            .collect();
         Ok(ServerHandle {
             addr,
             shutdown: Some(stop_tx),
-            task,
+            tasks,
         })
     }
 }
@@ -654,7 +681,7 @@ impl KubeletServer {
 pub struct ServerHandle {
     addr: SocketAddr,
     shutdown: Option<watch::Sender<bool>>,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -670,7 +697,9 @@ impl ServerHandle {
         if let Some(tx) = self.shutdown.take() {
             let _sent = tx.send(true);
         }
-        drop((&mut self.task).await);
+        for task in self.tasks {
+            drop(task.await);
+        }
     }
 }
 

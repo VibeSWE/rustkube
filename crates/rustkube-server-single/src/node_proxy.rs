@@ -67,7 +67,7 @@
 //!   no client certificate ever presented, non-global-unicast destinations
 //!   still refused) unless [`rk_apiserver::EndpointTls::Verified`] is configured.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -106,28 +106,97 @@ use crate::pki::ClusterPki;
 /// first. A Node's `Hostname` is its name, which need not resolve anywhere.
 pub(crate) const KUBELET_ADDRESS_TYPES: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
 
+/// Reserved sockets for the authenticated kubelet HTTPS endpoint: the primary
+/// `--node-ip:--kubelet-port` socket plus an optional loopback companion on the
+/// same pinned port so local callers (such as upstream `e2e_node` querying
+/// `https://127.0.0.1:10250/configz`) reach the authenticated kubelet without
+/// binding extra external interfaces.
+#[derive(Debug)]
+pub(crate) struct ReservedKubeletListeners {
+    primary: TcpListener,
+    loopback: Option<TcpListener>,
+}
+
+impl ReservedKubeletListeners {
+    fn primary_port(&self) -> Option<u16> {
+        self.primary.local_addr().ok().map(|a| a.port())
+    }
+
+    fn loopback_ip(&self) -> Option<IpAddr> {
+        self.loopback
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.ip())
+    }
+
+    fn into_vec(self) -> Vec<TcpListener> {
+        let mut out = Vec::with_capacity(1 + usize::from(self.loopback.is_some()));
+        out.push(self.primary);
+        if let Some(lb) = self.loopback {
+            out.push(lb);
+        }
+        out
+    }
+}
+
 /// Reserves the kubelet endpoint's socket (`--node-ip`:`--kubelet-port`)
 /// without accepting on it, so the bound port can be published with the Node.
+///
+/// When `--kubelet-port` is explicitly pinned (`!= 0`) and `--node-ip` is not
+/// loopback, also reserves a matching loopback socket (`127.0.0.1:<port>` or
+/// `[::1]:<port>`) if free, so local node clients dialing
+/// `https://127.0.0.1:10250/...` reach the same authenticated/authorized
+/// kubelet endpoint.
 ///
 /// `None` when the node IP is not an address of this host (see the module
 /// docs): there is then no kubelet endpoint.
 ///
 /// # Errors
-/// Any other bind failure, e.g. a pinned `--kubelet-port` that is in use.
-pub(crate) async fn reserve(config: &ServerConfig) -> Result<Option<TcpListener>, ServerError> {
+/// Any other bind failure on the primary socket, e.g. a pinned
+/// `--kubelet-port` that is in use.
+pub(crate) async fn reserve(
+    config: &ServerConfig,
+) -> Result<Option<ReservedKubeletListeners>, ServerError> {
     let addr = SocketAddr::new(config.node_ip, config.kubelet_port);
-    match TcpListener::bind(addr).await {
-        Ok(listener) => Ok(Some(listener)),
-        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => Ok(None),
-        Err(e) => Err(err_server(format!(
-            "bind kubelet endpoint {addr} (--node-ip, --kubelet-port): {e}"
-        ))),
-    }
+    let primary = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return Ok(None),
+        Err(e) => {
+            return Err(err_server(format!(
+                "bind kubelet endpoint {addr} (--node-ip, --kubelet-port): {e}"
+            )));
+        }
+    };
+    let loopback = if config.kubelet_port != 0 && !config.node_ip.is_loopback() {
+        let lb_ip = match config.node_ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        let lb_addr = SocketAddr::new(lb_ip, config.kubelet_port);
+        match TcpListener::bind(lb_addr).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                crate::log::warn(
+                    "kubelet",
+                    "loopback_bind_skipped",
+                    format!(
+                        "addr={} error={}",
+                        lb_addr,
+                        crate::log::quote_value(&e.to_string())
+                    ),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Some(ReservedKubeletListeners { primary, loopback }))
 }
 
 /// The port of a reserved endpoint socket.
-pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> Option<u16> {
-    listener.and_then(|l| l.local_addr().ok()).map(|a| a.port())
+pub(crate) fn reserved_port(listeners: Option<&ReservedKubeletListeners>) -> Option<u16> {
+    listeners.and_then(ReservedKubeletListeners::primary_port)
 }
 
 /// The API server's kubelet client: verifies kubelets against the cluster CA
@@ -205,8 +274,8 @@ pub(crate) fn backend_ca(
 /// Everything the kubelet endpoint needs besides the runtime, prepared before
 /// the kubelet itself is built.
 pub(crate) struct KubeletEndpointSetup {
-    /// The reserved socket (`None`: no endpoint, see [`reserve`]).
-    listener: Option<TcpListener>,
+    /// The reserved socket(s) (`None`: no endpoint, see [`reserve`]).
+    listeners: Option<ReservedKubeletListeners>,
     /// Optional loopback-only (`127.0.0.1`) `/healthz` listener (`--healthz-port`).
     healthz_listener: Option<TcpListener>,
     /// Optional loopback-only (`127.0.0.1`) restricted read-only listener (`--read-only-port`).
@@ -226,7 +295,7 @@ pub(crate) struct KubeletEndpointSetup {
 impl core::fmt::Debug for KubeletEndpointSetup {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KubeletEndpointSetup")
-            .field("listener", &self.listener)
+            .field("listeners", &self.listeners)
             .field("healthz_listener", &self.healthz_listener)
             .field("read_only_listener", &self.read_only_listener)
             .finish_non_exhaustive()
@@ -241,15 +310,25 @@ impl KubeletEndpointSetup {
     pub(crate) fn new(
         config: &ServerConfig,
         pki: &ClusterPki,
-        listener: Option<TcpListener>,
+        listeners: Option<ReservedKubeletListeners>,
         healthz_listener: Option<TcpListener>,
         read_only_listener: Option<TcpListener>,
         authn: Arc<dyn Authenticator>,
         authz: Arc<dyn Authorizer>,
     ) -> Result<Self, ServerError> {
-        let serving = pki.issue_kubelet_serving_cert(&config.node_name, config.node_ip)?;
+        let serving = match listeners
+            .as_ref()
+            .and_then(ReservedKubeletListeners::loopback_ip)
+        {
+            Some(lb_ip) if !config.node_ip.is_unspecified() && lb_ip != config.node_ip => pki
+                .issue_kubelet_serving_cert_with_ips(
+                    &config.node_name,
+                    vec![config.node_ip, lb_ip],
+                )?,
+            _ => pki.issue_kubelet_serving_cert(&config.node_name, config.node_ip)?,
+        };
         Ok(Self {
-            listener,
+            listeners,
             healthz_listener,
             read_only_listener,
             tls: TlsMaterial {
@@ -273,7 +352,7 @@ impl KubeletEndpointSetup {
 
     /// The port the endpoint will listen on (published with the Node).
     pub(crate) fn port(&self) -> Option<u16> {
-        reserved_port(self.listener.as_ref())
+        reserved_port(self.listeners.as_ref())
     }
 
     /// The bound loopback `/healthz` port (`0` when disabled), published in `/configz`.
@@ -330,7 +409,7 @@ impl KubeletEndpointSetup {
                 )
             })
             .transpose()?;
-        let Some(listener) = self.listener else {
+        let Some(listeners) = self.listeners else {
             return Ok(KubeletEndpoint {
                 streaming: None,
                 healthz,
@@ -353,7 +432,7 @@ impl KubeletEndpointSetup {
             None => server,
         };
         let handle = server
-            .serve_on(listener)
+            .serve_on_listeners(listeners.into_vec())
             .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
         Ok(KubeletEndpoint {
             streaming: Some(handle),

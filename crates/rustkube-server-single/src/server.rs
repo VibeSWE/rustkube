@@ -5842,7 +5842,7 @@ where
     let endpoint = endpoint.with_configz(crate::kubelet_configz::render(
         &kcfg,
         &crate::kubelet_configz::ConfigzServing {
-            address: config.node_ip,
+            address: crate::kubelet_configz::serving_address(&kcfg, config.node_ip),
             runtime: configz_runtime(&config.runtime),
             // The cluster chain: client certificates and bound SA tokens.
             bearer_tokens: true,

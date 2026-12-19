@@ -981,6 +981,20 @@ impl ClusterPki {
         } else {
             vec![node_ip]
         };
+        self.issue_kubelet_serving_cert_with_ips(node_name, ips)
+    }
+
+    /// Issues an ephemeral kubelet serving certificate for `node_name` with an
+    /// explicit list of IP SANs (e.g. `node_ip` plus loopback when the kubelet
+    /// also listens on loopback).
+    ///
+    /// # Errors
+    /// [`ServerError`] if signing fails.
+    pub fn issue_kubelet_serving_cert_with_ips(
+        &self,
+        node_name: &str,
+        ips: Vec<IpAddr>,
+    ) -> Result<rk_authn::SignedCertificate, ServerError> {
         let spec = LeafCertSpec::server(
             format!("system:node:{node_name}"),
             vec![node_name.to_owned()],
