@@ -63,13 +63,21 @@ impl Loader {
     fn lexical_normalize(base: &Path, raw: &str) -> PathBuf {
         let joined = base.join(raw);
         let mut out = PathBuf::new();
+        let mut normal_depth = 0usize;
         for component in joined.components() {
             match component {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if !out.pop() {
-                        return joined;
+                    if normal_depth > 0 {
+                        let _ = out.pop();
+                        normal_depth = normal_depth.saturating_sub(1);
+                    } else if !out.has_root() {
+                        out.push(Component::ParentDir.as_os_str());
                     }
+                }
+                Component::Normal(part) => {
+                    out.push(part);
+                    normal_depth = normal_depth.saturating_add(1);
                 }
                 other => out.push(other.as_os_str()),
             }
@@ -78,13 +86,13 @@ impl Loader {
     }
 
     fn canonicalize_candidate(base_dir: &Path, raw: &str) -> Result<PathBuf, KustomizeError> {
-        if raw.is_empty() {
+        if raw.is_empty() || raw.as_bytes().contains(&0) {
             return Err(err_cold(
                 KustomizeErrorKind::InvalidKustomization,
-                "empty path reference",
+                "invalid empty or NUL path reference",
             ));
         }
-        let candidate = Self::lexical_normalize(base_dir, raw);
+        let candidate = base_dir.join(raw);
         fs::canonicalize(&candidate).map_err(|error| {
             let kind = if error.kind() == std::io::ErrorKind::NotFound {
                 KustomizeErrorKind::NotFound
@@ -153,9 +161,6 @@ impl Loader {
         })?;
         let mut resources = Vec::with_capacity(docs.len());
         for doc in &docs {
-            if doc.root().index() == 0 && doc.nodes.len() == 1 {
-                continue;
-            }
             let val = Val::from_dyn_doc(doc)?;
             if matches!(val, Val::Null) {
                 continue;

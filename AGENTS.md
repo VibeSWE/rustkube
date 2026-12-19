@@ -1,9 +1,8 @@
 # RustKube Agent Rules (`cargo xtask` enforced)
 
-## 1. Strict No-Markdown Rule (`cargo xtask doc-lint`)
-- **Only** root `AGENTS.md` (`<= 80` lines), root `README.md`, and Markdown published as GitHub Pages content under `dashboard/` may ever be created or edited.
-- Historical `docs/**/*.md` files are frozen in place (never edit, rename, or delete).
-- Express contracts in Rust types, `const` asserts, tests, and `///` doc-comments — never standalone `.md` reports or memos.
+## 1. Strict No-Markdown & No-Lean Rules (`cargo xtask doc-lint`)
+- **Only** root `AGENTS.md` (`<= 80` lines), root `README.md`, and `dashboard/` Pages Markdown may be created/edited; historical `docs/**/*.md` files are frozen in place. Express contracts in Rust types, `const` asserts, tests, and `///` doc-comments.
+- **No Lean code in this public repo**: never create, commit, or stage `.lean`, `.olean`, `.ilean`, `.llbc`, `.ullbc`, `lean-toolchain`, `lakefile.*`, `lake-manifest.json`, or `.lake/` here; keep all Lean 4 / Aeneas proofs in the private external repo (`/home/ajs/Projects/rustkube-kctl-lean`).
 
 ## 2. Hot vs. Cold Crate Boundary (`cargo xtask dep-lint`)
 - Hot `opt-level = 3` kernels (`rk-meta-soa`, `rk-metrics`, `rk-mvcc-cacher`, `rk-wire`, `rk-wal`, `rk-scheduler-core`, `rk-authz-eval`, `rk-dns-wire`, `rk-cel`, `rk-dyndoc`, `rk-store-api`) MUST declare `[profile.release.package.<name>] opt-level = 3` in root `Cargo.toml`.

@@ -159,16 +159,22 @@ pub fn parse_rfc3339(input: &str) -> Result<SystemTime, KubeconfigError> {
     let total_nanos = i128::from(total_seconds) * 1_000_000_000 + i128::from(nanos);
     let epoch = UNIX_EPOCH;
     if total_nanos >= 0 {
-        let nanos_u64 = u64::try_from(total_nanos)
+        let abs = total_nanos.unsigned_abs();
+        let secs = u64::try_from(abs / 1_000_000_000)
+            .map_err(|_err| invalid_expiration("RFC 3339 timestamp overflows SystemTime"))?;
+        let subsec = u32::try_from(abs % 1_000_000_000)
             .map_err(|_err| invalid_expiration("RFC 3339 timestamp overflows SystemTime"))?;
         epoch
-            .checked_add(Duration::from_nanos(nanos_u64))
+            .checked_add(Duration::new(secs, subsec))
             .ok_or_else(|| invalid_expiration("RFC 3339 timestamp overflows SystemTime"))
     } else {
-        let nanos_u64 = u64::try_from(total_nanos.unsigned_abs())
+        let abs = total_nanos.unsigned_abs();
+        let secs = u64::try_from(abs / 1_000_000_000)
+            .map_err(|_err| invalid_expiration("RFC 3339 timestamp overflows SystemTime"))?;
+        let subsec = u32::try_from(abs % 1_000_000_000)
             .map_err(|_err| invalid_expiration("RFC 3339 timestamp overflows SystemTime"))?;
         epoch
-            .checked_sub(Duration::from_nanos(nanos_u64))
+            .checked_sub(Duration::new(secs, subsec))
             .ok_or_else(|| invalid_expiration("RFC 3339 timestamp overflows SystemTime"))
     }
 }

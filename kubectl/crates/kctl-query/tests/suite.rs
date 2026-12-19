@@ -503,7 +503,7 @@ fn sort_list_indices_accepts_paths_without_leading_dot() {
 }
 
 #[test]
-fn sort_list_indices_orders_missing_resources_first_and_quantities_numerically() {
+fn sort_list_indices_orders_missing_resources_first_and_strings_lexicographically() {
     let doc = parse_json(
         br#"{"items":[
             {
@@ -527,13 +527,27 @@ fn sort_list_indices_orders_missing_resources_first_and_quantities_numerically()
     .expect("parse sorted pods doc");
     let root = doc.root();
     let items_node = doc.get_field(root, "items").expect("items field");
-    for expr in [
-        ".resources.limits.cpu",
-        ".resources.limits.memory",
-        ".resources.requests.cpu",
-        ".resources.requests.memory",
+    // Upstream kubectl sorter.go compares string fields strictly lexicographically:
+    // "0.5" < "250m", "1G" < "64Mi", "1" < "500m", "128Mi" < "2G".
+    for (expr, expected) in [
+        (
+            ".resources.limits.cpu",
+            vec!["sorted-pod3", "sorted-pod2", "sorted-pod1"],
+        ),
+        (
+            ".resources.limits.memory",
+            vec!["sorted-pod3", "sorted-pod2", "sorted-pod1"],
+        ),
+        (
+            ".resources.requests.cpu",
+            vec!["sorted-pod3", "sorted-pod2", "sorted-pod1"],
+        ),
+        (
+            ".resources.requests.memory",
+            vec!["sorted-pod3", "sorted-pod1", "sorted-pod2"],
+        ),
     ] {
-        let order = sort_list_indices(&doc, items_node, expr).expect("sort by resource quantity");
+        let order = sort_list_indices(&doc, items_node, expr).expect("sort by string field");
         let names: Vec<&str> = order
             .iter()
             .map(|&index| {
@@ -543,11 +557,7 @@ fn sort_list_indices_orders_missing_resources_first_and_quantities_numerically()
                     .expect("pod name")
             })
             .collect();
-        assert_eq!(
-            names,
-            vec!["sorted-pod3", "sorted-pod1", "sorted-pod2"],
-            "expr `{expr}`"
-        );
+        assert_eq!(names, expected, "expr `{expr}`");
     }
 }
 
@@ -607,20 +617,36 @@ fn parse_quantity_millis_handles_kubernetes_quantities() {
 }
 
 #[test]
-fn sort_list_indices_preserves_original_order_for_equal_quantities() {
+fn sort_list_indices_is_strict_total_order_for_mixed_strings_and_large_ints() {
+    // Previously formed a 3-cycle "2" < "10" < "15a" < "2"; now strictly lexicographic:
+    // "10" < "15a" < "2".
     let doc = parse_json(
         br#"{"items":[
-            {"name":"first","q":"1000m"},
-            {"name":"second","q":"1"},
-            {"name":"third","q":"1.0"}
+            {"name":"a","k":"2"},
+            {"name":"b","k":"15a"},
+            {"name":"c","k":"10"}
         ]}"#,
         ParseLimits::default(),
     )
-    .expect("parse equal quantity doc");
-    let root = doc.root();
+    .expect("parse mixed string doc");
     assert_eq!(
-        sort_list_indices(&doc, root, ".q").expect("sort equal quantities"),
-        vec![0, 1, 2]
+        sort_list_indices(&doc, doc.root(), ".k").expect("sort mixed strings"),
+        vec![2, 1, 0]
+    );
+
+    // Exact i64 vs f64 comparison avoids 2^53 rounding ties.
+    let num_doc = parse_json(
+        br#"{"items":[
+            {"v":9007199254740993},
+            {"v":9007199254740992.0},
+            {"v":9007199254740992}
+        ]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse large int/float doc");
+    assert_eq!(
+        sort_list_indices(&num_doc, num_doc.root(), ".v").expect("sort large numbers"),
+        vec![1, 2, 0]
     );
 }
 

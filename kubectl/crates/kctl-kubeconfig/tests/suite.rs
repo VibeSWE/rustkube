@@ -784,8 +784,19 @@ fn no_proxy_matching_and_proxy_resolution() {
     ));
     assert!(!no_proxy_matches("example.com", Some(443), ".example.com"));
     assert!(no_proxy_matches("example.com", Some(443), "example.com"));
-    assert!(!no_proxy_matches(
+    // Upstream Go httpproxy semantics: bare domain matches apex and subdomains.
+    assert!(no_proxy_matches(
         "api.example.com",
+        Some(443),
+        "example.com"
+    ));
+    assert!(no_proxy_matches(
+        "kubernetes.default.svc.cluster.local",
+        Some(443),
+        "cluster.local"
+    ));
+    assert!(!no_proxy_matches(
+        "notexample.com",
         Some(443),
         "example.com"
     ));
@@ -810,6 +821,25 @@ fn no_proxy_matching_and_proxy_resolution() {
         "*.example.com"
     ));
     assert!(no_proxy_matches("localhost", None, "localhost"));
+    // CVE-2025-22870: IPv6 zone IDs must not match DNS wildcard/suffix NO_PROXY rules.
+    assert!(!no_proxy_matches(
+        "[::1%25.example.com]",
+        Some(443),
+        "*.example.com"
+    ));
+    assert!(!no_proxy_matches(
+        "::1%eth0.example.com",
+        Some(443),
+        ".example.com"
+    ));
+
+    // RFC 3339 far-future & Go zero timestamps must not overflow u64 nanoseconds.
+    let far_future = parse_rfc3339("9999-12-31T23:59:59.123456789Z")
+        .expect("far-future 9999 timestamp must parse");
+    assert!(far_future > UNIX_EPOCH);
+    let go_zero =
+        parse_rfc3339("0001-01-01T00:00:00Z").expect("Go zero metav1.Time timestamp must parse");
+    assert!(go_zero < UNIX_EPOCH);
 
     let mut env = BTreeMap::new();
     env.insert(
@@ -1156,6 +1186,33 @@ fn exec_plugin_client_certificates_and_failure_redaction() {
     let rendered = format!("{error} {error:?} {}", error.detail());
     assert!(!rendered.contains("super-secret-stdout-token"));
     assert!(!rendered.contains("super-secret-stderr"));
+
+    // Upstream client-go ExecCredentialStatus.ClientCertificateData / ClientKeyData
+    // carry raw PEM-encoded text directly (not base64-wrapped).
+    let pem_cert = "-----BEGIN CERTIFICATE-----\\nMIIBFAKE\\n-----END CERTIFICATE-----\\n";
+    let pem_key = "-----BEGIN PRIVATE KEY-----\\nMIIEVAKE\\n-----END PRIVATE KEY-----\\n";
+    let pem_script_body = format!(
+        "#!/bin/sh\nprintf '%s\\n' '{{\"apiVersion\":\"{EXEC_API_VERSION_V1}\",\"kind\":\"ExecCredential\",\"status\":{{\"clientCertificateData\":\"{pem_cert}\",\"clientKeyData\":\"{pem_key}\",\"expirationTimestamp\":\"2099-01-01T00:00:00Z\"}}}}'\n"
+    );
+    let pem_script = write_script(tmp.path(), "pem-cert-plugin.sh", &pem_script_body);
+    let pem_exec = ExecConfig {
+        api_version: EXEC_API_VERSION_V1.to_owned(),
+        command: pem_script.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let pem_cred = auth.credential(&pem_exec, None).unwrap();
+    assert_eq!(
+        pem_cred
+            .client_certificate_data
+            .as_ref()
+            .unwrap()
+            .expose_secret(),
+        b"-----BEGIN CERTIFICATE-----\nMIIBFAKE\n-----END CERTIFICATE-----\n"
+    );
+    assert_eq!(
+        pem_cred.client_key_data.as_ref().unwrap().expose_secret(),
+        b"-----BEGIN PRIVATE KEY-----\nMIIEVAKE\n-----END PRIVATE KEY-----\n"
+    );
 }
 
 #[test]

@@ -422,3 +422,41 @@ fn depth_step_and_output_limits() {
         TemplateErrorKind::StepLimit
     );
 }
+
+#[test]
+fn upstream_go_template_escapers_lexer_and_printf_parity() {
+    let doc = parse_doc(r#"{}"#);
+    // UTF-8 preservation + U+2028/U+2029 escaping in js; NUL replacement in html.
+    assert_eq!(
+        render(r#"{{js "café\u2028\u2029\x00\n\t<>&'\"=\\"}}"#, &doc),
+        r#"café\u2028\u2029\u0000\u000A\u0009\u003C\u003E\u0026\'\"\u003D\\"#
+    );
+    assert_eq!(render(r#"{{html "a\x00b"}}"#, &doc), "a\u{FFFD}b");
+
+    // Lexer unary +, leading-zero octal, and raw byte UTF-8 escapes (\xHH, \NNN).
+    assert_eq!(
+        render(
+            r#"{{+1}}|{{+3.5}}|{{010}}|{{"\xc3\xa9"}}|{{"\303\251"}}"#,
+            &doc
+        ),
+        "1|3.5|8|é|é"
+    );
+
+    // printf parity against upstream Go fmt.Sprintf (kubectl v1.37.1).
+    assert_eq!(
+        render(
+            r#"{{printf "%#v|%#x|%+#x|%#06x|%#06x|%#6x|% 05d|%.4d|%.0d|%06.3d|%#o|%#o|%#06o|%#x" "hi" -10 10 10 -10 10 7 -7 0 7 -8 0 8 0}}"#,
+            &doc
+        ),
+        r#""hi"|-0xa|+0xa|0x00000a|-0x0000a|   0xa| 0007|-0007||   007|-010|0|000010|0x0"#
+    );
+    assert_eq!(
+        render(
+            r#"{{printf "%.3g|%g|%G|%g|%g|%g|%g|%.3g|%.0g" 12.345 1000000.0 1000000.0 0.0001 0.00001 123456.0 1234567.0 0.001234 12.34}}"#,
+            &doc
+        ),
+        "12.3|1e+06|1E+06|0.0001|1e-05|123456|1.234567e+06|0.00123|1e+01"
+    );
+    // Multi-byte UTF-8 invalid verb does not split UTF-8 code points.
+    assert_eq!(render(r#"{{printf "%é!" 1}}"#, &doc), "%!é(int=1)!");
+}

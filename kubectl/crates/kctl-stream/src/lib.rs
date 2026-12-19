@@ -25,9 +25,10 @@ pub use channel::{
 };
 pub use error::{StreamError, StreamErrorKind};
 pub use spdy::{
-    DEFAULT_MAX_SPDY_FRAME_SIZE, SpdyControlType, SpdyDecoder, SpdyFrameRef, SpdyHeaderEncoder,
-    encode_spdy_data_frame, encode_spdy_ping, encode_spdy_rst_stream,
-    encode_spdy_syn_stream_stored, encode_spdy_window_update,
+    DEFAULT_MAX_SPDY_FRAME_SIZE, MAX_SPDY_PAYLOAD_LEN, SpdyControlType, SpdyDecoder, SpdyFrameRef,
+    SpdyHeaderEncoder, encode_spdy_data_frame, encode_spdy_ping, encode_spdy_rst_stream,
+    encode_spdy_syn_stream_stored, encode_spdy_window_update, try_encode_spdy_data_frame,
+    try_encode_spdy_window_update,
 };
 pub use tar::{
     DEFAULT_MAX_TAR_ENTRY_SIZE, TAR_BLOCK_SIZE, TarEntryKind, TarEntryRef, TarReader,

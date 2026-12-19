@@ -218,11 +218,45 @@ fn is_under_pages_root(norm: &str) -> bool {
             .any(|component| matches!(component, "." | ".."))
 }
 
-/// Checks a single [`ChangedFile`] against the strict no-markdown policy.
+/// Returns `true` when `path` is a Lean 4, Lake, Charon, or Aeneas file
+/// forbidden inside this public repository.
+#[must_use]
+pub fn is_forbidden_lean_path(path: &str) -> bool {
+    let norm = normalize_repo_path(path);
+    if norm.split('/').any(|component| component == ".lake") {
+        return true;
+    }
+    let file_name = norm.rsplit('/').next().unwrap_or("");
+    if matches!(
+        file_name,
+        "lean-toolchain" | "lakefile.lean" | "lakefile.toml" | "lake-manifest.json"
+    ) {
+        return true;
+    }
+    let lower = norm.to_ascii_lowercase();
+    lower.ends_with(".lean")
+        || lower.ends_with(".olean")
+        || lower.ends_with(".ilean")
+        || lower.ends_with(".llbc")
+        || lower.ends_with(".ullbc")
+}
+
+/// Checks a single [`ChangedFile`] against the strict no-markdown and no-Lean policies.
 #[must_use]
 pub fn check_changed_file(change: &ChangedFile) -> Option<DocViolation> {
     let path = normalize_repo_path(&change.path);
     let old_path = change.old_path.as_deref().map(normalize_repo_path);
+    let status_code = change.status.chars().next().unwrap_or('?');
+
+    if status_code != 'D' && is_forbidden_lean_path(&path) {
+        return Some(DocViolation {
+            source: change.source,
+            status: change.status.clone(),
+            path,
+            old_path,
+            message: "Lean 4 / Lake / Charon / Aeneas files are forbidden in the public repository; keep all Lean code in the private external repo".to_owned(),
+        });
+    }
 
     let new_disallowed = is_markdown_path(&path) && !is_allowed_markdown_path(&path);
     let old_disallowed = old_path
@@ -233,7 +267,6 @@ pub fn check_changed_file(change: &ChangedFile) -> Option<DocViolation> {
         return None;
     }
 
-    let status_code = change.status.chars().next().unwrap_or('?');
     let message = match (status_code, old_disallowed, new_disallowed) {
         ('R', true, true) => {
             "frozen markdown file cannot be renamed and target markdown path is forbidden (only root `AGENTS.md`, `README.md`, and `dashboard/` Pages content are allowed)".to_owned()

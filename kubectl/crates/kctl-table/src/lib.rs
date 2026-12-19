@@ -36,7 +36,7 @@ mod fmt_util;
 mod quantity;
 mod table;
 
-pub use duration::format_duration_human;
+pub use duration::{format_duration_human, format_duration_human_signed};
 pub use error::{TableError, TableErrorKind};
 pub use quantity::{Quantity, format_quantity, parse_quantity};
 pub use table::{

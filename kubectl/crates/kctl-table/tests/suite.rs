@@ -2,8 +2,8 @@
 
 use kctl_dyndoc::{ParseLimits, ScratchBuf, parse_json};
 use kctl_table::{
-    TableErrorKind, TableFormatOptions, TableScratch, format_duration_human, format_name_list,
-    format_quantity, format_table, parse_quantity,
+    TableErrorKind, TableFormatOptions, TableScratch, format_duration_human,
+    format_duration_human_signed, format_name_list, format_quantity, format_table, parse_quantity,
 };
 use kctl_wire::{
     ObjectMeta, PartialObjectMetadata, Table, TableCell, TableColumnDefinition, TableObject,
@@ -313,6 +313,7 @@ fn format_name_list_emits_resource_slash_name_lines() {
 
 #[test]
 fn human_duration_matches_upstream_thresholds() {
+    // Exact k8s.io/apimachinery/pkg/util/duration.HumanDuration cutoffs.
     let cases: &[(u64, &str)] = &[
         (0, "0s"),
         (1, "1s"),
@@ -323,27 +324,48 @@ fn human_duration_matches_upstream_thresholds() {
         (120, "2m"),
         (121, "2m1s"),
         (192, "3m12s"),
-        (3599, "59m59s"),
+        (599, "9m59s"),
+        (600, "10m"),
+        (605, "10m"),
+        (3599, "59m"),
         (3600, "60m"),
-        (7199, "119m59s"),
-        (7200, "2h"),
-        (7500, "2h5m"),
-        (86_399, "23h59m"),
+        (7200, "120m"),
+        (10_799, "179m"),
+        (10_800, "3h"),
+        (11_100, "3h5m"),
+        (28_799, "7h59m"),
+        (28_800, "8h"),
+        (30_600, "8h"),
+        (86_399, "23h"),
         (86_400, "24h"),
-        (172_799, "47h59m"),
+        (172_799, "47h"),
         (172_800, "2d"),
         (356_400, "4d3h"),
+        (691_200, "8d"),
+        (709_200, "8d"),
         (1_036_800, "12d"),
         (62_985_600, "729d"),
         (63_072_000, "2y"),
         (65_664_000, "2y30d"),
         (94_608_000, "3y"),
+        (252_288_000, "8y"),
+        (253_152_000, "8y"),
     ];
     let mut out = ScratchBuf::new();
     for &(seconds, expected) in cases {
         out.reset();
         format_duration_human(seconds, &mut out);
         assert_eq!(out.as_str(), expected, "seconds={seconds}");
+    }
+    for &(signed, expected) in &[
+        (-100, "<invalid>"),
+        (-2, "<invalid>"),
+        (-1, "0s"),
+        (0, "0s"),
+    ] {
+        out.reset();
+        format_duration_human_signed(signed, &mut out);
+        assert_eq!(out.as_str(), expected, "signed={signed}");
     }
 }
 

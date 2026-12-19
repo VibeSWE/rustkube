@@ -296,10 +296,10 @@ impl SchemaRegistry {
             ));
         }
         let entry_count = reader.read_len()?;
+        let mut node_count = 0usize;
         let mut entries = Vec::new();
         for _ in 0..entry_count {
             let gvk = reader.read_gvk()?;
-            let mut node_count = 0usize;
             let root = decode_node(&mut reader, 0, &mut node_count)?;
             entries.push(SchemaEntry { gvk, root });
         }
@@ -318,7 +318,6 @@ impl SchemaRegistry {
         let mut schemas = std::collections::BTreeMap::new();
         for _ in 0..schema_count {
             let name = reader.read_string()?;
-            let mut node_count = 0usize;
             let root = decode_node(&mut reader, 0, &mut node_count)?;
             schemas.insert(name, root);
         }

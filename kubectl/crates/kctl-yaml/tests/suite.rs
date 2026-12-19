@@ -510,3 +510,37 @@ fn concatenated_json_objects_parse_as_separate_documents() {
     let err = parse_yaml(stream, YamlLimits::default()).expect_err("multiple JSON docs");
     assert_eq!(err.kind(), YamlErrorKind::MultipleDocuments);
 }
+
+#[test]
+fn emitter_quotes_yaml_1_1_markers_sexagesimals_timestamps_and_line_breaks() {
+    let yaml = "\
+markers:\n\
+  doc_start: \"---\"\n\
+  doc_end: \"...\"\n\
+  value_key: \"=\"\n\
+  sexa_hm: \"1:20\"\n\
+  sexa_hms: \"12:34:56.5\"\n\
+  date_only: \"2026-01-01\"\n\
+  timestamp: \"2026-01-01T00:00:00Z\"\n\
+  line_sep: \"a\\u2028b\"\n\
+  safe_image: nginx:1.27.0\n";
+    let doc = parse_ok(yaml);
+    let mut out = ScratchBuf::new();
+    encode_yaml(&doc, &mut out).expect("encode yaml 1.1 strings");
+    let text = out.as_str();
+    for needle in [
+        "doc_start: \"---\"",
+        "doc_end: \"...\"",
+        "value_key: \"=\"",
+        "sexa_hm: \"1:20\"",
+        "sexa_hms: \"12:34:56.5\"",
+        "date_only: \"2026-01-01\"",
+        "timestamp: \"2026-01-01T00:00:00Z\"",
+        "line_sep: \"a\\u2028b\"",
+        "safe_image: nginx:1.27.0",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
+    }
+    let reparsed = parse_ok(text);
+    assert!(doc.doc_eq(&reparsed));
+}

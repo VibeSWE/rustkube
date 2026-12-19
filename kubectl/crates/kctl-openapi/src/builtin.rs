@@ -81,7 +81,7 @@ fn metadata_schema() -> SchemaNode {
         "metadata",
         "Standard object metadata; may be omitted on create when generateName is used.",
         vec![
-            string(
+            map(
                 "annotations",
                 "Annotations are unstructured key/value metadata.",
             ),
@@ -192,6 +192,10 @@ fn probe_schema(name: &str, description: &str) -> SchemaNode {
                 vec![
                     string("host", "Host name or IP address."),
                     string("path", "Path to request."),
+                    required(int_or_string(
+                        "port",
+                        "Name or number of the port to access on the container.",
+                    )),
                     string("scheme", "HTTP or HTTPS."),
                 ],
             ),
@@ -201,7 +205,13 @@ fn probe_schema(name: &str, description: &str) -> SchemaNode {
             object(
                 "tcpSocket",
                 "TCP socket probe configuration.",
-                vec![string("host", "Host name or IP address.")],
+                vec![
+                    string("host", "Host name or IP address."),
+                    required(int_or_string(
+                        "port",
+                        "Name or number of the port to access on the container.",
+                    )),
+                ],
             ),
             integer("timeoutSeconds", "Probe timeout in seconds."),
         ],
@@ -1543,7 +1553,7 @@ fn storage_class_schema() -> SchemaNode {
                     ],
                 )],
             ),
-            string("mountOptions", "Mount options for volumes of this class."),
+            string_array("mountOptions", "Mount options for volumes of this class."),
             map("parameters", "Provisioner-specific parameters."),
             required(string(
                 "provisioner",

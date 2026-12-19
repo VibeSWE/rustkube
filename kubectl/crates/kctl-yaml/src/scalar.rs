@@ -338,7 +338,79 @@ pub(crate) fn parse_tag_float(s: &str) -> Option<f64> {
     parse_yaml_float(trimmed)
 }
 
-/// Returns `true` if `value` is a string that would classify as a non-string plain scalar.
+/// Returns `true` if `s` matches a YAML 1.1 base-60 sexagesimal number (e.g. `1:20`, `12:34:56.5`).
+fn is_yaml_sexagesimal(s: &str) -> bool {
+    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !body.contains(':') {
+        return false;
+    }
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    if let Some(frac) = frac_part
+        && (frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit() || b == b'_'))
+    {
+        return false;
+    }
+    let mut parts = int_part.split(':');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+        return false;
+    }
+    let mut saw_colon = false;
+    for part in parts {
+        saw_colon = true;
+        let bytes = part.as_bytes();
+        let valid_pair = match bytes {
+            [d] => d.is_ascii_digit(),
+            [tens, ones] => (b'0'..=b'5').contains(tens) && ones.is_ascii_digit(),
+            _ => false,
+        };
+        if !valid_pair {
+            return false;
+        }
+    }
+    saw_colon
+}
+
+/// Returns `true` if `s` looks like a YAML 1.1 ISO-8601 date/timestamp (`YYYY-MM-DD[...]`).
+fn is_yaml_timestamp(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 8 {
+        return false;
+    }
+    let Some(year) = bytes.get(..4) else {
+        return false;
+    };
+    if !year.iter().all(u8::is_ascii_digit) || bytes.get(4) != Some(&b'-') {
+        return false;
+    }
+    let mut idx = 5usize;
+    let mut month_digits = 0usize;
+    while bytes.get(idx).is_some_and(u8::is_ascii_digit) && month_digits < 2 {
+        month_digits += 1;
+        idx += 1;
+    }
+    if month_digits == 0 || bytes.get(idx) != Some(&b'-') {
+        return false;
+    }
+    idx += 1;
+    let mut day_digits = 0usize;
+    while bytes.get(idx).is_some_and(u8::is_ascii_digit) && day_digits < 2 {
+        day_digits += 1;
+        idx += 1;
+    }
+    if day_digits == 0 {
+        return false;
+    }
+    matches!(bytes.get(idx), None | Some(b'T' | b't' | b' '))
+}
+
+/// Returns `true` if `value` is a string that would classify as a non-string plain scalar
+/// under YAML 1.1 / `sigs.k8s.io/yaml` rules.
 pub(crate) fn string_needs_quotes(s: &str) -> bool {
     if s.is_empty() {
         return true;
@@ -346,5 +418,5 @@ pub(crate) fn string_needs_quotes(s: &str) -> bool {
     if !classify_plain_scalar(s).is_str() || is_digits_only_with_sign(s) {
         return true;
     }
-    s == "<<"
+    matches!(s, "<<" | "=" | "---" | "...") || is_yaml_sexagesimal(s) || is_yaml_timestamp(s)
 }

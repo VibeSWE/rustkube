@@ -11,12 +11,12 @@ use crate::util::{nodes_equal, push_object, require_node};
 pub const LAST_APPLIED_ANNOTATION: &str = "kubectl.kubernetes.io/last-applied-configuration";
 
 /// Computes the strategic delta patch from `original` (last-applied config) to
-/// `modified` (new desired config), filtered against the live `current` object.
+/// `modified` (new desired config), reconciling live drift against `current`.
 ///
-/// Fields removed in `modified` become `null` deletions; fields changed or
-/// added in `modified` are emitted recursively so applying the patch to
-/// `current` preserves fields managed externally (status, live annotations,
-/// HPA replicas, etc.).
+/// Fields removed in `modified` become `null` deletions; fields changed, added,
+/// or drifted in `current` relative to `modified` are emitted recursively so
+/// applying the patch to `current` reconciles desired state while preserving
+/// external live-only fields (status, server-defaulted fields, live annotations).
 ///
 /// # Errors
 /// Returns a cold [`PatchError`] when a document node is invalid or output
@@ -121,7 +121,9 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             };
             return Ok(Some(copied));
         };
-        if nodes_equal(original, orig_id, modified, mod_id) {
+        if nodes_equal(original, orig_id, modified, mod_id)
+            && current_id.is_some_and(|cur_id| nodes_equal(current, cur_id, modified, mod_id))
+        {
             return Ok(None);
         }
         let orig_node = require_node(original, orig_id)?;
@@ -234,21 +236,9 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
                 pairs.push((key, copied));
                 continue;
             };
-            if nodes_equal(original, orig_val_id, modified, entry.val) {
-                if retain_candidate {
-                    let strategy = self.lookup.field_strategy(key, self.path.as_slice());
-                    if !matches!(strategy, SmpFieldStrategy::Replace) {
-                        if let Some(clear) = self.equality_clear_patch(
-                            modified,
-                            entry.val,
-                            current_val,
-                            strategy,
-                            builder,
-                        )? {
-                            pairs.push((key, clear));
-                        }
-                    }
-                }
+            if nodes_equal(original, orig_val_id, modified, entry.val)
+                && current_val.is_some_and(|cur| nodes_equal(current, cur, modified, entry.val))
+            {
                 continue;
             }
             let strategy = self.lookup.field_strategy(key, self.path.as_slice());
@@ -340,23 +330,12 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
             let Some(&mod_item) = mod_items.get(index) else {
                 continue;
             };
-            if nodes_equal(original, orig_item, modified, mod_item) {
-                if retain_keys {
-                    let current_item = current_items.and_then(|items| {
-                        find_list_item_by_key(current, items, merge_key, original, orig_key)
-                    });
-                    if let Some(current_item) = current_item {
-                        if let Some(clear) = self.retain_only_list_item_patch(
-                            modified,
-                            mod_item,
-                            current_item,
-                            merge_key,
-                            builder,
-                        )? {
-                            out.push(clear);
-                        }
-                    }
-                }
+            let current_item = current_items.and_then(|items| {
+                find_list_item_by_key(current, items, merge_key, original, orig_key)
+            });
+            if nodes_equal(original, orig_item, modified, mod_item)
+                && current_item.is_some_and(|cur| nodes_equal(current, cur, modified, mod_item))
+            {
                 continue;
             }
             self.emit_list_modification(
@@ -477,128 +456,6 @@ impl<'a, R: SmpResolver + ?Sized> ThreeWayDiffer<'a, '_, R> {
         out.push(copied);
         Ok(())
     }
-
-    fn equality_clear_patch(
-        &self,
-        modified: &'a DynDoc,
-        mod_id: NodeId,
-        current_id: Option<NodeId>,
-        strategy: SmpFieldStrategy,
-        builder: &mut DocBuilder<'_>,
-    ) -> Result<Option<NodeId>, PatchError> {
-        let current = self.current;
-        match require_node(modified, mod_id)? {
-            DynNode::Object { .. } => {
-                let Some(current_id) = current_id else {
-                    return Ok(None);
-                };
-                if current.object(current_id).is_none() {
-                    return Ok(None);
-                }
-                if !has_extra_current_keys(current, current_id, modified, mod_id) {
-                    return Ok(None);
-                }
-                retain_only_object_patch(modified, mod_id, builder)
-            }
-            DynNode::Array { .. } => match strategy {
-                SmpFieldStrategy::MergeByKey(key) => {
-                    self.retain_only_list_patch(modified, mod_id, current_id, key, builder)
-                }
-                SmpFieldStrategy::Replace | SmpFieldStrategy::Merge => Ok(None),
-            },
-            DynNode::Null
-            | DynNode::Bool(_)
-            | DynNode::Int(_)
-            | DynNode::Float(_)
-            | DynNode::Str(_) => Ok(None),
-        }
-    }
-
-    fn retain_only_list_patch(
-        &self,
-        modified: &'a DynDoc,
-        modified_id: NodeId,
-        current_id: Option<NodeId>,
-        merge_key: &str,
-        builder: &mut DocBuilder<'_>,
-    ) -> Result<Option<NodeId>, PatchError> {
-        let current = self.current;
-        let Some(current_id) = current_id else {
-            return Ok(None);
-        };
-        let Some(current_items) = current.array(current_id) else {
-            return Ok(None);
-        };
-        let mod_items = modified.array(modified_id).unwrap_or(&[]);
-        let mut out = Vec::new();
-        for &mod_item in mod_items {
-            if modified.object(mod_item).is_none() {
-                continue;
-            }
-            let Some(mod_key) = modified.get_field(mod_item, merge_key) else {
-                continue;
-            };
-            let mut matched = None;
-            for &current_item in current_items {
-                if current.object(current_item).is_none() {
-                    continue;
-                }
-                let Some(current_key) = current.get_field(current_item, merge_key) else {
-                    continue;
-                };
-                if nodes_equal(current, current_key, modified, mod_key) {
-                    matched = Some(current_item);
-                    break;
-                }
-            }
-            let Some(current_item) = matched else {
-                continue;
-            };
-            if let Some(item_patch) = self.retain_only_list_item_patch(
-                modified,
-                mod_item,
-                current_item,
-                merge_key,
-                builder,
-            )? {
-                out.push(item_patch);
-            }
-        }
-        if out.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(builder.push_array(&out)))
-    }
-
-    fn retain_only_list_item_patch(
-        &self,
-        modified: &'a DynDoc,
-        mod_item: NodeId,
-        current_item: NodeId,
-        merge_key: &str,
-        builder: &mut DocBuilder<'_>,
-    ) -> Result<Option<NodeId>, PatchError> {
-        let current = self.current;
-        if modified.object(mod_item).is_none() || current.object(current_item).is_none() {
-            return Ok(None);
-        }
-        if !has_extra_current_keys(current, current_item, modified, mod_item) {
-            return Ok(None);
-        }
-        let keys = retain_keys_list(modified, mod_item);
-        if keys.is_empty() {
-            return Ok(None);
-        }
-        let Some(mod_key) = modified.get_field(mod_item, merge_key) else {
-            return Ok(None);
-        };
-        let key_node = builder.copy_subtree(modified, mod_key);
-        let list = push_string_array(builder, &keys);
-        Ok(Some(push_object(
-            builder,
-            &[(merge_key, key_node), (RETAIN_KEYS_DIRECTIVE, list)],
-        )?))
-    }
 }
 
 fn find_list_item_by_key(
@@ -639,24 +496,6 @@ fn push_string_array(builder: &mut DocBuilder<'_>, values: &[&str]) -> NodeId {
         items.push(builder.push_str(value));
     }
     builder.push_array(&items)
-}
-
-/// Builds a patch object that keeps only the non-null keys listed in its
-/// synthesized `$retainKeys` directive.
-fn retain_only_object_patch(
-    modified: &DynDoc,
-    object_id: NodeId,
-    builder: &mut DocBuilder<'_>,
-) -> Result<Option<NodeId>, PatchError> {
-    let keys = retain_keys_list(modified, object_id);
-    if keys.is_empty() {
-        return Ok(None);
-    }
-    let list = push_string_array(builder, &keys);
-    Ok(Some(push_object(
-        builder,
-        &[(RETAIN_KEYS_DIRECTIVE, list)],
-    )?))
 }
 
 /// Copies a modified value, adding a sorted `$retainKeys` directive to the map

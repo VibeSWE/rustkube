@@ -6,6 +6,8 @@ use crate::error::{StreamError, StreamErrorKind, err_cold};
 
 /// Default maximum buffered SPDY frame payload size (16 MiB).
 pub const DEFAULT_MAX_SPDY_FRAME_SIZE: usize = 16 * 1024 * 1024;
+/// Maximum wire payload length representable in SPDY/3.1's 24-bit length field (`16_777_215` bytes).
+pub const MAX_SPDY_PAYLOAD_LEN: usize = 0x00FF_FFFF;
 
 /// SPDY/3.1 control frame type.
 #[repr(u16)]
@@ -95,11 +97,69 @@ pub fn encode_spdy_data_frame(stream_id: u32, fin: bool, payload: &[u8], out: &m
     out.push_bytes(payload);
 }
 
+/// Validates SPDY/3.1 wire bounds and appends a data frame (`C = 0`, stream id, `FIN`, payload).
+///
+/// # Errors
+/// Returns [`StreamErrorKind::InvalidFrame`] when `stream_id` is `0` or exceeds
+/// 31 bits, or [`StreamErrorKind::FrameTooLarge`] when `payload.len()` exceeds
+/// [`MAX_SPDY_PAYLOAD_LEN`].
+pub fn try_encode_spdy_data_frame(
+    stream_id: u32,
+    fin: bool,
+    payload: &[u8],
+    out: &mut ScratchBuf,
+) -> Result<(), StreamError> {
+    if stream_id == 0 || stream_id > 0x7FFF_FFFF {
+        return Err(err_cold(
+            StreamErrorKind::InvalidFrame,
+            0,
+            "SPDY data frame stream id must be in 1..=0x7FFF_FFFF",
+        ));
+    }
+    if payload.len() > MAX_SPDY_PAYLOAD_LEN {
+        return Err(err_cold(
+            StreamErrorKind::FrameTooLarge,
+            5,
+            "SPDY data frame payload exceeds 24-bit wire length limit",
+        ));
+    }
+    encode_spdy_data_frame(stream_id, fin, payload, out);
+    Ok(())
+}
+
 /// Appends a SPDY/3.1 `WINDOW_UPDATE` control frame.
 pub fn encode_spdy_window_update(stream_id: u32, delta: u32, out: &mut ScratchBuf) {
     push_control_header(SpdyControlType::WindowUpdate, 0, 8, out);
     out.push_bytes(&(stream_id & 0x7FFF_FFFF).to_be_bytes());
     out.push_bytes(&(delta & 0x7FFF_FFFF).to_be_bytes());
+}
+
+/// Validates SPDY/3.1 wire bounds and appends a `WINDOW_UPDATE` control frame.
+///
+/// # Errors
+/// Returns [`StreamErrorKind::InvalidFrame`] when `stream_id` exceeds 31 bits
+/// or `delta` is `0` or exceeds 31 bits.
+pub fn try_encode_spdy_window_update(
+    stream_id: u32,
+    delta: u32,
+    out: &mut ScratchBuf,
+) -> Result<(), StreamError> {
+    if stream_id > 0x7FFF_FFFF {
+        return Err(err_cold(
+            StreamErrorKind::InvalidFrame,
+            0,
+            "SPDY WINDOW_UPDATE stream id must fit in 31 bits",
+        ));
+    }
+    if delta == 0 || delta > 0x7FFF_FFFF {
+        return Err(err_cold(
+            StreamErrorKind::InvalidFrame,
+            4,
+            "SPDY WINDOW_UPDATE delta must be in 1..=0x7FFF_FFFF",
+        ));
+    }
+    encode_spdy_window_update(stream_id, delta, out);
+    Ok(())
 }
 
 /// Appends a SPDY/3.1 `PING` control frame.
@@ -138,8 +198,9 @@ impl SpdyHeaderEncoder {
         }
     }
 
-    /// Appends a SPDY/3.1 `SYN_STREAM` control frame carrying `streamType`,
-    /// `port`, and `requestID` headers onto the connection's persistent zlib stream.
+    /// Appends a SPDY/3.1 `SYN_STREAM` control frame carrying lowercase
+    /// `streamtype`, `port`, and `requestid` headers onto the connection's
+    /// persistent zlib stream (SPDY/3.1 §2.6.10 requires all-lowercase names).
     pub fn encode_syn_stream(
         &mut self,
         stream_id: u32,
@@ -156,10 +217,10 @@ impl SpdyHeaderEncoder {
 
         // 4-byte pair count (3) + three (u32 name_len, name, u32 val_len, val) pairs.
         let raw_len = 4usize
-            .saturating_add(header_pair_len("streamType", stream_type))
+            .saturating_add(header_pair_len("streamtype", stream_type))
             .saturating_add(header_pair_len("port", ""))
             .saturating_add(port_digits.len())
-            .saturating_add(header_pair_len("requestID", ""))
+            .saturating_add(header_pair_len("requestid", ""))
             .saturating_add(request_digits.len());
         let include_zlib_header = !self.header_written;
         let block_len = zlib_sync_flush_len(raw_len, include_zlib_header);
@@ -174,9 +235,9 @@ impl SpdyHeaderEncoder {
 
         let mut zlib = StoredZlibWriter::new(out, raw_len, include_zlib_header);
         zlib.write_bytes(&3u32.to_be_bytes());
-        zlib.write_header(b"streamType", stream_type.as_bytes());
+        zlib.write_header(b"streamtype", stream_type.as_bytes());
         zlib.write_header(b"port", port_digits);
-        zlib.write_header(b"requestID", request_digits);
+        zlib.write_header(b"requestid", request_digits);
         zlib.finish();
         self.header_written = true;
     }
@@ -327,6 +388,88 @@ struct SpdyHeader {
     payload_len: usize,
 }
 
+fn validate_control_payload_len(
+    control_type: SpdyControlType,
+    length: usize,
+) -> Result<(), StreamError> {
+    let valid = match control_type {
+        SpdyControlType::Ping => length == 4,
+        SpdyControlType::RstStream | SpdyControlType::GoAway | SpdyControlType::WindowUpdate => {
+            length == 8
+        }
+        SpdyControlType::SynStream => length >= 10,
+        SpdyControlType::SynReply | SpdyControlType::Headers => length >= 4,
+        SpdyControlType::Settings => length >= 4 && (length - 4).is_multiple_of(8),
+    };
+    if !valid {
+        return Err(err_cold(
+            StreamErrorKind::InvalidFrame,
+            5,
+            "invalid SPDY control frame payload length",
+        ));
+    }
+    Ok(())
+}
+
+fn read_be_u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let mut iter = slice.iter().copied();
+    Some(u32::from_be_bytes([
+        iter.next()?,
+        iter.next()?,
+        iter.next()?,
+        iter.next()?,
+    ]))
+}
+
+fn validate_control_payload(
+    control_type: SpdyControlType,
+    payload: &[u8],
+) -> Result<(), StreamError> {
+    match control_type {
+        SpdyControlType::WindowUpdate => {
+            let delta = read_be_u32_at(payload, 4).unwrap_or(0) & 0x7FFF_FFFF;
+            if delta == 0 {
+                return Err(err_cold(
+                    StreamErrorKind::InvalidFrame,
+                    12,
+                    "SPDY WINDOW_UPDATE delta must be non-zero",
+                ));
+            }
+        }
+        SpdyControlType::Settings => {
+            let num_entries = read_be_u32_at(payload, 0).unwrap_or(0);
+            let expected = usize::try_from(num_entries)
+                .ok()
+                .and_then(|count| count.checked_mul(8))
+                .and_then(|bytes| bytes.checked_add(4));
+            if expected != Some(payload.len()) {
+                return Err(err_cold(
+                    StreamErrorKind::InvalidFrame,
+                    8,
+                    "SPDY SETTINGS entry count does not match frame payload length",
+                ));
+            }
+        }
+        SpdyControlType::SynStream
+        | SpdyControlType::SynReply
+        | SpdyControlType::Headers
+        | SpdyControlType::RstStream => {
+            let stream_id = read_be_u32_at(payload, 0).unwrap_or(0) & 0x7FFF_FFFF;
+            if stream_id == 0 {
+                return Err(err_cold(
+                    StreamErrorKind::InvalidFrame,
+                    8,
+                    "SPDY control frame stream id must be non-zero",
+                ));
+            }
+        }
+        SpdyControlType::Ping | SpdyControlType::GoAway => {}
+    }
+    Ok(())
+}
+
 fn parse_spdy_header(
     bytes: &[u8],
     max_frame_size: usize,
@@ -363,6 +506,7 @@ fn parse_spdy_header(
         }
         let raw_type = (u16::from(b2) << 8) | u16::from(b3);
         let control_type = SpdyControlType::from_u16(raw_type)?;
+        validate_control_payload_len(control_type, length)?;
         Ok(Some(SpdyHeader {
             control_type: Some(control_type),
             stream_id: 0,
@@ -372,10 +516,18 @@ fn parse_spdy_header(
         }))
     } else {
         let stream_id =
-            (u32::from(b0) << 24) | (u32::from(b1) << 16) | (u32::from(b2) << 8) | u32::from(b3);
+            ((u32::from(b0) << 24) | (u32::from(b1) << 16) | (u32::from(b2) << 8) | u32::from(b3))
+                & 0x7FFF_FFFF;
+        if stream_id == 0 {
+            return Err(err_cold(
+                StreamErrorKind::InvalidFrame,
+                0,
+                "SPDY data frame stream id must be non-zero",
+            ));
+        }
         Ok(Some(SpdyHeader {
             control_type: None,
-            stream_id: stream_id & 0x7FFF_FFFF,
+            stream_id,
             fin: b4 & 0x01 != 0,
             flags: b4,
             payload_len: length,
@@ -462,6 +614,10 @@ impl SpdyDecoder {
         })?;
         if bytes.len() < total {
             return Ok(None);
+        }
+        let payload = bytes.get(8..total).unwrap_or(&[]);
+        if let Some(control_type) = header.control_type {
+            validate_control_payload(control_type, payload)?;
         }
         self.consumed = total;
         let bytes = self.buf.as_slice();

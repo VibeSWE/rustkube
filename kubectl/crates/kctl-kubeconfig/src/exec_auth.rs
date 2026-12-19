@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::SystemTime;
 
 use kctl_dyndoc::{DocBuilder, DynDoc, NodeId, ParseLimits, ScratchBuf, encode_json, parse_json};
@@ -283,10 +283,15 @@ fn response_optional_secret_data(
     if encoded.is_empty() {
         return Ok(None);
     }
+    // Upstream client-go ExecCredentialStatus.ClientCertificateData /
+    // ClientKeyData carry raw PEM-encoded text directly (not base64-wrapped).
+    if encoded.trim_start().starts_with("-----BEGIN ") {
+        return Ok(Some(SecretBytes::new(encoded.into_bytes())));
+    }
     match decode_base64(&encoded) {
         Ok(bytes) => Ok(Some(SecretBytes::new(bytes))),
         Err(_err) => Err(invalid_response(format!(
-            "exec credential `status.{key}` is not valid base64"
+            "exec credential `status.{key}` is not valid PEM or base64"
         ))),
     }
 }
@@ -529,15 +534,25 @@ fn run_exec_plugin(
         command.env(&var.name, &var.value);
     }
     command.env("KUBERNETES_EXEC_INFO", &exec_info);
-    let output = command.output().map_err(|err| {
-        err_cold(
-            KubeconfigErrorKind::ExecPluginFailed,
-            format!(
-                "failed to start exec credential plugin `{}`: {err}",
-                exec.command
-            ),
-        )
-    })?;
+    command.stdin(if interactive {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    });
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::inherit());
+    let output = command
+        .spawn()
+        .and_then(std::process::Child::wait_with_output)
+        .map_err(|err| {
+            err_cold(
+                KubeconfigErrorKind::ExecPluginFailed,
+                format!(
+                    "failed to start exec credential plugin `{}`: {err}",
+                    exec.command
+                ),
+            )
+        })?;
     if !output.status.success() {
         let detail = match output.status.code() {
             Some(code) => format!(

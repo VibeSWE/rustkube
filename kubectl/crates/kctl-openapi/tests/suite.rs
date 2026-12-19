@@ -1083,7 +1083,7 @@ fn explain_with_depth_limits_deployment_recursion() {
             .is_ok()
     );
     let text = out.as_str();
-    assert!(text.contains("annotations\t<string>"), "{text}");
+    assert!(text.contains("annotations\t<Object>"), "{text}");
     assert!(text.contains("replicas\t<integer>"), "{text}");
     assert!(text.contains("template\t<Object>"), "{text}");
     assert!(!text.contains("containers\t<[]Object>"), "{text}");
@@ -1429,4 +1429,82 @@ fn live_openapi_v3_allof_and_array_item_refs_resolve_for_explain() {
         text.contains("CronJob represents the configuration of a single cron job."),
         "{text}"
     );
+}
+
+#[test]
+fn builtin_annotations_probes_storageclass_and_integer_validation() {
+    let registry = SchemaRegistry::builtin();
+
+    // Pod with annotations map and httpGet/tcpSocket port probes validates cleanly.
+    let valid_pod = parse_json(
+        br#"{
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "web",
+                "annotations": {"example.com/owner": "team-a"}
+            },
+            "spec": {
+                "containers": [{
+                    "name": "app",
+                    "image": "nginx:1.27",
+                    "readinessProbe": {
+                        "httpGet": {"path": "/healthz", "port": 8080}
+                    },
+                    "livenessProbe": {
+                        "tcpSocket": {"port": "http"}
+                    }
+                }]
+            }
+        }"#,
+        ParseLimits::default(),
+    );
+    assert!(valid_pod.is_ok());
+    if let Ok(doc) = valid_pod {
+        assert_eq!(registry.validate_object(&doc, true).ok(), Some(Vec::new()));
+    }
+
+    // StorageClass.mountOptions is an array of strings (not a bare string).
+    let valid_sc = parse_json(
+        br#"{
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {"name": "fast"},
+            "provisioner": "kubernetes.io/no-provisioner",
+            "mountOptions": ["debug", "discard"]
+        }"#,
+        ParseLimits::default(),
+    );
+    assert!(valid_sc.is_ok());
+    if let Ok(doc) = valid_sc {
+        assert_eq!(registry.validate_object(&doc, true).ok(), Some(Vec::new()));
+    }
+
+    // Non-integer float and out-of-range integer float (1e20) must be rejected.
+    let bad_deploy = parse_json(
+        br#"{
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web"},
+            "spec": {
+                "replicas": 1e20,
+                "selector": {"matchLabels": {"app": "web"}},
+                "template": {
+                    "metadata": {"labels": {"app": "web"}},
+                    "spec": {"containers": [{"name": "c", "image": "img"}]}
+                }
+            }
+        }"#,
+        ParseLimits::default(),
+    );
+    assert!(bad_deploy.is_ok());
+    if let Ok(doc) = bad_deploy {
+        let issues = registry.validate_object(&doc, true).ok();
+        assert!(
+            issues.as_deref().unwrap_or(&[]).iter().any(|issue| {
+                issue.kind == ValidationIssueKind::TypeMismatch && issue.path == "spec.replicas"
+            }),
+            "expected TypeMismatch for 1e20 replicas, got: {issues:?}"
+        );
+    }
 }

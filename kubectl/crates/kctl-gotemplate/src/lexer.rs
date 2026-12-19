@@ -328,7 +328,7 @@ fn tokenize(content: &str, base: usize) -> Result<Vec<Token>, TemplateError> {
             b'\'' => TokKind::Int(lexer.lex_char_literal(offset)?),
             b'$' => lexer.lex_variable(),
             b'.' => lexer.lex_dot(offset)?,
-            b'-' if lexer.next_starts_number() => lexer.lex_number(offset)?,
+            b'-' | b'+' if lexer.next_starts_number() => lexer.lex_number(offset)?,
             b'0'..=b'9' => lexer.lex_number(offset)?,
             _ => {
                 let ch = lexer.peek_char().unwrap_or('\u{FFFD}');
@@ -441,16 +441,24 @@ impl<'a> Lexer<'a> {
 
     fn lex_number(&mut self, offset: usize) -> Result<TokKind, TemplateError> {
         let start = self.pos;
-        let negative = self.bytes.get(self.pos) == Some(&b'-');
-        if negative {
-            self.pos += 1;
-        }
+        let negative = match self.bytes.get(self.pos).copied() {
+            Some(b'-') => {
+                self.pos += 1;
+                true
+            }
+            Some(b'+') => {
+                self.pos += 1;
+                false
+            }
+            _ => false,
+        };
         if self.bytes.get(self.pos) == Some(&b'.') {
             self.pos += 1;
             self.consume_digits();
             self.consume_exponent();
             return self.finish_float(start, offset);
         }
+        let body_start = self.pos;
         if self.bytes.get(self.pos) == Some(&b'0') {
             if let Some(prefix) = self.bytes.get(self.pos + 1).copied() {
                 let base = match prefix {
@@ -499,10 +507,12 @@ impl<'a> Lexer<'a> {
         if is_float {
             return parse_float_literal(raw, offset);
         }
-        let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
-        cleaned.parse::<i64>().map(TokKind::Int).map_err(|_error| {
-            err_cold(TemplateErrorKind::Syntax, offset, "invalid integer literal")
-        })
+        let body = self.src.get(body_start..self.pos).unwrap_or("");
+        let unsigned_digits: String = body.chars().filter(|&ch| ch != '_').collect();
+        if unsigned_digits.len() > 1 && unsigned_digits.starts_with('0') {
+            return self.finish_radix(body_start, self.pos, 8, negative, offset);
+        }
+        self.finish_radix(body_start, self.pos, 10, negative, offset)
     }
 
     fn finish_float(&mut self, start: usize, offset: usize) -> Result<TokKind, TemplateError> {
@@ -597,7 +607,8 @@ impl<'a> Lexer<'a> {
 
     fn lex_double_string(&mut self, offset: usize) -> Result<String, TemplateError> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut out = Vec::new();
+        let mut utf8_buf = [0u8; 4];
         loop {
             let Some(ch) = self.peek_char() else {
                 return Err(err_cold(
@@ -608,7 +619,15 @@ impl<'a> Lexer<'a> {
             };
             self.pos += ch.len_utf8();
             match ch {
-                '"' => return Ok(out),
+                '"' => {
+                    return String::from_utf8(out).map_err(|_error| {
+                        err_cold(
+                            TemplateErrorKind::InvalidEscape,
+                            offset,
+                            "string literal escapes do not form valid UTF-8",
+                        )
+                    });
+                }
                 '\n' => {
                     return Err(err_cold(
                         TemplateErrorKind::Syntax,
@@ -616,11 +635,13 @@ impl<'a> Lexer<'a> {
                         "newline in quoted string",
                     ));
                 }
-                '\\' => {
-                    let escaped = self.read_escape(offset)?;
-                    out.push(escaped);
-                }
-                other => out.push(other),
+                '\\' => match self.read_escape_piece(offset)? {
+                    EscapePiece::Char(escaped) => {
+                        out.extend_from_slice(escaped.encode_utf8(&mut utf8_buf).as_bytes());
+                    }
+                    EscapePiece::Byte(byte) => out.push(byte),
+                },
+                other => out.extend_from_slice(other.encode_utf8(&mut utf8_buf).as_bytes()),
             }
         }
     }
@@ -656,7 +677,10 @@ impl<'a> Lexer<'a> {
         };
         self.pos += ch.len_utf8();
         let value = if ch == '\\' {
-            self.read_escape(offset)?
+            match self.read_escape_piece(offset)? {
+                EscapePiece::Char(c) => i64::from(u32::from(c)),
+                EscapePiece::Byte(b) => i64::from(b),
+            }
         } else if ch == '\'' {
             return Err(err_cold(
                 TemplateErrorKind::Syntax,
@@ -664,7 +688,7 @@ impl<'a> Lexer<'a> {
                 "empty character literal",
             ));
         } else {
-            ch
+            i64::from(u32::from(ch))
         };
         if self.peek_char() != Some('\'') {
             return Err(err_cold(
@@ -674,10 +698,10 @@ impl<'a> Lexer<'a> {
             ));
         }
         self.pos += 1;
-        Ok(i64::from(u32::from(value)))
+        Ok(value)
     }
 
-    fn read_escape(&mut self, offset: usize) -> Result<char, TemplateError> {
+    fn read_escape_piece(&mut self, offset: usize) -> Result<EscapePiece, TemplateError> {
         let Some(esc) = self.peek_char() else {
             return Err(err_cold(
                 TemplateErrorKind::UnterminatedString,
@@ -687,26 +711,55 @@ impl<'a> Lexer<'a> {
         };
         self.pos += esc.len_utf8();
         match esc {
-            'a' => Ok('\u{0007}'),
-            'b' => Ok('\u{0008}'),
-            'f' => Ok('\u{000C}'),
-            'n' => Ok('\n'),
-            'r' => Ok('\r'),
-            't' => Ok('\t'),
-            'v' => Ok('\u{000B}'),
-            '\\' => Ok('\\'),
-            '"' => Ok('"'),
-            '\'' => Ok('\''),
-            'x' => self.read_hex_escape(2, offset),
-            'u' => self.read_hex_escape(4, offset),
-            'U' => self.read_hex_escape(8, offset),
-            '0'..='7' => self.read_octal_escape(esc, offset),
+            'a' => Ok(EscapePiece::Char('\u{0007}')),
+            'b' => Ok(EscapePiece::Char('\u{0008}')),
+            'f' => Ok(EscapePiece::Char('\u{000C}')),
+            'n' => Ok(EscapePiece::Char('\n')),
+            'r' => Ok(EscapePiece::Char('\r')),
+            't' => Ok(EscapePiece::Char('\t')),
+            'v' => Ok(EscapePiece::Char('\u{000B}')),
+            '\\' => Ok(EscapePiece::Char('\\')),
+            '"' => Ok(EscapePiece::Char('"')),
+            '\'' => Ok(EscapePiece::Char('\'')),
+            'x' => self.read_hex_byte(offset).map(EscapePiece::Byte),
+            'u' => self.read_hex_escape(4, offset).map(EscapePiece::Char),
+            'U' => self.read_hex_escape(8, offset).map(EscapePiece::Char),
+            '0'..='7' => self.read_octal_byte(esc, offset).map(EscapePiece::Byte),
             _ => Err(err_cold(
                 TemplateErrorKind::InvalidEscape,
                 offset,
                 format!("invalid escape `\\{esc}`"),
             )),
         }
+    }
+
+    fn read_hex_byte(&mut self, offset: usize) -> Result<u8, TemplateError> {
+        let mut value = 0u32;
+        for _ in 0..2 {
+            let Some(ch) = self.peek_char() else {
+                return Err(err_cold(
+                    TemplateErrorKind::InvalidEscape,
+                    offset,
+                    "incomplete hex escape",
+                ));
+            };
+            let Some(digit) = digit_value(ch) else {
+                return Err(err_cold(
+                    TemplateErrorKind::InvalidEscape,
+                    offset,
+                    "invalid hex escape",
+                ));
+            };
+            self.pos += ch.len_utf8();
+            value = value * 16 + digit;
+        }
+        u8::try_from(value).map_err(|_error| {
+            err_cold(
+                TemplateErrorKind::InvalidEscape,
+                offset,
+                "invalid hex byte escape",
+            )
+        })
     }
 
     fn read_hex_escape(&mut self, digits: usize, offset: usize) -> Result<char, TemplateError> {
@@ -738,15 +791,6 @@ impl<'a> Lexer<'a> {
                     )
                 })?;
         }
-        if digits == 2 {
-            return char::from_u32(value).ok_or_else(|| {
-                err_cold(
-                    TemplateErrorKind::InvalidEscape,
-                    offset,
-                    "hex escape is not valid UTF-8",
-                )
-            });
-        }
         char::from_u32(value).ok_or_else(|| {
             err_cold(
                 TemplateErrorKind::InvalidEscape,
@@ -756,7 +800,7 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn read_octal_escape(&mut self, first: char, offset: usize) -> Result<char, TemplateError> {
+    fn read_octal_byte(&mut self, first: char, offset: usize) -> Result<u8, TemplateError> {
         let mut value = digit_value(first).unwrap_or(0);
         for _ in 0..2 {
             let Some(ch) = self.peek_char() else {
@@ -769,32 +813,21 @@ impl<'a> Lexer<'a> {
                 break;
             }
             self.pos += ch.len_utf8();
-            value = value
-                .checked_mul(8)
-                .and_then(|v| v.checked_add(digit))
-                .ok_or_else(|| {
-                    err_cold(
-                        TemplateErrorKind::InvalidEscape,
-                        offset,
-                        "invalid octal escape",
-                    )
-                })?;
+            value = value * 8 + digit;
         }
-        if value > 0x7F {
-            return Err(err_cold(
-                TemplateErrorKind::InvalidEscape,
-                offset,
-                "octal escape is not valid UTF-8",
-            ));
-        }
-        char::from_u32(value).ok_or_else(|| {
+        u8::try_from(value).map_err(|_error| {
             err_cold(
                 TemplateErrorKind::InvalidEscape,
                 offset,
-                "escape is not a valid Unicode scalar",
+                "octal escape exceeds byte range 0..=255",
             )
         })
     }
+}
+
+enum EscapePiece {
+    Char(char),
+    Byte(u8),
 }
 
 fn digit_value(ch: char) -> Option<u32> {

@@ -676,7 +676,7 @@ fn smp_custom_override_resolver() {
 }
 
 #[test]
-fn three_way_preserves_external_live_fields() {
+fn three_way_preserves_external_live_fields_and_reconciles_drift() {
     let original = parse(
         r#"{
             "apiVersion":"apps/v1",
@@ -717,14 +717,14 @@ fn three_way_preserves_external_live_fields() {
                 "labels":{"app":"demo","live-only":"keep"},
                 "annotations":{"deployment.kubernetes.io/revision":"7"}
             },
-            "spec":{"replicas":5,"template":{"spec":{"containers":[{"name":"app","image":"app:2"}]}}},
+            "spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"app","image":"app:2"}]}}},
             "status":{"readyReplicas":5}
         }"#,
     );
     assert_doc_eq(
         &result,
         &expected,
-        "external fields and HPA replicas preserved",
+        "external live-only fields preserved and drifted replicas reconciled to manifest",
     );
 }
 

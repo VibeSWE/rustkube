@@ -44,3 +44,15 @@ __pycache__/
 /dashboard/dist/
 /dashboard/public/data.json
 /dashboard/public/bench/
+
+# Lean 4 / Lake / Charon / Aeneas (strictly kept in private external repo)
+.lake/
+*.lean
+*.olean
+*.ilean
+*.llbc
+*.ullbc
+lean-toolchain
+lakefile.lean
+lakefile.toml
+lake-manifest.json

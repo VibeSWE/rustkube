@@ -894,7 +894,7 @@ fn rest_mapper_resolves_tokens_gvks_and_categories() {
         ("netpol", "networkpolicies"),
         ("cr", "clusterroles"),
         ("crb", "clusterrolebindings"),
-        ("rb", "roles"),
+        ("rb", "rolebindings"),
     ];
     for (token, expected) in shortname_cases {
         let resource = mapper.resolve(token).expect("shortname");

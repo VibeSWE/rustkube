@@ -15,9 +15,9 @@ use kctl_client::KubeClient;
 use kctl_cmd_core::CmdError;
 use kctl_dyndoc::ScratchBuf;
 use kctl_stream::{
-    ChannelId, SUBPROTOCOL_SPDY_3_1, SUBPROTOCOL_V4, SpdyControlType, SpdyDecoder, SpdyFrameRef,
-    SpdyHeaderEncoder, encode_resize_frame, encode_spdy_data_frame, encode_spdy_ping,
-    encode_spdy_window_update,
+    ChannelId, MAX_SPDY_PAYLOAD_LEN, SUBPROTOCOL_SPDY_3_1, SUBPROTOCOL_V4, SpdyControlType,
+    SpdyDecoder, SpdyFrameRef, SpdyHeaderEncoder, encode_resize_frame, encode_spdy_ping,
+    try_encode_spdy_data_frame, try_encode_spdy_window_update,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -172,9 +172,19 @@ impl SpdyChannelStream {
                 "SPDY channel {channel:?} is not open for writing"
             )));
         };
-        self.write_buf.reset();
-        encode_spdy_data_frame(stream_id, false, payload, &mut self.write_buf);
-        self.flush_write().await
+        if payload.is_empty() {
+            self.write_buf.reset();
+            try_encode_spdy_data_frame(stream_id, false, &[], &mut self.write_buf)
+                .map_err(|error| cmd_error(format!("SPDY encode failed: {error}")))?;
+            return self.flush_write().await;
+        }
+        for chunk in payload.chunks(MAX_SPDY_PAYLOAD_LEN) {
+            self.write_buf.reset();
+            try_encode_spdy_data_frame(stream_id, false, chunk, &mut self.write_buf)
+                .map_err(|error| cmd_error(format!("SPDY encode failed: {error}")))?;
+            self.flush_write().await?;
+        }
+        Ok(())
     }
 
     /// Sends an empty DATA frame with `FIN` set on the stream mapped to `channel`.
@@ -186,7 +196,8 @@ impl SpdyChannelStream {
             return Ok(());
         };
         self.write_buf.reset();
-        encode_spdy_data_frame(stream_id, true, &[], &mut self.write_buf);
+        try_encode_spdy_data_frame(stream_id, true, &[], &mut self.write_buf)
+            .map_err(|error| cmd_error(format!("SPDY encode failed: {error}")))?;
         self.flush_write().await
     }
 
@@ -202,7 +213,8 @@ impl SpdyChannelStream {
         encode_resize_frame(event, &mut frame);
         let payload = frame.as_slice().get(1..).unwrap_or(&[]);
         self.write_buf.reset();
-        encode_spdy_data_frame(stream_id, false, payload, &mut self.write_buf);
+        try_encode_spdy_data_frame(stream_id, false, payload, &mut self.write_buf)
+            .map_err(|error| cmd_error(format!("SPDY encode failed: {error}")))?;
         self.flush_write().await
     }
 
@@ -296,7 +308,8 @@ impl SpdyChannelStream {
                     let delta = u32::try_from(len).unwrap_or(u32::MAX) & 0x7FFF_FFFF;
                     if delta > 0 {
                         self.write_buf.reset();
-                        encode_spdy_window_update(stream_id, delta, &mut self.write_buf);
+                        try_encode_spdy_window_update(stream_id, delta, &mut self.write_buf)
+                            .map_err(|error| cmd_error(format!("SPDY encode failed: {error}")))?;
                         self.flush_write().await?;
                     }
                     out.reset();
