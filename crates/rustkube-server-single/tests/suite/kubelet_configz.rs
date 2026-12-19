@@ -481,6 +481,22 @@ async fn loopback_readonly_listener_serves_cadvisor_rejects_sensitive_routes_and
     assert_eq!(code, 200);
     let doc: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(doc["kubeletconfig"]["readOnlyPort"], free_port, "{raw}");
+    assert_eq!(doc["kubeletconfig"]["address"], "0.0.0.0", "{raw}");
+
+    // Upstream `e2e_node` `getNodeSummary` joins `kubeletconfig.address` with
+    // `readOnlyPort` and GETs `/stats/summary`; verify `0.0.0.0:<readOnlyPort>`
+    // reaches the loopback-only read-only listener on Linux.
+    let unspec_ro = std::net::SocketAddr::from(([0, 0, 0, 0], free_port));
+    let (code, summary_body) =
+        loopback_http(unspec_ro, http::Method::GET, "/stats/summary", None).await;
+    assert_eq!(
+        code, 200,
+        "GET http://0.0.0.0:{free_port}/stats/summary: {summary_body}"
+    );
+    assert!(
+        summary_body.contains(&format!("\"nodeName\":\"{NODE}\"")),
+        "missing nodeName in /stats/summary: {summary_body}"
+    );
 
     let (code, auth_cadvisor) =
         kubelet_get(kubelet_addr, &ca, "/metrics/cadvisor", Some(&sa_token)).await;
@@ -495,5 +511,88 @@ async fn loopback_readonly_listener_serves_cadvisor_rejects_sensitive_routes_and
     assert!(
         tokio::net::TcpStream::connect(ro_addr).await.is_err(),
         "loopback read-only port must close on server shutdown"
+    );
+}
+
+/// When `--kubelet-port` is explicitly pinned (`!= 0`) on a non-loopback
+/// `--node-ip`, the authenticated kubelet HTTPS endpoint listens on both
+/// `--node-ip:<port>` and `127.0.0.1:<port>` (with the same TLS, authn, and
+/// RBAC authz), matching upstream `e2e_node` `endpoints_test.go` which queries
+/// `https://127.0.0.1:10250/configz`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_kubelet_port_serves_authenticated_configz_on_node_ip_and_loopback() {
+    let Some(node_ip) = host_ip() else {
+        eprintln!("skip: no routable host address");
+        return;
+    };
+    let free_port = {
+        let sock = std::net::TcpListener::bind((node_ip, 0)).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        // Ensure loopback is also free on the same port.
+        let lb_ip = match node_ip {
+            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        };
+        let _lb = std::net::TcpListener::bind((lb_ip, port)).unwrap();
+        port
+    };
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = NODE.to_owned();
+    cfg.node_ip = node_ip;
+    cfg.kubelet_port = free_port;
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let primary_addr = handle.kubelet_addr().expect("kubelet endpoint");
+    assert_eq!(primary_addr, std::net::SocketAddr::new(node_ip, free_port));
+
+    let lb_ip = match node_ip {
+        std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    };
+    let loopback_addr = std::net::SocketAddr::new(lb_ip, free_port);
+
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    // Loopback listener enforces the exact same authentication boundary.
+    let (unauth_code, _) = kubelet_get(loopback_addr, &ca, "/configz", None).await;
+    assert_eq!(
+        unauth_code, 401,
+        "loopback /configz must reject unauthenticated"
+    );
+
+    let sa_token = mint_kubelet_reader_token(
+        &handle,
+        &ca,
+        admin,
+        "rk-configz-loopback-test",
+        &["nodes/configz"],
+    )
+    .await;
+    wait_until("nodes/configz grant reaches kubelet", || async {
+        kubelet_get(loopback_addr, &ca, "/configz", Some(&sa_token))
+            .await
+            .0
+            == 200
+    })
+    .await;
+
+    for target in [primary_addr, loopback_addr] {
+        let (code, body) = kubelet_get(target, &ca, "/configz", Some(&sa_token)).await;
+        assert_eq!(code, 200, "GET https://{target}/configz: {body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let c = &v["kubeletconfig"];
+        assert_eq!(c["apiVersion"], "kubelet.config.k8s.io/v1beta1", "{body}");
+        assert_eq!(c["kind"], "KubeletConfiguration", "{body}");
+        assert_eq!(c["port"], free_port, "{body}");
+    }
+
+    handle.shutdown().await.unwrap();
+    assert!(
+        tokio::net::TcpStream::connect(loopback_addr).await.is_err(),
+        "loopback kubelet listener must close on shutdown"
     );
 }

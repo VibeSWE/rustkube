@@ -24,7 +24,7 @@
 //!   `cgroupsPerQOS: false` (pod cgroups sit directly under the runtime's
 //!   parent, with no `kubepods/{burstable,besteffort}` tiers).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,6 +37,24 @@ pub const KUBELET_CONFIG_API_VERSION: &str = "kubelet.config.k8s.io/v1beta1";
 /// The `component-base/configz` key the kubelet registers its configuration
 /// under (what upstream's `decodeConfigz` reads).
 pub const CONFIGZ_KUBELET_KEY: &str = "kubeletconfig";
+
+/// Computes the `address` field published in `/configz`.
+///
+/// Upstream's `KubeletConfiguration.Address` is shared between `port` and
+/// `readOnlyPort`. When `--read-only-port` is opted in, RustKube keeps the
+/// unauthenticated read-only listener strictly loopback-only (`127.0.0.1`), so
+/// advertising `0.0.0.0` (upstream's default `--address=0.0.0.0`) lets local
+/// readers such as `e2e_node` `getNodeSummary` reach
+/// `http://0.0.0.0:<readOnlyPort>/stats/summary` via loopback without exposing
+/// `:10255` on any network interface.
+#[must_use]
+pub const fn serving_address(kubelet: &KubeletConfig, node_ip: IpAddr) -> IpAddr {
+    if kubelet.read_only_port != 0 {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        node_ip
+    }
+}
 
 /// The container runtime behind the node's kubelet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

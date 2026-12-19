@@ -165,7 +165,13 @@ def check_report(name: str, rc: int, rep: dict[str, Any], fx: Fixture, *, bundle
     want_builtins = builtin + fixture.CRD_COUNT  # plan.rs counts CRDs in builtin_objects
     expect(rep.get("builtin_objects") == want_builtins, f"{name}: builtin_objects {rep.get('builtin_objects')} != {want_builtins}")
     expect(rep.get("reservations") == 3, f"{name}: reservations {rep.get('reservations')} != 3 (2 ClusterIPs + 1 NodePort)")
-    total = fixture.CRD_COUNT + custom + builtin + 3 + 1  # + bootstrap marker
+    baseline_records = rep.get("import_baseline_records")
+    expect(
+        isinstance(baseline_records, int) and baseline_records >= 4,
+        f"{name}: import_baseline_records {baseline_records!r} < 4 (4 RBAC objects in fixture)",
+    )
+    # + bootstrap marker + rollback import-baseline records + baseline-complete marker
+    total = fixture.CRD_COUNT + custom + builtin + 3 + 1 + baseline_records + 1
     expect(rep.get("store_keys") == total, f"{name}: store_keys {rep.get('store_keys')} != {total}")
     if not bundle:
         skipped = sorted(i["key"] for i in rep.get("skipped_keys", []))
