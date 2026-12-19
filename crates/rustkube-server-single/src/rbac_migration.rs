@@ -1063,65 +1063,10 @@ mod tests {
             ]
         );
         assert_eq!(latest_marker(), b"v22-pv-recycler-pods");
-        assert_eq!(
-            position(Some(b"v21-pvc-protection-unused-status")),
-            Position::Next(MIGRATIONS.len() - 1)
-        );
-        assert_eq!(
-            position(Some(b"v20-resourcequota-controller")),
-            Position::Next(MIGRATIONS.len() - 2)
-        );
-        assert_eq!(
-            position(Some(b"v19-validatingadmissionpolicy-status-controller")),
-            Position::Next(MIGRATIONS.len() - 3)
-        );
-        assert_eq!(
-            position(Some(b"v18-service-lb-controller")),
-            Position::Next(MIGRATIONS.len() - 4)
-        );
-        assert_eq!(
-            position(Some(b"v17-local-csi-resizer")),
-            Position::Next(MIGRATIONS.len() - 5)
-        );
-        assert_eq!(
-            position(Some(b"v16-clusterrole-aggregation-controller")),
-            Position::Next(MIGRATIONS.len() - 6)
-        );
-        assert_eq!(
-            position(Some(b"v15-ephemeral-volume-controller")),
-            Position::Next(MIGRATIONS.len() - 7)
-        );
-        assert_eq!(
-            position(Some(b"v14-controller-service-accounts")),
-            Position::Next(MIGRATIONS.len() - 8)
-        );
-        assert_eq!(
-            position(Some(b"v13-storage-version-migrator")),
-            Position::Next(MIGRATIONS.len() - 9)
-        );
-        assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
-            Position::Next(MIGRATIONS.len() - 10)
-        );
-        assert_eq!(
-            position(Some(b"v11-controllers-rest")),
-            Position::Next(MIGRATIONS.len() - 11)
-        );
-        assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
-            Position::Next(MIGRATIONS.len() - 12)
-        );
-        assert_eq!(
-            position(Some(b"v9-volume-controllers")),
-            Position::Next(MIGRATIONS.len() - 13)
-        );
         assert_eq!(position(None), Position::Next(0));
-        assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
-        assert_eq!(position(Some(b"v5-controller-manager")), Position::Next(3));
-        assert_eq!(
-            position(Some(latest_marker())),
-            Position::Next(MIGRATIONS.len())
-        );
+        for (idx, marker) in markers.iter().enumerate() {
+            assert_eq!(position(Some(*marker)), Position::Next(idx + 1));
+        }
         assert_eq!(position(Some(b"v99-from-the-future")), Position::Unknown);
         assert!(pending(None));
         assert!(pending(Some(b"v13-storage-version-migrator")));
