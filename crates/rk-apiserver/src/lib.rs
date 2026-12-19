@@ -153,6 +153,7 @@ pub use server::{
 };
 pub use ssa::{Tracking, manager_or_user_agent};
 pub use watch::{KindWatch, WatchItem, WatchParams};
+pub use watch_cache::{DEFAULT_WATCH_FRAME_CACHE_MAX_BYTES, LOW_MEM_WATCH_FRAME_CACHE_MAX_BYTES};
 pub use webhook::{
     AdmissionHooks, AuditRecord, ClientIdentity, DialOverride, StoredAdmissionConfig,
     WebhookOptions, scope_audit_annotations,

@@ -221,7 +221,10 @@ pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
         Role::Rt => {
             let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
             name_process(role);
-            ExitCode::from(rustkube_rt::rt::main_with_args(rest))
+            ExitCode::from(rustkube_rt::rt::main_with_args_trimming(
+                rest,
+                rustkube_server_single::heap_trim::trim_heap,
+            ))
         }
     }
 }

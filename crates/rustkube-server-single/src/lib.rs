@@ -85,6 +85,7 @@ mod read_barrier;
 // `crate::managed_rt::…` paths stay valid.
 #[cfg(unix)]
 pub use rustkube_server_managed_rt as managed_rt;
+pub mod memory_profile;
 mod metrics_proto;
 mod mvcc_compactor;
 pub mod mvcc_stats;
@@ -141,8 +142,8 @@ pub use config::{
     DEFAULT_HA_RETRY_PERIOD, DEFAULT_HEALTHZ_PORT, DEFAULT_KUBELET_CERT_TTL,
     DEFAULT_METRICS_BIND_ADDR, DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_READ_ONLY_PORT,
     DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET, DEFAULT_SERVICE_CIDR,
-    DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL, ManagedRuntime, RuntimeMode,
-    ServerConfig, StorageMode, WalSync, WalTuning,
+    DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL, ManagedRuntime,
+    MemoryProfile, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
 pub use dns::{DnsMode, EndpointSliceObj, build_catalog};
 #[cfg(unix)]

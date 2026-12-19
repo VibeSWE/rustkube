@@ -1442,6 +1442,14 @@ impl OciImageService {
         self
     }
 
+    /// Configures maximum concurrent OCI layer downloads/unpacks shared across
+    /// all pulls on this node (clamped to `1..=16`).
+    #[must_use]
+    pub fn with_max_concurrent_layers(mut self, concurrency: usize) -> Self {
+        self.puller = self.puller.with_max_concurrent_layers(concurrency);
+        self
+    }
+
     /// The provenance journal.
     #[must_use]
     pub fn journal(&self) -> &Arc<PullJournal> {

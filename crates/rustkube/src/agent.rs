@@ -297,6 +297,9 @@ options:
                                   on start in a custom dedicated --device-plugin-dir (never
                                   use on a shared directory such as /run; default: off for
                                   custom paths, always on for the default path)
+  --memory-profile <MODE>         memory footprint preset: default or low (2 Tokio workers,
+                                  12 blocking threads, 256 KiB/1 MiB HTTP/2 client windows,
+                                  and 2 concurrent OCI layers)
   -h, --help                      show this help
 
 preserved / imported Nodes (after `rustkube migrate import-snapshot`):
@@ -352,10 +355,6 @@ const ROTATION_RETRY: Duration = Duration::from_secs(1);
 pub const MIN_ROTATION_INTERVAL: Duration = Duration::from_secs(1);
 /// Upper bound of the combined certificate + key file.
 pub const MAX_CERT_FILE_BYTES: u64 = 64 * 1024;
-/// Tokio worker threads of the `rustkube agent` process.
-const AGENT_WORKER_THREADS: usize = 4;
-/// Cap of Tokio's blocking pool (file I/O, image unpacking).
-const AGENT_BLOCKING_THREADS: usize = 32;
 /// Interval at which the mTLS client re-checks the credential file.
 ///
 /// `rk-client-remote` stats the file before reading PEM/key bytes, so 2 s keeps
@@ -681,6 +680,8 @@ pub struct AgentConfig {
     /// The K3s local-path storage root guarded by [`Self::local_csi`]
     /// ([`rustkube_server_single::csi::K3S_LOCAL_PATH_STORAGE_ROOT`]).
     pub k3s_storage_root: PathBuf,
+    /// Memory-footprint tuning preset (`--memory-profile <default|low>`).
+    pub memory_profile: rustkube_server_single::MemoryProfile,
 }
 
 impl AgentConfig {
@@ -731,6 +732,7 @@ impl AgentConfig {
             k3s_storage_root: PathBuf::from(
                 rustkube_server_single::csi::K3S_LOCAL_PATH_STORAGE_ROOT,
             ),
+            memory_profile: rustkube_server_single::MemoryProfile::Default,
         }
     }
 
@@ -933,6 +935,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
     let mut clear_device_plugin_sockets = false;
     let (mut local_csi, mut adopt_k3s_local_path) = (true, false);
+    let mut memory_profile = rustkube_server_single::MemoryProfile::Default;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -1059,6 +1062,10 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
             "--device-plugin-dir" => {
                 device_plugin_dir = (!value.is_empty()).then(|| PathBuf::from(value));
+            }
+            "--memory-profile" => {
+                memory_profile = rustkube_server_single::MemoryProfile::parse(&value)
+                    .map_err(|e| e.to_string())?;
             }
             "--pod-network-backend" => {
                 pod_overlay.backend = value.parse()?;
@@ -1249,6 +1256,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     cfg.local_csi = local_csi;
     cfg.adopt_k3s_local_path = adopt_k3s_local_path;
     cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
+    cfg.memory_profile = memory_profile;
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -2303,6 +2311,7 @@ fn mtls_client(
     src: &BootstrapSource,
     cert_path: &Path,
     route: Option<&server_lb::ApiRoute>,
+    memory_profile: rustkube_server_single::MemoryProfile,
 ) -> Result<RemoteClient, AgentError> {
     let base = match src {
         BootstrapSource::Token {
@@ -2325,11 +2334,14 @@ fn mtls_client(
         Some(r) => r.apply(base),
         None => base,
     };
-    let cfg = base
+    let mut cfg = base
         // Private: the initial load and EVERY reload refuse a symlink, a
         // non-regular file and any group/other permission bit.
         .with_private_client_cert_files(cert_path, cert_path, CERT_RELOAD_INTERVAL)
         .with_user_agent("rustkube-agent");
+    if let Some((sw, cw)) = memory_profile.agent_http2_windows() {
+        cfg = cfg.with_http2_windows(sw, cw);
+    }
     RemoteClient::from_config(cfg).map_err(|e| agent_err(format!("mTLS client: {e}")))
 }
 
@@ -2450,6 +2462,7 @@ pub fn node_cert_validator(node: &str) -> ClientCertValidator {
 async fn node_kubeconfig_client(
     path: &Path,
     node: &str,
+    memory_profile: rustkube_server_single::MemoryProfile,
 ) -> Result<(RemoteClient, CertInfo), AgentError> {
     let node_name = node.to_owned();
     let (path, node) = (path.to_path_buf(), node.to_owned());
@@ -2460,9 +2473,12 @@ async fn node_kubeconfig_client(
         Ok((cfg, info))
     })
     .await?;
-    let cfg = cfg
+    let mut cfg = cfg
         .with_client_cert_validator(node_cert_validator(&node_name))
         .with_user_agent("rustkube-agent");
+    if let Some((sw, cw)) = memory_profile.agent_http2_windows() {
+        cfg = cfg.with_http2_windows(sw, cw);
+    }
     let client =
         RemoteClient::from_config(cfg).map_err(|e| agent_err(format!("node client: {e}")))?;
     Ok((client, info))
@@ -2923,7 +2939,12 @@ impl AgentKubelet {
                 });
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), cfg.registry_config()?)
-                        .map(|s| s.with_unpack_options(cfg.oci_unpack_options()))
+                        .map(|s| {
+                            s.with_unpack_options(cfg.oci_unpack_options())
+                                .with_max_concurrent_layers(
+                                    cfg.memory_profile.oci_max_concurrent_layers(),
+                                )
+                        })
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
                 let (volumes, csi_driver) =
@@ -4433,7 +4454,12 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     // `renew_now`: `None` = static credential (no rotator).
     let (client, info, cert_path, renew_now) = match &cfg.bootstrap {
         BootstrapSource::NodeKubeconfig(path) => {
-            let (client, info) = Box::pin(node_kubeconfig_client(path, &cfg.node_name)).await?;
+            let (client, info) = Box::pin(node_kubeconfig_client(
+                path,
+                &cfg.node_name,
+                cfg.memory_profile,
+            ))
+            .await?;
             (client, info, path.clone(), None)
         }
         BootstrapSource::Token { .. }
@@ -4765,7 +4791,7 @@ async fn enrolled_client(
             .await?
             .is_some()
     };
-    let client = mtls_client(&cfg.bootstrap, &cert_path, route)?;
+    let client = mtls_client(&cfg.bootstrap, &cert_path, route, cfg.memory_profile)?;
     // A still-valid certificate with a pending renewal resumes that renewal
     // (over mTLS) right away.
     let renew_now = resume_pending || renew_immediately(&info, unix_now());
@@ -4798,9 +4824,10 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             "setrlimit failed; keeping the inherited soft limit",
         ),
     }
+    let (worker_threads, blocking_threads) = cfg.memory_profile.agent_runtime_threads();
     let rt = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(AGENT_WORKER_THREADS)
-        .max_blocking_threads(AGENT_BLOCKING_THREADS)
+        .worker_threads(worker_threads)
+        .max_blocking_threads(blocking_threads)
         .enable_all()
         .build()
     {

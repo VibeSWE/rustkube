@@ -165,6 +165,8 @@ pub struct HaVoterConfig {
     /// voter inherits the server's, with the minimum age already capped at its
     /// compaction retention.
     pub history: crate::history::HistoryBudget,
+    /// Memory-footprint tuning preset (`--memory-profile <default|low>`).
+    pub memory_profile: crate::config::MemoryProfile,
 }
 
 impl std::fmt::Debug for HaVoterConfig {
@@ -185,6 +187,7 @@ impl std::fmt::Debug for HaVoterConfig {
             .field("fault_wal_stall_file", &self.fault_wal_stall_file)
             .field("forward_writes", &self.forward_writes)
             .field("history", &self.history)
+            .field("memory_profile", &self.memory_profile)
             .finish()
     }
 }
@@ -210,6 +213,7 @@ impl Default for HaVoterConfig {
             fault_wal_stall_file: None,
             forward_writes: false,
             history: crate::history::HistoryBudget::default(),
+            memory_profile: crate::config::MemoryProfile::Default,
         }
     }
 }
@@ -938,7 +942,14 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     let cluster_id = cfg.cluster_id();
     let mut ha = HaConfig::new(cluster_id, cfg.node_id, &cfg.voters());
     cfg.history.install("ha-replica", None);
-    ha.mvcc = cfg.history.mvcc(None);
+    let low_mem = cfg.memory_profile.is_low();
+    ha.mvcc = cfg.history.mvcc_for_profile(None, low_mem);
+    if low_mem {
+        ha.log_retain_entries = 1_024;
+        ha.log_retain_bytes = 8 * 1024 * 1024;
+        ha.checkpoint_every_entries = 4_096;
+        ha.checkpoint_every_bytes = 16 * 1024 * 1024;
+    }
     ha.node.seed = election_seed(cluster_id, cfg.node_id);
     apply_raft_timing(&mut ha.node, cfg.election_ticks);
     ha.forward_writes = cfg.forward_writes;

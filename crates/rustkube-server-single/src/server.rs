@@ -815,6 +815,7 @@ where
             external_admission_cfg.clone(),
             config.event_ttl,
         )
+        .with_watch_cache_max_bytes(config.memory_profile.watch_frame_cache_max_bytes())
         // F-225: the legacy-token last-used stamp is the server's own write;
         // upstream issues it through its audited loopback client.
         .with_internal_write_audit(Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>)
@@ -1247,7 +1248,8 @@ where
         ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
-        crate::https::ScrapeConfig::with_storage_dir(config.store_dir()),
+        crate::https::ScrapeConfig::with_storage_dir(config.store_dir())
+            .with_memory_profile(config.memory_profile),
         anonymous_conditions.clone(),
     ) {
         Ok(h) => {
@@ -1283,7 +1285,8 @@ where
             ListenerKind::Metrics,
             None,
             None,
-            crate::https::ScrapeConfig::with_storage_dir(config.store_dir()),
+            crate::https::ScrapeConfig::with_storage_dir(config.store_dir())
+                .with_memory_profile(config.memory_profile),
             anonymous_conditions.clone(),
         ) {
             Ok(h) => Some(h),
@@ -2695,6 +2698,7 @@ async fn start_ha_control_plane(
         let mut voter_cfg =
             ha_open.to_voter_config(&cfg_open.data_dir, &cfg_open.pki_dir(), cfg_open.wal);
         voter_cfg.history = cfg_open.voter_history();
+        voter_cfg.memory_profile = cfg_open.memory_profile;
         // Re-check under the initialization lock. Both pending and consumed
         // seeds carry existing history, even when the archive is empty.
         let unseeded = crate::restore_gate::check_ha_seed(
@@ -2830,6 +2834,7 @@ async fn start_ha_control_plane(
             ha_admission_cfg.clone(),
             config.event_ttl,
         )
+        .with_watch_cache_max_bytes(config.memory_profile.watch_frame_cache_max_bytes())
         // F-157: the reserved worker settings, on the decoded create name.
         .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
         // F-225: the legacy-token last-used stamp is the server's own write;
@@ -3055,7 +3060,8 @@ async fn start_ha_control_plane(
         ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
-        crate::https::ScrapeConfig::with_storage_dir(config.data_dir.join("ha")),
+        crate::https::ScrapeConfig::with_storage_dir(config.data_dir.join("ha"))
+            .with_memory_profile(config.memory_profile),
         anonymous_conditions.clone(),
     ) {
         Ok(h) => h,
@@ -3085,7 +3091,8 @@ async fn start_ha_control_plane(
             ListenerKind::Metrics,
             None,
             None,
-            crate::https::ScrapeConfig::with_storage_dir(config.data_dir.join("ha")),
+            crate::https::ScrapeConfig::with_storage_dir(config.data_dir.join("ha"))
+                .with_memory_profile(config.memory_profile),
             anonymous_conditions.clone(),
         ) {
             Ok(h) => Some(h),
@@ -3503,7 +3510,9 @@ fn open_storage_inner(
     let retention = config.history_retention();
     config.history.install("single-node", retention);
     let raft_cfg = RaftConfig {
-        mvcc: config.history.mvcc(retention),
+        mvcc: config
+            .history
+            .mvcc_for_profile(retention, config.memory_profile.is_low()),
         ..RaftConfig::default()
     };
     match config.storage {
@@ -5453,7 +5462,10 @@ where
     let registry = config.registry_config()?;
     let images = Arc::new(
         OciImageService::new(config.data_dir.join("images"), registry)
-            .map(|s| s.with_unpack_options(config.oci_unpack_options()))
+            .map(|s| {
+                s.with_unpack_options(config.oci_unpack_options())
+                    .with_max_concurrent_layers(config.memory_profile.oci_max_concurrent_layers())
+            })
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
     );
     // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
@@ -5906,9 +5918,13 @@ where
             // `CreateContainer`.
             let runtime = Arc::new(crate::cri::connect_runtime(socket, staging_root, &kcfg)?);
             let registry = config.registry_config()?;
+            let max_layers = config.memory_profile.oci_max_concurrent_layers();
             let images = Arc::new(
                 OciImageService::new(config.data_dir.join("images"), registry)
-                    .map(|s| s.with_unpack_options(config.oci_unpack_options()))
+                    .map(|s| {
+                        s.with_unpack_options(config.oci_unpack_options())
+                            .with_max_concurrent_layers(max_layers)
+                    })
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
             let volumes = Arc::new(build_rt_volume_manager_synced(

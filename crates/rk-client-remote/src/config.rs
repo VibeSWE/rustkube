@@ -19,6 +19,10 @@ use zeroize::Zeroizing;
 pub const DEFAULT_SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 /// Default HTTP `User-Agent` sent when `RequestContext::user_agent` is empty.
 pub const DEFAULT_USER_AGENT: &str = "rustkube-client/0.0.1";
+/// Default HTTP/2 initial per-stream flow-control window (`1 MiB`).
+pub const DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
+/// Default HTTP/2 initial connection flow-control window (`4 MiB`).
+pub const DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 /// Default maximum unary response body size (64 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum single watch frame size (16 MiB, matching `rk-wire`).
@@ -304,6 +308,10 @@ pub struct RemoteClientConfig {
     /// (disabled by default for stock Kubernetes apiserver compatibility;
     /// enable for RustKube-to-RustKube connections).
     pub request_zstd: bool,
+    /// HTTP/2 initial per-stream flow-control window in bytes.
+    pub http2_initial_stream_window_size: u32,
+    /// HTTP/2 initial connection flow-control window in bytes.
+    pub http2_initial_connection_window_size: u32,
 }
 
 impl fmt::Debug for RemoteClientConfig {
@@ -352,7 +360,18 @@ impl RemoteClientConfig {
             max_watch_frame_bytes: DEFAULT_MAX_WATCH_FRAME_BYTES,
             client_cert_validator: None,
             request_zstd: false,
+            http2_initial_stream_window_size: DEFAULT_HTTP2_INITIAL_STREAM_WINDOW_SIZE,
+            http2_initial_connection_window_size: DEFAULT_HTTP2_INITIAL_CONNECTION_WINDOW_SIZE,
         })
+    }
+
+    /// Overrides the HTTP/2 initial stream and connection flow-control window sizes.
+    #[must_use]
+    pub fn with_http2_windows(mut self, stream_window: u32, conn_window: u32) -> Self {
+        self.http2_initial_stream_window_size = stream_window.max(65_535);
+        self.http2_initial_connection_window_size =
+            conn_window.max(self.http2_initial_stream_window_size);
+        self
     }
 
     /// Configures an inline PEM CA certificate bundle.

@@ -24,6 +24,8 @@ pub(crate) struct ScrapeConfig {
     /// Optional on-disk storage directory (`<data-dir>/store` or `<data-dir>/ha`)
     /// containing `wal/` and `checkpoints/` subdirectories.
     pub(crate) storage_dir: Option<PathBuf>,
+    /// Memory-footprint tuning preset applied to per-connection HTTP/2 buffers.
+    pub(crate) memory_profile: crate::memory_profile::MemoryProfile,
 }
 
 impl ScrapeConfig {
@@ -32,7 +34,17 @@ impl ScrapeConfig {
         Self {
             storage_controller: None,
             storage_dir: Some(storage_dir),
+            memory_profile: crate::memory_profile::MemoryProfile::Default,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_memory_profile(
+        mut self,
+        memory_profile: crate::memory_profile::MemoryProfile,
+    ) -> Self {
+        self.memory_profile = memory_profile;
+        self
     }
 }
 

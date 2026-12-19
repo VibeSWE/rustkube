@@ -119,6 +119,21 @@ where
     tokio::time::timeout(limit, read).await.ok().flatten()
 }
 
+/// Strips unread metadata and spec fields from cached `v1/Service` objects in
+/// the L2 speaker (retaining `annotations` for pool/shared-IP selection and
+/// `status.loadBalancer` for advertised VIPs).
+fn strip_service_for_lb(svc: &mut Kube<Service>) {
+    let s = &mut svc.0;
+    s.metadata.managed_fields = Vec::new();
+    s.metadata.labels = None;
+    s.metadata.owner_references = Vec::new();
+    s.metadata.finalizers = Vec::new();
+    s.spec.selector = None;
+    s.spec.cluster_ip.clear();
+    s.spec.cluster_ips.clear();
+    s.spec.ports.clear();
+}
+
 /// Runs the speaker until `shutdown`; the responder stops (answers
 /// nothing) on return.
 pub async fn run_speaker<C>(
@@ -141,9 +156,16 @@ pub async fn run_speaker<C>(
     };
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
-        InformerConfig::default().with_request_context(request.clone()),
+        InformerConfig::default()
+            .with_request_context(request.clone())
+            .with_strip_managed_fields(true),
     );
-    let services = match factory.informer::<Kube<Service>>() {
+    let services = match factory.informer_with_transform::<Kube<Service>>(
+        InformerConfig::default()
+            .with_request_context(request.clone())
+            .with_strip_managed_fields(true),
+        std::sync::Arc::new(strip_service_for_lb),
+    ) {
         Ok(i) => i,
         Err(e) => {
             log::error("lb-speaker", "informer_failed", e.to_string());

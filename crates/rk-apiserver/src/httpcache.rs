@@ -421,6 +421,11 @@ fn decompress_zstd_with(
     }
 }
 
+/// Requests larger than this drop the thread-local `ZSTD_DCtx` after
+/// decompressing so an up-to-8 MiB zstd window buffer never stays pinned on
+/// an idle Tokio worker thread.
+const ZSTD_DECODER_RETAIN_MAX_BYTES: usize = 64 * 1024;
+
 /// Bounded zstd decompression reusing a thread-local `ZSTD_DCtx` configured
 /// with `max_window_log`.
 pub(crate) fn zstd_decompress_bounded(
@@ -437,7 +442,11 @@ pub(crate) fn zstd_decompress_bounded(
             }
             if let Some((_, dec)) = guard.as_mut() {
                 let res = decompress_zstd_with(dec, raw, max_bytes);
-                if res.is_err() && dec.reinit().is_err() {
+                let oversized = raw.len() > ZSTD_DECODER_RETAIN_MAX_BYTES
+                    || res
+                        .as_ref()
+                        .is_ok_and(|out| out.len() > ZSTD_DECODER_RETAIN_MAX_BYTES);
+                if oversized || (res.is_err() && dec.reinit().is_err()) {
                     *guard = None;
                 }
                 return res;
@@ -638,12 +647,20 @@ impl Artifact {
             .as_ref()
     }
 
-    /// The zstd-encoded body as [`Bytes`] (O(1) refcount bump, zero copy).
+    /// The zstd-encoded body as [`Bytes`].
+    ///
+    /// Small (`Plain`) artifacts cache the zstd bytes lazily; large
+    /// (`CompressedOnly`) artifacts compress on demand instead of pinning a
+    /// second permanent compressed copy alongside `gz`.
     #[must_use]
     pub fn zstd_bytes(&self) -> Bytes {
-        self.zstd
-            .get_or_init(|| Bytes::from(zstd_compress(&self.body())))
-            .clone()
+        match &self.data {
+            ArtifactBody::Plain { raw, .. } => self
+                .zstd
+                .get_or_init(|| Bytes::from(zstd_compress(raw)))
+                .clone(),
+            ArtifactBody::CompressedOnly { .. } => Bytes::from(zstd_compress(&self.body())),
+        }
     }
 }
 

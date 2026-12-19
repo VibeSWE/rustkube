@@ -22,6 +22,16 @@ use std::time::Duration;
 /// historical 5 s blind `malloc_trim(0)` loop).
 pub const PERIODIC_TRIM_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Periodic tick index at which F-096 clean executable page release first runs
+/// (`2 * 15s = 30s`, matching `rustkube_anchor::trim::FIRST`).
+#[cfg(target_os = "linux")]
+const EXE_TRIM_FIRST_TICK: u64 = 2;
+
+/// Periodic tick interval between subsequent F-096 clean executable page
+/// releases (`40 * 15s = 600s`, matching `rustkube_anchor::trim::EVERY`).
+#[cfg(target_os = "linux")]
+const EXE_TRIM_EVERY_TICKS: u64 = 40;
+
 /// Minimum RSS growth above the settled baseline before adaptive trimming
 /// considers calling [`trim_heap`] (4 MiB).
 #[cfg(any(test, target_os = "linux"))]
@@ -143,6 +153,23 @@ pub fn trim_heap() {
     }
 }
 
+/// Releases clean, read-only file-backed pages of the running executable
+/// (`madvise(MADV_DONTNEED)` via F-096) so cold startup, CLI, migration, and
+/// OpenAPI `.text`/`.rodata` pages drop out of `RssFile` on `rustkube server`
+/// and `rustkube agent`. No-op on non-Linux targets.
+pub fn trim_exe_pages() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rustkube_rt::sys::release_clean_exe_pages();
+    }
+}
+
+/// Trims both allocator heap pages and clean executable pages (used after
+/// cold burst paths like OpenAPI v2/v3 rendering).
+pub fn trim_heap_and_exe() {
+    trim_heap();
+    trim_exe_pages();
+}
 /// Guard that aborts the background heap-trim task (when spawned) on drop.
 #[derive(Debug)]
 pub struct PeriodicTrimGuard {
@@ -174,8 +201,16 @@ pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // First tick fires immediately; skip it so startup isn't touched.
             tick.tick().await;
+            let mut ticks: u64 = 0;
             loop {
                 tick.tick().await;
+                ticks = ticks.saturating_add(1);
+                if ticks == EXE_TRIM_FIRST_TICK
+                    || (ticks > EXE_TRIM_FIRST_TICK
+                        && (ticks - EXE_TRIM_FIRST_TICK).is_multiple_of(EXE_TRIM_EVERY_TICKS))
+                {
+                    trim_exe_pages();
+                }
                 maybe_trim_heap_adaptive(&mut state);
             }
         });

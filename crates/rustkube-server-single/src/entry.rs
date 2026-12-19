@@ -822,16 +822,18 @@ fn install_metrics_cap_warning() {
 }
 
 fn install_heap_trim_hook() {
-    let _first = rk_apiserver::openapi::set_post_render_hook(crate::heap_trim::trim_heap);
+    let _first = rk_apiserver::openapi::set_post_render_hook(crate::heap_trim::trim_heap_and_exe);
 }
 
 /// Maximum blocking worker threads for synchronous OCI/volume/WAL operations
 /// (matches the standalone agent to avoid `spawn_blocking` starvation).
 const MAX_BLOCKING_THREADS: usize = 32;
-fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
+/// Compact blocking pool cap under `--memory-profile=low`.
+const LOW_MEM_MAX_BLOCKING_THREADS: usize = 16;
+fn build_runtime(workers: usize, max_blocking: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .max_blocking_threads(max_blocking)
         .thread_stack_size(WORKER_THREAD_STACK_SIZE)
         .enable_all()
         .build()
@@ -892,6 +894,17 @@ fn parse_with_options(args: &[String]) -> Result<(Command, OutputOptions), ExitC
     }
 }
 
+fn server_runtime_threads(profile: crate::config::MemoryProfile) -> (usize, usize) {
+    if profile.is_low() {
+        (2, LOW_MEM_MAX_BLOCKING_THREADS)
+    } else {
+        (
+            std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)),
+            MAX_BLOCKING_THREADS,
+        )
+    }
+}
+
 /// Runs the server command line `args` (without the program name) to
 /// completion and returns the process exit code.
 pub fn run(args: &[String]) -> ExitCode {
@@ -924,8 +937,8 @@ pub fn run(args: &[String]) -> ExitCode {
             raise_nofile_limit();
             install_metrics_cap_warning();
             install_heap_trim_hook();
-            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-            match build_runtime(workers) {
+            let (workers, max_blocking) = server_runtime_threads(cfg.memory_profile);
+            match build_runtime(workers, max_blocking) {
                 Ok(rt) => rt.block_on(async move {
                     let _trim = crate::heap_trim::spawn_periodic_heap_trim();
                     Box::pin(run_single_node(cfg, opts)).await
@@ -933,15 +946,18 @@ pub fn run(args: &[String]) -> ExitCode {
                 Err(code) => code,
             }
         }
-        Command::ResealEncryptionMarker(cfg) => match build_runtime(2) {
-            Ok(rt) => rt.block_on(run_reseal(&cfg)),
-            Err(code) => code,
-        },
+        Command::ResealEncryptionMarker(cfg) => {
+            match build_runtime(2, LOW_MEM_MAX_BLOCKING_THREADS) {
+                Ok(rt) => rt.block_on(run_reseal(&cfg)),
+                Err(code) => code,
+            }
+        }
         Command::RunHaVoter(cfg) => {
             raise_nofile_limit();
             install_metrics_cap_warning();
             install_heap_trim_hook();
-            match build_runtime(2) {
+            let (_, max_blocking) = server_runtime_threads(cfg.memory_profile);
+            match build_runtime(2, max_blocking) {
                 Ok(rt) => rt.block_on(async move {
                     let _trim = crate::heap_trim::spawn_periodic_heap_trim();
                     Box::pin(run_ha_voter(cfg)).await
