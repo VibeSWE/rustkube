@@ -113,8 +113,9 @@ use crate::servicelb::{ServiceLbConfig, ServiceLbController};
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
 use crate::storage::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
-    DEFAULT_MAX_WAIT_FOR_UNMOUNT, ExpandController, PersistentVolumeController, PvObj,
-    PvProtectionController, PvcObj, PvcProtectionController, VacProtectionController,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT, DEFAULT_NON_ATTACHABLE_DETACH_GRACE, ExpandController,
+    PersistentVolumeController, PvObj, PvProtectionController, PvcObj, PvcProtectionController,
+    VacProtectionController,
 };
 use crate::storageversionmigrator::StorageVersionMigrator;
 use crate::util::{
@@ -470,6 +471,11 @@ pub struct ControllerManagerConfig {
     /// ended without a server answer (the POST may still commit); measured
     /// on [`Self::clock`].
     pub ambiguous_create_fence: Duration,
+    /// Attach/detach controller: how long an existing `VolumeAttachment` on a
+    /// healthy node waits after `CSIDriver.spec.attachRequired` flips
+    /// `true -> false` while a live consumer pod is still `Pending`; measured
+    /// on [`Self::clock`].
+    pub non_attachable_detach_grace: Duration,
     /// NodeLifecycle: grace periods, zone-aware eviction rates and the
     /// default `not-ready` / `unreachable` toleration.
     pub node_lifecycle: NodeLifecycleConfig,
@@ -517,6 +523,7 @@ impl Default for ControllerManagerConfig {
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
             ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
+            non_attachable_detach_grace: DEFAULT_NON_ATTACHABLE_DETACH_GRACE,
             node_lifecycle: NodeLifecycleConfig::default(),
             pdb_deletion_timeout: DEFAULT_DELETION_TIMEOUT,
             hpa_metrics: None,
@@ -2115,7 +2122,8 @@ where
             let a = s.attach.as_ref().ok_or_else(missing)?;
             let r = AttachDetachController::new(ctx.clone(), a)
                 .with_max_wait_for_unmount(cfg.max_wait_for_unmount)
-                .with_ambiguous_create_fence(cfg.ambiguous_create_fence);
+                .with_ambiguous_create_fence(cfg.ambiguous_create_fence)
+                .with_non_attachable_detach_grace(cfg.non_attachable_detach_grace);
             entry(name, r.into_controller(config, a)?)
         }
     })

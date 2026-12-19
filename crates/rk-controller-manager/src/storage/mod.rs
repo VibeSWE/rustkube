@@ -44,7 +44,7 @@ use crate::resource::Kube;
 
 pub use attach_detach::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
-    DEFAULT_MAX_WAIT_FOR_UNMOUNT,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT, DEFAULT_NON_ATTACHABLE_DETACH_GRACE,
 };
 pub use expand::ExpandController;
 pub use protection::{PvProtectionController, PvcProtectionController};

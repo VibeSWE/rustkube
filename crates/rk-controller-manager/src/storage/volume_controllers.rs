@@ -31,8 +31,9 @@ use tokio::task::JoinHandle;
 
 use super::{
     AttachDetachController, AttachDetachInformers, ClassObj, CsiNodeObj,
-    DEFAULT_AMBIGUOUS_CREATE_FENCE, DEFAULT_MAX_WAIT_FOR_UNMOUNT, DriverObj, NodeObj,
-    PersistentVolumeController, PodObj, PvObj, PvcObj, VaObj,
+    DEFAULT_AMBIGUOUS_CREATE_FENCE, DEFAULT_MAX_WAIT_FOR_UNMOUNT,
+    DEFAULT_NON_ATTACHABLE_DETACH_GRACE, DriverObj, NodeObj, PersistentVolumeController, PodObj,
+    PvObj, PvcObj, VaObj,
 };
 use crate::manager::ControllerName;
 use crate::util::ControllerContext;
@@ -46,6 +47,10 @@ pub struct VolumeControllersConfig {
     /// Attach-detach: fence after an ambiguous `VolumeAttachment` create or
     /// delete.
     pub ambiguous_create_fence: Duration,
+    /// Attach-detach: bounded grace period holding an existing
+    /// `VolumeAttachment` on a healthy node after `CSIDriver.attachRequired`
+    /// flips `true -> false` while a live consumer pod is still `Pending`.
+    pub non_attachable_detach_grace: Duration,
 }
 
 impl Default for VolumeControllersConfig {
@@ -53,6 +58,7 @@ impl Default for VolumeControllersConfig {
         Self {
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
             ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
+            non_attachable_detach_grace: DEFAULT_NON_ATTACHABLE_DETACH_GRACE,
         }
     }
 }
@@ -182,6 +188,7 @@ pub fn start_volume_controllers<C: RkClient + Clone + 'static>(
     let attach_detach = AttachDetachController::new(ctx, &attach)
         .with_max_wait_for_unmount(cfg.max_wait_for_unmount)
         .with_ambiguous_create_fence(cfg.ambiguous_create_fence)
+        .with_non_attachable_detach_grace(cfg.non_attachable_detach_grace)
         .into_controller(
             ControllerConfig::new(ControllerName::AttachDetach.as_str()).with_metrics(
                 QueueMetricsSink::global(ControllerName::AttachDetach.as_str()),

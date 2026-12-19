@@ -3911,3 +3911,263 @@ async fn pv_controller_records_provision_operation_duration() {
     );
     handle.shutdown().await;
 }
+
+/// When `CSIDriver.spec.attachRequired` flips `true -> false` right after a
+/// `VolumeAttachment` is created for a live `Pending` pod on a healthy node,
+/// `AttachDetachController` holds the `VolumeAttachment` so `external-attacher`
+/// and `NodeStageVolume` can finish, then deletes it as soon as the pod
+/// reaches `Running` (and leaves `volumesInUse`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_required_flip_holds_while_pod_pending_then_cleans_up_on_running() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "flip-run").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    server.create_now(CSIDriver {
+        metadata: meta("", DRIVER),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(true),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    bound_pair(&server, "flip-run", "vol", DRIVER);
+    let mut cfg = ad_config();
+    cfg.non_attachable_detach_grace = Duration::from_secs(60);
+    let h = start(&server, cfg).await;
+
+    let mut p = pod_on("flip-run", "app", &["vol"], FAKE_NODE);
+    "Pending".clone_into(&mut p.status.phase);
+    let p = server.create_now(p);
+    let mut p_st = p;
+    "Pending".clone_into(&mut p_st.status.phase);
+    server.update_status_now(p_st);
+
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "flip-run", "VolumeAttachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+
+    // Delete + recreate CSIDriver with attachRequired=false while VA is still
+    // unattached and the pod is Pending (mirrors upstream csi_attach_volume.go).
+    server.delete_now::<CSIDriver>("", DRIVER);
+    server.create_now(CSIDriver {
+        metadata: meta("", DRIVER),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(false),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+
+    consistently(
+        "VolumeAttachment held while pod is still Pending",
+        Duration::from_millis(300),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+
+    // External attacher finishes ControllerPublishVolume and marks VA attached.
+    mark_attached(&server, &name);
+    let unique = csi_unique_volume_name(DRIVER, "handle-vol");
+    eventually(
+        &server,
+        "flip-run",
+        "Node.status.volumesAttached reports held attachment",
+        || {
+            server
+                .get::<Node>("", FAKE_NODE)
+                .is_some_and(|n| n.status.volumes_attached.iter().any(|v| v.name == unique))
+        },
+    )
+    .await;
+    consistently(
+        "attached VolumeAttachment stays held while pod is still Pending",
+        Duration::from_millis(200),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+
+    // Kubelet stages & starts the pod (with attachRequired=false, so it does
+    // not list the volume in volumesInUse).
+    let mut running = server.get::<Pod>("flip-run", "app").unwrap();
+    "Running".clone_into(&mut running.status.phase);
+    server.update_status_now(running);
+
+    eventually(
+        &server,
+        "flip-run",
+        "VolumeAttachment deleted once pod is Running",
+        || {
+            !attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// If a pod stays `Pending` indefinitely after `CSIDriver.attachRequired`
+/// flips `true -> false`, the bounded grace window expires and the stale
+/// `VolumeAttachment` is still cleaned up (never leaked).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_required_flip_stuck_pending_pod_cleans_up_after_grace() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "flip-grace").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    server.create_now(CSIDriver {
+        metadata: meta("", DRIVER),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(true),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    bound_pair(&server, "flip-grace", "vol", DRIVER);
+
+    let clock = ManualRuntimeClock::paused();
+    let mut cfg = ad_config();
+    cfg.clock = RuntimeClock::Manual(Arc::clone(&clock));
+    cfg.non_attachable_detach_grace = Duration::from_secs(30);
+    let h = start(&server, cfg).await;
+
+    let mut p = pod_on("flip-grace", "stuck", &["vol"], FAKE_NODE);
+    "Pending".clone_into(&mut p.status.phase);
+    let p = server.create_now(p);
+    let mut p_st = p;
+    "Pending".clone_into(&mut p_st.status.phase);
+    server.update_status_now(p_st);
+
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "flip-grace", "VolumeAttachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+
+    server.delete_now::<CSIDriver>("", DRIVER);
+    server.create_now(CSIDriver {
+        metadata: meta("", DRIVER),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(false),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+
+    consistently(
+        "VolumeAttachment held before grace expires",
+        Duration::from_millis(250),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+
+    // Advance the injected clock past the grace window and re-trigger sync.
+    clock.advance(Duration::from_secs(31));
+    let va = server.get::<VolumeAttachment>("", &name).unwrap();
+    server.update_now(va);
+
+    eventually(
+        &server,
+        "flip-grace",
+        "VolumeAttachment deleted once grace elapses",
+        || {
+            !attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+    stop(h).await;
+}
+
+/// Deleting a `Pending` pod whose `CSIDriver.attachRequired` flipped to `false`
+/// immediately releases the grace hold and deletes the `VolumeAttachment`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_required_flip_deleted_pod_detaches_immediately_without_grace() {
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "flip-del").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    server.create_now(CSIDriver {
+        metadata: meta("", DRIVER),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(true),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    bound_pair(&server, "flip-del", "vol", DRIVER);
+
+    let mut cfg = ad_config();
+    cfg.non_attachable_detach_grace = Duration::from_secs(300);
+    let h = start(&server, cfg).await;
+
+    let mut p = pod_on("flip-del", "ephemeral-pod", &["vol"], FAKE_NODE);
+    "Pending".clone_into(&mut p.status.phase);
+    let p = server.create_now(p);
+    let mut p_st = p;
+    "Pending".clone_into(&mut p_st.status.phase);
+    server.update_status_now(p_st);
+
+    let name = va_name("vol", DRIVER, FAKE_NODE);
+    eventually(&server, "flip-del", "VolumeAttachment created", || {
+        attachments(&server)
+            .iter()
+            .any(|va| va.metadata.name == name)
+    })
+    .await;
+
+    server.delete_now::<CSIDriver>("", DRIVER);
+    server.create_now(CSIDriver {
+        metadata: meta("", DRIVER),
+        spec: rk_api_storage::CSIDriverSpec {
+            attach_required: Some(false),
+            ..rk_api_storage::CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+
+    consistently(
+        "VolumeAttachment held while pod is still Pending",
+        Duration::from_millis(200),
+        || {
+            attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+
+    server.delete_now::<Pod>("flip-del", "ephemeral-pod");
+    eventually(
+        &server,
+        "flip-del",
+        "VolumeAttachment deleted immediately once pod is gone",
+        || {
+            !attachments(&server)
+                .iter()
+                .any(|va| va.metadata.name == name)
+        },
+    )
+    .await;
+    stop(h).await;
+}
