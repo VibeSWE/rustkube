@@ -21,9 +21,9 @@ on:
         type: string
         default: ""
       tier:
-        description: "default (~1,040 specs), slow (~510 [Slow] specs) or all"
+        description: "default (~1,040 specs), slow (~510 [Slow] specs), features (~185 probe specs) or all"
         type: choice
-        options: [default, slow, all]
+        options: [default, slow, features, all]
         default: default
       shards:
         description: "Parallel shards per side (1-10)"
