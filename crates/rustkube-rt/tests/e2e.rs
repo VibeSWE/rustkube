@@ -3797,30 +3797,42 @@ const REQUIRED_PRE_EXIT_SCANS: u64 = 3;
 
 /// Shell probe proving which seccomp decision the kernel applied to the
 /// container itself: `unshare(0)` (always permitted to an unprivileged task,
-/// denied by `RuntimeDefault`) and, on `x86_64`, the same call through the
-/// x32 ABI (`__X32_SYSCALL_BIT | nr`), both as RAW `syscall(2)`s (perl, else
-/// python3 `ctypes`) reporting the kernel's ACTUAL errno — never a guessed
-/// one. Prints `UNSHARE0=ok|errno:N` and (always on `x86_64`)
-/// `X32=ok|errno:N`, or `NO_PROBE_TOOL` when neither interpreter exists
-/// (the caller fails loudly on that).
+/// denied by `RuntimeDefault`), `clone3(NULL, 0)` (`EINVAL` unconfined vs
+/// `ENOSYS` under `RuntimeDefault` without `CAP_SYS_ADMIN`), `clone(CLONE_NEWUSER|CLONE_THREAD)`
+/// (`EINVAL` unconfined — never forks — vs `EPERM` under `RuntimeDefault`),
+/// and on `x86_64` the `unshare(0)` call through the x32 ABI
+/// (`__X32_SYSCALL_BIT | nr`), all as RAW `syscall(2)`s (perl, else python3
+/// `ctypes`) reporting the kernel's ACTUAL errno.
 fn seccomp_probe_script() -> String {
     #[cfg(target_arch = "x86_64")]
-    let (nr, x32) = (272u64, Some(0x4000_0000u64 | 272));
+    let (unshare_nr, clone_nr, clone3_nr, x32) =
+        (272u64, 56u64, 435u64, Some(0x4000_0000u64 | 272));
     #[cfg(target_arch = "aarch64")]
-    let (nr, x32) = (97u64, None::<u64>);
+    let (unshare_nr, clone_nr, clone3_nr, x32) = (97u64, 220u64, 435u64, None::<u64>);
+    // CLONE_NEWUSER (0x1000_0000) | CLONE_THREAD (0x0001_0000): kernel always
+    // rejects with EINVAL unconfined (never forks), while RuntimeDefault
+    // seccomp rejects immediately with EPERM.
+    const CLONE_NS_PROBE_FLAGS: u64 = 0x1001_0000;
     let x32 = x32.map_or_else(|| "none".to_owned(), |v| v.to_string());
     format!(
         "if command -v perl >/dev/null 2>&1; then \
-           perl -e 'for my $c ([\"UNSHARE0\", $ARGV[0]], [\"X32\", $ARGV[1]]) {{ \
-             next if $c->[1] eq \"none\"; my $r = syscall($c->[1] + 0, 0); \
-             print $c->[0], \"=\", ($r == 0 ? \"ok\" : \"errno:\" . ($! + 0)), \"\\n\"; }}' {nr} {x32}; \
+           perl -e 'for my $c (\
+             [\"UNSHARE0\", $ARGV[0], 0, 0], \
+             [\"X32\", $ARGV[1], 0, 0], \
+             [\"CLONE3\", $ARGV[2], 0, 0], \
+             [\"CLONE_NS\", $ARGV[3], {CLONE_NS_PROBE_FLAGS}, 0]) {{ \
+             next if $c->[1] eq \"none\"; my $r = syscall($c->[1] + 0, $c->[2] + 0, $c->[3] + 0, 0, 0, 0); \
+             print $c->[0], \"=\", ($r == 0 ? \"ok\" : \"errno:\" . ($! + 0)), \"\\n\"; }}' \
+             {unshare_nr} {x32} {clone3_nr} {clone_nr}; \
          elif command -v python3 >/dev/null 2>&1; then \
            python3 -c 'import ctypes, sys; \
              f = ctypes.CDLL(None, use_errno=True).syscall; f.restype = ctypes.c_long; \
-             [print(n + \"=\" + (\"ok\" if f(ctypes.c_long(int(v)), ctypes.c_long(0)) == 0 \
+             cases = [(\"UNSHARE0\", sys.argv[1], 0), (\"X32\", sys.argv[2], 0), \
+                      (\"CLONE3\", sys.argv[3], 0), (\"CLONE_NS\", sys.argv[4], {CLONE_NS_PROBE_FLAGS})]; \
+             [print(n + \"=\" + (\"ok\" if f(ctypes.c_long(int(v)), ctypes.c_long(a0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0)) == 0 \
                else \"errno:%d\" % ctypes.get_errno())) \
-              for n, v in ((\"UNSHARE0\", sys.argv[1]), (\"X32\", sys.argv[2])) if v != \"none\"]' \
-             {nr} {x32}; \
+              for n, v, a0 in cases if v != \"none\"]' \
+             {unshare_nr} {x32} {clone3_nr} {clone_nr}; \
          else echo NO_PROBE_TOOL; fi; echo PROBE_DONE"
     )
 }
@@ -3883,6 +3895,16 @@ fn ephemeral_target_confinement_and_seccomp() {
         probe_value(&baseline_log, "X32=").is_some_and(|v| v != "errno:1"),
         "x86_64 unconfined baseline must exercise the x32 ABI without EPERM \
          (an inherited filter denying x32 makes the x32 check meaningless): {baseline_log}"
+    );
+    assert!(
+        probe_value(&baseline_log, "CLONE3=").is_some_and(|v| v != "errno:38"),
+        "unconfined baseline must not get ENOSYS for clone3 (an inherited filter \
+         would make the RuntimeDefault clone3 check meaningless): {baseline_log}"
+    );
+    assert!(
+        probe_value(&baseline_log, "CLONE_NS=").is_some_and(|v| v != "errno:1"),
+        "unconfined baseline must not get EPERM for clone(CLONE_NEWUSER|CLONE_THREAD) \
+         (expected EINVAL from kernel, not seccomp EPERM): {baseline_log}"
     );
 
     // Target continuously samples every visible process in its PID namespace
@@ -3996,6 +4018,16 @@ fn ephemeral_target_confinement_and_seccomp() {
         probe_value(&log, "UNSHARE0="),
         Some("errno:1"),
         "RuntimeDefault must deny unshare(0) with EPERM (baseline allowed it): {log}"
+    );
+    assert_eq!(
+        probe_value(&log, "CLONE3="),
+        Some("errno:38"),
+        "RuntimeDefault without CAP_SYS_ADMIN must return ENOSYS for clone3: {log}"
+    );
+    assert_eq!(
+        probe_value(&log, "CLONE_NS="),
+        Some("errno:1"),
+        "RuntimeDefault without CAP_SYS_ADMIN must deny clone(CLONE_NEWUSER|...) with EPERM: {log}"
     );
     // Never optional on x86_64: an omitted X32 line fails here.
     #[cfg(target_arch = "x86_64")]
