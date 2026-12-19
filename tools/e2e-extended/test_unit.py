@@ -80,11 +80,17 @@ class PlanTest(unittest.TestCase):
     def test_tiers_disjoint_and_all_is_union(self):
         d = {n for n in self.names if plan.in_tier(n, "default")}
         s = {n for n in self.names if plan.in_tier(n, "slow")}
+        f = {n for n in self.names if plan.in_tier(n, "features")}
         a = {n for n in self.names if plan.in_tier(n, "all")}
         self.assertFalse(d & s)
+        self.assertFalse(f & a)
         self.assertEqual(a, d | s)
         self.assertGreater(len(d), 800)
-        self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in a))
+        self.assertGreater(len(f), 150)
+        self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in (a | f)))
+        self.assertFalse(any("[Alpha]" in n or "[Feature:OffByDefault]" in n or "[Feature:SELinux]" in n for n in f))
+        for feat in plan.FEATURE_PROBES:
+            self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
 
     def test_shards_partition_and_balance(self):
         p = plan.build_plan(self.names, "default", 6)

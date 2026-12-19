@@ -653,9 +653,12 @@ def build(with_rejects: bool = False) -> Fixture:
     add_non_portable(fx)
     if with_rejects:
         c = fx.crds[0]
-        bad = cr_object(c, "team-a", "bad-size", 9, c.storage)
-        bad["spec"]["size"] = "huge"
-        key = cr_key(c, "team-a", "bad-size")
+        bad = cr_object(c, "team-a", "bad-envelope", 9, c.storage)
+        # F-333-A2-R3-1: persisted CR import checks the envelope (root/metadata
+        # objects and key/kind/version identity) and reports value mismatches as
+        # report-only value_findings. Corrupt metadata to test fail-closed reject.
+        bad["metadata"] = "not-an-object"
+        key = cr_key(c, "team-a", "bad-envelope")
         fx.put(key, json.dumps(bad).encode())
         fx.reject_keys.append(key)
     fx.skipped_keys.sort()

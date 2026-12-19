@@ -8,10 +8,12 @@ the RustKube run (tools/nightly-conformance/nightly-2n.sh --focus) and the upstr
 (run-upstream-kind.sh), so both sides run exactly the same specs.
 
 Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list-tests` output):
-  default  untagged specs, [Serial] (non-disruptive) specs, default-on [FeatureGate:*] / [Beta]
-           specs, plus the production-relevant [Feature:*] allowlist (FEATURE_ALLOW)
-  slow     the [Slow] specs that otherwise pass the default filters
-  all      default + slow
+  default   untagged specs, [Serial] (non-disruptive) specs, default-on [FeatureGate:*] / [Beta]
+            specs, plus the production-relevant [Feature:*] allowlist (FEATURE_ALLOW)
+  slow      the [Slow] specs that otherwise pass the default filters
+  features  opt-in production [Feature:*] probe tier (FEATURE_PROBES: DRA, InPlacePodVerticalScaling,
+            LoadBalancer, VolumeAttributesClass, UserNamespacesSupport, SupplementalGroupsPolicy)
+  all       default + slow
 Always excluded: [Conformance], [Disruptive], [Flaky], [Alpha], [Feature:OffByDefault],
 [Provider:*] (cloud-provider bound; they skip under --provider=skeleton anyway), Windows, and every
 [Feature:*] not in FEATURE_ALLOW (SELinux hosts, DRA, dual-stack, SCTP, LoadBalancer, GPUs, ...).
@@ -35,8 +37,18 @@ import sys
 FEATURE_ALLOW = frozenset({
     "NetworkPolicy", "HPA", "VolumeSnapshotDataSource", "Volumes", "PodPriority", "NodeAuthorizer",
 })
+# Opt-in [Feature:*] probe tier (`--tier features`): features already implemented in RustKube that
+# are probed side-by-side against upstream kind before graduating into FEATURE_ALLOW.
+FEATURE_PROBES = frozenset({
+    "InPlacePodVerticalScaling",
+    "DynamicResourceAllocation",
+    "LoadBalancer",
+    "VolumeAttributesClass",
+    "UserNamespacesSupport",
+    "SupplementalGroupsPolicy",
+})
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
-TIERS = ("default", "slow", "all")
+TIERS = ("default", "slow", "features", "all")
 # Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN); the focus travels as one argument.
 MAX_FOCUS_BYTES = 120_000
 _TAG = re.compile(r"\[([^\]]+)\]")
@@ -48,9 +60,7 @@ def tags(name):
     return _TAG.findall(name)
 
 
-def exclusion_reason(name):
-    """Why a spec is outside every tier, or None if it is selectable."""
-    tg = tags(name)
+def _base_exclusion(tg):
     for t in tg:
         if t in ALWAYS_EXCLUDE_TAGS:
             return t
@@ -60,10 +70,31 @@ def exclusion_reason(name):
             return "Windows"
         if t == "Feature:OffByDefault":
             return "OffByDefault"
+    return None
+
+
+def exclusion_reason(name):
+    """Why a spec is outside every default/slow tier, or None if it is selectable."""
+    tg = tags(name)
+    base = _base_exclusion(tg)
+    if base is not None:
+        return base
     for t in tg:
         if t.startswith("Feature:") and t[len("Feature:"):] not in FEATURE_ALLOW:
             return t
     return None
+
+
+def in_features_tier(name):
+    """True when a spec belongs to the opt-in FEATURE_PROBES tier (disjoint from default/slow)."""
+    tg = tags(name)
+    if _base_exclusion(tg) is not None:
+        return False
+    feats = [t[len("Feature:"):] for t in tg if t.startswith("Feature:")]
+    if not feats:
+        return False
+    allowed = FEATURE_ALLOW | FEATURE_PROBES
+    return all(f in allowed for f in feats) and any(f in FEATURE_PROBES for f in feats)
 
 
 def classify(name):
@@ -74,6 +105,8 @@ def classify(name):
 
 
 def in_tier(name, tier):
+    if tier == "features":
+        return in_features_tier(name)
     c = classify(name)
     if c is None:
         return False
