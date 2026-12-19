@@ -89,7 +89,7 @@ pub struct CpArgs {
 pub async fn run_cp(
     ctx: &CommandContext,
     args: &CpArgs,
-    _out: &mut impl std::io::Write,
+    out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let src_pod = CpSpec::parse(&args.src).ok();
     let dest_pod = CpSpec::parse(&args.dest).ok();
@@ -115,6 +115,7 @@ pub async fn run_cp(
                 &namespace,
                 args.container.as_deref(),
                 Path::new(&args.dest),
+                out,
             )
             .await
         }
@@ -304,6 +305,7 @@ async fn download(
     namespace: &str,
     container: Option<&str>,
     local_dest: &Path,
+    out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let (parent, base) = split_remote_path(&src.path)?;
     let args = ExecArgs {
@@ -333,7 +335,7 @@ async fn download(
             String::from_utf8_lossy(stderr.data.as_slice())
         )));
     }
-    extract_archive(&stdout.data, local_dest)
+    extract_archive(&stdout.data, local_dest, out)
 }
 
 fn split_remote_path(path: &str) -> Result<(String, String), CmdError> {
@@ -360,7 +362,11 @@ fn split_remote_path(path: &str) -> Result<(String, String), CmdError> {
     Ok((parent, base.to_owned()))
 }
 
-fn extract_archive(archive: &[u8], local_dest: &Path) -> Result<(), CmdError> {
+fn extract_archive(
+    archive: &[u8],
+    local_dest: &Path,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
     let root = prepare_destination(local_dest)?;
     let mut reader = TarReader::new();
     let mut offset = 0usize;
@@ -377,7 +383,7 @@ fn extract_archive(archive: &[u8], local_dest: &Path) -> Result<(), CmdError> {
             .next_entry()
             .map_err(|error| cmd_error(format!("unsafe or corrupt tar archive: {error}")))?
         {
-            extract_entry(&root, &entry)?;
+            extract_entry(&root, &entry, out)?;
         }
     }
     Ok(())
@@ -385,11 +391,13 @@ fn extract_archive(archive: &[u8], local_dest: &Path) -> Result<(), CmdError> {
 
 fn prepare_destination(local_dest: &Path) -> Result<PathBuf, CmdError> {
     match fs::metadata(local_dest) {
-        Ok(metadata) if metadata.is_dir() => Ok(local_dest.to_path_buf()),
-        Ok(_) => Err(cmd_error(format!(
-            "destination {} must be a directory",
-            local_dest.display()
-        ))),
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(cmd_error(format!(
+                "destination {} must be a directory",
+                local_dest.display()
+            )));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(local_dest).map_err(|create_error| {
                 cmd_error(format!(
@@ -397,16 +405,89 @@ fn prepare_destination(local_dest: &Path) -> Result<PathBuf, CmdError> {
                     local_dest.display()
                 ))
             })?;
-            Ok(local_dest.to_path_buf())
         }
-        Err(error) => Err(cmd_error(format!(
-            "failed to inspect destination {}: {error}",
-            local_dest.display()
-        ))),
+        Err(error) => {
+            return Err(cmd_error(format!(
+                "failed to inspect destination {}: {error}",
+                local_dest.display()
+            )));
+        }
     }
+    fs::canonicalize(local_dest).map_err(|error| {
+        cmd_error(format!(
+            "failed to canonicalize destination {}: {error}",
+            local_dest.display()
+        ))
+    })
 }
 
-fn extract_entry(root: &Path, entry: &TarEntryRef<'_>) -> Result<(), CmdError> {
+fn ensure_no_symlink_components(
+    root: &Path,
+    relative: &Path,
+    check_final: bool,
+) -> Result<(), CmdError> {
+    let mut cursor = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    let limit = if check_final {
+        components.len()
+    } else {
+        components.len().saturating_sub(1)
+    };
+    for component in components.iter().take(limit) {
+        cursor.push(component);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(cmd_error(format!(
+                    "tar entry path traverses symlink {}",
+                    cursor.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(cmd_error(format!(
+                    "failed to inspect {}: {error}",
+                    cursor.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_parent_within_root(root: &Path, parent: &Path) -> Result<(), CmdError> {
+    let canonical_parent = fs::canonicalize(parent).map_err(|error| {
+        cmd_error(format!(
+            "failed to canonicalize parent {}: {error}",
+            parent.display()
+        ))
+    })?;
+    if !canonical_parent.starts_with(root) {
+        return Err(cmd_error(format!(
+            "resolved parent {} escapes destination root",
+            canonical_parent.display()
+        )));
+    }
+    Ok(())
+}
+
+fn extract_entry(
+    root: &Path,
+    entry: &TarEntryRef<'_>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    // Match upstream kubectl cp (v1.16+): never extract symlinks from tar
+    // archives; emit a warning and skip to eliminate symlink/TOCTOU attacks.
+    if entry.kind == TarEntryKind::Symlink {
+        let link = entry.link_name.unwrap_or("");
+        writeln!(
+            out,
+            "warning: skipping symlink: {:?} -> {:?}",
+            entry.path, link
+        )
+        .map_err(|error| cmd_error(format!("failed to write cp warning: {error}")))?;
+        return Ok(());
+    }
     let sanitized = sanitize_tar_path(entry.path)
         .map_err(|error| cmd_error(format!("unsafe tar entry path: {error}")))?;
     let relative = relative_path(sanitized)?;
@@ -417,6 +498,11 @@ fn extract_entry(root: &Path, entry: &TarEntryRef<'_>) -> Result<(), CmdError> {
             entry.path
         )));
     }
+    ensure_no_symlink_components(
+        root,
+        &relative,
+        matches!(entry.kind, TarEntryKind::Directory | TarEntryKind::File),
+    )?;
     match entry.kind {
         TarEntryKind::Directory => {
             fs::create_dir_all(&target).map_err(|error| {
@@ -425,6 +511,7 @@ fn extract_entry(root: &Path, entry: &TarEntryRef<'_>) -> Result<(), CmdError> {
                     target.display()
                 ))
             })?;
+            verify_parent_within_root(root, &target)?;
         }
         TarEntryKind::File => {
             if let Some(parent) = target.parent() {
@@ -434,6 +521,7 @@ fn extract_entry(root: &Path, entry: &TarEntryRef<'_>) -> Result<(), CmdError> {
                         parent.display()
                     ))
                 })?;
+                verify_parent_within_root(root, parent)?;
             }
             fs::write(&target, entry.data).map_err(|error| {
                 cmd_error(format!(
@@ -442,26 +530,7 @@ fn extract_entry(root: &Path, entry: &TarEntryRef<'_>) -> Result<(), CmdError> {
                 ))
             })?;
         }
-        TarEntryKind::Symlink => {
-            let link = entry
-                .link_name
-                .ok_or_else(|| cmd_error("symlink entry is missing link target"))?;
-            if !safe_link_target(link) {
-                return Err(cmd_error(format!(
-                    "tar symlink `{}` has an unsafe target",
-                    entry.path
-                )));
-            }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    cmd_error(format!(
-                        "failed to create directory {}: {error}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            create_symlink(link, &target)?;
-        }
+        TarEntryKind::Symlink => {}
         TarEntryKind::HardLink => {
             let link = entry
                 .link_name
@@ -469,8 +538,18 @@ fn extract_entry(root: &Path, entry: &TarEntryRef<'_>) -> Result<(), CmdError> {
             let sanitized_link = sanitize_tar_path(link)
                 .map_err(|error| cmd_error(format!("unsafe hardlink target: {error}")))?;
             let relative_link = relative_path(sanitized_link)?;
-            let source = root.join(relative_link);
+            ensure_no_symlink_components(root, &relative_link, true)?;
+            let source = root.join(&relative_link);
             if !source.starts_with(root) {
+                return Err(cmd_error("tar hardlink target escapes destination root"));
+            }
+            let canonical_source = fs::canonicalize(&source).map_err(|error| {
+                cmd_error(format!(
+                    "failed to resolve hardlink source {}: {error}",
+                    source.display()
+                ))
+            })?;
+            if !canonical_source.starts_with(root) {
                 return Err(cmd_error("tar hardlink target escapes destination root"));
             }
             if let Some(parent) = target.parent() {
@@ -480,8 +559,9 @@ fn extract_entry(root: &Path, entry: &TarEntryRef<'_>) -> Result<(), CmdError> {
                         parent.display()
                     ))
                 })?;
+                verify_parent_within_root(root, parent)?;
             }
-            fs::hard_link(&source, &target).map_err(|error| {
+            fs::hard_link(&canonical_source, &target).map_err(|error| {
                 cmd_error(format!(
                     "failed to create hardlink {}: {error}",
                     target.display()
@@ -515,39 +595,6 @@ fn relative_path(sanitized: &str) -> Result<PathBuf, CmdError> {
         return Err(cmd_error("tar entry resolves to an empty path"));
     }
     Ok(relative)
-}
-
-fn safe_link_target(target: &str) -> bool {
-    if target.is_empty() || target.starts_with('/') || target.as_bytes().contains(&0) {
-        return false;
-    }
-    !target.split('/').any(|component| component == "..")
-}
-
-#[cfg(unix)]
-fn create_symlink(link: &str, target: &Path) -> Result<(), CmdError> {
-    if target.exists() {
-        fs::remove_file(target).map_err(|error| {
-            cmd_error(format!(
-                "failed to replace existing file {}: {error}",
-                target.display()
-            ))
-        })?;
-    }
-    std::os::unix::fs::symlink(link, target).map_err(|error| {
-        cmd_error(format!(
-            "failed to create symlink {}: {error}",
-            target.display()
-        ))
-    })
-}
-
-#[cfg(not(unix))]
-fn create_symlink(_link: &str, target: &Path) -> Result<(), CmdError> {
-    Err(cmd_error(format!(
-        "symlink extraction is unsupported on this platform: {}",
-        target.display()
-    )))
 }
 
 struct SliceReader<'a> {

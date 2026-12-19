@@ -99,13 +99,48 @@ pub fn is_designated_hot_crate(name: &str) -> bool {
     )
 }
 
-/// Enforces that no stray `.md` or `.markdown` files exist under `kubectl/`.
+/// Returns `true` when `path` is a Lean 4, Lake, Charon, or Aeneas artifact
+/// forbidden inside the public repository.
+#[must_use]
+pub fn is_forbidden_lean_path(path: &Path) -> bool {
+    if path.components().any(|c| c.as_os_str() == ".lake") {
+        return true;
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if matches!(
+            name,
+            "lean-toolchain" | "lakefile.lean" | "lakefile.toml" | "lake-manifest.json"
+        ) {
+            return true;
+        }
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("lean")
+                || ext.eq_ignore_ascii_case("olean")
+                || ext.eq_ignore_ascii_case("ilean")
+                || ext.eq_ignore_ascii_case("llbc")
+                || ext.eq_ignore_ascii_case("ullbc")
+        })
+}
+
+/// Enforces that no stray `.md`/`.markdown` files or Lean/Aeneas artifacts exist
+/// under `kubectl/`.
 ///
 /// # Errors
-/// Returns a list of offending paths if any markdown files are found or I/O fails.
+/// Returns a list of offending paths if any forbidden files are found or I/O fails.
 pub fn run_doc_lint(root: &Path) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
     walk_files(root, &mut |path| {
+        if is_forbidden_lean_path(path) {
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            violations.push(format!(
+                "doc-lint: Lean/Aeneas file forbidden in public kubectl/ repo (keep in private Lean repo): {}",
+                rel.display()
+            ));
+            return;
+        }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return;
         };

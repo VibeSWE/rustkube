@@ -13,8 +13,8 @@ use crate::parser::parse_path_expression_maybe_braced;
 ///
 /// `list_node` may identify the array node directly (for example a List's `items` node) or
 /// an object containing an `items` array. Missing/null values sort first. Values compare
-/// numerically when both are numbers, as Kubernetes resource quantities when both strings
-/// parse as quantities (otherwise lexicographically), and by boolean order for booleans.
+/// numerically when both are numbers (exact `i64`/`f64` total order), lexicographically when
+/// both are strings (matching upstream `kubectl --sort-by`), and by boolean order for booleans.
 /// Ties retain their original relative order.
 ///
 /// # Errors
@@ -115,22 +115,48 @@ fn compare_nodes(doc: &DynDoc, left: NodeId, right: NodeId) -> Ordering {
     }
     match (left_node, right_node) {
         (Some(DynNode::Int(x)), Some(DynNode::Int(y))) => x.cmp(y),
-        (Some(DynNode::Int(x)), Some(DynNode::Float(y))) => (*x as f64).total_cmp(y),
-        (Some(DynNode::Float(x)), Some(DynNode::Int(y))) => x.total_cmp(&(*y as f64)),
+        (Some(DynNode::Int(x)), Some(DynNode::Float(y))) => cmp_int_float(*x, *y),
+        (Some(DynNode::Float(x)), Some(DynNode::Int(y))) => cmp_int_float(*y, *x).reverse(),
         (Some(DynNode::Float(x)), Some(DynNode::Float(y))) => x.total_cmp(y),
-        (Some(DynNode::Str(x)), Some(DynNode::Str(y))) => {
-            let left_str = doc.str_span(*x);
-            let right_str = doc.str_span(*y);
-            if let (Some(left_value), Some(right_value)) = (
-                parse_quantity_millis(left_str),
-                parse_quantity_millis(right_str),
-            ) {
-                return left_value.cmp(&right_value);
-            }
-            left_str.cmp(right_str)
-        }
+        (Some(DynNode::Str(x)), Some(DynNode::Str(y))) => doc.str_span(*x).cmp(doc.str_span(*y)),
         (Some(DynNode::Bool(x)), Some(DynNode::Bool(y))) => x.cmp(y),
         _ => Ordering::Equal,
+    }
+}
+
+/// Exact strict total order between an `i64` and an `f64`, avoiding `i64 as f64`
+/// rounding near `2^53` that would otherwise violate transitivity.
+fn cmp_int_float(int_val: i64, float_val: f64) -> Ordering {
+    // Exact IEEE-754 bounds for i64: [-2^63, +2^63).
+    const I64_MIN_F64: f64 = f64::from_bits(0xC3E0_0000_0000_0000);
+    const I64_UPPER_F64: f64 = f64::from_bits(0x43E0_0000_0000_0000);
+    if float_val.is_nan() {
+        return if float_val.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if float_val < I64_MIN_F64 {
+        return Ordering::Greater;
+    }
+    if float_val >= I64_UPPER_F64 {
+        return Ordering::Less;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let trunc = float_val.trunc() as i64;
+    match int_val.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = float_val.fract();
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        other => other,
     }
 }
 

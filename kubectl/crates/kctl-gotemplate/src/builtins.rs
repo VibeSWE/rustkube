@@ -147,6 +147,7 @@ pub(crate) fn html_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
+            '\0' => out.push('\u{FFFD}'),
             '&' => out.push_str("&amp;"),
             '\'' => out.push_str("&#39;"),
             '<' => out.push_str("&lt;"),
@@ -161,17 +162,21 @@ pub(crate) fn html_escape(input: &str) -> String {
 /// Escapes a string using Go `text/template` JavaScript escaping.
 pub(crate) fn js_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for &byte in input.as_bytes() {
-        match byte {
-            b'\\' => out.push_str("\\\\"),
-            b'\'' => out.push_str("\\'"),
-            b'"' => out.push_str("\\\""),
-            b'<' => out.push_str("\\u003C"),
-            b'>' => out.push_str("\\u003E"),
-            b'&' => out.push_str("\\u0026"),
-            b'=' => out.push_str("\\u003D"),
-            0x00..=0x1F | 0x7F => push_args(&mut out, format_args!("\\u00{byte:02X}")),
-            _ => out.push(char::from(byte)),
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '<' => out.push_str("\\u003C"),
+            '>' => out.push_str("\\u003E"),
+            '&' => out.push_str("\\u0026"),
+            '=' => out.push_str("\\u003D"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            '\u{0000}'..='\u{001F}' | '\u{007F}' => {
+                push_args(&mut out, format_args!("\\u{:04X}", u32::from(ch)));
+            }
+            _ => out.push(ch),
         }
     }
     out
@@ -347,7 +352,7 @@ pub(crate) fn format_printf(doc: &DynDoc, format: &str, args: &[Value<'_>]) -> S
             pos += 1;
             continue;
         }
-        let Some(spec) = parse_spec(bytes, &mut pos) else {
+        let Some(spec) = parse_spec(format, &mut pos) else {
             out.push_str("%!(NOVERB)");
             break;
         };
@@ -371,7 +376,8 @@ struct Spec {
     verb: char,
 }
 
-fn parse_spec(bytes: &[u8], pos: &mut usize) -> Option<Spec> {
+fn parse_spec(format: &str, pos: &mut usize) -> Option<Spec> {
+    let bytes = format.as_bytes();
     let mut spec = Spec {
         plus: false,
         minus: false,
@@ -414,9 +420,9 @@ fn parse_spec(bytes: &[u8], pos: &mut usize) -> Option<Spec> {
             spec.precision = text.parse::<usize>().ok();
         }
     }
-    let verb_byte = bytes.get(*pos).copied()?;
-    *pos += 1;
-    spec.verb = char::from(verb_byte);
+    let verb = format.get(*pos..)?.chars().next()?;
+    *pos += verb.len_utf8();
+    spec.verb = verb;
     Some(spec)
 }
 
@@ -451,30 +457,23 @@ fn format_verb(doc: &DynDoc, spec: &Spec, arg: &Value<'_>) -> Result<(String, bo
         }
         'q' => Ok((quote_value(doc, arg, spec.precision)?, false)),
         'v' => {
-            let text = format_go(doc, arg);
             let content = if spec.sharp {
-                format_go(doc, arg)
+                format_go_syntax(doc, arg)
             } else {
-                text
+                format_go(doc, arg)
             };
             Ok((truncate_precision(&content, spec.precision), false))
         }
-        'd' => Ok((format_signed_int(doc, arg, spec, 10)?, true)),
-        'b' => Ok((format_signed_int(doc, arg, spec, 2)?, true)),
-        'o' => {
-            let mut text = format_signed_int(doc, arg, spec, 8)?;
-            if spec.sharp && !text.starts_with('0') && !text.starts_with('-') {
-                text.insert(0, '0');
-            }
-            Ok((text, true))
-        }
-        'x' | 'X' => Ok((format_hex(doc, arg, spec, spec.verb == 'X')?, true)),
+        'd' => Ok((format_signed_int(doc, arg, spec, 10)?, false)),
+        'b' => Ok((format_signed_int(doc, arg, spec, 2)?, false)),
+        'o' => Ok((format_signed_int(doc, arg, spec, 8)?, false)),
+        'x' | 'X' => Ok((format_hex(doc, arg, spec, spec.verb == 'X')?, false)),
         'c' => Ok((format_char(doc, arg)?, false)),
         't' => match resolve(doc, arg) {
             Resolved::Bool(v) => Ok(((if v { "true" } else { "false" }).to_owned(), false)),
             _ => Err(()),
         },
-        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => Ok((format_float_verb(doc, arg, spec)?, true)),
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => format_float_verb(doc, arg, spec),
         'T' => Ok((type_name(doc, arg).to_owned(), false)),
         _ => Err(()),
     }
@@ -538,39 +537,82 @@ fn quote_char(ch: char) -> String {
     out
 }
 
+fn format_go_syntax(doc: &DynDoc, arg: &Value<'_>) -> String {
+    match resolve(doc, arg) {
+        Resolved::Str(text) => quote_str(text.as_ref()),
+        Resolved::Nil => "<nil>".to_owned(),
+        _ => format_go(doc, arg),
+    }
+}
+
 fn format_signed_int(doc: &DynDoc, arg: &Value<'_>, spec: &Spec, radix: u32) -> Result<String, ()> {
     let Resolved::Int(value) = resolve(doc, arg) else {
         return Err(());
     };
     let magnitude = value.unsigned_abs();
     let mut digits = String::new();
-    match radix {
-        2 => push_args(&mut digits, format_args!("{magnitude:b}")),
-        8 => push_args(&mut digits, format_args!("{magnitude:o}")),
-        _ => push_args(&mut digits, format_args!("{magnitude}")),
+    if !(magnitude == 0 && spec.precision == Some(0)) {
+        match radix {
+            2 => push_args(&mut digits, format_args!("{magnitude:b}")),
+            8 => push_args(&mut digits, format_args!("{magnitude:o}")),
+            _ => push_args(&mut digits, format_args!("{magnitude}")),
+        }
     }
-    Ok(add_sign(value < 0, &digits, spec))
+    let octal_prefix = radix == 8 && spec.sharp;
+    Ok(finalize_int_digits(
+        value < 0,
+        &digits,
+        if octal_prefix { "0" } else { "" },
+        octal_prefix,
+        spec,
+    ))
 }
 
-fn add_sign(negative: bool, digits: &str, spec: &Spec) -> String {
-    if negative {
-        let mut out = String::with_capacity(digits.len() + 1);
-        out.push('-');
-        out.push_str(digits);
-        out
+fn finalize_int_digits(
+    negative: bool,
+    digits: &str,
+    prefix: &str,
+    skip_prefix_if_leading_zero: bool,
+    spec: &Spec,
+) -> String {
+    let sign = if negative {
+        Some('-')
     } else if spec.plus {
-        let mut out = String::with_capacity(digits.len() + 1);
-        out.push('+');
-        out.push_str(digits);
-        out
+        Some('+')
     } else if spec.space {
-        let mut out = String::with_capacity(digits.len() + 1);
-        out.push(' ');
-        out.push_str(digits);
-        out
+        Some(' ')
     } else {
-        digits.to_owned()
+        None
+    };
+    let min_digits = if let Some(prec) = spec.precision {
+        prec
+    } else if spec.zero && !spec.minus {
+        spec.width
+            .unwrap_or(0)
+            .saturating_sub(usize::from(sign.is_some()))
+    } else {
+        usize::from(!digits.is_empty())
+    };
+    let zeros = min_digits.saturating_sub(digits.len());
+    let emit_prefix = !prefix.is_empty()
+        && !(skip_prefix_if_leading_zero && (zeros > 0 || digits.starts_with('0')));
+    let mut out = String::with_capacity(
+        usize::from(sign.is_some())
+            + if emit_prefix { prefix.len() } else { 0 }
+            + zeros
+            + digits.len(),
+    );
+    if let Some(ch) = sign {
+        out.push(ch);
     }
+    if emit_prefix {
+        out.push_str(prefix);
+    }
+    for _ in 0..zeros {
+        out.push('0');
+    }
+    out.push_str(digits);
+    out
 }
 
 fn format_hex(doc: &DynDoc, arg: &Value<'_>, spec: &Spec, upper: bool) -> Result<String, ()> {
@@ -589,18 +631,19 @@ fn format_hex(doc: &DynDoc, arg: &Value<'_>, spec: &Spec, upper: bool) -> Result
         Resolved::Int(value) => {
             let magnitude = value.unsigned_abs();
             let mut digits = String::new();
-            if upper {
-                push_args(&mut digits, format_args!("{magnitude:X}"));
+            if !(magnitude == 0 && spec.precision == Some(0)) {
+                if upper {
+                    push_args(&mut digits, format_args!("{magnitude:X}"));
+                } else {
+                    push_args(&mut digits, format_args!("{magnitude:x}"));
+                }
+            }
+            let prefix = if spec.sharp {
+                if upper { "0X" } else { "0x" }
             } else {
-                push_args(&mut digits, format_args!("{magnitude:x}"));
-            }
-            let mut out = add_sign(value < 0, &digits, spec);
-            if spec.sharp && value >= 0 {
-                let mut prefixed = String::from(if upper { "0X" } else { "0x" });
-                prefixed.push_str(&out);
-                out = prefixed;
-            }
-            Ok(out)
+                ""
+            };
+            Ok(finalize_int_digits(value < 0, &digits, prefix, false, spec))
         }
         _ => Err(()),
     }
@@ -620,18 +663,31 @@ fn format_char(doc: &DynDoc, arg: &Value<'_>) -> Result<String, ()> {
     }
 }
 
-fn format_float_verb(doc: &DynDoc, arg: &Value<'_>, spec: &Spec) -> Result<String, ()> {
+fn format_float_verb(doc: &DynDoc, arg: &Value<'_>, spec: &Spec) -> Result<(String, bool), ()> {
     let value = match resolve(doc, arg) {
         Resolved::Float(v) => v,
         Resolved::Int(v) => v as f64,
         _ => return Err(()),
     };
+    if value.is_nan() {
+        return Ok(("NaN".to_owned(), false));
+    }
+    if value.is_infinite() {
+        let rendered = if value.is_sign_negative() {
+            "-Inf"
+        } else if spec.space && !spec.plus {
+            " Inf"
+        } else {
+            "+Inf"
+        };
+        return Ok((rendered.to_owned(), false));
+    }
     let mut out = String::new();
     let precision = spec.precision;
     match spec.verb {
         'f' | 'F' => {
             let prec = precision.unwrap_or(6);
-            push_args(&mut out, format_args!("{:.*}", prec, value));
+            push_args(&mut out, format_args!("{:.*}", prec, value.abs()));
         }
         'e' | 'E' => {
             let prec = precision.unwrap_or(6);
@@ -639,21 +695,69 @@ fn format_float_verb(doc: &DynDoc, arg: &Value<'_>, spec: &Spec) -> Result<Strin
             out.push_str(&format_scientific(&raw, spec.verb == 'E'));
         }
         _ => {
-            if let Some(prec) = precision {
-                push_args(&mut out, format_args!("{:.*}", prec, value));
-            } else {
-                out.push_str(&format_float(value));
-            }
+            out.push_str(&format_general_float(
+                value.abs(),
+                precision,
+                spec.verb == 'G',
+                spec.sharp,
+            ));
         }
     }
-    if value.is_sign_negative() && !out.starts_with('-') {
+    if value.is_sign_negative() {
         out.insert(0, '-');
-    } else if !value.is_sign_negative() && spec.plus && !out.starts_with('+') {
+    } else if spec.plus {
         out.insert(0, '+');
-    } else if !value.is_sign_negative() && spec.space && !out.starts_with('-') {
+    } else if spec.space {
         out.insert(0, ' ');
     }
-    Ok(out)
+    Ok((out, true))
+}
+
+fn format_general_float(abs: f64, precision: Option<usize>, upper: bool, sharp: bool) -> String {
+    if let Some(raw_prec) = precision {
+        let prec = raw_prec.max(1);
+        let sci = format!("{:.*e}", prec - 1, abs);
+        let Some((mantissa, exp_str)) = sci.split_once('e') else {
+            return sci;
+        };
+        let exp = exp_str.parse::<isize>().unwrap_or(0);
+        let prec_i = isize::try_from(prec).unwrap_or(isize::MAX);
+        if exp < -4 || exp >= prec_i {
+            let trimmed = if sharp {
+                mantissa.to_owned()
+            } else {
+                trim_trailing_fraction_zeros(mantissa)
+            };
+            return format_scientific(&format!("{trimmed}e{exp_str}"), upper);
+        }
+        let dec_places = usize::try_from((prec_i - 1 - exp).max(0)).unwrap_or(0);
+        let fixed = format!("{abs:.dec_places$}");
+        return if sharp {
+            fixed
+        } else {
+            trim_trailing_fraction_zeros(&fixed)
+        };
+    }
+    if abs == 0.0 {
+        return "0".to_owned();
+    }
+    let sci = format!("{abs:e}");
+    let Some((_, exp_str)) = sci.split_once('e') else {
+        return format_float(abs);
+    };
+    let exp = exp_str.parse::<isize>().unwrap_or(0);
+    if !(-4..6).contains(&exp) {
+        return format_scientific(&sci, upper);
+    }
+    format_float(abs)
+}
+
+fn trim_trailing_fraction_zeros(num: &str) -> String {
+    if !num.contains('.') {
+        return num.to_owned();
+    }
+    let trimmed = num.trim_end_matches('0').trim_end_matches('.');
+    trimmed.to_owned()
 }
 
 fn format_scientific(raw: &str, upper: bool) -> String {
@@ -695,8 +799,10 @@ fn apply_width(content: String, spec: &Spec, numeric: bool) -> String {
         if let Some(rest) = content
             .strip_prefix('-')
             .or_else(|| content.strip_prefix('+'))
+            .or_else(|| content.strip_prefix(' '))
         {
-            out.push(if content.starts_with('-') { '-' } else { '+' });
+            let prefix_ch = content.chars().next().unwrap_or(' ');
+            out.push(prefix_ch);
             for _ in 0..padding {
                 out.push('0');
             }

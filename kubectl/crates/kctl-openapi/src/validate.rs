@@ -101,10 +101,21 @@ fn matches_type(node: DynNode, expected: &str) -> bool {
         "boolean" => matches!(node, DynNode::Bool(_)),
         "integer" => match node {
             DynNode::Int(_) => true,
-            DynNode::Float(value) => value.fract().abs() <= f64::EPSILON,
+            DynNode::Float(value) => {
+                // Exact IEEE-754 bounds for i64: [-2^63, +2^63).
+                const I64_MIN_F64: f64 = f64::from_bits(0xC3E0_0000_0000_0000);
+                const I64_UPPER_F64: f64 = f64::from_bits(0x43E0_0000_0000_0000);
+                value.is_finite()
+                    && value.fract() == 0.0
+                    && (I64_MIN_F64..I64_UPPER_F64).contains(&value)
+            }
             _ => false,
         },
-        "number" => matches!(node, DynNode::Int(_) | DynNode::Float(_)),
+        "number" => match node {
+            DynNode::Int(_) => true,
+            DynNode::Float(value) => value.is_finite(),
+            _ => false,
+        },
         "int-or-string" => matches!(node, DynNode::Str(_) | DynNode::Int(_)),
         _ => true,
     }

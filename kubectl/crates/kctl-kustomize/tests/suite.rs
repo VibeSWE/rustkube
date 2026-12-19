@@ -240,3 +240,94 @@ fn legacy_lowercase_nameprefix_and_namesuffix_aliases_apply() {
     assert_eq!(name, "test-demo-dev");
     drop(fs::remove_dir_all(&root));
 }
+
+#[test]
+fn loader_blocks_deep_parent_traversal_and_invalid_single_node_yaml() {
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "kctl-kustomize-loader-sec-{}-{unique}",
+        std::process::id()
+    ));
+    drop(fs::remove_dir_all(&root));
+
+    // 1. Deep `../` popping past `/` must still fail with TraversalForbidden (never NotFound or inline fallback).
+    let deep = root.join("deep-escape");
+    write_yaml(
+        &deep.join("kustomization.yaml"),
+        "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nconfigMapGenerator:\n  - name: g\n    files:\n      - ../../../../../../../../../../nonexistent-secret.txt\n",
+    );
+    let err = build(&deep, BuildOptions::default()).expect_err("deep ../ must be forbidden");
+    assert_eq!(
+        err.kind(),
+        KustomizeErrorKind::TraversalForbidden,
+        "unexpected error for deep ../: {err}"
+    );
+
+    let deep_patch = root.join("deep-patch");
+    write_yaml(
+        &deep_patch.join("kustomization.yaml"),
+        "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - cm.yaml\npatchesStrategicMerge:\n  - ../../../../../../../../../../nonexistent-patch.yaml\n",
+    );
+    write_yaml(
+        &deep_patch.join("cm.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n",
+    );
+    let err = build(&deep_patch, BuildOptions::default())
+        .expect_err("deep ../ in patchesStrategicMerge must be forbidden");
+    assert_eq!(
+        err.kind(),
+        KustomizeErrorKind::TraversalForbidden,
+        "unexpected patch error for deep ../: {err}"
+    );
+
+    // 2. Nonexistent intermediate component + `..` must NOT ancestor-snap (kustomize#5979 class).
+    let snap = root.join("ancestor-snap");
+    write_yaml(
+        &snap.join("kustomization.yaml"),
+        "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - does-not-exist/../cm.yaml\n",
+    );
+    write_yaml(
+        &snap.join("cm.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n",
+    );
+    let err = build(&snap, BuildOptions::default()).expect_err("missing/../cm.yaml must fail");
+    assert_eq!(
+        err.kind(),
+        KustomizeErrorKind::NotFound,
+        "unexpected ancestor-snap error: {err}"
+    );
+
+    // 3. Symlink + `..` resolves via OS canonicalization rather than premature lexical collapse.
+    #[cfg(unix)]
+    {
+        let sym = root.join("symlink-res");
+        write_yaml(&sym.join("a/b/keep.txt"), "ok\n");
+        write_yaml(
+            &sym.join("a/target.yaml"),
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: via-symlink\n",
+        );
+        std::os::unix::fs::symlink(sym.join("a/b"), sym.join("link")).expect("symlink");
+        write_yaml(
+            &sym.join("kustomization.yaml"),
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - link/../target.yaml\n",
+        );
+        let docs = build(&sym, BuildOptions::default()).expect("symlink-relative in-root resource");
+        assert_eq!(docs.len(), 1);
+    }
+
+    // 4. Single-node non-null invalid YAML documents (`{}`) must error instead of being silently dropped.
+    let bad_yaml = root.join("single-node-invalid");
+    write_yaml(
+        &bad_yaml.join("kustomization.yaml"),
+        "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - empty-map.yaml\n",
+    );
+    write_yaml(&bad_yaml.join("empty-map.yaml"), "{}\n");
+    let err = build(&bad_yaml, BuildOptions::default()).expect_err("{} resource must fail");
+    assert_eq!(
+        err.kind(),
+        KustomizeErrorKind::InvalidResource,
+        "unexpected single-node yaml error: {err}"
+    );
+
+    drop(fs::remove_dir_all(&root));
+}

@@ -665,7 +665,7 @@ async fn run_spdy_endpoint<T: AsyncRead + AsyncWrite + Unpin + Send>(
                             let headers = parse_syn_headers(payload, syn_count == 0);
                             let stream_type = headers
                                 .iter()
-                                .find(|(name, _)| name == "streamType")
+                                .find(|(name, _)| name == "streamtype")
                                 .map(|(_, value)| value.clone())
                                 .unwrap_or_default();
                             let port = headers
@@ -675,7 +675,7 @@ async fn run_spdy_endpoint<T: AsyncRead + AsyncWrite + Unpin + Send>(
                                 .unwrap_or_default();
                             let request_id = headers
                                 .iter()
-                                .find(|(name, _)| name == "requestID")
+                                .find(|(name, _)| name == "requestid")
                                 .map(|(_, value)| value.clone())
                                 .unwrap_or_default();
                             state.lock().expect("state lock").spdy_streams.push((
@@ -1628,6 +1628,90 @@ async fn cp_download_extracts_and_rejects_cve_traversal() {
         error.detail()
     );
     assert!(!dest_root.join("escape").exists());
+
+    // Pre-existing symlink inside local destination directory must not be traversed.
+    #[cfg(unix)]
+    {
+        let outside_dir = dest_root.join("outside");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let dest_sym = dest_root.join("sym-dest");
+        fs::create_dir_all(&dest_sym).expect("create sym dest");
+        std::os::unix::fs::symlink(&outside_dir, dest_sym.join("link"))
+            .expect("create preexisting symlink");
+
+        let mut sym_tar = kctl_dyndoc::ScratchBuf::with_capacity(2048);
+        encode_tar_header("link/escaped.txt", 4, 0o644, false, &mut sym_tar).expect("sym tar");
+        sym_tar.push_bytes(b"nope");
+        encode_tar_padding(4, &mut sym_tar);
+        encode_tar_end_of_archive(&mut sym_tar);
+        server.state().download_tar = sym_tar.as_slice().to_vec();
+
+        let mut out = Vec::new();
+        let args = CpArgs {
+            src: "cve:/tmp/y".to_owned(),
+            dest: dest_sym.to_string_lossy().into_owned(),
+            ..CpArgs::default()
+        };
+        let error = run_cp(&ctx, &args, &mut out)
+            .await
+            .expect_err("must reject writing through preexisting symlink");
+        assert!(
+            error.detail().contains("symlink"),
+            "unexpected error: {}",
+            error.detail()
+        );
+        assert!(!outside_dir.join("escaped.txt").exists());
+
+        // Upstream kubectl cp (v1.16+): even benign relative symlinks inside the
+        // tar archive are skipped with a warning rather than created on disk.
+        let dest_skip = dest_root.join("skip-symlink-dest");
+        let mut benign_sym_header = [0u8; 512];
+        let name = b"pkg/current";
+        benign_sym_header[..name.len()].copy_from_slice(name);
+        benign_sym_header[100..108].copy_from_slice(b"0000777\0");
+        benign_sym_header[108..116].copy_from_slice(b"0000000\0");
+        benign_sym_header[116..124].copy_from_slice(b"0000000\0");
+        benign_sym_header[124..136].copy_from_slice(b"00000000000\0");
+        benign_sym_header[136..148].copy_from_slice(b"00000000000\0");
+        benign_sym_header[148..156].copy_from_slice(b"        ");
+        benign_sym_header[156] = b'2';
+        let target = b"hello.txt";
+        benign_sym_header[157..157 + target.len()].copy_from_slice(target);
+        benign_sym_header[257..263].copy_from_slice(b"ustar\0");
+        benign_sym_header[263..265].copy_from_slice(b"00");
+        let cksum: u32 = benign_sym_header.iter().map(|&b| u32::from(b)).sum();
+        let cksum_str = format!("{cksum:06o}\0 ");
+        benign_sym_header[148..156].copy_from_slice(cksum_str.as_bytes());
+
+        let mut sym_skip_tar = kctl_dyndoc::ScratchBuf::with_capacity(2048);
+        encode_tar_header("pkg/hello.txt", 2, 0o644, false, &mut sym_skip_tar).expect("file");
+        sym_skip_tar.push_bytes(b"ok");
+        encode_tar_padding(2, &mut sym_skip_tar);
+        sym_skip_tar.push_bytes(&benign_sym_header);
+        encode_tar_end_of_archive(&mut sym_skip_tar);
+        server.state().download_tar = sym_skip_tar.as_slice().to_vec();
+
+        let mut out = Vec::new();
+        let args = CpArgs {
+            src: "cve:/tmp/z".to_owned(),
+            dest: dest_skip.to_string_lossy().into_owned(),
+            ..CpArgs::default()
+        };
+        run_cp(&ctx, &args, &mut out)
+            .await
+            .expect("cp skips symlink with warning");
+        assert_eq!(
+            fs::read(dest_skip.join("pkg").join("hello.txt")).expect("regular file extracted"),
+            b"ok"
+        );
+        assert!(fs::symlink_metadata(dest_skip.join("pkg").join("current")).is_err());
+        let warning = String::from_utf8_lossy(&out);
+        assert!(
+            warning.contains("skipping symlink"),
+            "expected symlink skip warning, got: {warning}"
+        );
+    }
+
     drop(fs::remove_dir_all(&dest_root));
 }
 

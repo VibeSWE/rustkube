@@ -371,6 +371,11 @@ fn split_no_proxy_entry(entry: &str) -> (String, Option<u16>) {
 }
 
 fn has_subdomain_suffix(host: &str, suffix: &str) -> bool {
+    // Guard against CVE-2025-22870: IPv6 literals / zone IDs (e.g. `::1%25.example.com`)
+    // must never match DNS domain-suffix rules.
+    if host.contains(':') || host.contains('%') {
+        return false;
+    }
     let Some(prefix_len) = host.len().checked_sub(suffix.len()) else {
         return false;
     };
@@ -430,13 +435,17 @@ pub fn no_proxy_matches(host: &str, port: Option<u16>, no_proxy: &str) -> bool {
             }
             continue;
         }
-        if host_lower == pattern {
-            return true;
-        }
         if let Some(pattern_ip) = parse_ip_host(pattern) {
             if target_ip == Some(pattern_ip) {
                 return true;
             }
+            continue;
+        }
+        // Upstream Go golang.org/x/net/http/httpproxy: bare domains match
+        // both the apex host and any subdomain (CVE-2025-22870 IPv6 zone guard
+        // inside `has_subdomain_suffix` remains enforced).
+        if host_lower == pattern || has_subdomain_suffix(&host_lower, pattern) {
+            return true;
         }
     }
     false

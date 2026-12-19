@@ -592,6 +592,14 @@ fn plain_scalar_safe(value: &str) -> bool {
             return false;
         }
     }
+    if value.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{0080}'..='\u{009F}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}'
+        )
+    }) {
+        return false;
+    }
     match first {
         b'-' | b'?' | b':' => {
             if bytes.len() == 1 || matches!(bytes.get(1), Some(b' ' | b'\t')) {
@@ -627,7 +635,11 @@ fn write_double_quoted(out: &mut ScratchBuf, value: &str) {
             '\0' => out.push_str("\\0"),
             other => {
                 let code = u32::from(other);
-                if code < 0x20 || code == 0x7f {
+                if code < 0x20
+                    || code == 0x7f
+                    || (0x80..=0x9f).contains(&code)
+                    || matches!(code, 0x2028 | 0x2029 | 0xfeff)
+                {
                     out.push_str("\\u");
                     write_hex4(out, code & 0xffff);
                 } else {

@@ -1157,7 +1157,7 @@ async fn explain_respects_max_depth() {
     .await
     .expect("explain depth 2");
     let text = String::from_utf8(out).expect("utf8");
-    assert!(text.contains("annotations\t<string>"), "{text}");
+    assert!(text.contains("annotations\t<Object>"), "{text}");
     assert!(text.contains("replicas\t<integer>"), "{text}");
     assert!(!text.contains("containers\t<[]Object>"), "{text}");
 
