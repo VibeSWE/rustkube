@@ -139,11 +139,33 @@ impl V3Doc {
     }
 }
 
-/// Lazily rendered `/openapi/v2` documents of one snapshot.
+/// Lazily rendered `/openapi/v2` documents of one snapshot: JSON (stored
+/// gzipped at rest when large), and gnostic protobuf encoded on first request.
 #[derive(Debug)]
 pub(crate) struct OpenApiV2 {
     json: Artifact,
-    proto: Artifact,
+    proto: OnceLock<Result<Artifact, ApiError>>,
+}
+
+impl OpenApiV2 {
+    fn proto(&self) -> ApiResult<&Artifact> {
+        let res = self.proto.get_or_init(|| {
+            let built = (|| {
+                let raw = self.json.body();
+                let v: Value = serde_json::from_slice(&raw)
+                    .map_err(|e| ApiError::internal(format!("openapi: {e}")))?;
+                let proto_bytes =
+                    gnostic::encode_document(&v).map_err(|e| ApiError::internal(e.to_string()))?;
+                drop(v);
+                Ok(Artifact::new_compressed(&proto_bytes))
+            })();
+            if let Some(hook) = POST_RENDER_HOOK.get() {
+                hook();
+            }
+            built
+        });
+        res.as_ref().map_err(Clone::clone)
+    }
 }
 
 /// Lazily rendered `/openapi/v3` documents and index of one snapshot.
@@ -170,7 +192,9 @@ impl OpenApiDocs {
     /// The `/openapi/v2` gnostic protobuf document.
     #[must_use]
     pub fn v2_protobuf(&self) -> Cow<'_, [u8]> {
-        self.v2.proto.body()
+        self.v2
+            .proto()
+            .map_or_else(|_| Cow::Borrowed(&[][..]), Artifact::body)
     }
 
     /// The `/openapi/v3/<key>` JSON document.
@@ -1248,14 +1272,13 @@ fn render_v2_with(
     if remote {
         merge_remote_v2(snap, &mut v2);
     }
-    let proto_bytes =
-        gnostic::encode_document(&v2).map_err(|e| ApiError::internal(e.to_string()))?;
     let json_bytes = to_json(&v2)?;
     drop(v2);
     let json = Artifact::new_compressed(&json_bytes);
-    drop(json_bytes);
-    let proto = Artifact::new_compressed(&proto_bytes);
-    Ok(OpenApiV2 { json, proto })
+    Ok(OpenApiV2 {
+        json,
+        proto: OnceLock::new(),
+    })
 }
 
 fn render_v3(snap: &CatalogSnapshot, meta: &meta::MetaMap) -> ApiResult<OpenApiV3> {
@@ -1394,7 +1417,7 @@ pub fn serve_v2(snap: &CatalogSnapshot, req: &RestRequest<'_>) -> ApiResult<Rest
     let (a, ct) = if i < 2 {
         (&d.json, MIME_JSON)
     } else {
-        (&d.proto, MIME_V2_PROTOBUF)
+        (d.proto()?, MIME_V2_PROTOBUF)
     };
     Ok(httpcache::serve(a, req, serve_opts(ct, None)))
 }

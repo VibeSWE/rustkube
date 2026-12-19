@@ -56,20 +56,19 @@ pub const DEFAULT_COMPACTION_RETENTION: Duration = rk_apiserver::DEFAULT_COMPACT
 pub const DEFAULT_EVENT_TTL: Duration = rk_apiserver::DEFAULT_EVENT_TTL;
 /// Maximum supported `--event-ttl` (`u32::MAX` seconds, matching storage TTL encoding).
 pub const MAX_EVENT_TTL: Duration = Duration::from_secs(u32::MAX as u64);
-/// Default ClusterIP range (`10.96.0.0/12`, matching
-/// [`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]).
+/// Default ClusterIP range (`10.96.0.0/12`, [`rk_apiserver::alloc::DEFAULT_SERVICE_CIDR`]).
 pub const APISERVER_SERVICE_RANGE: Ipv4Cidr = Ipv4Cidr {
     addr: rk_apiserver::alloc::DEFAULT_SERVICE_CIDR.0,
     prefix: rk_apiserver::alloc::DEFAULT_SERVICE_CIDR.1,
 };
 
+pub use crate::memory_profile::MemoryProfile;
 pub use rustkube_server_base::Ipv4Cidr;
 
 /// Where cluster state lives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageMode {
-    /// `rk_raft_store::RaftStore` over `rk-wal` segments in `<data-dir>/store/wal`
-    /// and checkpoints in `<data-dir>/store/checkpoints` (default).
+    /// `rk_raft_store::RaftStore` over `rk-wal` in `<data-dir>/store/{wal,checkpoints}` (default).
     Durable,
     /// The same `RaftStore` state machine (`rk-mvcc-cacher`) over a volatile
     /// in-memory WAL ring and checkpoint store: nothing survives a restart.
@@ -670,6 +669,8 @@ pub struct ServerConfig {
     /// Periodic online `RKSNAP` snapshot schedule (`--snapshot-interval`,
     /// `--snapshot-dir`, `--snapshot-retention`). Disabled by default (`interval = 0`).
     pub snapshot_schedule: crate::snapshot_scheduler::SnapshotScheduleConfig,
+    /// Memory-footprint tuning preset (`--memory-profile <default|low>`).
+    pub memory_profile: MemoryProfile,
     /// MVCC history budget (`--history-*`, F-075), shared by the single-node store
     /// and every HA replica.
     pub history: crate::history::HistoryBudget,
@@ -1230,6 +1231,7 @@ impl ServerConfig {
             allow_loopback_kubelet_metrics: false,
             compaction: rk_apiserver::CompactionConfig::default(),
             snapshot_schedule: crate::snapshot_scheduler::SnapshotScheduleConfig::default(),
+            memory_profile: MemoryProfile::Default,
             history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,
             enable_aggregation: true,

@@ -9050,8 +9050,8 @@ pub fn run_pidns_init(sock: BorrowedFd<'_>) -> io::Result<()> {
     wire::send(sock, &Msg::bare(Op::Launched), &[mnt.as_fd()])?;
     drop(mnt);
     recv_sync_byte(sock, b'D', "pod pid namespace pins")?;
-    // Opened before the pivot: replaces the control socket as fd 0.
     let devnull = rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?;
+    let _ = crate::sys::release_clean_exe_pages(); // F-096: release while /proc is mounted.
     confine_pidns_init()?;
     let _ = rustix::io::write(sock, b"R")?;
     // The control socket (fd 0) is the last fd to the parent: drop it.

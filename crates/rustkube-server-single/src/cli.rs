@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use crate::config::{
     AgentJoin, AuthorizationMode, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig,
-    Ipv4Cidr, ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
+    Ipv4Cidr, ManagedRuntime, MemoryProfile, RuntimeMode, ServerConfig, StorageMode, WalSync,
+    WalTuning,
 };
 use crate::error::{ErrorCode, ServerError, err_config};
 use crate::ha_voter::{
@@ -296,6 +297,8 @@ Options:
   --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
   --history-hard-events <N>    MVCC history hard revision cap, regardless of age
                                (default: 1048576)
+  --memory-profile <MODE>      Memory footprint preset: default or low (tighter MVCC/Raft/
+                               WatchFrameCache/HTTP2/Tokio/OCI defaults; explicit flags override)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -760,6 +763,9 @@ struct ParseState {
     /// `--shutdown-grace-period*` (resolved by
     /// [`rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags`]).
     shutdown: ShutdownFlags,
+    /// Tracks explicit history / compaction / event-ttl overrides so
+    /// `--memory-profile=low` only tightens unset defaults regardless of order.
+    memory_overrides: crate::memory_profile::MemoryOverrideFlags,
 }
 
 /// The `--shutdown-grace-period*` flags as given.
@@ -795,6 +801,7 @@ impl ParseState {
             cri_staging_root: None,
             eviction: rk_kubelet::eviction::EvictionFlags::default(),
             shutdown: ShutdownFlags::default(),
+            memory_overrides: crate::memory_profile::MemoryOverrideFlags::default(),
         }
     }
 }
@@ -856,23 +863,6 @@ fn apply_history_flag(
     Some(parse_num(flag, value).map(|v| *slot = v))
 }
 
-/// `--pod-network-backend` / `--vxlan-*` (`None`: not one of them).
-fn apply_pod_network_flag(
-    net: &mut crate::pod_overlay::PodNetworkSettings,
-    flag: &str,
-    value: &str,
-) -> Option<Result<(), ServerError>> {
-    use crate::pod_overlay::{parse_device, parse_port, parse_vni};
-    let res = match flag {
-        "--pod-network-backend" => value.parse().map(|b| net.backend = b),
-        "--vxlan-vni" => parse_vni(value).map(|v| net.vxlan.vni = v),
-        "--vxlan-port" => parse_port(value).map(|p| net.vxlan.port = p),
-        "--vxlan-device" => parse_device(value).map(|d| net.vxlan.device = d),
-        _ => return None,
-    };
-    Some(res.map_err(err_config))
-}
-
 fn apply_extra_flag(
     cfg: &mut ServerConfig,
     flag: &str,
@@ -881,7 +871,7 @@ fn apply_extra_flag(
     if let Some(res) = apply_history_flag(&mut cfg.history, flag, value) {
         return Some(res);
     }
-    if let Some(res) = apply_pod_network_flag(&mut cfg.pod_overlay, flag, value) {
+    if let Some(res) = crate::pod_overlay::apply_flag(&mut cfg.pod_overlay, flag, value) {
         return Some(res);
     }
     match flag {
@@ -913,6 +903,7 @@ fn apply_extra_flag(
         f if f.starts_with("--compaction-") => crate::mvcc_compactor::apply(cfg, f, value),
         f if f.starts_with("--snapshot-") => crate::snapshot_scheduler::apply(cfg, f, value),
         "--event-ttl" => Some(parse_duration(flag, value).map(|d| cfg.event_ttl = d)),
+        "--memory-profile" => Some(MemoryProfile::parse(value).map(|p| cfg.memory_profile = p)),
         "--dns-mode" => Some(crate::dns::DnsMode::parse(value).map(|m| cfg.dns_mode = m)),
         "--in-process-dns-bind" => Some(
             value
@@ -1189,6 +1180,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
 
 #[allow(clippy::too_many_lines)]
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
+    state.memory_overrides.record(flag);
     if let Some(res) = apply_extra_flag(&mut state.cfg, flag, &value) {
         return res;
     }
@@ -1727,6 +1719,9 @@ fn finalize_server_state(
     if no_metrics {
         state.cfg.metrics_bind_addr = None;
     }
+    state
+        .memory_overrides
+        .apply_low_memory_server(&mut state.cfg);
     let ha_mode = state.ha_cluster || state.ha_touched;
     if state.single_node && ha_mode {
         return Err(err_config(
@@ -1935,6 +1930,7 @@ fn apply_ha_flag(cfg: &mut HaVoterConfig, flag: &str, value: &str) -> Result<(),
                 .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
         }
         "--wal-slots" => cfg.wal.slots = parse_num(flag, value)?,
+        "--memory-profile" => cfg.memory_profile = MemoryProfile::parse(value)?,
         other => {
             return Err(err_config(format!(
                 "unrecognized flag {other:?} for `server --ha-voter`"
@@ -2035,6 +2031,7 @@ fn parse_csi_clear_stale_publication(items: &[String]) -> Result<Command, Server
 /// Parses `server --ha-voter ...` (`items` excludes `server`).
 fn parse_ha_voter(items: &[String]) -> Result<HaVoterConfig, ServerError> {
     let mut cfg = HaVoterConfig::default();
+    let mut overrides = crate::memory_profile::MemoryOverrideFlags::default();
     let mut voter = false;
     let mut i = 0usize;
     while let Some(arg) = items.get(i) {
@@ -2056,11 +2053,13 @@ fn parse_ha_voter(items: &[String]) -> Result<HaVoterConfig, ServerError> {
             "--allow-volatile-wal" => cfg.wal.allow_volatile = bool_switch(flag, inline)?,
             _ => {
                 let value = take_value(items, &mut i, flag, inline)?;
+                overrides.record(flag);
                 apply_ha_flag(&mut cfg, flag, &value)?;
             }
         }
         i += 1;
     }
+    overrides.apply_low_memory_ha_voter(&mut cfg);
     if !voter {
         return Err(err_config("`--ha-voter=false` selects no server mode"));
     }

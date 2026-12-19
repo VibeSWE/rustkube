@@ -743,6 +743,19 @@ fn strip_endpoint_slice_metadata(slice: &mut EndpointSliceResource) {
     }
 }
 
+/// Strips `spec`, `status` (including `status.images`), and unused metadata
+/// from the watched local `v1/Node` object: `rk-proxy` only reads
+/// `metadata.labels` (`topology.kubernetes.io/zone` / beta fallback).
+fn strip_node_for_zone(node: &mut crate::NodeResource) {
+    let n = &mut node.0;
+    n.metadata.managed_fields = Vec::new();
+    n.metadata.annotations = None;
+    n.metadata.owner_references = Vec::new();
+    n.metadata.finalizers = Vec::new();
+    n.spec = Default::default();
+    n.status = Default::default();
+}
+
 fn wire<C: RkClient + Clone + 'static>(
     config: &ProxyControllerConfig,
     factory: &SharedInformerFactory<C>,
@@ -775,7 +788,10 @@ fn wire<C: RkClient + Clone + 'static>(
     let (node_lister, node_sub) = if config.watch_node_zone && !config.proxy.node_name.is_empty() {
         let mut node_cfg = config.informer_config.clone();
         node_cfg.field_selector = format!("metadata.name={}", config.proxy.node_name);
-        let node_informer = factory.informer_with::<crate::NodeResource>(node_cfg)?;
+        let node_informer = factory.informer_with_transform::<crate::NodeResource>(
+            node_cfg,
+            Arc::new(strip_node_for_zone),
+        )?;
         let sub = node_informer.subscribe(sub_cfg)?;
         (Some(node_informer.lister()), Some(sub))
     } else {

@@ -1043,9 +1043,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         {
             return;
         }
-        let mut scfg = InformerConfig::new().with_strip_managed_fields(true);
-        scfg.request_context = self.shared.ctx.clone();
-        let Ok(svc_informer) = SharedIndexInformer::<ServiceObj>::new(scfg) else {
+        let Some(svc_informer) = crate::api::new_service_informer(self.shared.ctx.clone()) else {
             return;
         };
         *lock(&self.shared.service_informer) = Some(svc_informer.clone());

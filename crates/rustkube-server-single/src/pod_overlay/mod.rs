@@ -209,6 +209,22 @@ pub fn parse_device(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// Applies `--pod-network-backend` / `--vxlan-*` (`None`: not one of them).
+pub(crate) fn apply_flag(
+    net: &mut PodNetworkSettings,
+    flag: &str,
+    value: &str,
+) -> Option<Result<(), crate::error::ServerError>> {
+    let res = match flag {
+        "--pod-network-backend" => value.parse().map(|b| net.backend = b),
+        "--vxlan-vni" => parse_vni(value).map(|v| net.vxlan.vni = v),
+        "--vxlan-port" => parse_port(value).map(|p| net.vxlan.port = p),
+        "--vxlan-device" => parse_device(value).map(|d| net.vxlan.device = d),
+        _ => return None,
+    };
+    Some(res.map_err(crate::error::err_config))
+}
+
 /// The vtep MAC of the node whose InternalIP is `ip`: [`VTEP_MAC_PREFIX`]
 /// then the four address octets (stable across restarts, no state file, and
 /// unique per InternalIP).

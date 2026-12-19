@@ -391,6 +391,9 @@ fn build_rustls_server_config(tls: TlsConfig) -> Result<rustls::ServerConfig, Se
         .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
     cfg.ticketer = rustls::crypto::ring::Ticketer::new()
         .map_err(|e| err_server(format!("build rustls Ticketer: {e}")))?;
+    // Stateless RFC 5077 tickets are enabled above, so disable stateful server
+    // session storage rather than keeping a 256-session memory cache.
+    cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }
@@ -560,13 +563,14 @@ async fn serve_conn<S, I>(
         .http1()
         .timer(TokioTimer::new())
         .max_buf_size(MAX_HTTP_HEAD_BYTES);
+    let (max_streams, stream_win, conn_win) = shared.scrape.memory_profile.http2_server_limits();
     builder
         .http2()
         .timer(TokioTimer::new())
-        .max_concurrent_streams(1024)
+        .max_concurrent_streams(max_streams)
         .max_send_buf_size(64 * 1024)
-        .initial_stream_window_size(256 * 1024)
-        .initial_connection_window_size(1024 * 1024)
+        .initial_stream_window_size(stream_win)
+        .initial_connection_window_size(conn_win)
         .max_header_list_size(MAX_HTTP2_HEADER_LIST_BYTES)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));

@@ -140,18 +140,22 @@ pub enum WatchItem<K> {
 /// it. Memoize only the node comparison input from a successful full decode.
 /// A hit can rule out a match, never authorize delivery or supply an object.
 ///
-/// The key and revision only choose a slot. Require byte equality even on a
-/// hit: a batch can rewrite one key, and snapshot replacement can reuse RVs.
-/// Copy bounded slices so a small value cannot pin a much larger backing
-/// buffer. At most 8 MiB of values plus 256 KiB of names per pipeline, freed
-/// when its last such watch drops. Never lock the store or decode under a lock.
+/// Key+RV pick a slot; hits check byte length + SHA-256 digest (~96 KiB table
+/// instead of 8.25 MiB of copied protobuf slices). Freed when last watch drops.
 pub(crate) struct PodNodes {
     slots: Box<[Mutex<Option<PodNode>>]>,
 }
-
 struct PodNode {
-    value: Box<[u8]>,
+    digest: [u8; 32],
+    value_len: u32,
     node: Box<str>,
+}
+fn pod_value_digest(value: &[u8]) -> Option<([u8; 32], u32)> {
+    let d = ring::digest::digest(&ring::digest::SHA256, value);
+    Some((
+        d.as_ref().try_into().ok()?,
+        u32::try_from(value.len()).ok()?,
+    ))
 }
 
 struct NodeFilter {
@@ -1513,14 +1517,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         let mut fill = None;
         if let Some(filter) = &self.node_filter {
             if let Some(slot) = filter.slot(e) {
-                let cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                match cached
-                    .as_ref()
-                    .filter(|p| p.value.as_ref() == e.value.as_ref())
-                {
-                    Some(p) if p.node != filter.required => return Ok(None),
-                    Some(_) => {}
-                    None => fill = Some(slot),
+                if let Some((digest, value_len)) = pod_value_digest(e.value.as_ref()) {
+                    let cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    match cached
+                        .as_ref()
+                        .filter(|p| p.value_len == value_len && p.digest == digest)
+                    {
+                        Some(p) if p.node != filter.required => return Ok(None),
+                        Some(_) => {}
+                        None => fill = Some((slot, digest, value_len)),
+                    }
                 }
             }
         }
@@ -1535,13 +1541,14 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                     o.meta_mut().resource_version = rv_string(rev);
                 }
                 o.stamp_type_meta();
-                if let Some(slot) = fill {
+                if let Some((slot, digest, value_len)) = fill {
                     if let Some(node) = o
                         .field("spec.nodeName")
                         .filter(|n| n.len() <= NodeFilter::MAX_NAME)
                     {
                         let record = PodNode {
-                            value: e.value.as_ref().into(),
+                            digest,
+                            value_len,
                             node: node.as_ref().into(),
                         };
                         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(record);

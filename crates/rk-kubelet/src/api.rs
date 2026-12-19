@@ -164,6 +164,40 @@ pub type ConfigMapObj = Typed<v1::ConfigMap>;
 pub type SecretObj = Typed<v1::Secret>;
 /// `Typed<v1::Service>` (service-link environment variables).
 pub type ServiceObj = Typed<v1::Service>;
+
+/// Builds a kubelet `Service` informer with `managedFields` and unused fields
+/// stripped on ingest (preserving only `metadata.name`, `metadata.namespace`,
+/// `spec.clusterIP`, and `spec.ports` for service-link env vars).
+pub(crate) fn new_service_informer(
+    ctx: rk_client_api::RequestContext,
+) -> Option<rk_informer::SharedIndexInformer<ServiceObj>> {
+    let mut scfg = rk_informer::InformerConfig::new().with_strip_managed_fields(true);
+    scfg.request_context = ctx;
+    rk_informer::SharedIndexInformer::with_transform(
+        scfg,
+        std::sync::Arc::new(strip_service_for_env),
+    )
+    .ok()
+}
+
+/// Strips fields unused by kubelet service-link env generation (`metadata.name`,
+/// `metadata.namespace`, `spec.clusterIP`, `spec.ports` are preserved).
+pub(crate) fn strip_service_for_env(svc: &mut ServiceObj) {
+    let s = &mut svc.0;
+    s.metadata.managed_fields = Vec::new();
+    s.metadata.labels = None;
+    s.metadata.annotations = None;
+    s.metadata.owner_references = Vec::new();
+    s.metadata.finalizers = Vec::new();
+    let cluster_ip = core::mem::take(&mut s.spec.cluster_ip);
+    let ports = core::mem::take(&mut s.spec.ports);
+    s.spec = v1::ServiceSpec {
+        cluster_ip,
+        ports,
+        ..v1::ServiceSpec::default()
+    };
+    s.status = Default::default();
+}
 /// `Typed<v1::ServiceAccount>`.
 pub type ServiceAccountObj = Typed<v1::ServiceAccount>;
 /// `Typed<ClusterTrustBundle>`.

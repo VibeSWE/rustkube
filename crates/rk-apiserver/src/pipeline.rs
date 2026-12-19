@@ -1772,6 +1772,14 @@ impl<S: KvStore> ApiPipeline<S> {
         }
     }
 
+    /// Overrides the total byte budget of the shared watch-frame serialization
+    /// cache (default [`crate::watch_cache::DEFAULT_WATCH_FRAME_CACHE_MAX_BYTES`]).
+    #[must_use]
+    pub fn with_watch_cache_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.watch_cache = Arc::new(crate::rest::WatchFrameCache::with_max_bytes(max_bytes));
+        self
+    }
+
     /// Lets the pipeline run work on tasks it owns, independent of the
     /// request that needs it: the single-flight CRD refresh
     /// ([`Self::crd_refresh`]), which a timed-out request then never
@@ -2256,10 +2264,16 @@ impl<S: KvStore> ApiPipeline<S> {
         self.readiness.mark_not_ready()
     }
 
+    /// Drops all cached watch frames and shrinks the backing shard buffers.
+    pub fn clear_watch_cache(&self) {
+        self.watch_cache.clear();
+    }
+
     /// Enters the TERMINAL `SHUTTING_DOWN` state (graceful drain: `/readyz`
     /// fails from now on and no later [`Self::mark_ready`] can revert it).
     pub fn begin_shutdown(&self) {
         self.readiness.begin_shutdown();
+        self.watch_cache.clear();
     }
 
     pub(crate) fn now(&self) -> Time {

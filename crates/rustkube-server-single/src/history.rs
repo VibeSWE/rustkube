@@ -53,6 +53,20 @@ impl Default for HistoryBudget {
 }
 
 impl HistoryBudget {
+    /// Compact MVCC history preset applied by `--memory-profile=low` (unless
+    /// individual `--history-*` flags override it): 8 MiB / 8,192 events soft,
+    /// 64 MiB / 65,536 events hard, keeping the 75s minimum watch age.
+    #[must_use]
+    pub const fn low_memory() -> Self {
+        Self {
+            min_age: Duration::from_secs(75),
+            soft_mib: 8,
+            soft_events: 8_192,
+            hard_mib: 64,
+            hard_events: 65_536,
+        }
+    }
+
     /// Checks the caps (`soft <= hard`, all non-zero).
     ///
     /// # Errors
@@ -91,15 +105,29 @@ impl HistoryBudget {
     /// The store configuration ([`MvccConfig::production`] with these caps).
     #[must_use]
     pub fn mvcc(&self, retention: Option<Duration>) -> MvccConfig {
+        self.mvcc_for_profile(retention, false)
+    }
+
+    /// Like [`Self::mvcc`], additionally scaling non-ring MVCC caches
+    /// (`retained_history_max_bytes`, `watch_buffer_max_bytes`,
+    /// `watch_queue_capacity`) when `low_memory` (`--memory-profile=low`) is set.
+    #[must_use]
+    pub fn mvcc_for_profile(&self, retention: Option<Duration>, low_memory: bool) -> MvccConfig {
         let ns = u64::try_from(self.effective_min_age(retention).as_nanos()).unwrap_or(u64::MAX);
-        MvccConfig {
+        let mut cfg = MvccConfig {
             ring_max_events: self.soft_events,
             ring_max_bytes: self.soft_mib.saturating_mul(1 << 20),
             ring_hard_max_events: self.hard_events,
             ring_hard_max_bytes: self.hard_mib.saturating_mul(1 << 20),
             ring_min_age_ns: ns,
             ..MvccConfig::production()
+        };
+        if low_memory {
+            cfg.retained_history_max_bytes = 32 * 1024 * 1024;
+            cfg.watch_buffer_max_bytes = 32 * 1024 * 1024;
+            cfg.watch_queue_capacity = 256;
         }
+        cfg
     }
 
     /// Installs the overflow metrics / warning hook (once per process) and logs the

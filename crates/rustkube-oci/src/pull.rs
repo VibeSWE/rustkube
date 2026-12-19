@@ -225,6 +225,10 @@ pub struct ImagePuller {
     store: ImageStore,
     unpack_options: UnpackOptions,
     max_concurrent_layers: usize,
+    /// Node-wide semaphore shared across all concurrent image pulls (including
+    /// [`Self::with_pod_auth`] clones) so simultaneous pod starts cannot stack
+    /// `4N` concurrent `libzstd` decoders (up to 100–128 MiB window each).
+    layer_sem: Arc<Semaphore>,
     pull_flight: Singleflight<String, (PulledImage, PullAuthOutcome)>,
     /// Keyed by `(digest, expected_size, max_bytes, credential fingerprint)`:
     /// isolates credential-specific registry failures. A pull declaring a
@@ -265,6 +269,7 @@ impl ImagePuller {
             store,
             unpack_options: UnpackOptions::default(),
             max_concurrent_layers: DEFAULT_MAX_CONCURRENT_LAYERS,
+            layer_sem: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_LAYERS)),
             pull_flight: Singleflight::new(),
             blob_flight: Arc::new(Singleflight::new()),
             layer_flight: Arc::new(Singleflight::new()),
@@ -281,6 +286,7 @@ impl ImagePuller {
             store: self.store.clone(),
             unpack_options: self.unpack_options.clone(),
             max_concurrent_layers: self.max_concurrent_layers,
+            layer_sem: Arc::clone(&self.layer_sem),
             pull_flight: Singleflight::new(),
             blob_flight: Arc::clone(&self.blob_flight),
             layer_flight: Arc::clone(&self.layer_flight),
@@ -294,11 +300,14 @@ impl ImagePuller {
         self
     }
 
-    /// Configures maximum concurrent layer downloads/unpacks per pull
-    /// (clamped to `1..=16`; default [`DEFAULT_MAX_CONCURRENT_LAYERS`]).
+    /// Configures maximum concurrent layer downloads/unpacks shared across
+    /// this puller and its [`Self::with_pod_auth`] clones (clamped to
+    /// `1..=16`; default [`DEFAULT_MAX_CONCURRENT_LAYERS`]).
     #[must_use]
     pub fn with_max_concurrent_layers(mut self, concurrency: usize) -> Self {
-        self.max_concurrent_layers = concurrency.clamp(1, MAX_CONCURRENT_LAYERS_CAP);
+        let clamped = concurrency.clamp(1, MAX_CONCURRENT_LAYERS_CAP);
+        self.max_concurrent_layers = clamped;
+        self.layer_sem = Arc::new(Semaphore::new(clamped));
         self
     }
 
@@ -686,7 +695,7 @@ impl ImagePuller {
         total_unpacked_bytes: &mut u64,
         results: &mut [Option<LayerResult>],
     ) -> Result<()> {
-        let sem = Arc::new(Semaphore::new(self.max_concurrent_layers));
+        let sem = Arc::clone(&self.layer_sem);
         let accounted = Arc::new(AtomicU64::new(*total_unpacked_bytes));
         let mut set: JoinSet<Result<(usize, LayerResult)>> = JoinSet::new();
 
@@ -773,7 +782,7 @@ impl ImagePuller {
         }
 
         let count = prov.unverified.len();
-        let sem = Arc::new(Semaphore::new(self.max_concurrent_layers));
+        let sem = Arc::clone(&self.layer_sem);
         let mut set: JoinSet<Result<(usize, PullAuthOutcome)>> = JoinSet::new();
         for (idx, digest) in prov.unverified.into_iter().enumerate() {
             let sem = Arc::clone(&sem);

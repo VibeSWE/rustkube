@@ -274,6 +274,8 @@ impl RtConfig {
     }
 }
 
+fn noop_trim_heap() {}
+
 /// The `rustkube-rt` command line, shared by the `rustkube-rt` binary and the
 /// multicall `rustkube __rt` / argv\[0\] `rustkube-rt`: runs rt with `args`
 /// (without the program name; `RK_RT_GENERATION` from the anchor) and returns
@@ -281,6 +283,14 @@ impl RtConfig {
 /// `PIDFD_INFO_EXIT` probe child).
 #[must_use]
 pub fn main_with_args(args: Vec<OsString>) -> u8 {
+    main_with_args_trimming(args, noop_trim_heap)
+}
+
+/// Like [`main_with_args`], invoking `trim_heap` alongside F-096 periodic
+/// clean-executable-page trimming so multicall `rustkube __rt` also returns
+/// freed `mimalloc` pages after journal compaction or connection bursts.
+#[must_use]
+pub fn main_with_args_trimming(args: Vec<OsString>, trim_heap: fn()) -> u8 {
     if args.first().and_then(|a| a.to_str()) == Some("--probe-exit") {
         return args
             .get(1)
@@ -291,7 +301,7 @@ pub fn main_with_args(args: Vec<OsString>) -> u8 {
         .ok()
         .and_then(|g| g.parse().ok())
         .unwrap_or(1);
-    match RtConfig::parse(args, generation).and_then(run) {
+    match RtConfig::parse(args, generation).and_then(|cfg| run_trimming(cfg, trim_heap)) {
         Ok(()) => 0,
         Err(e) => {
             drop(std::io::Write::write_fmt(
@@ -413,6 +423,8 @@ pub struct Rt {
     pub(crate) devcg: crate::devcg::AttachState,
     /// F-096: when [`crate::sys::release_clean_exe_pages`] runs next.
     pub(crate) exe_trim: rustkube_anchor::trim::TrimSchedule,
+    /// Optional allocator heap-trim hook run alongside `exe_trim`.
+    pub(crate) trim_heap: fn(),
 }
 
 /// Name of the API socket inside the run dir.
@@ -459,6 +471,14 @@ fn open_run_dir_with(
 /// # Errors
 /// Fatal setup failures (probe, journal, anchor connect/replay, API bind).
 pub fn run(cfg: RtConfig) -> io::Result<()> {
+    run_trimming(cfg, noop_trim_heap)
+}
+
+/// Like [`run`], invoking `trim_heap` alongside periodic F-096 clean-exe trim.
+///
+/// # Errors
+/// Fatal setup failures (probe, journal, anchor connect/replay, API bind).
+pub fn run_trimming(cfg: RtConfig, trim_heap: fn()) -> io::Result<()> {
     let t0 = Instant::now();
     let pid = rustix::process::getpid().as_raw_nonzero().get();
     rustkube_anchor::log::nonblocking_stdout();
@@ -486,6 +506,7 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
     );
     let anchor = connect_anchor(&cfg.anchor)?;
     let mut rt = Rt::assemble(cfg, support, journal, anchor)?;
+    rt.trim_heap = trim_heap;
     if rt.cfg.isolation == Isolation::Full {
         let ctl = crate::cgroup::prepare_delegating(&rt.cfg.cgroup_parent)?;
         emit!(
@@ -699,6 +720,7 @@ impl Rt {
             pending_mount_fds: BTreeMap::new(),
             pending_device_fds: BTreeMap::new(),
             exe_trim: rustkube_anchor::trim::TrimSchedule::new(Instant::now()),
+            trim_heap: noop_trim_heap,
             cfg,
         };
         epoll::add(
@@ -1589,6 +1611,7 @@ impl Rt {
             self.tick();
             if self.exe_trim.due(Instant::now()) {
                 crate::sys::release_clean_exe_pages();
+                (self.trim_heap)();
             }
             if self.anchor_broken {
                 emit!(

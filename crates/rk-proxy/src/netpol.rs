@@ -566,11 +566,89 @@ pub struct NetpolController<B: NftBackend> {
     metrics: Option<&'static ProxyMetrics>,
 }
 
-fn sub<T: rk_client_api::ResourceObject>(
+/// Strips fields that [`rk_netpol::PodInfo::from_pod`] never reads from cached
+/// cluster-wide `v1/Pod` objects (`managedFields`, `annotations`,
+/// `ownerReferences`, `finalizers`, container envs/args/mounts/probes, volumes,
+/// statuses other than `phase`/`podIP`/`podIPs`). Keeps only `metadata`
+/// identity + `labels`, `spec.{nodeName, hostNetwork}` + minimal named-port
+/// stubs, and `status.{phase, podIP, podIPs}`.
+fn strip_netpol_pod(pod: &mut PodResource) {
+    let p = &mut pod.0;
+    p.metadata.managed_fields = Vec::new();
+    p.metadata.annotations = None;
+    p.metadata.owner_references = Vec::new();
+    p.metadata.finalizers = Vec::new();
+
+    let node_name = core::mem::take(&mut p.spec.node_name);
+    let host_network = p.spec.host_network;
+    let strip_ports = |mut c: rk_api_core::Container| -> Option<rk_api_core::Container> {
+        c.ports.retain(|port| !port.name.is_empty());
+        if c.ports.is_empty() {
+            return None;
+        }
+        Some(rk_api_core::Container {
+            ports: c.ports,
+            ..rk_api_core::Container::default()
+        })
+    };
+    let containers = p
+        .spec
+        .containers
+        .take()
+        .map(|cs| cs.into_iter().filter_map(strip_ports).collect::<Vec<_>>());
+    let init_containers = core::mem::take(&mut p.spec.init_containers)
+        .into_iter()
+        .filter_map(strip_ports)
+        .collect::<Vec<_>>();
+    p.spec = rk_api_core::PodSpec {
+        node_name,
+        host_network,
+        containers,
+        init_containers,
+        ..rk_api_core::PodSpec::default()
+    };
+
+    let phase = core::mem::take(&mut p.status.phase);
+    let pod_ip = core::mem::take(&mut p.status.pod_ip);
+    let pod_ips = core::mem::take(&mut p.status.pod_ips);
+    p.status = rk_api_core::PodStatus {
+        phase,
+        pod_ip,
+        pod_ips,
+        ..rk_api_core::PodStatus::default()
+    };
+}
+
+/// Strips fields that [`rk_netpol::NamespaceInfo::from_namespace`] never reads
+/// from cached `v1/Namespace` objects (retaining `metadata.{name, uid,
+/// resourceVersion, labels}`).
+fn strip_netpol_namespace(ns: &mut NamespaceResource) {
+    let n = &mut ns.0;
+    n.metadata.managed_fields = Vec::new();
+    n.metadata.annotations = None;
+    n.metadata.owner_references = Vec::new();
+    n.metadata.finalizers = Vec::new();
+    n.spec = Default::default();
+    n.status = Default::default();
+}
+
+/// Strips unused metadata (`managedFields`, `annotations`, `ownerReferences`,
+/// `finalizers`) from cached `networking.k8s.io/v1/NetworkPolicy` objects.
+fn strip_netpol_policy(np: &mut NetworkPolicyResource) {
+    let meta = &mut np.0.metadata;
+    meta.managed_fields = Vec::new();
+    meta.annotations = None;
+    meta.owner_references = Vec::new();
+    meta.finalizers = Vec::new();
+}
+
+fn sub_with_transform<T: rk_client_api::ResourceObject>(
     factory: &SharedInformerFactory<impl RkClient + Clone + 'static>,
     capacity: usize,
+    transform: fn(&mut T),
 ) -> Result<(Lister<T>, EventSubscription<T>), ProxyError> {
-    let inf = factory.informer_with::<T>(InformerConfig::default())?;
+    let inf_cfg = InformerConfig::default().with_strip_managed_fields(true);
+    let inf = factory.informer_with_transform::<T>(inf_cfg, Arc::new(transform))?;
     let cfg = SubscriptionConfig::new(capacity)
         .with_overflow_policy(OverflowPolicy::DropAndFlagResync)
         .with_initial_snapshot(false);
@@ -678,9 +756,9 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         } = self;
         let cap = config.subscription_capacity;
         let mut inf = Informers {
-            np: sub(factory, cap)?,
-            pod: sub(factory, cap)?,
-            ns: sub(factory, cap)?,
+            np: sub_with_transform(factory, cap, strip_netpol_policy)?,
+            pod: sub_with_transform(factory, cap, strip_netpol_pod)?,
+            ns: sub_with_transform(factory, cap, strip_netpol_namespace)?,
         };
         let mut gate = gate_tx.subscribe();
         let handle = factory.start()?;
@@ -902,5 +980,61 @@ mod tests {
             detect_enforcing_cni(["10-rustkube.conflist", "10-flannel.conflist"], &["tunl0"]),
             None
         );
+    }
+
+    #[test]
+    fn strip_netpol_preserves_pod_info_and_drops_heavy_fields() {
+        let mut p = rk_api_core::Pod::default();
+        p.metadata.name = "web-0".to_owned();
+        p.metadata.namespace = "prod".to_owned();
+        p.metadata.labels = Some([("app".to_owned(), "web".to_owned())].into());
+        p.metadata.annotations = Some([("huge".to_owned(), "x".repeat(4096))].into());
+        p.spec.node_name = "worker-1".to_owned();
+        p.spec.host_network = false;
+        let mut c1 = rk_api_core::Container {
+            name: "app".to_owned(),
+            image: "nginx:1.27".to_owned(),
+            args: vec!["--flag".to_owned(); 16],
+            ..rk_api_core::Container::default()
+        };
+        c1.ports.push(rk_api_core::ContainerPort {
+            name: "http".to_owned(),
+            container_port: 8080,
+            protocol: "TCP".to_owned(),
+            ..rk_api_core::ContainerPort::default()
+        });
+        c1.ports.push(rk_api_core::ContainerPort {
+            name: String::new(),
+            container_port: 9090,
+            protocol: "TCP".to_owned(),
+            ..rk_api_core::ContainerPort::default()
+        });
+        let c2 = rk_api_core::Container {
+            name: "sidecar-no-ports".to_owned(),
+            image: "busybox".to_owned(),
+            ..rk_api_core::Container::default()
+        };
+        p.spec.containers = Some(vec![c1, c2]);
+        p.status.phase = "Running".to_owned();
+        p.status.pod_ip = "10.244.1.9".to_owned();
+        p.status.pod_ips = vec![rk_api_core::PodIP {
+            ip: "10.244.1.9".to_owned(),
+        }];
+        p.status.message = "verbose status".to_owned();
+
+        let before = PodInfo::from_pod(&p);
+        let mut res = PodResource(p);
+        strip_netpol_pod(&mut res);
+        let after = PodInfo::from_pod(&res.0);
+
+        assert_eq!(before, after);
+        assert!(res.0.metadata.annotations.is_none());
+        assert!(res.0.status.message.is_empty());
+        let containers = res.0.spec.containers.as_ref().unwrap();
+        assert_eq!(containers.len(), 1);
+        assert!(containers[0].image.is_empty());
+        assert!(containers[0].args.is_empty());
+        assert_eq!(containers[0].ports.len(), 1);
+        assert_eq!(containers[0].ports[0].name, "http");
     }
 }

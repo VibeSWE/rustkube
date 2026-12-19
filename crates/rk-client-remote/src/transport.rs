@@ -80,6 +80,8 @@ struct RemoteClientInner {
     timeouts: TimeoutConfig,
     max_response_bytes: usize,
     max_watch_frame_bytes: usize,
+    http2_initial_stream_window_size: u32,
+    http2_initial_connection_window_size: u32,
     tokens: TokenProvider,
     pool: RwLock<ActivePool>,
     pool_refresh_lock: tokio::sync::Mutex<()>,
@@ -267,6 +269,8 @@ impl RemoteClient {
             config.timeouts,
             tls_server_name.clone(),
             allow_plaintext,
+            config.http2_initial_stream_window_size,
+            config.http2_initial_connection_window_size,
         );
 
         Ok(Self {
@@ -284,6 +288,8 @@ impl RemoteClient {
                 timeouts: config.timeouts,
                 max_response_bytes: config.max_response_bytes,
                 max_watch_frame_bytes: config.max_watch_frame_bytes,
+                http2_initial_stream_window_size: config.http2_initial_stream_window_size,
+                http2_initial_connection_window_size: config.http2_initial_connection_window_size,
                 tokens,
                 pool: RwLock::new(ActivePool {
                     client,
@@ -653,6 +659,8 @@ impl RemoteClient {
             self.inner.timeouts,
             self.inner.tls_server_name.clone(),
             self.inner.allow_plaintext,
+            self.inner.http2_initial_stream_window_size,
+            self.inner.http2_initial_connection_window_size,
         );
 
         let mut guard = self
@@ -964,6 +972,8 @@ fn build_hyper_client(
     timeouts: TimeoutConfig,
     tls_server_name: Option<ServerName<'static>>,
     allow_plaintext: bool,
+    http2_initial_stream_window_size: u32,
+    http2_initial_connection_window_size: u32,
 ) -> HyperClient {
     let connector = HttpsConnector::new(
         tls_cfg,
@@ -977,8 +987,8 @@ fn build_hyper_client(
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(timeouts.pool_idle_timeout)
         .pool_max_idle_per_host(2)
-        .http2_initial_stream_window_size(1024 * 1024)
-        .http2_initial_connection_window_size(4 * 1024 * 1024)
+        .http2_initial_stream_window_size(http2_initial_stream_window_size)
+        .http2_initial_connection_window_size(http2_initial_connection_window_size)
         .http2_keep_alive_timeout(timeouts.http2_keep_alive_timeout)
         .http2_keep_alive_while_idle(true);
     if let Some(interval) = timeouts.http2_keep_alive_interval {

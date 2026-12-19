@@ -1010,17 +1010,77 @@ pub async fn run_endpointslice_controller<C>(
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let factory = rk_informer::SharedInformerFactory::with_default_config(
-        client.clone(),
-        rk_informer::InformerConfig::new()
-            .with_request_context(request.clone())
-            .with_strip_managed_fields(true),
-    );
+    let base_cfg = rk_informer::InformerConfig::new()
+        .with_request_context(request.clone())
+        .with_strip_managed_fields(true);
+    let factory =
+        rk_informer::SharedInformerFactory::with_default_config(client.clone(), base_cfg.clone());
     let built = (|| -> Result<_, ControllerError> {
+        let strip_pod = Arc::new(|pod: &mut PodObj| {
+            let p = &mut pod.0;
+            p.metadata.managed_fields = Vec::new();
+            p.metadata.annotations = None;
+            p.metadata.owner_references = Vec::new();
+            p.metadata.finalizers = Vec::new();
+
+            let node_name = core::mem::take(&mut p.spec.node_name);
+            let hostname = core::mem::take(&mut p.spec.hostname);
+            let subdomain = core::mem::take(&mut p.spec.subdomain);
+            let restart_policy = core::mem::take(&mut p.spec.restart_policy);
+            let containers = p.spec.containers.take().map(|cs| {
+                cs.into_iter()
+                    .filter(|c| !c.ports.is_empty())
+                    .map(|c| rk_api_core::Container {
+                        ports: c.ports,
+                        ..rk_api_core::Container::default()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let init_containers = core::mem::take(&mut p.spec.init_containers)
+                .into_iter()
+                .filter(|c| c.restart_policy.as_deref() == Some("Always") && !c.ports.is_empty())
+                .map(|c| rk_api_core::Container {
+                    ports: c.ports,
+                    restart_policy: c.restart_policy,
+                    ..rk_api_core::Container::default()
+                })
+                .collect::<Vec<_>>();
+            p.spec = rk_api_core::PodSpec {
+                node_name,
+                hostname,
+                subdomain,
+                restart_policy,
+                containers,
+                init_containers,
+                ..rk_api_core::PodSpec::default()
+            };
+
+            let phase = core::mem::take(&mut p.status.phase);
+            let pod_ip = core::mem::take(&mut p.status.pod_ip);
+            let pod_ips = core::mem::take(&mut p.status.pod_ips);
+            let mut conditions = core::mem::take(&mut p.status.conditions);
+            conditions.retain(|c| c.type_ == "Ready");
+            p.status = rk_api_core::PodStatus {
+                phase,
+                pod_ip,
+                pod_ips,
+                conditions,
+                ..rk_api_core::PodStatus::default()
+            };
+        });
+        let strip_node = Arc::new(|node: &mut NodeObj| {
+            let n = &mut node.0;
+            n.metadata.managed_fields = Vec::new();
+            n.metadata.annotations = None;
+            n.metadata.owner_references = Vec::new();
+            n.metadata.finalizers = Vec::new();
+            n.spec = Default::default();
+            n.status = Default::default();
+        });
         let (svcs, pods, nodes, slices) = (
             factory.informer::<SvcObj>()?,
-            factory.informer::<PodObj>()?,
-            factory.informer::<NodeObj>()?,
+            factory.informer_with_transform::<PodObj>(base_cfg.clone(), strip_pod)?,
+            factory.informer_with_transform::<NodeObj>(base_cfg, strip_node)?,
             factory.informer::<SliceObj>()?,
         );
         let ctx = ControllerContext::new(

@@ -157,7 +157,7 @@ where
         None,
         crate::https::ScrapeConfig {
             storage_controller: metrics_snapshot,
-            storage_dir: None,
+            ..crate::https::ScrapeConfig::default()
         },
         anonymous_conditions,
     )
