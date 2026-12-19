@@ -23,6 +23,7 @@ const BPF_MAXINSNS: usize = 4096;
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_JMP_JGE_K: u16 = 0x35;
+const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
@@ -32,11 +33,499 @@ const SECCOMP_RET_ERRNO_BASE: u32 = 0x0005_0000;
 const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ERRNO_EPERM: u32 = SECCOMP_RET_ERRNO_BASE | 1;
+const SECCOMP_RET_ERRNO_ENOSYS: u32 = SECCOMP_RET_ERRNO_BASE | 38;
+
+#[allow(clippy::cast_sign_loss)]
+const _: () = assert!(SECCOMP_RET_ERRNO_EPERM == (SECCOMP_RET_ERRNO_BASE | (libc::EPERM as u32)));
+#[allow(clippy::cast_sign_loss)]
+const _: () = assert!(SECCOMP_RET_ERRNO_ENOSYS == (SECCOMP_RET_ERRNO_BASE | (libc::ENOSYS as u32)));
+
+/// Byte offset of `seccomp_data.nr` (`include/uapi/linux/seccomp.h`).
+const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+/// Byte offset of `seccomp_data.arch`.
+const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+/// Byte offset of the low 32-bit word of `seccomp_data.args[0]` on
+/// little-endian architectures (`x86_64` and `aarch64`, where `clone(2)` takes
+/// `flags` in `args[0]`).
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_endian = "little"
+))]
+const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
+
+/// CNCF / containerd / Docker / CRI-O namespace creation mask for `clone(2)`
+/// (`containerd/containerd` `contrib/seccomp/seccomp_default.go`, `moby/moby#42681`):
+/// `CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`.
+pub const CLONE_NS_FLAG_MASK: u32 = 0x7E02_0000;
+
+const _: () = assert!(
+    CLONE_NS_FLAG_MASK
+        == (0x0002_0000 // CLONE_NEWNS
+            | 0x0200_0000 // CLONE_NEWCGROUP
+            | 0x0400_0000 // CLONE_NEWUTS
+            | 0x0800_0000 // CLONE_NEWIPC
+            | 0x1000_0000 // CLONE_NEWUSER
+            | 0x2000_0000 // CLONE_NEWPID
+            | 0x4000_0000) // CLONE_NEWNET
+);
 
 #[cfg(target_arch = "x86_64")]
 const CURRENT_AUDIT_ARCH: u32 = 0xC000_003E;
 #[cfg(target_arch = "aarch64")]
 const CURRENT_AUDIT_ARCH: u32 = 0xC000_00B7;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) const SYS_CLONE_NR: u32 = 56;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const SYS_CLONE_NR: u32 = 220;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) const SYS_CLONE3_NR: u32 = 435;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+const _: () = assert!(SYS_CLONE_NR == libc::SYS_clone as u32);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+const _: () = assert!(SYS_CLONE3_NR == libc::SYS_clone3 as u32);
+
+/// `__X32_SYSCALL_BIT` (`arch/x86/include/uapi/asm/unistd.h`): x32-ABI
+/// syscalls arrive with `AUDIT_ARCH_X86_64` and `nr | 0x4000_0000`, so a filter
+/// that only compares native numbers would let `__X32_SYSCALL_BIT | SYS_mount`
+/// bypass every denial. `RuntimeDefault` rejects the whole x32 range up front.
+#[cfg(target_arch = "x86_64")]
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// Dangerous host/kernel syscalls denied (`EPERM`) by the built-in Kubernetes
+/// `RuntimeDefault` seccomp profile (verified against Linux `unistd_64.h` /
+/// `asm-generic/unistd.h`). `clone` and `clone3` are handled separately
+/// according to containerd's `RuntimeDefault` specification (`CAP_SYS_ADMIN`
+/// gating, `clone` `0x7E02_0000` flag mask, `clone3 -> ENOSYS`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 62] = [
+    103, // syslog
+    134, // uselib
+    135, // personality
+    139, // sysfs
+    153, // vhangup
+    154, // modify_ldt
+    155, // pivot_root
+    156, // _sysctl
+    159, // adjtimex
+    163, // acct
+    164, // settimeofday
+    165, // mount
+    166, // umount2
+    167, // swapon
+    168, // swapoff
+    169, // reboot
+    170, // sethostname
+    171, // setdomainname
+    172, // iopl
+    173, // ioperm
+    174, // create_module
+    175, // init_module
+    176, // delete_module
+    177, // get_kernel_syms
+    178, // query_module
+    179, // quotactl
+    180, // nfsservctl
+    212, // lookup_dcookie
+    227, // clock_settime
+    237, // mbind
+    238, // set_mempolicy
+    246, // kexec_load
+    248, // add_key
+    249, // request_key
+    250, // keyctl
+    256, // migrate_pages
+    272, // unshare
+    279, // move_pages
+    298, // perf_event_open
+    304, // open_by_handle_at
+    305, // clock_adjtime
+    308, // setns
+    310, // process_vm_readv
+    311, // process_vm_writev
+    312, // kcmp
+    313, // finit_module
+    320, // kexec_file_load
+    321, // bpf
+    323, // userfaultfd
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+    443, // quotactl_fd
+    450, // set_mempolicy_home_node
+    467, // open_tree_attr
+];
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 52] = [
+    18,  // lookup_dcookie
+    39,  // umount2
+    40,  // mount
+    41,  // pivot_root
+    58,  // vhangup
+    60,  // quotactl
+    89,  // acct
+    92,  // personality
+    97,  // unshare
+    104, // kexec_load
+    105, // init_module
+    106, // delete_module
+    112, // clock_settime
+    116, // syslog
+    142, // reboot
+    161, // sethostname
+    162, // setdomainname
+    170, // settimeofday
+    171, // adjtimex
+    217, // add_key
+    218, // request_key
+    219, // keyctl
+    224, // swapon
+    225, // swapoff
+    235, // mbind
+    237, // set_mempolicy
+    238, // migrate_pages
+    239, // move_pages
+    241, // perf_event_open
+    265, // open_by_handle_at
+    266, // clock_adjtime
+    268, // setns
+    270, // process_vm_readv
+    271, // process_vm_writev
+    272, // kcmp
+    273, // finit_module
+    280, // bpf
+    282, // userfaultfd
+    294, // kexec_file_load
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    431, // fsconfig
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
+    443, // quotactl_fd
+    450, // set_mempolicy_home_node
+    467, // open_tree_attr
+];
+
+#[cfg(target_arch = "x86_64")]
+const X32_GUARD_LEN: usize = 1;
+#[cfg(target_arch = "aarch64")]
+const X32_GUARD_LEN: usize = 0;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const SECCOMP_HDR_LEN: usize = 4 + X32_GUARD_LEN;
+
+/// Total instruction count of the hardened (`!CAP_SYS_ADMIN`) `RuntimeDefault`
+/// classic-BPF program (`clone3 -> ENOSYS`, `clone` masked by `0x7E02_0000`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub const RUNTIME_DEFAULT_SECCOMP_PROG_LEN: usize =
+    SECCOMP_HDR_LEN + RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 7;
+
+/// Total instruction count of the `CAP_SYS_ADMIN` `RuntimeDefault` classic-BPF
+/// program (`clone` and `clone3` allowed unrestricted).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub const RUNTIME_DEFAULT_SECCOMP_CAP_SYS_ADMIN_PROG_LEN: usize =
+    SECCOMP_HDR_LEN + RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 2;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = {
+    assert!(RUNTIME_DEFAULT_DENIED_SYSCALLS.len() + 5 <= u8::MAX as usize);
+    assert!(SYS_CLONE_NR != SYS_CLONE3_NR);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(SYS_CLONE_NR < X32_SYSCALL_BIT);
+        assert!(SYS_CLONE3_NR < X32_SYSCALL_BIT);
+    }
+    let mut i = 0;
+    while i < RUNTIME_DEFAULT_DENIED_SYSCALLS.len() {
+        // BCE: `const` compile-time table invariant; `i < len`, so OOB is a compile error.
+        #[allow(clippy::indexing_slicing)]
+        let nr = RUNTIME_DEFAULT_DENIED_SYSCALLS[i];
+        assert!(nr != SYS_CLONE_NR);
+        assert!(nr != SYS_CLONE3_NR);
+        #[cfg(target_arch = "x86_64")]
+        assert!(nr < X32_SYSCALL_BIT);
+        if i > 0 {
+            // BCE: `const` compile-time table invariant; `0 < i < len`, so `i - 1 < len`.
+            #[allow(clippy::indexing_slicing)]
+            let prev = RUNTIME_DEFAULT_DENIED_SYSCALLS[i - 1];
+            assert!(prev < nr);
+        }
+        i += 1;
+    }
+};
+
+/// Builds the static classic-BPF program for Kubernetes `RuntimeDefault` when
+/// `CAP_SYS_ADMIN` is **not** in the container's bounding capability set.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[must_use]
+pub const fn build_runtime_default_seccomp_bpf() -> [SockFilter; RUNTIME_DEFAULT_SECCOMP_PROG_LEN] {
+    const N: usize = RUNTIME_DEFAULT_DENIED_SYSCALLS.len();
+    const H: usize = SECCOMP_HDR_LEN;
+    let mut prog = [SockFilter {
+        code: 0,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    }; RUNTIME_DEFAULT_SECCOMP_PROG_LEN];
+    prog[0] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_ARCH_OFFSET,
+    };
+    prog[1] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 1,
+        jf: 0,
+        k: CURRENT_AUDIT_ARCH,
+    };
+    prog[2] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    };
+    prog[3] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_NR_OFFSET,
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let jt = (N + 5) as u8;
+        prog[4] = SockFilter {
+            code: BPF_JMP_JGE_K,
+            jt,
+            jf: 0,
+            k: X32_SYSCALL_BIT,
+        };
+    }
+    let mut i = 0;
+    while i < N {
+        #[allow(clippy::cast_possible_truncation)]
+        let jt = (N + 4 - i) as u8;
+        // BCE: `const` seccomp builder; `i < N` and `prog.len() == H + N + 7`, so OOB is a compile error.
+        #[allow(clippy::indexing_slicing)]
+        {
+            prog[H + i] = SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt,
+                jf: 0,
+                k: RUNTIME_DEFAULT_DENIED_SYSCALLS[i],
+            };
+        }
+        i += 1;
+    }
+    prog[H + N] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 5,
+        jf: 0,
+        k: SYS_CLONE3_NR,
+    };
+    prog[H + N + 1] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: 2,
+        k: SYS_CLONE_NR,
+    };
+    prog[H + N + 2] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_ARG0_LO_OFFSET,
+    };
+    prog[H + N + 3] = SockFilter {
+        code: BPF_JMP_JSET_K,
+        jt: 1,
+        jf: 0,
+        k: CLONE_NS_FLAG_MASK,
+    };
+    prog[H + N + 4] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    };
+    prog[H + N + 5] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    };
+    prog[H + N + 6] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_ENOSYS,
+    };
+    prog
+}
+
+/// Builds the static classic-BPF program for Kubernetes `RuntimeDefault` when
+/// `CAP_SYS_ADMIN` **is** in the container's bounding capability set: `clone` and
+/// `clone3` are allowed unrestricted while the native denylist, foreign-arch
+/// guard, and `x86_64` x32 guard remain enforced.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[must_use]
+pub const fn build_runtime_default_seccomp_bpf_cap_sys_admin()
+-> [SockFilter; RUNTIME_DEFAULT_SECCOMP_CAP_SYS_ADMIN_PROG_LEN] {
+    const N: usize = RUNTIME_DEFAULT_DENIED_SYSCALLS.len();
+    const H: usize = SECCOMP_HDR_LEN;
+    let mut prog = [SockFilter {
+        code: 0,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    }; RUNTIME_DEFAULT_SECCOMP_CAP_SYS_ADMIN_PROG_LEN];
+    prog[0] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_ARCH_OFFSET,
+    };
+    prog[1] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 1,
+        jf: 0,
+        k: CURRENT_AUDIT_ARCH,
+    };
+    prog[2] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    };
+    prog[3] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_DATA_NR_OFFSET,
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let jt = (N + 1) as u8;
+        prog[4] = SockFilter {
+            code: BPF_JMP_JGE_K,
+            jt,
+            jf: 0,
+            k: X32_SYSCALL_BIT,
+        };
+    }
+    let mut i = 0;
+    while i < N {
+        #[allow(clippy::cast_possible_truncation)]
+        let jt = (N - i) as u8;
+        // BCE: `const` seccomp builder; `i < N` and `prog.len() == H + N + 2`, so OOB is a compile error.
+        #[allow(clippy::indexing_slicing)]
+        {
+            prog[H + i] = SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt,
+                jf: 0,
+                k: RUNTIME_DEFAULT_DENIED_SYSCALLS[i],
+            };
+        }
+        i += 1;
+    }
+    prog[H + N] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    };
+    prog[H + N + 1] = SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ERRNO_EPERM,
+    };
+    prog
+}
+
+/// Evaluates a classic-BPF seccomp filter against `(arch, nr)` with zeroed
+/// syscall arguments (for testing).
+#[cfg(test)]
+pub(crate) fn eval_seccomp_bpf(prog: &[SockFilter], arch: u32, nr: u32) -> u32 {
+    eval_seccomp_bpf_with_args(prog, arch, nr, [0; 6])
+}
+
+/// Evaluates a classic-BPF seccomp filter against `(arch, nr, args)` using the
+/// exact Linux `struct seccomp_data` byte layout (for testing).
+#[cfg(test)]
+pub(crate) fn eval_seccomp_bpf_with_args(
+    prog: &[SockFilter],
+    arch: u32,
+    nr: u32,
+    args: [u64; 6],
+) -> u32 {
+    let mut a = 0u32;
+    let mut pc = 0usize;
+    while pc < prog.len() {
+        let ins = prog[pc];
+        match ins.code {
+            BPF_LD_W_ABS => {
+                a = match ins.k {
+                    0 => nr,
+                    4 => arch,
+                    8 | 12 => 0,
+                    k if (16..64).contains(&k) && k % 4 == 0 => {
+                        let idx = ((k - 16) / 8) as usize;
+                        let is_hi = ((k - 16) % 8) == 4;
+                        let word = args[idx];
+                        #[cfg(target_endian = "little")]
+                        #[allow(clippy::cast_possible_truncation)]
+                        let v = if is_hi {
+                            (word >> 32) as u32
+                        } else {
+                            word as u32
+                        };
+                        #[cfg(target_endian = "big")]
+                        #[allow(clippy::cast_possible_truncation)]
+                        let v = if is_hi {
+                            word as u32
+                        } else {
+                            (word >> 32) as u32
+                        };
+                        v
+                    }
+                    k => panic!("unexpected seccomp_data offset {k}"),
+                };
+                pc += 1;
+            }
+            BPF_JMP_JEQ_K => {
+                pc += 1 + usize::from(if a == ins.k { ins.jt } else { ins.jf });
+            }
+            BPF_JMP_JGE_K => {
+                pc += 1 + usize::from(if a >= ins.k { ins.jt } else { ins.jf });
+            }
+            BPF_JMP_JSET_K => {
+                pc += 1 + usize::from(if (a & ins.k) != 0 { ins.jt } else { ins.jf });
+            }
+            BPF_RET_K => return ins.k,
+            op => panic!("unexpected BPF opcode {op:#x} at pc {pc}"),
+        }
+    }
+    panic!("seccomp BPF program ran off the end without RET");
+}
 
 /// Effective seccomp profile root (`RUSTKUBE_SECCOMP_ROOT` or
 /// [`DEFAULT_SECCOMP_ROOT`]).
@@ -825,5 +1314,324 @@ mod tests {
         assert!(ok_res.is_ok(), "valid profile failed: {ok_res:?}");
         let err = esc_res.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "got: {err}");
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn assert_seccomp_header_and_denylist(prog: &[SockFilter], eperm_idx: usize) {
+        let h = SECCOMP_HDR_LEN;
+        assert_eq!(
+            (prog[0].k, prog[1].jt, prog[2].k, prog[3].k),
+            (
+                SECCOMP_DATA_ARCH_OFFSET,
+                1,
+                SECCOMP_RET_ERRNO_EPERM,
+                SECCOMP_DATA_NR_OFFSET
+            )
+        );
+        for (i, &nr) in RUNTIME_DEFAULT_DENIED_SYSCALLS.iter().enumerate() {
+            let idx = h + i;
+            assert_eq!(
+                (
+                    prog[idx].k,
+                    idx + 1 + usize::from(prog[idx].jt),
+                    prog[idx].jf
+                ),
+                (nr, eperm_idx, 0)
+            );
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_default_seccomp_bpf_jump_targets_are_exact() {
+        let prog = build_runtime_default_seccomp_bpf();
+        let (h, n) = (SECCOMP_HDR_LEN, RUNTIME_DEFAULT_DENIED_SYSCALLS.len());
+        assert_eq!(prog.len(), h + n + 7);
+        assert_seccomp_header_and_denylist(&prog, h + n + 5);
+        assert_eq!(
+            (
+                prog[h + n].code,
+                prog[h + n].k,
+                h + n + 1 + usize::from(prog[h + n].jt),
+                prog[h + n].jf
+            ),
+            (BPF_JMP_JEQ_K, SYS_CLONE3_NR, h + n + 6, 0)
+        );
+        assert_eq!(
+            (
+                prog[h + n + 1].code,
+                prog[h + n + 1].k,
+                prog[h + n + 1].jt,
+                h + n + 2 + usize::from(prog[h + n + 1].jf)
+            ),
+            (BPF_JMP_JEQ_K, SYS_CLONE_NR, 0, h + n + 4)
+        );
+        assert_eq!(
+            (prog[h + n + 2].code, prog[h + n + 2].k),
+            (BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO_OFFSET)
+        );
+        assert_eq!(
+            (
+                prog[h + n + 3].code,
+                prog[h + n + 3].k,
+                h + n + 4 + usize::from(prog[h + n + 3].jt),
+                prog[h + n + 3].jf
+            ),
+            (BPF_JMP_JSET_K, CLONE_NS_FLAG_MASK, h + n + 5, 0)
+        );
+        assert_eq!(
+            (prog[h + n + 4].k, prog[h + n + 5].k, prog[h + n + 6].k),
+            (
+                SECCOMP_RET_ALLOW,
+                SECCOMP_RET_ERRNO_EPERM,
+                SECCOMP_RET_ERRNO_ENOSYS
+            )
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_default_seccomp_cap_sys_admin_jump_targets_are_exact() {
+        let priv_prog = build_runtime_default_seccomp_bpf_cap_sys_admin();
+        let (h, n) = (SECCOMP_HDR_LEN, RUNTIME_DEFAULT_DENIED_SYSCALLS.len());
+        assert_eq!(priv_prog.len(), h + n + 2);
+        assert_seccomp_header_and_denylist(&priv_prog, h + n + 1);
+        assert_eq!(
+            (priv_prog[h + n].k, priv_prog[h + n + 1].k),
+            (SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO_EPERM)
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_default_seccomp_bpf_semantics_deny_list_and_foreign_arch() {
+        let hardened = build_runtime_default_seccomp_bpf();
+        let with_cap_sys_admin = build_runtime_default_seccomp_bpf_cap_sys_admin();
+        for prog in [&hardened[..], &with_cap_sys_admin[..]] {
+            for &nr in &RUNTIME_DEFAULT_DENIED_SYSCALLS {
+                assert_eq!(
+                    eval_seccomp_bpf(prog, CURRENT_AUDIT_ARCH, nr),
+                    SECCOMP_RET_ERRNO_EPERM,
+                    "native denied syscall {nr} must be EPERM"
+                );
+            }
+            for nr in [0u32, 1, 39, 59, 63, 172, 221] {
+                if RUNTIME_DEFAULT_DENIED_SYSCALLS.contains(&nr) {
+                    continue;
+                }
+                assert_eq!(
+                    eval_seccomp_bpf(prog, CURRENT_AUDIT_ARCH, nr),
+                    SECCOMP_RET_ALLOW
+                );
+            }
+            for arch in [
+                0x4000_0003u32,
+                0x4000_0028,
+                0xC000_003E ^ 0xC000_00B7 ^ CURRENT_AUDIT_ARCH,
+                0,
+            ] {
+                if arch == CURRENT_AUDIT_ARCH {
+                    continue;
+                }
+                for nr in [0u32, 1, 165, 40, SYS_CLONE_NR, SYS_CLONE3_NR] {
+                    assert_eq!(eval_seccomp_bpf(prog, arch, nr), SECCOMP_RET_ERRNO_EPERM);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_default_seccomp_bpf_clone_and_clone3_conformance() {
+        const NS_FLAGS: [u64; 7] = [
+            0x0002_0000, // CLONE_NEWNS
+            0x0200_0000, // CLONE_NEWCGROUP
+            0x0400_0000, // CLONE_NEWUTS
+            0x0800_0000, // CLONE_NEWIPC
+            0x1000_0000, // CLONE_NEWUSER
+            0x2000_0000, // CLONE_NEWPID
+            0x4000_0000, // CLONE_NEWNET
+        ];
+        const THREAD_FLAGS: u64 = 0x003D_0F00;
+        const FORK_FLAGS: u64 = 17;
+        const SIGN_EXTENDED_CLONE_IO: u64 = 0xFFFF_FFFF_8000_0000;
+        let all_non_ns_bits: u64 = !u64::from(CLONE_NS_FLAG_MASK);
+
+        let hardened = build_runtime_default_seccomp_bpf();
+        let with_cap_sys_admin = build_runtime_default_seccomp_bpf_cap_sys_admin();
+
+        for flag in NS_FLAGS {
+            for extra in [
+                0u64,
+                FORK_FLAGS,
+                THREAD_FLAGS,
+                1u64 << 32,
+                0xFFFF_FFFF_0000_0000,
+                all_non_ns_bits,
+            ] {
+                let combined = flag | extra;
+                assert_ne!(combined & u64::from(CLONE_NS_FLAG_MASK), 0);
+                assert_eq!(
+                    eval_seccomp_bpf_with_args(
+                        &hardened,
+                        CURRENT_AUDIT_ARCH,
+                        SYS_CLONE_NR,
+                        [combined, 0, 0, 0, 0, 0],
+                    ),
+                    SECCOMP_RET_ERRNO_EPERM,
+                    "hardened RuntimeDefault must deny clone({combined:#x}) with EPERM"
+                );
+            }
+        }
+        for allowed_flags in [
+            0u64,
+            FORK_FLAGS,
+            THREAD_FLAGS,
+            0x8000_0000,
+            SIGN_EXTENDED_CLONE_IO,
+            1u64 << 32,
+            0xDEAD_BEEF_0000_0011,
+            all_non_ns_bits,
+        ] {
+            assert_eq!(allowed_flags & u64::from(CLONE_NS_FLAG_MASK), 0);
+            assert_eq!(
+                eval_seccomp_bpf_with_args(
+                    &hardened,
+                    CURRENT_AUDIT_ARCH,
+                    SYS_CLONE_NR,
+                    [allowed_flags, 0, 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW,
+                "hardened RuntimeDefault must allow clone({allowed_flags:#x})"
+            );
+        }
+        for arg0 in [0u64, 0x1000, u64::MAX] {
+            let ret = eval_seccomp_bpf_with_args(
+                &hardened,
+                CURRENT_AUDIT_ARCH,
+                SYS_CLONE3_NR,
+                [arg0, 88, 0, 0, 0, 0],
+            );
+            assert_eq!(ret, SECCOMP_RET_ERRNO_ENOSYS);
+            assert_ne!(ret, SECCOMP_RET_ALLOW);
+            assert_ne!(ret, SECCOMP_RET_ERRNO_EPERM);
+        }
+        for flags in [
+            0u64,
+            FORK_FLAGS,
+            THREAD_FLAGS,
+            u64::from(CLONE_NS_FLAG_MASK),
+            0x1000_0000 | 0x0002_0000 | FORK_FLAGS,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                eval_seccomp_bpf_with_args(
+                    &with_cap_sys_admin,
+                    CURRENT_AUDIT_ARCH,
+                    SYS_CLONE_NR,
+                    [flags, 0, 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW
+            );
+        }
+        assert_eq!(
+            eval_seccomp_bpf_with_args(
+                &with_cap_sys_admin,
+                CURRENT_AUDIT_ARCH,
+                SYS_CLONE3_NR,
+                [0, 88, 0, 0, 0, 0],
+            ),
+            SECCOMP_RET_ALLOW
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn runtime_default_seccomp_bpf_rejects_x32_abi_syscalls() {
+        const SYS_MOUNT: u32 = 165;
+        let hardened = build_runtime_default_seccomp_bpf();
+        let with_cap_sys_admin = build_runtime_default_seccomp_bpf_cap_sys_admin();
+        assert_eq!(
+            (
+                hardened[4].code,
+                hardened[4].k,
+                5 + usize::from(hardened[4].jt)
+            ),
+            (BPF_JMP_JGE_K, X32_SYSCALL_BIT, hardened.len() - 2)
+        );
+        assert_eq!(
+            (
+                with_cap_sys_admin[4].code,
+                with_cap_sys_admin[4].k,
+                5 + usize::from(with_cap_sys_admin[4].jt)
+            ),
+            (BPF_JMP_JGE_K, X32_SYSCALL_BIT, with_cap_sys_admin.len() - 1)
+        );
+        for prog in [&hardened[..], &with_cap_sys_admin[..]] {
+            assert_eq!(
+                eval_seccomp_bpf(prog, CURRENT_AUDIT_ARCH, X32_SYSCALL_BIT | SYS_MOUNT),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            for nr in [
+                0u32,
+                1,
+                56,
+                59,
+                165,
+                250,
+                321,
+                435,
+                512,
+                520,
+                545,
+                0x3FFF_FFFF,
+            ] {
+                assert_eq!(
+                    eval_seccomp_bpf(prog, CURRENT_AUDIT_ARCH, X32_SYSCALL_BIT | nr),
+                    SECCOMP_RET_ERRNO_EPERM,
+                    "x32 nr {nr:#x} must be denied"
+                );
+            }
+            assert_eq!(
+                eval_seccomp_bpf(prog, CURRENT_AUDIT_ARCH, u32::MAX),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_seccomp_bpf(prog, CURRENT_AUDIT_ARCH, 0),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_seccomp_bpf(prog, CURRENT_AUDIT_ARCH, 1),
+                SECCOMP_RET_ALLOW
+            );
+        }
+    }
+
+    #[test]
+    fn identity_plan_runtime_default_cap_sys_admin_detection() {
+        use crate::launch::{IdentityPlan, Isolation, LaunchSpec, PRIVILEGED_CAPS};
+        const CAP_SYS_ADMIN_BIT: u64 = 1u64 << 21;
+        let plan_for = |caps: Option<u64>| {
+            let mut spec = LaunchSpec {
+                isolation: Some(Isolation::None),
+                seccomp_runtime_default: true,
+                caps,
+                ..LaunchSpec::default()
+            };
+            spec.groups = rustix::process::getgroups()
+                .unwrap()
+                .into_iter()
+                .map(rustix::process::Gid::as_raw)
+                .collect();
+            IdentityPlan::new(&spec).unwrap()
+        };
+        assert!(!plan_for(None).runtime_default_has_cap_sys_admin());
+        assert!(!plan_for(Some(0)).runtime_default_has_cap_sys_admin());
+        assert!(
+            !plan_for(Some(PRIVILEGED_CAPS & !CAP_SYS_ADMIN_BIT))
+                .runtime_default_has_cap_sys_admin()
+        );
+        assert!(plan_for(Some(CAP_SYS_ADMIN_BIT)).runtime_default_has_cap_sys_admin());
+        assert!(plan_for(Some(PRIVILEGED_CAPS)).runtime_default_has_cap_sys_admin());
     }
 }

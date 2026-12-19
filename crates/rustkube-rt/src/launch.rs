@@ -7022,6 +7022,20 @@ impl IdentityPlan {
         })
     }
 
+    /// `true` when `CAP_SYS_ADMIN` (bit 21) is kept in the bounding set.
+    #[must_use]
+    pub fn runtime_default_has_cap_sys_admin(&self) -> bool {
+        let cap = CapabilitySet::SYS_ADMIN;
+        self.keep.is_some_and(|k| k.contains(cap))
+    }
+
+    fn install_seccomp(&self) -> Result<(), ChildErr> {
+        let cap = self.runtime_default_has_cap_sys_admin();
+        let (bpf, def) = (&self.seccomp_localhost_bpf, self.seccomp_runtime_default);
+        let res = sys::install_configured_seccomp(bpf, def, cap);
+        ck(ChildStage::Seccomp, res)
+    }
+
     /// Applies bounding set, groups/gid/uid, capability sets (+ ambient for non-root)
     /// and `no_new_privs`, issuing raw syscalls only (zero heap allocation: safe in a
     /// forked child). With `nondumpable`, `PR_SET_DUMPABLE = 0` is re-asserted and
@@ -7042,14 +7056,7 @@ impl IdentityPlan {
             }
         }
         if !self.no_new_privs {
-            if !self.seccomp_localhost_bpf.is_empty() {
-                ck(
-                    ChildStage::Seccomp,
-                    sys::install_seccomp_bpf(&self.seccomp_localhost_bpf),
-                )?;
-            } else if self.seccomp_runtime_default {
-                ck(ChildStage::Seccomp, sys::install_runtime_default_seccomp())?;
-            }
+            self.install_seccomp()?;
         }
         if self.privileged {
             if self.switching {
@@ -7104,14 +7111,7 @@ impl IdentityPlan {
                 ChildStage::NoNewPrivs,
                 rustix::thread::set_no_new_privs(true),
             )?;
-            if !self.seccomp_localhost_bpf.is_empty() {
-                ck(
-                    ChildStage::Seccomp,
-                    sys::install_seccomp_bpf(&self.seccomp_localhost_bpf),
-                )?;
-            } else if self.seccomp_runtime_default {
-                ck(ChildStage::Seccomp, sys::install_runtime_default_seccomp())?;
-            }
+            self.install_seccomp()?;
         }
         if nondumpable {
             reassert_nondumpable(ChildStage::BeforeExec)?;
