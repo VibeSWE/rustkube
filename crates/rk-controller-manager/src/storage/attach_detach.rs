@@ -142,6 +142,14 @@ pub const ATTACH_ELSEWHERE_RETRY: Duration = Duration::from_secs(1);
 /// being processed can no longer commit once it elapsed.
 pub const DEFAULT_AMBIGUOUS_CREATE_FENCE: Duration = Duration::from_secs(65);
 
+/// How long an existing `VolumeAttachment` on a healthy `Ready` node is held
+/// after `CSIDriver.spec.attachRequired` flips `true -> false` while a live
+/// non-terminal, non-deleting consumer pod is still `Pending` (not yet
+/// `Running`), matching upstream `DesiredStateOfWorldPopulatorLoopSleepPeriod`.
+/// Lets an in-flight `ControllerPublishVolume` + `NodeStageVolume` finish
+/// before cleanup, while still bounding cleanup if the pod never starts.
+pub const DEFAULT_NON_ATTACHABLE_DETACH_GRACE: Duration = Duration::from_secs(60);
+
 const _: () = assert!(DEFAULT_AMBIGUOUS_CREATE_FENCE.as_secs() > 60);
 
 /// Pre-indexed attachments & node volume reports on nodes other than the one
@@ -187,6 +195,17 @@ impl VolumeId {
         let (driver, handle) = rest.split_once('^')?;
         Some(Self::new(driver, handle))
     }
+}
+
+/// Desired attachment state for one node.
+#[derive(Default)]
+struct DesiredNode {
+    /// Attachments required by live pods (`attachRequired != false`).
+    attach: BTreeMap<String, Desired>,
+    /// Existing attachment names whose CSI driver now has
+    /// `attachRequired == false` while at least one live non-terminal,
+    /// non-deleting consumer pod on the node has not reached `Running` yet.
+    pending_non_attachable: BTreeSet<String>,
 }
 
 /// One desired attachment.
@@ -454,6 +473,10 @@ pub struct AttachDetachController<C, S> {
     /// Attachment name → when its detach was first wanted while the
     /// volume was still in use.
     detach_wanted: Mutex<BTreeMap<String, RuntimeInstant>>,
+    /// Attachment name → `(node, since)` when detach was first held off after
+    /// `CSIDriver.spec.attachRequired` became `false` while a live consumer
+    /// pod on `node` was still `Pending`.
+    pending_non_attachable_since: Mutex<BTreeMap<String, (String, RuntimeInstant)>>,
     /// Attachment name → `(node, identity)`, recorded when this process
     /// creates it or verifies its identity against the name hash, so an
     /// attachment whose PV disappears keeps a known identity.
@@ -473,6 +496,8 @@ pub struct AttachDetachController<C, S> {
     max_wait: Duration,
     /// See [`DEFAULT_AMBIGUOUS_CREATE_FENCE`].
     create_fence: Duration,
+    /// See [`DEFAULT_NON_ATTACHABLE_DETACH_GRACE`].
+    non_attachable_grace: Duration,
 }
 
 impl<C, S> core::fmt::Debug for AttachDetachController<C, S> {
@@ -480,6 +505,7 @@ impl<C, S> core::fmt::Debug for AttachDetachController<C, S> {
         f.debug_struct("AttachDetachController")
             .field("max_wait", &self.max_wait)
             .field("create_fence", &self.create_fence)
+            .field("non_attachable_grace", &self.non_attachable_grace)
             .finish_non_exhaustive()
     }
 }
@@ -599,12 +625,14 @@ where
             csi_nodes: inf.csi_nodes.lister(),
             attachments: inf.attachments.lister(),
             detach_wanted: Mutex::new(BTreeMap::new()),
+            pending_non_attachable_since: Mutex::new(BTreeMap::new()),
             ids: Mutex::new(BTreeMap::new()),
             claims: Mutex::new(BTreeMap::new()),
             attempt_seq: AtomicU64::new(0),
             deleting: Mutex::new(BTreeMap::new()),
             max_wait: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
             create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
+            non_attachable_grace: DEFAULT_NON_ATTACHABLE_DETACH_GRACE,
         }
     }
 
@@ -620,6 +648,14 @@ where
     #[must_use]
     pub fn with_ambiguous_create_fence(mut self, d: Duration) -> Self {
         self.create_fence = d;
+        self
+    }
+
+    /// Overrides [`DEFAULT_NON_ATTACHABLE_DETACH_GRACE`] (measured on the
+    /// controller's [`RuntimeClock`]).
+    #[must_use]
+    pub fn with_non_attachable_detach_grace(mut self, d: Duration) -> Self {
+        self.non_attachable_grace = d;
         self
     }
 
@@ -686,8 +722,8 @@ where
     }
 
     /// Attachments the pods scheduled to `node` need.
-    fn desired(&self, node: &str) -> BTreeMap<String, Desired> {
-        let mut out = BTreeMap::new();
+    fn desired(&self, node: &str) -> DesiredNode {
+        let mut out = DesiredNode::default();
         let pods = self
             .pods
             .by_index(POD_NODE_NAME_INDEX, node)
@@ -701,8 +737,10 @@ where
         out
     }
 
-    fn pod_attachments(&self, pod: &Pod, node: &str, out: &mut BTreeMap<String, Desired>) {
+    fn pod_attachments(&self, pod: &Pod, node: &str, out: &mut DesiredNode) {
         let ns = &pod.metadata.namespace;
+        let pod_starting =
+            pod.metadata.deletion_timestamp.is_none() && pod.status.phase != "Running";
         for c in pod_claim_names(pod) {
             let Some(pvc) = self.pvcs.get(ns, &c.claim) else {
                 continue;
@@ -721,12 +759,15 @@ where
             let Some((driver, handle)) = csi_of(&pv) else {
                 continue;
             };
+            let id = VolumeId::new(driver, handle);
             let d = self.drivers.get_cluster(driver);
             if !attach_required(d.as_deref().map(|d| &d.0)) {
+                if pod_starting {
+                    out.pending_non_attachable.insert(id.attachment_on(node));
+                }
                 continue;
             }
-            let id = VolumeId::new(driver, handle);
-            out.insert(
+            out.attach.insert(
                 id.attachment_on(node),
                 Desired {
                     pv: pv.metadata.name.clone(),
@@ -795,6 +836,7 @@ where
         &self,
         node: Option<&Node>,
         va: &VolumeAttachment,
+        pending_non_attachable: bool,
         now: RuntimeInstant,
     ) -> Detach {
         // Require verified volume identity (cached from this controller,
@@ -809,6 +851,20 @@ where
         };
         if out_of_service(node) {
             return Detach::Now { force: true };
+        }
+        if node_ready(node) && pending_non_attachable && !self.non_attachable_grace.is_zero() {
+            let mut held = self
+                .pending_non_attachable_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (_, since) = *held
+                .entry(va.metadata.name.clone())
+                .or_insert_with(|| (va.spec.node_name.clone(), now));
+            drop(held);
+            let waited = now.saturating_duration_since(since);
+            if waited < self.non_attachable_grace {
+                return Detach::Wait(Some(self.non_attachable_grace.saturating_sub(waited)));
+            }
         }
         let in_use = node.status.volumes_in_use.contains(&id.unique());
         if !in_use {
@@ -840,6 +896,13 @@ where
             .remove(name);
     }
 
+    fn forget_pending_hold(&self, name: &str) {
+        self.pending_non_attachable_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+    }
+
     /// The node's attachments in the informer cache now.
     fn node_attachments(&self, node_name: &str) -> Vec<Arc<VaObj>> {
         if let Ok(indexed) = self.attachments.by_index(VA_NODE_NAME_INDEX, node_name) {
@@ -858,7 +921,7 @@ where
         let desired = if node.is_some() {
             self.desired(node_name)
         } else {
-            BTreeMap::new()
+            DesiredNode::default()
         };
         let actual = self.node_attachments(node_name);
         let pass = Box::pin(self.detach_stale(
@@ -869,7 +932,9 @@ where
         ))
         .await?;
         let mut requeue = pass.requeue;
-        if node.is_some() && Box::pin(self.attach_missing(node_name, &actual, &desired)).await? {
+        if node.is_some()
+            && Box::pin(self.attach_missing(node_name, &actual, &desired.attach)).await?
+        {
             requeue = merge_requeue(requeue, Some(ATTACH_ELSEWHERE_RETRY));
         }
         // Report from the freshest views, read only now -- after every
@@ -886,7 +951,7 @@ where
         if let Some(n) = &latest {
             Box::pin(self.report_attached(n, &fresh, &pass.detached)).await?;
         }
-        self.prune_ids(node_name, &fresh, &desired);
+        self.prune_ids(node_name, &fresh, &desired.attach);
         Ok(requeue.map_or(ReconcileAction::Done, ReconcileAction::RequeueAfter))
     }
 
@@ -916,8 +981,8 @@ where
             .contains_key(&deleting_key(va))
     }
 
-    /// Drops cached identities of `node`'s attachments that no longer
-    /// exist and are not wanted.
+    /// Drops cached identities and pending-hold timers of `node`'s
+    /// attachments that no longer exist and are not wanted.
     fn prune_ids(&self, node: &str, actual: &[Arc<VaObj>], desired: &BTreeMap<String, Desired>) {
         self.ids
             .lock()
@@ -927,6 +992,10 @@ where
                     || desired.contains_key(name)
                     || actual.iter().any(|va| va.metadata.name == *name)
             });
+        self.pending_non_attachable_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|name, (n, _)| n != node || actual.iter().any(|va| va.metadata.name == *name));
     }
 
     /// Detaches the controller-owned (`controller_owned`) attachments
@@ -940,7 +1009,7 @@ where
         node_name: &str,
         node: Option<&Node>,
         actual: &[Arc<VaObj>],
-        desired: &BTreeMap<String, Desired>,
+        desired: &DesiredNode,
     ) -> Result<DetachPass, ControllerError> {
         let now = self.ctx.clock.now_monotonic();
         let mut pass = DetachPass::default();
@@ -956,15 +1025,28 @@ where
             {
                 continue;
             }
-            if desired.contains_key(name) {
+            if desired.attach.contains_key(name) {
                 self.forget_wanted(name);
+                self.forget_pending_hold(name);
                 continue;
             }
             if va.metadata.deletion_timestamp.is_some() {
+                self.forget_pending_hold(name);
                 continue;
             }
-            let verdict =
-                Box::pin(self.detach_verdict(node_name, node, va, now, &mut pass)).await?;
+            let pending_non_attachable = desired.pending_non_attachable.contains(name);
+            if !pending_non_attachable {
+                self.forget_pending_hold(name);
+            }
+            let verdict = Box::pin(self.detach_verdict(
+                node_name,
+                node,
+                va,
+                pending_non_attachable,
+                now,
+                &mut pass,
+            ))
+            .await?;
             match verdict {
                 Detach::Wait(d) => pass.requeue = merge_requeue(pass.requeue, d),
                 Detach::Now { force } => {
@@ -984,17 +1066,23 @@ where
         node_name: &str,
         node: Option<&Node>,
         va: &VolumeAttachment,
+        pending_non_attachable: bool,
         now: RuntimeInstant,
         pass: &mut DetachPass,
     ) -> Result<Detach, ControllerError> {
-        let verdict = self.may_detach(node, va, now);
+        let verdict = self.may_detach(node, va, pending_non_attachable, now);
         if !matches!(verdict, Detach::Now { .. }) {
             return Ok(verdict);
         }
         if pass.live.is_none() {
             pass.live = Some(self.live_node(node_name).await?);
         }
-        Ok(self.may_detach(pass.live.as_ref().and_then(Option::as_ref), va, now))
+        Ok(self.may_detach(
+            pass.live.as_ref().and_then(Option::as_ref),
+            va,
+            pending_non_attachable,
+            now,
+        ))
     }
 
     /// `va`'s DELETE was issued earlier (it is already withdrawn) but no
@@ -1023,13 +1111,26 @@ where
         node_name: &str,
         node: Option<&Node>,
         va: &VolumeAttachment,
-        desired: &BTreeMap<String, Desired>,
+        desired: &DesiredNode,
         now: RuntimeInstant,
         pass: &mut DetachPass,
     ) -> Result<bool, ControllerError> {
         let name = &va.metadata.name;
-        if !desired.contains_key(name) {
-            match Box::pin(self.detach_verdict(node_name, node, va, now, pass)).await? {
+        if !desired.attach.contains_key(name) {
+            let pending_non_attachable = desired.pending_non_attachable.contains(name);
+            if !pending_non_attachable {
+                self.forget_pending_hold(name);
+            }
+            match Box::pin(self.detach_verdict(
+                node_name,
+                node,
+                va,
+                pending_non_attachable,
+                now,
+                pass,
+            ))
+            .await?
+            {
                 Detach::Now { force } => {
                     if Box::pin(self.detach(node_name, &mut pass.live, va, force)).await? {
                         pass.detached.insert(name.clone());
@@ -1224,6 +1325,7 @@ where
             Err(e) => return Err(e),
         }
         self.forget_wanted(name);
+        self.forget_pending_hold(name);
         let id = self
             .ids
             .lock()

@@ -87,7 +87,7 @@ use crate::authz::{
     MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, MIGRATION_V16_CLUSTERROLE_AGGREGATION,
     MIGRATION_V17_LOCAL_CSI_RESIZER, MIGRATION_V18_SERVICE_LB_CONTROLLER, MIGRATION_V19_VAP_STATUS,
     MIGRATION_V20_RESOURCEQUOTA_CONTROLLER, MIGRATION_V21_PVC_UNUSED_STATUS,
-    ROLE_CONTROLLER_MANAGER, ROLE_STORAGE_PROTECTION,
+    MIGRATION_V22_PV_RECYCLER, ROLE_CONTROLLER_MANAGER, ROLE_STORAGE_PROTECTION,
     clusterrole_aggregation_controller_cluster_role,
     clusterrole_aggregation_controller_cluster_role_binding, controller_manager_cluster_role,
     controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
@@ -100,7 +100,8 @@ use crate::authz::{
     namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
     node_autoapprove_bootstrap_cluster_role_binding,
     node_autoapprove_rotation_cluster_role_binding, node_controller_cluster_role,
-    node_controller_cluster_role_binding, read_rbac_migration_marker,
+    node_controller_cluster_role_binding, pv_recycler_cluster_role,
+    pv_recycler_cluster_role_binding, read_rbac_migration_marker,
     resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
     resourcequota_controller_cluster_role, resourcequota_controller_cluster_role_binding,
     sa_controller_cluster_role, sa_controller_cluster_role_binding,
@@ -435,6 +436,15 @@ pub const MIGRATIONS: &[Row] = &[
         steps: &[Step::Edit {
             role: ROLE_STORAGE_PROTECTION,
             edit: add_storage_protection_pvc_status,
+        }],
+    },
+    // The PV binder runs upstream NFS recycler pods (`default/recycler-for-<pv>`)
+    // via an additive role (the V17 pattern: V9 stays untouched).
+    Row {
+        marker: MIGRATION_V22_PV_RECYCLER,
+        steps: &[Step::Reconcile {
+            role: pv_recycler_cluster_role,
+            binding: pv_recycler_cluster_role_binding,
         }],
     },
 ];
@@ -1049,64 +1059,14 @@ mod tests {
                 b"v19-validatingadmissionpolicy-status-controller",
                 b"v20-resourcequota-controller",
                 b"v21-pvc-protection-unused-status",
+                b"v22-pv-recycler-pods",
             ]
         );
-        assert_eq!(latest_marker(), b"v21-pvc-protection-unused-status");
-        assert_eq!(
-            position(Some(b"v20-resourcequota-controller")),
-            Position::Next(MIGRATIONS.len() - 1)
-        );
-        assert_eq!(
-            position(Some(b"v19-validatingadmissionpolicy-status-controller")),
-            Position::Next(MIGRATIONS.len() - 2)
-        );
-        assert_eq!(
-            position(Some(b"v18-service-lb-controller")),
-            Position::Next(MIGRATIONS.len() - 3)
-        );
-        assert_eq!(
-            position(Some(b"v17-local-csi-resizer")),
-            Position::Next(MIGRATIONS.len() - 4)
-        );
-        assert_eq!(
-            position(Some(b"v16-clusterrole-aggregation-controller")),
-            Position::Next(MIGRATIONS.len() - 5)
-        );
-        assert_eq!(
-            position(Some(b"v15-ephemeral-volume-controller")),
-            Position::Next(MIGRATIONS.len() - 6)
-        );
-        assert_eq!(
-            position(Some(b"v14-controller-service-accounts")),
-            Position::Next(MIGRATIONS.len() - 7)
-        );
-        assert_eq!(
-            position(Some(b"v13-storage-version-migrator")),
-            Position::Next(MIGRATIONS.len() - 8)
-        );
-        assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
-            Position::Next(MIGRATIONS.len() - 9)
-        );
-        assert_eq!(
-            position(Some(b"v11-controllers-rest")),
-            Position::Next(MIGRATIONS.len() - 10)
-        );
-        assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
-            Position::Next(MIGRATIONS.len() - 11)
-        );
-        assert_eq!(
-            position(Some(b"v9-volume-controllers")),
-            Position::Next(MIGRATIONS.len() - 12)
-        );
+        assert_eq!(latest_marker(), b"v22-pv-recycler-pods");
         assert_eq!(position(None), Position::Next(0));
-        assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
-        assert_eq!(position(Some(b"v5-controller-manager")), Position::Next(3));
-        assert_eq!(
-            position(Some(latest_marker())),
-            Position::Next(MIGRATIONS.len())
-        );
+        for (idx, marker) in markers.iter().enumerate() {
+            assert_eq!(position(Some(*marker)), Position::Next(idx + 1));
+        }
         assert_eq!(position(Some(b"v99-from-the-future")), Position::Unknown);
         assert!(pending(None));
         assert!(pending(Some(b"v13-storage-version-migrator")));
@@ -1159,6 +1119,7 @@ mod tests {
             vec![
                 "v20-resourcequota-controller",
                 "v21-pvc-protection-unused-status",
+                "v22-pv-recycler-pods",
             ]
         );
         assert_eq!(
@@ -1167,6 +1128,7 @@ mod tests {
                 "v19-validatingadmissionpolicy-status-controller",
                 "v20-resourcequota-controller",
                 "v21-pvc-protection-unused-status",
+                "v22-pv-recycler-pods",
             ]
         );
         assert!(pending_markers(Some(latest_marker())).is_empty());
@@ -1665,8 +1627,10 @@ mod tests {
     #[test]
     fn v21_adds_pvc_status_update_to_storage_protection_role() {
         use crate::authz::storage_protection_cluster_role;
-        assert_eq!(latest_marker(), MIGRATION_V21_PVC_UNUSED_STATUS);
-        let row = MIGRATIONS.last().unwrap();
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V21_PVC_UNUSED_STATUS)
+            .unwrap();
         let [Step::Edit { role, edit }] = row.steps else {
             panic!("V21 must be a single Edit step");
         };
@@ -1867,5 +1831,33 @@ mod tests {
             }
             assert!(!rule.resources.iter().any(|r| r == "*"));
         }
+    }
+
+    /// V22 grants only `create`/`delete` on `pods` to the volume controllers
+    /// identity via an additive role (V9 stays untouched).
+    #[test]
+    fn v22_grants_pv_recycler_pods_role() {
+        use crate::authz::ROLE_PV_RECYCLER;
+        assert_eq!(latest_marker(), MIGRATION_V22_PV_RECYCLER);
+        let row = MIGRATIONS.last().unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V22 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_PV_RECYCLER);
+        assert_eq!(binding.role_ref.name, ROLE_PV_RECYCLER);
+        assert_eq!(
+            binding.subjects.first().map(|s| s.name.as_str()),
+            Some(crate::volume_controllers::VOLUME_CONTROLLERS_USER)
+        );
+        let rules = role.rules.unwrap();
+        assert_eq!(rules.len(), 1);
+        let r = &rules[0];
+        assert_eq!(r.api_groups, vec![String::new()]);
+        assert_eq!(r.resources, vec!["pods".to_owned()]);
+        assert_eq!(
+            r.verbs.as_deref(),
+            Some(&["create".to_owned(), "delete".to_owned()][..])
+        );
     }
 }

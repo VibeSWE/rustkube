@@ -1923,7 +1923,7 @@ fn local_path_csi_volume(
         fs_type: String::new(),
         volume_attributes,
         access_modes: pv.spec.access_modes.clone(),
-        mount_options: pv.spec.mount_options.clone(),
+        mount_options: crate::csi_claim::pv_mount_options(pv),
         publish_context: BTreeMap::new(),
         block: pv.spec.volume_mode.as_deref() == Some("Block"),
         pvc_uid: String::new(),
@@ -1981,7 +1981,7 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
             fs_type: csi.fs_type.clone(),
             volume_attributes,
             access_modes: pv.spec.access_modes.clone(),
-            mount_options: pv.spec.mount_options.clone(),
+            mount_options: crate::csi_claim::pv_mount_options(pv),
             publish_context: BTreeMap::new(),
             block: pv.spec.volume_mode.as_deref() == Some("Block"),
             pvc_uid: String::new(),
@@ -3092,32 +3092,32 @@ fn commit_inline_csi(
     }
 }
 
-/// Checks whether a live `CSIDriver` update turned `requiresRepublish` on for
-/// an established CSI volume that previously had `requires_republish == false`
-/// (PR52-A2-05). Returns `(requires_republish, errored)`; driver lookup errors
-/// are isolated into `out.csi_refresh_errors`.
-async fn driver_now_requires_republish<C: RkClient>(
+/// Checks live `CSIDriver` policy (`requiresRepublish`, `attachRequired`) for an
+/// established CSI volume with `requires_republish == false` (PR52-A2-05,
+/// upstream `MarkVolumeAttachability(_, false)`).
+async fn driver_live_policy<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     driver_name: &str,
     err_key: String,
     driver_cache: &mut BTreeMap<String, Option<rk_api_storage::CSIDriver>>,
     out: &mut VolumeSources,
-) -> (bool, bool) {
+) -> (bool, Option<bool>, bool) {
     if driver_name.is_empty() {
-        return (false, false);
+        return (false, None, false);
     }
     match get_csi_driver(client, ctx, driver_name, driver_cache).await {
         Ok(driver) => (
             driver
                 .and_then(|d| d.spec.requires_republish)
                 .unwrap_or(false),
+            Some(rk_volume_binding::attach_required(driver)),
             false,
         ),
         Err(e) => {
             out.csi_refresh_errors
                 .insert(err_key, e.detail().to_owned());
-            (false, true)
+            (false, None, true)
         }
     }
 }
@@ -3140,28 +3140,28 @@ async fn fetch_csi_claims<C: RkClient>(
             })
             .filter(|_| established.is_claim_established(fetch_ctx.pod, &claim));
         if let Some(prev_csi) = established_prev {
-            // Adopted local volumes need binding checks too, but the native
-            // driver's republish policy does not apply to a local directory.
-            // resolve_claim checks the binding, then returns before driver I/O.
             if !prev_csi.adopted_local && !prev_csi.requires_republish {
-                let (live_republish, driver_err) = if (fetch_ctx.refresh_tokens
-                    && fetch_ctx.established.is_some())
-                    || prev_csi.refresh_held
-                {
-                    driver_now_requires_republish(
-                        client,
-                        ctx,
-                        &prev_csi.driver,
-                        format!("claim/{claim}"),
-                        driver_cache,
-                        out,
-                    )
-                    .await
-                } else {
-                    (false, false)
-                };
+                let (live_republish, live_attach_required, driver_err) =
+                    if (fetch_ctx.refresh_tokens && fetch_ctx.established.is_some())
+                        || prev_csi.refresh_held
+                    {
+                        driver_live_policy(
+                            client,
+                            ctx,
+                            &prev_csi.driver,
+                            format!("claim/{claim}"),
+                            driver_cache,
+                            out,
+                        )
+                        .await
+                    } else {
+                        (false, None, false)
+                    };
                 if !live_republish {
                     let mut kept = prev_csi.clone();
+                    if live_attach_required == Some(false) {
+                        kept.attachable = Some(false);
+                    }
                     kept.refresh_held = driver_err;
                     out.claims.insert(claim, ClaimSource::Csi(Box::new(kept)));
                     continue;
@@ -3210,11 +3210,11 @@ async fn fetch_inline_csi_volumes<C: RkClient>(
             .filter(|_| established.is_volume_established(&vol.name));
         if let Some(prev_csi) = established_prev {
             if !prev_csi.requires_republish {
-                let (live_republish, driver_err) = if (fetch_ctx.refresh_tokens
+                let (live_republish, _, driver_err) = if (fetch_ctx.refresh_tokens
                     && fetch_ctx.established.is_some())
                     || prev_csi.refresh_held
                 {
-                    driver_now_requires_republish(
+                    driver_live_policy(
                         client,
                         ctx,
                         &prev_csi.driver,
@@ -3224,7 +3224,7 @@ async fn fetch_inline_csi_volumes<C: RkClient>(
                     )
                     .await
                 } else {
-                    (false, false)
+                    (false, None, false)
                 };
                 if !live_republish {
                     let mut kept = prev_csi.clone();

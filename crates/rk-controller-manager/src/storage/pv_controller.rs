@@ -14,7 +14,8 @@
 //!   inherits the volume) → `Bound`; claim gone → `Released` + reclaim
 //!   (`Retain`: keep; `Delete`: left to the external provisioner when
 //!   `pv.kubernetes.io/provisioned-by` is set, else `Failed`; `Recycle`:
-//!   `Failed`, no recycler exists); bound by the controller to a claim that
+//!   NFS volumes run an upstream recycler pod and unbind to `Available` on
+//!   success, other plugins transition to `Failed`); bound by the controller to a claim that
 //!   bound elsewhere → unbound.
 //! * **Binding** ([`PersistentVolumeController::bind`]) writes the PV
 //!   `claimRef` (+ `bound-by-controller`) first, then the PV phase, the PVC
@@ -60,7 +61,10 @@ use rk_volume_binding::{
     pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
 };
 
-use super::{ClassObj, PvObj, PvcObj};
+use super::pv_recycler::{
+    RecycleStep, delete_recycler_pod, recycler_pod_name, recycler_pod_pv_name, step_nfs_recycle,
+};
+use super::{ClassObj, PodObj, PvObj, PvcObj};
 use crate::resource::Kube;
 use crate::util::{ControllerContext, client_err};
 
@@ -392,6 +396,14 @@ where
             Some(PvKey::PendingClaims)
         });
         Ok(ctrl)
+    }
+
+    /// Subscribes `ctrl` to `default/recycler-for-*` pod updates so NFS
+    /// recycler pod completion wakes its PV reconcile immediately.
+    pub fn watch_recycler_pods(ctrl: &Controller<PvKey, Self>, pods: &SharedIndexInformer<PodObj>) {
+        ctrl.watch_informer(pods, |ev: &InformerEvent<PodObj>| {
+            recycler_pod_pv_name(&ev.object().0).map(|pv| PvKey::Volume(Arc::from(pv)))
+        });
     }
 
     /// The claim's class and its binding mode. When
@@ -897,11 +909,29 @@ where
 
     /// `reclaimVolume` for a `Released` volume.
     async fn reclaim(&self, pv: &PersistentVolume) -> Result<ReconcileAction, ControllerError> {
-        if pv.status.phase == VOLUME_FAILED {
+        if pv.status.phase == VOLUME_FAILED || pv.metadata.deletion_timestamp.is_some() {
             return Ok(ReconcileAction::Done);
         }
         match pv.spec.persistent_volume_reclaim_policy.as_str() {
             RECLAIM_RECYCLE => {
+                if let Some(nfs) = pv.spec.persistent_volume_source.nfs.as_deref() {
+                    return match step_nfs_recycle(&self.ctx, pv, nfs).await? {
+                        RecycleStep::Succeeded => {
+                            let res = self.unbind_volume(pv).await?;
+                            let pod_name = recycler_pod_name(&pv.metadata.name);
+                            delete_recycler_pod(&self.ctx, &pod_name).await?;
+                            Ok(res)
+                        }
+                        RecycleStep::Requeue(delay) => Ok(ReconcileAction::RequeueAfter(delay)),
+                        RecycleStep::Failed(msg) => {
+                            self.set_volume_phase(pv, VOLUME_FAILED, "VolumeFailedRecycle", &msg)
+                                .await?;
+                            let pod_name = recycler_pod_name(&pv.metadata.name);
+                            delete_recycler_pod(&self.ctx, &pod_name).await?;
+                            Ok(ReconcileAction::Done)
+                        }
+                    };
+                }
                 self.set_volume_phase(
                     pv,
                     VOLUME_FAILED,

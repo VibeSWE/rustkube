@@ -366,13 +366,19 @@ pub const MIGRATION_V19_VAP_STATUS: &[u8] = b"v19-validatingadmissionpolicy-stat
 /// `resource.k8s.io/v1` `ResourceClaim`s and CRDs) and update
 /// `resourcequotas/status`; every earlier role stays as it was.
 pub const MIGRATION_V20_RESOURCEQUOTA_CONTROLLER: &[u8] = b"v20-resourcequota-controller";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V20_RESOURCEQUOTA_CONTROLLER`],
 /// [`storage_protection_cluster_role`] gains `update` on
 /// `persistentvolumeclaims/status` so the PVC protection controller can
 /// maintain the `Unused` condition (`PersistentVolumeClaimUnusedSinceTime`);
 /// all other (operator) rules are preserved.
 pub const MIGRATION_V21_PVC_UNUSED_STATUS: &[u8] = b"v21-pvc-protection-unused-status";
+/// Migration marker (current): on top of [`MIGRATION_V21_PVC_UNUSED_STATUS`],
+/// [`crate::volume_controllers::VOLUME_CONTROLLERS_USER`] gains the additive
+/// [`ROLE_PV_RECYCLER`] role (`create`, `delete` on `pods`) so the PV binder
+/// can run upstream NFS recycler pods (`default/recycler-for-<pv>`) without
+/// patching the V9 [`ROLE_VOLUME_CONTROLLERS`] grant.
+pub const MIGRATION_V22_PV_RECYCLER: &[u8] = b"v22-pv-recycler-pods";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -2038,6 +2044,33 @@ pub fn volume_controllers_cluster_role() -> ClusterRole {
 pub fn volume_controllers_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(
         ROLE_VOLUME_CONTROLLERS,
+        crate::volume_controllers::VOLUME_CONTROLLERS_USER,
+    )
+}
+
+/// Additive role granting [`crate::volume_controllers::VOLUME_CONTROLLERS_USER`]
+/// `create`/`delete` on `pods` for upstream NFS PV recycler pods
+/// (`default/recycler-for-<pv>`).
+pub const ROLE_PV_RECYCLER: &str = "system:rk-volume-controllers:pv-recycler";
+
+/// Additive `ClusterRole` for [`ROLE_PV_RECYCLER`]: only `create` and `delete`
+/// on `pods` (`get`/`list`/`watch` are already granted by V9).
+#[must_use]
+pub fn pv_recycler_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_PV_RECYCLER),
+        rules: Some(vec![wildcard_rule(&["create", "delete"], &[""], &["pods"])]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`pv_recycler_cluster_role`] to
+/// [`crate::volume_controllers::VOLUME_CONTROLLERS_USER`].
+#[must_use]
+pub fn pv_recycler_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_PV_RECYCLER,
         crate::volume_controllers::VOLUME_CONTROLLERS_USER,
     )
 }

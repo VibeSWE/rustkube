@@ -8377,3 +8377,171 @@ async fn pv_volume_gid_annotation_is_merged_into_supplemental_groups() {
 
     h.kubelet.shutdown().await;
 }
+
+/// When `CSIDriver.spec.attachRequired` flips `true -> false` on an already
+/// established CSI claim (with `requiresRepublish: false`), kubelet's periodic
+/// source refresh monotonically propagates `attachable = Some(false)` so
+/// `rk-volume-manager` drops the volume from `Node.status.volumesInUse`
+/// (upstream PR #141522 / `MarkVolumeAttachability(_, false)`).
+#[tokio::test]
+async fn attach_required_flip_true_to_false_updates_established_claim_attachable() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+        VolumeAttachmentStatus,
+    };
+    use rk_client_api::{CreateOptions, DeleteOptions, NamespaceScope, RkClient};
+    use rk_kubelet::api::{CsiDriverObj, Typed};
+    use rk_kubelet::volumes::{ClaimSource, fetch_volume_sources_with};
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::new("system:node:n1"));
+    let driver_name = "attach-flip.csi.example.com";
+    let handle = "handle-attach-flip";
+
+    let mut drv = CSIDriver::default();
+    drv.metadata.name = driver_name.to_owned();
+    drv.spec = CSIDriverSpec {
+        attach_required: Some(true),
+        volume_lifecycle_modes: vec!["Persistent".to_owned()],
+        requires_republish: Some(false),
+        ..CSIDriverSpec::default()
+    };
+    api.create_typed(&ctx, &Typed(drv), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.name = "claim-attach-flip".to_owned();
+    pvc.metadata.namespace = NS.to_owned();
+    pvc.spec.volume_name = "pv-attach-flip".to_owned();
+    pvc.status.phase = "Bound".to_owned();
+    let created_pvc = api
+        .create_typed(&ctx, &Typed(pvc), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-attach-flip".to_owned();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: NS.to_owned(),
+        name: "claim-attach-flip".to_owned(),
+        uid: created_pvc.0.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver_name.to_owned(),
+        volume_handle: handle.to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create_typed(&ctx, &Typed(pv), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let va_name = rk_volume_binding::volume_attachment_name(handle, driver_name, "n1");
+    let mut va = VolumeAttachment::default();
+    va.metadata.name = va_name;
+    va.spec = VolumeAttachmentSpec {
+        attacher: driver_name.to_owned(),
+        node_name: "n1".to_owned(),
+        source: VolumeAttachmentSource {
+            persistent_volume_name: Some("pv-attach-flip".to_owned()),
+            inline_volume_spec: None,
+        },
+    };
+    va.status = VolumeAttachmentStatus {
+        attached: true,
+        ..VolumeAttachmentStatus::default()
+    };
+    api.create_typed(&ctx, &Typed(va), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut c = container("app");
+    c.volume_mounts = vec![v1::VolumeMount {
+        name: "data".to_owned(),
+        mount_path: "/data".to_owned(),
+        ..v1::VolumeMount::default()
+    }];
+    let mut p = pod("attach-flip-pod", vec![c]);
+    p.metadata.uid = "pod-attach-flip-uid".to_owned();
+    p.spec.node_name = "n1".to_owned();
+    p.spec.volumes = vec![vol(
+        "data",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "claim-attach-flip".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let src0 = fetch_volume_sources_with(&api, &ctx, &p, None, now, true)
+        .await
+        .unwrap();
+    let Some(ClaimSource::Csi(csi0)) = src0.claims.get("claim-attach-flip") else {
+        panic!("expected initial Csi claim, got {:?}", src0.claims);
+    };
+    assert_eq!(csi0.attachable, Some(true));
+    assert!(!csi0.requires_republish);
+
+    // Delete + recreate CSIDriver with attachRequired=false (requiresRepublish stays false).
+    api.delete_typed::<CsiDriverObj>(
+        &ctx,
+        NamespaceScope::Cluster,
+        driver_name,
+        &DeleteOptions::default(),
+    )
+    .await
+    .unwrap();
+    let mut drv_false = CSIDriver::default();
+    drv_false.metadata.name = driver_name.to_owned();
+    drv_false.spec = CSIDriverSpec {
+        attach_required: Some(false),
+        volume_lifecycle_modes: vec!["Persistent".to_owned()],
+        requires_republish: Some(false),
+        ..CSIDriverSpec::default()
+    };
+    api.create_typed(&ctx, &Typed(drv_false), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    // Refreshing an established claim must propagate attachable=Some(false)
+    // without enabling requires_republish or forcing re-attachment.
+    let src1 = fetch_volume_sources_with(&api, &ctx, &p, Some(&src0), now, true)
+        .await
+        .unwrap();
+    let Some(ClaimSource::Csi(csi1)) = src1.claims.get("claim-attach-flip") else {
+        panic!("expected refreshed Csi claim, got {:?}", src1.claims);
+    };
+    assert_eq!(
+        csi1.attachable,
+        Some(false),
+        "attachRequired=false must propagate to established CSI claim"
+    );
+    assert!(!csi1.requires_republish);
+    assert_ne!(src0.claims, src1.claims);
+
+    // Monotonicity: if CSIDriver is subsequently deleted (default attachRequired=true),
+    // the already non-attachable established claim remains Some(false).
+    api.delete_typed::<CsiDriverObj>(
+        &ctx,
+        NamespaceScope::Cluster,
+        driver_name,
+        &DeleteOptions::default(),
+    )
+    .await
+    .unwrap();
+    let src2 = fetch_volume_sources_with(&api, &ctx, &p, Some(&src1), now, true)
+        .await
+        .unwrap();
+    let Some(ClaimSource::Csi(csi2)) = src2.claims.get("claim-attach-flip") else {
+        panic!(
+            "expected refreshed Csi claim after delete, got {:?}",
+            src2.claims
+        );
+    };
+    assert_eq!(csi2.attachable, Some(false));
+}

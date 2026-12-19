@@ -6,7 +6,8 @@
 //!   sufficient PV, bidirectional `claimRef` with UID, `bind-completed` /
 //!   `bound-by-controller`), PV phases `Available → Bound → Released /
 //!   Failed`, PVC phases `Pending → Bound → Lost`, reclaim (`Retain`;
-//!   `Delete` handed to the external provisioner; `Recycle` rejected), and
+//!   `Delete` handed to the external provisioner; `Recycle` runs an NFS
+//!   recycler pod and rejects other volume types), and
 //!   the dynamic-provisioning hand-off (`storage-provisioner` annotations,
 //!   `WaitForFirstConsumer` waits for the scheduler's `selected-node`).
 //! * [`protection::PvcProtectionController`] /
@@ -32,6 +33,7 @@ pub mod attach_detach;
 pub mod expand;
 pub mod protection;
 pub mod pv_controller;
+mod pv_recycler;
 pub mod vac_protection;
 pub mod volume_controllers;
 
@@ -42,7 +44,7 @@ use crate::resource::Kube;
 
 pub use attach_detach::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
-    DEFAULT_MAX_WAIT_FOR_UNMOUNT,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT, DEFAULT_NON_ATTACHABLE_DETACH_GRACE,
 };
 pub use expand::ExpandController;
 pub use protection::{PvProtectionController, PvcProtectionController};
