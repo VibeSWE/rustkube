@@ -503,7 +503,7 @@ fn sort_list_indices_accepts_paths_without_leading_dot() {
 }
 
 #[test]
-fn sort_list_indices_orders_missing_resources_first_and_strings_lexicographically() {
+fn sort_list_indices_orders_missing_resources_first_and_quantities_numerically() {
     let doc = parse_json(
         br#"{"items":[
             {
@@ -527,27 +527,17 @@ fn sort_list_indices_orders_missing_resources_first_and_strings_lexicographicall
     .expect("parse sorted pods doc");
     let root = doc.root();
     let items_node = doc.get_field(root, "items").expect("items field");
-    // Upstream kubectl sorter.go compares string fields strictly lexicographically:
-    // "0.5" < "250m", "1G" < "64Mi", "1" < "500m", "128Mi" < "2G".
-    for (expr, expected) in [
-        (
-            ".resources.limits.cpu",
-            vec!["sorted-pod3", "sorted-pod2", "sorted-pod1"],
-        ),
-        (
-            ".resources.limits.memory",
-            vec!["sorted-pod3", "sorted-pod2", "sorted-pod1"],
-        ),
-        (
-            ".resources.requests.cpu",
-            vec!["sorted-pod3", "sorted-pod2", "sorted-pod1"],
-        ),
-        (
-            ".resources.requests.memory",
-            vec!["sorted-pod3", "sorted-pod1", "sorted-pod2"],
-        ),
+    // Upstream kubectl sorter.go `isLess` compares two strings that both parse as
+    // `resource.Quantity` with `Quantity.Cmp`: 250m < 0.5, 64Mi < 1G, 500m < 1, 128Mi < 2G.
+    // Byte-wise order reverses the first three pairs ("128Mi" < "2G" holds either way, since
+    // '1' < '2'); stock kubectl and K3s confirm the numeric order.
+    for expr in [
+        ".resources.limits.cpu",
+        ".resources.limits.memory",
+        ".resources.requests.cpu",
+        ".resources.requests.memory",
     ] {
-        let order = sort_list_indices(&doc, items_node, expr).expect("sort by string field");
+        let order = sort_list_indices(&doc, items_node, expr).expect("sort by resource quantity");
         let names: Vec<&str> = order
             .iter()
             .map(|&index| {
@@ -557,8 +547,44 @@ fn sort_list_indices_orders_missing_resources_first_and_strings_lexicographicall
                     .expect("pod name")
             })
             .collect();
-        assert_eq!(names, expected, "expr `{expr}`");
+        assert_eq!(
+            names,
+            vec!["sorted-pod3", "sorted-pod1", "sorted-pod2"],
+            "expr `{expr}`"
+        );
     }
+}
+
+#[test]
+fn sort_list_indices_preserves_original_order_for_equal_quantities() {
+    let doc = parse_json(
+        br#"{"items":[
+            {"name":"first","q":"1000m"},
+            {"name":"second","q":"1"},
+            {"name":"third","q":"1.0"}
+        ]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse equal quantity doc");
+    assert_eq!(
+        sort_list_indices(&doc, doc.root(), ".q").expect("sort equal quantities"),
+        vec![0, 1, 2]
+    );
+}
+
+#[test]
+fn sort_list_indices_compares_quantities_at_nano_precision() {
+    // Upstream Quantity.Cmp is exact down to nano; milli truncation would tie these.
+    let doc = parse_json(
+        br#"{"items":[{"q":"3n"},{"q":"1n"},{"q":"2u"},{"q":"0.0000000001"},{"q":"0"}]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse nano quantity doc");
+    // 0.0000000001 rounds up to 1n (upstream inf.RoundUp), tying with "1n" in input order.
+    assert_eq!(
+        sort_list_indices(&doc, doc.root(), ".q").expect("sort nano quantities"),
+        vec![4, 1, 3, 0, 2]
+    );
 }
 
 fn items_node_by_index(doc: &DynDoc, items_node: NodeId, index: usize) -> NodeId {
@@ -618,20 +644,34 @@ fn parse_quantity_millis_handles_kubernetes_quantities() {
 
 #[test]
 fn sort_list_indices_is_strict_total_order_for_mixed_strings_and_large_ints() {
-    // Previously formed a 3-cycle "2" < "10" < "15a" < "2"; now strictly lexicographic:
-    // "10" < "15a" < "2".
+    // Upstream's mixed rule forms the 3-cycle "2" < "10" < "15a" < "2" (quantity compare for
+    // the first pair, byte-wise for the others). Quantities sort before non-quantity strings so
+    // the order is total: "2" < "10" (numeric) < "15a" < "abc" < "zeta" (byte-wise).
     let doc = parse_json(
         br#"{"items":[
             {"name":"a","k":"2"},
             {"name":"b","k":"15a"},
-            {"name":"c","k":"10"}
+            {"name":"c","k":"10"},
+            {"name":"d","k":"zeta"},
+            {"name":"e","k":"abc"},
+            {"name":"f","k":" 1"}
         ]}"#,
         ParseLimits::default(),
     )
     .expect("parse mixed string doc");
+    // " 1" is not an upstream quantity (no whitespace allowed) and sorts byte-wise first.
     assert_eq!(
         sort_list_indices(&doc, doc.root(), ".k").expect("sort mixed strings"),
-        vec![2, 1, 0]
+        vec![0, 2, 5, 1, 4, 3]
+    );
+    let shuffled = parse_json(
+        br#"{"items":[{"k":"abc"},{"k":"15a"},{"k":"10"},{"k":"zeta"},{"k":" 1"},{"k":"2"}]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse shuffled mixed doc");
+    assert_eq!(
+        sort_list_indices(&shuffled, shuffled.root(), ".k").expect("sort shuffled strings"),
+        vec![5, 2, 4, 1, 0, 3]
     );
 
     // Exact i64 vs f64 comparison avoids 2^53 rounding ties.

@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rk_admission::{AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation};
-use rk_api_meta::GroupResource;
+use rk_api_meta::{GroupResource, PartialObjectMetadata, PartialObjectMetadataList};
 use rk_apiserver::aggregated::AGGREGATED_JSON;
-use rk_apiserver::rest::{RestReply, WatchResponse};
+use rk_apiserver::rest::{RestReply, RestResponse, WatchResponse};
 use rk_apiserver::{AdmissionPlugin, ApiPipeline, Authorizer, AuthzAttributes, Decision, registry};
 use rk_client_api::Identity;
 use rk_dst::block_on;
@@ -20,7 +20,7 @@ use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
     TxnOutcome, TxnRequest,
 };
-use rk_wire::Method;
+use rk_wire::{DecodeOptions, Method, WireFormat};
 use serde_json::{Value, json};
 
 use crate::common::{call, call_as, call_raw, drain, json_of};
@@ -1188,6 +1188,240 @@ fn partial_object_metadata_watches_emit_metadata_only() {
     assert_eq!(o["apiVersion"], "meta.k8s.io/v1");
     assert_eq!(o["metadata"]["name"], "p");
     assert!(o.get("spec").is_none(), "{o}");
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf `PartialObjectMetadata[List]` of custom resources (upstream meta codecs)
+// ---------------------------------------------------------------------------
+
+const PB: &str = "application/vnd.kubernetes.protobuf";
+const PB_PARTIAL: &str =
+    "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
+const PB_PARTIAL_LIST: &str =
+    "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+
+fn pb_response<S: KvStore>(api: &ApiPipeline<S>, target: &str, accept: &str) -> RestResponse
+where
+    S::Watch: 'static,
+{
+    match call_raw(api, Method::Get, target, &[], "", accept) {
+        RestReply::Response(r) => r,
+        other => panic!("{accept}: unexpected reply {:?}", json_of(other)),
+    }
+}
+
+fn pb_decode<M: rk_api_meta::schema::Message>(body: &[u8]) -> M {
+    assert_eq!(
+        body.get(..4),
+        Some(&b"k8s\0"[..]),
+        "not a protobuf envelope"
+    );
+    let mut warnings = Vec::new();
+    rk_wire::decode(
+        body,
+        WireFormat::Protobuf,
+        &DecodeOptions::default(),
+        &mut warnings,
+    )
+    .expect("decode protobuf")
+}
+
+#[test]
+fn protobuf_only_partial_object_metadata_of_custom_resources() {
+    let api = api();
+    create_crd(&api);
+    for name in ["a", "b"] {
+        let mut w = widget(name, 2);
+        w["metadata"]["labels"] = json!({"app": name});
+        assert_eq!(json_of(call(&api, Method::Post, WIDGETS, &w)).0, 201);
+    }
+
+    // GET: upstream encodes the transform with the meta codecs, which serve protobuf.
+    let r = pb_response(&api, &format!("{WIDGETS}/a"), PB_PARTIAL);
+    assert_eq!(r.code, 200);
+    assert_eq!(r.content_type, PB);
+    let p: PartialObjectMetadata = pb_decode(&r.body);
+    assert_eq!(p.metadata.name, "a");
+    assert_eq!(p.metadata.namespace, "default");
+    assert_eq!(
+        p.metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app"))
+            .map(String::as_str),
+        Some("a")
+    );
+    assert!(!p.metadata.uid.is_empty() && !p.metadata.resource_version.is_empty());
+    let json_meta = get_json(&api, &format!("{WIDGETS}/a"), JSON).1["metadata"].clone();
+    assert_eq!(json_meta["uid"], p.metadata.uid.as_str());
+    assert_eq!(
+        json_meta["resourceVersion"],
+        p.metadata.resource_version.as_str()
+    );
+
+    // LIST, v1 and v1beta1 (whose list fields are numbered items = 1, metadata = 2).
+    let r = pb_response(&api, &format!("{WIDGETS}?limit=1"), PB_PARTIAL_LIST);
+    assert_eq!(r.code, 200);
+    assert_eq!(r.content_type, PB);
+    let l: PartialObjectMetadataList = pb_decode(&r.body);
+    let items = l.items.unwrap_or_default();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].metadata.name, "a");
+    assert!(!l.metadata.resource_version.is_empty());
+    assert!(
+        !l.metadata.continue_.is_empty(),
+        "limit=1 must keep the continue token"
+    );
+    for version in ["v1", "v1beta1"] {
+        let accept = format!(
+            "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v={version}"
+        );
+        let r = pb_response(&api, WIDGETS, &accept);
+        assert_eq!(r.code, 200, "{version}");
+        let l: PartialObjectMetadataList = pb_decode(&r.body);
+        assert_eq!(l.type_meta.api_version, format!("meta.k8s.io/{version}"));
+        let names: Vec<_> = l
+            .items
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| i.metadata.name)
+            .collect();
+        assert_eq!(names, ["a", "b"], "{version}");
+    }
+
+    // controller-runtime / client-go metadata Accept order keeps protobuf first.
+    let r = pb_response(
+        &api,
+        &format!("{WIDGETS}/b"),
+        "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,\
+         application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json",
+    );
+    assert_eq!((r.code, r.content_type), (200, PB));
+    assert_eq!(
+        pb_decode::<PartialObjectMetadata>(&r.body).metadata.name,
+        "b"
+    );
+
+    // Mismatched transforms keep upstream's 406 (`handlers/response.go:418,438`).
+    assert_eq!(pb_response(&api, WIDGETS, PB_PARTIAL).code, 406);
+    assert_eq!(
+        pb_response(&api, &format!("{WIDGETS}/a"), PB_PARTIAL_LIST).code,
+        406
+    );
+}
+
+#[test]
+fn protobuf_custom_resource_objects_stay_json_or_406() {
+    let api = api();
+    create_crd(&api);
+    assert_eq!(
+        json_of(call(&api, Method::Post, WIDGETS, &widget("a", 2))).0,
+        201
+    );
+    // An `Unstructured` CR has no protobuf encoding (upstream `errNotMarshalable`).
+    for (target, ty) in [
+        (format!("{WIDGETS}/a"), "*unstructured.Unstructured"),
+        (WIDGETS.to_owned(), "*unstructured.UnstructuredList"),
+    ] {
+        // Like upstream, the 406 `Status` itself is protobuf-encoded.
+        let r = pb_response(&api, &target, PB);
+        assert_eq!((r.code, r.content_type), (406, PB), "{target}");
+        let status: rk_api_meta::Status = pb_decode(&r.body);
+        assert_eq!(status.reason, "NotAcceptable", "{target}");
+        assert_eq!(
+            status.message,
+            format!(
+                "object {ty} does not implement the protobuf marshalling interface and cannot be encoded to a protobuf message"
+            ),
+            "{target}"
+        );
+    }
+    // With a JSON fallback the object is served as JSON, as before.
+    let r = pb_response(
+        &api,
+        &format!("{WIDGETS}/a"),
+        "application/vnd.kubernetes.protobuf, application/json",
+    );
+    assert_eq!((r.code, r.content_type), (200, JSON));
+    // Protobuf `Table` stays unsupported (JSON-only, like built-ins).
+    let accept = "application/vnd.kubernetes.protobuf;as=Table;g=meta.k8s.io;v=v1";
+    assert_eq!(pb_response(&api, WIDGETS, accept).code, 406);
+}
+
+#[test]
+fn custom_resource_scale_serves_protobuf_like_built_ins() {
+    let api = api();
+    create_crd(&api);
+    assert_eq!(
+        json_of(call(&api, Method::Post, WIDGETS, &widget("a", 3))).0,
+        201
+    );
+    let target = format!("{WIDGETS}/a/scale");
+    let r = pb_response(&api, &target, PB);
+    assert_eq!((r.code, r.content_type), (200, PB));
+    let mut scale: rk_api_autoscaling::Scale = pb_decode(&r.body);
+    assert_eq!(scale.type_meta.kind, "Scale");
+    assert_eq!(scale.metadata.name, "a");
+    assert_eq!(scale.spec.replicas, 1);
+
+    // A protobuf PUT body answered in protobuf.
+    scale.spec.replicas = 5;
+    let mut body = Vec::new();
+    rk_wire::encode_protobuf(&scale, &mut body).unwrap();
+    let RestReply::Response(r) = call_raw(&api, Method::Put, &target, &body, PB, PB) else {
+        panic!("unexpected reply");
+    };
+    assert_eq!((r.code, r.content_type), (200, PB));
+    let put: rk_api_autoscaling::Scale = pb_decode(&r.body);
+    assert_eq!(put.spec.replicas, 5);
+    assert_eq!(
+        get_json(&api, &format!("{WIDGETS}/a"), JSON).1["spec"]["replicas"],
+        5
+    );
+}
+
+#[test]
+fn protobuf_partial_watches_of_custom_resources_do_not_share_json_frames() {
+    let api = api();
+    create_crd(&api);
+    let target = format!("{WIDGETS}?watch=true&resourceVersion=0");
+    let json_watch = watch(
+        &api,
+        &target,
+        "application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io",
+    );
+    let mut pb_watch = watch(&api, &target, PB_PARTIAL);
+    assert_eq!(
+        pb_watch.content_type,
+        "application/vnd.kubernetes.protobuf;stream=watch"
+    );
+    assert_eq!(pb_watch.format, WireFormat::Protobuf);
+    assert_eq!(json_watch.format, WireFormat::Json);
+    assert_eq!(
+        json_of(call(&api, Method::Post, WIDGETS, &widget("p", 2))).0,
+        201
+    );
+
+    // The JSON watcher encodes (and caches) its frame first; the protobuf one
+    // must not be served that cached JSON frame.
+    let evs = drain(RestReply::Watch(json_watch)).unwrap();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].object["kind"], "PartialObjectMetadata");
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Some(ev)) = pb_watch.stream.poll_out(&mut cx) else {
+        panic!("protobuf watch produced no event");
+    };
+    assert_eq!(ev.event.as_str(), "ADDED");
+    let p: PartialObjectMetadata = pb_decode(&ev.body);
+    assert_eq!(p.metadata.name, "p");
+    assert_eq!(p.type_meta.kind, "PartialObjectMetadata");
+    // A protobuf `WatchEvent` frame: 4-byte big-endian length, then the event.
+    let len = u32::from_be_bytes(ev.framed[..4].try_into().unwrap()) as usize;
+    assert_eq!(len + 4, ev.framed.len());
+
+    // A protobuf-only watch of the object itself is still refused.
+    let (code, _) = json_of(call_raw(&api, Method::Get, &target, &[], "", PB));
+    assert_eq!(code, 406);
 }
 
 #[test]

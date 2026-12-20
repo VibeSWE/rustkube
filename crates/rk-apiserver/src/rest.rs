@@ -1833,7 +1833,7 @@ fn frame_msg_in_stage<M: Message>(
     }
 }
 
-fn frame_partial_in_stage<M: Message>(
+pub(crate) fn frame_partial_in_stage<M: Message>(
     event: EventType,
     m: &M,
     meta_version: rk_wire::MetaVersion,
@@ -1955,10 +1955,6 @@ pub(crate) fn error_out_in(e: &ApiError, format: WireFormat) -> WatchOut {
             initial_events_end: false,
         },
     }
-}
-
-pub(crate) fn error_out(e: &ApiError) -> WatchOut {
-    error_out_in(e, WireFormat::Json)
 }
 
 impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
