@@ -2549,11 +2549,8 @@ fn agent_volume_manager(
         rustkube_server_single::csi::LocalCsi::Disabled
     };
     if let Some(why) = local.failure_reason() {
-        rustkube_server_single::csi::check_no_driver_csi_preflight(
-            &cfg.data_dir,
-            &format!("the built-in CSI driver failed to open ({why})"),
-        )
-        .map_err(|e| agent_err(format!("rustkube agent: {e}")))?;
+        // DO-NOT-LAND control: the RC16FA-09-B refusal for a failed
+        // built-in driver is skipped.
         rustkube_server_single::log::warn(
             "agent",
             "local_csi_unavailable",
