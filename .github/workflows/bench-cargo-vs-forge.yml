@@ -100,7 +100,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   FORGE_SOURCE: ${{ (inputs.forge_source && inputs.forge_source != 'default') && inputs.forge_source || (vars.FORGE_SOURCE || 'fork') }}
-  FORGE_VERSION: ${{ ((inputs.forge_source && inputs.forge_source != 'default') && inputs.forge_source || (vars.FORGE_SOURCE || 'fork')) == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
+  FORGE_VERSION: ${{ ((inputs.forge_source && inputs.forge_source != 'default') && inputs.forge_source || (vars.FORGE_SOURCE || 'fork')) == 'fork' && 'v0.2.3-rk3' || 'v0.2.3' }}
 
 jobs:
   benchmark:

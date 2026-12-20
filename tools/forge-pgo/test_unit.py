@@ -155,7 +155,7 @@ class Launcher(unittest.TestCase):
 
     def test_unwind_tables_default_depends_on_forge_source(self):
         self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'fork'}, 'linux'))
-        self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_VERSION': 'v0.2.3-rk2'}, 'linux'))
+        self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_VERSION': 'v0.2.3-rk3'}, 'linux'))
         self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'fork', 'RUSTKUBE_UNWIND_TABLES': '1'}, 'linux'))
         self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'upstream'}, 'linux'))
 

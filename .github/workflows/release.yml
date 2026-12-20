@@ -57,7 +57,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
-  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk3' || 'v0.2.3' }}
   TAG: ${{ inputs.tag || github.ref_name }}
   # 'true' only for a workflow_dispatch dry run (inputs are empty on a tag push).
   DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}

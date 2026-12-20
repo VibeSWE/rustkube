@@ -87,7 +87,7 @@ runs:
         esac
         forge_source=${INPUT_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}
         case "$forge_source" in
-          fork)     forge_version=${INPUT_FORGE_VERSION:-v0.2.3-rk2} ;;
+          fork)     forge_version=${INPUT_FORGE_VERSION:-v0.2.3-rk3} ;;
           upstream) forge_version=${INPUT_FORGE_VERSION:-v0.2.3} ;;
           *) echo "ERROR: forge-source must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
         esac
