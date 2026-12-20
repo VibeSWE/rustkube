@@ -351,8 +351,7 @@ pub fn check_startup_csi_preflight(config: &crate::ServerConfig) -> Result<(), c
         return Ok(());
     }
     if !config.local_csi {
-        return check_no_driver_csi_preflight(&config.data_dir, "--no-local-csi is set")
-            .map_err(preflight_blocked);
+        return Ok(());
     }
     let data_dir = resolve_abs_data_dir(&config.data_dir).map_err(|e| {
         crate::ServerError::new(
