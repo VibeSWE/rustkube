@@ -44,6 +44,7 @@
 //!   reloads persisted CRDs and resumes interrupted finalizations.
 
 pub(crate) mod convert_ctx;
+mod negotiate;
 pub(crate) mod object;
 pub(crate) mod rest;
 pub(crate) mod watch;

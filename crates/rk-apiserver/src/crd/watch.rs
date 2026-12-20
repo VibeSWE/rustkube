@@ -57,12 +57,13 @@ use serde_json::{Map, Value};
 
 use super::convert_ctx::{ConversionCache, MAX_ROUNDS, Resolving, resolve_owned, run_sync};
 use super::object::decode_storage;
+use super::object::stored_meta;
 use super::rest::{CrRef, CrSelectors, partial};
 use crate::error::{ApiError, ApiResult};
 use crate::pipeline::{ApiPipeline, Clock, decode_stored, parse_rv, rv_string};
 use crate::rest::{
     CachedFrame, RestWatch, WatchCacheKey, WatchCacheSubject, WatchCacheTarget, WatchFrameCache,
-    WatchOut, copy_short, frame_json_in_stage,
+    WatchOut, copy_short, frame_json_in_stage, frame_partial_in_stage,
 };
 use crate::watch::{
     FreshOpener, INITIAL_EVENTS_END, ThreadAlarm, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened,
@@ -78,8 +79,19 @@ pub(crate) enum WatchTarget {
     /// relative to "now" at each event and `columnDefinitions` are sent with
     /// the first event only (upstream `handlers/response.go:80-99`).
     Table(IncludeObject, &'static str),
-    /// `meta.k8s.io` `PartialObjectMetadata` of `apiVersion`.
-    Partial(&'static str),
+    /// `meta.k8s.io` `PartialObjectMetadata` of `apiVersion`, framed as JSON
+    /// or (meta codecs, upstream `targetEncodingForTransform`) protobuf.
+    Partial(&'static str, WireFormat),
+}
+
+impl WatchTarget {
+    /// Event framing: protobuf only for a protobuf partial-metadata watch.
+    pub(crate) const fn format(self) -> WireFormat {
+        match self {
+            Self::Partial(_, format) => format,
+            Self::Object | Self::Table(_, _) => WireFormat::Json,
+        }
+    }
 }
 
 enum Item {
@@ -491,7 +503,7 @@ impl<W: WatchCursor> CrWatch<W> {
         };
         let cache_target = match self.target {
             WatchTarget::Object => WatchCacheTarget::Object,
-            WatchTarget::Partial(mav) => WatchCacheTarget::Partial(meta_ver(mav)),
+            WatchTarget::Partial(mav, _) => WatchCacheTarget::Partial(meta_ver(mav)),
             WatchTarget::Table(include, mav) => WatchCacheTarget::Table {
                 meta_version: meta_ver(mav),
                 include_object: include,
@@ -513,7 +525,7 @@ impl<W: WatchCursor> CrWatch<W> {
                 event_rev,
             },
             event,
-            format: WireFormat::Json,
+            format: self.target.format(),
             target: cache_target,
         })
     }
@@ -666,7 +678,7 @@ impl<W: WatchCursor> CrWatch<W> {
         };
         let cache_target = match self.target {
             WatchTarget::Object => WatchCacheTarget::Object,
-            WatchTarget::Partial(mav) => WatchCacheTarget::Partial(meta_ver(mav)),
+            WatchTarget::Partial(mav, _) => WatchCacheTarget::Partial(meta_ver(mav)),
             WatchTarget::Table(include, mav) => WatchCacheTarget::Table {
                 meta_version: meta_ver(mav),
                 include_object: if bookmark && end && include == IncludeObject::None {
@@ -711,7 +723,7 @@ impl<W: WatchCursor> CrWatch<W> {
         Some(WatchCacheKey {
             subject,
             event,
-            format: WireFormat::Json,
+            format: self.target.format(),
             target: cache_target,
         })
     }
@@ -758,7 +770,16 @@ impl<W: WatchCursor> CrWatch<W> {
                 rk_crd::gojson::to_writer(out, obj)
                     .map_err(|e| ApiError::internal(format!("failed to encode event: {e}")))
             }),
-            WatchTarget::Partial(mav) => {
+            WatchTarget::Partial(mav, WireFormat::Protobuf) => {
+                stored_meta(obj).and_then(|metadata| {
+                    let p = rk_api_meta::PartialObjectMetadata {
+                        type_meta: rk_api_meta::TypeMeta::new(mav, "PartialObjectMetadata"),
+                        metadata,
+                    };
+                    frame_partial_in_stage(event, &p, meta_version_of(mav), WireFormat::Protobuf)
+                })
+            }
+            WatchTarget::Partial(mav, _) => {
                 let p = partial(obj, mav);
                 frame_json_in_stage(event, |out| {
                     rk_crd::gojson::to_writer(out, &p)
@@ -798,7 +819,7 @@ impl<W: WatchCursor> CrWatch<W> {
                 }
                 framed.into_watch_out(event, rv, end)
             }
-            Err(e) => error_out(&e),
+            Err(e) => error_out(&e, self.target.format()),
         }
     }
 
@@ -824,7 +845,7 @@ impl<W: WatchCursor> CrWatch<W> {
                 let b = self.bookmark_object(rev, end);
                 self.encode_obj(EventType::Bookmark, &b, true, end, None)
             }
-            Item::Error(s) => error_out(&ApiError::from_status(*s)),
+            Item::Error(s) => error_out(&ApiError::from_status(*s), self.target.format()),
         }
     }
 }
@@ -854,8 +875,17 @@ impl<W: WatchCursor> CrWatch<W> {
     }
 }
 
-fn error_out(e: &ApiError) -> WatchOut {
-    crate::rest::error_out(e)
+fn error_out(e: &ApiError, format: WireFormat) -> WatchOut {
+    crate::rest::error_out_in(e, format)
+}
+
+/// The `meta.k8s.io` version of a transform `apiVersion`.
+fn meta_version_of(mav: &str) -> rk_wire::MetaVersion {
+    if mav == "meta.k8s.io/v1beta1" {
+        rk_wire::MetaVersion::V1Beta1
+    } else {
+        rk_wire::MetaVersion::V1
+    }
 }
 
 impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {

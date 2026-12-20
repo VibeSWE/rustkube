@@ -35,12 +35,14 @@ use rk_store_api::{
     StoreError, TxnReturnFlags, WriteOp, check_batch_object_size,
 };
 use rk_wire::{
-    EndpointKind, Negotiated, NegotiationContext, RequestInfo, ServedFormats, Target, Verb,
-    WireError, WireFormat,
+    EndpointKind, Negotiated, RequestInfo, ServedFormats, Target, Verb, WireError, WireFormat,
 };
 use serde_json::{Map, Value};
 
 use super::convert_ctx::with_conversions;
+use super::negotiate::{
+    encode_cr_partial, encode_cr_partial_list_protobuf, negotiate, negotiate_scale,
+};
 use super::object::{
     CrRetype, Scope, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, decode_write,
     encode_storage, field_of, get_path, meta_of, put_status, ratchet_candidate, set_meta, set_path,
@@ -851,27 +853,10 @@ async fn collect_cr_list_page(
     Ok((continue_after, last_key))
 }
 
-/// JSON-only content negotiation of a custom resource endpoint.
-const CR_SERVED: ServedFormats = ServedFormats::JSON_ONLY.with(WireFormat::Yaml);
+/// Formats a custom resource itself is served (and decoded) in.
+pub(super) const CR_SERVED: ServedFormats = ServedFormats::JSON_ONLY.with(WireFormat::Yaml);
 
-fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
-    let served = if endpoint == EndpointKind::Watch {
-        ServedFormats::JSON_ONLY
-    } else {
-        CR_SERVED
-    };
-    rk_wire::negotiate_output(
-        accept,
-        &NegotiationContext {
-            served,
-            endpoint,
-            tables: true,
-        },
-    )
-    .map_err(|e| ApiError::wire(&e))
-}
-
-fn encode_cr_value(v: &Value, format: WireFormat, pretty: bool) -> ApiResult<Vec<u8>> {
+pub(super) fn encode_cr_value(v: &Value, format: WireFormat, pretty: bool) -> ApiResult<Vec<u8>> {
     if format == WireFormat::Yaml {
         let j = json(v, false)?;
         let mut out = Vec::new();
@@ -1329,7 +1314,7 @@ where
                 self.cr_object_reply(c, r, n, 200, &obj, Vec::new())
             }
             (Verb::Get, "scale") => {
-                let n = negotiate(c.req.accept, EndpointKind::Get)?;
+                let n = negotiate_scale(c.req.accept, EndpointKind::Get)?;
                 Self::validate_table_opts(c, n)?;
                 let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
                 self.scale_object_reply(c, n, 200, &scale_of(r, &obj, true)?)
@@ -1943,11 +1928,7 @@ where
                 let t = rk_crd::table::table(&r.ver, core::iter::once(obj), &meta, &opts);
                 encode_cr_value(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata => encode_cr_value(
-                &partial(obj, n.meta_version.api_version()),
-                n.format,
-                pretty,
-            )?,
+            Target::PartialObjectMetadata => encode_cr_partial(obj, n, pretty)?,
             // Upstream `endpoints/handlers/response.go:438`.
             Target::PartialObjectMetadataList => {
                 return Err(ApiError::not_acceptable(
@@ -2018,6 +1999,9 @@ where
                 return Err(ApiError::not_acceptable(
                     "you requested PartialObjectMetadata, but the requested object is a list (*unstructured.UnstructuredList)",
                 ));
+            }
+            Target::PartialObjectMetadataList if n.format == WireFormat::Protobuf => {
+                encode_cr_partial_list_protobuf(meta, &items, n.meta_version)?
             }
             Target::PartialObjectMetadataList => {
                 let mav = n.meta_version.api_version();
@@ -2243,7 +2227,7 @@ where
                 n.meta_version.api_version(),
             ),
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
-                WatchTarget::Partial(n.meta_version.api_version())
+                WatchTarget::Partial(n.meta_version.api_version(), n.format)
             }
         };
         // Unset RV (omitted or `""`) is a linearizable "most recent" watch —
@@ -2271,7 +2255,7 @@ where
         let timeout = Some(crate::rest::watch_timeout(q.timeout_seconds(), jitter));
         Ok(RestReply::Watch(WatchResponse {
             content_type: n.content_type(),
-            format: WireFormat::Json,
+            format: target.format(),
             stream: Box::new(stream),
             timeout,
             warnings: Vec::new(),
@@ -3082,7 +3066,7 @@ where
     // -----------------------------------------------------------------------
 
     async fn cr_put_scale_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let n = negotiate_scale(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
         let (scale, warnings) = decode_typed::<Scale>(c.req, c.q())?;
         let out = self.cr_write_scale(c, r, &scale, None).await?;
@@ -3090,7 +3074,7 @@ where
     }
 
     async fn cr_patch_scale_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
+        let n = negotiate_scale(c.req.accept, EndpointKind::Other)?;
         let kind = patch_kind(c.req.content_type)?;
         if kind == Some(PatchKind::Strategic) {
             return Err(ApiError::unsupported_patch(NO_STRATEGIC_MERGE));
@@ -4314,15 +4298,10 @@ fn map_cr_patch_decode_err(
 }
 
 fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResult<RestReply> {
-    let format = if n.format == WireFormat::Yaml {
-        WireFormat::Yaml
-    } else {
-        WireFormat::Json
-    };
     Ok(RestReply::Response(RestResponse {
         code,
         content_type: n.content_type(),
-        body: encode_msg(s, format, c.pretty(n))?,
+        body: encode_msg(s, n.format, c.pretty(n))?,
         resource_version: s.metadata.resource_version.clone(),
         ..RestResponse::default()
     }))

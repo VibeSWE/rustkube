@@ -13,8 +13,14 @@ use crate::parser::parse_path_expression_maybe_braced;
 ///
 /// `list_node` may identify the array node directly (for example a List's `items` node) or
 /// an object containing an `items` array. Missing/null values sort first. Values compare
-/// numerically when both are numbers (exact `i64`/`f64` total order), lexicographically when
-/// both are strings (matching upstream `kubectl --sort-by`), and by boolean order for booleans.
+/// numerically when both are numbers (exact `i64`/`f64` total order) and by boolean order for
+/// booleans. Two strings compare as Kubernetes `resource.Quantity` values when both parse as
+/// quantities (`64Mi < 1G`, `250m < 0.5`), and byte-wise otherwise, as upstream
+/// `kubectl --sort-by` (`sorter.go` `isLess`) does. Upstream mixes the two rules for a
+/// quantity/non-quantity pair, which is not transitive (`"2" < "10" < "15a" < "2"`); here every
+/// quantity sorts before every non-quantity string so the comparator stays a total order.
+/// That only differs from upstream where upstream's own order is cyclic, because a
+/// non-quantity string that sorts byte-wise before a quantity must start with a byte `<= b'9'`.
 /// Ties retain their original relative order.
 ///
 /// # Errors
@@ -118,10 +124,32 @@ fn compare_nodes(doc: &DynDoc, left: NodeId, right: NodeId) -> Ordering {
         (Some(DynNode::Int(x)), Some(DynNode::Float(y))) => cmp_int_float(*x, *y),
         (Some(DynNode::Float(x)), Some(DynNode::Int(y))) => cmp_int_float(*y, *x).reverse(),
         (Some(DynNode::Float(x)), Some(DynNode::Float(y))) => x.total_cmp(y),
-        (Some(DynNode::Str(x)), Some(DynNode::Str(y))) => doc.str_span(*x).cmp(doc.str_span(*y)),
+        (Some(DynNode::Str(x)), Some(DynNode::Str(y))) => {
+            compare_strings(doc.str_span(*x), doc.str_span(*y))
+        }
         (Some(DynNode::Bool(x)), Some(DynNode::Bool(y))) => x.cmp(y),
         _ => Ordering::Equal,
     }
+}
+
+/// Upstream `isLess` string rule, made total: quantities (by exact nano-unit value) first,
+/// then non-quantity strings byte-wise.
+fn compare_strings(left: &str, right: &str) -> Ordering {
+    match (sort_quantity_nanos(left), sort_quantity_nanos(right)) {
+        (Some(left_value), Some(right_value)) => left_value.cmp(&right_value),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => left.cmp(right),
+    }
+}
+
+/// Sort key matching upstream `resource.ParseQuantity` + `Quantity.Cmp`: no surrounding
+/// whitespace is accepted, and precision finer than nano rounds away from zero.
+fn sort_quantity_nanos(input: &str) -> Option<i128> {
+    if input.trim().len() != input.len() {
+        return None;
+    }
+    parse_quantity_scaled(input, 9, true)
 }
 
 /// Exact strict total order between an `i64` and an `f64`, avoiding `i64 as f64`
@@ -167,7 +195,12 @@ fn cmp_int_float(int_val: i64, float_val: f64) -> Ordering {
 /// be an optional sign, integer/decimal digits, and an optional binary or decimal SI suffix
 /// (or a decimal exponent).
 pub fn parse_quantity_millis(input: &str) -> Option<i128> {
-    let trimmed = input.trim();
+    parse_quantity_scaled(input.trim(), 3, false)
+}
+
+/// Parses a quantity into `10^-unit_power` units. Precision finer than the unit truncates
+/// toward zero, or rounds away from zero when `round_away` is set (upstream `inf.RoundUp`).
+fn parse_quantity_scaled(trimmed: &str, unit_power: i32, round_away: bool) -> Option<i128> {
     if trimmed.is_empty() {
         return None;
     }
@@ -216,7 +249,7 @@ pub fn parse_quantity_millis(input: &str) -> Option<i128> {
     } else {
         mantissa.checked_mul(1i128.checked_shl(binary_shift)?)?
     };
-    let power = 3i32
+    let power = unit_power
         .checked_add(decimal_exponent)?
         .checked_sub(fractional_digits)?;
     if power >= 0 {
@@ -225,9 +258,14 @@ pub fn parse_quantity_millis(input: &str) -> Option<i128> {
     } else {
         let divisor_power = power.checked_neg().and_then(|v| u32::try_from(v).ok())?;
         if divisor_power <= 38 {
-            magnitude /= pow10_quantity(divisor_power)?;
+            let divisor = pow10_quantity(divisor_power)?;
+            let inexact = magnitude % divisor != 0;
+            magnitude /= divisor;
+            if round_away && inexact {
+                magnitude = magnitude.checked_add(1)?;
+            }
         } else {
-            magnitude = 0;
+            magnitude = i128::from(round_away && magnitude != 0);
         }
     }
     if negative {
