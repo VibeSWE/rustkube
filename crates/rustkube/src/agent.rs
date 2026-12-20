@@ -7519,8 +7519,11 @@ mod tests {
             .await
             .expect("join")
             .expect("teardown");
-        until("stage released after unpublish", || {
+        // `volumes_in_use` clears before the disk record the restart reads: wait for both.
+        until("stage released and its record persisted", || {
             mgr.volumes_in_use().is_empty()
+                && rustkube_server_single::csi::recorded_csi_publications(&failed.data_dir)
+                    .is_ok_and(|pubs| pubs.is_empty())
         })
         .await;
         drop(mgr);
