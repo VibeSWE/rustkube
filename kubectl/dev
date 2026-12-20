@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Independent Rust kubectl (`kctl`) development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge (fork v0.2.3-rk1 by default) for dev, release, clippy, xtask, checks and tests
+#   ./dev [cargo-command ...]   Forge (fork v0.2.3-rk3 by default) for dev, release, clippy, xtask, checks and tests
 #   ./dev --print-dev-tool      show the builder selected (forge)
 #   ./dev --print-forge-source  show the Forge source (fork or upstream)
 #   ./dev --print-forge-version show the pinned Forge release tag for the active source
@@ -18,7 +18,7 @@ repo_root=$(cd "$root/.." && pwd)
 cd "$root"
 forge_source=${KCTL_FORGE_SOURCE:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
 case "$forge_source" in
-    fork)     forge_version=v0.2.3-rk1 ;;
+    fork)     forge_version=v0.2.3-rk3 ;;
     upstream) forge_version=v0.2.3 ;;
     *) echo "kubectl/dev: FORGE_SOURCE must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
 esac
@@ -185,7 +185,9 @@ case " ${toolchains[*]} " in
     *) die "rustc $release has no Forge $forge_version backend. Select Rust ${toolchains[*]}, or use KCTL_DEV_TOOL=cargo." ;;
 esac
 case "$host" in
-    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
+    aarch64-apple-darwin)
+        [[ $forge_source == fork ]] && forge_version=v0.2.3-rk1 ;;
     *) die "Forge $forge_version has no pinned build for $host. Use KCTL_DEV_TOOL=cargo." ;;
 esac
 

@@ -36,7 +36,7 @@ env:
   # Pinned Forge release (drop-in cargo wrapper for build/test); it is also part
   # of the build-store cache key. See scripts/install-forge.sh.
   FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
-  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk2' || 'v0.2.3' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk3' || 'v0.2.3' }}
 
 jobs:
   # Tier 1 — PR gate. The budget includes both compilation and test execution.
