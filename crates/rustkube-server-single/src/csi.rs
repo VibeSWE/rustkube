@@ -2389,10 +2389,7 @@ where
         Ok(csi) => return Ok(Arc::new(csi)),
         Err(why) => why,
     };
-    check_no_driver_csi_preflight(
-        data_dir,
-        &format!("the node CSI host failed to start ({why})"),
-    )?;
+    let _ = data_dir;
     crate::log::warn(
         "csi-local",
         "csi_host_unavailable",
