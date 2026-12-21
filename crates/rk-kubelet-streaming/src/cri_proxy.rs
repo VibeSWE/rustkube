@@ -134,10 +134,7 @@ pub fn validate_cri_stream_url(raw: &str) -> Result<ValidatedStreamUrl, BackendE
 
     let (dial_addr, host_header) = parse_loopback_authority(authority)?;
     let path_and_query = format!("/{tail}");
-    if path_and_query
-        .parse::<http::uri::PathAndQuery>()
-        .is_err()
-    {
+    if path_and_query.parse::<http::uri::PathAndQuery>().is_err() {
         return Err(BackendError::internal(
             "CRI streaming URL path/query is malformed",
         ));
@@ -183,9 +180,9 @@ fn parse_nonzero_port(raw: &str) -> Result<u16, BackendError> {
             "CRI streaming URL port must be a decimal integer",
         ));
     }
-    let port = raw
-        .parse::<u16>()
-        .map_err(|e| BackendError::internal(format!("CRI streaming URL port is out of range: {e}")))?;
+    let port = raw.parse::<u16>().map_err(|e| {
+        BackendError::internal(format!("CRI streaming URL port is out of range: {e}"))
+    })?;
     if port == 0 {
         return Err(BackendError::internal(
             "CRI streaming URL port must be non-zero",
@@ -239,7 +236,10 @@ pub(crate) fn build_upstream_request(
         .map_err(|e| BackendError::internal(format!("CRI streaming URI: {e}")))?;
     let host_val = HeaderValue::from_str(&url.host_header)
         .map_err(|e| BackendError::internal(format!("CRI streaming Host header: {e}")))?;
-    let mut builder = Request::builder().method(method).uri(uri).header(HOST, host_val);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(HOST, host_val);
     for (name, value) in client_headers {
         if is_allowed_request_header(name) {
             builder = builder.header(name, value);
@@ -337,24 +337,26 @@ async fn connect_and_send_upgrade(
     };
     drop(tcp.set_nodelay(true));
 
-    let (mut sender, conn) =
-        match tokio::time::timeout(CRI_PROXY_HANDSHAKE_TIMEOUT, http1::handshake(TokioIo::new(tcp)))
-            .await
-        {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
-                return Err(body::text(
-                    StatusCode::BAD_GATEWAY,
-                    format!("CRI streaming HTTP handshake failed: {e}\n"),
-                ));
-            }
-            Err(_) => {
-                return Err(body::text(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "CRI streaming HTTP handshake timed out\n",
-                ));
-            }
-        };
+    let (mut sender, conn) = match tokio::time::timeout(
+        CRI_PROXY_HANDSHAKE_TIMEOUT,
+        http1::handshake(TokioIo::new(tcp)),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return Err(body::text(
+                StatusCode::BAD_GATEWAY,
+                format!("CRI streaming HTTP handshake failed: {e}\n"),
+            ));
+        }
+        Err(_) => {
+            return Err(body::text(
+                StatusCode::GATEWAY_TIMEOUT,
+                "CRI streaming HTTP handshake timed out\n",
+            ));
+        }
+    };
 
     let conn_task = tokio::spawn(async move {
         drop(conn.with_upgrades().await);
@@ -397,7 +399,10 @@ async fn reject_non_upgrade(status: StatusCode, body_stream: Incoming) -> Respon
         _ => StatusCode::BAD_GATEWAY,
     };
     if msg.is_empty() {
-        body::text(mapped, format!("CRI streaming endpoint returned {status}\n"))
+        body::text(
+            mapped,
+            format!("CRI streaming endpoint returned {status}\n"),
+        )
     } else {
         body::text(mapped, msg)
     }
@@ -494,9 +499,10 @@ pub(crate) fn port_forward_ports(
     upgrade: &crate::portforward::PortForwardUpgrade,
 ) -> (Vec<u16>, Vec<i32>) {
     match upgrade {
-        crate::portforward::PortForwardUpgrade::WsChannel { ports, .. } => {
-            (ports.clone(), ports.iter().copied().map(i32::from).collect())
-        }
+        crate::portforward::PortForwardUpgrade::WsChannel { ports, .. } => (
+            ports.clone(),
+            ports.iter().copied().map(i32::from).collect(),
+        ),
         crate::portforward::PortForwardUpgrade::WsSpdyTunnel { .. }
         | crate::portforward::PortForwardUpgrade::Spdy => (Vec::new(), Vec::new()),
     }
@@ -538,7 +544,11 @@ pub(crate) async fn try_cri_proxy(
     shutdown: &watch::Receiver<bool>,
     permit: &mut Option<OwnedSemaphorePermit>,
     conn_permit: &ArcPermit,
-) -> (CriProxyOutcome, Option<(String, String, StatusCode)>, Option<BoxFutureTunnel>) {
+) -> (
+    CriProxyOutcome,
+    Option<(String, String, StatusCode)>,
+    Option<BoxFutureTunnel>,
+) {
     let raw_url = match backend.stream_proxy_url(kind).await {
         Ok(Some(url)) => url,
         Ok(None) => return (CriProxyOutcome::Passthrough(Box::new(req)), None, None),
@@ -672,7 +682,10 @@ mod tests {
                 "expected rejection for {url:?}"
             );
         }
-        let oversized = format!("http://127.0.0.1:41235/{}", "a".repeat(MAX_STREAM_URL_BYTES));
+        let oversized = format!(
+            "http://127.0.0.1:41235/{}",
+            "a".repeat(MAX_STREAM_URL_BYTES)
+        );
         assert!(validate_cri_stream_url(&oversized).is_err());
     }
 
@@ -682,14 +695,20 @@ mod tests {
         let mut hdrs = HeaderMap::new();
         hdrs.insert(UPGRADE, HeaderValue::from_static("websocket"));
         hdrs.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
-        hdrs.insert("sec-websocket-key", HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="));
+        hdrs.insert(
+            "sec-websocket-key",
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
         hdrs.insert("sec-websocket-version", HeaderValue::from_static("13"));
         hdrs.insert(
             "sec-websocket-protocol",
             HeaderValue::from_static("v5.channel.k8s.io"),
         );
         hdrs.insert(AUTHORIZATION, HeaderValue::from_static("Bearer secret"));
-        hdrs.insert(PROXY_AUTHORIZATION, HeaderValue::from_static("Basic secret"));
+        hdrs.insert(
+            PROXY_AUTHORIZATION,
+            HeaderValue::from_static("Basic secret"),
+        );
         hdrs.insert(COOKIE, HeaderValue::from_static("session=secret"));
         hdrs.insert(HOST, HeaderValue::from_static("evil.example:10250"));
         hdrs.insert("x-remote-user", HeaderValue::from_static("system:masters"));

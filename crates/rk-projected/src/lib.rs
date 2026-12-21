@@ -62,9 +62,9 @@ pub use sources::{
     configmap_payload, deduplicate_pem_certificates, downward_api_payload, format_map, go_quote,
     pod_certificate_payload, projected_payload, secret_payload, token_file_mode, token_payload,
 };
-pub use token::{MAX_REFRESH_INTERVAL_SECONDS, TokenLifetime, unix_seconds};
 #[cfg(target_os = "linux")]
 pub use token::TokenRotator;
+pub use token::{MAX_REFRESH_INTERVAL_SECONDS, TokenLifetime, unix_seconds};
 #[cfg(target_os = "linux")]
 pub use writer::{
     AtomicWriter, DATA_DIR_NAME, NEW_DATA_DIR_NAME, SweepReport, WriteOutcome, is_generation_name,

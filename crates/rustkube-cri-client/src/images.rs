@@ -29,10 +29,9 @@ impl ImageService for CriImageService {
         let client = self.client.clone();
         let image = image.to_owned();
         async move {
-            let found = client
-                .image_status(&image)
-                .await
-                .map_err(|e| Error::new(ErrorKind::Image, format!("CRI ImageStatus {image:?}: {e}")))?;
+            let found = client.image_status(&image).await.map_err(|e| {
+                Error::new(ErrorKind::Image, format!("CRI ImageStatus {image:?}: {e}"))
+            })?;
             Ok(found.map(|img| {
                 let image_id = img
                     .repo_digests
@@ -68,10 +67,9 @@ impl ImageService for CriImageService {
                     ),
                 ));
             }
-            let image_id = client
-                .pull_image(&image, None, None)
-                .await
-                .map_err(|e| Error::new(ErrorKind::Image, format!("CRI PullImage {image:?}: {e}")))?;
+            let image_id = client.pull_image(&image, None, None).await.map_err(|e| {
+                Error::new(ErrorKind::Image, format!("CRI PullImage {image:?}: {e}"))
+            })?;
             Ok(ImageRef {
                 image,
                 image_id,

@@ -61,7 +61,10 @@ fn parse_optional_id(label: &str, v: Option<&proto::Int64Value>) -> Result<u32, 
         Some(iv) => u32::try_from(iv.value).map_err(|e| {
             Status::new(
                 Code::InvalidArgument,
-                format!("{label} must be within 0..=u32::MAX (got {}): {e}", iv.value),
+                format!(
+                    "{label} must be within 0..=u32::MAX (got {}): {e}",
+                    iv.value
+                ),
             )
         }),
     }
@@ -208,7 +211,10 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             .list_sandboxes()
             .await
             .map_err(|e| map_rt_err("list_sandboxes", &e))?;
-        let Some(sb) = sandboxes.into_iter().find(|s| s.pod_uid == req.pod_sandbox_id) else {
+        let Some(sb) = sandboxes
+            .into_iter()
+            .find(|s| s.pod_uid == req.pod_sandbox_id)
+        else {
             return Err(Status::new(
                 Code::NotFound,
                 format!("pod sandbox {:?} not found", req.pod_sandbox_id),

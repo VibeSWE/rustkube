@@ -6915,7 +6915,8 @@ async fn cri_streaming_proxy_tunnels_and_enforces_security_invariants() {
     // Start a mock loopback CRI streaming HTTP/1.1 server.
     let cri_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cri_addr = cri_listener.local_addr().unwrap();
-    let seen_paths: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_paths: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_paths_srv = Arc::clone(&seen_paths);
     let cri_task = tokio::spawn(async move {
         while let Ok((tcp, _)) = cri_listener.accept().await {
@@ -6941,9 +6942,7 @@ async fn cri_streaming_proxy_tunnels_and_enforces_security_invariants() {
                             "Cookie header leaked to CRI streaming server"
                         );
                         assert_eq!(
-                            req.headers()
-                                .get("host")
-                                .and_then(|v| v.to_str().ok()),
+                            req.headers().get("host").and_then(|v| v.to_str().ok()),
                             Some(cri_addr.to_string().as_str())
                         );
 

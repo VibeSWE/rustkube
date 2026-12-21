@@ -9,7 +9,9 @@ use bytes::Bytes;
 use rk_csi_node::proto::Message;
 use rk_csi_node::server::{GrpcHandler, decode_request};
 use rk_csi_node::{Code, Status};
-use rk_kubelet::runtime::{ContainerInfo, ContainerRunState, ImageService, PodRuntime, SandboxInfo};
+use rk_kubelet::runtime::{
+    ContainerInfo, ContainerRunState, ImageService, PodRuntime, SandboxInfo,
+};
 
 use crate::policy::{AccessMode, RpcDisposition, classify_method};
 use crate::proto;
@@ -284,8 +286,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
                         return false;
                     }
                 }
-                f.label_selector.is_empty()
-                    || labels_match(&sandbox_labels(sb), &f.label_selector)
+                f.label_selector.is_empty() || labels_match(&sandbox_labels(sb), &f.label_selector)
             })
             .map(sandbox_to_proto)
             .collect();
@@ -305,7 +306,10 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             .list_sandboxes()
             .await
             .map_err(|e| map_rt_err("list_sandboxes", &e))?;
-        let Some(sb) = sandboxes.into_iter().find(|s| s.pod_uid == req.pod_sandbox_id) else {
+        let Some(sb) = sandboxes
+            .into_iter()
+            .find(|s| s.pod_uid == req.pod_sandbox_id)
+        else {
             return Err(Status::new(
                 Code::NotFound,
                 format!("pod sandbox {:?} not found", req.pod_sandbox_id),
@@ -379,8 +383,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
                         return false;
                     }
                 }
-                f.label_selector.is_empty()
-                    || labels_match(&container_labels(c), &f.label_selector)
+                f.label_selector.is_empty() || labels_match(&container_labels(c), &f.label_selector)
             })
             .map(container_to_proto)
             .collect();
@@ -462,8 +465,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
                 if !f.pod_sandbox_id.is_empty() && c.pod_uid != f.pod_sandbox_id {
                     return false;
                 }
-                f.label_selector.is_empty()
-                    || labels_match(&container_labels(c), &f.label_selector)
+                f.label_selector.is_empty() || labels_match(&container_labels(c), &f.label_selector)
             })
             .map(container_stats_to_proto)
             .collect();
@@ -483,7 +485,10 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             .list_sandboxes()
             .await
             .map_err(|e| map_rt_err("list_sandboxes", &e))?;
-        let Some(sb) = sandboxes.into_iter().find(|s| s.pod_uid == req.pod_sandbox_id) else {
+        let Some(sb) = sandboxes
+            .into_iter()
+            .find(|s| s.pod_uid == req.pod_sandbox_id)
+        else {
             return Err(Status::new(
                 Code::NotFound,
                 format!("pod sandbox {:?} not found", req.pod_sandbox_id),
@@ -511,8 +516,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
                 if !f.id.is_empty() && sb.pod_uid != f.id {
                     return false;
                 }
-                f.label_selector.is_empty()
-                    || labels_match(&sandbox_labels(sb), &f.label_selector)
+                f.label_selector.is_empty() || labels_match(&sandbox_labels(sb), &f.label_selector)
             })
             .map(sandbox_stats_to_proto)
             .collect();
@@ -681,9 +685,7 @@ impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
             "/runtime.v1.RuntimeService/StartContainer" => {
                 self.handle_start_container(request).await
             }
-            "/runtime.v1.RuntimeService/StopContainer" => {
-                self.handle_stop_container(request).await
-            }
+            "/runtime.v1.RuntimeService/StopContainer" => self.handle_stop_container(request).await,
             "/runtime.v1.RuntimeService/RemoveContainer" => {
                 self.handle_remove_container(request).await
             }

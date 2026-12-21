@@ -336,7 +336,10 @@ mod tests {
         assert_eq!(validate_socket_mode(0o600), Ok(0o600));
         assert_eq!(validate_socket_mode(0o660), Ok(0o660));
         for bad in [0o666, 0o644, 0o604, 0o602, 0o601, 0o700, 0o777, 0o4600] {
-            assert!(validate_socket_mode(bad).is_err(), "mode {bad:#o} must fail");
+            assert!(
+                validate_socket_mode(bad).is_err(),
+                "mode {bad:#o} must fail"
+            );
         }
     }
 
@@ -433,7 +436,10 @@ mod tests {
             );
         }
         assert_eq!(
-            classify_method(AccessMode::ReadOnly, "/runtime.v1.RuntimeService/UnknownRpc"),
+            classify_method(
+                AccessMode::ReadOnly,
+                "/runtime.v1.RuntimeService/UnknownRpc"
+            ),
             RpcDisposition::Unimplemented
         );
     }

@@ -37,9 +37,10 @@ pub(super) fn select_agent_runtime(f: &CommonFlags) -> Result<AgentRuntime, Stri
     if let Some(cri_socket) = &f.cri_endpoint {
         return Ok(AgentRuntime::Cri {
             socket: cri_socket.clone(),
-            staging_root: f.cri_staging_root.clone().unwrap_or_else(|| {
-                PathBuf::from(rustkube_server_single::DEFAULT_CRI_STAGING_ROOT)
-            }),
+            staging_root: f
+                .cri_staging_root
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(rustkube_server_single::DEFAULT_CRI_STAGING_ROOT)),
         });
     }
     if f.fake {
@@ -58,9 +59,10 @@ pub(super) fn select_agent_runtime(f: &CommonFlags) -> Result<AgentRuntime, Stri
                 .cni_bin
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
-            cgroup_parent: f.cgroup_parent.clone().unwrap_or_else(|| {
-                PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT)
-            }),
+            cgroup_parent: f
+                .cgroup_parent
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT)),
         })
     }
 }
@@ -92,11 +94,8 @@ pub(super) fn build_fake_kubelet(
     let runtime = Arc::new(FakeRuntime::new(clock.clone()));
     let rt = Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime)));
     let imgs = Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default())));
-    let cri_srv = super::cri_server::CriSocketGuard::maybe_start(
-        cfg,
-        Arc::clone(&rt),
-        Arc::clone(&imgs),
-    )?;
+    let cri_srv =
+        super::cri_server::CriSocketGuard::maybe_start(cfg, Arc::clone(&rt), Arc::clone(&imgs))?;
     let deps = Deps::<UnifiedKubeletEnv> {
         client: Arc::new(NodeClient::Remote(client)),
         runtime: rt,
@@ -209,11 +208,8 @@ pub(super) fn build_cri_kubelet(
     ));
     let rt = Arc::new(NodePodRuntime::Cri(Arc::clone(&runtime)));
     let imgs = Arc::new(NodeImageService::Oci(images));
-    let cri_srv = super::cri_server::CriSocketGuard::maybe_start(
-        cfg,
-        Arc::clone(&rt),
-        Arc::clone(&imgs),
-    )?;
+    let cri_srv =
+        super::cri_server::CriSocketGuard::maybe_start(cfg, Arc::clone(&rt), Arc::clone(&imgs))?;
     let deps = Deps::<UnifiedKubeletEnv> {
         client: Arc::new(NodeClient::Remote(client)),
         runtime: rt,
@@ -321,7 +317,10 @@ mod tests {
                 let mut extra = vec!["--cri-endpoint", "/run/containerd/containerd.sock"];
                 extra.extend_from_slice(conflict);
                 let err = run_parse(&extra).unwrap_err();
-                assert!(err.contains("--cri-endpoint excludes"), "{conflict:?}: {err}");
+                assert!(
+                    err.contains("--cri-endpoint excludes"),
+                    "{conflict:?}: {err}"
+                );
             }
 
             assert!(run_parse(&["--cri-endpoint", "relative.sock"]).is_err());

@@ -73,7 +73,6 @@ pub mod devices;
 pub mod devices;
 pub mod dns;
 pub mod downward;
-pub mod windows_sec;
 #[cfg(target_os = "linux")]
 pub mod dra;
 #[cfg(not(target_os = "linux"))]
@@ -103,7 +102,6 @@ pub mod node_drain;
 pub mod node_shutdown;
 pub mod pod_lookup;
 pub mod pod_resources;
-pub mod portable_volumes;
 #[cfg(target_os = "linux")]
 pub mod pod_resources_api;
 #[cfg(not(target_os = "linux"))]
@@ -112,6 +110,7 @@ pub mod pod_resources_api;
 pub(crate) mod pod_worker;
 #[cfg(not(target_os = "linux"))]
 pub(crate) mod pod_worker_portable;
+pub mod portable_volumes;
 pub mod prior_checkpoint;
 pub mod probes;
 pub mod router;
@@ -141,17 +140,18 @@ pub(crate) mod volumes_nfs;
 #[path = "volumes_nfs_portable.rs"]
 pub(crate) mod volumes_nfs;
 pub(crate) mod volumes_rro;
+pub mod windows_sec;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
 pub use config::KubeletConfig;
 pub use context::{Deps, KubeletEnv, PodRegistry, WorkerStage};
+#[cfg(not(target_os = "linux"))]
+pub use dra::DraPluginRegistry;
 pub use error::{Error, ErrorKind, Result};
 pub use log_layout::LogLayout;
 pub use manager::{Kubelet, KubeletStats};
 #[cfg(target_os = "linux")]
 pub use rk_csi_node::DraPluginRegistry;
-#[cfg(not(target_os = "linux"))]
-pub use dra::DraPluginRegistry;
 pub use status::KubeletPodLookup;
 
 const _: () = assert!(core::mem::size_of::<Error>() <= 24);

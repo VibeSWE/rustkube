@@ -60,8 +60,9 @@ pub(super) fn parse_socket_mode(raw: &str) -> Result<u32, String> {
 
 /// Parses a Unix UID for `--cri-socket-allowed-uid`.
 pub(super) fn parse_allowed_uid(raw: &str) -> Result<u32, String> {
-    raw.parse::<u32>()
-        .map_err(|e| format!("--cri-socket-allowed-uid {raw:?} must be a non-negative integer UID: {e}"))
+    raw.parse::<u32>().map_err(|e| {
+        format!("--cri-socket-allowed-uid {raw:?} must be a non-negative integer UID: {e}")
+    })
 }
 
 /// Validates `--expose-cri-socket` flags (fail closed on missing feature,
@@ -94,9 +95,7 @@ fn validate_config_with_feature(
         return Ok(());
     };
     if !feature_compiled {
-        return Err(
-            "--expose-cri-socket requires a build with --features cri-server".to_owned(),
-        );
+        return Err("--expose-cri-socket requires a build with --features cri-server".to_owned());
     }
     if cfg.allow_exec && !cfg.read_write {
         return Err("--cri-socket-allow-exec requires --cri-socket-rw".to_owned());
@@ -178,14 +177,13 @@ impl CriSocketGuard {
             } else {
                 rustkube_cri_server::AccessMode::ReadOnly
             };
-            srv_cfg.allowed_uids.clone_from(&cfg.cri_server.allowed_uids);
+            srv_cfg
+                .allowed_uids
+                .clone_from(&cfg.cri_server.allowed_uids);
             srv_cfg.image_fs_root = Some(cfg.data_dir.join("images"));
             let handle =
                 rustkube_cri_server::serve_cri(&srv_cfg, runtime, images).map_err(|e| {
-                    super::agent_err(format!(
-                        "expose CRI socket {}: {e}",
-                        socket_path.display()
-                    ))
+                    super::agent_err(format!("expose CRI socket {}: {e}", socket_path.display()))
                 })?;
             Ok(Self {
                 handle: Mutex::new(Some(handle)),

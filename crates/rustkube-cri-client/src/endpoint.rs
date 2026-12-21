@@ -446,7 +446,8 @@ mod tests {
     #[test]
     fn windows_named_pipe_local_only_and_sqos_invariants() {
         // Canonical local pipe forms (Win32 backslash & CRI URI) normalize to `\\.\pipe\<name>`.
-        let from_uri = CriEndpoint::parse("cri:npipe:////./pipe/containerd-containerd").expect("uri");
+        let from_uri =
+            CriEndpoint::parse("cri:npipe:////./pipe/containerd-containerd").expect("uri");
         assert!(from_uri.is_windows_pipe());
         assert_eq!(
             from_uri.windows_pipe(),
@@ -488,12 +489,12 @@ mod tests {
             "cri:npipe:////./pipe/bad\0pipe",
             "cri:npipe:////./pipe/bad:pipe",
         ] {
-            assert!(
-                CriEndpoint::parse(bad).is_err(),
-                "{bad:?} must be rejected"
-            );
+            assert!(CriEndpoint::parse(bad).is_err(), "{bad:?} must be rejected");
         }
-        let too_long = format!("cri:npipe:////./pipe/{}", "a".repeat(MAX_WINDOWS_PIPE_NAME + 1));
+        let too_long = format!(
+            "cri:npipe:////./pipe/{}",
+            "a".repeat(MAX_WINDOWS_PIPE_NAME + 1)
+        );
         assert!(CriEndpoint::parse(&too_long).is_err());
 
         // Cross-OS transport isolation: Unix host must refuse verifying a Windows named pipe.
@@ -502,7 +503,10 @@ mod tests {
 
         // Anti-impersonation SQOS bitmask matches `RustKube.N4WindowsNamedPipe`:
         // SECURITY_SQOS_PRESENT (0x0010_0000) set; SECURITY_IMPERSONATION (0x0002_0000) clear.
-        assert_eq!(WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS & 0x0010_0000, 0x0010_0000);
+        assert_eq!(
+            WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS & 0x0010_0000,
+            0x0010_0000
+        );
         assert_eq!(WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS & 0x0002_0000, 0);
     }
 }

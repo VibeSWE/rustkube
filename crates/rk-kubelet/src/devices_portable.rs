@@ -102,9 +102,7 @@ impl PluginSwitch {
     #[must_use]
     pub fn follow(&self, capable: Option<bool>) -> SwitchChange {
         if capable == Some(true) {
-            SwitchChange::Failed(
-                "device plugins are not supported on non-Linux hosts".to_owned(),
-            )
+            SwitchChange::Failed("device plugins are not supported on non-Linux hosts".to_owned())
         } else {
             SwitchChange::None
         }

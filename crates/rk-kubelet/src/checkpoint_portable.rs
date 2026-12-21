@@ -246,9 +246,12 @@ impl CheckpointDir {
         }
         let reads = self.fail_reads.load(Ordering::Relaxed);
         if reads > 0 {
-            let _ = self
-                .fail_reads
-                .compare_exchange(reads, reads - 1, Ordering::Relaxed, Ordering::Relaxed);
+            let _ = self.fail_reads.compare_exchange(
+                reads,
+                reads - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
             return Loaded::Unreadable("injected read failure".to_owned());
         }
         let raw = match &self.dir {

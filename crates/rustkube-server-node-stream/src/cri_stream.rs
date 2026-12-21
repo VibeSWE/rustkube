@@ -3,9 +3,9 @@
 
 use rk_kubelet_streaming::{BackendError, StreamProxyKind};
 
-use crate::{NodeRuntime, NodeStreamingBackend};
 #[cfg(feature = "cri")]
 use crate::runtime_error;
+use crate::{NodeRuntime, NodeStreamingBackend};
 
 /// Resolves an optional loopback CRI streaming URL for `kind` (`None` for
 /// `NodeRuntime::Fake` and `NodeRuntime::Rt`, which use local `ProcessIo` /

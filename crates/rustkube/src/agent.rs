@@ -1025,8 +1025,16 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 i += 1;
                 continue;
             }
-            "--cri-socket-rw" => { cri_server.read_write = bool_switch(flag, inline.as_deref())?; i += 1; continue; }
-            "--cri-socket-allow-exec" => { cri_server.allow_exec = bool_switch(flag, inline.as_deref())?; i += 1; continue; }
+            "--cri-socket-rw" => {
+                cri_server.read_write = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
+            "--cri-socket-allow-exec" => {
+                cri_server.allow_exec = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
             "--enable-proxy" | "--disable-proxy" => {
                 let on = flag == "--enable-proxy";
                 if proxy.is_some_and(|p| p != on) {
@@ -1117,8 +1125,12 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--cri-endpoint" => cri_endpoint = Some(PathBuf::from(value)),
             "--cri-staging-root" => cri_staging_root = Some(PathBuf::from(value)),
             "--expose-cri-socket" => cri_server.socket_path = Some(PathBuf::from(value)),
-            "--cri-socket-mode" => cri_server.socket_mode = Some(cri_server::parse_socket_mode(&value)?),
-            "--cri-socket-allowed-uid" => cri_server.allowed_uids.push(cri_server::parse_allowed_uid(&value)?),
+            "--cri-socket-mode" => {
+                cri_server.socket_mode = Some(cri_server::parse_socket_mode(&value)?)
+            }
+            "--cri-socket-allowed-uid" => cri_server
+                .allowed_uids
+                .push(cri_server::parse_allowed_uid(&value)?),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
             "--device-plugin-dir" => {
@@ -3014,7 +3026,11 @@ impl AgentKubelet {
                 let network = Arc::new(network);
                 let rt = Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime)));
                 let imgs = Arc::new(NodeImageService::Oci(images));
-                let cri_srv = cri_server::CriSocketGuard::maybe_start(cfg, Arc::clone(&rt), Arc::clone(&imgs))?;
+                let cri_srv = cri_server::CriSocketGuard::maybe_start(
+                    cfg,
+                    Arc::clone(&rt),
+                    Arc::clone(&imgs),
+                )?;
                 let deps = Deps::<UnifiedKubeletEnv> {
                     client: Arc::new(NodeClient::Remote(client)),
                     runtime: rt,

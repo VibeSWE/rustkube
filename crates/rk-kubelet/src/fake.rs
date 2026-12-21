@@ -2627,92 +2627,25 @@ impl FakeRuntime {
         }
     }
 
-    /// Opens `<root>/<uid>` fd-anchored: `<root>` with `O_DIRECTORY`, then
-    /// (`create`: `mkdirat`, `EEXIST` tolerated) `openat(root, uid,
-    /// O_DIRECTORY | O_NOFOLLOW)` — a `<uid>` that is a symlink (or anything
-    /// but a directory) is refused, so no pin is ever created or removed
-    /// outside the root. `uid` must already be validated ([`Self::netns_pin`]).
-    #[cfg(target_os = "linux")]
-    fn open_pin_dir(
-        root: &std::path::Path,
-        uid: &str,
-        create: bool,
-    ) -> std::io::Result<std::os::fd::OwnedFd> {
-        use rk_mount::rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
-        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        if create {
-            std::fs::create_dir_all(root)?;
-        }
-        let root_fd = openat(CWD, root, dir, Mode::empty())?;
-        if create {
-            match mkdirat(&root_fd, uid, Mode::from_raw_mode(0o700)) {
-                Ok(()) | Err(rk_mount::rustix::io::Errno::EXIST) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(openat(
-            &root_fd,
-            uid,
-            dir | OFlags::NOFOLLOW,
-            Mode::empty(),
-        )?)
-    }
-
-    /// Creates the (non-`hostNetwork`) sandbox's pin, anchored on the
-    /// verified `<root>/<uid>` dirfd ([`Self::open_pin_dir`]):
-    /// `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)`; an already
-    /// existing `net` (a sandbox re-created over its pin) is kept only when
-    /// `fstatat(AT_SYMLINK_NOFOLLOW)` shows a REGULAR file — a planted
-    /// symlink or anything else fails.
-    #[cfg(target_os = "linux")]
+    /// Creates the (non-`hostNetwork`) sandbox's pin, anchored on `<root>/<uid>`
+    /// (`fake_netns::pin_netns_file`).
     fn pin_netns(st: &RtState, cfg: &SandboxConfig) -> Result<()> {
-        use rk_mount::rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
         if cfg.host_network {
             return Ok(());
         }
         let (Some(root), Some(pin)) = (&st.netns_root, Self::netns_pin(st, &cfg.pod_uid)?) else {
             return Ok(());
         };
-        let made = Self::open_pin_dir(root, &cfg.pod_uid, true).and_then(|dir| {
-            match openat(
-                &dir,
-                "net",
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
-            ) {
-                Ok(_) => Ok(()),
-                Err(rk_mount::rustix::io::Errno::EXIST) => {
-                    let meta = statat(&dir, "net", AtFlags::SYMLINK_NOFOLLOW)?;
-                    if FileType::from_raw_mode(meta.st_mode) == FileType::RegularFile {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::other("existing pin is not a regular file"))
-                    }
-                }
-                Err(e) => Err(e.into()),
-            }
-        });
-        made.map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display())))
+        netns_pin::pin_netns_file(root, &cfg.pod_uid)
+            .map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display())))
     }
 
-    /// Unpins (`unlinkat(<root>/<uid> dirfd, "net")`) through the verified
-    /// `O_NOFOLLOW` dirfd ([`Self::open_pin_dir`]); never follows a link.
-    #[cfg(not(target_os = "linux"))]
-    fn pin_netns(_st: &RtState, _cfg: &SandboxConfig) -> Result<()> { Ok(()) }
-    #[cfg(target_os = "linux")]
+    /// Unpins `<root>/<uid>/net` (`fake_netns::unpin_netns_file`).
     fn unpin_netns(st: &RtState, pod_uid: &str) {
-        let (Some(root), Ok(Some(_))) = (&st.netns_root, Self::netns_pin(st, pod_uid)) else {
-            return;
-        };
-        if let Ok(dir) = Self::open_pin_dir(root, pod_uid, false) {
-            let _gone =
-                rk_mount::rustix::fs::unlinkat(&dir, "net", rk_mount::rustix::fs::AtFlags::empty())
-                    .is_err();
+        if let (Some(root), Ok(Some(_))) = (&st.netns_root, Self::netns_pin(st, pod_uid)) {
+            netns_pin::unpin_netns_file(root, pod_uid);
         }
     }
-
-    #[cfg(not(target_os = "linux"))]
-    fn unpin_netns(_st: &RtState, _pod_uid: &str) {}
 
     /// `reject = true`: the runtime cannot establish user namespaces (like
     /// `RtPodRuntime`), so `hostUsers: false` sandboxes fail
@@ -5355,9 +5288,16 @@ impl VolumeManager for FakeVolumes {
         if !*lock(&self.termination_log_mounts) {
             return Ok(None);
         }
-        let p = PathBuf::from(format!("/fake/pods/{pod_uid}/{}/{file}", crate::termination::TERMINATION_LOG_DIR));
+        let p = PathBuf::from(format!(
+            "/fake/pods/{pod_uid}/{}/{file}",
+            crate::termination::TERMINATION_LOG_DIR
+        ));
         #[cfg(target_os = "linux")]
-        let h = VolumeHandle::new(std::fs::File::open("/dev/null").map_err(|e| err(ErrorKind::Volume, format!("open /dev/null: {e}")))?.into());
+        let h = VolumeHandle::new(
+            std::fs::File::open("/dev/null")
+                .map_err(|e| err(ErrorKind::Volume, format!("open /dev/null: {e}")))?
+                .into(),
+        );
         #[cfg(not(target_os = "linux"))]
         let h = VolumeHandle::new(p.clone());
         Ok(Some((p, h)))
@@ -5396,14 +5336,23 @@ impl VolumeManager for FakeVolumes {
         _volume: &str,
         host_path: Option<&str>,
     ) -> Result<Option<(PathBuf, VolumeHandle)>> {
-        let Some(path) = host_path.filter(|_| *lock(&self.pin_host_paths)) else { return Ok(None); };
+        let Some(path) = host_path.filter(|_| *lock(&self.pin_host_paths)) else {
+            return Ok(None);
+        };
         #[cfg(target_os = "linux")]
         {
             use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
-            Ok(openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok().map(|fd| (PathBuf::from(path), VolumeHandle::new(fd))))
+            Ok(
+                openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+                    .ok()
+                    .map(|fd| (PathBuf::from(path), VolumeHandle::new(fd))),
+            )
         }
         #[cfg(not(target_os = "linux"))]
-        Ok(Some((PathBuf::from(path), VolumeHandle::new(PathBuf::from(path)))))
+        Ok(Some((
+            PathBuf::from(path),
+            VolumeHandle::new(PathBuf::from(path)),
+        )))
     }
 
     fn volumes_in_use(&self) -> Vec<String> {
@@ -5794,6 +5743,9 @@ impl KubeletEnv for FakeEnv {
     type Volumes = FakeVolumes;
     type Network = FakeNetwork;
 }
+
+#[path = "fake_netns.rs"]
+mod netns_pin;
 
 #[cfg(test)]
 #[path = "fake_tests.rs"]
