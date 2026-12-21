@@ -47,7 +47,7 @@ const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
 ///
 /// # Errors
 /// Bind failure (for example `EADDRINUSE` on a pinned `--healthz-port`).
-pub(crate) async fn reserve(port: u16) -> Result<Option<TcpListener>, ServerError> {
+pub async fn reserve(port: u16) -> Result<Option<TcpListener>, ServerError> {
     if port == 0 {
         return Ok(None);
     }
@@ -62,7 +62,7 @@ pub(crate) async fn reserve(port: u16) -> Result<Option<TcpListener>, ServerErro
 
 /// The bound port of a reserved loopback healthz listener (`0` when disabled).
 #[must_use]
-pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> u16 {
+pub fn reserved_port(listener: Option<&TcpListener>) -> u16 {
     listener
         .and_then(|l| l.local_addr().ok())
         .map_or(0, |a| a.port())
@@ -70,7 +70,7 @@ pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> u16 {
 
 /// Handle to the running loopback `/healthz` HTTP server.
 #[derive(Debug)]
-pub(crate) struct KubeletHealthzHandle {
+pub struct KubeletHealthzHandle {
     addr: SocketAddr,
     stop_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
@@ -79,13 +79,13 @@ pub(crate) struct KubeletHealthzHandle {
 impl KubeletHealthzHandle {
     /// Actual bound loopback address (`127.0.0.1:<port>`).
     #[must_use]
-    pub(crate) const fn local_addr(&self) -> SocketAddr {
+    pub const fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
     /// Signals shutdown and waits (bounded by [`SHUTDOWN_DRAIN`]) for the
     /// accept loop to exit cleanly.
-    pub(crate) async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) {
         self.stop_tx.send_replace(true);
         if let Some(mut task) = self.task.take() {
             if tokio::time::timeout(SHUTDOWN_DRAIN, &mut task)
@@ -112,7 +112,7 @@ impl Drop for KubeletHealthzHandle {
 ///
 /// # Errors
 /// Returns an error if `listener.local_addr()` fails or is not loopback.
-pub(crate) fn serve_on(listener: TcpListener) -> Result<KubeletHealthzHandle, ServerError> {
+pub fn serve_on(listener: TcpListener) -> Result<KubeletHealthzHandle, ServerError> {
     let addr = listener
         .local_addr()
         .map_err(|e| err_server(format!("kubelet healthz local_addr: {e}")))?;
