@@ -33,8 +33,10 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::{CString, OsString, c_char};
 use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 
 use rustix::ioctl::{Updater, ioctl, opcode};
@@ -223,12 +225,165 @@ where
     cmd.spawn()
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct SendPtr(*const c_char);
+
+// SAFETY: `SendPtr` points exclusively into immutable heap-allocated `CString`
+// buffers owned alongside it inside [`OrderedExec`] (or is null) and is never
+// mutated after construction.
+unsafe impl Send for SendPtr {}
+// SAFETY: Same as `Send`: immutable C-string pointers owned by `OrderedExec`.
+unsafe impl Sync for SendPtr {}
+
+/// Pre-built `execve` arguments that preserve `env` insertion order (matching
+/// OCI / `runc`, unlike `std::process::Command`'s `BTreeMap`-sorted env) with
+/// zero heap allocation after `fork`.
+pub(crate) struct OrderedExec {
+    prog: CString,
+    _argv: Vec<CString>,
+    argv_ptrs: Vec<SendPtr>,
+    _envp: Vec<CString>,
+    envp_ptrs: Vec<SendPtr>,
+    path_value: Vec<u8>,
+}
+
+impl OrderedExec {
+    /// Builds an [`OrderedExec`] from `argv` and `env` entries, appending
+    /// `default_path` / `default_home` only if `PATH` / `HOME` are absent.
+    pub(crate) fn from_parts(
+        argv_in: &[OsString],
+        env_in: &[OsString],
+        default_path: &str,
+        default_home: &str,
+    ) -> io::Result<Self> {
+        let bad = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        let Some(first) = argv_in.first() else {
+            return Err(bad("empty argv"));
+        };
+        let prog = CString::new(first.as_bytes()).map_err(|_e| bad("argv contains NUL"))?;
+        let mut argv = Vec::with_capacity(argv_in.len());
+        for a in argv_in {
+            argv.push(CString::new(a.as_bytes()).map_err(|_e| bad("argv contains NUL"))?);
+        }
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(env_in.len() + 2);
+        let (mut has_path, mut has_home) = (false, false);
+        for e in env_in {
+            let b = e.as_encoded_bytes();
+            let Some(eq) = b.iter().position(|&c| c == b'=') else {
+                return Err(bad("env entry without '='"));
+            };
+            let (k, v) = e
+                .to_str()
+                .map_or((None, None), |s| (s.get(..eq), s.get(eq + 1..)));
+            let (Some(k), Some(v)) = (k, v) else {
+                return Err(bad("env entry not UTF-8"));
+            };
+            has_path |= k == "PATH";
+            has_home |= k == "HOME";
+            match pairs.iter_mut().find(|(ek, _)| ek == k) {
+                Some(slot) => v.clone_into(&mut slot.1),
+                None => pairs.push((k.to_owned(), v.to_owned())),
+            }
+        }
+        if !has_path {
+            pairs.push(("PATH".to_owned(), default_path.to_owned()));
+        }
+        if !has_home {
+            pairs.push(("HOME".to_owned(), default_home.to_owned()));
+        }
+        let path_value = pairs
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_bytes().to_vec())
+            .unwrap_or_default();
+        let mut envp = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            let mut s = String::with_capacity(k.len() + 1 + v.len());
+            s.push_str(&k);
+            s.push('=');
+            s.push_str(&v);
+            envp.push(CString::new(s).map_err(|_e| bad("env contains NUL"))?);
+        }
+        let mut argv_ptrs: Vec<SendPtr> = argv.iter().map(|c| SendPtr(c.as_ptr())).collect();
+        argv_ptrs.push(SendPtr(core::ptr::null()));
+        let mut envp_ptrs: Vec<SendPtr> = envp.iter().map(|c| SendPtr(c.as_ptr())).collect();
+        envp_ptrs.push(SendPtr(core::ptr::null()));
+        Ok(Self {
+            prog,
+            _argv: argv,
+            argv_ptrs,
+            _envp: envp,
+            envp_ptrs,
+            path_value,
+        })
+    }
+
+    /// Replaces the current process image via `execve(2)` using the exact
+    /// insertion-ordered `envp`. Async-signal-safe and allocation-free.
+    pub(crate) fn exec_in_place(&self) -> io::Error {
+        let argv = self.argv_ptrs.as_ptr().cast::<*const c_char>();
+        let envp = self.envp_ptrs.as_ptr().cast::<*const c_char>();
+        let prog_bytes = self.prog.as_bytes();
+        if prog_bytes.contains(&b'/') {
+            // SAFETY: `self.prog`, `argv`, and `envp` are valid, NUL-terminated
+            // C-string pointers kept alive by `&self` across `execve(2)`.
+            unsafe { libc::execve(self.prog.as_ptr(), argv, envp) };
+            return io::Error::last_os_error();
+        }
+        if self.path_value.is_empty() {
+            return io::Error::from_raw_os_error(libc::ENOENT);
+        }
+        let mut buf = [0u8; 4096];
+        let mut seen_eacces = false;
+        for dir in self.path_value.split(|&b| b == b':') {
+            let dir = if dir.is_empty() { b"." as &[u8] } else { dir };
+            let need = dir.len() + 1 + prog_bytes.len() + 1;
+            let Some(dst) = buf.get_mut(..need) else {
+                continue;
+            };
+            let Some((head, rest)) = dst.split_at_mut_checked(dir.len()) else {
+                continue;
+            };
+            head.copy_from_slice(dir);
+            let Some((slash, rest)) = rest.split_at_mut_checked(1) else {
+                continue;
+            };
+            if let Some(s) = slash.first_mut() {
+                *s = b'/';
+            }
+            let Some((prog_dst, nul)) = rest.split_at_mut_checked(prog_bytes.len()) else {
+                continue;
+            };
+            prog_dst.copy_from_slice(prog_bytes);
+            if let Some(z) = nul.first_mut() {
+                *z = 0;
+            }
+            // SAFETY: `buf` holds a NUL-terminated path (`need <= 4096`), and
+            // `argv`/`envp` are valid NUL-terminated C-string arrays.
+            unsafe { libc::execve(buf.as_ptr().cast::<c_char>(), argv, envp) };
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => {}
+                Some(libc::EACCES) => seen_eacces = true,
+                _ => return err,
+            }
+        }
+        io::Error::from_raw_os_error(if seen_eacces {
+            libc::EACCES
+        } else {
+            libc::ENOENT
+        })
+    }
+}
+
 /// Spawns a confined `--target` PID-namespace payload child from a
 /// single-threaded launcher (verified through the trusted `proc_task` handle):
 /// closes the inherited parent `close_fd`, optionally establishes a controlling
 /// session/TTY, and verifies `PR_GET_DUMPABLE == 0` right before `execve`.
 pub(crate) fn spawn_confined_payload(
     cmd: &mut std::process::Command,
+    exec: OrderedExec,
     proc_task: std::os::fd::BorrowedFd<'_>,
     close_fd: std::os::fd::BorrowedFd<'_>,
     tty: bool,
@@ -236,8 +391,8 @@ pub(crate) fn spawn_confined_payload(
     let raw_close_fd = std::os::fd::AsRawFd::as_raw_fd(&close_fd);
     // SAFETY: `spawn_forked_at` verifies single-threadedness via `proc_task`;
     // the hook performs only async-signal-safe syscalls (`close`, `setsid`,
-    // `ioctl(TIOCSCTTY)`, `prctl(PR_GET_DUMPABLE)`), and `raw_close_fd` is an
-    // inherited parent status descriptor never accessed in the child.
+    // `ioctl(TIOCSCTTY)`, `prctl(PR_GET_DUMPABLE)`, `execve`), and `raw_close_fd`
+    // is an inherited parent status descriptor never accessed in the child.
     unsafe {
         spawn_forked_at(cmd, proc_task, move || {
             close_raw_fd_in_child(raw_close_fd);
@@ -248,26 +403,35 @@ pub(crate) fn spawn_confined_payload(
                     .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
             }
             match rustix::process::dumpable_behavior() {
-                Ok(rustix::process::DumpableBehavior::NotDumpable) => Ok(()),
-                Ok(_) => Err(io::Error::from_raw_os_error(
-                    rustix::io::Errno::PERM.raw_os_error(),
-                )),
-                Err(e) => Err(io::Error::from_raw_os_error(e.raw_os_error())),
+                Ok(rustix::process::DumpableBehavior::NotDumpable) => {}
+                Ok(_) => {
+                    return Err(io::Error::from_raw_os_error(
+                        rustix::io::Errno::PERM.raw_os_error(),
+                    ));
+                }
+                Err(e) => return Err(io::Error::from_raw_os_error(e.raw_os_error())),
             }
+            Err(exec.exec_in_place())
         })
     }
 }
 
 /// Spawns an `exec` child using the audited, zero-allocation [`crate::launch::ExecChild`]
-/// `pre_exec` plan.
+/// `pre_exec` plan and insertion-ordered `envp`.
 pub(crate) fn spawn_exec_child(
     cmd: &mut std::process::Command,
+    exec: OrderedExec,
     mut plan: crate::launch::ExecChild,
 ) -> io::Result<std::process::Child> {
     // SAFETY: `spawn_forked` verifies single-threadedness; `ExecChild::hook`
-    // is a fixed, zero-alloc, async-signal-safe syscall sequence (verified by
-    // `tests/alloc.rs`).
-    unsafe { spawn_forked(cmd, move || plan.hook()) }
+    // and `OrderedExec::exec_in_place` are fixed, zero-alloc, async-signal-safe
+    // syscall sequences (verified by `tests/alloc.rs`).
+    unsafe {
+        spawn_forked(cmd, move || {
+            plan.hook()?;
+            Err(exec.exec_in_place())
+        })
+    }
 }
 
 /// Spawns the `pidns-stage` helper inside `user` (as root with empty
@@ -1312,5 +1476,22 @@ mod tests {
                 out.status
             );
         }
+    }
+
+    #[test]
+    fn ordered_exec_preserves_env_insertion_order() {
+        let env = ["user_a=b", "KUBERNETES_SERVICE_HOST=10.0.0.1", "PATH=/bin"].map(OsString::from);
+        let exec =
+            OrderedExec::from_parts(&[OsString::from("env")], &env, "/usr/bin", "/").unwrap();
+        let envs: Vec<&str> = exec._envp.iter().map(|c| c.to_str().unwrap()).collect();
+        assert_eq!(
+            envs,
+            vec![
+                "user_a=b",
+                "KUBERNETES_SERVICE_HOST=10.0.0.1",
+                "PATH=/bin",
+                "HOME=/"
+            ]
+        );
     }
 }

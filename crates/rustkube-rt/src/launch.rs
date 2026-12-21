@@ -7208,13 +7208,13 @@ fn open_sandbox_userns(
 fn spawn_confined_pid_target_payload(
     st: BorrowedFd<'_>,
     id: ContainerId,
-    mut cmd: Command,
+    mut cmd: (Command, sys::OrderedExec),
     proc_task: BorrowedFd<'_>,
     tty: bool,
 ) -> io::Result<()> {
     // `init` stays in the host PID namespace under the target's procfs: the
     // single-thread check reads the trusted task handle, never `/proc/self`.
-    let mut child = sys::spawn_confined_payload(&mut cmd, proc_task, st, tty)?;
+    let mut child = sys::spawn_confined_payload(&mut cmd.0, cmd.1, proc_task, st, tty)?;
     let pid = Pid::from_child(&child);
     let raw_pid = pid.as_raw_nonzero().get();
     let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
@@ -7239,7 +7239,7 @@ fn spawn_confined_pid_target_payload(
 fn prepare_init(
     spec: &LaunchSpec,
     status: Option<&OwnedFd>,
-) -> io::Result<(IdentityPlan, Command, Option<OwnedFd>)> {
+) -> io::Result<(IdentityPlan, (Command, sys::OrderedExec), Option<OwnedFd>)> {
     // F-286: first, while this thread still sees the host procfs. The
     // transition happens at the payload's `execve` (no other `execve`
     // follows in `init`) and is inherited by the `pid_target` payload fork.
@@ -7396,7 +7396,11 @@ fn prepare_init(
         step("chdir workdir", rustix::process::chdir(w))?;
     }
     let home = crate::home_env::init_default_home(spec);
-    let cmd = payload_command_with_home(spec, home.as_deref().unwrap_or(DEFAULT_HOME))?;
+    let dh = home.as_deref().unwrap_or(DEFAULT_HOME);
+    let cmd = (
+        payload_command_with_home(spec, dh)?,
+        sys::OrderedExec::from_parts(&spec.argv, &spec.env, DEFAULT_PATH, dh)?,
+    );
     Ok((identity, cmd, proc_task))
 }
 
@@ -7456,14 +7460,14 @@ pub fn run_init(spec: &LaunchSpec) -> u8 {
                 }
             }
         }
-        Ok((identity, mut cmd, proc_task)) => {
+        Ok((identity, cmd, proc_task)) => {
             // CLOEXEC anyway; close it before handing control to the payload.
             drop(proc_task);
             if let Err(e) = identity.apply(false).map_err(ChildErr::into_io) {
                 report(status.as_ref(), &format!("container setup failed: {e}"));
                 return SETUP_FAILED_EXIT;
             }
-            let e = cmd.exec();
+            let e = cmd.1.exec_in_place();
             report(
                 status.as_ref(),
                 &format!("exec {:?}: {e}", spec.argv.first()),
@@ -7893,6 +7897,7 @@ fn exec_session(
     // Built (argv, env, `PATH`) in the parent; the program is resolved by `execvp` in
     // the child, i.e. inside the container's mount namespace.
     let mut cmd = payload_command(spec)?;
+    let exec = sys::OrderedExec::from_parts(&spec.argv, &spec.env, DEFAULT_PATH, DEFAULT_HOME)?;
     let identity = IdentityPlan::new(spec)?;
     let workdir = match &spec.workdir {
         Some(w) => Some(
@@ -7991,7 +7996,7 @@ fn exec_session(
         identity,
         report: report_w,
     };
-    let spawned = crate::sys::spawn_exec_child(&mut cmd, child_plan);
+    let spawned = crate::sys::spawn_exec_child(&mut cmd, exec, child_plan);
     drop(cmd); // closes the child's stdio ends, the report write end and the mnt-ns fd
     let mut child = spawned.map_err(|e| exec_spawn_error(&report_r, e))?;
     drop(report_r);
@@ -14944,32 +14949,27 @@ mod tests {
             resolve_stdio_owner(Some(0), Some(0), None, 0, 0).unwrap(),
             None
         );
-        // Root launcher, non-root container (Alpine Nginx 101:101).
+        let ug = |u, g| {
+            Some((
+                rustix::process::Uid::from_raw(u),
+                rustix::process::Gid::from_raw(g),
+            ))
+        };
         assert_eq!(
             resolve_stdio_owner(Some(101), Some(101), None, 0, 0).unwrap(),
-            Some((
-                rustix::process::Uid::from_raw(101),
-                rustix::process::Gid::from_raw(101)
-            ))
+            ug(101, 101)
         );
-        // Userns: even container root (0:0) maps to host_start:host_start.
         let m = UserNsMapping {
             host_start: 100_000,
             length: 65_536,
         };
         assert_eq!(
             resolve_stdio_owner(None, None, Some(m), 0, 0).unwrap(),
-            Some((
-                rustix::process::Uid::from_raw(100_000),
-                rustix::process::Gid::from_raw(100_000)
-            ))
+            ug(100_000, 100_000)
         );
         assert_eq!(
             resolve_stdio_owner(Some(101), Some(101), Some(m), 0, 0).unwrap(),
-            Some((
-                rustix::process::Uid::from_raw(100_101),
-                rustix::process::Gid::from_raw(100_101)
-            ))
+            ug(100_101, 100_101)
         );
         // Out-of-range uid/gid rejected.
         assert!(resolve_stdio_owner(Some(65_536), Some(0), Some(m), 0, 0).is_err());

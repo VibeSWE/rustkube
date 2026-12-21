@@ -109,8 +109,12 @@ pub struct FakeCall {
 
 /// Kinds a [`FakeApiServer`] can store.
 pub trait FakeKind: KubeKind {
-    /// `spec.nodeName` (pods) for field selectors.
+    /// `spec.nodeName` (pods, slices) for field selectors.
     fn node_name(&self) -> &str {
+        ""
+    }
+    /// `spec.driver` (`ResourceSlice`) for field selectors.
+    fn driver_name(&self) -> &str {
         ""
     }
     /// Replaces `self.status` with `other.status` (`/status` writes), returning
@@ -197,6 +201,9 @@ impl FakeKind for ResourceSlice {
     fn node_name(&self) -> &str {
         self.spec.node_name.as_deref().unwrap_or("")
     }
+    fn driver_name(&self) -> &str {
+        self.spec.driver.as_str()
+    }
 }
 
 type Key = (String, String, String);
@@ -206,6 +213,7 @@ struct Stored {
     body: EncodedBody,
     rv: u64,
     node_name: String,
+    driver_name: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -325,7 +333,7 @@ fn ns_of(scope: &NamespaceScope) -> String {
 const STALE_RV: &str =
     "the object has been modified; please apply your changes to the latest version and try again";
 
-fn selector_matches(selector: &str, name: &str, namespace: &str, node: &str) -> bool {
+fn selector_matches(selector: &str, name: &str, namespace: &str, node: &str, driver: &str) -> bool {
     selector
         .split(',')
         .map(str::trim)
@@ -342,6 +350,7 @@ fn selector_matches(selector: &str, name: &str, namespace: &str, node: &str) -> 
             };
             let have = match field.trim() {
                 "spec.nodeName" => node,
+                "spec.driver" => driver,
                 "metadata.name" => name,
                 "metadata.namespace" => namespace,
                 _ => return true,
@@ -397,6 +406,7 @@ fn store_obj<T: FakeKind>(
     obj.meta_mut().resource_version = rv.to_string();
     let body = encode_message(&obj, ContentFormat::Protobuf)?;
     let node_name = obj.node_name().to_owned();
+    let driver_name = obj.driver_name().to_owned();
     st.push_log(LogEntry {
         rv,
         resource: key.0.clone(),
@@ -415,6 +425,7 @@ fn store_obj<T: FakeKind>(
                 body: body.clone(),
                 rv,
                 node_name,
+                driver_name,
             },
         );
     }
@@ -1071,7 +1082,7 @@ fn op_list<T: FakeKind>(
         .filter(|((r, n, name), s)| {
             r == T::RESOURCE
                 && ns.is_none_or(|want| want == n)
-                && selector_matches(&opts.field_selector, name, n, &s.node_name)
+                && selector_matches(&opts.field_selector, name, n, &s.node_name, &s.driver_name)
         })
         .map(|(_, s)| raw_of(s.body.clone(), s.rv))
         .collect();
@@ -1495,7 +1506,7 @@ impl WatchStream for FakeWatch {
             tail.iter().find(|e| {
                 e.resource == this.resource
                     && this.namespace.as_deref().is_none_or(|n| n == e.namespace)
-                    && selector_matches(&this.selector, &e.name, &e.namespace, &e.node_name)
+                    && selector_matches(&this.selector, &e.name, &e.namespace, &e.node_name, "")
             })
         });
         if let Some(e) = found {
@@ -1698,12 +1709,52 @@ impl RkClient for FakeApiServer {
         &self,
         _ctx: &RequestContext,
         collection: &CollectionRef,
-        _opts: &DeleteCollectionOptions,
+        opts: &DeleteCollectionOptions,
     ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
-        ready(Err(unsupported(
-            &collection.gvr.resource,
-            "deletecollection",
-        )))
+        let (res, ns, sel) = (
+            collection.gvr.resource.as_str(),
+            collection.namespace.as_deref(),
+            &opts.list.field_selector,
+        );
+        let out = self
+            .begin(FakeVerb::Delete, res, &ns_of(&collection.namespace), "")
+            .map(|mut st| {
+                let keys: Vec<Key> = st
+                    .objects
+                    .iter()
+                    .filter(|((r, n, name), s)| {
+                        r == res
+                            && ns.is_none_or(|w| w == n)
+                            && selector_matches(sel, name, n, &s.node_name, &s.driver_name)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut items = Vec::with_capacity(keys.len());
+                for k in keys {
+                    if let Some(s) = st.objects.remove(&k) {
+                        let rv = st.bump();
+                        let body = s.body.clone();
+                        st.push_log(LogEntry {
+                            rv,
+                            resource: k.0,
+                            namespace: k.1,
+                            name: k.2,
+                            node_name: s.node_name,
+                            kind: LogKind::Deleted,
+                            body,
+                        });
+                        items.push(raw_of(s.body, rv));
+                    }
+                }
+                DeleteCollectionResult::list(ListResult::new(
+                    ListMeta {
+                        resource_version: st.rv.to_string(),
+                        ..ListMeta::default()
+                    },
+                    items,
+                ))
+            });
+        ready(out)
     }
 
     fn watch(
@@ -5721,57 +5772,5 @@ impl KubeletEnv for FakeEnv {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::PodObj;
-    use crate::clock::SystemClock;
-    use rk_client_api::Identity;
-
-    fn ctx() -> RequestContext {
-        RequestContext::new(Identity::node("n1").expect("identity"))
-    }
-
-    #[tokio::test]
-    async fn rv_conflicts_and_graceful_pod_delete() {
-        let api = FakeApiServer::new(Arc::new(SystemClock));
-        let mut pod = v1::Pod::default();
-        pod.metadata.name = "p".to_owned();
-        pod.metadata.namespace = "default".to_owned();
-        pod.spec.node_name = "n1".to_owned();
-        let created = api
-            .create_typed(&ctx(), &Typed(pod), &CreateOptions::default())
-            .await
-            .expect("create");
-        let mut stale = created.clone();
-        let mut fresh = created.clone();
-        fresh.status.phase = "Running".to_owned();
-        api.update_status(&ctx(), &fresh, &UpdateOptions::default())
-            .await
-            .expect("status");
-        stale.status.phase = "Pending".to_owned();
-        let e = api
-            .update_status(&ctx(), &stale, &UpdateOptions::default())
-            .await
-            .expect_err("stale");
-        assert!(e.is_conflict());
-        api.delete::<v1::Pod>("default", "p", None).expect("delete");
-        let p = api.get::<v1::Pod>("default", "p").expect("still there");
-        assert!(p.metadata.deletion_timestamp.is_some());
-        assert_eq!(p.metadata.deletion_grace_period_seconds, Some(30));
-        let r = api
-            .delete_typed::<PodObj>(
-                &ctx(),
-                NamespaceScope::namespaced("default"),
-                "p",
-                &DeleteOptions {
-                    grace_period_seconds: Some(0),
-                    ..DeleteOptions::default()
-                },
-            )
-            .await;
-        assert!(r.is_ok());
-        assert!(api.get::<v1::Pod>("default", "p").is_none());
-        assert!(selector_matches("spec.nodeName=n1", "x", "d", "n1"));
-        assert!(!selector_matches("spec.nodeName=n1", "x", "d", "n2"));
-    }
-}
+#[path = "fake_tests.rs"]
+mod tests;

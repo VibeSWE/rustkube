@@ -107,10 +107,14 @@ fn exec_child_is_allocation_free() {
             "--workdir",
             "/",
             "--no-new-privs",
+            "--env",
+            "user_a=b",
+            "--env",
+            "KUBERNETES_SERVICE_HOST=10.0.0.1",
             "--",
             "/bin/sh",
             "-c",
-            "echo reached-execve",
+            "env; echo reached-execve",
         ])
         .env_clear()
         .env(ROLE, "launcher")
@@ -142,9 +146,17 @@ fn exec_child_is_allocation_free() {
     let err = read_all(fds.remove(3));
     let out = read_all(fds.remove(2));
     println!("RK alloc exec_child out={out:?} err={err:?}");
-    assert_eq!(
-        out, "reached-execve\n",
+    assert!(
+        out.ends_with("reached-execve\n"),
         "the forked exec child allocated after fork (aborted before execve): {err:?}"
+    );
+    let user_pos = out.find("user_a=b\n").expect("user_a=b in env");
+    let k8s_pos = out
+        .find("KUBERNETES_SERVICE_HOST=10.0.0.1\n")
+        .expect("KUBERNETES_SERVICE_HOST in env");
+    assert!(
+        user_pos < k8s_pos,
+        "exec must preserve env insertion order (user_a=b before KUBERNETES_*): {out:?}"
     );
 }
 
