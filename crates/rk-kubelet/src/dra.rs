@@ -438,6 +438,11 @@ impl DraManager {
         let mut cdi_ids = Vec::new();
         for claim_ref in container_claims {
             let Some(claim_uid) = pod_map.get(&claim_ref.name) else {
+                if pod_claim_waived(pod, &claim_ref.name) {
+                    // Upstream `GetResources`: no claim was generated for this
+                    // slot on purpose, so the container gets no devices from it.
+                    continue;
+                }
                 drop(st);
                 return Err(format!(
                     "DRA claim {:?} referenced by container {:?} is not prepared",
@@ -605,6 +610,28 @@ fn collect_matching_cdi(prepared: &PreparedClaim, request: &str, out: &mut Vec<S
     }
 }
 
+/// Upstream `resourceclaim.Name` returning a nil name: `pod_claim_name` is a
+/// template-backed slot whose `status.resourceClaimStatuses` entry records no
+/// `resourceClaimName`, i.e. the claim is not needed and the pod runs without it.
+fn pod_claim_waived(pod: &v1::Pod, pod_claim_name: &str) -> bool {
+    pod.spec.resource_claims.iter().any(|c| {
+        c.name == pod_claim_name
+            && c.resource_claim_name.as_deref().is_none_or(str::is_empty)
+            && c.resource_claim_template_name
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            && pod
+                .status
+                .resource_claim_statuses
+                .iter()
+                .any(|s| s.name == pod_claim_name && s.resource_claim_name.is_none())
+    })
+}
+
+/// Pairs each `pod.spec.resourceClaims` slot with the `ResourceClaim` it uses.
+/// A template-backed slot without a status entry is not created yet (error);
+/// one whose entry records no name is waived and skipped (upstream
+/// `resourceclaim.Name` → nil, e2e "runs a pod without a generated resource claim").
 fn resolve_pod_claim_names(pod: &v1::Pod) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for c in &pod.spec.resource_claims {
@@ -615,11 +642,15 @@ fn resolve_pod_claim_names(pod: &v1::Pod) -> Result<Vec<(String, String)>> {
             .as_deref()
             .is_some_and(|s| !s.is_empty())
         {
-            let resolved = pod
+            let status = pod
                 .status
                 .resource_claim_statuses
                 .iter()
-                .find(|s| s.name == c.name)
+                .find(|s| s.name == c.name);
+            if status.is_some_and(|s| s.resource_claim_name.is_none()) {
+                continue;
+            }
+            let resolved = status
                 .and_then(|s| s.resource_claim_name.as_deref())
                 .filter(|s| !s.is_empty());
             match resolved {
@@ -710,6 +741,90 @@ pub fn merge_run_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SLOT: &str = "my-inline-claim";
+
+    /// Upstream DRA e2e "runs a pod without a generated resource claim": a
+    /// template-backed slot whose container uses it; `status` is the slot's
+    /// `resourceClaimStatuses` entry (`None`: no entry yet).
+    fn template_pod(status: Option<Option<&str>>) -> v1::Pod {
+        let mut pod = v1::Pod::default();
+        pod.metadata.namespace = "dra-1".to_owned();
+        pod.metadata.name = "tester-1".to_owned();
+        pod.metadata.uid = "pod-uid".to_owned();
+        pod.spec.resource_claims = vec![v1::PodResourceClaim {
+            name: SLOT.to_owned(),
+            resource_claim_name: None,
+            resource_claim_template_name: Some("tmpl".to_owned()),
+        }];
+        pod.spec.containers = Some(vec![claim_container(SLOT)]);
+        if let Some(name) = status {
+            pod.status.resource_claim_statuses = vec![v1::PodResourceClaimStatus {
+                name: SLOT.to_owned(),
+                resource_claim_name: name.map(str::to_owned),
+            }];
+        }
+        pod
+    }
+
+    fn claim_container(claim: &str) -> v1::Container {
+        v1::Container {
+            name: "c0".to_owned(),
+            resources: v1::ResourceRequirements {
+                claims: Some(vec![v1::ResourceClaim {
+                    name: claim.to_owned(),
+                    request: String::new(),
+                }]),
+                ..v1::ResourceRequirements::default()
+            },
+            ..v1::Container::default()
+        }
+    }
+
+    #[test]
+    fn resolve_pod_claim_names_follows_upstream_resourceclaim_name() {
+        let names = |status| resolve_pod_claim_names(&template_pod(status));
+        // No status entry yet: the claim controller has not run.
+        let e = names(None).unwrap_err().to_string();
+        assert!(e.contains("not created yet"), "{e}");
+        // Entry without a name: the claim is not needed (waived).
+        assert_eq!(names(Some(None)).unwrap(), Vec::new());
+        // An empty name is not a claim.
+        assert!(names(Some(Some(""))).is_err());
+        assert_eq!(
+            names(Some(Some("tester-1-my-inline-claim-x"))).unwrap(),
+            [(SLOT.to_owned(), "tester-1-my-inline-claim-x".to_owned())]
+        );
+        assert!(pod_claim_waived(&template_pod(Some(None)), SLOT));
+        assert!(!pod_claim_waived(&template_pod(None), SLOT));
+        assert!(!pod_claim_waived(&template_pod(Some(Some("c"))), SLOT));
+    }
+
+    #[tokio::test]
+    async fn pod_with_waived_template_claim_prepares_and_runs_without_it() {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::SystemClock);
+        let api = crate::fake::FakeApiServer::new(clock);
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("id"));
+        let mgr = DraManager::new(DraPluginRegistry::new());
+
+        let waived = template_pod(Some(None));
+        assert!(DraManager::pod_has_claims(&waived));
+        mgr.prepare_pod(&api, &ctx, &waived).await.expect("prepare");
+        assert!(api.calls().is_empty(), "{:?}", api.calls());
+        let c = &waived.spec.containers.as_ref().expect("containers")[0];
+        let opts = mgr.run_options(&waived, c).await.expect("run_options");
+        assert_eq!(opts, DeviceRunOptions::default());
+        assert!(mgr.container_dynamic_resources(&waived, c).is_empty());
+
+        // Not created yet: still an error, retried by the pod worker.
+        let pending = template_pod(None);
+        let e = mgr.prepare_pod(&api, &ctx, &pending).await.unwrap_err();
+        assert!(e.to_string().contains("not created yet"), "{e}");
+        // A container claim that is neither prepared nor waived fails.
+        let other = claim_container("other");
+        let e = mgr.run_options(&waived, &other).await.unwrap_err();
+        assert!(e.contains("is not prepared"), "{e}");
+    }
 
     #[test]
     fn collect_matching_cdi_filters_by_request_name() {

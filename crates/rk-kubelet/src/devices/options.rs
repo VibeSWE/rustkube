@@ -268,21 +268,43 @@ pub fn with_plugin_env(
 /// The plugin mounts as runtime binds placed before the pod's `volumes`
 /// (upstream order), each host path pinned now (`O_PATH`, symlinks followed
 /// like upstream's bind). A pod volume at the same container path wins
-/// (upstream stacks it on top), so that plugin mount is left out.
+/// (upstream stacks it on top), so that plugin mount is left out. A missing
+/// host path is created as a 0755 directory first, as containerd's CRI
+/// `WithMounts` does for every container mount: the upstream e2e
+/// `sample-device-plugin` answers `Allocate` with `/tmp/Dev-N` files it made
+/// in its own container's `/tmp`, absent on the host.
 ///
 /// # Errors
-/// A host path that cannot be opened (`CreateContainerConfigError`).
+/// A host path that cannot be created or opened (`CreateContainerConfigError`).
 pub fn with_plugin_mounts(plugin: &[PluginMount], volumes: Vec<Mount>) -> Result<Vec<Mount>> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
     use rk_mount::rustix::fs::{Mode, OFlags, open};
+    use rk_mount::rustix::io::Errno;
+    let open_path = |path: &str| open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
     let mut out: Vec<Mount> = plugin
         .iter()
         .filter(|m| !volumes.iter().any(|v| v.container_path == m.container_path))
         .map(|m| {
-            let fd = open(
-                m.host_path.as_str(),
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
+            let fd = match open_path(&m.host_path) {
+                Err(e) if e == Errno::NOENT => {
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o755)
+                        .create(&m.host_path)
+                        .map_err(|e| {
+                            err(
+                                ErrorKind::Config,
+                                format!(
+                                    "device plugin mount {}: create {}: {e}",
+                                    m.container_path, m.host_path
+                                ),
+                            )
+                        })?;
+                    open_path(&m.host_path)
+                }
+                r => r,
+            }
             .map_err(|e| {
                 err(
                     ErrorKind::Config,
