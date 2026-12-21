@@ -3451,11 +3451,17 @@ async fn deferred_first_pod_level_resize_never_reaches_runtime() {
     cfg.resources.reserved_memory_bytes = 0;
     let h = Harness::start_with(cfg).await;
 
-    // Start pod with NO pod-level `spec.resources`.
+    // Start Guaranteed pod with NO pod-level `spec.resources`: upstream
+    // `ResourceConfigForPod` still applies the aggregated container limits
+    // (500m / 512Mi) to the pod cgroup.
     let p = pod("defer-pod-lvl", vec![sized("app", "500m", "512Mi")]);
     let uid = h.create_pod(&p).metadata.uid;
     ready(&h, "defer-pod-lvl").await;
-    assert!(h.rt.pod_resources(&uid).is_none());
+    let initial =
+        h.rt.pod_resources(&uid)
+            .expect("Guaranteed pod cgroup initialized from container limits");
+    assert_eq!(initial.memory_max, u64::try_from(512 * MI).unwrap());
+    let before_ops = h.ops_matching(&format!("update-pod {uid}")).len();
 
     // Request a first pod-level resize exceeding node capacity -> Deferred/Pending.
     let mut updated = h.pod("defer-pod-lvl").unwrap();
@@ -3475,12 +3481,14 @@ async fn deferred_first_pod_level_resize_never_reaches_runtime() {
     .await;
     tokio::time::sleep(Duration::from_secs(20)).await;
 
-    assert!(
-        h.rt.pod_resources(&uid).is_none(),
+    assert_eq!(
+        h.rt.pod_resources(&uid),
+        Some(initial),
         "deferred first pod-level resize must NEVER be applied to runtime"
     );
-    assert!(
-        h.ops_matching(&format!("update-pod {uid}")).is_empty(),
+    assert_eq!(
+        h.ops_matching(&format!("update-pod {uid}")).len(),
+        before_ops,
         "no update-pod call may be issued for a deferred first pod-level resize: {:?}",
         h.rt.op_names()
     );
