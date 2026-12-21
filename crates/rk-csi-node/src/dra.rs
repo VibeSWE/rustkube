@@ -42,7 +42,7 @@ pub const DEFAULT_DRA_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 pub enum DraApiVersion {
     /// `v1beta1.DRAPlugin`.
     V1Beta1,
-    /// `v1.DRAPlugin` (preferred over `v1beta1`).
+    /// `v1.DRAPlugin`.
     V1,
 }
 
@@ -75,18 +75,19 @@ impl DraApiVersion {
     }
 }
 
-/// Picks the highest DRA service supported by both the kubelet and `versions`
-/// (`v1.DRAPlugin` preferred over `v1beta1.DRAPlugin`), matching upstream
-/// `DRAPluginManager.validateSupportedServices`.
+/// Picks the first DRA service in the plugin's advertised
+/// `supported_versions` order that the kubelet also supports, matching
+/// upstream `DRAPluginManager.validateSupportedServices`
+/// (`pkg/kubelet/cm/dra/plugin/dra_plugin_manager.go`): the plugin lists its
+/// most preferred service first, so `["v1beta1.DRAPlugin", "v1.DRAPlugin"]`
+/// negotiates `v1beta1`.
 #[must_use]
-pub fn highest_supported_dra_version(versions: &[String]) -> Option<DraApiVersion> {
-    if versions.iter().any(|v| v == DRA_V1_SERVICE) {
-        Some(DraApiVersion::V1)
-    } else if versions.iter().any(|v| v == DRA_V1BETA1_SERVICE) {
-        Some(DraApiVersion::V1Beta1)
-    } else {
-        None
-    }
+pub fn negotiate_dra_version(versions: &[String]) -> Option<DraApiVersion> {
+    versions.iter().find_map(|v| match v.as_str() {
+        DRA_V1_SERVICE => Some(DraApiVersion::V1),
+        DRA_V1BETA1_SERVICE => Some(DraApiVersion::V1Beta1),
+        _ => None,
+    })
 }
 
 proto_message! {
@@ -495,18 +496,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dra_version_prefers_v1_over_v1beta1() {
+    fn dra_version_follows_plugin_advertised_order() {
         let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // Upstream picks the first kubelet-supported service in the plugin's order.
         assert_eq!(
-            highest_supported_dra_version(&v(&["v1beta1.DRAPlugin", "v1.DRAPlugin"])),
-            Some(DraApiVersion::V1)
-        );
-        assert_eq!(
-            highest_supported_dra_version(&v(&["v1beta1.DRAPlugin"])),
+            negotiate_dra_version(&v(&["v1beta1.DRAPlugin", "v1.DRAPlugin"])),
             Some(DraApiVersion::V1Beta1)
         );
-        assert_eq!(highest_supported_dra_version(&v(&["1.0.0"])), None);
-        assert_eq!(highest_supported_dra_version(&[]), None);
+        assert_eq!(
+            negotiate_dra_version(&v(&["v1.DRAPlugin", "v1beta1.DRAPlugin"])),
+            Some(DraApiVersion::V1)
+        );
+        // Unknown services are skipped, not fatal.
+        assert_eq!(
+            negotiate_dra_version(&v(&["v2.DRAPlugin", "v1beta1.DRAPlugin"])),
+            Some(DraApiVersion::V1Beta1)
+        );
+        assert_eq!(
+            negotiate_dra_version(&v(&["v1beta1.DRAPlugin"])),
+            Some(DraApiVersion::V1Beta1)
+        );
+        assert_eq!(negotiate_dra_version(&v(&["1.0.0"])), None);
+        assert_eq!(negotiate_dra_version(&[]), None);
     }
 
     #[test]

@@ -81,6 +81,50 @@ struct CdiSpec {
     devices: BTreeMap<String, CdiEdits>,
 }
 
+/// Every parsed CDI spec file plus a `(kind, device) -> source spec` index.
+///
+/// M2: several files may declare the same `kind` with different devices and
+/// different spec-global `containerEdits`. Each device keeps a reference to
+/// the file that defined it (a later file / later dir overrides the same
+/// `(kind, name)`), so selecting it applies *that* file's global edits —
+/// once per selected source file — never another same-kind file's.
+#[derive(Debug, Default)]
+struct SpecIndex {
+    specs: Vec<CdiSpec>,
+    devices: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+impl SpecIndex {
+    fn insert(&mut self, spec: CdiSpec) {
+        let idx = self.specs.len();
+        let by_name = self.devices.entry(spec.kind.clone()).or_default();
+        for name in spec.devices.keys() {
+            by_name.insert(name.clone(), idx);
+        }
+        self.specs.push(spec);
+    }
+
+    /// The source spec and device edits for `q`.
+    fn lookup(&self, q: &QualifiedName<'_>) -> Result<(usize, &CdiSpec, &CdiEdits), String> {
+        let Some(by_name) = self.devices.get(q.kind) else {
+            return Err(format!(
+                "CDI device {}={}: no CDI spec found for kind {:?}",
+                q.kind, q.name, q.kind
+            ));
+        };
+        let found = by_name.get(q.name).and_then(|&idx| {
+            let spec = self.specs.get(idx)?;
+            spec.devices.get(q.name).map(|edits| (idx, spec, edits))
+        });
+        found.ok_or_else(|| {
+            format!(
+                "CDI device {}={}: device {:?} not found in spec for kind {:?}",
+                q.kind, q.name, q.name, q.kind
+            )
+        })
+    }
+}
+
 /// Resolves `device_ids` using [`DEFAULT_CDI_SPEC_DIRS`].
 ///
 /// # Errors
@@ -108,22 +152,11 @@ pub fn resolve_in_dirs(
         .collect::<Result<_, _>>()?;
     let specs = load_specs(dirs);
     let mut out = DeviceRunOptions::default();
-    let mut applied_spec_globals: std::collections::BTreeSet<String> =
+    let mut applied_spec_globals: std::collections::BTreeSet<usize> =
         std::collections::BTreeSet::new();
     for q in parsed {
-        let Some(spec) = specs.get(q.kind) else {
-            return Err(format!(
-                "CDI device {}={}: no CDI spec found for kind {:?}",
-                q.kind, q.name, q.kind
-            ));
-        };
-        let Some(dev_edits) = spec.devices.get(q.name) else {
-            return Err(format!(
-                "CDI device {}={}: device {:?} not found in spec for kind {:?}",
-                q.kind, q.name, q.name, q.kind
-            ));
-        };
-        if applied_spec_globals.insert(spec.kind.clone()) {
+        let (idx, spec, dev_edits) = specs.lookup(&q)?;
+        if applied_spec_globals.insert(idx) {
             apply_edits(&spec.kind, &spec.container_edits, &mut out)?;
         }
         apply_edits(&spec.kind, dev_edits, &mut out)?;
@@ -200,8 +233,8 @@ fn check_abs_path(p: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn load_specs(dirs: &[PathBuf]) -> BTreeMap<String, CdiSpec> {
-    let mut specs: BTreeMap<String, CdiSpec> = BTreeMap::new();
+fn load_specs(dirs: &[PathBuf]) -> SpecIndex {
+    let mut specs = SpecIndex::default();
     for dir in dirs {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
@@ -227,15 +260,7 @@ fn load_specs(dirs: &[PathBuf]) -> BTreeMap<String, CdiSpec> {
                 continue;
             };
             if let Ok(spec) = parse_spec_json(&raw) {
-                match specs.get_mut(&spec.kind) {
-                    Some(existing) => {
-                        existing.container_edits = spec.container_edits;
-                        existing.devices.extend(spec.devices);
-                    }
-                    None => {
-                        specs.insert(spec.kind.clone(), spec);
-                    }
-                }
+                specs.insert(spec);
             }
         }
     }
@@ -620,6 +645,87 @@ mod tests {
         assert_eq!(opts.mounts.len(), 1);
         assert_eq!(opts.mounts[0].container_path, "/run/cdi/hosts");
         assert!(opts.mounts[0].read_only);
+    }
+
+    /// M2: two spec files sharing a `kind` keep their own global edits; a
+    /// selected device applies only its source file's globals, once per file.
+    #[test]
+    fn same_kind_spec_files_keep_their_own_global_edits() {
+        let first = tempfile::tempdir().expect("tempdir");
+        let second = tempfile::tempdir().expect("tempdir");
+        let spec = |global_env: &str, global_mount: &str, dev: &str, dev_env: &str| {
+            format!(
+                r#"{{
+                "cdiVersion": "0.6.0",
+                "kind": "vendor.example.com/gpu",
+                "containerEdits": {{
+                    "env": ["{global_env}"],
+                    "mounts": [{{"hostPath": "{global_mount}", "containerPath": "{global_mount}"}}]
+                }},
+                "devices": [{{"name": "{dev}", "containerEdits": {{"env": ["{dev_env}"]}}}}]
+            }}"#
+            )
+        };
+        std::fs::write(
+            first.path().join("a.json"),
+            spec("A_GLOBAL=1", "/run/a", "g0", "DEV=g0"),
+        )
+        .unwrap();
+        std::fs::write(
+            first.path().join("b.json"),
+            spec("B_GLOBAL=1", "/run/b", "g1", "DEV1=g1"),
+        )
+        .unwrap();
+        let dirs = [first.path().to_path_buf()];
+        let env_keys = |o: &DeviceRunOptions| -> Vec<String> {
+            o.envs.iter().map(|(k, _)| k.clone()).collect()
+        };
+        let mounts = |o: &DeviceRunOptions| -> Vec<String> {
+            o.mounts.iter().map(|m| m.container_path.clone()).collect()
+        };
+
+        // Only g0 (from a.json): a.json's globals, never b.json's.
+        let g0 = resolve_in_dirs(&dirs, &["vendor.example.com/gpu=g0".to_owned()]).unwrap();
+        assert_eq!(env_keys(&g0), ["A_GLOBAL", "DEV"]);
+        assert_eq!(mounts(&g0), ["/run/a"]);
+
+        // Only g1 (from b.json, the last file): b.json's globals only.
+        let g1 = resolve_in_dirs(&dirs, &["vendor.example.com/gpu=g1".to_owned()]).unwrap();
+        assert_eq!(env_keys(&g1), ["B_GLOBAL", "DEV1"]);
+        assert_eq!(mounts(&g1), ["/run/b"]);
+
+        // Both: each source file's globals applied once, in selection order.
+        let both = resolve_in_dirs(
+            &dirs,
+            &[
+                "vendor.example.com/gpu=g0".to_owned(),
+                "vendor.example.com/gpu=g1".to_owned(),
+                "vendor.example.com/gpu=g0".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(env_keys(&both), ["A_GLOBAL", "DEV", "B_GLOBAL", "DEV1"]);
+        assert_eq!(mounts(&both), ["/run/a", "/run/b"]);
+
+        // A later dir redefining g0 overrides the device and its globals.
+        std::fs::write(
+            second.path().join("z.json"),
+            spec("Z_GLOBAL=1", "/run/z", "g0", "DEV=z"),
+        )
+        .unwrap();
+        let dirs2 = [first.path().to_path_buf(), second.path().to_path_buf()];
+        let over = resolve_in_dirs(&dirs2, &["vendor.example.com/gpu=g0".to_owned()]).unwrap();
+        assert_eq!(
+            over.envs,
+            [
+                ("Z_GLOBAL".to_owned(), "1".to_owned()),
+                ("DEV".to_owned(), "z".to_owned())
+            ]
+        );
+        assert_eq!(mounts(&over), ["/run/z"]);
+        // g1 still resolves from b.json with b.json's globals.
+        let g1b = resolve_in_dirs(&dirs2, &["vendor.example.com/gpu=g1".to_owned()]).unwrap();
+        assert_eq!(env_keys(&g1b), ["B_GLOBAL", "DEV1"]);
     }
 
     #[test]

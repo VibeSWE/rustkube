@@ -21,9 +21,9 @@ use rk_metrics::{
     APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, ApiserverMetrics, Counter,
     DEFAULT_SCHEDULER_PROFILE, EtcdMetrics, EtcdOp, FastHistogram, FloatGauge, Format, Gauge,
     Histogram, Histogram64, HttpCode, KubeletMetrics, LabeledTable, MetricType, MetricsEncoder,
-    MetricsRegistry, ProxyMetrics, RequestKind, RequestScope, ScheduleResult, SchedulerMetrics,
-    ShardedCounter, SparseHistogram, StorageOperationLabels, StorageSnapshot, Subsystem,
-    VolumeOperationLabels, WorkqueueMetrics,
+    MetricsRegistry, PodResourcesApiVersion, ProxyMetrics, RequestKind, RequestScope,
+    ScheduleResult, SchedulerMetrics, ShardedCounter, SparseHistogram, StorageOperationLabels,
+    StorageSnapshot, Subsystem, VolumeOperationLabels, WorkqueueMetrics,
 };
 
 struct CountingAlloc;
@@ -309,6 +309,9 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
     reg.kubelet().observe_pleg_relist(Duration::from_millis(2));
     reg.kubelet().observe_pod_start(Duration::from_secs(2));
     reg.kubelet().inc_runtime_operation("run_pod_sandbox");
+    reg.kubelet()
+        .pod_resources_endpoint_requests_total
+        .inc(PodResourcesApiVersion::V1);
     reg.proxy().observe_sync_rules(Duration::from_millis(3));
     reg.rustkube()
         .set_memory_bytes(Subsystem::Apiserver, 10 * 1024 * 1024);
@@ -386,6 +389,16 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
 
             reg.kubelet().observe_pleg_relist(d);
             reg.kubelet().observe_pod_start(d);
+            // M5: version-labeled podresources counters are fixed-domain (0 allocs).
+            reg.kubelet()
+                .pod_resources_endpoint_requests_total
+                .inc(PodResourcesApiVersion::V1);
+            reg.kubelet()
+                .pod_resources_endpoint_requests_total
+                .inc(PodResourcesApiVersion::V1Alpha1);
+            reg.kubelet()
+                .pod_resources_endpoint_errors_get
+                .inc(PodResourcesApiVersion::V1);
             reg.proxy().observe_sync_rules(d);
             reg.proxy().observe_network_programming(d);
             reg.storage().observe_storage_operation(storage_op, d);

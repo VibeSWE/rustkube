@@ -1075,7 +1075,7 @@ fn devices_in(q: &rk_api_meta::Quantity) -> Option<usize> {
     usize::try_from(milli.checked_add(999)? / 1000).ok()
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     use core::fmt::Write as _;
     b.iter()
         .fold(String::with_capacity(b.len() * 2), |mut s, x| {
@@ -1084,7 +1084,7 @@ fn hex(b: &[u8]) -> String {
         })
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }

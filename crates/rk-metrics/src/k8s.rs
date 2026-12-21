@@ -1137,6 +1137,42 @@ impl LabelEnum for ContainerState {
     }
 }
 
+/// `server_api_version` label of the kubelet `PodResourcesLister` endpoint
+/// counters (`kubelet_pod_resources_endpoint_*`, upstream
+/// `pkg/kubelet/metrics/metrics.go`). A fixed two-value domain: no
+/// client-supplied string ever becomes a label value.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+#[repr(u8)]
+pub enum PodResourcesApiVersion {
+    /// `podresources/v1`.
+    V1 = 0,
+    /// `podresources/v1alpha1`.
+    V1Alpha1 = 1,
+}
+
+impl LabelEnum for PodResourcesApiVersion {
+    const COUNT: usize = 2;
+    const ALL: &'static [Self] = &[Self::V1, Self::V1Alpha1];
+
+    #[inline]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V1Alpha1 => "v1alpha1",
+        }
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One `kubelet_pod_resources_endpoint_*{server_api_version}` counter family.
+pub type PodResourcesCounter = EnumCounterTable<PodResourcesApiVersion, 2>;
+
+const _: () = assert!(core::mem::size_of::<PodResourcesCounter>() <= 16);
+
 /// RustKube subsystem label for `rustkube_memory_bytes{subsystem=...}`.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 #[repr(u8)]
@@ -2308,20 +2344,20 @@ pub struct KubeletMetrics {
     pub runtime_operations_errors_total: LabeledTable<Counter, 1>,
     /// `kubelet_terminated_containers_total{container_type, exit_code, reason}`.
     pub terminated_containers_total: LabeledTable<Counter, 3>,
-    /// `kubelet_pod_resources_endpoint_requests_total`.
-    pub pod_resources_endpoint_requests_total: Counter,
-    /// `kubelet_pod_resources_endpoint_requests_list`.
-    pub pod_resources_endpoint_requests_list: Counter,
-    /// `kubelet_pod_resources_endpoint_requests_get_allocatable`.
-    pub pod_resources_endpoint_requests_get_allocatable: Counter,
-    /// `kubelet_pod_resources_endpoint_requests_get`.
-    pub pod_resources_endpoint_requests_get: Counter,
-    /// `kubelet_pod_resources_endpoint_errors_list`.
-    pub pod_resources_endpoint_errors_list: Counter,
-    /// `kubelet_pod_resources_endpoint_errors_get_allocatable`.
-    pub pod_resources_endpoint_errors_get_allocatable: Counter,
-    /// `kubelet_pod_resources_endpoint_errors_get`.
-    pub pod_resources_endpoint_errors_get: Counter,
+    /// `kubelet_pod_resources_endpoint_requests_total{server_api_version}`.
+    pub pod_resources_endpoint_requests_total: PodResourcesCounter,
+    /// `kubelet_pod_resources_endpoint_requests_list{server_api_version}`.
+    pub pod_resources_endpoint_requests_list: PodResourcesCounter,
+    /// `kubelet_pod_resources_endpoint_requests_get_allocatable{server_api_version}`.
+    pub pod_resources_endpoint_requests_get_allocatable: PodResourcesCounter,
+    /// `kubelet_pod_resources_endpoint_requests_get{server_api_version}`.
+    pub pod_resources_endpoint_requests_get: PodResourcesCounter,
+    /// `kubelet_pod_resources_endpoint_errors_list{server_api_version}`.
+    pub pod_resources_endpoint_errors_list: PodResourcesCounter,
+    /// `kubelet_pod_resources_endpoint_errors_get_allocatable{server_api_version}`.
+    pub pod_resources_endpoint_errors_get_allocatable: PodResourcesCounter,
+    /// `kubelet_pod_resources_endpoint_errors_get{server_api_version}`.
+    pub pod_resources_endpoint_errors_get: PodResourcesCounter,
 }
 
 impl Default for KubeletMetrics {
@@ -2351,13 +2387,13 @@ impl KubeletMetrics {
                 ["container_type", "exit_code", "reason"],
                 256,
             ),
-            pod_resources_endpoint_requests_total: Counter::new(),
-            pod_resources_endpoint_requests_list: Counter::new(),
-            pod_resources_endpoint_requests_get_allocatable: Counter::new(),
-            pod_resources_endpoint_requests_get: Counter::new(),
-            pod_resources_endpoint_errors_list: Counter::new(),
-            pod_resources_endpoint_errors_get_allocatable: Counter::new(),
-            pod_resources_endpoint_errors_get: Counter::new(),
+            pod_resources_endpoint_requests_total: EnumCounterTable::new(),
+            pod_resources_endpoint_requests_list: EnumCounterTable::new(),
+            pod_resources_endpoint_requests_get_allocatable: EnumCounterTable::new(),
+            pod_resources_endpoint_requests_get: EnumCounterTable::new(),
+            pod_resources_endpoint_errors_list: EnumCounterTable::new(),
+            pod_resources_endpoint_errors_get_allocatable: EnumCounterTable::new(),
+            pod_resources_endpoint_errors_get: EnumCounterTable::new(),
         }
     }
 
@@ -2538,54 +2574,65 @@ impl KubeletMetrics {
         self.encode_pod_resources(w)
     }
 
-    fn pod_resources_counter_rows(&self) -> [(&'static str, &'static str, u64); 7] {
+    fn pod_resources_counter_rows(
+        &self,
+    ) -> [(&'static str, &'static str, &PodResourcesCounter); 7] {
         [
             (
                 names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_TOTAL,
                 "Cumulative number of requests to the podresources endpoint.",
-                self.pod_resources_endpoint_requests_total.get(),
+                &self.pod_resources_endpoint_requests_total,
             ),
             (
                 names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_LIST,
                 "Cumulative number of List requests to the podresources endpoint.",
-                self.pod_resources_endpoint_requests_list.get(),
+                &self.pod_resources_endpoint_requests_list,
             ),
             (
                 names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_GET_ALLOCATABLE,
                 "Cumulative number of GetAllocatableResources requests to the podresources endpoint.",
-                self.pod_resources_endpoint_requests_get_allocatable.get(),
+                &self.pod_resources_endpoint_requests_get_allocatable,
             ),
             (
                 names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_GET,
                 "Cumulative number of Get requests to the podresources endpoint.",
-                self.pod_resources_endpoint_requests_get.get(),
+                &self.pod_resources_endpoint_requests_get,
             ),
             (
                 names::KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_LIST,
                 "Cumulative number of List errors on the podresources endpoint.",
-                self.pod_resources_endpoint_errors_list.get(),
+                &self.pod_resources_endpoint_errors_list,
             ),
             (
                 names::KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_GET_ALLOCATABLE,
                 "Cumulative number of GetAllocatableResources errors on the podresources endpoint.",
-                self.pod_resources_endpoint_errors_get_allocatable.get(),
+                &self.pod_resources_endpoint_errors_get_allocatable,
             ),
             (
                 names::KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_GET,
                 "Cumulative number of Get errors on the podresources endpoint.",
-                self.pod_resources_endpoint_errors_get.get(),
+                &self.pod_resources_endpoint_errors_get,
             ),
         ]
     }
 
+    /// Emits each `kubelet_pod_resources_endpoint_*` family that has a non-zero
+    /// sample, one `{server_api_version="v1"|"v1alpha1"}` sample per touched
+    /// version (upstream `CounterVec` only exposes observed label values).
     fn encode_pod_resources<S: FlushSink>(
         &self,
         w: &mut MetricWriter<'_, S>,
     ) -> Result<(), S::Error> {
-        for (name, help, val) in self.pod_resources_counter_rows() {
-            if val > 0 {
-                w.write_header(name, help, MetricType::Counter)?;
-                w.write_counter_sample(name, &[], val)?;
+        for (name, help, table) in self.pod_resources_counter_rows() {
+            if table.iter().all(|(_, c)| c.get() == 0) {
+                continue;
+            }
+            w.write_header(name, help, MetricType::Counter)?;
+            for (version, c) in table.iter() {
+                let val = c.get();
+                if val > 0 {
+                    w.write_counter_sample(name, &[("server_api_version", version.as_str())], val)?;
+                }
             }
         }
         Ok(())

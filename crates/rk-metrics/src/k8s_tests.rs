@@ -278,6 +278,70 @@ fn registry_reset_clears_resettable_collectors_and_leaves_scalar_gauges() {
     assert!(reg.proxy.get().is_none());
 }
 
+/// M5: podresources counters carry the upstream `server_api_version` label,
+/// emit only touched versions, and reset with the registry.
+#[test]
+fn pod_resources_counters_are_labeled_by_server_api_version() {
+    let reg = MetricsRegistry::new();
+    let mut enc = crate::MetricsEncoder::new();
+    let mut buf = String::new();
+    let before = enc.encode_to_string(&reg, &mut buf).to_owned();
+    assert!(
+        !before.contains("kubelet_pod_resources_endpoint"),
+        "{before}"
+    );
+
+    let km = reg.kubelet();
+    km.pod_resources_endpoint_requests_total
+        .inc(PodResourcesApiVersion::V1);
+    km.pod_resources_endpoint_requests_total
+        .inc(PodResourcesApiVersion::V1);
+    km.pod_resources_endpoint_requests_list
+        .inc(PodResourcesApiVersion::V1);
+    km.pod_resources_endpoint_requests_total
+        .inc(PodResourcesApiVersion::V1Alpha1);
+    km.pod_resources_endpoint_errors_get
+        .inc(PodResourcesApiVersion::V1);
+
+    let after = enc.encode_to_string(&reg, &mut buf).to_owned();
+    for line in [
+        "# TYPE kubelet_pod_resources_endpoint_requests_total counter",
+        "kubelet_pod_resources_endpoint_requests_total{server_api_version=\"v1\"} 2",
+        "kubelet_pod_resources_endpoint_requests_total{server_api_version=\"v1alpha1\"} 1",
+        "kubelet_pod_resources_endpoint_requests_list{server_api_version=\"v1\"} 1",
+        "kubelet_pod_resources_endpoint_errors_get{server_api_version=\"v1\"} 1",
+    ] {
+        assert!(
+            after.lines().any(|l| l == line),
+            "missing {line:?} in:\n{after}"
+        );
+    }
+    // Untouched versions / families are not exposed.
+    assert!(
+        !after.contains(
+            "kubelet_pod_resources_endpoint_requests_list{server_api_version=\"v1alpha1\"}"
+        )
+    );
+    assert!(!after.contains("kubelet_pod_resources_endpoint_requests_get_allocatable"));
+    // No unlabeled sample survives.
+    assert!(
+        !after
+            .lines()
+            .any(|l| l.starts_with("kubelet_pod_resources_endpoint_requests_total ")),
+        "{after}"
+    );
+
+    reg.reset();
+    assert_eq!(
+        km.pod_resources_endpoint_requests_total
+            .get(PodResourcesApiVersion::V1)
+            .get(),
+        0
+    );
+    let reset = enc.encode_to_string(&reg, &mut buf);
+    assert!(!reset.contains("kubelet_pod_resources_endpoint"), "{reset}");
+}
+
 #[test]
 fn wal_slow_persist_metrics_encode_count_and_max() {
     let reg = MetricsRegistry::new();

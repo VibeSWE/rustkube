@@ -1517,9 +1517,11 @@ async fn dra_plugin_registers_prepares_unprepares_and_deregisters_on_unlink() {
         r#type: rk_csi_node::registration::DRA_PLUGIN_TYPE.to_owned(),
         name: "gpu.example.com".to_owned(),
         endpoint: dra_sock.to_string_lossy().into_owned(),
+        // Upstream kubeletplugin advertises its most preferred service first
+        // and the kubelet follows that order (L1).
         supported_versions: vec![
-            rk_csi_node::dra::DRA_V1BETA1_SERVICE.to_owned(),
             rk_csi_node::dra::DRA_V1_SERVICE.to_owned(),
+            rk_csi_node::dra::DRA_V1BETA1_SERVICE.to_owned(),
         ],
     });
     let reg_sock = e.reg_dir.join("gpu.example.com-reg.sock");

@@ -9681,8 +9681,10 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         }
         ok &= Box::pin(self.teardown_volumes()).await;
-        if let Some(dra) = &self.sh.dra {
-            Box::pin(dra.unprepare_pod(&self.uid)).await;
+        if let Err(e) = Box::pin(self.sh.release_dra(&self.uid)).await {
+            self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
+                .await;
+            ok = false;
         }
         ok
     }
@@ -10703,7 +10705,8 @@ pub(crate) async fn cleanup_orphan<E: KubeletEnv, C: Send + Sync + 'static>(
     })
     .await;
     notify_volumes_if_changed(sh, &before_in_use);
-    res.map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))?
+    res.map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))??;
+    Box::pin(sh.release_dra(pod_uid)).await
 }
 
 /// The runtime half of [`cleanup_orphan`]: stops `pod_uid`'s running
