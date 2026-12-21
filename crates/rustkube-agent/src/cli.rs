@@ -61,6 +61,10 @@ pub(crate) struct AgentArgs {
     pub(crate) cluster_dns: Vec<String>,
     /// Cluster DNS domain (`--cluster-domain`, default `"cluster.local"`).
     pub(crate) cluster_domain: Option<String>,
+    /// Optional explicit CPU capacity override in millicores (`--node-cpu`).
+    pub(crate) node_cpu_millis: Option<i64>,
+    /// Optional explicit memory capacity override in MiB (`--node-memory`).
+    pub(crate) node_memory_mib: Option<u64>,
     /// Local kubelet data directory.
     pub(crate) data_dir: PathBuf,
     /// Extra `key=value` node labels.
@@ -97,6 +101,8 @@ OPTIONS:
   --node-ip <IP>             Advertise node InternalIP (repeatable)
   --cluster-dns <IP>         Cluster DNS server IP for pods (repeatable)
   --cluster-domain <DOMAIN>  Cluster DNS domain (default: cluster.local)
+  --node-cpu <MILLICORES>    Override advertised CPU capacity in millicores (1000..=4096000)
+  --node-memory <MIB>        Override advertised memory capacity in MiB (128..=16777216)
   --data-dir <PATH>          Kubelet state root directory (default: ./rustkube-agent-data)
   --label <K=V>              Extra node label (repeatable)
   --taint <K=V:EFFECT>       Node taint (NoSchedule | PreferNoSchedule | NoExecute)
@@ -117,6 +123,8 @@ struct RawArgs {
     node_ips: Vec<String>,
     cluster_dns: Vec<String>,
     cluster_domain: Option<String>,
+    node_cpu_millis: Option<i64>,
+    node_memory_mib: Option<u64>,
     data_dir: Option<PathBuf>,
     labels: Vec<(String, String)>,
     taints: Vec<(String, String, String)>,
@@ -181,6 +189,35 @@ where
                 let normalized = rk_kubelet::dns::normalize_cluster_domain(&dom)
                     .ok_or_else(|| format!("--cluster-domain {dom:?} is not a valid DNS domain"))?;
                 raw.cluster_domain = Some(normalized);
+            }
+            "--node-cpu" => {
+                let raw_cpu = next_val(&mut it, "--node-cpu")?;
+                let millis = raw_cpu
+                    .parse::<i64>()
+                    .map_err(|e| format!("--node-cpu {raw_cpu:?}: {e}"))?;
+                if !(rk_kubelet::host_probe::MIN_CPU_MILLIS
+                    ..=rk_kubelet::host_probe::MAX_CPU_MILLIS)
+                    .contains(&millis)
+                {
+                    return Err(format!(
+                        "--node-cpu {millis} out of range ({}..={})",
+                        rk_kubelet::host_probe::MIN_CPU_MILLIS,
+                        rk_kubelet::host_probe::MAX_CPU_MILLIS
+                    ));
+                }
+                raw.node_cpu_millis = Some(millis);
+            }
+            "--node-memory" => {
+                let raw_mem = next_val(&mut it, "--node-memory")?;
+                let mib = raw_mem
+                    .parse::<u64>()
+                    .map_err(|e| format!("--node-memory {raw_mem:?}: {e}"))?;
+                if !(128..=16_777_216).contains(&mib) {
+                    return Err(format!(
+                        "--node-memory {mib} MiB out of range (128..=16777216)"
+                    ));
+                }
+                raw.node_memory_mib = Some(mib);
             }
             "--data-dir" => raw.data_dir = Some(PathBuf::from(next_val(&mut it, "--data-dir")?)),
             "--label" => {
@@ -320,6 +357,8 @@ fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, S
         node_ips: raw.node_ips,
         cluster_dns: raw.cluster_dns,
         cluster_domain: raw.cluster_domain,
+        node_cpu_millis: raw.node_cpu_millis,
+        node_memory_mib: raw.node_memory_mib,
         data_dir: raw
             .data_dir
             .unwrap_or_else(|| PathBuf::from("rustkube-agent-data")),

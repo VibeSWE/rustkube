@@ -321,12 +321,18 @@ pub fn parse_kernel_release(raw: &str) -> Option<String> {
 #[must_use]
 pub fn detect_kernel_version() -> String {
     #[cfg(target_os = "linux")]
-    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-        if let Some(ver) = parse_kernel_release(&raw) {
-            return ver;
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            if let Some(ver) = parse_kernel_release(&raw) {
+                return crate::host_probe::sanitize_node_info_field(&ver);
+            }
         }
+        String::new()
     }
-    String::new()
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::host_probe::detect_kernel_version_portable()
+    }
 }
 
 /// Unquotes a single `os-release(5)` value (double- or single-quoted, with
@@ -390,14 +396,20 @@ pub fn parse_os_release_pretty_name(contents: &str) -> Option<String> {
 #[must_use]
 pub fn detect_os_image() -> String {
     #[cfg(target_os = "linux")]
-    for path in ["/etc/os-release", "/usr/lib/os-release"] {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            if let Some(pretty) = parse_os_release_pretty_name(&contents) {
-                return pretty;
+    {
+        for path in ["/etc/os-release", "/usr/lib/os-release"] {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                if let Some(pretty) = parse_os_release_pretty_name(&contents) {
+                    return crate::host_probe::sanitize_node_info_field(&pretty);
+                }
             }
         }
+        String::new()
     }
-    String::new()
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::host_probe::detect_os_image_portable()
+    }
 }
 
 /// `kubernetes.io/arch` value of this build.

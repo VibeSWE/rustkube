@@ -84,6 +84,7 @@ pub mod events;
 pub mod eviction;
 pub mod eviction_checkpoint;
 pub mod fake;
+pub mod host_probe;
 #[cfg(target_os = "linux")]
 pub mod image_volume;
 #[cfg(not(target_os = "linux"))]

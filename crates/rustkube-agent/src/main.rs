@@ -59,7 +59,7 @@ impl KubeletEnv for CriAgentEnv {
     type Volumes = rk_kubelet::volumes::HostVolumeManager;
     #[cfg(not(target_os = "linux"))]
     type Volumes = rk_kubelet::portable_volumes::PortableVolumeManager;
-    type Network = FakeNetwork;
+    type Network = rustkube_cri_client::CriPodNetwork;
 }
 
 fn log_stderr(msg: &str) {
@@ -110,6 +110,14 @@ fn build_kubelet_config(args: &AgentArgs) -> Result<KubeletConfig, String> {
     let data_dir = std::path::absolute(&args.data_dir)
         .map_err(|e| format!("resolve --data-dir {}: {e}", args.data_dir.display()))?;
     let mut cfg = KubeletConfig::new(&args.node_name);
+    cfg.resources = rk_kubelet::host_probe::detect_host_resources();
+    if let Some(cpu_millis) = args.node_cpu_millis {
+        cfg.resources.cpu_millis = cpu_millis;
+    }
+    if let Some(mem_mib) = args.node_memory_mib {
+        cfg.resources.memory_bytes =
+            rk_kubelet::host_probe::clamp_host_memory_bytes(mem_mib.saturating_mul(1 << 20));
+    }
     cfg.internal_ips.clone_from(&args.node_ips);
     if !args.cluster_dns.is_empty() {
         cfg.cluster_dns.clone_from(&args.cluster_dns);
@@ -137,13 +145,15 @@ async fn run_oneshot_register(
     kubelet_cfg: &KubeletConfig,
     clock: &rk_kubelet::SharedClock,
     runtime_label: &str,
+    runtime_ready: bool,
+    network_ready: bool,
 ) -> Result<(), String> {
     let id = Identity::node(&kubelet_cfg.node_name)
         .map_err(|e| format!("invalid node identity {:?}: {e}", kubelet_cfg.node_name))?;
     let ctx = RequestContext::new(id).with_user_agent(USER_AGENT_KUBELET);
     let health = NodeHealth::default();
-    health.set_runtime_ready(true);
-    health.set_network_ready(true);
+    health.set_runtime_ready(runtime_ready);
+    health.set_network_ready(network_ready);
     let node = Box::pin(register_node(
         client,
         &ctx,
@@ -198,12 +208,28 @@ async fn run_cri_agent(
     let runtime_label = format!("cri:{}/{}", ver.runtime_name, ver.runtime_version);
     kubelet_cfg.node_info.container_runtime_version =
         format!("{}://{}", ver.runtime_name, ver.runtime_version);
+    let network = Arc::new(rustkube_cri_client::CriPodNetwork::new(cri_client.clone()));
     if args.oneshot_register {
+        let status_resp = tokio::time::timeout(
+            rustkube_cri_client::network::CRI_HEALTH_TIMEOUT,
+            cri_client.status(false),
+        )
+        .await
+        .ok()
+        .and_then(core::result::Result::ok);
+        let rt_ready = status_resp
+            .as_ref()
+            .is_some_and(rustkube_cri_client::network::cri_status_runtime_ready);
+        let net_ready = status_resp
+            .as_ref()
+            .is_some_and(rustkube_cri_client::network::cri_status_network_ready);
         return Box::pin(run_oneshot_register(
             &client,
             &kubelet_cfg,
             &clock,
             &runtime_label,
+            rt_ready,
+            net_ready,
         ))
         .await;
     }
@@ -236,7 +262,7 @@ async fn run_cri_agent(
         runtime,
         images,
         volumes,
-        network: Arc::new(FakeNetwork::default()),
+        network,
         clock,
     };
     let kubelet = Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init CRI kubelet: {e}"))?;
@@ -261,7 +287,15 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
     match &args.runtime {
         RuntimeMode::Fake => {
             if args.oneshot_register {
-                return Box::pin(run_oneshot_register(&client, &kubelet_cfg, &clock, "fake")).await;
+                return Box::pin(run_oneshot_register(
+                    &client,
+                    &kubelet_cfg,
+                    &clock,
+                    "fake",
+                    true,
+                    true,
+                ))
+                .await;
             }
             let deps = Deps::<FakeAgentEnv> {
                 client,

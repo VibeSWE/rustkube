@@ -40,6 +40,7 @@ pub mod endpoint;
 pub mod error;
 pub mod images;
 mod linux_consts;
+pub mod network;
 pub mod proto;
 pub mod runtime;
 pub mod visibility;
@@ -52,5 +53,6 @@ pub use endpoint::{
 };
 pub use error::CriError;
 pub use images::CriImageService;
+pub use network::CriPodNetwork;
 pub use runtime::{CriPodRuntime, CriRuntimeConfig, cri_router};
 pub use visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};
