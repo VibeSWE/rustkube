@@ -44,6 +44,7 @@ mod node_lease;
 mod node_shutdown;
 mod pod_certificate;
 mod pod_os;
+mod pod_resources_api;
 mod probes;
 mod prop_cni_gate;
 mod prop_phase;

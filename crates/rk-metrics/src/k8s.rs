@@ -109,6 +109,27 @@ pub mod names {
         "kubelet_runtime_operations_errors_total";
     /// Cumulative number of container terminations (`container_type`, `exit_code`, `reason`).
     pub const KUBELET_TERMINATED_CONTAINERS_TOTAL: &str = "kubelet_terminated_containers_total";
+    /// Cumulative number of requests to the kubelet podresources endpoint.
+    pub const KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_TOTAL: &str =
+        "kubelet_pod_resources_endpoint_requests_total";
+    /// Cumulative number of `List` requests to the kubelet podresources endpoint.
+    pub const KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_LIST: &str =
+        "kubelet_pod_resources_endpoint_requests_list";
+    /// Cumulative number of `GetAllocatableResources` requests to the podresources endpoint.
+    pub const KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_GET_ALLOCATABLE: &str =
+        "kubelet_pod_resources_endpoint_requests_get_allocatable";
+    /// Cumulative number of `Get` requests to the kubelet podresources endpoint.
+    pub const KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_GET: &str =
+        "kubelet_pod_resources_endpoint_requests_get";
+    /// Cumulative number of `List` errors on the kubelet podresources endpoint.
+    pub const KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_LIST: &str =
+        "kubelet_pod_resources_endpoint_errors_list";
+    /// Cumulative number of `GetAllocatableResources` errors on the podresources endpoint.
+    pub const KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_GET_ALLOCATABLE: &str =
+        "kubelet_pod_resources_endpoint_errors_get_allocatable";
+    /// Cumulative number of `Get` errors on the kubelet podresources endpoint.
+    pub const KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_GET: &str =
+        "kubelet_pod_resources_endpoint_errors_get";
 
     /// Service proxy rule sync duration histogram in seconds.
     pub const KUBEPROXY_SYNC_PROXY_RULES_DURATION_SECONDS: &str =
@@ -2287,6 +2308,20 @@ pub struct KubeletMetrics {
     pub runtime_operations_errors_total: LabeledTable<Counter, 1>,
     /// `kubelet_terminated_containers_total{container_type, exit_code, reason}`.
     pub terminated_containers_total: LabeledTable<Counter, 3>,
+    /// `kubelet_pod_resources_endpoint_requests_total`.
+    pub pod_resources_endpoint_requests_total: Counter,
+    /// `kubelet_pod_resources_endpoint_requests_list`.
+    pub pod_resources_endpoint_requests_list: Counter,
+    /// `kubelet_pod_resources_endpoint_requests_get_allocatable`.
+    pub pod_resources_endpoint_requests_get_allocatable: Counter,
+    /// `kubelet_pod_resources_endpoint_requests_get`.
+    pub pod_resources_endpoint_requests_get: Counter,
+    /// `kubelet_pod_resources_endpoint_errors_list`.
+    pub pod_resources_endpoint_errors_list: Counter,
+    /// `kubelet_pod_resources_endpoint_errors_get_allocatable`.
+    pub pod_resources_endpoint_errors_get_allocatable: Counter,
+    /// `kubelet_pod_resources_endpoint_errors_get`.
+    pub pod_resources_endpoint_errors_get: Counter,
 }
 
 impl Default for KubeletMetrics {
@@ -2316,6 +2351,13 @@ impl KubeletMetrics {
                 ["container_type", "exit_code", "reason"],
                 256,
             ),
+            pod_resources_endpoint_requests_total: Counter::new(),
+            pod_resources_endpoint_requests_list: Counter::new(),
+            pod_resources_endpoint_requests_get_allocatable: Counter::new(),
+            pod_resources_endpoint_requests_get: Counter::new(),
+            pod_resources_endpoint_errors_list: Counter::new(),
+            pod_resources_endpoint_errors_get_allocatable: Counter::new(),
+            pod_resources_endpoint_errors_get: Counter::new(),
         }
     }
 
@@ -2377,6 +2419,13 @@ impl KubeletMetrics {
         self.runtime_operations_errors_total
             .reset_with(Counter::reset);
         self.terminated_containers_total.reset_with(Counter::reset);
+        self.pod_resources_endpoint_requests_total.reset();
+        self.pod_resources_endpoint_requests_list.reset();
+        self.pod_resources_endpoint_requests_get_allocatable.reset();
+        self.pod_resources_endpoint_requests_get.reset();
+        self.pod_resources_endpoint_errors_list.reset();
+        self.pod_resources_endpoint_errors_get_allocatable.reset();
+        self.pod_resources_endpoint_errors_get.reset();
     }
 
     fn dropped_count(&self) -> u64 {
@@ -2486,6 +2535,59 @@ impl KubeletMetrics {
             }
         }
 
+        self.encode_pod_resources(w)
+    }
+
+    fn pod_resources_counter_rows(&self) -> [(&'static str, &'static str, u64); 7] {
+        [
+            (
+                names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_TOTAL,
+                "Cumulative number of requests to the podresources endpoint.",
+                self.pod_resources_endpoint_requests_total.get(),
+            ),
+            (
+                names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_LIST,
+                "Cumulative number of List requests to the podresources endpoint.",
+                self.pod_resources_endpoint_requests_list.get(),
+            ),
+            (
+                names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_GET_ALLOCATABLE,
+                "Cumulative number of GetAllocatableResources requests to the podresources endpoint.",
+                self.pod_resources_endpoint_requests_get_allocatable.get(),
+            ),
+            (
+                names::KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_GET,
+                "Cumulative number of Get requests to the podresources endpoint.",
+                self.pod_resources_endpoint_requests_get.get(),
+            ),
+            (
+                names::KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_LIST,
+                "Cumulative number of List errors on the podresources endpoint.",
+                self.pod_resources_endpoint_errors_list.get(),
+            ),
+            (
+                names::KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_GET_ALLOCATABLE,
+                "Cumulative number of GetAllocatableResources errors on the podresources endpoint.",
+                self.pod_resources_endpoint_errors_get_allocatable.get(),
+            ),
+            (
+                names::KUBELET_POD_RESOURCES_ENDPOINT_ERRORS_GET,
+                "Cumulative number of Get errors on the podresources endpoint.",
+                self.pod_resources_endpoint_errors_get.get(),
+            ),
+        ]
+    }
+
+    fn encode_pod_resources<S: FlushSink>(
+        &self,
+        w: &mut MetricWriter<'_, S>,
+    ) -> Result<(), S::Error> {
+        for (name, help, val) in self.pod_resources_counter_rows() {
+            if val > 0 {
+                w.write_header(name, help, MetricType::Counter)?;
+                w.write_counter_sample(name, &[], val)?;
+            }
+        }
         Ok(())
     }
 }

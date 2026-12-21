@@ -998,9 +998,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         // F-330 r3: start the status publisher before any pod worker can exist.
         let publisher = Arc::clone(sh);
         self.spawn(async move { publisher.status.run_publisher().await });
-        if let Some(dra) = &sh.dra {
-            lock(&self.tasks).push(dra.spawn_for_kubelet(sh));
-        }
+        crate::pod_resources_api::spawn_node_daemons(sh, &mut lock(&self.tasks));
         let static_mirror_rx = sh.config.static_pod_path.as_ref().map(|_| {
             let (tx, rx) = mpsc::channel(256);
             *lock(&sh.mirror_events) = Some(tx);

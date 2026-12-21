@@ -26,6 +26,24 @@ pub const DEFAULT_RESOURCE_SLICE_WIPE_DELAY: Duration = Duration::from_secs(30);
 /// Internal pod-claim key used for KEP-5004 `extendedResourceClaimStatus`.
 const EXTENDED_CLAIM_KEY: &str = "__extended__";
 
+/// One prepared DRA device entry for kubelet's `PodResourcesLister` API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PodClaimResource {
+    pub cdi_devices: Vec<String>,
+    pub driver_name: String,
+    pub pool_name: String,
+    pub device_name: String,
+    pub share_id: String,
+}
+
+/// Prepared DRA claim resources attached to a container (`PodResourcesLister`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PodDynamicResource {
+    pub claim_name: String,
+    pub claim_namespace: String,
+    pub claim_resources: Vec<PodClaimResource>,
+}
+
 #[derive(Clone, Debug)]
 struct PreparedClaim {
     namespace: String,
@@ -135,6 +153,62 @@ impl DraManager {
     #[must_use]
     pub fn registry(&self) -> &DraPluginRegistry {
         &self.registry
+    }
+
+    /// Snapshot of DRA devices allocated to `container` inside `pod`, backing
+    /// kubelet's `PodResourcesLister` (`DynamicResource`).
+    #[must_use]
+    pub(crate) fn container_dynamic_resources(
+        &self,
+        pod: &v1::Pod,
+        container: &v1::Container,
+    ) -> Vec<PodDynamicResource> {
+        let pod_uid = pod.metadata.uid.as_str();
+        let container_claims = container.resources.claims.as_deref().unwrap_or(&[]);
+        if container_claims.is_empty() {
+            return Vec::new();
+        }
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pod_map) = st.pod_claims.get(pod_uid) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for claim_ref in container_claims {
+            let Some(claim_uid) = pod_map.get(&claim_ref.name) else {
+                continue;
+            };
+            let Some(prepared) = st.claims.get(claim_uid) else {
+                continue;
+            };
+            let mut resources = Vec::new();
+            for (driver, devices) in &prepared.drivers {
+                for dev in devices {
+                    let matches = claim_ref.request.is_empty()
+                        || dev.request_names.is_empty()
+                        || dev.request_names.iter().any(|r| r == &claim_ref.request);
+                    if matches {
+                        resources.push(PodClaimResource {
+                            cdi_devices: dev.cdi_device_ids.clone(),
+                            driver_name: driver.clone(),
+                            pool_name: dev.pool_name.clone(),
+                            device_name: dev.device_name.clone(),
+                            share_id: dev.share_id.clone(),
+                        });
+                    }
+                }
+            }
+            if !resources.is_empty() {
+                out.push(PodDynamicResource {
+                    claim_name: prepared.name.clone(),
+                    claim_namespace: prepared.namespace.clone(),
+                    claim_resources: resources,
+                });
+            }
+        }
+        out
     }
 
     /// Returns `true` if `pod` references any `ResourceClaim` (direct,

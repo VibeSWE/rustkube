@@ -122,6 +122,13 @@ class ListTest(unittest.TestCase):
         needs_by_name = dict(rows)
         self.assertTrue(all(needs_by_name[x] == () for x in ser_names))
 
+        p2 = plan.build_plan(rows, "phase2", 1)
+        p2_names = [x for sh in p2["shards"] for x in sh["names"]]
+        self.assertEqual(p2["selected"], 2)
+        self.assertTrue(any("MirrorPod when kubelet restarts" in x for x in p2_names))
+        self.assertTrue(any("podresources metrics" in x for x in p2_names))
+        self.assertTrue(all("cri" not in needs_by_name[x] and "kubelet-config" not in needs_by_name[x] for x in p2_names))
+
     def test_host_variants(self):
         # An AppArmor host registers the "with AppArmor" specs, not the "without" ones: the host's
         # dry-run (host_registered) decides, and the other variant is recorded as excluded.
@@ -196,8 +203,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(pin, wf)
         with open(os.path.join(HERE, "common.sh")) as f:
             self.assertIn(pin, f.read())
-        self.assertIn("options: [default, slow, all, serial]", wf)
-        self.assertIn('if [ "$TIER" = "serial" ]; then procs=1; fi', wf)
+        self.assertIn("options: [default, slow, all, serial, phase2]", wf)
+        self.assertIn('if [ "$TIER" = "serial" ] || [ "$TIER" = "phase2" ]; then procs=1; fi', wf)
 
     def test_shell_syntax_and_help(self):
         for s in ("run-rustkube.sh", "run-upstream.sh", "common.sh"):

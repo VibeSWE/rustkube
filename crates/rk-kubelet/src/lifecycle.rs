@@ -1255,6 +1255,30 @@ fn resolve_effective_groups(
     groups
 }
 
+/// Builds `containerStatuses[].user` from the effective [`SecurityConfig`]
+/// (KEP-3619 / `SupplementalGroupsPolicy`). Upstream CRI/containerd includes
+/// the primary `gid` first in `supplementalGroups`, followed by additional
+/// groups deduplicated in order (matching Linux `id -G`).
+#[must_use]
+pub(crate) fn container_user_from_security(sec: &SecurityConfig) -> v1::ContainerUser {
+    let primary = i64::from(sec.gid);
+    let mut supplemental_groups = Vec::with_capacity(sec.groups.len() + 1);
+    supplemental_groups.push(primary);
+    for &g in &sec.groups {
+        let g = i64::from(g);
+        if !supplemental_groups.contains(&g) {
+            supplemental_groups.push(g);
+        }
+    }
+    v1::ContainerUser {
+        linux: Some(Box::new(v1::LinuxContainerUser {
+            uid: i64::from(sec.uid),
+            gid: primary,
+            supplemental_groups,
+        })),
+    }
+}
+
 fn resolve_capabilities(csc: Option<&v1::SecurityContext>, privileged: bool) -> u64 {
     let mut caps = if privileged {
         all_caps()
@@ -2239,6 +2263,14 @@ mod tests {
             .supplemental_groups_policy = Some("Strict".to_owned());
         let strict = security_config(&pod, &c, &img).unwrap();
         assert_eq!(strict.groups, vec![2000]);
+        let merged_user = container_user_from_security(&merged).linux.unwrap();
+        assert_eq!(merged_user.uid, 1000);
+        assert_eq!(merged_user.gid, 1000);
+        assert_eq!(merged_user.supplemental_groups[0], 1000);
+        assert!(merged_user.supplemental_groups.contains(&2000));
+        assert!(merged_user.supplemental_groups.contains(&5000));
+        let strict_user = container_user_from_security(&strict).linux.unwrap();
+        assert_eq!(strict_user.supplemental_groups, vec![1000, 2000]);
 
         // An explicit runAsUser overriding a named image USER resolves
         // /etc/group membership for runAsUser's UID rather than the image user.
