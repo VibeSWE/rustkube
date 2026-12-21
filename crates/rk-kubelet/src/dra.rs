@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
-use rk_api_resource::{ResourceClaim, ResourceSlice};
+use rk_api_resource::ResourceClaim;
 use rk_client_api::{
-    DeleteOptions, GetOptions, ListOptions, NamespaceScope, RequestContext, RkClient,
+    CollectionRef, DeleteCollectionOptions, DeleteOptions, GetOptions, ListOptions, NamespaceScope,
+    RequestContext, ResourceObject, RkClient,
 };
 use rk_csi_node::{DraClaim, DraDevice, DraPluginRegistry, DraRegistryEvent};
 
@@ -70,6 +71,7 @@ struct DraState {
 pub struct DraManager {
     registry: DraPluginRegistry,
     cdi_dirs: Vec<PathBuf>,
+    kubelet_root: Option<PathBuf>,
     state: Arc<Mutex<DraState>>,
 }
 
@@ -97,18 +99,28 @@ impl DraManager {
         Self {
             registry,
             cdi_dirs,
+            kubelet_root: None,
             state: Arc::new(Mutex::new(DraState::default())),
         }
+    }
+
+    /// Configures the kubelet root used to remap `/var/lib/kubelet/...` CDI
+    /// mount host paths into the server's actual `<root>/csi/plugins/...` tree.
+    #[must_use]
+    pub fn with_kubelet_root(mut self, root: PathBuf) -> Self {
+        self.kubelet_root = Some(root);
+        self
     }
 
     /// Builds a [`DraManager`] from [`crate::KubeletConfig`] when DRA plugins are enabled.
     #[must_use]
     pub fn from_config(config: &crate::KubeletConfig) -> Option<Self> {
         let reg = config.dra_plugins.clone()?;
-        Some(match config.cdi_spec_dirs.clone() {
+        let mgr = match config.cdi_spec_dirs.clone() {
             Some(dirs) => Self::with_cdi_dirs(reg, dirs),
             None => Self::new(reg),
-        })
+        };
+        Some(mgr.with_kubelet_root(config.root_dir.clone()))
     }
 
     /// Spawns the delayed `ResourceSlice` cleaner for a running kubelet's shared state.
@@ -371,9 +383,19 @@ impl DraManager {
             return Ok(DeviceRunOptions::default());
         }
         let dirs = self.cdi_dirs.clone();
-        tokio::task::spawn_blocking(move || resolve_in_dirs(&dirs, &cdi_ids))
-            .await
-            .map_err(|e| format!("DRA CDI resolution task failed: {e}"))?
+        let kubelet_root = self.kubelet_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut opts = resolve_in_dirs(&dirs, &cdi_ids)?;
+            if let Some(root) = kubelet_root.as_deref() {
+                for m in &mut opts.mounts {
+                    let mapped = crate::volumes_local::host_path_for(root, &m.host_path);
+                    m.host_path = mapped.to_string_lossy().into_owned();
+                }
+            }
+            Ok(opts)
+        })
+        .await
+        .map_err(|e| format!("DRA CDI resolution task failed: {e}"))?
     }
 
     fn collect_container_cdi_ids(
@@ -550,26 +572,20 @@ async fn wipe_driver_resource_slices<C: RkClient>(
     node_name: &str,
     driver: &str,
 ) {
-    let Ok(list) = client
-        .list_typed::<ResourceSliceObj>(ctx, NamespaceScope::Cluster, &ListOptions::default())
-        .await
-    else {
-        return;
+    // Upstream kubelet (`pkg/kubelet/cm/dra/plugin/dra_plugin_manager.go`) uses
+    // `DeleteCollection` with `spec.nodeName` + `spec.driver` field selectors:
+    // `system:node` RBAC grants only `deletecollection` (not `list`/`delete`) on
+    // `resource.k8s.io/resourceslices`.
+    let opts = DeleteCollectionOptions {
+        list: ListOptions {
+            field_selector: format!("spec.nodeName={node_name},spec.driver={driver}"),
+            ..ListOptions::default()
+        },
+        delete: DeleteOptions::default(),
     };
-    for item in list.items {
-        let slice: &ResourceSlice = &item.0;
-        let matches_node = slice.spec.node_name.as_deref() == Some(node_name);
-        if matches_node && slice.spec.driver == driver {
-            let _deleted = client
-                .delete_typed::<ResourceSliceObj>(
-                    ctx,
-                    NamespaceScope::Cluster,
-                    &slice.metadata.name,
-                    &DeleteOptions::default(),
-                )
-                .await;
-        }
-    }
+    let _deleted = client
+        .delete_collection(ctx, &CollectionRef::cluster(ResourceSliceObj::gvr()), &opts)
+        .await;
 }
 
 fn collect_matching_cdi(prepared: &PreparedClaim, request: &str, out: &mut Vec<String>) {
@@ -745,5 +761,93 @@ mod tests {
                 "test.dra.io/dev=all"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn cdi_mounts_remap_kubelet_plugin_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cdi_path = dir.path().join("meta.json");
+        std::fs::write(
+            &cdi_path,
+            r#"{
+              "cdiVersion": "0.6.0",
+              "kind": "dra.example.com/meta",
+              "devices": [{
+                "name": "d0",
+                "containerEdits": {
+                  "mounts": [
+                    {
+                      "hostPath": "/var/lib/kubelet/plugins/dra.example.com/dra-device-metadata/c/r/metadata.json",
+                      "containerPath": "/var/run/kubernetes.io/dra-device-attributes/metadata.json",
+                      "options": ["ro", "bind"]
+                    },
+                    {
+                      "hostPath": "/tmp/custom-host-file",
+                      "containerPath": "/custom"
+                    }
+                  ]
+                }
+              }]
+            }"#,
+        )
+        .expect("write cdi");
+
+        let kubelet_root = PathBuf::from("/var/lib/rustkube/node-1/kubelet");
+        let mgr = DraManager::with_cdi_dirs(DraPluginRegistry::new(), vec![dir.path().to_owned()])
+            .with_kubelet_root(kubelet_root.clone());
+        {
+            let mut st = mgr.state.lock().expect("lock");
+            let mut drivers = BTreeMap::new();
+            drivers.insert(
+                "dra.example.com".to_owned(),
+                vec![DraDevice {
+                    request_names: vec!["req0".to_owned()],
+                    pool_name: "p".to_owned(),
+                    device_name: "d0".to_owned(),
+                    cdi_device_ids: vec!["dra.example.com/meta=d0".to_owned()],
+                    share_id: String::new(),
+                }],
+            );
+            st.claims.insert(
+                "claim-uid".to_owned(),
+                PreparedClaim {
+                    namespace: "default".to_owned(),
+                    name: "c".to_owned(),
+                    uid: "claim-uid".to_owned(),
+                    drivers,
+                    pods: BTreeSet::from(["pod-uid".to_owned()]),
+                },
+            );
+            st.pod_claims.insert(
+                "pod-uid".to_owned(),
+                BTreeMap::from([("rc".to_owned(), "claim-uid".to_owned())]),
+            );
+        }
+        let mut pod = v1::Pod::default();
+        pod.metadata.uid = "pod-uid".to_owned();
+        let container = v1::Container {
+            name: "c0".to_owned(),
+            resources: v1::ResourceRequirements {
+                claims: Some(vec![v1::ResourceClaim {
+                    name: "rc".to_owned(),
+                    request: "req0".to_owned(),
+                }]),
+                ..v1::ResourceRequirements::default()
+            },
+            ..v1::Container::default()
+        };
+
+        let opts = mgr
+            .run_options(&pod, &container)
+            .await
+            .expect("run_options");
+        assert_eq!(opts.mounts.len(), 2);
+        assert_eq!(
+            opts.mounts[0].host_path,
+            kubelet_root
+                .join("csi/plugins/dra.example.com/dra-device-metadata/c/r/metadata.json")
+                .to_string_lossy()
+        );
+        assert_eq!(opts.mounts[1].host_path, "/tmp/custom-host-file");
     }
 }

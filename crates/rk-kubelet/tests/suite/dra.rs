@@ -288,8 +288,27 @@ async fn dra_deregistration_cleans_up_node_resource_slices() {
         },
         ..ResourceSlice::default()
     };
+    let slice_other_driver = ResourceSlice {
+        metadata: ObjectMeta {
+            name: "slice-other-driver".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ResourceSliceSpec {
+            driver: "other.example.com".to_owned(),
+            node_name: Some(NODE.to_owned()),
+            pool: ResourcePool {
+                name: NODE.to_owned(),
+                generation: 1,
+                resource_slice_count: 1,
+            },
+            ..ResourceSliceSpec::default()
+        },
+        ..ResourceSlice::default()
+    };
     api.create(&slice_ours).expect("create ours");
     api.create(&slice_other_node).expect("create other");
+    api.create(&slice_other_driver)
+        .expect("create other driver");
 
     let reg = DraPluginRegistry::new();
     let reg_sock = std::path::PathBuf::from("/tmp/clean-reg.sock");
@@ -317,6 +336,10 @@ async fn dra_deregistration_cleans_up_node_resource_slices() {
     assert!(
         api.get::<ResourceSlice>("", "slice-node-2").is_some(),
         "must not delete another node's ResourceSlice"
+    );
+    assert!(
+        api.get::<ResourceSlice>("", "slice-other-driver").is_some(),
+        "must not delete another driver's ResourceSlice on the same node"
     );
     cleaner.abort();
 }
