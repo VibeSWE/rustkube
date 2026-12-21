@@ -1341,13 +1341,16 @@ const MSG_POD_OS_NOT_SUPPORTED: &str = "Failed to admit pod as the OS field does
 /// Mirrors upstream `pkg/kubelet/lifecycle/predicate.go:133-146,275-305`
 /// (`predicateAdmitHandler.Admit`, `rejectPodAdmissionBasedOnOSSelector`,
 /// `rejectPodAdmissionBasedOnOSField`).
-pub(crate) fn admit_pod(pod: &v1::Pod) -> std::result::Result<(), (&'static str, &'static str)> {
+pub(crate) fn admit_pod(
+    pod: &v1::Pod,
+    node_os: &str,
+) -> std::result::Result<(), (&'static str, &'static str)> {
     if pod
         .metadata
         .labels
         .as_ref()
         .and_then(|labels| labels.get(crate::node::labels::OS))
-        .is_some_and(|os_label| os_label != crate::node::NODE_OS)
+        .is_some_and(|os_label| os_label != node_os)
     {
         return Err((
             reason::POD_OS_SELECTOR_NODE_LABEL_DOES_NOT_MATCH,
@@ -1358,7 +1361,7 @@ pub(crate) fn admit_pod(pod: &v1::Pod) -> std::result::Result<(), (&'static str,
         .spec
         .os
         .as_deref()
-        .is_some_and(|pod_os| pod_os.name != crate::node::NODE_OS)
+        .is_some_and(|pod_os| pod_os.name != node_os)
     {
         return Err((reason::POD_OS_NOT_SUPPORTED, MSG_POD_OS_NOT_SUPPORTED));
     }
@@ -1947,7 +1950,8 @@ impl<E: KubeletEnv> Worker<E> {
                     self.sh.node_shutdown.admit_message().to_owned(),
                 ))
             } else {
-                admit_pod(&self.pod).map_err(|(why, msg)| (why, msg.to_owned()))
+                admit_pod(&self.pod, self.sh.config.effective_node_os())
+                    .map_err(|(why, msg)| (why, msg.to_owned()))
             };
             let rejected = first.and_then(|()| {
                 // Upstream `sysctl.patternAllowlist` admit handler.

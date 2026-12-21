@@ -220,6 +220,9 @@ pub struct KubeletConfig {
     /// `KubeletConfiguration.staticPodPath`). `None` disables static pod
     /// ingestion (and omits `staticPodPath` from `/configz`).
     pub static_pod_path: Option<PathBuf>,
+    /// Advertise `"linux"` as `kubernetes.io/os` and `nodeInfo.operatingSystem`
+    /// (used strictly for macOS Apple Silicon VM-backed Linux CRI workers).
+    pub vm_linux_os: bool,
 }
 
 impl KubeletConfig {
@@ -277,6 +280,17 @@ impl KubeletConfig {
             apparmor_enabled: None,
             seccomp_default: false,
             static_pod_path: None,
+            vm_linux_os: false,
+        }
+    }
+
+    /// Advertised `kubernetes.io/os` / `nodeInfo.operatingSystem`.
+    #[must_use]
+    pub fn effective_node_os(&self) -> &'static str {
+        if self.vm_linux_os {
+            "linux"
+        } else {
+            crate::node::NODE_OS
         }
     }
 

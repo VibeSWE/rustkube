@@ -78,7 +78,10 @@ impl Default for CriTimeouts {
 /// Dials the (re-verified) CRI Unix socket for the lazy `tonic` channel.
 #[cfg(unix)]
 #[derive(Clone, Debug)]
-struct UdsConnector(Arc<CriEndpoint>);
+struct UdsConnector {
+    endpoint: Arc<CriEndpoint>,
+    vm_socket_hardening: bool,
+}
 
 #[cfg(unix)]
 impl tower_service::Service<Uri> for UdsConnector {
@@ -91,10 +94,22 @@ impl tower_service::Service<Uri> for UdsConnector {
     }
 
     fn call(&mut self, _uri: Uri) -> Self::Future {
-        let ep = Arc::clone(&self.0);
+        let ep = Arc::clone(&self.endpoint);
+        let vm_hardening = self.vm_socket_hardening;
         Box::pin(async move {
             ep.verify().map_err(io::Error::other)?;
-            UnixStream::connect(ep.socket()).await.map(TokioIo::new)
+            if vm_hardening {
+                crate::vm_bridge::verify_vm_socket_permissions(ep.socket())
+                    .map_err(io::Error::other)?;
+            }
+            let stream = UnixStream::connect(ep.socket()).await?;
+            if vm_hardening {
+                let cred = stream.peer_cred()?;
+                let euid = rustix::process::geteuid().as_raw();
+                crate::vm_bridge::verify_vm_peer_uid(euid, cred.uid())
+                    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+            }
+            Ok(TokioIo::new(stream))
         })
     }
 }
@@ -156,6 +171,8 @@ pub struct CriClient {
     grpc: Grpc<Channel>,
     endpoint: Arc<CriEndpoint>,
     timeouts: CriTimeouts,
+    #[cfg(unix)]
+    vm_socket_hardening: bool,
 }
 
 impl CriClient {
@@ -166,6 +183,32 @@ impl CriClient {
     /// # Errors
     /// [`EndpointError`] if the socket fails verification.
     pub fn connect(endpoint: CriEndpoint, timeouts: CriTimeouts) -> Result<Self, EndpointError> {
+        Self::connect_inner(endpoint, timeouts, false)
+    }
+
+    /// Like [`Self::connect`], and additionally enforces macOS VM CRI socket
+    /// permission, parent-directory, and `SO_PEERCRED` UID hardening on every
+    /// dial (initial connect, reconnect, and `peer_pid`).
+    ///
+    /// # Errors
+    /// [`EndpointError`] if the socket fails verification, or `Err` detail if
+    /// initial VM socket hardening fails.
+    pub fn connect_with_vm_hardening(
+        endpoint: CriEndpoint,
+        timeouts: CriTimeouts,
+    ) -> Result<Self, String> {
+        if !endpoint.is_windows_pipe() {
+            crate::vm_bridge::verify_vm_socket_permissions(endpoint.socket())
+                .map_err(|e| format!("VM CRI socket security check: {e}"))?;
+        }
+        Self::connect_inner(endpoint, timeouts, true).map_err(|e| e.to_string())
+    }
+
+    fn connect_inner(
+        endpoint: CriEndpoint,
+        timeouts: CriTimeouts,
+        vm_socket_hardening: bool,
+    ) -> Result<Self, EndpointError> {
         endpoint.verify()?;
         let endpoint = Arc::new(endpoint);
         let builder = Endpoint::from_static("http://cri.sock")
@@ -173,17 +216,24 @@ impl CriClient {
             .initial_stream_window_size(1024 * 1024)
             .initial_connection_window_size(2 * 1024 * 1024);
         #[cfg(unix)]
-        let channel = builder.connect_with_connector_lazy(UdsConnector(Arc::clone(&endpoint)));
+        let channel = builder.connect_with_connector_lazy(UdsConnector {
+            endpoint: Arc::clone(&endpoint),
+            vm_socket_hardening,
+        });
         #[cfg(windows)]
         let channel =
             builder.connect_with_connector_lazy(NamedPipeConnector(Arc::clone(&endpoint)));
         let grpc = Grpc::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        #[cfg(not(unix))]
+        let _ = vm_socket_hardening;
         Ok(Self {
             grpc,
             endpoint,
             timeouts,
+            #[cfg(unix)]
+            vm_socket_hardening,
         })
     }
 
@@ -208,6 +258,10 @@ impl CriClient {
                 CriError::new(tonic::Code::Unavailable, METHOD, e.to_string())
             };
             self.endpoint.verify().map_err(|e| unavailable(&e))?;
+            if self.vm_socket_hardening {
+                crate::vm_bridge::verify_vm_socket_permissions(self.endpoint.socket())
+                    .map_err(|e| unavailable(&e))?;
+            }
             let stream = tokio::time::timeout(
                 self.timeouts.connect,
                 UnixStream::connect(self.endpoint.socket()),
@@ -216,6 +270,11 @@ impl CriClient {
             .map_err(|_elapsed| CriError::timeout(METHOD, self.timeouts.connect))?
             .map_err(|e| unavailable(&e))?;
             let cred = stream.peer_cred().map_err(|e| unavailable(&e))?;
+            if self.vm_socket_hardening {
+                let euid = rustix::process::geteuid().as_raw();
+                crate::vm_bridge::verify_vm_peer_uid(euid, cred.uid())
+                    .map_err(|e| unavailable(&e))?;
+            }
             Ok(cred
                 .pid()
                 .and_then(|p| u32::try_from(p).ok())

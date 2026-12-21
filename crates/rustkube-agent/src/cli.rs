@@ -23,6 +23,11 @@ pub(crate) enum RuntimeMode {
         staging_root: Option<PathBuf>,
         /// Opt-in flag allowing Windows `HostProcess` workloads (default OFF).
         allow_windows_host_process: bool,
+        /// Optional macOS VM VirtioFS / 9p shared root (`<HOST_PATH>:<VM_PATH>`).
+        vm_shared_dir: Option<String>,
+        /// Opt-in macOS VM-backed Linux CRI mode (advertises `kubernetes.io/os=linux`
+        /// with `rustkube.io/host-os=darwin` + `rustkube.io/runtime-isolation=vm`).
+        vm_linux_cri: bool,
     },
     /// Explicit opt-in deterministic fake runtime for bring-up / testing.
     Fake,
@@ -95,6 +100,8 @@ RUNTIME (required, mutually exclusive):
   --cri-endpoint <PATH>      Connect to a CRI v1 runtime (requires `--features cri`)
   --cri-staging-root <PATH>  Private mount staging root (only valid with --cri-endpoint)
   --allow-windows-host-process  Allow Windows HostProcess pods (default OFF; requires --cri-endpoint)
+  --vm-shared-dir <HOST:VM>  Translate host volume/log paths into a Linux VM CRI runtime (macOS/Lima/Colima)
+  --vm-linux-cri             Advertise VM-backed macOS CRI worker as kubernetes.io/os=linux (requires --vm-shared-dir)
   --fake-runtime             Run with in-memory fake runtime (explicit opt-in for bring-up)
 
 OPTIONS:
@@ -131,6 +138,8 @@ struct RawArgs {
     cri_endpoint: Option<String>,
     cri_staging_root: Option<PathBuf>,
     allow_windows_host_process: bool,
+    vm_shared_dir: Option<String>,
+    vm_linux_cri: bool,
     fake_runtime: bool,
     oneshot_register: bool,
 }
@@ -144,12 +153,25 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    parse_args_with_cri_feature(iter, cfg!(feature = "cri"))
+    parse_args_with_env(iter, cfg!(feature = "cri"), std::env::consts::OS)
 }
 
+#[cfg(test)]
 fn parse_args_with_cri_feature<I, S>(
     iter: I,
     cri_feature_compiled: bool,
+) -> Result<Option<AgentArgs>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    parse_args_with_env(iter, cri_feature_compiled, std::env::consts::OS)
+}
+
+fn parse_args_with_env<I, S>(
+    iter: I,
+    cri_feature_compiled: bool,
+    target_os: &str,
 ) -> Result<Option<AgentArgs>, String>
 where
     I: IntoIterator<Item = S>,
@@ -242,12 +264,16 @@ where
                     Some(PathBuf::from(next_val(&mut it, "--cri-staging-root")?));
             }
             "--allow-windows-host-process" => raw.allow_windows_host_process = true,
+            "--vm-shared-dir" => {
+                raw.vm_shared_dir = Some(next_val(&mut it, "--vm-shared-dir")?);
+            }
+            "--vm-linux-cri" => raw.vm_linux_cri = true,
             "--fake-runtime" => raw.fake_runtime = true,
             "--oneshot-register" => raw.oneshot_register = true,
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
-    validate_raw(raw, cri_feature_compiled).map(Some)
+    validate_raw(raw, cri_feature_compiled, target_os).map(Some)
 }
 
 fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
@@ -278,7 +304,11 @@ fn parse_taint(spec: &str) -> Result<(String, String, String), String> {
     Ok((key.to_owned(), val.to_owned(), effect.to_owned()))
 }
 
-fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, String> {
+fn validate_raw(
+    raw: RawArgs,
+    cri_feature_compiled: bool,
+    target_os: &str,
+) -> Result<AgentArgs, String> {
     let Some(node_name) = raw.node_name.filter(|s| !s.is_empty()) else {
         return Err("--node-name is required".to_owned());
     };
@@ -321,6 +351,17 @@ fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, S
     if raw.allow_windows_host_process && raw.cri_endpoint.is_none() {
         return Err("--allow-windows-host-process requires --cri-endpoint".to_owned());
     }
+    if (raw.vm_shared_dir.is_some() || raw.vm_linux_cri) && target_os != "macos" {
+        return Err(format!(
+            "--vm-shared-dir and --vm-linux-cri are only supported on macOS hosts (current host OS: {target_os})"
+        ));
+    }
+    if raw.vm_shared_dir.is_some() && raw.cri_endpoint.is_none() {
+        return Err("--vm-shared-dir requires --cri-endpoint".to_owned());
+    }
+    if raw.vm_linux_cri && (raw.cri_endpoint.is_none() || raw.vm_shared_dir.is_none()) {
+        return Err("--vm-linux-cri requires both --cri-endpoint and --vm-shared-dir".to_owned());
+    }
 
     let runtime = match (raw.cri_endpoint, raw.fake_runtime) {
         (Some(_), true) => {
@@ -340,6 +381,8 @@ fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, S
                 endpoint,
                 staging_root: raw.cri_staging_root,
                 allow_windows_host_process: raw.allow_windows_host_process,
+                vm_shared_dir: raw.vm_shared_dir,
+                vm_linux_cri: raw.vm_linux_cri,
             }
         }
         (None, true) => RuntimeMode::Fake,
@@ -429,6 +472,8 @@ mod tests {
                 endpoint: "/run/containerd/containerd.sock".to_owned(),
                 staging_root: None,
                 allow_windows_host_process: false,
+                vm_shared_dir: None,
+                vm_linux_cri: false,
             }
         );
 
@@ -454,7 +499,84 @@ mod tests {
                 endpoint: "npipe:////./pipe/containerd-containerd".to_owned(),
                 staging_root: None,
                 allow_windows_host_process: true,
+                vm_shared_dir: None,
+                vm_linux_cri: false,
             }
+        );
+    }
+
+    #[test]
+    fn macos_vm_cli_flags_enforce_shared_dir_and_macos_host() {
+        let mac_vm_ok = parse_args_with_env(
+            [
+                "--node-name",
+                "mac-1",
+                "--server",
+                "https://10.0.0.1:6443",
+                "--token",
+                "t",
+                "--cri-endpoint",
+                "/Users/alice/.lima/rk/sock/containerd.sock",
+                "--vm-shared-dir",
+                "/Users/alice/.rk-vm:/mnt/rk-vm",
+                "--vm-linux-cri",
+            ],
+            true,
+            "macos",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            mac_vm_ok.runtime,
+            RuntimeMode::Cri {
+                endpoint: "/Users/alice/.lima/rk/sock/containerd.sock".to_owned(),
+                staging_root: None,
+                allow_windows_host_process: false,
+                vm_shared_dir: Some("/Users/alice/.rk-vm:/mnt/rk-vm".to_owned()),
+                vm_linux_cri: true,
+            }
+        );
+
+        // Both VM flags must be refused on Linux and Windows hosts.
+        for non_mac in ["linux", "windows"] {
+            assert!(
+                parse_args_with_env(
+                    [
+                        "--node-name",
+                        "non-mac-1",
+                        "--server",
+                        "https://10.0.0.1:6443",
+                        "--token",
+                        "t",
+                        "--cri-endpoint",
+                        "/run/containerd/containerd.sock",
+                        "--vm-shared-dir",
+                        "/var/lib/rk:/mnt/rk",
+                    ],
+                    true,
+                    non_mac,
+                )
+                .is_err()
+            );
+        }
+
+        assert!(
+            parse_args_with_env(
+                [
+                    "--node-name",
+                    "mac-1",
+                    "--server",
+                    "https://10.0.0.1:6443",
+                    "--token",
+                    "t",
+                    "--cri-endpoint",
+                    "/Users/alice/.lima/rk/sock/containerd.sock",
+                    "--vm-linux-cri",
+                ],
+                true,
+                "macos",
+            )
+            .is_err()
         );
 
         assert!(

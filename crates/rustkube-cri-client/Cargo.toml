@@ -20,8 +20,8 @@ tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tonic = { version = "0.12", default-features = false, features = ["channel", "prost"] }
 tower-service = "0.3"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# `openat2(RESOLVE_IN_ROOT)` for the staged-entry check in the runtime's root.
+[target.'cfg(unix)'.dependencies]
+# `openat2(RESOLVE_IN_ROOT)` on Linux; `geteuid` for VM socket verification on Unix/macOS.
 rustix.workspace = true
 
 [dev-dependencies]

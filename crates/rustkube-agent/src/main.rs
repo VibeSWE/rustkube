@@ -173,14 +173,85 @@ async fn run_oneshot_register(
         .await
         .map_err(|e| format!("renew node lease: {e}"))?;
     log_stderr(&format!(
-        "rustkube-agent: registered node {} (os={NODE_OS}, arch={}, runtime={runtime_label}) and renewed lease",
+        "rustkube-agent: registered node {} (os={}, arch={}, runtime={runtime_label}) and renewed lease",
         kubelet_cfg.node_name,
+        kubelet_cfg.effective_node_os(),
         rk_kubelet::config::host_arch()
     ));
     Ok(())
 }
 
 #[cfg(feature = "cri")]
+fn ensure_private_data_dir(path: &std::path::Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| format!("create --data-dir {}: {e}", path.display()))
+}
+
+#[cfg(feature = "cri")]
+fn format_vm_cri_connect_err(endpoint: &str, vm_linux_cri: bool, err: &str) -> String {
+    if !vm_linux_cri {
+        return format!("connect CRI {endpoint:?}: {err}");
+    }
+    let hint = std::env::var_os("HOME").map_or_else(String::new, |home| {
+        let candidates =
+            rustkube_cri_client::vm_bridge::known_macos_vm_cri_sockets(std::path::Path::new(&home))
+                .into_iter()
+                .map(|(name, p)| format!("{name}={}", p.display()))
+                .collect::<Vec<_>>()
+                .join(", ");
+        format!(" (common macOS VM CRI sockets: {candidates})")
+    });
+    format!("connect VM CRI {endpoint:?}: {err}{hint}")
+}
+
+#[cfg(feature = "cri")]
+fn prepare_vm_mount_translator(
+    spec: &str,
+    data_dir: &std::path::Path,
+    kubelet_cfg: &mut KubeletConfig,
+) -> Result<rustkube_cri_client::VmMountTranslator, String> {
+    let parsed_tr = rustkube_cri_client::VmMountTranslator::parse(spec)
+        .map_err(|e| format!("invalid --vm-shared-dir: {e}"))?;
+    ensure_private_data_dir(data_dir)?;
+    let canonical_host_root = std::fs::canonicalize(parsed_tr.host_root()).map_err(|e| {
+        format!(
+            "canonicalize --vm-shared-dir host root {}: {e}",
+            parsed_tr.host_root().display()
+        )
+    })?;
+    let canonical_data_dir = std::fs::canonicalize(data_dir)
+        .map_err(|e| format!("canonicalize --data-dir {}: {e}", data_dir.display()))?;
+    let canonical_host_str = canonical_host_root.to_str().ok_or_else(|| {
+        format!(
+            "canonical --vm-shared-dir host root {} is not valid UTF-8",
+            canonical_host_root.display()
+        )
+    })?;
+    let guest_str = parsed_tr.guest_root().to_str().ok_or_else(|| {
+        format!(
+            "--vm-shared-dir guest root {} is not valid UTF-8",
+            parsed_tr.guest_root().display()
+        )
+    })?;
+    let tr = rustkube_cri_client::VmMountTranslator::new(canonical_host_str, guest_str)
+        .map_err(|e| format!("canonical --vm-shared-dir validation: {e}"))?;
+    tr.check_contains_or_eq(&canonical_data_dir)
+        .map_err(|e| format!("VM shared directory check: {e}"))?;
+    kubelet_cfg.root_dir = canonical_data_dir.join("kubelet");
+    kubelet_cfg.log_root = canonical_data_dir.join("logs");
+    Ok(tr)
+}
+
+#[cfg(feature = "cri")]
+#[allow(clippy::too_many_arguments)]
 async fn run_cri_agent(
     args: &AgentArgs,
     client: Arc<RemoteClient>,
@@ -189,19 +260,41 @@ async fn run_cri_agent(
     endpoint: &str,
     staging_root: Option<&std::path::Path>,
     allow_windows_host_process: bool,
+    vm_shared_dir: Option<&str>,
+    vm_linux_cri: bool,
 ) -> Result<(), String> {
     let parsed_ep = rustkube_cri_client::CriEndpoint::parse_cli(endpoint)
         .map_err(|e| format!("invalid --cri-endpoint {endpoint:?}: {e}"))?;
+    let vm_mount_translator = vm_shared_dir
+        .map(|spec| prepare_vm_mount_translator(spec, &args.data_dir, &mut kubelet_cfg))
+        .transpose()?;
+    if vm_linux_cri {
+        kubelet_cfg.vm_linux_os = true;
+        kubelet_cfg
+            .labels
+            .insert("rustkube.io/host-os".to_owned(), NODE_OS.to_owned());
+        kubelet_cfg
+            .labels
+            .insert("rustkube.io/runtime-isolation".to_owned(), "vm".to_owned());
+    }
     let staging = staging_root
         .map(std::path::absolute)
         .transpose()
         .map_err(|e| format!("resolve --cri-staging-root: {e}"))?
         .unwrap_or_else(|| kubelet_cfg.root_dir.join("cri-staging"));
-    let cri_client = rustkube_cri_client::CriClient::connect(
-        parsed_ep,
-        rustkube_cri_client::CriTimeouts::default(),
-    )
-    .map_err(|e| format!("connect CRI {endpoint:?}: {e}"))?;
+    let cri_client = if vm_mount_translator.is_some() {
+        rustkube_cri_client::CriClient::connect_with_vm_hardening(
+            parsed_ep,
+            rustkube_cri_client::CriTimeouts::default(),
+        )
+        .map_err(|e| format_vm_cri_connect_err(endpoint, vm_linux_cri, &e))?
+    } else {
+        rustkube_cri_client::CriClient::connect(
+            parsed_ep,
+            rustkube_cri_client::CriTimeouts::default(),
+        )
+        .map_err(|e| format!("connect CRI {endpoint:?}: {e}"))?
+    };
     let ver = Box::pin(cri_client.version())
         .await
         .map_err(|e| format!("CRI Version handshake on {endpoint:?}: {e}"))?;
@@ -238,6 +331,7 @@ async fn run_cri_agent(
         private_root: kubelet_cfg.root_dir.clone(),
         staging_root: staging,
         allow_windows_host_process,
+        vm_mount_translator,
         ..rustkube_cri_client::CriRuntimeConfig::default()
     };
     let images = Arc::new(rustkube_cri_client::CriImageService::new(
@@ -265,12 +359,13 @@ async fn run_cri_agent(
         network,
         clock,
     };
+    let effective_os = kubelet_cfg.effective_node_os();
     let kubelet = Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init CRI kubelet: {e}"))?;
     Box::pin(kubelet.start())
         .await
         .map_err(|e| format!("start CRI kubelet: {e}"))?;
     log_stderr(&format!(
-        "rustkube-agent: node {} ready (os={NODE_OS}, arch={}, runtime={runtime_label})",
+        "rustkube-agent: node {} ready (os={effective_os}, arch={}, runtime={runtime_label})",
         args.node_name,
         rk_kubelet::config::host_arch()
     ));
@@ -323,6 +418,8 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
             endpoint,
             staging_root,
             allow_windows_host_process,
+            vm_shared_dir,
+            vm_linux_cri,
         } => {
             #[cfg(feature = "cri")]
             {
@@ -334,6 +431,8 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
                     endpoint,
                     staging_root.as_deref(),
                     *allow_windows_host_process,
+                    vm_shared_dir.as_deref(),
+                    *vm_linux_cri,
                 ))
                 .await
             }
@@ -343,6 +442,8 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
                     endpoint,
                     staging_root,
                     allow_windows_host_process,
+                    vm_shared_dir,
+                    vm_linux_cri,
                     kubelet_cfg,
                 );
                 Err("CRI runtime requires building rustkube-agent with `--features cri`".to_owned())

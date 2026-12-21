@@ -1,6 +1,27 @@
 use super::*;
 use crate::runtime::ContainerRunState;
 
+#[test]
+fn admit_pod_respects_effective_node_os_override() {
+    let mut linux_pod = v1::Pod::default();
+    linux_pod.spec.os = Some(Box::new(v1::PodOS {
+        name: "linux".to_owned(),
+    }));
+    linux_pod.metadata.labels = Some(BTreeMap::from([(
+        crate::node::labels::OS.to_owned(),
+        "linux".to_owned(),
+    )]));
+    assert!(admit_pod(&linux_pod, "linux").is_ok());
+    assert!(admit_pod(&linux_pod, "darwin").is_err());
+
+    let mut darwin_pod = v1::Pod::default();
+    darwin_pod.spec.os = Some(Box::new(v1::PodOS {
+        name: "darwin".to_owned(),
+    }));
+    assert!(admit_pod(&darwin_pod, "darwin").is_ok());
+    assert!(admit_pod(&darwin_pod, "linux").is_err());
+}
+
 /// Audit F349-R4-3: each container's hook budget starts when its own
 /// kill task runs (upstream `kuberuntime_container.go:946-953`), never
 /// at a deadline shared by the parent. A 1 s graceful kill (a hard

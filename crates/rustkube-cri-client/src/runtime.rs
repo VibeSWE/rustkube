@@ -310,6 +310,9 @@ pub struct CriRuntimeConfig {
     pub staging_root: PathBuf,
     /// Opt-in gate permitting Windows `HostProcess` pods/containers (default `false`).
     pub allow_windows_host_process: bool,
+    /// Optional host-to-guest VirtioFS / 9p mount translator for macOS VM-backed
+    /// Linux CRI runtimes (`--vm-shared-dir <HOST>:<VM>`).
+    pub vm_mount_translator: Option<crate::vm_bridge::VmMountTranslator>,
 }
 
 impl Default for CriRuntimeConfig {
@@ -321,6 +324,7 @@ impl Default for CriRuntimeConfig {
             private_root: PathBuf::from(DEFAULT_PRIVATE_ROOT),
             staging_root: PathBuf::from(DEFAULT_STAGING_ROOT),
             allow_windows_host_process: false,
+            vm_mount_translator: None,
         }
     }
 }
@@ -1428,7 +1432,7 @@ impl CriPodRuntime {
     }
 
     /// Builds the `PodSandboxConfig` for `cfg` / `attempt`.
-    fn sandbox_config(&self, cfg: &SandboxConfig, attempt: u32) -> PodSandboxConfig {
+    fn sandbox_config(&self, cfg: &SandboxConfig, attempt: u32) -> Result<PodSandboxConfig> {
         let mut labels = self.creation_labels(&cfg.pod_uid);
         labels.insert(LABEL_POD_NAME.to_owned(), cfg.name.clone());
         labels.insert(LABEL_POD_NAMESPACE.to_owned(), cfg.namespace.clone());
@@ -1450,7 +1454,7 @@ impl CriPodRuntime {
             );
         }
         crate::windows::insert_windows_sandbox_annotations(&mut annotations, cfg.windows.as_ref());
-        PodSandboxConfig {
+        Ok(PodSandboxConfig {
             metadata: Some(PodSandboxMetadata {
                 name: cfg.name.clone(),
                 uid: cfg.pod_uid.clone(),
@@ -1463,14 +1467,14 @@ impl CriPodRuntime {
             } else {
                 cfg.hostname.clone()
             },
-            log_directory: pod_log_directory(
-                &self.cfg.log_root,
-                &cfg.namespace,
-                &cfg.name,
-                &cfg.pod_uid,
-            )
-            .to_string_lossy()
-            .into_owned(),
+            log_directory: {
+                let raw_dir =
+                    pod_log_directory(&self.cfg.log_root, &cfg.namespace, &cfg.name, &cfg.pod_uid);
+                crate::vm_bridge::translate_optional_host_path(
+                    self.cfg.vm_mount_translator.as_ref(),
+                    &raw_dir,
+                )?
+            },
             dns_config: crate::windows::build_cri_dns_config(cfg.dns_config.as_ref()),
             // The kubelet-validated `hostPort` forwards, exactly as admitted.
             port_mappings: cfg.port_mappings.iter().map(cri_port_mapping).collect(),
@@ -1489,7 +1493,7 @@ impl CriPodRuntime {
                 .endpoint()
                 .is_windows_pipe()
                 .then(|| crate::windows::build_windows_sandbox_config(cfg)),
-        }
+        })
     }
 
     /// Reconstructs the creation-time [`SandboxConfig`] of a listed sandbox.
@@ -1794,6 +1798,12 @@ impl CriPodRuntime {
     /// ([`crate::visibility::staging_visibility`] for the socket's
     /// `SO_PEERCRED` peer).
     async fn staging_visibility(&self) -> StagingVisibility {
+        if self.cfg.vm_mount_translator.is_some() {
+            return StagingVisibility::Unproven(
+                "VM mount translation is active; host bind mounts are not shared into the guest"
+                    .to_owned(),
+            );
+        }
         match self.client.peer_pid().await {
             Ok(pid) => crate::visibility::staging_visibility(
                 self.probe.as_ref(),
@@ -1962,16 +1972,13 @@ impl CriPodRuntime {
                     (staged, self.cfg.staging_root.clone())
                 }
             };
-            mounts.push(CriMount {
-                container_path: crate::windows::container_mount_path(
-                    self.client.endpoint().is_windows_pipe(),
-                    &resolved.container_path,
-                ),
-                host_path: pin.0.host_path.to_string_lossy().into_owned(),
-                readonly: resolved.read_only,
-                propagation: cri_propagation(resolved.propagation) as i32,
-                ..CriMount::default()
-            });
+            mounts.push(crate::vm_bridge::build_cri_mount(
+                self.client.endpoint().is_windows_pipe(),
+                self.cfg.vm_mount_translator.as_ref(),
+                resolved,
+                &pin.0.host_path,
+                cri_propagation(resolved.propagation) as i32,
+            )?);
             pins.push(pin);
         }
         Ok((mounts, pins))
@@ -2181,7 +2188,7 @@ impl CriPodRuntime {
     ) -> Result<CreateContainerRequest> {
         let sandbox_cfg = self.sandbox_config_of(sb);
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
-        let mut sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
+        let mut sandbox_config = self.sandbox_config(&sandbox_cfg, attempt)?;
         // Astra R5 P2-1: the request's sandbox namespace options are the
         // same VERIFIED ones the container gets (checked against the Pod's
         // requested modes), never rebuilt from the creation annotations.
@@ -2195,15 +2202,21 @@ impl CriPodRuntime {
         let log_path = if cfg.log_path.is_empty() {
             String::new()
         } else {
-            let dir = Path::new(&sandbox_config.log_directory);
+            let dir = pod_log_directory(
+                &self.cfg.log_root,
+                &sandbox_cfg.namespace,
+                &sandbox_cfg.name,
+                &sandbox_cfg.pod_uid,
+            );
             Path::new(&cfg.log_path)
-                .strip_prefix(dir)
+                .strip_prefix(&dir)
                 .map_err(|_outside| {
                     kerr(
                         ErrorKind::Config,
                         format!(
-                            "container log path {:?} is outside the sandbox log directory {:?}",
-                            cfg.log_path, sandbox_config.log_directory
+                            "container log path {:?} is outside the sandbox log directory {}",
+                            cfg.log_path,
+                            dir.display()
                         ),
                     )
                 })?
@@ -2334,7 +2347,7 @@ impl CriPodRuntime {
         }
         let attempt = Box::pin(self.creation_attempt(&cfg.pod_uid)).await?;
         Box::pin(self.resolve_cgroup_parent()).await?;
-        let config = self.sandbox_config(cfg, attempt);
+        let config = self.sandbox_config(cfg, attempt)?;
         let remote = self.client.endpoint().remote_handler().to_owned();
         self.client.run_pod_sandbox(config, &remote).await?;
         Ok(())
@@ -2518,7 +2531,7 @@ impl CriPodRuntime {
         // config's parent: it must match the one the sandbox ran with.
         Box::pin(self.resolve_cgroup_parent()).await?;
         let attempt = sb.metadata.as_ref().map_or(0, |m| m.attempt);
-        let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt);
+        let sandbox_config = self.sandbox_config(&sandbox_cfg, attempt)?;
         let image_id = Box::pin(self.ensure_image(cfg, &sandbox_config)).await?;
         // Leftovers of an earlier failed attempt with the same id.
         self.unstage_tracked(&cfg.pod_uid, &cfg.id)?;
