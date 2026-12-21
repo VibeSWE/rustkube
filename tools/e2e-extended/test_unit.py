@@ -85,8 +85,11 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(d & s)
         self.assertFalse(f & a)
         self.assertEqual(a, d | s)
-        self.assertGreater(len(d), 800)
-        self.assertGreater(len(f), 150)
+        self.assertGreater(len(d), 1050)
+        self.assertGreater(len(f), 80)
+        for feat in ("InPlacePodVerticalScaling", "VolumeAttributesClass",
+                     "UserNamespacesSupport", "SupplementalGroupsPolicy"):
+            self.assertTrue(any(f"[Feature:{feat}]" in n for n in a), f"missing graduated Feature:{feat}")
         self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in (a | f)))
         self.assertFalse(any("[Alpha]" in n or "[Feature:OffByDefault]" in n or "[Feature:SELinux]" in n for n in f))
         for feat in plan.FEATURE_PROBES:

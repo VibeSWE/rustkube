@@ -12,8 +12,10 @@
 # <work>/scrape.json (apiserver, scheduler, controller-manager and etcd /metrics for cl2report.py)
 # and <work>/cluster.json. The scheduler, controller-manager and etcd metrics listeners are bound to
 # the node address (kubeadm binds them to loopback) so Prometheus on the runner can scrape them; the
-# kindnet and kube-proxy DaemonSets are pinned to the control plane. CoreDNS is scaled to zero
-# on this isolated cluster as neither simulated runtime runs DNS. Needs docker and sudo (hollow
+# scheduler also allows /metrics via kube-apiserver pod proxy (ClusterLoader2 SchedulingMetrics).
+# kindnet is removed once kind finishes bootstrapping CNI on the control plane (hollow nodes advertise
+# host IPs unreachable from the kind bridge, which makes kindnet panic on route sync), kube-proxy is
+# pinned to the control plane, and CoreDNS is scaled to zero as neither simulated runtime runs DNS. Needs docker and sudo (hollow
 # nodes run as root, each with its own temp root dir and kubelet port).
 # Exit 0 ok, 2 usage, 4 setup failure.
 set -euo pipefail
@@ -88,6 +90,8 @@ kubeadmConfigPatches:
     extraArgs:
       - name: bind-address
         value: "0.0.0.0"
+      - name: authorization-always-allow-paths
+        value: "/healthz,/readyz,/livez,/metrics"
   etcd:
     local:
       extraArgs:
@@ -104,11 +108,13 @@ server_ready_s=$(( $(date +%s) - t0 ))
 # Reserve the real node for system components before adding hollow workers.
 k taint node "$NAME-control-plane" node-role.kubernetes.io/control-plane:NoSchedule --overwrite
 k -n kube-system scale deployment/coredns --replicas=0
-for ds in kindnet kube-proxy; do
-  k -n kube-system patch daemonset "$ds" --type merge \
-    -p '{"spec":{"template":{"spec":{"nodeSelector":{"node-role.kubernetes.io/control-plane":""}}}}}' >/dev/null \
-    || echo "::warning::could not pin daemonset $ds to the control plane"
-done
+# kindnet already wrote /etc/cni/net.d/10-kindnet.conflist during cluster bootstrap; removing its
+# DaemonSet stops it from panicking on unreachable kubemark hollow-node host IPs (SystemPodMetrics).
+k -n kube-system delete daemonset kindnet --ignore-not-found >/dev/null \
+  || echo "::warning::could not delete daemonset kindnet"
+k -n kube-system patch daemonset kube-proxy --type merge \
+  -p '{"spec":{"template":{"spec":{"nodeSelector":{"node-role.kubernetes.io/control-plane":""}}}}}' >/dev/null \
+  || echo "::warning::could not pin daemonset kube-proxy to the control plane"
 CP_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$NAME-control-plane")
 [ -n "$CP_IP" ] || { echo "no control-plane container address"; exit 4; }
 CERTS=$(python3 -I "$HERE/cl2report.py" certs --kubectl "$TOOLS/kubectl" --kubeconfig "$KC" --out "$WORK/scrape-certs")

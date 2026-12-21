@@ -35,17 +35,22 @@ import sys
 
 # [Feature:*] tags worth running for production workloads (everything else tagged Feature: is skipped).
 FEATURE_ALLOW = frozenset({
-    "NetworkPolicy", "HPA", "VolumeSnapshotDataSource", "Volumes", "PodPriority", "NodeAuthorizer",
+    "NetworkPolicy",
+    "HPA",
+    "VolumeSnapshotDataSource",
+    "Volumes",
+    "PodPriority",
+    "NodeAuthorizer",
+    "InPlacePodVerticalScaling",
+    "VolumeAttributesClass",
+    "UserNamespacesSupport",
+    "SupplementalGroupsPolicy",
 })
 # Opt-in [Feature:*] probe tier (`--tier features`): features already implemented in RustKube that
 # are probed side-by-side against upstream kind before graduating into FEATURE_ALLOW.
 FEATURE_PROBES = frozenset({
-    "InPlacePodVerticalScaling",
     "DynamicResourceAllocation",
     "LoadBalancer",
-    "VolumeAttributesClass",
-    "UserNamespacesSupport",
-    "SupplementalGroupsPolicy",
 })
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
 TIERS = ("default", "slow", "features", "all")

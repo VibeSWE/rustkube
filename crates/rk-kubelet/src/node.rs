@@ -488,6 +488,12 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
     }
 }
 
+fn node_features() -> Option<Box<v1::NodeFeatures>> {
+    Some(Box::new(v1::NodeFeatures {
+        supplemental_groups_policy: Some(true),
+    }))
+}
+
 /// Builds the initial `Node` object for registration.
 #[must_use]
 pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) -> v1::Node {
@@ -520,6 +526,7 @@ pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) 
             },
         },
         node_info: node_info(cfg),
+        features: node_features(),
         ..v1::NodeStatus::default()
     };
     node
@@ -961,6 +968,7 @@ fn build_node_status_patch(
         node_info: node_info(cfg),
         volumes_in_use: volumes_in_use.to_vec(),
         runtime_handlers: runtime_handlers.map(ToOwned::to_owned).unwrap_or_default(),
+        features: node_features(),
         ..v1::NodeStatus::default()
     };
     let mut status_json = crate::api::encode_json_bytes(&patch_status)
