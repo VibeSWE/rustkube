@@ -1971,6 +1971,24 @@ fn node_restriction_resource_slice_scoped_to_caller_node() {
             );
         }
     }
+
+    // Cross-node Update hijack attempts (own -> foreign and foreign -> own): forbidden.
+    for (old_owner, new_owner) in [
+        (Some("node-1"), Some("node-2")),
+        (Some("node-2"), Some("node-1")),
+    ] {
+        let old = mk_slice("slice-hijack", old_owner);
+        let mut new = mk_slice("slice-hijack", new_owner);
+        let attrs =
+            AdmissionAttributes::new(gvr.clone(), AdmissionOperation::Update, node1.clone())
+                .with_name("slice-hijack");
+        assert!(
+            chain
+                .admit(&attrs, &mut new, Some(&old), &state)
+                .expect_err("cross-node ResourceSlice Update must be forbidden")
+                .is_forbidden()
+        );
+    }
 }
 
 #[test]
