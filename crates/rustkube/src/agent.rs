@@ -1126,7 +1126,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--cri-staging-root" => cri_staging_root = Some(PathBuf::from(value)),
             "--expose-cri-socket" => cri_server.socket_path = Some(PathBuf::from(value)),
             "--cri-socket-mode" => {
-                cri_server.socket_mode = Some(cri_server::parse_socket_mode(&value)?)
+                cri_server.socket_mode = Some(cri_server::parse_socket_mode(&value)?);
             }
             "--cri-socket-allowed-uid" => cri_server
                 .allowed_uids
