@@ -2778,20 +2778,18 @@ fn agent_volume_manager(
     Ok(agent_volume_manager_with_driver(cfg, kubelet_root, client)?.0)
 }
 
-/// [`agent_volume_manager`] also returning the built-in driver (when open)
-/// so the caller can run this node's local CSI provisioner.
-///
-/// # Errors
-/// The refusal above.
+type AgentVolumes = (
+    HostVolumeManager,
+    Option<rk_csi_local::LocalDriver>,
+    Option<rk_kubelet::DraPluginRegistry>,
+);
+
 fn agent_volume_manager_with_driver(
     cfg: &AgentConfig,
     kubelet_root: &Path,
     client: &RemoteClient,
-) -> Result<(HostVolumeManager, Option<rk_csi_local::LocalDriver>), AgentError> {
+) -> Result<AgentVolumes, AgentError> {
     let volumes = HostVolumeManager::new(kubelet_root, true);
-    // F-321 A2-1: `--no-local-csi` turns off only the built-in driver;
-    // external drivers (watcher, backend, `CSINode` / `Node` publication as
-    // `system:node:<node>`) still run, as on the upstream kubelet.
     let local = if cfg.local_csi {
         rustkube_server_single::csi::LocalCsi::open_node(
             &cfg.data_dir,
@@ -2826,7 +2824,10 @@ fn agent_volume_manager_with_driver(
         client.clone(),
     );
     let why = match started {
-        Ok(csi) => return Ok((volumes.with_csi(csi), driver)),
+        Ok(csi) => {
+            let dra = csi.dra_plugin_registry().clone();
+            return Ok((volumes.with_csi(csi), driver, Some(dra)));
+        }
         Err(why) => why,
     };
     rustkube_server_single::csi::check_no_driver_csi_preflight(
@@ -2849,6 +2850,7 @@ fn agent_volume_manager_with_driver(
             &rustkube_server_single::csi::csi_root(kubelet_root),
         ))),
         driver,
+        None,
     ))
 }
 
@@ -2947,8 +2949,9 @@ impl AgentKubelet {
                         })
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
-                let (volumes, csi_driver) =
+                let (volumes, csi_driver, dra_plugins) =
                     agent_volume_manager_with_driver(cfg, &kcfg.root_dir, &client)?;
+                kcfg.dra_plugins = dra_plugins;
                 let volumes = Arc::new(volumes);
                 let (conf_dir, bin_dirs) = net.map_or_else(
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),

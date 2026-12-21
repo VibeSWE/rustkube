@@ -4304,6 +4304,9 @@ impl<E: KubeletEnv> Worker<E> {
         if !self.setup_volumes().await? {
             return Ok(false);
         }
+        if let Some(dra) = &self.sh.dra {
+            Box::pin(dra.prepare_pod(&*self.sh.deps.client, &self.sh.ctx, &self.pod)).await?;
+        }
         let observed = self.observe_sandbox().await?;
         let isolation_mismatch = userns_required
             && observed
@@ -7935,15 +7938,21 @@ impl<E: KubeletEnv> Worker<E> {
     /// rebuilt from the checkpoint for every creation. Warnings (CDI names
     /// ignored) become a pod event once per resource.
     async fn device_options(&self, c: &v1::Container) -> Result<DeviceRunOptions> {
-        let Some(dm) = &self.sh.devices else {
-            return Ok(DeviceRunOptions::default());
+        let mut opts = match &self.sh.devices {
+            Some(dm) => {
+                let o = Box::pin(dm.run_options(&self.pod, c))
+                    .await
+                    .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
+                for w in &o.warnings {
+                    self.record("", EventType::Warning, REASON_DEVICE_PLUGIN, w)
+                        .await;
+                }
+                o
+            }
+            None => DeviceRunOptions::default(),
         };
-        let opts = Box::pin(dm.run_options(&self.pod, c))
-            .await
-            .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
-        for w in &opts.warnings {
-            self.record("", EventType::Warning, REASON_DEVICE_PLUGIN, w)
-                .await;
+        if let Some(dra) = &self.sh.dra {
+            opts = Box::pin(dra.apply_container_options(opts, &self.pod, c)).await?;
         }
         if !opts.devices.is_empty()
             && self.sh.deps.runtime.device_mappings_support().await != Some(true)
@@ -9680,6 +9689,9 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         }
         ok &= Box::pin(self.teardown_volumes()).await;
+        if let Some(dra) = &self.sh.dra {
+            Box::pin(dra.unprepare_pod(&self.uid)).await;
+        }
         ok
     }
 

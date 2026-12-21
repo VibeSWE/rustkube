@@ -1437,3 +1437,203 @@ async fn oversize_response_is_resource_exhausted() {
         .unwrap_err();
     assert_eq!(err.code(), Code::ResourceExhausted, "{err}");
 }
+
+// ------------------------------------------------------------------ DRA plugin
+
+struct MockDraPlugin {
+    driver: String,
+    prepare_method: &'static str,
+    unprepare_method: &'static str,
+    prepared: Arc<Mutex<Vec<String>>>,
+    unprepared: Arc<Mutex<Vec<String>>>,
+}
+
+impl GrpcHandler for MockDraPlugin {
+    async fn call(&self, path: &str, body: Bytes) -> Result<Vec<u8>, Status> {
+        use rk_csi_node::proto::Message;
+        if path == self.prepare_method {
+            let req = rk_csi_node::NodePrepareResourcesRequest::decode(body.as_ref())
+                .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
+            let mut resp = rk_csi_node::NodePrepareResourcesResponse::default();
+            for c in req.claims {
+                self.prepared.lock().unwrap().push(c.uid.clone());
+                resp.claims.insert(
+                    c.uid,
+                    rk_csi_node::NodePrepareResourceResponse {
+                        devices: vec![rk_csi_node::DraDevice {
+                            request_names: vec!["req-0".to_owned()],
+                            pool_name: "node-a".to_owned(),
+                            device_name: "gpu-0".to_owned(),
+                            cdi_device_ids: vec![format!("{}/gpu=gpu-0", self.driver)],
+                            share_id: "share-1".to_owned(),
+                        }],
+                        error: String::new(),
+                    },
+                );
+            }
+            return Ok(resp.encode_to_vec());
+        }
+        if path == self.unprepare_method {
+            let req = rk_csi_node::NodeUnprepareResourcesRequest::decode(body.as_ref())
+                .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
+            let mut resp = rk_csi_node::NodeUnprepareResourcesResponse::default();
+            for c in req.claims {
+                self.unprepared.lock().unwrap().push(c.uid.clone());
+                resp.claims.insert(
+                    c.uid,
+                    rk_csi_node::NodeUnprepareResourceResponse {
+                        error: String::new(),
+                    },
+                );
+            }
+            return Ok(resp.encode_to_vec());
+        }
+        Err(Status::new(
+            Code::Unimplemented,
+            format!("unexpected {path}"),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dra_plugin_registers_prepares_unprepares_and_deregisters_on_unlink() {
+    let e = env();
+    let dra_sock = e.plugin_dir.join("dra.sock");
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let unprepared = Arc::new(Mutex::new(Vec::new()));
+    let _dra_srv = serve_uds(
+        &dra_sock,
+        Arc::new(MockDraPlugin {
+            driver: "gpu.example.com".into(),
+            prepare_method: rk_csi_node::dra::DRA_V1_PREPARE,
+            unprepare_method: rk_csi_node::dra::DRA_V1_UNPREPARE,
+            prepared: Arc::clone(&prepared),
+            unprepared: Arc::clone(&unprepared),
+        }),
+    )
+    .unwrap();
+
+    let reg = MockRegistrar::new(PluginInfo {
+        r#type: rk_csi_node::registration::DRA_PLUGIN_TYPE.to_owned(),
+        name: "gpu.example.com".to_owned(),
+        endpoint: dra_sock.to_string_lossy().into_owned(),
+        supported_versions: vec![
+            rk_csi_node::dra::DRA_V1BETA1_SERVICE.to_owned(),
+            rk_csi_node::dra::DRA_V1_SERVICE.to_owned(),
+        ],
+    });
+    let reg_sock = e.reg_dir.join("gpu.example.com-reg.sock");
+    let _reg_srv = reg.serve(&reg_sock).unwrap();
+
+    let csi_registry = CsiPluginRegistry::new();
+    let dra_registry = rk_csi_node::DraPluginRegistry::new();
+    let mut dra_events = dra_registry.subscribe();
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), csi_registry)
+        .with_dra_registry(dra_registry.clone())
+        .spawn();
+
+    let status = reg.wait_for_status(T).await.unwrap();
+    assert!(status.plugin_registered, "{status:?}");
+
+    let plugin = dra_registry
+        .get("gpu.example.com")
+        .expect("DRA plugin registered");
+    assert_eq!(plugin.api_version, rk_csi_node::DraApiVersion::V1);
+
+    let claim = rk_csi_node::DraClaim {
+        namespace: "default".into(),
+        uid: "claim-uid-1".into(),
+        name: "my-claim".into(),
+    };
+    let prep = plugin
+        .client
+        .node_prepare_resources(vec![claim.clone()])
+        .await
+        .unwrap();
+    let entry = prep.claims.get("claim-uid-1").expect("claim entry");
+    assert!(entry.error.is_empty());
+    assert_eq!(entry.devices.len(), 1);
+    assert_eq!(
+        entry.devices[0].cdi_device_ids,
+        vec!["gpu.example.com/gpu=gpu-0"]
+    );
+    assert_eq!(entry.devices[0].share_id, "share-1");
+
+    let unprep = plugin
+        .client
+        .node_unprepare_resources(vec![claim])
+        .await
+        .unwrap();
+    assert!(unprep.claims.get("claim-uid-1").unwrap().error.is_empty());
+    assert_eq!(*prepared.lock().unwrap(), vec!["claim-uid-1"]);
+    assert_eq!(*unprepared.lock().unwrap(), vec!["claim-uid-1"]);
+
+    // Unlinking the registration socket deregisters the DRA plugin and emits Deregistered.
+    std::fs::remove_file(&reg_sock).unwrap();
+    tokio::time::timeout(T, async {
+        loop {
+            match dra_events.recv().await.unwrap() {
+                rk_csi_node::DraRegistryEvent::Deregistered {
+                    driver, remaining, ..
+                } if driver == "gpu.example.com" && remaining == 0 => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for DRA deregistration event");
+    assert!(dra_registry.get("gpu.example.com").is_none());
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dra_plugin_v1beta1_fallback_works() {
+    let e = env();
+    let dra_sock = e.plugin_dir.join("dra-beta.sock");
+    let _dra_srv = serve_uds(
+        &dra_sock,
+        Arc::new(MockDraPlugin {
+            driver: "beta.example.com".into(),
+            prepare_method: rk_csi_node::dra::DRA_V1BETA1_PREPARE,
+            unprepare_method: rk_csi_node::dra::DRA_V1BETA1_UNPREPARE,
+            prepared: Arc::new(Mutex::new(Vec::new())),
+            unprepared: Arc::new(Mutex::new(Vec::new())),
+        }),
+    )
+    .unwrap();
+
+    let reg = MockRegistrar::new(PluginInfo {
+        r#type: rk_csi_node::registration::DRA_PLUGIN_TYPE.to_owned(),
+        name: "beta.example.com".to_owned(),
+        endpoint: dra_sock.to_string_lossy().into_owned(),
+        supported_versions: vec![rk_csi_node::dra::DRA_V1BETA1_SERVICE.to_owned()],
+    });
+    let reg_sock = e.reg_dir.join("beta.example.com-reg.sock");
+    let _reg_srv = reg.serve(&reg_sock).unwrap();
+
+    let dra_registry = rk_csi_node::DraPluginRegistry::new();
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), CsiPluginRegistry::new())
+        .with_dra_registry(dra_registry.clone())
+        .spawn();
+
+    let status = reg.wait_for_status(T).await.unwrap();
+    assert!(status.plugin_registered, "{status:?}");
+
+    let plugin = dra_registry
+        .get("beta.example.com")
+        .expect("v1beta1 DRA plugin registered");
+    assert_eq!(plugin.api_version, rk_csi_node::DraApiVersion::V1Beta1);
+    let resp = plugin
+        .client
+        .node_prepare_resources(vec![rk_csi_node::DraClaim {
+            namespace: "default".into(),
+            uid: "beta-uid".into(),
+            name: "beta-claim".into(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(resp.claims["beta-uid"].devices.len(), 1);
+    handle.shutdown().await;
+}

@@ -47,8 +47,8 @@ use rk_csi_node::csi::{
     NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
 use rk_csi_node::{
-    Code, CsiPluginRegistry, NodeCapabilities, PluginWatcher, PluginWatcherConfig,
-    PluginWatcherHandle, RegistrationHook, Status,
+    Code, CsiPluginRegistry, DraPluginRegistry, NodeCapabilities, PluginWatcher,
+    PluginWatcherConfig, PluginWatcherHandle, RegistrationHook, Status,
 };
 use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{
@@ -930,6 +930,8 @@ pub struct NodeCsi {
     manager: Arc<VolumeManager<Backend>>,
     /// External drivers' registrations (fed by `watcher`).
     registry: CsiPluginRegistry,
+    /// External DRA kubelet plugins discovered by the same `watcher`.
+    dra_registry: DraPluginRegistry,
     /// The running plugin watcher (taken by [`Self::shutdown`]).
     watcher: Mutex<Option<PluginWatcherHandle>>,
     /// The `CSINode` convergence loop, when started with a client (taken
@@ -1622,9 +1624,11 @@ impl NodeCsi {
             Arc::clone(&gate),
             Arc::clone(&recovery),
         )))));
+        let dra_registry = DraPluginRegistry::new();
         let watcher = {
             let _entered = runtime.enter();
-            let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone());
+            let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone())
+                .with_dra_registry(dra_registry.clone());
             match hook {
                 Some(hook) => w.with_registration_hook(hook),
                 None => w,
@@ -1638,6 +1642,7 @@ impl NodeCsi {
             builtin_why: builtin_unavailable_reason(local),
             manager,
             registry,
+            dra_registry,
             watcher: Mutex::new(Some(watcher)),
             csi_node_sync: Mutex::new(None),
             allocatable_refresh: Mutex::new(None),
@@ -1664,6 +1669,12 @@ impl NodeCsi {
     #[must_use]
     pub fn plugin_registry(&self) -> &CsiPluginRegistry {
         &self.registry
+    }
+
+    /// The registry of external DRA plugins discovered by the same watcher.
+    #[must_use]
+    pub fn dra_plugin_registry(&self) -> &DraPluginRegistry {
+        &self.dra_registry
     }
 
     /// The watched kubelet plugin registration directory.
@@ -2538,6 +2549,26 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
+    node_kubelet_csi_host_synced_with_dra(local, kubelet_root, data_dir, node_name, loopback)
+        .map(|(host, _)| host)
+}
+
+/// [`node_kubelet_csi_host_synced`] also returning the watcher's
+/// [`DraPluginRegistry`] when the node CSI stack started.
+///
+/// # Errors
+/// Same refusal conditions as [`node_kubelet_csi_host_synced`].
+pub fn node_kubelet_csi_host_synced_with_dra<S>(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    data_dir: &Path,
+    node_name: &str,
+    loopback: AuditingLoopback<S>,
+) -> Result<(Arc<dyn CsiVolumeHost>, Option<DraPluginRegistry>), String>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
     let why = match NodeCsi::start_local_synced(
         local,
         &csi_root(kubelet_root),
@@ -2545,7 +2576,10 @@ where
         node_name,
         loopback,
     ) {
-        Ok(csi) => return Ok(Arc::new(csi)),
+        Ok(csi) => {
+            let dra = csi.dra_plugin_registry().clone();
+            return Ok((Arc::new(csi), Some(dra)));
+        }
         Err(why) => why,
     };
     check_no_driver_csi_preflight(
@@ -2561,7 +2595,10 @@ where
             crate::log::quote_value(&why)
         ),
     );
-    Ok(Arc::new(UnavailableCsi::over(why, &csi_root(kubelet_root))))
+    Ok((
+        Arc::new(UnavailableCsi::over(why, &csi_root(kubelet_root))),
+        None,
+    ))
 }
 
 /// RC16FA-09 / RC16FC-01: the CSI volume host of a joined worker

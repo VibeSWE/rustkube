@@ -33,6 +33,7 @@ use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{GroupResource, ListMeta, Status};
 use rk_api_node::RuntimeClass;
+use rk_api_resource::{ResourceClaim, ResourceSlice};
 use rk_api_storage::{CSIDriver, VolumeAttachment};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
@@ -184,6 +185,17 @@ impl FakeKind for PodCertificateRequest {
     fn copy_status_from(&mut self, other: &Self) -> bool {
         self.status = other.status.clone();
         true
+    }
+}
+impl FakeKind for ResourceClaim {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
+impl FakeKind for ResourceSlice {
+    fn node_name(&self) -> &str {
+        self.spec.node_name.as_deref().unwrap_or("")
     }
 }
 
@@ -1090,6 +1102,8 @@ macro_rules! dispatch {
             "runtimeclasses" => $f::<RuntimeClass>($($arg),*),
             "csidrivers" => $f::<CSIDriver>($($arg),*),
             "volumeattachments" => $f::<VolumeAttachment>($($arg),*),
+            "resourceclaims" => $f::<ResourceClaim>($($arg),*),
+            "resourceslices" => $f::<ResourceSlice>($($arg),*),
             other => Err(unsupported(other, "access")),
         }
     };
