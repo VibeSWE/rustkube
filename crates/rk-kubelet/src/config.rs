@@ -323,6 +323,17 @@ impl KubeletConfig {
         changed
     }
 
+    /// Operation label for node adoption updates, guiding operators when
+    /// `NodeRestriction` prevents a node from self-adding required taints.
+    #[must_use]
+    pub(crate) const fn adopt_update_op(taints_changed: bool) -> &'static str {
+        if taints_changed {
+            "update node labels/required taints (pre-taint or recreate Node if NodeRestriction blocks taint updates)"
+        } else {
+            "update node labels"
+        }
+    }
+
     /// `status.hostIP` (first internal IP, or empty).
     #[must_use]
     pub fn host_ip(&self) -> &str {
@@ -536,5 +547,20 @@ PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"
         );
 
         assert_eq!(parse_os_release_pretty_name("# empty\n\n"), None);
+    }
+
+    #[test]
+    fn reconcile_required_taints_adds_missing_taint_idempotently() {
+        let mut cfg = KubeletConfig::new("mac-native-1");
+        cfg.required_taints.push(TaintSpec {
+            key: "rustkube.io/native-macos".to_owned(),
+            value: "true".to_owned(),
+            effect: "NoSchedule".to_owned(),
+        });
+        let mut node = rk_api_core::Node::default();
+        assert!(cfg.reconcile_required_taints(&mut node));
+        assert_eq!(node.spec.taints.len(), 1);
+        assert!(!cfg.reconcile_required_taints(&mut node));
+        assert_eq!(node.spec.taints.len(), 1);
     }
 }

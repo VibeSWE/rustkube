@@ -2822,6 +2822,7 @@ dependencies = [
  "rk-client-api",
  "rk-client-remote",
  "rk-kubelet",
+ "rustix 1.1.6",
  "rustkube-cri-client",
  "tokio",
 ]

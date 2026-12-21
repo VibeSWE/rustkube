@@ -20,7 +20,9 @@ use std::time::Duration;
 use rk_kubelet::fake::{ContainerScript, FakeImages, FakeRuntime};
 use rk_kubelet::runtime::{ContainerConfig, PodRuntime as _, SandboxConfig};
 use rustkube_cri_client::{CriClient, CriEndpoint, CriError, CriTimeouts, proto as cri};
-use rustkube_cri_server::{AccessMode, CriReadOnlyHandler, CriServerConfig, serve_cri, serve_readonly};
+use rustkube_cri_server::{
+    AccessMode, CriReadOnlyHandler, CriServerConfig, serve_cri, serve_readonly,
+};
 
 fn assert_grpc_code<T: Debug>(label: &str, res: &Result<T, CriError>, expected_code: i32) {
     assert_eq!(
@@ -123,10 +125,7 @@ async fn cri_readonly_server_interop_and_security_invariants() {
         .expect("ListContainers RPC");
     assert_eq!(ctrs.len(), 1);
     assert_eq!(ctrs[0].id, "pod-uid-123:app:0");
-    assert_eq!(
-        ctrs[0].state,
-        cri::ContainerState::ContainerRunning as i32
-    );
+    assert_eq!(ctrs[0].state, cri::ContainerState::ContainerRunning as i32);
 
     let ctr_status = client
         .container_status("pod-uid-123:app:0")
@@ -168,9 +167,7 @@ async fn cri_readonly_server_interop_and_security_invariants() {
     );
     assert_permission_denied(
         "CreateContainer",
-        client
-            .create_container(cri::CreateContainerRequest::default())
-            .await,
+        Box::pin(client.create_container(cri::CreateContainerRequest::default())).await,
     );
     assert_permission_denied(
         "StartContainer",
@@ -196,14 +193,8 @@ async fn cri_readonly_server_interop_and_security_invariants() {
             )
             .await,
     );
-    assert_permission_denied(
-        "Exec",
-        client.exec(cri::ExecRequest::default()).await,
-    );
-    assert_permission_denied(
-        "Attach",
-        client.attach(cri::AttachRequest::default()).await,
-    );
+    assert_permission_denied("Exec", client.exec(cri::ExecRequest::default()).await);
+    assert_permission_denied("Attach", client.attach(cri::AttachRequest::default()).await);
     assert_permission_denied(
         "PortForward",
         client.port_forward("pod-uid-123", &[80]).await,
@@ -369,13 +360,12 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
     });
     assert_permission_denied(
         "privileged CreateContainer",
-        client
-            .create_container(cri::CreateContainerRequest {
-                pod_sandbox_id: sb_id.clone(),
-                config: Some(priv_ctr),
-                sandbox_config: None,
-            })
-            .await,
+        Box::pin(client.create_container(cri::CreateContainerRequest {
+            pod_sandbox_id: sb_id.clone(),
+            config: Some(priv_ctr),
+            sandbox_config: None,
+        }))
+        .await,
     );
 
     let mut mount_ctr = base_ctr.clone();
@@ -388,13 +378,12 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
     });
     assert_permission_denied(
         "host mount CreateContainer",
-        client
-            .create_container(cri::CreateContainerRequest {
-                pod_sandbox_id: sb_id.clone(),
-                config: Some(mount_ctr),
-                sandbox_config: None,
-            })
-            .await,
+        Box::pin(client.create_container(cri::CreateContainerRequest {
+            pod_sandbox_id: sb_id.clone(),
+            config: Some(mount_ctr),
+            sandbox_config: None,
+        }))
+        .await,
     );
 
     let mut dev_ctr = base_ctr.clone();
@@ -405,37 +394,48 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
     });
     assert_permission_denied(
         "host device CreateContainer",
-        client
-            .create_container(cri::CreateContainerRequest {
-                pod_sandbox_id: sb_id.clone(),
-                config: Some(dev_ctr),
-                sandbox_config: None,
-            })
-            .await,
+        Box::pin(client.create_container(cri::CreateContainerRequest {
+            pod_sandbox_id: sb_id.clone(),
+            config: Some(dev_ctr),
+            sandbox_config: None,
+        }))
+        .await,
     );
 
     // 6. Admit hardened container and start it.
-    let cid = client
-        .create_container(cri::CreateContainerRequest {
-            pod_sandbox_id: sb_id.clone(),
-            config: Some(base_ctr),
-            sandbox_config: None,
-        })
+    let cid = Box::pin(client.create_container(cri::CreateContainerRequest {
+        pod_sandbox_id: sb_id.clone(),
+        config: Some(base_ctr),
+        sandbox_config: None,
+    }))
+    .await
+    .expect("CreateContainer RPC");
+    client
+        .start_container(&cid)
         .await
-        .expect("CreateContainer RPC");
-    client.start_container(&cid).await.expect("StartContainer RPC");
+        .expect("StartContainer RPC");
 
-    let st = client.container_status(&cid).await.expect("ContainerStatus");
+    let st = client
+        .container_status(&cid)
+        .await
+        .expect("ContainerStatus");
     assert_eq!(st.state, cri::ContainerState::ContainerRunning as i32);
 
     // 7. Without --cri-socket-allow-exec, ExecSync & streaming RPCs return PermissionDenied.
     assert_permission_denied(
         "ExecSync without allow_exec",
         client
-            .exec_sync(&cid, &["echo".to_owned(), "hi".to_owned()], Duration::from_secs(5))
+            .exec_sync(
+                &cid,
+                &["echo".to_owned(), "hi".to_owned()],
+                Duration::from_secs(5),
+            )
             .await,
     );
-    assert_permission_denied("Exec without allow_exec", client.exec(cri::ExecRequest::default()).await);
+    assert_permission_denied(
+        "Exec without allow_exec",
+        client.exec(cri::ExecRequest::default()).await,
+    );
     assert_permission_denied(
         "Attach without allow_exec",
         client.attach(cri::AttachRequest::default()).await,
@@ -450,8 +450,8 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
     let exec_sock = dir.path().join("cri-rw-exec.sock");
     let mut exec_cfg = CriServerConfig::new(exec_sock.clone());
     exec_cfg.access_mode = AccessMode::ReadWrite { allow_exec: true };
-    let exec_handle = serve_cri(&exec_cfg, Arc::clone(&rt), Arc::clone(&imgs))
-        .expect("serve_cri RW+exec");
+    let exec_handle =
+        serve_cri(&exec_cfg, Arc::clone(&rt), Arc::clone(&imgs)).expect("serve_cri RW+exec");
     let exec_ep = CriEndpoint::parse(&format!("cri:{}", exec_sock.display())).expect("ep");
     let exec_client = CriClient::connect(exec_ep, CriTimeouts::default()).expect("connect");
 
@@ -468,7 +468,10 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
     assert!(exec_res.stderr.is_empty());
 
     // Streaming RPCs never open an unauthenticated HTTP streaming port (Unimplemented).
-    assert_unimplemented("Exec streaming", exec_client.exec(cri::ExecRequest::default()).await);
+    assert_unimplemented(
+        "Exec streaming",
+        exec_client.exec(cri::ExecRequest::default()).await,
+    );
     assert_unimplemented(
         "Attach streaming",
         exec_client.attach(cri::AttachRequest::default()).await,

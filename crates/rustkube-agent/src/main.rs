@@ -419,30 +419,26 @@ fn prepare_native_macos_dirs(
 ) -> Result<Vec<std::path::PathBuf>, String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
-        let mut db = std::fs::DirBuilder::new();
-        db.recursive(true).mode(0o700);
-        db.create(data_dir)
-            .map_err(|e| format!("create --data-dir {}: {e}", data_dir.display()))?;
-        // Verify effective UID != 0 via a freshly created file owned by the current euid.
-        let probe = data_dir.join(format!(".uid-probe-{}", std::process::id()));
-        let probe_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&probe)
-            .map_err(|e| format!("probe --data-dir {}: {e}", data_dir.display()))?;
-        let euid = probe_file
-            .metadata()
-            .map_err(|e| format!("stat uid probe: {e}"))?
-            .uid();
-        drop(probe_file);
-        let _rm = std::fs::remove_file(&probe).is_ok();
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        let euid = rustix::process::geteuid().as_raw();
         if euid == 0 {
             return Err(
                 "--enable-native-macos-runner refuses to run as root (euid 0); use a dedicated unprivileged user"
                     .to_owned(),
             );
+        }
+        let mut db = std::fs::DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(data_dir)
+            .map_err(|e| format!("create --data-dir {}: {e}", data_dir.display()))?;
+        let dmeta = std::fs::symlink_metadata(data_dir)
+            .map_err(|e| format!("stat --data-dir {}: {e}", data_dir.display()))?;
+        if dmeta.uid() != euid || dmeta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "--data-dir {} must be owned by euid {euid} and not group/world-writable (mode {:#o})",
+                data_dir.display(),
+                dmeta.mode() & 0o7777
+            ));
         }
     }
     #[cfg(not(unix))]
@@ -485,11 +481,12 @@ fn prepare_native_macos_dirs(
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
+            let euid = rustix::process::geteuid().as_raw();
             let meta = std::fs::symlink_metadata(&canon)
                 .map_err(|e| format!("stat --native-exec-allowlist {}: {e}", canon.display()))?;
-            if meta.mode() & 0o022 != 0 {
+            if (meta.uid() != 0 && meta.uid() != euid) || meta.mode() & 0o022 != 0 {
                 return Err(format!(
-                    "--native-exec-allowlist {} mode {:#o} must not be group/world-writable",
+                    "--native-exec-allowlist {} must be owned by root or euid {euid} and not group/world-writable (mode {:#o})",
                     canon.display(),
                     meta.mode() & 0o7777
                 ));

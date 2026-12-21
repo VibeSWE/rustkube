@@ -827,6 +827,7 @@ async fn adopt_node<C: RkClient>(
             return Ok(Some(existing.0));
         }
         labels.extend(want);
+        let op = KubeletConfig::adopt_update_op(taints_changed);
         match client
             .update_typed(ctx, &existing, &UpdateOptions::default())
             .await
@@ -834,7 +835,7 @@ async fn adopt_node<C: RkClient>(
             Ok(n) => return Ok(Some(n.0)),
             Err(e) if e.is_conflict() => {}
             Err(e) if e.is_not_found() => return Ok(None),
-            Err(e) => return Err(Error::api("update node labels", e)),
+            Err(e) => return Err(Error::api(op, e)),
         }
     }
     Err(crate::error::err(

@@ -347,14 +347,15 @@ pub(crate) fn generate_seatbelt_profile(
     }
 
     if allow_network {
-        // IP + mDNSResponder only; host Unix domain sockets (Docker/Lima/ssh-agent) stay denied.
+        // IP + mDNSResponder only: deny all Unix sockets first, then allow mDNSResponder
+        // LAST (last-match-wins in SBPL) so DNS works while Docker/Lima/ssh-agent stay blocked.
         out.push_str(
             "(allow network-outbound (remote ip))\n\
              (allow network-inbound (local ip))\n\
              (allow network-bind (local ip))\n\
-             (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n\
              (deny network* (remote unix-socket))\n\
-             (deny network* (local unix-socket))\n",
+             (deny network* (local unix-socket))\n\
+             (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
         );
     } else {
         out.push_str("(deny network*)\n");
@@ -404,6 +405,19 @@ pub(crate) fn validate_native_sandbox_config(cfg: &SandboxConfig) -> Result<()> 
     Ok(())
 }
 
+/// Returns `true` ONLY for the two kubelet-generated read-only `/etc/hosts` and
+/// `/etc/resolv.conf` pod mounts (`pods/<uid>/etc-hosts` and
+/// `pods/<uid>/etc-resolv.conf`), which cannot be bind-mounted without a mount
+/// namespace and are skipped rather than widening the allowed volume root.
+pub(crate) fn is_kubelet_etc_mount(m: &rk_kubelet::runtime::Mount, pod_dir: &Path) -> bool {
+    if !m.kubelet_managed || m.is_host_path || !m.read_only || !m.sub_path.is_empty() {
+        return false;
+    }
+    (m.container_path == "/etc/hosts" && m.host_path == pod_dir.join("etc-hosts"))
+        || (m.container_path == "/etc/resolv.conf"
+            && m.host_path == pod_dir.join("etc-resolv.conf"))
+}
+
 /// Validates container security & mount requirements for the native macOS runner.
 ///
 /// # Errors
@@ -439,8 +453,12 @@ pub(crate) fn validate_native_container_config(
     if !cfg.devices.is_empty() {
         return Err(cfg_err("native macOS runner forbids host device mappings"));
     }
-    let pod_volumes_root = kubelet_root.join("pods").join(&cfg.pod_uid).join("volumes");
+    let pod_dir = kubelet_root.join("pods").join(&cfg.pod_uid);
+    let pod_volumes_root = pod_dir.join("volumes");
     for m in &cfg.mounts {
+        if is_kubelet_etc_mount(m, &pod_dir) {
+            continue;
+        }
         if m.is_host_path || !m.kubelet_managed {
             return Err(cfg_err(format!(
                 "native macOS runner forbids hostPath/non-kubelet mounts ({})",
@@ -889,9 +907,11 @@ impl PodRuntime for NativeMacOsRuntime {
             .filter(|(k, _)| !is_forbidden_env_key(k))
             .cloned()
             .collect();
+        let pod_dir = self.cfg.kubelet_root.join("pods").join(&cfg.pod_uid);
         let mounts: Vec<(PathBuf, String, bool)> = cfg
             .mounts
             .iter()
+            .filter(|m| !is_kubelet_etc_mount(m, &pod_dir))
             .map(|m| (m.host_path.clone(), m.container_path.clone(), m.read_only))
             .collect();
         let mut st = self.lock_state();
@@ -1192,7 +1212,16 @@ mod tests {
             generate_seatbelt_profile(Path::new("/opt/rk-runners/build"), scratch, &[], true)
                 .expect("profile net");
         assert!(p_net.contains("(allow network-outbound (remote ip))"));
-        assert!(p_net.contains("(deny network* (remote unix-socket))"));
+        let deny_unix_idx = p_net
+            .find("(deny network* (remote unix-socket))")
+            .expect("deny unix");
+        let allow_mdns_idx = p_net
+            .find("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))")
+            .expect("allow mdns");
+        assert!(
+            allow_mdns_idx > deny_unix_idx,
+            "mDNSResponder allow must follow unix-socket deny under last-match-wins"
+        );
         assert!(!p_net.contains("(allow network*)"));
 
         // S-expression injection attempts fail closed.
@@ -1293,5 +1322,136 @@ mod tests {
         assert_eq!(cfg.required_taints[0].key, NATIVE_MACOS_TAINT_KEY);
         assert_eq!(cfg.required_taints[0].value, NATIVE_MACOS_TAINT_VALUE);
         assert_eq!(cfg.required_taints[0].effect, NATIVE_MACOS_TAINT_EFFECT);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_pod_lifecycle_skips_kubelet_etc_mounts_and_admits_real_volumes() {
+        use rk_kubelet::portable_volumes::PortableVolumeManager;
+        use rk_kubelet::runtime::PodRuntime as _;
+        use rk_kubelet::volumes::{VolumeKind, VolumeManager as _, VolumePlan};
+
+        let base =
+            std::env::temp_dir().join(format!("rk-native-e2e-{}-{}", std::process::id(), now_ns()));
+        let data_dir = base.join("data");
+        let allow_dir = base.join("allow");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        std::fs::create_dir_all(&allow_dir).expect("mkdir allow");
+        let job_bin = allow_dir.join("xcode-job");
+        std::fs::write(&job_bin, b"#!/bin/sh\necho ok\n").expect("write bin");
+
+        let canon_data = std::fs::canonicalize(&data_dir).expect("canon data");
+        let canon_allow = std::fs::canonicalize(&allow_dir).expect("canon allow");
+        let canon_bin = std::fs::canonicalize(&job_bin).expect("canon bin");
+        let kubelet_root = canon_data.join("kubelet");
+
+        let img_svc = NativeMacOsImageService::new(vec![canon_allow.clone()]);
+        let img_ref = format!("native://{}", canon_bin.display());
+        let pulled = img_svc.pull_image(&img_ref, &[]).await.expect("pull");
+        assert_eq!(
+            pulled.entrypoint,
+            vec![canon_bin.to_string_lossy().into_owned()]
+        );
+
+        let vols = PortableVolumeManager::new(kubelet_root.clone());
+        let pod_vols = vols
+            .setup(
+                "pod-uid-e2e",
+                &[VolumePlan {
+                    name: "sa-token".to_owned(),
+                    kind: VolumeKind::EmptyDir {
+                        memory: false,
+                        size_limit: None,
+                        fs_group: None,
+                    },
+                }],
+            )
+            .expect("setup vol");
+        let sa_host_path = pod_vols
+            .paths
+            .get("sa-token")
+            .cloned()
+            .expect("sa-token path");
+
+        let rt = NativeMacOsRuntime::new(NativeMacOsConfig {
+            kubelet_root: kubelet_root.clone(),
+            allowlist: vec![canon_allow],
+            allow_network: false,
+            node_ip: Some("10.0.0.9".to_owned()),
+        });
+        let sb = SandboxConfig {
+            pod_uid: "pod-uid-e2e".to_owned(),
+            name: "build-job".to_owned(),
+            namespace: "default".to_owned(),
+            ..SandboxConfig::default()
+        };
+        rt.create_sandbox(&sb).await.expect("create sandbox");
+
+        let pod_dir = kubelet_root.join("pods").join("pod-uid-e2e");
+        let c = ContainerConfig {
+            id: "pod-uid-e2e:job:0".to_owned(),
+            pod_uid: "pod-uid-e2e".to_owned(),
+            pod_name: "build-job".to_owned(),
+            pod_namespace: "default".to_owned(),
+            name: "job".to_owned(),
+            attempt: 0,
+            image: pulled,
+            argv: vec![
+                canon_bin.to_string_lossy().into_owned(),
+                "--version".to_owned(),
+            ],
+            mounts: vec![
+                Mount {
+                    host_path: pod_dir.join("etc-hosts"),
+                    root: None,
+                    sub_path: String::new(),
+                    container_path: "/etc/hosts".to_owned(),
+                    read_only: true,
+                    non_recursive_read_only: false,
+                    kubelet_managed: true,
+                    atomic_writer: false,
+                    create_missing_sub_path: false,
+                    is_host_path: false,
+                    propagation: rk_kubelet::runtime::MountPropagation::None,
+                },
+                Mount {
+                    host_path: pod_dir.join("etc-resolv.conf"),
+                    root: None,
+                    sub_path: String::new(),
+                    container_path: "/etc/resolv.conf".to_owned(),
+                    read_only: true,
+                    non_recursive_read_only: false,
+                    kubelet_managed: true,
+                    atomic_writer: false,
+                    create_missing_sub_path: false,
+                    is_host_path: false,
+                    propagation: rk_kubelet::runtime::MountPropagation::None,
+                },
+                Mount {
+                    host_path: sa_host_path,
+                    root: None,
+                    sub_path: String::new(),
+                    container_path: "/var/run/secrets/sa".to_owned(),
+                    read_only: true,
+                    non_recursive_read_only: false,
+                    kubelet_managed: true,
+                    atomic_writer: false,
+                    create_missing_sub_path: false,
+                    is_host_path: false,
+                    propagation: rk_kubelet::runtime::MountPropagation::None,
+                },
+            ],
+            ..ContainerConfig::default()
+        };
+        rt.create_container(&c)
+            .await
+            .expect("create container admits pod with etc-hosts and real secret vol");
+        #[cfg(not(target_os = "macos"))]
+        assert!(rt.start_container(&c.id).await.is_err());
+
+        rt.remove_sandbox("pod-uid-e2e")
+            .await
+            .expect("remove sandbox");
+        vols.teardown("pod-uid-e2e").expect("teardown vols");
+        let _rm = std::fs::remove_dir_all(&base).is_ok();
     }
 }
