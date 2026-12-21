@@ -296,6 +296,25 @@ class Rendering(unittest.TestCase):
         known = source_flags(REPO / "crates/rustkube-server-single/src/cli.rs")
         self.assertEqual(set(flags_of(argv)) - known, set())
 
+    def test_lb_mode_is_opt_in(self):
+        self.assertNotIn("--lb-mode", t.server_argv(self.p))
+        self.assertNotIn("--lb-interface", t.agent_argv(self.p))
+        self.p.lb_mode = "l2"
+        self.p.lb_pool = "10.77.0.240-10.77.0.250"
+        self.p.iface = "host0"
+        s_argv = t.server_argv(self.p)
+        a_argv = t.agent_argv(self.p)
+        self.assertIn("--lb-mode", s_argv)
+        self.assertIn("--lb-pool", s_argv)
+        self.assertIn("--lb-interface", s_argv)
+        self.assertIn("--lb-interface", a_argv)
+        self.assertNotIn("--lb-mode", a_argv)
+        known = (
+            source_flags(REPO / "crates/rustkube-server-single/src/cli.rs")
+            | source_flags(REPO / "crates/rustkube-server-single/src/lb.rs")
+        )
+        self.assertEqual(set(flags_of(s_argv)) - known, set())
+
     def test_server_argv_values(self):
         argv = t.server_argv(self.p)
         kv = dict(zip(argv[2:], argv[3:]))

@@ -86,7 +86,7 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(f & a)
         self.assertEqual(a, d | s)
         self.assertGreater(len(d), 1050)
-        self.assertGreater(len(f), 80)
+        self.assertGreater(len(f), 170)
         for feat in ("InPlacePodVerticalScaling", "VolumeAttributesClass",
                      "UserNamespacesSupport", "SupplementalGroupsPolicy"):
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in a), f"missing graduated Feature:{feat}")

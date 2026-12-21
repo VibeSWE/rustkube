@@ -578,4 +578,11 @@ fn bind_target_on_kernel_interface_fs_is_refused() {
     for ok in [rk_mount::TMPFS_MAGIC, PROC_SUPER_MAGIC, 0x794C_7630, 0xEF53] {
         check_bind_target_fs(ok, Path::new("/data")).unwrap();
     }
+    // Privileged containers still fail closed on cgroup2 even when sysfs
+    // subpaths (e.g. /sys/kernel, /sys/fs/bpf) are permitted outside the
+    // cgroup view.
+    assert!(!is_cgroup_view_path(Path::new("/sys/kernel")));
+    assert!(!is_cgroup_view_path(Path::new("/sys/fs/bpf")));
+    assert!(is_cgroup_view_path(Path::new("/sys/fs/cgroup")));
+    assert!(check_bind_target_fs(CGROUP2_SUPER_MAGIC, Path::new("/sys/fs/cgroup")).is_err());
 }

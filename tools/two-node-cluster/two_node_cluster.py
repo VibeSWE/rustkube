@@ -288,6 +288,9 @@ class Plan:
     # `insecureSkipTLSVerify: true` (e.g. upstream HPA external-metrics e2e) are dialed like
     # upstream `kube-aggregator` (default off: preserves RustKube's strict TLS default).
     allow_insecure_apiservice_tls: bool = False
+    # Opt-in built-in LoadBalancer controller (`--lb-mode`, `--lb-pool`), default off.
+    lb_mode: str | None = None
+    lb_pool: str | None = None
     image: str = DEFAULT_IMAGE
     e2e_test: str | None = None
     resolv_conf: str | None = None
@@ -727,6 +730,12 @@ def server_argv(p: Plan) -> list[str]:
     ]
     if p.resolv_conf:
         argv += ["--resolv-conf", p.resolv_conf]
+    if p.lb_mode:
+        argv += ["--lb-mode", p.lb_mode]
+        if p.lb_pool:
+            argv += ["--lb-pool", p.lb_pool]
+        if p.lb_mode == "l2" and p.iface:
+            argv += ["--lb-interface", p.iface]
     return argv
 
 
@@ -797,6 +806,8 @@ def agent_argv(p: Plan) -> list[str]:
     ]
     if p.resolv_conf:
         argv += ["--resolv-conf", p.resolv_conf]
+    if p.lb_mode == "l2" and p.iface:
+        argv += ["--lb-interface", p.iface]
     return argv
 
 
@@ -2481,6 +2492,17 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="pass --allow-insecure-apiservice-tls to node A's server (for e2e venues matching upstream kube-aggregator)",
         )
+        sp.add_argument(
+            "--lb-mode",
+            choices=["off", "l2", "node-ip"],
+            default=None,
+            help="pass --lb-mode to node A's server (opt-in LoadBalancer e2e probe)",
+        )
+        sp.add_argument(
+            "--lb-pool",
+            default=None,
+            help="pass --lb-pool to node A's server when --lb-mode=l2",
+        )
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
         sp.add_argument(
@@ -2544,6 +2566,8 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         agent_proxy=not a.no_agent_proxy,
         local_csi=getattr(a, "local_csi", False),
         allow_insecure_apiservice_tls=getattr(a, "allow_insecure_apiservice_tls", False),
+        lb_mode=getattr(a, "lb_mode", None),
+        lb_pool=getattr(a, "lb_pool", None),
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,

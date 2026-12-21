@@ -46,11 +46,19 @@ FEATURE_ALLOW = frozenset({
     "UserNamespacesSupport",
     "SupplementalGroupsPolicy",
 })
-# Opt-in [Feature:*] probe tier (`--tier features`): features already implemented in RustKube that
-# are probed side-by-side against upstream kind before graduating into FEATURE_ALLOW.
+# Opt-in [Feature:*] probe tier (`--tier features`): features already implemented (or partially
+# implemented) in RustKube that are probed side-by-side against upstream kind before graduating
+# into FEATURE_ALLOW.
 FEATURE_PROBES = frozenset({
     "DynamicResourceAllocation",
+    "EnvFiles",
     "LoadBalancer",
+    "LocalhostNodePorts",
+    "NodeLogQuery",
+    "PodLevelResources",
+    "SCTPConnectivity",
+    "StorageCapacityScoring",
+    "VolumeSourceXFS",
 })
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
 TIERS = ("default", "slow", "features", "all")
