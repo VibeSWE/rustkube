@@ -84,7 +84,7 @@ fn build_remote_client(auth: &AuthConfig) -> Result<RemoteClient, String> {
             client_cert,
         } => {
             let mut c = RemoteClientConfig::new(server.clone())
-                .map_err(|e| format!("invalid --server {server:?}: {e}"))?;
+                .map_err(|e| format!("invalid --server URL: {e}"))?;
             if let Some(ca) = ca_cert {
                 c = c.with_ca_file(ca.clone());
             }
@@ -243,6 +243,8 @@ fn prepare_vm_mount_translator(
     })?;
     let tr = rustkube_cri_client::VmMountTranslator::new(canonical_host_str, guest_str)
         .map_err(|e| format!("canonical --vm-shared-dir validation: {e}"))?;
+    rustkube_cri_client::vm_bridge::verify_vm_host_root_permissions(&canonical_host_root)
+        .map_err(|e| format!("--vm-shared-dir host root ownership/mode check: {e}"))?;
     tr.check_contains_or_eq(&canonical_data_dir)
         .map_err(|e| format!("VM shared directory check: {e}"))?;
     kubelet_cfg.root_dir = canonical_data_dir.join("kubelet");

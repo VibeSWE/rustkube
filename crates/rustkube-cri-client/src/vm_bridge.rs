@@ -65,6 +65,71 @@ fn validate_non_root_unix_path(label: &str, raw: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(raw))
 }
 
+fn is_sensitive_vm_segment(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".azure"
+            | ".kube"
+            | ".config"
+            | ".docker"
+            | ".password-store"
+            | ".lima"
+            | ".colima"
+            | ".orbstack"
+            | "library"
+            | "keychains"
+    )
+}
+
+fn matches_allowed_host_root_prefix(low_segs: &[String]) -> bool {
+    match low_segs {
+        [a, user, _, ..] if a == "users" => user != "shared",
+        [a, _, _, ..] if a == "home" => true,
+        [a, _, ..] if a == "tmp" => true,
+        [a, b, _, ..] if a == "private" && b == "tmp" => true,
+        [a, b, _, _, t, _, ..] if a == "var" && b == "folders" && t == "t" => true,
+        [a, b, c, _, _, t, _, ..] if a == "private" && b == "var" && c == "folders" && t == "t" => {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Enforces the strict host-root allowlist and any-depth sensitive-segment ban
+/// modeled in `RustKube.N9MacOsVmHardening::isAllowedVmHostRoot`:
+/// - ASCII-only segments (eliminates Unicode homoglyph lookalikes such as `.ſſh`).
+/// - Allowed prefixes ONLY: `/Users/<user>/<sub...>` (`<user> != Shared`),
+///   `/home/<user>/<sub...>`, `/tmp/<sub...>`, `/private/tmp/<sub...>`, and
+///   `/(private/)?var/folders/<a>/<b>/T/<sub...>`.
+/// - Sensitive credential/keychain/VM-control directory names are rejected at
+///   any depth.
+fn validate_vm_host_root_allowed(clean: &str) -> Result<()> {
+    if !clean.is_ascii() {
+        return Err(cfg_err(format!(
+            "vm host_root {clean:?} must contain only printable ASCII characters"
+        )));
+    }
+    let low_segs: Vec<String> = clean
+        .split('/')
+        .skip(1)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if !matches_allowed_host_root_prefix(&low_segs) {
+        return Err(cfg_err(format!(
+            "vm host_root {clean:?} is outside allowed dedicated VM share roots (/Users/<user>/<sub...>, /home/<user>/<sub...>, /tmp/<sub...>, /private/tmp/<sub...>, /private/var/folders/<a>/<b>/T/<sub...>)"
+        )));
+    }
+    if let Some(bad) = low_segs.iter().find(|s| is_sensitive_vm_segment(s)) {
+        return Err(cfg_err(format!(
+            "vm host_root {clean:?} contains forbidden sensitive directory segment {bad:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Strictly confined host-to-guest VirtioFS / 9p mount translator for running
 /// `rustkube-agent` on macOS (Apple Silicon) against a Linux VM CRI socket.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,9 +143,11 @@ impl VmMountTranslator {
     /// `host_root` onto `guest_root`.
     ///
     /// # Errors
-    /// [`ErrorKind::Config`] if either path is relative, `"/"`, or non-canonical.
+    /// [`ErrorKind::Config`] if either path is relative, `"/"`, non-canonical,
+    /// or outside the strict dedicated host-root allowlist.
     pub fn new(host_root: &str, guest_root: &str) -> Result<Self> {
         let host = validate_non_root_unix_path("vm host_root", host_root)?;
+        validate_vm_host_root_allowed(host_root)?;
         let guest = validate_non_root_unix_path("vm guest_root", guest_root)?;
         Ok(Self {
             host_root: host,
@@ -314,6 +381,35 @@ pub fn verify_vm_peer_uid(agent_euid: u32, peer_uid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Verifies that a canonical VM shared host root directory is owned by root
+/// (`0`) or the current effective UID and is not writable by group or others.
+///
+/// # Errors
+/// [`ErrorKind::Config`] on ownership/permission violation or non-Unix host.
+pub fn verify_vm_host_root_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| cfg_err(format!("stat VM shared host root {}: {e}", path.display())))?;
+        if !meta.file_type().is_dir() {
+            return Err(cfg_err(format!(
+                "VM shared host root {} must be a directory",
+                path.display()
+            )));
+        }
+        let euid = rustix::process::geteuid().as_raw();
+        check_vm_socket_parent_dir(euid, meta.uid(), meta.mode(), true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(cfg_err(
+            "VM shared host root verification is only supported on Unix hosts",
+        ))
+    }
+}
+
 /// Verifies a forwarded VM CRI Unix socket and its canonical ancestor
 /// directories satisfy ownership and permission hardening invariants.
 ///
@@ -425,6 +521,55 @@ mod tests {
                 .is_ok()
         );
         assert!(tr.check_contains_or_eq(Path::new("/tmp/other")).is_err());
+
+        // N9: strict host-root allowlist rejects sensitive, broad, nested-credential,
+        // VM-control, system, and Unicode-lookalike paths.
+        for bad_host in [
+            "/Users",
+            "/Users/alice",
+            "/users/alice",
+            "/Users/Shared/rk-vm",
+            "/Users/alice/.ssh",
+            "/Users/alice/backup/.ssh",
+            "/Users/alice/.lima",
+            "/Users/alice/.colima/default",
+            "/Users/alice/.azure",
+            "/Users/alice/.password-store",
+            "/Users/alice/Library/Keychains",
+            "/Users/alice/.kube",
+            "/Users/alice/.\u{017f}\u{017f}h",
+            "/home/bob",
+            "/home/bob/.aws",
+            "/System",
+            "/System/Library",
+            "/Library",
+            "/etc",
+            "/private/etc",
+            "/private/var/root",
+            "/private/var/root/.ssh",
+            "/private/var/db",
+            "/private/var/tmp",
+            "/private/var/folders",
+            "/private/var/run",
+            "/Volumes/ExtDisk",
+            "/opt/homebrew",
+            "/cores/dump",
+            "/.nofollow/Users/alice/.ssh",
+            "/tmp",
+            "/private/tmp",
+            "/var",
+            "/private/var",
+            "/dev",
+        ] {
+            assert!(
+                VmMountTranslator::new(bad_host, "/mnt/rk").is_err(),
+                "expected sensitive host root {bad_host} to be rejected"
+            );
+        }
+        assert!(VmMountTranslator::new("/private/tmp/rk-vm-node", "/mnt/rk").is_ok());
+        assert!(VmMountTranslator::new("/tmp/rk-vm-node", "/mnt/rk").is_ok());
+        assert!(VmMountTranslator::new("/private/var/folders/aa/bb/T/rk-vm", "/mnt/rk").is_ok());
+        assert!(VmMountTranslator::new("/var/folders/aa/bb/T/rk-vm", "/mnt/rk").is_ok());
     }
 
     #[test]

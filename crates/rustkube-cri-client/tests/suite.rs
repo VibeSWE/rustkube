@@ -4365,3 +4365,120 @@ async fn supplemental_groups_policy_capability_and_wire_context() {
     );
     srv.stop().await;
 }
+
+/// N8/N9 end-to-end test: macOS VM CRI bridge translates sandbox `log_directory`
+/// and container `CriMount.host_path` from `<host_root>` to `<guest_root>`,
+/// preserves relative `log_path`, refuses mounts outside `<host_root>` at the
+/// translator layer, enforces `0600` socket / `0700` parent hardening on initial
+/// connect and subsequent fresh dials, and reports `CriPodNetwork::ready()`.
+#[tokio::test]
+async fn vm_bridge_end_to_end_translation_and_socket_hardening() {
+    use rk_kubelet::runtime::PodNetwork as _;
+
+    let mut srv = MockServer::start("vm-bridge-e2e").await;
+
+    // 1. Overly permissive socket modes are rejected (0660 for non-root owner; 0644 always).
+    if rustix::process::geteuid().as_raw() != 0 {
+        std::fs::set_permissions(&srv.socket, std::fs::Permissions::from_mode(0o660))
+            .expect("chmod");
+        let err = CriClient::connect_with_vm_hardening(srv.endpoint(), fast_timeouts())
+            .expect_err("0660 user-owned VM CRI socket must be rejected");
+        assert!(err.contains("allow group access"), "{err}");
+    }
+    std::fs::set_permissions(&srv.socket, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let err = CriClient::connect_with_vm_hardening(srv.endpoint(), fast_timeouts())
+        .expect_err("0644 world-readable VM CRI socket must be rejected");
+    assert!(err.contains("allow world access"), "{err}");
+
+    // 2. Group-writable immediate parent dir is rejected even with a 0600 socket.
+    std::fs::set_permissions(&srv.socket, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    std::fs::set_permissions(srv._dir.path(), std::fs::Permissions::from_mode(0o775))
+        .expect("chmod parent");
+    let err = CriClient::connect_with_vm_hardening(srv.endpoint(), fast_timeouts())
+        .expect_err("group-writable immediate parent dir must be rejected");
+    assert!(err.contains("writable by group/other"), "{err}");
+    std::fs::set_permissions(srv._dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("restore parent");
+
+    // 3. Hardened 0600 socket in 0700 dir connects cleanly and reports NetworkReady.
+    let client =
+        CriClient::connect_with_vm_hardening(srv.endpoint(), fast_timeouts()).expect("connect");
+    let net = rustkube_cri_client::CriPodNetwork::new(client.clone());
+    assert!(net.ready().await);
+
+    // 4. Sandbox + Container paths translate cleanly from host_root -> /mnt/rk-vm.
+    // Keep `private_root = shared` and `host_root = shared/vm` so a sibling
+    // `shared/other` passes `check_private_path` and reaches the translator check.
+    let shared = TempDir::new("vm-shared");
+    let vm_dir = shared.path().join("vm");
+    std::fs::create_dir_all(&vm_dir).expect("mkdir vm");
+    std::fs::set_permissions(&vm_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod vm");
+    let host_root = vm_dir.to_str().expect("utf8");
+    let tr = rustkube_cri_client::VmMountTranslator::new(host_root, "/mnt/rk-vm").expect("tr");
+    let mut cfg = runtime_config(&vm_dir);
+    cfg.private_root = shared.path().to_path_buf();
+    cfg.vm_mount_translator = Some(tr);
+    let rt = CriPodRuntime::new(client.clone(), cfg);
+
+    rt.create_sandbox(&sandbox("uid-vm1", rt.handler()))
+        .await
+        .expect("create sandbox");
+    let run_req = srv.mock.st().run_requests.last().cloned().expect("run req");
+    let sb_log_dir = run_req.config.expect("sb cfg").log_directory;
+    assert_eq!(sb_log_dir, "/mnt/rk-vm/default_pod-uid-vm1_uid-vm1");
+
+    let c_ok = container("uid-vm1", "app", &vm_dir);
+    rt.create_container(&c_ok).await.expect("create container");
+    let c_req = srv
+        .mock
+        .st()
+        .create_requests
+        .last()
+        .cloned()
+        .expect("create req");
+    let c_cfg = c_req.config.expect("c cfg");
+    assert_eq!(c_cfg.log_path, "app/0.log");
+    assert_eq!(
+        c_cfg.mounts.first().map(|m| m.host_path.as_str()),
+        Some("/mnt/rk-vm/vol-uid-vm1-app")
+    );
+
+    // 5. A kubelet-private mount outside host_root fails specifically in VmMountTranslator.
+    let sibling = shared.path().join("other");
+    std::fs::create_dir_all(&sibling).expect("mkdir sibling");
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod sibling");
+    let mut c_escape = container("uid-vm1", "escape", &vm_dir);
+    let outside_vol = volume_dir(&sibling, "uid-vm1", "escape");
+    if let Some(m) = c_escape.mounts.first_mut() {
+        m.host_path.clone_from(&outside_vol);
+        m.root = Some(pinned_volume(&outside_vol));
+    }
+    let before = srv.mock.st().create_requests.len();
+    let err = rt
+        .create_container(&c_escape)
+        .await
+        .expect_err("escaped mount must fail closed");
+    assert!(
+        err.to_string().contains("outside VM shared host_root"),
+        "expected translator confinement error, got: {err}"
+    );
+    assert_eq!(
+        srv.mock.st().create_requests.len(),
+        before,
+        "escaped mount must fail closed before reaching CRI"
+    );
+
+    // 6. Post-connect socket permission regression is caught on subsequent fresh dials.
+    std::fs::set_permissions(&srv.socket, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let err = client
+        .peer_pid()
+        .await
+        .expect_err("fresh dial after socket chmod 0644 must be rejected");
+    assert!(
+        err.to_string().contains("allow world access"),
+        "expected socket permission failure, got: {err}"
+    );
+
+    srv.stop().await;
+}

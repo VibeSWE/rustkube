@@ -198,7 +198,13 @@ where
             "--client-key" => {
                 raw.client_key = Some(PathBuf::from(next_val(&mut it, "--client-key")?));
             }
-            "--node-ip" => raw.node_ips.push(next_val(&mut it, "--node-ip")?),
+            "--node-ip" => {
+                let raw_ip = next_val(&mut it, "--node-ip")?;
+                let parsed: std::net::IpAddr = raw_ip
+                    .parse()
+                    .map_err(|e| format!("--node-ip {raw_ip:?} is not a valid IP address: {e}"))?;
+                raw.node_ips.push(parsed.to_canonical().to_string());
+            }
             "--cluster-dns" => {
                 let ip = next_val(&mut it, "--cluster-dns")?;
                 if ip.parse::<std::net::IpAddr>().is_err() {
@@ -286,6 +292,123 @@ fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String,
     Ok(val)
 }
 
+fn validate_server_url(server: &str) -> Result<(), String> {
+    if server
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err("--server URL must not contain whitespace or control characters".to_owned());
+    }
+    if server.contains('?') || server.contains('#') {
+        return Err(
+            "--server URL must not contain query (?) or fragment (#) components".to_owned(),
+        );
+    }
+    let (is_https, rest) = if let Some(rest) = server.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = server.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(
+            "--server URL must use https:// (or loopback http:// for local testing)".to_owned(),
+        );
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(
+            "--server URL must not embed userinfo/credentials (use --token or --client-cert)"
+                .to_owned(),
+        );
+    }
+    if authority.is_empty() {
+        return Err("--server URL is missing a host".to_owned());
+    }
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_open.split_once(']') else {
+            return Err("--server URL has an unclosed IPv6 bracket".to_owned());
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("--server URL has invalid trailing characters after ']'".to_owned());
+        };
+        (h, port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return Err("--server URL has an empty host".to_owned());
+    }
+    if let Some(p) = port_str {
+        let parsed_port = p
+            .parse::<u16>()
+            .map_err(|_parse_err| "--server URL has an invalid TCP port".to_owned())?;
+        if parsed_port == 0 {
+            return Err("--server URL port must be in 1..=65535".to_owned());
+        }
+    }
+    if is_https {
+        return Ok(());
+    }
+    let is_loopback =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    if is_loopback {
+        return Ok(());
+    }
+    Err("--server uses cleartext http:// for a non-loopback host (https:// is required)".to_owned())
+}
+
+fn validate_node_ips(raw_ips: &[String], allow_loopback: bool) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(raw_ips.len());
+    let mut seen_v4 = false;
+    let mut seen_v6 = false;
+    for raw in raw_ips {
+        let ip = raw
+            .parse::<std::net::IpAddr>()
+            .map_err(|e| format!("--node-ip {raw:?} is not a valid IP address: {e}"))?
+            .to_canonical();
+        let is_link_local = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        let is_broadcast = matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+        if ip.is_unspecified() || ip.is_multicast() || is_link_local || is_broadcast {
+            return Err(format!(
+                "--node-ip {ip} must not be unspecified, multicast, link-local, or broadcast"
+            ));
+        }
+        if ip.is_loopback() && !allow_loopback {
+            return Err(format!(
+                "--node-ip {ip} is loopback (permitted only with --fake-runtime)"
+            ));
+        }
+        let s = ip.to_string();
+        if out.contains(&s) {
+            continue;
+        }
+        match ip {
+            std::net::IpAddr::V4(_) => {
+                if seen_v4 {
+                    return Err("at most one IPv4 --node-ip is permitted".to_owned());
+                }
+                seen_v4 = true;
+            }
+            std::net::IpAddr::V6(_) => {
+                if seen_v6 {
+                    return Err("at most one IPv6 --node-ip is permitted".to_owned());
+                }
+                seen_v6 = true;
+            }
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
 fn parse_taint(spec: &str) -> Result<(String, String, String), String> {
     let Some((kv, effect)) = spec.rsplit_once(':') else {
         return Err(format!(
@@ -319,6 +442,7 @@ fn validate_raw(
         }
         (Some(kc), None) => AuthConfig::Kubeconfig(kc),
         (None, Some(server)) => {
+            validate_server_url(&server)?;
             let client_cert = match (raw.client_cert, raw.client_key) {
                 (Some(c), Some(k)) => Some((c, k)),
                 (Some(_), None) | (None, Some(_)) => {
@@ -394,10 +518,12 @@ fn validate_raw(
         }
     };
 
+    let node_ips = validate_node_ips(&raw.node_ips, raw.fake_runtime)?;
+
     Ok(AgentArgs {
         node_name,
         auth,
-        node_ips: raw.node_ips,
+        node_ips,
         cluster_dns: raw.cluster_dns,
         cluster_domain: raw.cluster_domain,
         node_cpu_millis: raw.node_cpu_millis,
@@ -594,6 +720,133 @@ mod tests {
                 true,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn transport_and_node_ip_hardening_reject_cleartext_remote_and_bad_ips() {
+        // Remote cleartext HTTP, userinfo, query/fragment, bad port, and bracket tricks fail closed.
+        for bad_server in [
+            "http://100.64.0.1:6443",
+            "http://localhost:x@evil.com",
+            "http://127.0.0.1:80@evil.com",
+            "http://[::1]@evil.com",
+            "http://[::1].evil.com:6443",
+            "http://localhost:99999",
+            "http://localhost:abc",
+            "http://127.0.0.2:6443",
+            "https://user:SUPERSECRET@100.64.0.1:6443",
+            "https://100.64.0.1:6443?tok=1",
+            "https://:6443",
+        ] {
+            let err = parse_args_with_cri_feature(
+                [
+                    "--node-name",
+                    "mac-1",
+                    "--server",
+                    bad_server,
+                    "--token",
+                    "t",
+                    "--fake-runtime",
+                ],
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                !err.contains("SUPERSECRET"),
+                "error must never echo embedded credentials: {err}"
+            );
+        }
+        assert!(
+            parse_args_with_cri_feature(
+                [
+                    "--node-name",
+                    "mac-1",
+                    "--server",
+                    "http://127.0.0.1:6443",
+                    "--token",
+                    "t",
+                    "--fake-runtime",
+                ],
+                false,
+            )
+            .is_ok()
+        );
+        // Unspecified, multicast, link-local, broadcast, IPv4-mapped bad IPs, and malformed IPs fail.
+        for bad_ip in [
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.1",
+            "224.0.0.1",
+            "ff02::1",
+            "169.254.169.254",
+            "fe80::1",
+            "255.255.255.255",
+            "not-an-ip",
+        ] {
+            assert!(
+                parse_args_with_cri_feature(
+                    [
+                        "--node-name",
+                        "mac-1",
+                        "--server",
+                        "https://100.64.0.1:6443",
+                        "--token",
+                        "t",
+                        "--node-ip",
+                        bad_ip,
+                        "--fake-runtime",
+                    ],
+                    false,
+                )
+                .is_err(),
+                "expected bad --node-ip {bad_ip} to fail"
+            );
+        }
+        // Loopback --node-ip is rejected under CRI mode (allowed only with --fake-runtime).
+        assert!(
+            parse_args_with_cri_feature(
+                [
+                    "--node-name",
+                    "lin-1",
+                    "--server",
+                    "https://100.64.0.1:6443",
+                    "--token",
+                    "t",
+                    "--node-ip",
+                    "127.0.0.1",
+                    "--cri-endpoint",
+                    "/run/containerd/containerd.sock",
+                ],
+                true,
+            )
+            .is_err()
+        );
+        // Canonicalized IPv4-mapped IPv6 + dual-stack IPv6 + duplicate dedup succeed.
+        let ok = parse_args_with_cri_feature(
+            [
+                "--node-name",
+                "mac-1",
+                "--server",
+                "https://100.64.0.1:6443",
+                "--token",
+                "t",
+                "--node-ip",
+                "::ffff:100.64.0.42",
+                "--node-ip",
+                "100.64.0.42",
+                "--node-ip",
+                "fd7a:115c:a1e0::1",
+                "--fake-runtime",
+            ],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ok.node_ips,
+            vec!["100.64.0.42".to_owned(), "fd7a:115c:a1e0::1".to_owned()]
         );
     }
 
