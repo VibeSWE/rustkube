@@ -354,30 +354,19 @@ pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> 
     volumes.with_csi(host)
 }
 
-/// [`build_rt_volume_manager_with`] whose CSI host also publishes external
-/// CSI drivers (registered through `plugins_registry`) into the node's
-/// `CSINode` through the server's `loopback` ([`crate::csi_node_sync`]):
-/// what the production `rt` / `cri` kubelets use. Unlike it, the CSI host
-/// is installed with `--no-local-csi` too (external drivers only).
-///
-/// # Errors
-/// RC16FA-09-B-R10-SERVER: the CSI host could not start while the built-in
-/// driver's state records a publication or stage (or cannot be read).
+/// [`build_rt_volume_manager_with`] with synced `CSINode` and DRA registry.
 fn build_rt_volume_manager_synced<S>(
     config: &ServerConfig,
     local: &LocalCsi,
     loopback: AuditingLoopback<S>,
-) -> Result<HostVolumeManager, ServerError>
+) -> Result<(HostVolumeManager, Option<rk_csi_node::DraPluginRegistry>), ServerError>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
     let kcfg = build_kubelet_config(config, None, 0);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
-    // F-321 A2-1: external CSI drivers (watcher, backend, `CSINode` / `Node`
-    // publication) run whatever the built-in driver's state, as on the
-    // upstream kubelet; `--no-local-csi` only turns the built-in one off.
-    let host = crate::csi::node_kubelet_csi_host_synced(
+    let (host, dra) = crate::csi::node_kubelet_csi_host_synced_with_dra(
         local,
         &kcfg.root_dir,
         &config.data_dir,
@@ -385,7 +374,7 @@ where
         loopback,
     )
     .map_err(err_config)?;
-    Ok(volumes.with_csi(host))
+    Ok((volumes.with_csi(host), dra))
 }
 
 /// Spawns the in-process `local.csi.rustkube.io` / `rancher.io/local-path`
@@ -5468,12 +5457,10 @@ where
             })
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
     );
-    // Enable memory-backed (`tmpfs`) Secret/token/Memory volumes in production Rt mode.
-    let volumes = Arc::new(build_rt_volume_manager_synced(
-        config,
-        local_csi,
-        loopback.clone(),
-    )?);
+    let (volumes, dra_plugins) =
+        build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
+    let volumes = Arc::new(volumes);
+    kcfg.dra_plugins = dra_plugins;
     // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
     // over the Node's claimed podCIDR. Offloaded via `spawn_blocking` because
     // default CNI writes `fsync` and `pod_masq`/`forward_accept` invoke
@@ -5927,11 +5914,10 @@ where
                     })
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
-            let volumes = Arc::new(build_rt_volume_manager_synced(
-                config,
-                local_csi,
-                loopback.clone(),
-            )?);
+            let (volumes, dra_plugins) =
+                build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
+            let volumes = Arc::new(volumes);
+            kcfg.dra_plugins = dra_plugins;
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
             let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
                 client: Arc::new(S::wrap_runtime_client(loopback)),

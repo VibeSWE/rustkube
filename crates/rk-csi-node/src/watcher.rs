@@ -58,7 +58,11 @@ use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::client::{CsiNodeClient, RegistrationClient};
-use crate::registration::{CSI_PLUGIN_TYPE, highest_supported_csi_version};
+use crate::dra::{
+    DEFAULT_DRA_RPC_TIMEOUT, DraPluginClient, DraPluginRegistry, RegisteredDraPlugin,
+    highest_supported_dra_version,
+};
+use crate::registration::{CSI_PLUGIN_TYPE, DRA_PLUGIN_TYPE, highest_supported_csi_version};
 use crate::registry::{CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
 use crate::status::{Code, Status};
 
@@ -165,6 +169,7 @@ pub enum WatcherEvent {
 struct Tracked {
     ino: u64,
     driver: Option<String>,
+    is_dra: bool,
     /// Last failure was transient (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, ...)
     /// or a failed acknowledgement.
     retryable: bool,
@@ -172,6 +177,11 @@ struct Tracked {
     failures: u32,
     /// Earliest time of the next retry.
     next_retry: Instant,
+}
+
+enum Handshaken {
+    Csi(RegisteredCsiDriver),
+    Dra(RegisteredDraPlugin),
 }
 
 /// Why a handshake did not produce a candidate ([`PluginWatcher::add`]).
@@ -202,6 +212,7 @@ fn retry_delay(config: &PluginWatcherConfig, failures: u32) -> Duration {
 pub struct PluginWatcher {
     config: PluginWatcherConfig,
     registry: CsiPluginRegistry,
+    dra_registry: Option<DraPluginRegistry>,
     hook: Option<Arc<dyn RegistrationHook>>,
     events: broadcast::Sender<WatcherEvent>,
     tracked: BTreeMap<PathBuf, Tracked>,
@@ -370,12 +381,20 @@ impl PluginWatcher {
         Self {
             config,
             registry,
+            dra_registry: None,
             hook: None,
             events,
             tracked: BTreeMap::new(),
             rescan_retry: None,
             stale_reconciled: false,
         }
+    }
+
+    /// Enables kubelet `DRAPlugin` registration into `dra_registry`.
+    #[must_use]
+    pub fn with_dra_registry(mut self, dra_registry: DraPluginRegistry) -> Self {
+        self.dra_registry = Some(dra_registry);
+        self
     }
 
     /// Runs `hook` for every successful handshake before acknowledging the
@@ -482,12 +501,29 @@ impl PluginWatcher {
             let live = self
                 .tracked
                 .get(&socket)
-                .is_some_and(|t| t.driver.as_deref() == Some(name.as_str()));
+                .is_some_and(|t| !t.is_dra && t.driver.as_deref() == Some(name.as_str()));
             if !live && self.registry.deregister(&name, Some(&socket)) {
                 self.emit(WatcherEvent::Deregistered {
                     driver: name,
                     socket,
                 });
+            }
+        }
+        if let Some(dra) = &self.dra_registry {
+            for (name, socket) in dra.entries() {
+                if socket.parent() != Some(self.config.dir.as_path()) {
+                    continue;
+                }
+                let live = self
+                    .tracked
+                    .get(&socket)
+                    .is_some_and(|t| t.is_dra && t.driver.as_deref() == Some(name.as_str()));
+                if !live && dra.deregister(&name, Some(&socket)) {
+                    self.emit(WatcherEvent::Deregistered {
+                        driver: name,
+                        socket,
+                    });
+                }
             }
         }
     }
@@ -597,7 +633,10 @@ impl PluginWatcher {
         match (self.tracked.get(&path).map(|t| t.ino), ino) {
             (Some(old), Some(new)) if old == new && !replaced => {}
             (Some(_), Some(new)) => {
-                let prior = self.tracked.remove(&path).and_then(|t| t.driver);
+                let prior = self
+                    .tracked
+                    .remove(&path)
+                    .and_then(|t| t.driver.map(|d| (d, t.is_dra)));
                 self.add(path, new, prior).await;
             }
             (None, Some(new)) => {
@@ -614,22 +653,35 @@ impl PluginWatcher {
             return;
         };
         if let Some(driver) = t.driver {
-            self.deregister_from(driver, path);
+            self.deregister_from(driver, t.is_dra, path);
         }
     }
 
     /// The registered driver announced through the socket at `path`, if any.
-    fn registered_through(&self, path: &Path) -> Option<String> {
-        self.registry.names().into_iter().find(|name| {
+    fn registered_through(&self, path: &Path) -> Option<(String, bool)> {
+        if let Some(name) = self.registry.names().into_iter().find(|name| {
             self.registry
                 .get(name)
                 .is_some_and(|d| d.registration_socket == path)
-        })
+        }) {
+            return Some((name, false));
+        }
+        self.dra_registry
+            .as_ref()
+            .and_then(|dra| dra.driver_for_socket(path))
+            .map(|name| (name, true))
     }
 
     /// Deregisters `driver` if it is still registered through `path`.
-    fn deregister_from(&self, driver: String, path: &Path) {
-        if self.registry.deregister(&driver, Some(path)) {
+    fn deregister_from(&self, driver: String, is_dra: bool, path: &Path) {
+        let removed = if is_dra {
+            self.dra_registry
+                .as_ref()
+                .is_some_and(|dra| dra.deregister(&driver, Some(path)))
+        } else {
+            self.registry.deregister(&driver, Some(path))
+        };
+        if removed {
             self.emit(WatcherEvent::Deregistered {
                 driver,
                 socket: path.to_owned(),
@@ -646,10 +698,17 @@ impl PluginWatcher {
     /// (upstream `RegisterPlugin` calls `unregisterDriver(name)` on a
     /// `NodeGetInfo` error); a refused validation (R9-3) leaves the
     /// registry as it is.
-    async fn add(&mut self, path: PathBuf, ino: u64, prior: Option<String>) {
+    async fn add(&mut self, path: PathBuf, ino: u64, prior: Option<(String, bool)>) {
         let reg = RegistrationClient::new(path.clone(), self.config.rpc_timeout);
-        let (driver, retryable) = match self.handshake(&reg, &path).await {
-            Ok(driver) => Box::pin(self.publish(&reg, &path, driver)).await,
+        let (driver, is_dra, retryable) = match self.handshake(&reg, &path).await {
+            Ok(Handshaken::Csi(driver)) => {
+                let (name, retryable) = Box::pin(self.publish(&reg, &path, driver)).await;
+                (name, false, retryable)
+            }
+            Ok(Handshaken::Dra(plugin)) => {
+                let (name, retryable) = self.publish_dra(&reg, &path, plugin).await;
+                (name, true, retryable)
+            }
             Err(refusal) => {
                 let (status, retryable) = match refusal {
                     Refusal::Unidentified(status) => {
@@ -670,22 +729,55 @@ impl PluginWatcher {
                     socket: path.clone(),
                     error,
                 });
-                (None, retryable)
+                (None, false, retryable)
             }
         };
-        if let Some(prior) = prior.filter(|p| driver.as_ref() != Some(p)) {
-            self.deregister_from(prior, &path);
+        if let Some((prior_name, prior_dra)) =
+            prior.filter(|(p, d)| driver.as_ref() != Some(p) || *d != is_dra)
+        {
+            self.deregister_from(prior_name, prior_dra, &path);
         }
         self.tracked.insert(
             path,
             Tracked {
                 ino,
                 driver,
+                is_dra,
                 retryable,
                 failures: 1,
                 next_retry: Instant::now() + retry_delay(&self.config, 1),
             },
         );
+    }
+
+    async fn publish_dra(
+        &self,
+        reg: &RegistrationClient,
+        path: &Path,
+        plugin: RegisteredDraPlugin,
+    ) -> (Option<String>, bool) {
+        let Some(dra) = &self.dra_registry else {
+            return (None, false);
+        };
+        let name = plugin.name.clone();
+        dra.register(plugin);
+        match reg.notify_registration_status(true, "").await {
+            Ok(()) => {
+                self.emit(WatcherEvent::Registered {
+                    driver: name.clone(),
+                    socket: path.to_owned(),
+                });
+                (Some(name), false)
+            }
+            Err(e) => {
+                let _deregistered = dra.deregister(&name, Some(path));
+                self.emit(WatcherEvent::Rejected {
+                    socket: path.to_owned(),
+                    error: format!("NotifyRegistrationStatus: {e}"),
+                });
+                (None, true)
+            }
+        }
     }
 
     /// Runs the hook on the handshaken candidate, commits it into the
@@ -783,12 +875,17 @@ impl PluginWatcher {
         &self,
         reg: &RegistrationClient,
         socket: &Path,
-    ) -> Result<RegisteredCsiDriver, Refusal> {
+    ) -> Result<Handshaken, Refusal> {
         let info = self.identify(reg).await.map_err(Refusal::Unidentified)?;
+        if info.r#type == DRA_PLUGIN_TYPE {
+            let plugin = self.connect_dra(info, socket).map_err(Refusal::Invalid)?;
+            return Ok(Handshaken::Dra(plugin));
+        }
         self.validate(&info, socket).map_err(Refusal::Invalid)?;
         let name = info.name.clone();
         self.connect(info, socket)
             .await
+            .map(Handshaken::Csi)
             .map_err(|s| Refusal::Failed(s, name))
     }
 
@@ -833,6 +930,21 @@ impl PluginWatcher {
         reg: &RegistrationClient,
     ) -> Result<crate::registration::PluginInfo, Status> {
         let info = self.get_info_with_retry(reg).await?;
+        if info.r#type == DRA_PLUGIN_TYPE && self.dra_registry.is_some() {
+            if info.name.is_empty() {
+                return Err(Status::new(Code::InvalidArgument, "plugin name is empty"));
+            }
+            if highest_supported_dra_version(&info.supported_versions).is_none() {
+                return Err(Status::new(
+                    Code::InvalidArgument,
+                    format!(
+                        "none of the DRA versions {:?} are supported by the kubelet (want v1.DRAPlugin or v1beta1.DRAPlugin)",
+                        info.supported_versions
+                    ),
+                ));
+            }
+            return Ok(info);
+        }
         if info.r#type != CSI_PLUGIN_TYPE {
             return Err(Status::new(
                 Code::InvalidArgument,
@@ -852,6 +964,34 @@ impl PluginWatcher {
             ));
         }
         Ok(info)
+    }
+
+    fn connect_dra(
+        &self,
+        info: crate::registration::PluginInfo,
+        socket: &Path,
+    ) -> Result<RegisteredDraPlugin, Status> {
+        let api_version = highest_supported_dra_version(&info.supported_versions)
+            .ok_or_else(|| Status::new(Code::InvalidArgument, "unsupported DRA version"))?;
+        let endpoint = if info.endpoint.is_empty() {
+            socket.to_owned()
+        } else {
+            let (ep, _) = translate_registration_endpoint(
+                &self.config.dir,
+                info.endpoint.trim_start_matches("unix://"),
+            )?;
+            verify_endpoint_on_disk_confinement(&self.config.dir, &ep)?;
+            ep
+        };
+        let client = DraPluginClient::new(endpoint.clone(), api_version, DEFAULT_DRA_RPC_TIMEOUT);
+        Ok(RegisteredDraPlugin {
+            name: info.name,
+            endpoint,
+            registration_socket: socket.to_owned(),
+            api_version,
+            supported_versions: info.supported_versions,
+            client,
+        })
     }
 
     async fn connect(

@@ -21,6 +21,7 @@ rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-meta.workspace = true
 rk-api-node.workspace = true
+rk-api-resource.workspace = true
 rk-api-storage.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true

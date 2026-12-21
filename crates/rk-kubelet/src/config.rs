@@ -191,6 +191,11 @@ pub struct KubeletConfig {
     /// device nodes ([`crate::devices::PluginSwitch`]). `None` = no device
     /// plugin support.
     pub device_plugins: Option<crate::devices::DevicePluginsHandle>,
+    /// DRA kubelet plugins discovered via `plugins_registry` (KEP-4381).
+    /// `None` disables DRA claim preparation on this kubelet.
+    pub dra_plugins: Option<rk_csi_node::DraPluginRegistry>,
+    /// Override CDI spec search directories (`None` uses `/etc/cdi`, `/var/run/cdi`).
+    pub cdi_spec_dirs: Option<Vec<PathBuf>>,
     /// Node-pressure eviction thresholds and timing.
     pub eviction: crate::eviction::EvictionConfig,
     /// `--allowed-unsafe-sysctls`: patterns (exact names, or prefixes ending
@@ -260,6 +265,8 @@ impl KubeletConfig {
             kubernetes_service_port: None,
             checkpoints: None,
             device_plugins: None,
+            dra_plugins: None,
+            cdi_spec_dirs: None,
             eviction: crate::eviction::EvictionConfig::default(),
             node_shutdown: crate::node_shutdown::NodeShutdownConfig::default(),
             allowed_unsafe_sysctls: Vec::new(),

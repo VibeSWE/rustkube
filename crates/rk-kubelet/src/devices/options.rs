@@ -158,18 +158,27 @@ fn merge_allocate_response(
     out: &mut DeviceRunOptions,
 ) -> std::result::Result<(), String> {
     let bad = |what: &str, why: &str| format!("device plugin for {res}: {what}: {why}");
-    if resp.devices.is_empty() && !resp.cdi_devices.is_empty() {
-        return Err(bad(
-            "CDI-only response",
-            "CDI devices are not supported, the plugin must return DeviceSpecs",
-        ));
-    }
-    if warn_cdi {
-        let names: Vec<&str> = resp.cdi_devices.iter().map(|d| d.name.as_str()).collect();
-        out.warnings.push(format!(
-            "device plugin for {res}: CDI devices ({}) ignored, using its DeviceSpecs",
-            names.join(", ")
-        ));
+    if !resp.cdi_devices.is_empty() {
+        let names: Vec<String> = resp.cdi_devices.iter().map(|d| d.name.clone()).collect();
+        match crate::cdi::resolve_default(&names) {
+            Ok(cdi_opts) => {
+                let merged = crate::dra::merge_run_options(core::mem::take(out), cdi_opts)?;
+                *out = merged;
+            }
+            Err(_) if resp.devices.is_empty() => {
+                return Err(bad(
+                    "CDI-only response",
+                    "CDI devices are not supported, the plugin must return DeviceSpecs",
+                ));
+            }
+            Err(_) if warn_cdi => {
+                out.warnings.push(format!(
+                    "device plugin for {res}: CDI devices ({}) ignored, using its DeviceSpecs",
+                    names.join(", ")
+                ));
+            }
+            Err(_) => {}
+        }
     }
     let mut nodes: Vec<u64> = Vec::new();
     for d in resp.devices {

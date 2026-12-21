@@ -571,6 +571,8 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) alloc: crate::allocation::AllocationManager,
     /// Device-plugin allocations (`None` without device plugins).
     pub(crate) devices: Option<crate::devices::DeviceManager>,
+    /// DRA kubelet claim manager (`None` without DRA plugins).
+    pub(crate) dra: Option<crate::dra::DraManager>,
     /// The device-plugin service, run while the runtime can create device
     /// nodes (`None` without device plugins).
     pub(crate) device_switch: Option<std::sync::Arc<crate::devices::PluginSwitch>>,

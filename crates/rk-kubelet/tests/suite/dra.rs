@@ -1,0 +1,322 @@
+//! End-to-end kubelet DRA integration tests: `NodePrepareResources` -> CDI
+//! spec resolution -> container env/device/mount injection -> pod deletion
+//! `NodeUnprepareResources` -> delayed `ResourceSlice` cleanup on deregister.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use rk_api_core::core_v1 as v1;
+use rk_api_meta::ObjectMeta;
+use rk_api_resource::{
+    AllocationResult, DeviceAllocationResult, DeviceRequestAllocationResult, ResourceClaim,
+    ResourceClaimSpec, ResourceClaimStatus, ResourcePool, ResourceSlice, ResourceSliceSpec,
+};
+use rk_csi_node::mock::{GrpcHandler, serve_uds};
+use rk_csi_node::proto::Message;
+use rk_csi_node::{
+    Code, DraApiVersion, DraDevice, DraPluginClient, DraPluginRegistry,
+    NodePrepareResourceResponse, NodePrepareResourcesRequest, NodePrepareResourcesResponse,
+    NodeUnprepareResourceResponse, NodeUnprepareResourcesRequest, NodeUnprepareResourcesResponse,
+    RegisteredDraPlugin, Status,
+};
+
+use crate::harness::{Harness, NODE, NS, config, container, wait_until};
+
+struct TestDraServer {
+    cdi_id: String,
+    prepared: Arc<Mutex<Vec<String>>>,
+    unprepared: Arc<Mutex<Vec<String>>>,
+}
+
+impl GrpcHandler for TestDraServer {
+    async fn call(&self, path: &str, body: Bytes) -> Result<Vec<u8>, Status> {
+        if path == rk_csi_node::dra::DRA_V1_PREPARE {
+            let req = NodePrepareResourcesRequest::decode(body.as_ref())
+                .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
+            let mut resp = NodePrepareResourcesResponse::default();
+            for c in req.claims {
+                self.prepared.lock().expect("lock").push(c.uid.clone());
+                resp.claims.insert(
+                    c.uid,
+                    NodePrepareResourceResponse {
+                        devices: vec![DraDevice {
+                            request_names: vec!["req-gpu".to_owned()],
+                            pool_name: NODE.to_owned(),
+                            device_name: "gpu0".to_owned(),
+                            cdi_device_ids: vec![self.cdi_id.clone()],
+                            share_id: String::new(),
+                        }],
+                        error: String::new(),
+                    },
+                );
+            }
+            return Ok(resp.encode_to_vec());
+        }
+        if path == rk_csi_node::dra::DRA_V1_UNPREPARE {
+            let req = NodeUnprepareResourcesRequest::decode(body.as_ref())
+                .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
+            let mut resp = NodeUnprepareResourcesResponse::default();
+            for c in req.claims {
+                self.unprepared.lock().expect("lock").push(c.uid.clone());
+                resp.claims.insert(
+                    c.uid,
+                    NodeUnprepareResourceResponse {
+                        error: String::new(),
+                    },
+                );
+            }
+            return Ok(resp.encode_to_vec());
+        }
+        Err(Status::new(Code::Unimplemented, path.to_owned()))
+    }
+}
+
+fn reg_plugin(
+    driver: &str,
+    reg_sock: std::path::PathBuf,
+    sock: std::path::PathBuf,
+) -> RegisteredDraPlugin {
+    RegisteredDraPlugin {
+        name: driver.to_owned(),
+        client: DraPluginClient::new(&sock, DraApiVersion::V1, Duration::from_secs(5)),
+        endpoint: sock,
+        registration_socket: reg_sock,
+        api_version: DraApiVersion::V1,
+        supported_versions: vec![rk_csi_node::dra::DRA_V1_SERVICE.to_owned()],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dra_claim_prepares_resolves_cdi_and_unprepares_on_pod_delete() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("dra.sock");
+    let cdi_dir = tmp.path().join("cdi");
+    std::fs::create_dir_all(&cdi_dir).expect("cdi dir");
+
+    std::fs::write(
+        cdi_dir.join("gpu.json"),
+        r#"{
+  "cdiVersion": "0.6.0",
+  "kind": "test.example.com/gpu",
+  "containerEdits": {
+    "env": ["DRA_DRIVER=test-example"]
+  },
+  "devices": [
+    {
+      "name": "gpu0",
+      "containerEdits": {
+        "env": ["GPU_ID=gpu0"],
+        "deviceNodes": [{"path": "/dev/gpu0", "hostPath": "/dev/null", "permissions": "rw"}],
+        "mounts": [{"hostPath": "/tmp", "containerPath": "/var/run/dra-meta", "options": ["ro", "bind"]}]
+      }
+    }
+  ]
+}"#,
+    )
+    .expect("write cdi spec");
+
+    let prepared = Arc::new(Mutex::new(Vec::new()));
+    let unprepared = Arc::new(Mutex::new(Vec::new()));
+    let _srv = serve_uds(
+        &sock,
+        Arc::new(TestDraServer {
+            cdi_id: "test.example.com/gpu=gpu0".to_owned(),
+            prepared: Arc::clone(&prepared),
+            unprepared: Arc::clone(&unprepared),
+        }),
+    )
+    .expect("serve dra");
+
+    let dra_reg = DraPluginRegistry::new();
+    dra_reg.register(reg_plugin(
+        "test.example.com",
+        tmp.path().join("reg.sock"),
+        sock.clone(),
+    ));
+
+    let mut cfg = config();
+    cfg.dra_plugins = Some(dra_reg.clone());
+    cfg.cdi_spec_dirs = Some(vec![cdi_dir]);
+    let h = Harness::start_with(cfg).await;
+
+    let claim = ResourceClaim {
+        metadata: ObjectMeta {
+            name: "my-gpu-claim".to_owned(),
+            namespace: NS.to_owned(),
+            uid: "claim-uid-42".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ResourceClaimSpec::default(),
+        status: ResourceClaimStatus {
+            allocation: Some(Box::new(AllocationResult {
+                devices: DeviceAllocationResult {
+                    results: vec![DeviceRequestAllocationResult {
+                        request: "req-gpu".to_owned(),
+                        driver: "test.example.com".to_owned(),
+                        pool: NODE.to_owned(),
+                        device: "gpu0".to_owned(),
+                        ..DeviceRequestAllocationResult::default()
+                    }],
+                    ..DeviceAllocationResult::default()
+                },
+                ..AllocationResult::default()
+            })),
+            ..ResourceClaimStatus::default()
+        },
+        ..ResourceClaim::default()
+    };
+    let created_claim = h.api.create(&claim).expect("create ResourceClaim");
+    let claim_uid = created_claim.metadata.uid.clone();
+
+    let mut c = container("app");
+    c.resources.claims = Some(vec![v1::ResourceClaim {
+        name: "gpu-claim".to_owned(),
+        request: "req-gpu".to_owned(),
+    }]);
+    let pod = v1::Pod {
+        metadata: ObjectMeta {
+            name: "dra-pod".to_owned(),
+            namespace: NS.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: v1::PodSpec {
+            node_name: NODE.to_owned(),
+            containers: Some(vec![c]),
+            resource_claims: vec![v1::PodResourceClaim {
+                name: "gpu-claim".to_owned(),
+                resource_claim_name: Some("my-gpu-claim".to_owned()),
+                resource_claim_template_name: None,
+            }],
+            ..v1::PodSpec::default()
+        },
+        ..v1::Pod::default()
+    };
+    let created_pod = h.create_pod(&pod);
+
+    wait_until("dra-pod running", Duration::from_secs(5), || {
+        h.pod("dra-pod")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+
+    assert_eq!(*prepared.lock().expect("lock"), vec![claim_uid.clone()]);
+    let ctrs = h.containers_named(&created_pod.metadata.uid, "app");
+    let ctr_id = &ctrs.first().expect("app container").id;
+    let cfg_app = h.rt.container_config(ctr_id).expect("app container config");
+    assert!(
+        cfg_app
+            .env
+            .iter()
+            .any(|(k, v)| k == "DRA_DRIVER" && v == "test-example"),
+        "expected CDI global env, got {:?}",
+        cfg_app.env
+    );
+    assert!(
+        cfg_app
+            .env
+            .iter()
+            .any(|(k, v)| k == "GPU_ID" && v == "gpu0"),
+        "expected CDI device env, got {:?}",
+        cfg_app.env
+    );
+    assert!(
+        cfg_app
+            .devices
+            .iter()
+            .any(|d| d.container_path == "/dev/gpu0" && d.host_path == "/dev/null"),
+        "expected CDI device node, got {:?}",
+        cfg_app.devices
+    );
+    assert!(
+        cfg_app
+            .mounts
+            .iter()
+            .any(|m| m.container_path == "/var/run/dra-meta" && m.read_only),
+        "expected CDI ro mount, got {:?}",
+        cfg_app.mounts
+    );
+
+    // Deleting the pod must invoke NodeUnprepareResources on the DRA driver.
+    h.api
+        .delete::<v1::Pod>(NS, "dra-pod", Some(0))
+        .expect("delete pod");
+    wait_until("dra claim unprepared", Duration::from_secs(5), || {
+        unprepared.lock().expect("lock").contains(&claim_uid)
+    })
+    .await;
+
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dra_deregistration_cleans_up_node_resource_slices() {
+    let api = Arc::new(rk_kubelet::fake::FakeApiServer::new(Arc::new(
+        rk_kubelet::TokioClock::new(crate::harness::base_wall()),
+    )));
+    let slice_ours = ResourceSlice {
+        metadata: ObjectMeta {
+            name: "slice-node-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ResourceSliceSpec {
+            driver: "clean.example.com".to_owned(),
+            node_name: Some(NODE.to_owned()),
+            pool: ResourcePool {
+                name: NODE.to_owned(),
+                generation: 1,
+                resource_slice_count: 1,
+            },
+            ..ResourceSliceSpec::default()
+        },
+        ..ResourceSlice::default()
+    };
+    let slice_other_node = ResourceSlice {
+        metadata: ObjectMeta {
+            name: "slice-node-2".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ResourceSliceSpec {
+            driver: "clean.example.com".to_owned(),
+            node_name: Some("node-2".to_owned()),
+            pool: ResourcePool {
+                name: "node-2".to_owned(),
+                generation: 1,
+                resource_slice_count: 1,
+            },
+            ..ResourceSliceSpec::default()
+        },
+        ..ResourceSlice::default()
+    };
+    api.create(&slice_ours).expect("create ours");
+    api.create(&slice_other_node).expect("create other");
+
+    let reg = DraPluginRegistry::new();
+    let reg_sock = std::path::PathBuf::from("/tmp/clean-reg.sock");
+    reg.register(reg_plugin(
+        "clean.example.com",
+        reg_sock.clone(),
+        std::path::PathBuf::from("/tmp/clean.sock"),
+    ));
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mgr = rk_kubelet::dra::DraManager::new(reg.clone());
+    let cleaner = mgr.spawn_resource_slice_cleaner(
+        Arc::clone(&api),
+        rk_client_api::RequestContext::new(rk_client_api::Identity::node(NODE).expect("identity")),
+        NODE.to_owned(),
+        Duration::from_millis(50),
+        stop_rx,
+    );
+
+    reg.deregister("clean.example.com", Some(&reg_sock));
+    wait_until("node slice deleted", Duration::from_secs(3), || {
+        api.get::<ResourceSlice>("", "slice-node-1").is_none()
+    })
+    .await;
+    assert!(
+        api.get::<ResourceSlice>("", "slice-node-2").is_some(),
+        "must not delete another node's ResourceSlice"
+    );
+    cleaner.abort();
+}

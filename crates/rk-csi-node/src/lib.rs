@@ -38,6 +38,7 @@
 
 pub mod client;
 pub mod csi;
+pub mod dra;
 pub mod grpc;
 pub mod mock;
 pub mod proto;
@@ -48,6 +49,12 @@ pub mod status;
 pub mod watcher;
 
 pub use client::{CsiNodeClient, DEFAULT_RPC_TIMEOUT, RegistrationClient};
+pub use dra::{
+    DEFAULT_DRA_RPC_TIMEOUT, DraApiVersion, DraClaim, DraDevice, DraPluginClient,
+    DraPluginRegistry, DraRegistryEvent, NodePrepareResourceResponse, NodePrepareResourcesRequest,
+    NodePrepareResourcesResponse, NodeUnprepareResourceResponse, NodeUnprepareResourcesRequest,
+    NodeUnprepareResourcesResponse, RegisteredDraPlugin,
+};
 pub use registry::{
     CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver, RegistryEvent, RegistrySnapshot,
 };

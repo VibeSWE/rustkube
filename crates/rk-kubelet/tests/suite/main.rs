@@ -23,6 +23,7 @@ mod cni_dead_netns;
 mod containers;
 mod device_cgroup;
 mod devices;
+mod dra;
 mod f340_r10;
 mod f340_r11;
 mod f340_r12;

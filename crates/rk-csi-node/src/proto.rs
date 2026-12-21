@@ -37,6 +37,10 @@ pub enum WireType {
 pub struct DecodeError(&'static str);
 
 impl DecodeError {
+    pub(crate) const fn new(reason: &'static str) -> Self {
+        Self(reason)
+    }
+
     /// Static description of the defect.
     #[must_use]
     pub fn reason(self) -> &'static str {

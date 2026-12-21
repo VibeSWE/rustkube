@@ -632,6 +632,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             registry: PodRegistry::default(),
             alloc,
             devices,
+            dra: crate::dra::DraManager::from_config(&config),
             device_switch,
             former_devices,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
@@ -994,11 +995,12 @@ impl<E: KubeletEnv> Kubelet<E> {
             self.spawn(probe_pump(Arc::clone(sh), rx));
         }
         self.start_service_informer();
-        // F-330 r3: pod statuses are set locally by the pod workers and
-        // delivered to the API by this publisher (upstream status manager),
-        // started before any worker can exist.
+        // F-330 r3: start the status publisher before any pod worker can exist.
         let publisher = Arc::clone(sh);
         self.spawn(async move { publisher.status.run_publisher().await });
+        if let Some(dra) = &sh.dra {
+            lock(&self.tasks).push(dra.spawn_for_kubelet(sh));
+        }
         let static_mirror_rx = sh.config.static_pod_path.as_ref().map(|_| {
             let (tx, rx) = mpsc::channel(256);
             *lock(&sh.mirror_events) = Some(tx);

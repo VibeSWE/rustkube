@@ -14,6 +14,7 @@ use rk_api_meta::schema::Message;
 use rk_api_meta::wellknown::{MicroTime, Time};
 use rk_api_meta::{ObjectMeta, TypeMeta};
 use rk_api_node::RuntimeClass;
+use rk_api_resource::{ResourceClaim, ResourceSlice};
 use rk_api_storage::{CSIDriver, VolumeAttachment};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
@@ -97,6 +98,22 @@ kube_kind!(
     true
 );
 kube_kind!(
+    ResourceClaim,
+    "resource.k8s.io",
+    "v1",
+    "resourceclaims",
+    "ResourceClaim",
+    true
+);
+kube_kind!(
+    ResourceSlice,
+    "resource.k8s.io",
+    "v1",
+    "resourceslices",
+    "ResourceSlice",
+    false
+);
+kube_kind!(
     v1::PersistentVolumeClaim,
     "",
     "v1",
@@ -164,6 +181,10 @@ pub type ConfigMapObj = Typed<v1::ConfigMap>;
 pub type SecretObj = Typed<v1::Secret>;
 /// `Typed<v1::Service>` (service-link environment variables).
 pub type ServiceObj = Typed<v1::Service>;
+/// `Typed<ResourceClaim>` (`resource.k8s.io/v1`).
+pub type ResourceClaimObj = Typed<ResourceClaim>;
+/// `Typed<ResourceSlice>` (`resource.k8s.io/v1`).
+pub type ResourceSliceObj = Typed<ResourceSlice>;
 
 /// Builds a kubelet `Service` informer with `managedFields` and unused fields
 /// stripped on ingest (preserving only `metadata.name`, `metadata.namespace`,
