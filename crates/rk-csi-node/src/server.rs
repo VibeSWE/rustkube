@@ -10,6 +10,10 @@
 //! with the headers at once, one DATA frame per message as the handler
 //! produces it and the final status in the trailers.
 //!
+//! Every connection reads through `h2_authority::AuthorityFix`: grpc-go clients that dial
+//! the socket path (stock device plugins on `kubelet.sock`) send a
+//! percent-encoded `:authority` that `h2` would reset with `PROTOCOL_ERROR`.
+//!
 //! ## Resource bounds ([`ServeOptions`])
 //!
 //! * request bodies are collected through [`http_body_util::Limited`]: a
@@ -65,6 +69,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::grpc::{MAX_RESPONSE_BYTES, decode_unary_frame, encode_frame};
+use crate::h2_authority::AuthorityFix;
 use crate::proto::Message;
 use crate::status::{Code, Status, encode_grpc_message};
 
@@ -728,11 +733,13 @@ async fn accept_loop<H: GrpcHandler>(
                     Ok::<_, Infallible>(handle(handler, calls, opts.max_request_bytes, req).await)
                 }
             });
+            // Never raise `header_table_size` above the RFC 7541 default:
+            // `AuthorityFix` decodes client header blocks with that limit.
             let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .initial_stream_window_size(1024 * 1024)
                 .initial_connection_window_size(2 * 1024 * 1024)
                 .max_concurrent_streams(opts.max_concurrent_streams)
-                .serve_connection(TokioIo::new(stream), svc);
+                .serve_connection(TokioIo::new(AuthorityFix::new(stream)), svc);
             tokio::pin!(conn);
             tokio::select! {
                 _served = conn.as_mut() => {}
