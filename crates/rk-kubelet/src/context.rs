@@ -669,6 +669,27 @@ impl<E: KubeletEnv> Shared<E> {
             .as_ref()
             .is_none_or(|d| d.remove_pod(uid).is_ok())
     }
+
+    /// Pod UIDs holding checkpointed device-plugin allocations or DRA claim
+    /// references (H3): orphan candidates once no API object owns them.
+    pub(crate) fn device_checkpoint_uids(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .devices
+            .iter()
+            .flat_map(crate::devices::DeviceManager::uids)
+            .collect();
+        out.extend(self.dra.iter().flat_map(crate::dra::DraManager::pod_uids));
+        out
+    }
+
+    /// Releases `uid`'s DRA claims (`NodeUnprepareResources` for claims no
+    /// other pod uses). An error keeps the pod in cleanup for a retry (H2).
+    pub(crate) async fn release_dra(&self, uid: &str) -> crate::error::Result<()> {
+        match &self.dra {
+            Some(dra) => dra.unprepare_pod(uid).await,
+            None => Ok(()),
+        }
+    }
 }
 
 impl<E: KubeletEnv> Shared<E> {

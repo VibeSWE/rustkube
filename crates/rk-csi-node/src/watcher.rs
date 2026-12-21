@@ -60,7 +60,7 @@ use tokio::task::JoinHandle;
 use crate::client::{CsiNodeClient, RegistrationClient};
 use crate::dra::{
     DEFAULT_DRA_RPC_TIMEOUT, DraPluginClient, DraPluginRegistry, RegisteredDraPlugin,
-    highest_supported_dra_version,
+    negotiate_dra_version,
 };
 use crate::registration::{CSI_PLUGIN_TYPE, DRA_PLUGIN_TYPE, highest_supported_csi_version};
 use crate::registry::{CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
@@ -934,7 +934,7 @@ impl PluginWatcher {
             if info.name.is_empty() {
                 return Err(Status::new(Code::InvalidArgument, "plugin name is empty"));
             }
-            if highest_supported_dra_version(&info.supported_versions).is_none() {
+            if negotiate_dra_version(&info.supported_versions).is_none() {
                 return Err(Status::new(
                     Code::InvalidArgument,
                     format!(
@@ -971,7 +971,7 @@ impl PluginWatcher {
         info: crate::registration::PluginInfo,
         socket: &Path,
     ) -> Result<RegisteredDraPlugin, Status> {
-        let api_version = highest_supported_dra_version(&info.supported_versions)
+        let api_version = negotiate_dra_version(&info.supported_versions)
             .ok_or_else(|| Status::new(Code::InvalidArgument, "unsupported DRA version"))?;
         let endpoint = if info.endpoint.is_empty() {
             socket.to_owned()

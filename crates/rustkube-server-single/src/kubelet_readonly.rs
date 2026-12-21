@@ -571,10 +571,14 @@ mod tests {
 
         // Allowed routes: /metrics, /metrics/cadvisor, /metrics/resource, /healthz, /stats/summary.
         let km = rk_metrics::global().kubelet();
-        km.pod_resources_endpoint_requests_total.inc();
-        km.pod_resources_endpoint_requests_list.inc();
-        km.pod_resources_endpoint_requests_get_allocatable.inc();
-        km.pod_resources_endpoint_requests_get.inc();
+        km.pod_resources_endpoint_requests_total
+            .inc(rk_metrics::PodResourcesApiVersion::V1);
+        km.pod_resources_endpoint_requests_list
+            .inc(rk_metrics::PodResourcesApiVersion::V1);
+        km.pod_resources_endpoint_requests_get_allocatable
+            .inc(rk_metrics::PodResourcesApiVersion::V1);
+        km.pod_resources_endpoint_requests_get
+            .inc(rk_metrics::PodResourcesApiVersion::V1);
         let (code, ct, body) = send_request(addr, Method::GET, "/metrics").await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(ct, PROMETHEUS_CONTENT_TYPE);

@@ -273,6 +273,8 @@ mod deferred_bootstrap;
 // DeviceTaintRules (KEP-5055) over HTTPS; uses the helpers below.
 mod dra_device_taints;
 mod dra_pdb;
+// Astra 6.3 L5: node ResourceSlice deletecollection through the real API server.
+mod dra_slice_cleanup;
 mod exit_criteria;
 // F-333: CRD `format` validation and `unrecognized format` warnings over HTTPS.
 mod f333_crd_formats;

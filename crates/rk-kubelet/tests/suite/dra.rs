@@ -249,97 +249,237 @@ async fn dra_claim_prepares_resolves_cdi_and_unprepares_on_pod_delete() {
     h.kubelet.shutdown().await;
 }
 
+fn slice(name: &str, driver: &str, node: &str) -> ResourceSlice {
+    ResourceSlice {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ResourceSliceSpec {
+            driver: driver.to_owned(),
+            node_name: Some(node.to_owned()),
+            pool: ResourcePool {
+                name: node.to_owned(),
+                generation: 1,
+                resource_slice_count: 1,
+            },
+            ..ResourceSliceSpec::default()
+        },
+        ..ResourceSlice::default()
+    }
+}
+
+fn fake_api() -> Arc<rk_kubelet::fake::FakeApiServer> {
+    Arc::new(rk_kubelet::fake::FakeApiServer::new(Arc::new(
+        rk_kubelet::TokioClock::new(crate::harness::base_wall()),
+    )))
+}
+
+fn node_ctx() -> rk_client_api::RequestContext {
+    rk_client_api::RequestContext::new(rk_client_api::Identity::node(NODE).expect("identity"))
+}
+
+fn has_slice(api: &rk_kubelet::fake::FakeApiServer, name: &str) -> bool {
+    api.get::<ResourceSlice>("", name).is_some()
+}
+
+fn register_fake(reg: &DraPluginRegistry, driver: &str) -> std::path::PathBuf {
+    let sock = std::path::PathBuf::from(format!("/tmp/{driver}-reg.sock"));
+    reg.register(reg_plugin(
+        driver,
+        sock.clone(),
+        std::path::PathBuf::from(format!("/tmp/{driver}.sock")),
+    ));
+    sock
+}
+
+/// Waits for the cleaner's startup reconciliation (its first `DeleteCollection`).
+async fn wait_startup_wipe(api: &rk_kubelet::fake::FakeApiServer) {
+    wait_until("startup ResourceSlice wipe", Duration::from_secs(3), || {
+        api.count(rk_kubelet::fake::FakeVerb::Delete, "resourceslices") >= 1
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dra_deregistration_cleans_up_node_resource_slices() {
-    let api = Arc::new(rk_kubelet::fake::FakeApiServer::new(Arc::new(
-        rk_kubelet::TokioClock::new(crate::harness::base_wall()),
-    )));
-    let slice_ours = ResourceSlice {
-        metadata: ObjectMeta {
-            name: "slice-node-1".to_owned(),
-            ..ObjectMeta::default()
-        },
-        spec: ResourceSliceSpec {
-            driver: "clean.example.com".to_owned(),
-            node_name: Some(NODE.to_owned()),
-            pool: ResourcePool {
-                name: NODE.to_owned(),
-                generation: 1,
-                resource_slice_count: 1,
-            },
-            ..ResourceSliceSpec::default()
-        },
-        ..ResourceSlice::default()
-    };
-    let slice_other_node = ResourceSlice {
-        metadata: ObjectMeta {
-            name: "slice-node-2".to_owned(),
-            ..ObjectMeta::default()
-        },
-        spec: ResourceSliceSpec {
-            driver: "clean.example.com".to_owned(),
-            node_name: Some("node-2".to_owned()),
-            pool: ResourcePool {
-                name: "node-2".to_owned(),
-                generation: 1,
-                resource_slice_count: 1,
-            },
-            ..ResourceSliceSpec::default()
-        },
-        ..ResourceSlice::default()
-    };
-    let slice_other_driver = ResourceSlice {
-        metadata: ObjectMeta {
-            name: "slice-other-driver".to_owned(),
-            ..ObjectMeta::default()
-        },
-        spec: ResourceSliceSpec {
-            driver: "other.example.com".to_owned(),
-            node_name: Some(NODE.to_owned()),
-            pool: ResourcePool {
-                name: NODE.to_owned(),
-                generation: 1,
-                resource_slice_count: 1,
-            },
-            ..ResourceSliceSpec::default()
-        },
-        ..ResourceSlice::default()
-    };
-    api.create(&slice_ours).expect("create ours");
-    api.create(&slice_other_node).expect("create other");
-    api.create(&slice_other_driver)
-        .expect("create other driver");
+    let api = fake_api();
+    for s in [
+        slice("slice-node-1", "clean.example.com", NODE),
+        slice("slice-node-2", "clean.example.com", "node-2"),
+        slice("slice-other-driver", "other.example.com", NODE),
+    ] {
+        api.create(&s).expect("create slice");
+    }
 
     let reg = DraPluginRegistry::new();
-    let reg_sock = std::path::PathBuf::from("/tmp/clean-reg.sock");
-    reg.register(reg_plugin(
-        "clean.example.com",
-        reg_sock.clone(),
-        std::path::PathBuf::from("/tmp/clean.sock"),
-    ));
+    let reg_sock = register_fake(&reg, "clean.example.com");
+    // A live driver on the same node keeps its slices throughout.
+    let _other = register_fake(&reg, "other.example.com");
 
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mgr = rk_kubelet::dra::DraManager::new(reg.clone());
     let cleaner = mgr.spawn_resource_slice_cleaner(
         Arc::clone(&api),
-        rk_client_api::RequestContext::new(rk_client_api::Identity::node(NODE).expect("identity")),
+        node_ctx(),
         NODE.to_owned(),
         Duration::from_millis(50),
         stop_rx,
     );
+    wait_startup_wipe(&api).await;
+    assert!(
+        has_slice(&api, "slice-node-1"),
+        "registered driver kept at startup"
+    );
 
     reg.deregister("clean.example.com", Some(&reg_sock));
     wait_until("node slice deleted", Duration::from_secs(3), || {
-        api.get::<ResourceSlice>("", "slice-node-1").is_none()
+        !has_slice(&api, "slice-node-1")
     })
     .await;
     assert!(
-        api.get::<ResourceSlice>("", "slice-node-2").is_some(),
+        has_slice(&api, "slice-node-2"),
         "must not delete another node's ResourceSlice"
     );
     assert!(
-        api.get::<ResourceSlice>("", "slice-other-driver").is_some(),
+        has_slice(&api, "slice-other-driver"),
         "must not delete another driver's ResourceSlice on the same node"
+    );
+    cleaner.abort();
+}
+
+/// M1: at startup the slices of drivers that are not registered (gone while
+/// the kubelet was offline) are deleted; registered drivers and other nodes
+/// keep theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dra_startup_reconciliation_wipes_slices_of_unregistered_drivers() {
+    let api = fake_api();
+    for s in [
+        slice("stale-a", "gone-a.example.com", NODE),
+        slice("stale-b", "gone-b.example.com", NODE),
+        slice("live", "live.example.com", NODE),
+        slice("foreign", "gone-a.example.com", "node-2"),
+    ] {
+        api.create(&s).expect("create slice");
+    }
+    let reg = DraPluginRegistry::new();
+    let _live = register_fake(&reg, "live.example.com");
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let cleaner = rk_kubelet::dra::DraManager::new(reg.clone()).spawn_resource_slice_cleaner(
+        Arc::clone(&api),
+        node_ctx(),
+        NODE.to_owned(),
+        Duration::from_secs(3600),
+        stop_rx,
+    );
+    wait_until("stale slices wiped", Duration::from_secs(3), || {
+        !has_slice(&api, "stale-a") && !has_slice(&api, "stale-b")
+    })
+    .await;
+    assert!(has_slice(&api, "live"), "registered driver's slice kept");
+    assert!(has_slice(&api, "foreign"), "other node's slice kept");
+    cleaner.abort();
+}
+
+/// M1: a failed `DeleteCollection` is retried with backoff, and a driver that
+/// re-registers within the wipe delay keeps its slices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dra_slice_wipe_retries_failures_and_reregistration_cancels_it() {
+    let api = fake_api();
+    for s in [
+        slice("flaky", "flaky.example.com", NODE),
+        slice("back", "back.example.com", NODE),
+    ] {
+        api.create(&s).expect("create slice");
+    }
+    let reg = DraPluginRegistry::new();
+    let flaky = register_fake(&reg, "flaky.example.com");
+    let back = register_fake(&reg, "back.example.com");
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let cleaner = rk_kubelet::dra::DraManager::new(reg.clone()).spawn_resource_slice_cleaner(
+        Arc::clone(&api),
+        node_ctx(),
+        NODE.to_owned(),
+        Duration::from_millis(200),
+        stop_rx,
+    );
+    wait_startup_wipe(&api).await;
+
+    // Re-registration inside the delay cancels the pending wipe.
+    reg.deregister("back.example.com", Some(&back));
+    let _back = register_fake(&reg, "back.example.com");
+
+    // The first wipe attempt for the flaky driver fails transiently.
+    api.inject_fault(
+        rk_kubelet::fake::FakeVerb::Delete,
+        "resourceslices",
+        rk_client_api::ClientError::from_status(rk_api_meta::Status::service_unavailable(
+            "apiserver restarting",
+        )),
+    );
+    reg.deregister("flaky.example.com", Some(&flaky));
+    wait_until(
+        "flaky slice deleted after retry",
+        Duration::from_secs(5),
+        || !has_slice(&api, "flaky"),
+    )
+    .await;
+    assert_eq!(
+        api.faults_taken(rk_kubelet::fake::FakeVerb::Delete, "resourceslices"),
+        1,
+        "the failed attempt was retried"
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        has_slice(&api, "back"),
+        "re-registered driver keeps its slice"
+    );
+    cleaner.abort();
+}
+
+/// M1: a deregistration lost to a lagged registry event stream is recovered
+/// by resynchronizing from the registry.
+#[tokio::test(flavor = "current_thread")]
+async fn dra_slice_cleaner_resyncs_after_lagged_events() {
+    let api = fake_api();
+    for s in [
+        slice("lost", "lost.example.com", NODE),
+        slice("noisy", "noisy.example.com", NODE),
+    ] {
+        api.create(&s).expect("create slice");
+    }
+    let reg = DraPluginRegistry::new();
+    let lost = register_fake(&reg, "lost.example.com");
+    let noisy = register_fake(&reg, "noisy.example.com");
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let cleaner = rk_kubelet::dra::DraManager::new(reg.clone()).spawn_resource_slice_cleaner(
+        Arc::clone(&api),
+        node_ctx(),
+        NODE.to_owned(),
+        Duration::from_millis(50),
+        stop_rx,
+    );
+    wait_startup_wipe(&api).await;
+    assert!(has_slice(&api, "lost") && has_slice(&api, "noisy"));
+
+    // Without yielding to the cleaner (single-threaded runtime): the
+    // deregistration of `lost` is followed by 80 events of another driver,
+    // overflowing the 64-slot broadcast channel so it is dropped.
+    reg.deregister("lost.example.com", Some(&lost));
+    for _ in 0..40 {
+        reg.deregister("noisy.example.com", Some(&noisy));
+        let _noisy = register_fake(&reg, "noisy.example.com");
+    }
+    wait_until(
+        "lost driver's slice wiped after resync",
+        Duration::from_secs(3),
+        || !has_slice(&api, "lost"),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        has_slice(&api, "noisy"),
+        "registered driver keeps its slice"
     );
     cleaner.abort();
 }

@@ -632,7 +632,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             registry: PodRegistry::default(),
             alloc,
             devices,
-            dra: crate::dra::DraManager::from_config(&config),
+            dra: crate::dra::DraManager::from_config(&config, &checkpoints),
             device_switch,
             former_devices,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
@@ -1538,11 +1538,7 @@ fn queue_checkpoint_only<E: KubeletEnv>(
     let mut checkpoint_only: HashSet<String> = HashSet::new();
     let mut stale_ckpts: Vec<String> = sh.userns.uids();
     stale_ckpts.extend(sh.alloc.uids());
-    stale_ckpts.extend(
-        sh.devices
-            .iter()
-            .flat_map(crate::devices::DeviceManager::uids),
-    );
+    stale_ckpts.extend(sh.device_checkpoint_uids());
     stale_ckpts.extend(sh.prior_ckpt.uids());
     stale_ckpts.extend(lock(pending_releases).iter().cloned());
     for uid in stale_ckpts {
