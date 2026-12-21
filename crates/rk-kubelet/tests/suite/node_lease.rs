@@ -63,6 +63,22 @@ async fn node_status_advertises_runtime_handler_features() {
             .and_then(|f| f.supplemental_groups_policy),
         Some(true)
     );
+    // Astra 6.3 H5: capability reporting follows the runtime dynamically.
+    h.rt.set_supplemental_groups_policy(Some(false));
+    wait_until(
+        "supplementalGroupsPolicy=false",
+        Duration::from_secs(60),
+        || {
+            h.api.get::<v1::Node>("", NODE).is_some_and(|n| {
+                n.status
+                    .features
+                    .as_deref()
+                    .and_then(|f| f.supplemental_groups_policy)
+                    == Some(false)
+            })
+        },
+    )
+    .await;
     h.kubelet.shutdown().await;
 }
 

@@ -4449,9 +4449,6 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.sandbox_attempted = true;
-        if let Some(lim) = crate::pod_resources::guaranteed_pod_cgroup_limits(&pod) {
-            drop(rt.update_pod_resources(&self.uid, &lim).await);
-        }
         if pod.spec.host_network {
             self.st.pod_ips.clone_from(&self.sh.config.internal_ips);
         } else if !Box::pin(self.ensure_network(adopted)).await {
@@ -5474,10 +5471,11 @@ impl<E: KubeletEnv> Worker<E> {
         let accepted = self.allocate_resize(supported).await;
 
         let pod = Arc::clone(&self.pod);
-        // Compute pod-level actuation target strictly from the accepted
-        // allocation (including an explicitly absent `None` allocation), never
-        // falling back to unaccepted/deferred API requests.
-        let pod_desired = self.st.pod_alloc.clone();
+        // Compute effective parent cgroup target strictly from the accepted
+        // allocation (explicit `spec.resources` or implicit Guaranteed pod
+        // aggregation), never from unaccepted/deferred API requests.
+        let pod_desired =
+            crate::pod_resources::effective_pod_cgroup_alloc(&pod, self.st.pod_alloc.as_ref());
         let pod_actuated = self.sh.alloc.pod_level_actuated(&self.uid);
         let pod_dirty = self.sh.alloc.is_pod_actuation_dirty(&self.uid);
         let pod_needs_actuation = supported
@@ -5490,8 +5488,8 @@ impl<E: KubeletEnv> Worker<E> {
                 &pod,
                 groups,
                 supported,
-                pod_desired.as_ref(),
-                pod_actuated.as_ref(),
+                self.st.pod_alloc.as_ref(),
+                self.st.pod_alloc.as_ref().and(pod_actuated.as_ref()),
             )
             .await;
 
@@ -5857,13 +5855,15 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         }
         let pod = &self.pod;
-        if let Some(pd) = self.st.pod_alloc.as_ref() {
+        if let Some(pd) =
+            crate::pod_resources::effective_pod_cgroup_alloc(pod, self.st.pod_alloc.as_ref())
+        {
             if self.sh.alloc.is_pod_actuation_dirty(&self.uid)
                 || self
                     .sh
                     .alloc
                     .pod_level_actuated(&self.uid)
-                    .is_none_or(|a| !a.same(pd))
+                    .is_none_or(|a| !a.same(&pd))
             {
                 return false;
             }

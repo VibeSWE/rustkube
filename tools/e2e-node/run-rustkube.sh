@@ -83,17 +83,21 @@ if [ "$USE_SYSTEMD" = 1 ]; then
   python3 -c 'import secrets; a="abcdefghijklmnopqrstuvwxyz0123456789"; print("".join(secrets.choice(a) for _ in range(6)) + "." + "".join(secrets.choice(a) for _ in range(16)))' > "$TOKEN_FILE"
   chmod 0600 "$TOKEN_FILE"
 
-  "$RK" server --disable-agent --bootstrap-token-file "$TOKEN_FILE" > "$OUT/server.stdout" 2> "$OUT/server.log" &
-  SRV=$!
   cleanup() {
     systemctl stop kubelet-rustkube 2>/dev/null || true
     systemctl stop rustkube-agent-rt 2>/dev/null || true
     rm -f "$UNIT_FILE" "$RT_UNIT_FILE"
     systemctl daemon-reload 2>/dev/null || true
-    kill -TERM "$SRV" 2>/dev/null || true
-    wait "$SRV" 2>/dev/null || true
+    systemctl reset-failed kubelet-rustkube rustkube-agent-rt 2>/dev/null || true
+    if [ -n "$SRV" ]; then
+      kill -TERM "$SRV" 2>/dev/null || true
+      wait "$SRV" 2>/dev/null || true
+    fi
   }
   trap cleanup EXIT
+
+  "$RK" server --disable-agent --bootstrap-token-file "$TOKEN_FILE" > "$OUT/server.stdout" 2> "$OUT/server.log" &
+  SRV=$!
 else
   SERVER_ARGS=(server --kubelet-port 10250 --healthz-port 10248 --read-only-port 10255 --log-root /var/log/pods --pod-manifest-path "$MANIFEST_DIR")
   "$RK" "${SERVER_ARGS[@]}" > "$OUT/server.stdout" 2> "$OUT/server.log" &

@@ -2011,19 +2011,19 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
     health.set_runtime_ready(runtime_ok);
     let network_ok = sh.deps.network.ready().await;
     health.set_network_ready(network_ok);
+    let rt = &sh.deps.runtime;
     if sh.apparmor_host && runtime_ok {
         use crate::runtime::LocalhostAppArmorSupport as S;
-        // F-303: only a definitive answer moves the condition; a probe
-        // that errored keeps the last one.
-        health.set_localhost_apparmor(match sh.deps.runtime.localhost_apparmor_support().await {
+        // F-303: only a definitive answer moves the condition.
+        health.set_localhost_apparmor(match rt.localhost_apparmor_support().await {
             S::Applies => Some(true),
             S::Missing => Some(false),
             S::Unknown(_) => None,
         });
     }
     if runtime_ok {
-        // F-301: `None` (no answer this time) keeps the last status.
-        health.set_device_cgroup(sh.deps.runtime.device_cgroup_support().await);
+        health.set_device_cgroup(rt.device_cgroup_support().await);
+        health.set_supplemental_groups_policy(rt.supplemental_groups_policy_support().await);
         follow_device_support(sh).await;
     }
 }

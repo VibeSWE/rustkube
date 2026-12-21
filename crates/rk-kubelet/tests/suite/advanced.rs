@@ -4148,3 +4148,297 @@ async fn pod_level_resize_adds_resources_and_preserves_allocated_when_deferred()
     );
     h.kubelet.shutdown().await;
 }
+
+/// Astra 6.3 H4 regression: Guaranteed pod WITHOUT explicit `spec.resources`
+/// must reconcile its parent cgroup on grow (parent BEFORE container) and
+/// shrink (container BEFORE parent), never leaving the parent cgroup stale.
+#[tokio::test(start_paused = true)]
+async fn guaranteed_pod_without_spec_resources_reconciles_parent_cgroup_on_grow_and_shrink() {
+    let h = Harness::start().await;
+    let uid = h
+        .create_pod(&pod("guar-cg", vec![sized("c1", "100m", "100Mi")]))
+        .metadata
+        .uid;
+    ready(&h, "guar-cg").await;
+    assert_eq!(
+        h.rt.pod_resources(&uid)
+            .map(|r| (r.cpu_quota_us, r.memory_max)),
+        Some((10_000, u64::try_from(100 * MI).unwrap()))
+    );
+    assert!(
+        h.pod("guar-cg").unwrap().status.resources.is_none(),
+        "implicit Guaranteed pod must not fabricate Pod.status.resources"
+    );
+
+    // Grow 100m/100Mi -> 200m/200Mi: parent cgroup MUST grow BEFORE container update.
+    resize(&h, "guar-cg", "c1", "200m", "200Mi");
+    wait_until("guaranteed grow converged", Duration::from_secs(30), || {
+        h.pod("guar-cg").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("200m".into(), "200Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    assert_eq!(
+        h.rt.pod_resources(&uid)
+            .map(|r| (r.cpu_quota_us, r.memory_max)),
+        Some((20_000, u64::try_from(200 * MI).unwrap()))
+    );
+    let ops = h.rt.op_names();
+    let grow_pod = ops
+        .iter()
+        .position(|o| {
+            o.contains(&format!("update-pod {uid}"))
+                && o.contains("memory=209715200 cpu=20000/100000")
+        })
+        .expect("parent grow op");
+    let grow_ctr = ops
+        .iter()
+        .position(|o| o.contains("update c1#0 memory=209715200 cpu=20000/100000"))
+        .expect("container grow op");
+    assert!(
+        grow_pod < grow_ctr,
+        "Guaranteed parent cgroup must grow before container: {ops:?}"
+    );
+
+    // Shrink 200m/200Mi -> 100m/100Mi: container MUST shrink BEFORE parent cgroup.
+    resize(&h, "guar-cg", "c1", "100m", "100Mi");
+    wait_until(
+        "guaranteed shrink converged",
+        Duration::from_secs(30),
+        || {
+            h.pod("guar-cg").is_some_and(|p| {
+                limits_of(&p, "c1") == Some(("100m".into(), "100Mi".into()))
+                    && cond(&p, "PodResizeInProgress").is_none()
+            })
+        },
+    )
+    .await;
+    assert_eq!(
+        h.rt.pod_resources(&uid)
+            .map(|r| (r.cpu_quota_us, r.memory_max)),
+        Some((10_000, u64::try_from(100 * MI).unwrap()))
+    );
+    let ops = h.rt.op_names();
+    let shrink_ctr = ops
+        .iter()
+        .rposition(|o| o.contains("update c1#0 memory=104857600 cpu=10000/100000"))
+        .expect("container shrink op");
+    let shrink_pod = ops
+        .iter()
+        .rposition(|o| {
+            o.contains(&format!("update-pod {uid}"))
+                && o.contains("memory=104857600 cpu=10000/100000")
+        })
+        .expect("parent shrink op");
+    assert!(
+        shrink_ctr < shrink_pod,
+        "container must shrink before Guaranteed parent cgroup: {ops:?}"
+    );
+    assert_eq!(
+        status_of(&h.pod("guar-cg").unwrap(), "c1")
+            .unwrap()
+            .restart_count,
+        0
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Astra 6.3 H4 regression: a deferred container resize on a Guaranteed pod
+/// without `spec.resources` must NOT touch the parent cgroup until accepted.
+#[tokio::test(start_paused = true)]
+async fn guaranteed_pod_deferred_resize_keeps_parent_cgroup_unchanged_until_admitted() {
+    let mut cfg = config();
+    cfg.resources.cpu_millis = 1_000;
+    cfg.resources.memory_bytes = GI;
+    cfg.resources.reserved_cpu_millis = 0;
+    cfg.resources.reserved_memory_bytes = 0;
+    let h = Harness::start_with(cfg).await;
+
+    let uid = h
+        .create_pod(&pod("guar-def", vec![sized("c1", "400m", "256Mi")]))
+        .metadata
+        .uid;
+    let other_uid = h
+        .create_pod(&pod("occupier", vec![sized("o1", "400m", "256Mi")]))
+        .metadata
+        .uid;
+    ready(&h, "guar-def").await;
+    ready(&h, "occupier").await;
+    let initial = h.rt.pod_resources(&uid).expect("initial guaranteed parent");
+    let before_ops = h.ops_matching(&format!("update-pod {uid}")).len();
+
+    // Exceeds remaining node capacity (600m free, need +500m -> total 900m > 600m free): Deferred.
+    resize(&h, "guar-def", "c1", "900m", "256Mi");
+    wait_until("deferred", Duration::from_secs(30), || {
+        h.pod("guar-def")
+            .is_some_and(|p| cond(&p, "PodResizePending").is_some_and(|c| c.reason == "Deferred"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(h.rt.pod_resources(&uid), Some(initial));
+    assert_eq!(
+        h.ops_matching(&format!("update-pod {uid}")).len(),
+        before_ops,
+        "deferred resize must not update parent cgroup"
+    );
+
+    // Delete occupier -> deferred resize is admitted and parent cgroup grows to 900m.
+    h.api
+        .delete::<v1::Pod>("default", "occupier", Some(0))
+        .unwrap();
+    wait_until("occupier gone", Duration::from_secs(30), || {
+        h.rt.pod_resources(&other_uid).is_none() || h.pod("occupier").is_none()
+    })
+    .await;
+    wait_until("admitted after free", Duration::from_secs(60), || {
+        h.pod("guar-def").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("900m".into(), "256Mi".into()))
+                && cond(&p, "PodResizePending").is_none()
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    assert_eq!(
+        h.rt.pod_resources(&uid).map(|r| r.cpu_quota_us),
+        Some(90_000)
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Astra 6.3 H4 regression: initial parent-cgroup setup failure on a
+/// Guaranteed pod without `spec.resources` must NOT be silently dropped; it
+/// gates container start until retried, and resize parent failures report
+/// `PodResizeInProgress(Error)` and recover cleanly on retry.
+#[tokio::test(start_paused = true)]
+async fn guaranteed_pod_parent_cgroup_failures_gate_start_and_recover_on_resize() {
+    let h = Harness::start().await;
+    h.rt.fail_pod_resource_updates(u32::MAX);
+
+    let uid = h
+        .create_pod(&pod("guar-fail", vec![sized("c1", "100m", "100Mi")]))
+        .metadata
+        .uid;
+    wait_until(
+        "initial pod cgroup failure reported",
+        Duration::from_secs(10),
+        || h.has_event("FailedSync", "initial pod cgroup setup failed"),
+    )
+    .await;
+    assert!(
+        h.rt.containers().is_empty(),
+        "Guaranteed pod containers must not start while initial parent cgroup setup fails"
+    );
+    assert!(h.rt.pod_resources(&uid).is_none());
+
+    // Clear initial failure: parent cgroup applied BEFORE container start.
+    h.rt.fail_pod_resource_updates(0);
+    ready(&h, "guar-fail").await;
+    let pod_idx = h
+        .op_index(&format!("update-pod {uid}"))
+        .expect("initial update-pod");
+    let start_idx = h.op_index("start c1#0").expect("start c1#0");
+    assert!(pod_idx < start_idx);
+
+    // Inject failure during grow resize -> Error reported, container not updated yet.
+    h.rt.fail_pod_resource_updates(u32::MAX);
+    resize(&h, "guar-fail", "c1", "250m", "200Mi");
+    wait_until("resize error reported", Duration::from_secs(30), || {
+        h.pod("guar-fail")
+            .is_some_and(|p| cond(&p, "PodResizeInProgress").is_some_and(|c| c.reason == "Error"))
+    })
+    .await;
+    assert!(
+        h.ops_matching("update c1#0").is_empty(),
+        "container must not grow while parent cgroup grow is failing"
+    );
+
+    // Clear resize failure -> parent grows, container updates, resize completes.
+    h.rt.fail_pod_resource_updates(0);
+    wait_until("resize recovered", Duration::from_secs(60), || {
+        h.pod("guar-fail").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("250m".into(), "200Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    assert_eq!(
+        h.rt.pod_resources(&uid)
+            .map(|r| (r.cpu_quota_us, r.memory_max)),
+        Some((25_000, u64::try_from(200 * MI).unwrap()))
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Astra 6.3 H4 regression: checkpointed Guaranteed parent cgroup actuation
+/// survives kubelet restart (no spurious updates in steady state, and pending
+/// dirty/failed parent updates finish reconciling after restart).
+#[tokio::test(start_paused = true)]
+async fn guaranteed_pod_parent_cgroup_survives_and_recovers_across_kubelet_restart() {
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    let mut h = Harness::start_with(cfg).await;
+
+    let uid = h
+        .create_pod(&pod("guar-rst", vec![sized("c1", "100m", "100Mi")]))
+        .metadata
+        .uid;
+    ready(&h, "guar-rst").await;
+
+    // Grow and converge, then restart in steady state -> zero extra update-pod calls.
+    resize(&h, "guar-rst", "c1", "200m", "200Mi");
+    wait_until("grown before restart", Duration::from_secs(30), || {
+        h.pod("guar-rst").is_some_and(|p| {
+            limits_of(&p, "c1") == Some(("200m".into(), "200Mi".into()))
+                && cond(&p, "PodResizeInProgress").is_none()
+        })
+    })
+    .await;
+    let steady_ops = h.ops_matching(&format!("update-pod {uid}")).len();
+
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(
+        h.ops_matching(&format!("update-pod {uid}")).len(),
+        steady_ops,
+        "steady-state restart must reuse checkpointed Guaranteed parent actuation"
+    );
+
+    // Now fail the shrink parent update after container shrinks, restart kubelet,
+    // and verify the restarted kubelet finishes shrinking the parent cgroup.
+    h.rt.fail_pod_resource_updates(u32::MAX);
+    resize(&h, "guar-rst", "c1", "100m", "100Mi");
+    wait_until("shrink parent error", Duration::from_secs(30), || {
+        h.pod("guar-rst")
+            .is_some_and(|p| cond(&p, "PodResizeInProgress").is_some_and(|c| c.reason == "Error"))
+    })
+    .await;
+    assert_eq!(
+        h.rt.pod_resources(&uid)
+            .map(|r| (r.cpu_quota_us, r.memory_max)),
+        Some((20_000, u64::try_from(200 * MI).unwrap())),
+        "parent cgroup still at 200m/200Mi before restart"
+    );
+
+    h.rt.fail_pod_resource_updates(0);
+    h.restart_kubelet().await;
+    wait_until(
+        "parent shrink recovered after restart",
+        Duration::from_secs(60),
+        || {
+            h.rt.pod_resources(&uid).is_some_and(|r| {
+                r.cpu_quota_us == 10_000 && r.memory_max == u64::try_from(100 * MI).unwrap()
+            }) && h
+                .pod("guar-rst")
+                .is_some_and(|p| cond(&p, "PodResizeInProgress").is_none())
+        },
+    )
+    .await;
+    assert_eq!(
+        status_of(&h.pod("guar-rst").unwrap(), "c1")
+            .unwrap()
+            .restart_count,
+        0
+    );
+    h.kubelet.shutdown().await;
+}

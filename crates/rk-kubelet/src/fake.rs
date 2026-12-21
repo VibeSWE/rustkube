@@ -852,6 +852,9 @@ fn op_patch_node_status(
     if keys.contains("runtimeHandlers") {
         cur.status.runtime_handlers = p.status.runtime_handlers;
     }
+    if keys.contains("features") {
+        cur.status.features = p.status.features;
+    }
     store_obj(st, key, cur, LogKind::Modified)
 }
 
@@ -2157,6 +2160,8 @@ struct RtState {
     pid_target: bool,
     /// `device_mappings_support` (default `true`).
     device_mappings: bool,
+    /// `supplemental_groups_policy_support` (default `Some(true)`).
+    supplemental_groups_policy: Option<bool>,
     /// Remaining injected `update_container_resources` failures per name.
     fail_updates: HashMap<String, u32>,
     /// Leaked rootfs whose owner marker is unreadable (owner unknown):
@@ -2426,6 +2431,7 @@ impl FakeRuntime {
                     recursive_read_only: false,
                     pid_target: true,
                     device_mappings: true,
+                    supplemental_groups_policy: Some(true),
                     fail_updates: HashMap::new(),
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
@@ -3068,6 +3074,12 @@ impl FakeRuntime {
     /// attach (`Some(false)`) the device cgroup program; `None`: not reported.
     pub fn set_device_cgroup(&self, attached: Option<bool>) {
         lock(&self.inner.state).device_cgroup = attached;
+    }
+
+    /// KEP-3619: models whether the runtime advertises
+    /// `SupplementalGroupsPolicy` support (`None`: feature not reported).
+    pub fn set_supplemental_groups_policy(&self, supported: Option<bool>) {
+        lock(&self.inner.state).supplemental_groups_policy = supported;
     }
 
     /// The next `n` `start_container` calls of containers named `name`
@@ -4299,6 +4311,10 @@ impl PodRuntime for FakeRuntime {
 
     fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
         ready(lock(&self.inner.state).device_cgroup)
+    }
+
+    fn supplemental_groups_policy_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        ready(lock(&self.inner.state).supplemental_groups_policy)
     }
 
     fn localhost_apparmor_support(

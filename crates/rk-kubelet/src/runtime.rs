@@ -1680,6 +1680,17 @@ pub const DEVICE_CGROUP_MISSING_MESSAGE: &str = "the container runtime does not 
 pub const APPARMOR_RESTART_HINT: &str = "adopted runtime cannot apply Localhost AppArmor; restart \
      the runtime: stop the server with --stop-runtime-on-exit, then start it again";
 
+/// How the runtime calculates supplementary groups for a container's first
+/// process (KEP-3619 / `PodSecurityContext.supplementalGroupsPolicy`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SupplementalGroupsPolicy {
+    /// Merge groups defined in the container image with pod `supplementalGroups` / `fsGroup`.
+    #[default]
+    Merge,
+    /// Use only explicitly configured pod `supplementalGroups` / `fsGroup`.
+    Strict,
+}
+
 /// Process security settings (resolved from pod + container `securityContext`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SecurityConfig {
@@ -1689,6 +1700,8 @@ pub struct SecurityConfig {
     pub gid: u32,
     /// Supplementary groups.
     pub groups: Vec<u32>,
+    /// Effective `PodSecurityContext.supplementalGroupsPolicy` (KEP-3619).
+    pub supplemental_groups_policy: SupplementalGroupsPolicy,
     /// `readOnlyRootFilesystem`.
     pub readonly_rootfs: bool,
     /// `allowPrivilegeEscalation: false` ⇒ `no_new_privs`.
@@ -2334,6 +2347,17 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// `None`: not reported (a runtime without such a program, or no answer
     /// this time) and the condition keeps its last status. Default `None`.
     fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        core::future::ready(None)
+    }
+    /// Whether this runtime supports `PodSecurityContext.supplementalGroupsPolicy`
+    /// (KEP-3619, upstream CRI `StatusResponse.features.supplemental_groups_policy`).
+    ///
+    /// - `Some(true)` / `Some(false)` -> advertised in `Node.status.features.supplementalGroupsPolicy`.
+    /// - `None` -> runtime features not reported (omit `Node.status.features`).
+    ///
+    /// Default: `None` (fail-closed; native `rustkube-rt` reports `Some(true)`,
+    /// external CRI runtimes report what CRI `Status` advertises).
+    fn supplemental_groups_policy_support(&self) -> impl Future<Output = Option<bool>> + Send {
         core::future::ready(None)
     }
     /// `true` if [`ContainerConfig::pid_target`] is honoured.

@@ -523,6 +523,29 @@ pub struct LinuxContainerSecurityContext {
     /// `AppArmor` profile (`None` = the runtime's default).
     #[prost(message, optional, tag = "16")]
     pub apparmor: Option<SecurityProfile>,
+    /// How supplemental groups of the first container processes are calculated
+    /// ([`SupplementalGroupsPolicy`]).
+    #[prost(enumeration = "SupplementalGroupsPolicy", tag = "17")]
+    pub supplemental_groups_policy: i32,
+}
+
+/// CRI `SupplementalGroupsPolicy` (`LinuxContainerSecurityContext.supplemental_groups_policy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum SupplementalGroupsPolicy {
+    /// `Merge` (proto3 default): merge image groups with configured supplemental groups.
+    Merge = 0,
+    /// `Strict`: use only explicitly configured supplemental groups.
+    Strict = 1,
+}
+
+impl From<rk_kubelet::runtime::SupplementalGroupsPolicy> for SupplementalGroupsPolicy {
+    fn from(p: rk_kubelet::runtime::SupplementalGroupsPolicy) -> Self {
+        match p {
+            rk_kubelet::runtime::SupplementalGroupsPolicy::Merge => Self::Merge,
+            rk_kubelet::runtime::SupplementalGroupsPolicy::Strict => Self::Strict,
+        }
+    }
 }
 
 /// CRI `SecurityProfile` (seccomp / `AppArmor`).
@@ -1277,5 +1300,11 @@ mod tests {
         };
         // mounts = 14 (len): Mount.host_path = 2.
         assert_eq!(round_trip(&st), [0x72, 0x04, 0x12, 0x02, b'/', b'h']);
+        // KEP-3619: `supplemental_groups_policy` = 17 (varint): Merge=0 (omitted), Strict=1.
+        let sgp = LinuxContainerSecurityContext {
+            supplemental_groups_policy: SupplementalGroupsPolicy::Strict as i32,
+            ..LinuxContainerSecurityContext::default()
+        };
+        assert_eq!(round_trip(&sgp), [0x88, 0x01, 0x01]);
     }
 }

@@ -228,6 +228,68 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("/var/lib/rustkube-agent/kubelet/pod-resources", rk_sh)
         self.assertIn("kubernetes.io/kubelet-serving", rk_sh)
 
+        # Astra 6.3 L3: EXIT cleanup trap must be installed before creating any
+        # /run/systemd/system/*.service unit file or invoking systemctl.
+        trap_pos = rk_sh.index("trap cleanup EXIT")
+        for needle in (
+            '> "$RT_UNIT_FILE"',
+            '> "$UNIT_FILE"',
+            "systemctl daemon-reload",
+            "systemctl start rustkube-agent-rt",
+            "systemctl start kubelet-rustkube",
+        ):
+            pos = rk_sh.find(needle, trap_pos)
+            self.assertNotEqual(pos, -1, f"missing {needle!r} after trap cleanup EXIT")
+            # Ensure no unit write or start happens before the EXIT trap is armed.
+            if needle.startswith("> ") or needle.startswith("systemctl start"):
+                self.assertEqual(
+                    rk_sh.find(needle),
+                    pos,
+                    f"{needle!r} must not appear before trap cleanup EXIT",
+                )
+
+        # Functional check in a disposable bash subshell: verify the exact
+        # cleanup() body from run-rustkube.sh removes created unit files and
+        # calls systemctl stop + daemon-reload when systemctl start fails under set -e.
+        m = re.search(r"(cleanup\(\) \{\n.*?\n  \}\n  trap cleanup EXIT)", rk_sh, re.S)
+        self.assertIsNotNone(m, "systemd cleanup() function not found")
+        with tempfile.TemporaryDirectory() as d:
+            fake_bin = os.path.join(d, "bin")
+            os.makedirs(fake_bin)
+            log_file = os.path.join(d, "systemctl.log")
+            fake_sc = os.path.join(fake_bin, "systemctl")
+            with open(fake_sc, "w") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f'echo "$*" >> "{log_file}"\n'
+                    'if [ "${1:-}" = "start" ]; then exit 1; fi\n'
+                    "exit 0\n"
+                )
+            os.chmod(fake_sc, 0o755)
+            unit_a = os.path.join(d, "rustkube-agent-rt.service")
+            unit_b = os.path.join(d, "kubelet-rustkube.service")
+            script = (
+                "set -euo pipefail\n"
+                f'PATH="{fake_bin}:$PATH"\n'
+                'SRV=""\n'
+                f'RT_UNIT_FILE="{unit_a}"\n'
+                f'UNIT_FILE="{unit_b}"\n'
+                f"{m.group(1)}\n"
+                'echo "[Unit]" > "$RT_UNIT_FILE"\n'
+                'echo "[Unit]" > "$UNIT_FILE"\n'
+                "systemctl daemon-reload\n"
+                "systemctl start rustkube-agent-rt\n"
+            )
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, "failed start must abort under set -e")
+            self.assertFalse(os.path.exists(unit_a), "RT_UNIT_FILE leaked after failure")
+            self.assertFalse(os.path.exists(unit_b), "UNIT_FILE leaked after failure")
+            with open(log_file) as f:
+                calls = f.read().splitlines()
+            self.assertIn("stop kubelet-rustkube", calls)
+            self.assertIn("stop rustkube-agent-rt", calls)
+            self.assertGreaterEqual(calls.count("daemon-reload"), 2)
+
 
 class PrivacyTest(unittest.TestCase):
     def test_no_private_identifiers(self):

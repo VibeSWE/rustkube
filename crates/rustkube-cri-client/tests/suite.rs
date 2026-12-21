@@ -156,6 +156,8 @@ struct MockState {
     /// `RuntimeConfig` answer (`None` = `Unimplemented`, a runtime
     /// predating the RPC).
     runtime_config: Option<RuntimeConfigResponse>,
+    /// Override for `StatusResponse.features` (`None` uses default `supplemental_groups_policy: true`).
+    status_features: Option<Option<RuntimeFeatures>>,
 }
 
 #[derive(Default)]
@@ -266,7 +268,10 @@ impl Mock {
             reason: String::new(),
             message: String::new(),
         };
-        let userns: Vec<String> = self.st().userns_handlers.clone();
+        let (userns, not_ready, status_features) = {
+            let st = self.st();
+            (st.userns_handlers.clone(), st.not_ready, st.status_features)
+        };
         let handler = |n: &str| RuntimeHandler {
             name: n.to_owned(),
             features: Some(RuntimeHandlerFeatures {
@@ -278,7 +283,7 @@ impl Mock {
             status: Some(RuntimeStatus {
                 conditions: vec![
                     RuntimeCondition {
-                        status: !self.st().not_ready,
+                        status: !not_ready,
                         ..cond("RuntimeReady")
                     },
                     cond("NetworkReady"),
@@ -290,11 +295,14 @@ impl Mock {
                 BTreeMap::new()
             },
             runtime_handlers: vec![handler(""), handler("runc"), handler("kata")],
-            features: Some(RuntimeFeatures {
-                supplemental_groups_policy: true,
-                user_namespaces_host_network: false,
-                mount_options: false,
-            }),
+            features: match status_features {
+                Some(override_features) => override_features,
+                None => Some(RuntimeFeatures {
+                    supplemental_groups_policy: true,
+                    user_namespaces_host_network: false,
+                    mount_options: false,
+                }),
+            },
         })
     }
 
@@ -4295,5 +4303,63 @@ async fn runtime_config_failures_are_not_cached() {
         .expect_err("unknown cgroup driver");
     assert!(err.to_string().contains("unknown cgroup driver 7"), "{err}");
     assert_eq!(srv.mock.count("RunPodSandbox"), 0);
+    srv.stop().await;
+}
+
+/// Astra 6.3 H5 regression: external CRI `supplemental_groups_policy_support`
+/// reports exactly what CRI `StatusResponse.features` advertises (`true`,
+/// `false`, or `None`), and `CreateContainer` sends `Strict` vs `Merge` on
+/// `LinuxContainerSecurityContext.supplemental_groups_policy` (field 17).
+#[tokio::test]
+async fn supplemental_groups_policy_capability_and_wire_context() {
+    let mut srv = MockServer::start("sgp-cap").await;
+    let logs = TempDir::new("logs");
+    let rt = CriPodRuntime::connect(srv.endpoint(), runtime_config(logs.path())).expect("connect");
+
+    // 1. Default mock advertises `supplemental_groups_policy: true`.
+    assert_eq!(rt.supplemental_groups_policy_support().await, Some(true));
+
+    // 2. Runtime explicitly reports `supplemental_groups_policy: false`.
+    srv.mock.st().status_features = Some(Some(RuntimeFeatures {
+        supplemental_groups_policy: false,
+        user_namespaces_host_network: false,
+        mount_options: false,
+    }));
+    assert_eq!(rt.supplemental_groups_policy_support().await, Some(false));
+
+    // 3. Older CRI runtime omits `StatusResponse.features` altogether -> `None`.
+    srv.mock.st().status_features = Some(None);
+    assert_eq!(rt.supplemental_groups_policy_support().await, None);
+
+    // 4. Outgoing `CreateContainer` carries `Strict` (1) vs `Merge` (0).
+    rt.create_sandbox(&sandbox("uid-sgp", rt.handler()))
+        .await
+        .expect("sandbox");
+    let mut c_strict = container("uid-sgp", "c-strict", logs.path());
+    c_strict.security.supplemental_groups_policy =
+        rk_kubelet::runtime::SupplementalGroupsPolicy::Strict;
+    rt.create_container(&c_strict).await.expect("create strict");
+    let mut c_merge = container("uid-sgp", "c-merge", logs.path());
+    c_merge.security.supplemental_groups_policy =
+        rk_kubelet::runtime::SupplementalGroupsPolicy::Merge;
+    rt.create_container(&c_merge).await.expect("create merge");
+
+    let reqs = srv.mock.st().create_requests.clone();
+    assert_eq!(reqs.len(), 2);
+    let policy_of = |req: &CreateContainerRequest| {
+        req.config
+            .as_ref()
+            .and_then(|c| c.linux.as_ref())
+            .and_then(|l| l.security_context.as_ref())
+            .map(|sc| sc.supplemental_groups_policy)
+    };
+    assert_eq!(
+        policy_of(&reqs[0]),
+        Some(rustkube_cri_client::proto::SupplementalGroupsPolicy::Strict as i32)
+    );
+    assert_eq!(
+        policy_of(&reqs[1]),
+        Some(rustkube_cri_client::proto::SupplementalGroupsPolicy::Merge as i32)
+    );
     srv.stop().await;
 }

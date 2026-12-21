@@ -4693,6 +4693,10 @@ impl PodRuntime for RtPodRuntime {
             .flatten()
     }
 
+    async fn supplemental_groups_policy_support(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn device_mappings_support(&self) -> Option<bool> {
         self.blocking(|i| Ok(i.device_mappings_support()))
             .await
