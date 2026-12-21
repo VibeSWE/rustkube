@@ -1151,11 +1151,15 @@ pub fn security_config_with_seccomp_default(
         .user_by_uid(uid)
         .cloned()
         .or_else(|| (uid == 0 && img.name == "root").then(|| ("root".to_owned(), 0, 0)));
-    let username = image_passwd
-        .as_ref()
-        .map(|(n, _, _)| n.clone())
-        .or_else(|| passwd_entry.as_ref().map(|(n, _, _)| n.clone()))
-        .unwrap_or_default();
+    let username = if run_as_user.is_some() {
+        passwd_entry.as_ref().map(|(n, _, _)| n.clone())
+    } else {
+        image_passwd
+            .as_ref()
+            .map(|(n, _, _)| n.clone())
+            .or_else(|| passwd_entry.as_ref().map(|(n, _, _)| n.clone()))
+    }
+    .unwrap_or_default();
     let run_as_group =
         id32(csc.and_then(|s| s.run_as_group)).or_else(|| id32(psc.and_then(|s| s.run_as_group)));
     let gid = match run_as_group {
@@ -2235,6 +2239,20 @@ mod tests {
             .supplemental_groups_policy = Some("Strict".to_owned());
         let strict = security_config(&pod, &c, &img).unwrap();
         assert_eq!(strict.groups, vec![2000]);
+
+        // An explicit runAsUser overriding a named image USER resolves
+        // /etc/group membership for runAsUser's UID rather than the image user.
+        let mut named_img = image_with_user("app");
+        named_img.layers = img.layers.clone();
+        let mut override_pod = v1::Pod::default();
+        override_pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            run_as_user: Some(2001),
+            supplemental_groups: Some(vec![3000]),
+            ..v1::PodSecurityContext::default()
+        }));
+        let overridden = security_config(&override_pod, &c, &named_img).unwrap();
+        assert_eq!(overridden.uid, 2001);
+        assert_eq!(overridden.groups, vec![3000]);
 
         // fileKeyRef resolves keys from mounted volume files and respects optional.
         c.env = vec![

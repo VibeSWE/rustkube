@@ -55,6 +55,14 @@ async fn node_status_advertises_runtime_handler_features() {
             .is_some_and(|n| features(&n) == want)
     })
     .await;
+    let node = h.api.get::<v1::Node>("", NODE).expect("node status");
+    assert_eq!(
+        node.status
+            .features
+            .as_deref()
+            .and_then(|f| f.supplemental_groups_policy),
+        Some(true)
+    );
     h.kubelet.shutdown().await;
 }
 
