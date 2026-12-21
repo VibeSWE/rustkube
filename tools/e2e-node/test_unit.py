@@ -216,6 +216,10 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("Usage:", r.stdout)
             r = subprocess.run(["bash", os.path.join(HERE, s)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, s)
+        with open(os.path.join(HERE, "run-rustkube.sh")) as f:
+            rk_sh = f.read()
+        self.assertIn("/run/systemd/system/kubelet-rustkube.service", rk_sh)
+        self.assertIn("systemctl start kubelet-rustkube", rk_sh)
 
 
 class PrivacyTest(unittest.TestCase):
