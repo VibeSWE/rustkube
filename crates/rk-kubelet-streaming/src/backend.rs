@@ -718,6 +718,34 @@ impl PreparedExec {
 /// Implementations must confine every operation to the named pod/container (the
 /// server has already authenticated and authorized the caller, and validated every
 /// name).
+/// Target of an optional CRI streaming reverse-proxy lookup
+/// ([`StreamingBackend::stream_proxy_url`]).
+#[derive(Debug, Clone, Copy)]
+pub enum StreamProxyKind<'a> {
+    /// `/exec` into a running container.
+    Exec {
+        /// Target container.
+        target: &'a ContainerRef,
+        /// Parsed exec request options.
+        req: &'a StreamRequest,
+    },
+    /// `/attach` to a running container.
+    Attach {
+        /// Target container.
+        target: &'a ContainerRef,
+        /// Parsed attach request options.
+        req: &'a StreamRequest,
+    },
+    /// `/portForward` into a pod's sandbox.
+    PortForward {
+        /// Target pod.
+        pod: &'a PodRef,
+        /// Optional numeric ports from WebSocket `?port=` queries (empty for SPDY).
+        ports: &'a [i32],
+    },
+}
+
+/// Container runtime seam for the kubelet `:10250` streaming server.
 pub trait StreamingBackend: Send + Sync + 'static {
     /// Start `req.command` in the container.
     fn exec<'a>(
@@ -908,6 +936,22 @@ pub trait StreamingBackend: Send + Sync + 'static {
         _followed_file_name: String,
     ) -> BoxFuture<'static, Result<ContainerLogStatus, BackendError>> {
         self.resolve_log_status(target)
+    }
+
+    /// Optional loopback CRI streaming URL (`Exec`, `Attach`, `PortForward`) for
+    /// runtimes that host their own Kubernetes streaming server (e.g. `containerd`
+    /// or CRI-O via `rustkube-cri-client`).
+    ///
+    /// Returning `Ok(Some(url))` causes [`crate::KubeletServer`] to validate `url`
+    /// strictly as loopback-only HTTP ([`crate::cri_proxy::validate_cri_stream_url`])
+    /// and reverse-proxy the upgraded stream directly to it without following
+    /// redirects. Returning `Ok(None)` (the default) uses [`Self::exec`],
+    /// [`Self::attach`], and [`Self::dial_target`].
+    fn stream_proxy_url<'a>(
+        &'a self,
+        _kind: StreamProxyKind<'a>,
+    ) -> BoxFuture<'a, Result<Option<String>, BackendError>> {
+        Box::pin(core::future::ready(Ok(None)))
     }
 }
 

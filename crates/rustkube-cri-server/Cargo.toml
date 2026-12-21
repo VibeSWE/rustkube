@@ -1,0 +1,26 @@
+[package]
+name = "rustkube-cri-server"
+description = "Tier 3 (opt-in, never linked into default binaries): Hardened read-only CRI v1 Unix socket gRPC server (runtime.v1.RuntimeService + ImageService) over bare hyper 1.x HTTP/2 with SO_PEERCRED peer authorization."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Tier 3 opt-in backend (`cargo xtask dep-lint` rule 6): zero `tonic` / `prost`
+# dependencies (uses `rk-csi-node`'s bare hyper 1.x HTTP/2 UDS server with
+# grpc-go AuthorityFix for `crictl` interop and hand-rolled proto3 codec).
+[dependencies]
+bytes.workspace = true
+rk-csi-node.workspace = true
+rk-kubelet.workspace = true
+rustix = { workspace = true, features = ["fs", "process", "std"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+rustkube-cri-client.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

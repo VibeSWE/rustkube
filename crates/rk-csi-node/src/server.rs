@@ -118,8 +118,8 @@ pub trait GrpcHandler: Send + Sync + 'static {
     }
 }
 
-/// Resource bounds of a served socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Resource bounds and peer/permission hardening of a served socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServeOptions {
     /// Concurrently accepted connections (further clients wait in the
     /// listen backlog until a connection closes).
@@ -130,6 +130,13 @@ pub struct ServeOptions {
     pub max_concurrent_calls: usize,
     /// Longest request body ([`MAX_REQUEST_BYTES`]).
     pub max_request_bytes: usize,
+    /// Optional POSIX permissions applied to the bound socket inside the
+    /// startup lock (`chmodat` relative to the pinned parent directory).
+    pub socket_mode: Option<u32>,
+    /// Optional `SO_PEERCRED` UID allowlist checked immediately on `accept()`
+    /// before any HTTP/2 frame is read. When `Some`, missing credentials or
+    /// non-matching UIDs are dropped immediately (fail closed).
+    pub peer_uid_allowlist: Option<Arc<[u32]>>,
 }
 
 impl Default for ServeOptions {
@@ -139,6 +146,8 @@ impl Default for ServeOptions {
             max_concurrent_streams: 32,
             max_concurrent_calls: 64,
             max_request_bytes: MAX_REQUEST_BYTES,
+            socket_mode: None,
+            peer_uid_allowlist: None,
         }
     }
 }
@@ -665,6 +674,14 @@ fn serve_uds_inner<H: GrpcHandler>(
         // Bind through the same directory as the probe and unlink.
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", lock.parent.as_raw_fd()));
         let listener = UnixListener::bind(pinned.join(&lock.name))?;
+        if let Some(mode) = opts.socket_mode {
+            rustix::fs::chmodat(
+                &lock.parent,
+                lock.name.as_bytes(),
+                rustix::fs::Mode::from_raw_mode(mode),
+                rustix::fs::AtFlags::empty(),
+            )?;
+        }
         let inode = lock
             .entry()?
             .filter(is_socket)
@@ -722,6 +739,17 @@ async fn accept_loop<H: GrpcHandler>(
             _ = stop.changed() => break,
             Some(_finished) = conns.join_next(), if !conns.is_empty() => continue,
         };
+        if let Some(allowed) = &opts.peer_uid_allowlist {
+            let authorized = stream
+                .peer_cred()
+                .ok()
+                .is_some_and(|cred| allowed.contains(&cred.uid()));
+            if !authorized {
+                drop(stream);
+                drop(permit);
+                continue;
+            }
+        }
         let handler = Arc::clone(&handler);
         let calls = Arc::clone(&calls);
         let mut conn_stop = stop.clone();

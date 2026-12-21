@@ -127,6 +127,9 @@ pub struct KubeletConfig {
     pub labels: BTreeMap<String, String>,
     /// Startup taints (e.g. the tainted-worker K3s interop milestone).
     pub taints: Vec<TaintSpec>,
+    /// Mandatory node taints reconciled on BOTH node creation and adoption of
+    /// an existing Node object (e.g. `rustkube.io/native-macos=true:NoSchedule`).
+    pub required_taints: Vec<TaintSpec>,
     /// Capacity.
     pub resources: NodeResources,
     /// `status.nodeInfo`.
@@ -193,7 +196,7 @@ pub struct KubeletConfig {
     pub device_plugins: Option<crate::devices::DevicePluginsHandle>,
     /// DRA kubelet plugins discovered via `plugins_registry` (KEP-4381).
     /// `None` disables DRA claim preparation on this kubelet.
-    pub dra_plugins: Option<rk_csi_node::DraPluginRegistry>,
+    pub dra_plugins: Option<crate::DraPluginRegistry>,
     /// Override CDI spec search directories (`None` uses `/etc/cdi`, `/var/run/cdi`).
     pub cdi_spec_dirs: Option<Vec<PathBuf>>,
     /// UDS path for the kubelet `PodResourcesLister` gRPC endpoint
@@ -220,6 +223,9 @@ pub struct KubeletConfig {
     /// `KubeletConfiguration.staticPodPath`). `None` disables static pod
     /// ingestion (and omits `staticPodPath` from `/configz`).
     pub static_pod_path: Option<PathBuf>,
+    /// Advertise `"linux"` as `kubernetes.io/os` and `nodeInfo.operatingSystem`
+    /// (used strictly for macOS Apple Silicon VM-backed Linux CRI workers).
+    pub vm_linux_os: bool,
 }
 
 impl KubeletConfig {
@@ -234,6 +240,7 @@ impl KubeletConfig {
             internal_ips: Vec::new(),
             labels: BTreeMap::new(),
             taints: Vec::new(),
+            required_taints: Vec::new(),
             resources: NodeResources::default(),
             node_info: NodeInfoSpec {
                 kernel_version: detect_kernel_version(),
@@ -277,6 +284,53 @@ impl KubeletConfig {
             apparmor_enabled: None,
             seccomp_default: false,
             static_pod_path: None,
+            vm_linux_os: false,
+        }
+    }
+
+    /// Advertised `kubernetes.io/os` / `nodeInfo.operatingSystem`.
+    #[must_use]
+    pub fn effective_node_os(&self) -> &'static str {
+        if self.vm_linux_os {
+            "linux"
+        } else {
+            crate::node::NODE_OS
+        }
+    }
+
+    /// Reconciles [`Self::required_taints`] onto `node.spec.taints`, returning
+    /// `true` if any required taint was added (so callers persist the update).
+    pub(crate) fn reconcile_required_taints(&self, node: &mut rk_api_core::Node) -> bool {
+        if self.required_taints.is_empty() {
+            return false;
+        }
+        let taints = &mut node.spec.taints;
+        let mut changed = false;
+        for req in &self.required_taints {
+            let exists = taints
+                .iter()
+                .any(|t| t.key == req.key && t.value == req.value && t.effect == req.effect);
+            if !exists {
+                taints.push(rk_api_core::Taint {
+                    key: req.key.clone(),
+                    value: req.value.clone(),
+                    effect: req.effect.clone(),
+                    time_added: None,
+                });
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Operation label for node adoption updates, guiding operators when
+    /// `NodeRestriction` prevents a node from self-adding required taints.
+    #[must_use]
+    pub(crate) const fn adopt_update_op(taints_changed: bool) -> &'static str {
+        if taints_changed {
+            "update node labels/required taints (pre-taint or recreate Node if NodeRestriction blocks taint updates)"
+        } else {
+            "update node labels"
         }
     }
 
@@ -321,12 +375,18 @@ pub fn parse_kernel_release(raw: &str) -> Option<String> {
 #[must_use]
 pub fn detect_kernel_version() -> String {
     #[cfg(target_os = "linux")]
-    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-        if let Some(ver) = parse_kernel_release(&raw) {
-            return ver;
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            if let Some(ver) = parse_kernel_release(&raw) {
+                return crate::host_probe::sanitize_node_info_field(&ver);
+            }
         }
+        String::new()
     }
-    String::new()
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::host_probe::detect_kernel_version_portable()
+    }
 }
 
 /// Unquotes a single `os-release(5)` value (double- or single-quoted, with
@@ -390,14 +450,20 @@ pub fn parse_os_release_pretty_name(contents: &str) -> Option<String> {
 #[must_use]
 pub fn detect_os_image() -> String {
     #[cfg(target_os = "linux")]
-    for path in ["/etc/os-release", "/usr/lib/os-release"] {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            if let Some(pretty) = parse_os_release_pretty_name(&contents) {
-                return pretty;
+    {
+        for path in ["/etc/os-release", "/usr/lib/os-release"] {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                if let Some(pretty) = parse_os_release_pretty_name(&contents) {
+                    return crate::host_probe::sanitize_node_info_field(&pretty);
+                }
             }
         }
+        String::new()
     }
-    String::new()
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::host_probe::detect_os_image_portable()
+    }
 }
 
 /// `kubernetes.io/arch` value of this build.
@@ -481,5 +547,20 @@ PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"
         );
 
         assert_eq!(parse_os_release_pretty_name("# empty\n\n"), None);
+    }
+
+    #[test]
+    fn reconcile_required_taints_adds_missing_taint_idempotently() {
+        let mut cfg = KubeletConfig::new("mac-native-1");
+        cfg.required_taints.push(TaintSpec {
+            key: "rustkube.io/native-macos".to_owned(),
+            value: "true".to_owned(),
+            effect: "NoSchedule".to_owned(),
+        });
+        let mut node = rk_api_core::Node::default();
+        assert!(cfg.reconcile_required_taints(&mut node));
+        assert_eq!(node.spec.taints.len(), 1);
+        assert!(!cfg.reconcile_required_taints(&mut node));
+        assert_eq!(node.spec.taints.len(), 1);
     }
 }

@@ -11,8 +11,11 @@
 //! to its pod and restart count without any side database.
 
 use core::future::Future;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +43,9 @@ pub enum SandboxNetworkMode {
     /// an earlier sweep): teardown skips CNI `DEL` as a fail-safe default.
     Unknown,
 }
+
+/// Effective Windows security options (`windowsOptions`).
+pub use crate::windows_sec::WindowsSecurityOptions;
 
 /// Sandbox creation request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -101,6 +107,10 @@ pub struct SandboxConfig {
     /// `hostNetwork` pods). The node-owned runtime installs them through
     /// CNI ([`NetworkAttachment::port_mappings`]).
     pub port_mappings: Vec<HostPortMapping>,
+    /// Effective Windows sandbox security options (`None` for Linux pods).
+    pub windows: Option<WindowsSecurityOptions>,
+    /// Resolved pod DNS configuration for CRI `PodSandboxConfig.dns_config`.
+    pub dns_config: Option<crate::dns::PodDnsConfig>,
 }
 
 /// One pod's user-namespace ID mapping: container IDs `0..length` map to
@@ -317,41 +327,41 @@ impl ContainerInfo {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub use crate::runtime_portable::{
+    PrivateDir, VolumeHandle, check_private_path, ensure_private_dir,
+};
 /// Validated, pinned (`O_PATH`) handle on a materialised volume root.
-///
-/// Mounts carry the handle opened (and type-checked) at volume setup instead
-/// of a raw path string, so a later swap of the host path for a symlink can
-/// never redirect a bind (TOCTOU). Equality is handle identity.
+/// Mounts carry the handle opened at volume setup instead of a raw path string.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub struct VolumeHandle(Arc<OwnedFd>);
-
+#[cfg(target_os = "linux")]
 impl VolumeHandle {
     /// Wraps a pinned volume-root fd.
     #[must_use]
     pub fn new(fd: OwnedFd) -> Self {
         Self(Arc::new(fd))
     }
-
-    /// Weak reference to the underlying fd, used by test doubles to verify
-    /// every cached handle was dropped before volume teardown (`umount`).
+    /// Weak reference to the underlying fd for teardown tests.
     #[must_use]
     pub(crate) fn downgrade(&self) -> std::sync::Weak<OwnedFd> {
         Arc::downgrade(&self.0)
     }
 }
-
+#[cfg(target_os = "linux")]
 impl AsFd for VolumeHandle {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }
-
+#[cfg(target_os = "linux")]
 impl PartialEq for VolumeHandle {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-
+#[cfg(target_os = "linux")]
 impl Eq for VolumeHandle {}
 
 /// `volumeMounts[].mountPropagation` of a [`Mount`] (re-exported so runtime
@@ -452,6 +462,7 @@ pub const fn sub_path_dir_mode(root_mode: u32) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Mount {
     /// Resolves the bind source fd-only: `subPath` is opened beneath the
     /// pinned volume root with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
@@ -776,380 +787,251 @@ pub fn is_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\0'])
 }
 
-/// `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`: every directory of a
-/// verified walk is pinned with these (a symlink fails, never followed).
-fn dir_path_flags() -> rk_mount::rustix::fs::OFlags {
-    use rk_mount::rustix::fs::OFlags;
-    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-}
+#[cfg(target_os = "linux")]
+mod linux_private_dir {
+    use super::*;
 
-/// Kernel UID the kubelet runs as.
-fn kubelet_euid() -> u32 {
-    rk_mount::rustix::process::geteuid().as_raw()
-}
-
-/// The normal components of an absolute path (`None` for a relative path
-/// or one with `.` / `..` components).
-fn normal_components(p: &Path) -> Option<Vec<&std::ffi::OsStr>> {
-    let mut it = p.components();
-    if it.next() != Some(std::path::Component::RootDir) {
-        return None;
+    /// `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`: every directory of a
+    /// verified walk is pinned with these (a symlink fails, never followed).
+    pub(super) fn dir_path_flags() -> rk_mount::rustix::fs::OFlags {
+        use rk_mount::rustix::fs::OFlags;
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
     }
-    it.map(|c| match c {
-        std::path::Component::Normal(n) => Some(n),
-        _ => None,
-    })
-    .collect()
-}
 
-/// `(st_uid, st_mode)` of every directory on the symlink-free walk from `/`
-/// through `comps` (`O_PATH | O_DIRECTORY | O_NOFOLLOW`, fd-relative).
-fn walk_dirs(comps: &[&std::ffi::OsStr], shown: &Path) -> Result<Vec<(u32, u32)>> {
-    use rk_mount::rustix::fs::{CWD, Mode, OFlags, fstat, openat};
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let walk_err = |e: &dyn core::fmt::Display| {
-        err(
-            ErrorKind::Volume,
-            format!(
-                "{}: not a symlink-free directory walk: {e}",
-                shown.display()
-            ),
-        )
-    };
-    let mut cur = openat(CWD, "/", flags, Mode::empty()).map_err(|e| walk_err(&e))?;
-    let mut out = Vec::with_capacity(comps.len() + 1);
-    let st = fstat(&cur).map_err(|e| walk_err(&e))?;
-    out.push((st.st_uid, st.st_mode));
-    for c in comps {
-        cur = openat(&cur, *c, flags, Mode::empty()).map_err(|e| walk_err(&e))?;
+    /// Kernel UID the kubelet runs as.
+    pub(super) fn kubelet_euid() -> u32 {
+        rk_mount::rustix::process::geteuid().as_raw()
+    }
+
+    /// The normal components of an absolute path (`None` for a relative path
+    /// or one with `.` / `..` components).
+    fn normal_components(p: &Path) -> Option<Vec<&std::ffi::OsStr>> {
+        let mut it = p.components();
+        if it.next() != Some(std::path::Component::RootDir) {
+            return None;
+        }
+        it.map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// `(st_uid, st_mode)` of every directory on the symlink-free walk from `/`
+    /// through `comps` (`O_PATH | O_DIRECTORY | O_NOFOLLOW`, fd-relative).
+    fn walk_dirs(comps: &[&std::ffi::OsStr], shown: &Path) -> Result<Vec<(u32, u32)>> {
+        use rk_mount::rustix::fs::{CWD, Mode, OFlags, fstat, openat};
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let walk_err = |e: &dyn core::fmt::Display| {
+            err(
+                ErrorKind::Volume,
+                format!(
+                    "{}: not a symlink-free directory walk: {e}",
+                    shown.display()
+                ),
+            )
+        };
+        let mut cur = openat(CWD, "/", flags, Mode::empty()).map_err(|e| walk_err(&e))?;
+        let mut out = Vec::with_capacity(comps.len() + 1);
         let st = fstat(&cur).map_err(|e| walk_err(&e))?;
         out.push((st.st_uid, st.st_mode));
+        for c in comps {
+            cur = openat(&cur, *c, flags, Mode::empty()).map_err(|e| walk_err(&e))?;
+            let st = fstat(&cur).map_err(|e| walk_err(&e))?;
+            out.push((st.st_uid, st.st_mode));
+        }
+        Ok(out)
     }
-    Ok(out)
-}
 
-/// Checks the walk to (and including) the directory `dirs` with private
-/// root depth `root_depth` (see [`check_private_path`]).
-fn check_walk(dirs: &[&std::ffi::OsStr], root_depth: usize, shown: &Path) -> Result<()> {
-    const GROUP_OTHER_WRITE: u32 = 0o022;
-    const GROUP_OTHER_ANY: u32 = 0o077;
-    const STICKY: u32 = 0o1000;
-    let euid = kubelet_euid();
-    let trusted = |uid: u32| uid == 0 || uid == euid;
-    let stats = walk_dirs(dirs, shown)?;
-    let reject = |why: String| {
-        Err(err(
-            ErrorKind::Volume,
-            format!(
-                "{}: not on a kubelet-private path ({why}); a runtime resolving it later could be redirected",
-                shown.display()
-            ),
-        ))
-    };
-    for (depth, &(uid, mode)) in stats.iter().enumerate() {
-        let next_uid = stats.get(depth + 1).map(|(u, _)| *u);
-        if depth >= root_depth {
-            if uid != euid || mode & GROUP_OTHER_WRITE != 0 {
+    /// Checks the walk to (and including) the directory `dirs` with private
+    /// root depth `root_depth` (see [`check_private_path`]).
+    fn check_walk(dirs: &[&std::ffi::OsStr], root_depth: usize, shown: &Path) -> Result<()> {
+        const GROUP_OTHER_WRITE: u32 = 0o022;
+        const GROUP_OTHER_ANY: u32 = 0o077;
+        const STICKY: u32 = 0o1000;
+        let euid = kubelet_euid();
+        let trusted = |uid: u32| uid == 0 || uid == euid;
+        let stats = walk_dirs(dirs, shown)?;
+        let reject = |why: String| {
+            Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "{}: not on a kubelet-private path ({why}); a runtime resolving it later could be redirected",
+                    shown.display()
+                ),
+            ))
+        };
+        for (depth, &(uid, mode)) in stats.iter().enumerate() {
+            let next_uid = stats.get(depth + 1).map(|(u, _)| *u);
+            if depth >= root_depth {
+                if uid != euid || mode & GROUP_OTHER_WRITE != 0 {
+                    return reject(format!(
+                        "directory at depth {depth} is not owned by uid {euid} or is group/other-writable (mode {mode:o})"
+                    ));
+                }
+                if depth == root_depth && mode & GROUP_OTHER_ANY != 0 {
+                    return reject(format!("private root mode {:o} is not 0700", mode & 0o7777));
+                }
+            } else if !trusted(uid)
+                || (mode & GROUP_OTHER_WRITE != 0
+                    && (mode & STICKY == 0 || !next_uid.is_some_and(trusted)))
+            {
                 return reject(format!(
-                    "directory at depth {depth} is not owned by uid {euid} or is group/other-writable (mode {mode:o})"
+                    "ancestor directory at depth {depth} (uid {uid}, mode {mode:o}) is writable by others"
                 ));
             }
-            if depth == root_depth && mode & GROUP_OTHER_ANY != 0 {
-                return reject(format!("private root mode {:o} is not 0700", mode & 0o7777));
-            }
-        } else if !trusted(uid)
-            || (mode & GROUP_OTHER_WRITE != 0
-                && (mode & STICKY == 0 || !next_uid.is_some_and(trusted)))
-        {
-            return reject(format!(
-                "ancestor directory at depth {depth} (uid {uid}, mode {mode:o}) is writable by others"
-            ));
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// Proves that `path` can only be replaced by the kubelet (its effective
-/// UID) or root, so a path verified now still names the same inode when
-/// an out-of-process runtime resolves it later:
-///
-/// * `path` is absolute, free of `.` / `..`, and strictly beneath
-///   `private_root`;
-/// * every directory from `/` down to `private_root` (exclusive) is owned
-///   by root or the kubelet and not group/other-writable — unless it is
-///   sticky (`/tmp`) and the next directory is owned by root or the kubelet;
-/// * `private_root` is a directory owned by the kubelet with mode `0700`;
-/// * every directory below it down to `path`'s parent is owned by the
-///   kubelet and not group/other-writable.
-///
-/// The walk opens each directory fd-relative with `O_NOFOLLOW`, so a
-/// symlink anywhere fails. The final component itself is not inspected
-/// (its identity is [`Mount::verify_host_path`]'s job).
-///
-/// # Errors
-/// [`ErrorKind::Volume`] naming the violated rule.
-pub fn check_private_path(private_root: &Path, path: &Path) -> Result<()> {
-    let (Some(root), Some(full)) = (normal_components(private_root), normal_components(path))
-    else {
-        return Err(err(
-            ErrorKind::Volume,
-            format!(
-                "{} / private root {}: not a canonical absolute path",
-                path.display(),
-                private_root.display()
-            ),
-        ));
-    };
-    let beneath = full.len() > root.len() && full.get(..root.len()) == Some(root.as_slice());
-    let parent = full.get(..full.len().saturating_sub(1)).unwrap_or_default();
-    if !beneath {
-        return Err(err(
-            ErrorKind::Volume,
-            format!(
-                "{} is not beneath the kubelet-owned private root {}",
-                path.display(),
-                private_root.display()
-            ),
-        ));
-    }
-    check_walk(parent, root.len(), path)
-}
-
-/// Creates (if missing) the kubelet-private directory `dir` with mode
-/// `0700` and proves it is one ([`PrivateDir::open_root`]).
-///
-/// # Errors
-/// [`ErrorKind::Volume`] if it cannot be created or is not private.
-pub fn ensure_private_dir(dir: &Path) -> Result<()> {
-    PrivateDir::open_root(dir, true)?.map(drop).ok_or_else(|| {
-        err(
-            ErrorKind::Volume,
-            format!("{}: private directory vanished", dir.display()),
-        )
-    })
-}
-
-/// A kubelet-private directory pinned by an `O_PATH | O_DIRECTORY |
-/// O_NOFOLLOW | O_CLOEXEC` descriptor whose whole walk from `/` was proven
-/// ([`Self::open_root`], [`Self::child`]) **before** anything was created,
-/// tightened or removed in it. Every later mutation — creating a child,
-/// staging ([`Mount::stage_host_path`]), unstaging, removing — is an `*at`
-/// call relative to that descriptor, so a symlink or a renamed component
-/// anywhere on the path can never redirect it outside the verified
-/// directory.
-#[derive(Debug)]
-pub struct PrivateDir {
-    fd: OwnedFd,
-    path: PathBuf,
-}
-
-impl AsFd for PrivateDir {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-
-/// `openat(dir, name)` as a pinned directory; a missing entry is created
-/// (`mkdirat`, `0700`) when `create` (else `Ok(None)`).
-fn open_child_dir(
-    dir: BorrowedFd<'_>,
-    name: &std::ffi::OsStr,
-    create: bool,
-) -> core::result::Result<Option<OwnedFd>, rk_mount::rustix::io::Errno> {
-    use rk_mount::rustix::fs::{Mode, mkdirat, openat};
-    use rk_mount::rustix::io::Errno;
-    match openat(dir, name, dir_path_flags(), Mode::empty()) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(Errno::NOENT) if create => {
-            match mkdirat(dir, name, Mode::from_raw_mode(0o700)) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(e) => return Err(e),
-            }
-            openat(dir, name, dir_path_flags(), Mode::empty()).map(Some)
-        }
-        Err(Errno::NOENT) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Verifies that `child` lives on the exact same mount as `parent` using
-/// `statx(STATX_MNT_ID)` ([`rk_mount::mount_id`]), refusing any bind mount or
-/// filesystem crossing at that directory boundary before enumeration or
-/// mutation. Fails closed if mount identity cannot be read.
-fn require_same_mount(parent: BorrowedFd<'_>, child: BorrowedFd<'_>, path: &Path) -> Result<()> {
-    let parent_mnt = rk_mount::mount_id(parent).map_err(|e| {
-        err(
-            ErrorKind::Volume,
-            format!("{}: read parent mount id: {e}", path.display()),
-        )
-    })?;
-    let child_mnt = rk_mount::mount_id(child).map_err(|e| {
-        err(
-            ErrorKind::Volume,
-            format!("{}: read mount id: {e}", path.display()),
-        )
-    })?;
-    if parent_mnt != child_mnt {
-        return Err(err(
-            ErrorKind::Volume,
-            format!(
-                "{}: mount boundary crossed (parent mount id {parent_mnt}, child mount id {child_mnt}); \
-                 refusing to enumerate or remove mounted directory",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Walks from `/` to `dir` symlink-free (`O_NOFOLLOW | O_DIRECTORY`), proving
-/// every ancestor is owned by root or `euid` and not group/other-writable
-/// (unless sticky with a trusted next component). Returns `Ok(None)` when any
-/// component is missing.
-fn open_trusted_existing_dir(
-    dir: &Path,
-    euid: u32,
-) -> Result<Option<(OwnedFd, rk_mount::rustix::fs::Stat)>> {
-    use rk_mount::rustix::fs::{CWD, Mode, fstat, openat};
-    const GROUP_OTHER_WRITE: u32 = 0o022;
-    const STICKY: u32 = 0o1000;
-    let trusted = |uid: u32| uid == 0 || uid == euid;
-    let fail = |what: String| {
-        err(
-            ErrorKind::Volume,
-            format!(
-                "{}: not a kubelet-private directory ({what}); nothing was created or removed in it",
-                dir.display()
-            ),
-        )
-    };
-    let Some(comps) = normal_components(dir) else {
-        return Err(err(
-            ErrorKind::Volume,
-            format!("{}: not a canonical absolute path", dir.display()),
-        ));
-    };
-    if comps.is_empty() {
-        return Err(fail("cannot use / as volume root".to_owned()));
-    }
-    let mut cur = openat(CWD, "/", dir_path_flags(), Mode::empty())
-        .map_err(|e| fail(format!("open /: {e}")))?;
-    let mut st = fstat(&cur).map_err(|e| fail(format!("fstat /: {e}")))?;
-    for (depth, &c) in comps.iter().enumerate() {
-        let open_to_others = st.st_mode & GROUP_OTHER_WRITE != 0;
-        if !trusted(st.st_uid) || (open_to_others && st.st_mode & STICKY == 0) {
-            return Err(fail(format!(
-                "ancestor directory at depth {depth} (uid {}, mode {:o}) is writable by others",
-                st.st_uid, st.st_mode
-            )));
-        }
-        let Some(next) = open_child_dir(cur.as_fd(), c, false).map_err(|e| {
-            fail(format!(
-                "component {:?} is not a symlink-free directory: {e}",
-                c
-            ))
-        })?
-        else {
-            return Ok(None);
-        };
-        let next_st = fstat(&next).map_err(|e| fail(format!("fstat {c:?}: {e}")))?;
-        if open_to_others && !trusted(next_st.st_uid) {
-            return Err(fail(format!(
-                "{c:?} (uid {}) beneath a sticky shared directory is not owned by root or the kubelet",
-                next_st.st_uid
-            )));
-        }
-        cur = next;
-        st = next_st;
-    }
-    Ok(Some((cur, st)))
-}
-
-/// Opens existing child directory `name` relative to trusted `parent`
-/// (`O_NOFOLLOW | O_DIRECTORY`), checks parent ownership/writability and
-/// sticky-dir child ownership, and enforces `statx(STATX_MNT_ID)` mount-ID
-/// equality while both descriptors remain open.
-fn open_same_mount_child(
-    parent: BorrowedFd<'_>,
-    parent_st: &rk_mount::rustix::fs::Stat,
-    parent_path: &Path,
-    name: &str,
-    child_path: &Path,
-    euid: u32,
-) -> Result<Option<(OwnedFd, rk_mount::rustix::fs::Stat)>> {
-    use rk_mount::rustix::fs::fstat;
-    const GROUP_OTHER_WRITE: u32 = 0o022;
-    const STICKY: u32 = 0o1000;
-    let trusted = |uid: u32| uid == 0 || uid == euid;
-    let fail = |shown: &Path, what: String| {
-        err(
-            ErrorKind::Volume,
-            format!(
-                "{}: not a kubelet-private directory ({what}); nothing was created or removed in it",
-                shown.display()
-            ),
-        )
-    };
-    let parent_open = parent_st.st_mode & GROUP_OTHER_WRITE != 0;
-    if !trusted(parent_st.st_uid) || (parent_open && parent_st.st_mode & STICKY == 0) {
-        return Err(fail(
-            parent_path,
-            format!(
-                "parent directory (uid {}, mode {:o}) is writable by others",
-                parent_st.st_uid, parent_st.st_mode
-            ),
-        ));
-    }
-    let Some(child_fd) = open_child_dir(parent, name.as_ref(), false).map_err(|e| {
-        fail(
-            child_path,
-            format!("component {name:?} is not a symlink-free directory: {e}"),
-        )
-    })?
-    else {
-        return Ok(None);
-    };
-    let child_st =
-        fstat(&child_fd).map_err(|e| fail(child_path, format!("fstat {name:?}: {e}")))?;
-    if parent_open && !trusted(child_st.st_uid) {
-        return Err(fail(
-            child_path,
-            format!(
-                "{name:?} (uid {}) beneath a sticky shared directory is not owned by root or the kubelet",
-                child_st.st_uid
-            ),
-        ));
-    }
-    require_same_mount(parent, child_fd.as_fd(), child_path)?;
-    Ok(Some((child_fd, child_st)))
-}
-
-impl PrivateDir {
-    /// Opens (creating missing components `0700` when `create`) the
-    /// kubelet-private root `dir`, walking from `/` fd-relative with
-    /// `O_NOFOLLOW` (a symlinked component fails). Each ancestor is proven
-    /// (owned by root or the kubelet and not group/other-writable — unless
-    /// sticky with a trusted next directory) **before** anything is created
-    /// in it; `dir` itself must be owned by the kubelet and not
-    /// group/other-writable. Only then, and only when `create`, are stray
-    /// group/other read/search bits of `dir` tightened to `0700` (through
-    /// the pinned descriptor); without `create` a non-`0700` `dir` is
-    /// refused and nothing is ever mutated.
+    /// Proves that `path` can only be replaced by the kubelet (its effective
+    /// UID) or root, so a path verified now still names the same inode when
+    /// an out-of-process runtime resolves it later:
+    ///
+    /// * `path` is absolute, free of `.` / `..`, and strictly beneath
+    ///   `private_root`;
+    /// * every directory from `/` down to `private_root` (exclusive) is owned
+    ///   by root or the kubelet and not group/other-writable — unless it is
+    ///   sticky (`/tmp`) and the next directory is owned by root or the kubelet;
+    /// * `private_root` is a directory owned by the kubelet with mode `0700`;
+    /// * every directory below it down to `path`'s parent is owned by the
+    ///   kubelet and not group/other-writable.
+    ///
+    /// The walk opens each directory fd-relative with `O_NOFOLLOW`, so a
+    /// symlink anywhere fails. The final component itself is not inspected
+    /// (its identity is [`Mount::verify_host_path`]'s job).
     ///
     /// # Errors
-    /// [`ErrorKind::Volume`] naming the violated rule; `Ok(None)` when a
-    /// component is missing and `create` is `false`.
-    pub fn open_root(dir: &Path, create: bool) -> Result<Option<Self>> {
+    /// [`ErrorKind::Volume`] naming the violated rule.
+    pub fn check_private_path(private_root: &Path, path: &Path) -> Result<()> {
+        let (Some(root), Some(full)) = (normal_components(private_root), normal_components(path))
+        else {
+            return Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "{} / private root {}: not a canonical absolute path",
+                    path.display(),
+                    private_root.display()
+                ),
+            ));
+        };
+        let beneath = full.len() > root.len() && full.get(..root.len()) == Some(root.as_slice());
+        let parent = full.get(..full.len().saturating_sub(1)).unwrap_or_default();
+        if !beneath {
+            return Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "{} is not beneath the kubelet-owned private root {}",
+                    path.display(),
+                    private_root.display()
+                ),
+            ));
+        }
+        check_walk(parent, root.len(), path)
+    }
+
+    /// Creates (if missing) the kubelet-private directory `dir` with mode
+    /// `0700` and proves it is one ([`PrivateDir::open_root`]).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] if it cannot be created or is not private.
+    pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+        PrivateDir::open_root(dir, true)?.map(drop).ok_or_else(|| {
+            err(
+                ErrorKind::Volume,
+                format!("{}: private directory vanished", dir.display()),
+            )
+        })
+    }
+
+    /// A kubelet-private directory pinned by an `O_PATH | O_DIRECTORY |
+    /// O_NOFOLLOW | O_CLOEXEC` descriptor whose whole walk from `/` was proven
+    /// ([`Self::open_root`], [`Self::child`]) **before** anything was created,
+    /// tightened or removed in it. Every later mutation — creating a child,
+    /// staging ([`Mount::stage_host_path`]), unstaging, removing — is an `*at`
+    /// call relative to that descriptor, so a symlink or a renamed component
+    /// anywhere on the path can never redirect it outside the verified
+    /// directory.
+    #[derive(Debug)]
+    pub struct PrivateDir {
+        fd: OwnedFd,
+        path: PathBuf,
+    }
+
+    impl AsFd for PrivateDir {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.fd.as_fd()
+        }
+    }
+
+    /// `openat(dir, name)` as a pinned directory; a missing entry is created
+    /// (`mkdirat`, `0700`) when `create` (else `Ok(None)`).
+    fn open_child_dir(
+        dir: BorrowedFd<'_>,
+        name: &std::ffi::OsStr,
+        create: bool,
+    ) -> core::result::Result<Option<OwnedFd>, rk_mount::rustix::io::Errno> {
+        use rk_mount::rustix::fs::{Mode, mkdirat, openat};
+        use rk_mount::rustix::io::Errno;
+        match openat(dir, name, dir_path_flags(), Mode::empty()) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(Errno::NOENT) if create => {
+                match mkdirat(dir, name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e),
+                }
+                openat(dir, name, dir_path_flags(), Mode::empty()).map(Some)
+            }
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Verifies that `child` lives on the exact same mount as `parent` using
+    /// `statx(STATX_MNT_ID)` ([`rk_mount::mount_id`]), refusing any bind mount or
+    /// filesystem crossing at that directory boundary before enumeration or
+    /// mutation. Fails closed if mount identity cannot be read.
+    fn require_same_mount(
+        parent: BorrowedFd<'_>,
+        child: BorrowedFd<'_>,
+        path: &Path,
+    ) -> Result<()> {
+        let parent_mnt = rk_mount::mount_id(parent).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("{}: read parent mount id: {e}", path.display()),
+            )
+        })?;
+        let child_mnt = rk_mount::mount_id(child).map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("{}: read mount id: {e}", path.display()),
+            )
+        })?;
+        if parent_mnt != child_mnt {
+            return Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "{}: mount boundary crossed (parent mount id {parent_mnt}, child mount id {child_mnt}); \
+                 refusing to enumerate or remove mounted directory",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Walks from `/` to `dir` symlink-free (`O_NOFOLLOW | O_DIRECTORY`), proving
+    /// every ancestor is owned by root or `euid` and not group/other-writable
+    /// (unless sticky with a trusted next component). Returns `Ok(None)` when any
+    /// component is missing.
+    fn open_trusted_existing_dir(
+        dir: &Path,
+        euid: u32,
+    ) -> Result<Option<(OwnedFd, rk_mount::rustix::fs::Stat)>> {
         use rk_mount::rustix::fs::{CWD, Mode, fstat, openat};
         const GROUP_OTHER_WRITE: u32 = 0o022;
         const STICKY: u32 = 0o1000;
-        let Some(comps) = normal_components(dir) else {
-            return Err(err(
-                ErrorKind::Volume,
-                format!("{}: not a canonical absolute path", dir.display()),
-            ));
-        };
-        let euid = kubelet_euid();
         let trusted = |uid: u32| uid == 0 || uid == euid;
         let fail = |what: String| {
             err(
@@ -1160,11 +1042,19 @@ impl PrivateDir {
                 ),
             )
         };
+        let Some(comps) = normal_components(dir) else {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("{}: not a canonical absolute path", dir.display()),
+            ));
+        };
+        if comps.is_empty() {
+            return Err(fail("cannot use / as volume root".to_owned()));
+        }
         let mut cur = openat(CWD, "/", dir_path_flags(), Mode::empty())
             .map_err(|e| fail(format!("open /: {e}")))?;
         let mut st = fstat(&cur).map_err(|e| fail(format!("fstat /: {e}")))?;
-        for (depth, c) in comps.iter().enumerate() {
-            // `cur` is an ancestor: proven before anything is created in it.
+        for (depth, &c) in comps.iter().enumerate() {
             let open_to_others = st.st_mode & GROUP_OTHER_WRITE != 0;
             if !trusted(st.st_uid) || (open_to_others && st.st_mode & STICKY == 0) {
                 return Err(fail(format!(
@@ -1172,7 +1062,7 @@ impl PrivateDir {
                     st.st_uid, st.st_mode
                 )));
             }
-            let Some(next) = open_child_dir(cur.as_fd(), c, create).map_err(|e| {
+            let Some(next) = open_child_dir(cur.as_fd(), c, false).map_err(|e| {
                 fail(format!(
                     "component {:?} is not a symlink-free directory: {e}",
                     c
@@ -1191,53 +1081,25 @@ impl PrivateDir {
             cur = next;
             st = next_st;
         }
-        if st.st_uid != euid || st.st_mode & GROUP_OTHER_WRITE != 0 {
-            return Err(fail(format!(
-                "owned by uid {} (kubelet uid {euid}) or group/other-writable (mode {:o})",
-                st.st_uid, st.st_mode
-            )));
-        }
-        if st.st_mode & 0o077 != 0 {
-            if !create {
-                return Err(fail(format!("mode {:o} is not 0700", st.st_mode & 0o7777)));
-            }
-            Self::tighten(&cur).map_err(|e| fail(format!("chmod 0700: {e}")))?;
-        }
-        Ok(Some(Self {
-            fd: cur,
-            path: dir.to_path_buf(),
-        }))
+        Ok(Some((cur, st)))
     }
 
-    /// Walks from `/` to `volume_root` (proving every ancestor symlink-free and
-    /// trusted), pins `volume_root`, then opens `pod_name` relative to the
-    /// pinned `volume_root` fd and `staging_name` relative to the pinned
-    /// `pod_name` fd (`O_NOFOLLOW | O_DIRECTORY`), enforcing
-    /// `statx(STATX_MNT_ID)` mount-ID equality ([`require_same_mount`]) at
-    /// **both** boundaries while keeping parent and child descriptors open:
-    /// * `volume_root` → `pod_name` (refuses a foreign pod tree bind-mounted at
-    ///   `<pod_uid>`);
-    /// * `pod_name` → `staging_name` (refuses a foreign directory bind-mounted
-    ///   at `rustkube-rt-staging`).
-    ///
-    /// Returns `(pod_fd, staging_cname, PrivateDir)` so callers can remove the
-    /// emptied staging directory with `unlinkat(pod_fd, staging_cname,
-    /// AT_REMOVEDIR)` rather than by pathname.
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if `volume_root` is `/` or not canonical,
-    /// `pod_name` or `staging_name` is not a single path component, any
-    /// ancestor is untrusted/symlinked, `staging_name` is not kubelet-owned
-    /// `0700`, or either `volume_root -> pod_name` or `pod_name ->
-    /// staging_name` crosses a mount boundary; `Ok(None)` if any component is
-    /// missing.
-    pub fn open_pod_staging_root_with_parent(
-        volume_root: &Path,
-        pod_name: &str,
-        staging_name: &str,
-    ) -> Result<Option<(OwnedFd, std::ffi::CString, Self)>> {
-        let pod_path = volume_root.join(pod_name);
-        let staging_path = pod_path.join(staging_name);
+    /// Opens existing child directory `name` relative to trusted `parent`
+    /// (`O_NOFOLLOW | O_DIRECTORY`), checks parent ownership/writability and
+    /// sticky-dir child ownership, and enforces `statx(STATX_MNT_ID)` mount-ID
+    /// equality while both descriptors remain open.
+    fn open_same_mount_child(
+        parent: BorrowedFd<'_>,
+        parent_st: &rk_mount::rustix::fs::Stat,
+        parent_path: &Path,
+        name: &str,
+        child_path: &Path,
+        euid: u32,
+    ) -> Result<Option<(OwnedFd, rk_mount::rustix::fs::Stat)>> {
+        use rk_mount::rustix::fs::fstat;
+        const GROUP_OTHER_WRITE: u32 = 0o022;
+        const STICKY: u32 = 0o1000;
+        let trusted = |uid: u32| uid == 0 || uid == euid;
         let fail = |shown: &Path, what: String| {
             err(
                 ErrorKind::Volume,
@@ -1247,356 +1109,520 @@ impl PrivateDir {
                 ),
             )
         };
-        if !is_component(pod_name) {
+        let parent_open = parent_st.st_mode & GROUP_OTHER_WRITE != 0;
+        if !trusted(parent_st.st_uid) || (parent_open && parent_st.st_mode & STICKY == 0) {
             return Err(fail(
+                parent_path,
+                format!(
+                    "parent directory (uid {}, mode {:o}) is writable by others",
+                    parent_st.st_uid, parent_st.st_mode
+                ),
+            ));
+        }
+        let Some(child_fd) = open_child_dir(parent, name.as_ref(), false).map_err(|e| {
+            fail(
+                child_path,
+                format!("component {name:?} is not a symlink-free directory: {e}"),
+            )
+        })?
+        else {
+            return Ok(None);
+        };
+        let child_st =
+            fstat(&child_fd).map_err(|e| fail(child_path, format!("fstat {name:?}: {e}")))?;
+        if parent_open && !trusted(child_st.st_uid) {
+            return Err(fail(
+                child_path,
+                format!(
+                    "{name:?} (uid {}) beneath a sticky shared directory is not owned by root or the kubelet",
+                    child_st.st_uid
+                ),
+            ));
+        }
+        require_same_mount(parent, child_fd.as_fd(), child_path)?;
+        Ok(Some((child_fd, child_st)))
+    }
+
+    impl PrivateDir {
+        /// Opens (creating missing components `0700` when `create`) the
+        /// kubelet-private root `dir`, walking from `/` fd-relative with
+        /// `O_NOFOLLOW` (a symlinked component fails). Each ancestor is proven
+        /// (owned by root or the kubelet and not group/other-writable — unless
+        /// sticky with a trusted next directory) **before** anything is created
+        /// in it; `dir` itself must be owned by the kubelet and not
+        /// group/other-writable. Only then, and only when `create`, are stray
+        /// group/other read/search bits of `dir` tightened to `0700` (through
+        /// the pinned descriptor); without `create` a non-`0700` `dir` is
+        /// refused and nothing is ever mutated.
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] naming the violated rule; `Ok(None)` when a
+        /// component is missing and `create` is `false`.
+        pub fn open_root(dir: &Path, create: bool) -> Result<Option<Self>> {
+            use rk_mount::rustix::fs::{CWD, Mode, fstat, openat};
+            const GROUP_OTHER_WRITE: u32 = 0o022;
+            const STICKY: u32 = 0o1000;
+            let Some(comps) = normal_components(dir) else {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("{}: not a canonical absolute path", dir.display()),
+                ));
+            };
+            let euid = kubelet_euid();
+            let trusted = |uid: u32| uid == 0 || uid == euid;
+            let fail = |what: String| {
+                err(
+                    ErrorKind::Volume,
+                    format!(
+                        "{}: not a kubelet-private directory ({what}); nothing was created or removed in it",
+                        dir.display()
+                    ),
+                )
+            };
+            let mut cur = openat(CWD, "/", dir_path_flags(), Mode::empty())
+                .map_err(|e| fail(format!("open /: {e}")))?;
+            let mut st = fstat(&cur).map_err(|e| fail(format!("fstat /: {e}")))?;
+            for (depth, c) in comps.iter().enumerate() {
+                // `cur` is an ancestor: proven before anything is created in it.
+                let open_to_others = st.st_mode & GROUP_OTHER_WRITE != 0;
+                if !trusted(st.st_uid) || (open_to_others && st.st_mode & STICKY == 0) {
+                    return Err(fail(format!(
+                        "ancestor directory at depth {depth} (uid {}, mode {:o}) is writable by others",
+                        st.st_uid, st.st_mode
+                    )));
+                }
+                let Some(next) = open_child_dir(cur.as_fd(), c, create).map_err(|e| {
+                    fail(format!(
+                        "component {:?} is not a symlink-free directory: {e}",
+                        c
+                    ))
+                })?
+                else {
+                    return Ok(None);
+                };
+                let next_st = fstat(&next).map_err(|e| fail(format!("fstat {c:?}: {e}")))?;
+                if open_to_others && !trusted(next_st.st_uid) {
+                    return Err(fail(format!(
+                        "{c:?} (uid {}) beneath a sticky shared directory is not owned by root or the kubelet",
+                        next_st.st_uid
+                    )));
+                }
+                cur = next;
+                st = next_st;
+            }
+            if st.st_uid != euid || st.st_mode & GROUP_OTHER_WRITE != 0 {
+                return Err(fail(format!(
+                    "owned by uid {} (kubelet uid {euid}) or group/other-writable (mode {:o})",
+                    st.st_uid, st.st_mode
+                )));
+            }
+            if st.st_mode & 0o077 != 0 {
+                if !create {
+                    return Err(fail(format!("mode {:o} is not 0700", st.st_mode & 0o7777)));
+                }
+                Self::tighten(&cur).map_err(|e| fail(format!("chmod 0700: {e}")))?;
+            }
+            Ok(Some(Self {
+                fd: cur,
+                path: dir.to_path_buf(),
+            }))
+        }
+
+        /// Walks from `/` to `volume_root` (proving every ancestor symlink-free and
+        /// trusted), pins `volume_root`, then opens `pod_name` relative to the
+        /// pinned `volume_root` fd and `staging_name` relative to the pinned
+        /// `pod_name` fd (`O_NOFOLLOW | O_DIRECTORY`), enforcing
+        /// `statx(STATX_MNT_ID)` mount-ID equality ([`require_same_mount`]) at
+        /// **both** boundaries while keeping parent and child descriptors open:
+        /// * `volume_root` → `pod_name` (refuses a foreign pod tree bind-mounted at
+        ///   `<pod_uid>`);
+        /// * `pod_name` → `staging_name` (refuses a foreign directory bind-mounted
+        ///   at `rustkube-rt-staging`).
+        ///
+        /// Returns `(pod_fd, staging_cname, PrivateDir)` so callers can remove the
+        /// emptied staging directory with `unlinkat(pod_fd, staging_cname,
+        /// AT_REMOVEDIR)` rather than by pathname.
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if `volume_root` is `/` or not canonical,
+        /// `pod_name` or `staging_name` is not a single path component, any
+        /// ancestor is untrusted/symlinked, `staging_name` is not kubelet-owned
+        /// `0700`, or either `volume_root -> pod_name` or `pod_name ->
+        /// staging_name` crosses a mount boundary; `Ok(None)` if any component is
+        /// missing.
+        pub fn open_pod_staging_root_with_parent(
+            volume_root: &Path,
+            pod_name: &str,
+            staging_name: &str,
+        ) -> Result<Option<(OwnedFd, std::ffi::CString, Self)>> {
+            let pod_path = volume_root.join(pod_name);
+            let staging_path = pod_path.join(staging_name);
+            let fail = |shown: &Path, what: String| {
+                err(
+                    ErrorKind::Volume,
+                    format!(
+                        "{}: not a kubelet-private directory ({what}); nothing was created or removed in it",
+                        shown.display()
+                    ),
+                )
+            };
+            if !is_component(pod_name) {
+                return Err(fail(
+                    &pod_path,
+                    "pod_uid is not a single path component".to_owned(),
+                ));
+            }
+            if !is_component(staging_name) {
+                return Err(fail(
+                    &staging_path,
+                    "staging dir is not a single path component".to_owned(),
+                ));
+            }
+            let euid = kubelet_euid();
+
+            // 1. Pin `volume_root` symlink-free from `/`.
+            let Some((vroot_fd, vroot_st)) = open_trusted_existing_dir(volume_root, euid)? else {
+                return Ok(None);
+            };
+            // 2. Hop `volume_root -> pod_name` (fd-relative + mount-ID boundary check).
+            let Some((pod_fd, pod_st)) = open_same_mount_child(
+                vroot_fd.as_fd(),
+                &vroot_st,
+                volume_root,
+                pod_name,
                 &pod_path,
-                "pod_uid is not a single path component".to_owned(),
-            ));
-        }
-        if !is_component(staging_name) {
-            return Err(fail(
+                euid,
+            )?
+            else {
+                return Ok(None);
+            };
+            drop(vroot_fd);
+            // 3. Hop `pod_name -> staging_name` (fd-relative + mount-ID boundary check + 0700).
+            let Some((staging_fd, staging_st)) = open_same_mount_child(
+                pod_fd.as_fd(),
+                &pod_st,
+                &pod_path,
+                staging_name,
                 &staging_path,
-                "staging dir is not a single path component".to_owned(),
-            ));
-        }
-        let euid = kubelet_euid();
-
-        // 1. Pin `volume_root` symlink-free from `/`.
-        let Some((vroot_fd, vroot_st)) = open_trusted_existing_dir(volume_root, euid)? else {
-            return Ok(None);
-        };
-        // 2. Hop `volume_root -> pod_name` (fd-relative + mount-ID boundary check).
-        let Some((pod_fd, pod_st)) = open_same_mount_child(
-            vroot_fd.as_fd(),
-            &vroot_st,
-            volume_root,
-            pod_name,
-            &pod_path,
-            euid,
-        )?
-        else {
-            return Ok(None);
-        };
-        drop(vroot_fd);
-        // 3. Hop `pod_name -> staging_name` (fd-relative + mount-ID boundary check + 0700).
-        let Some((staging_fd, staging_st)) = open_same_mount_child(
-            pod_fd.as_fd(),
-            &pod_st,
-            &pod_path,
-            staging_name,
-            &staging_path,
-            euid,
-        )?
-        else {
-            return Ok(None);
-        };
-        if staging_st.st_uid != euid || staging_st.st_mode & 0o077 != 0 {
-            return Err(fail(
-                &staging_path,
-                format!(
-                    "owned by uid {} (kubelet uid {euid}) or mode {:o} is not 0700",
-                    staging_st.st_uid,
-                    staging_st.st_mode & 0o7777
-                ),
-            ));
-        }
-        let leaf_name = std::ffi::CString::new(staging_name)
-            .map_err(|e| fail(&staging_path, format!("invalid staging dir name: {e}")))?;
-        Ok(Some((
-            pod_fd,
-            leaf_name,
-            Self {
-                fd: staging_fd,
-                path: staging_path,
-            },
-        )))
-    }
-
-    /// `fchmod(0700)` of the pinned directory (through a readable
-    /// descriptor of `"."` relative to it: no path lookup).
-    fn tighten(fd: &OwnedFd) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
-        use rk_mount::rustix::fs::{Mode, OFlags, fchmod, openat};
-        let rd = openat(
-            fd,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        fchmod(&rd, Mode::from_raw_mode(0o700))
-    }
-
-    /// The verified path (diagnostics, and what a runtime is handed).
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Opens (creating it `0700` when `create`) the private child directory
-    /// `name` relative to this directory's pinned descriptor (`O_NOFOLLOW`:
-    /// a planted symlink fails). It must be owned by the kubelet and carry
-    /// no group/other permission bits.
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] for an invalid name or a child that is a
-    /// symlink / not private; `Ok(None)` if missing and not `create`.
-    pub fn child(&self, name: &str, create: bool) -> Result<Option<Self>> {
-        use rk_mount::rustix::fs::fstat;
-        let path = self.path.join(name);
-        let fail = |what: String| {
-            err(
-                ErrorKind::Volume,
-                format!(
-                    "{}: not a kubelet-private directory ({what}); nothing was created or removed in it",
-                    path.display()
-                ),
-            )
-        };
-        if !is_component(name) {
-            return Err(fail("not a single path component".to_owned()));
-        }
-        let Some(fd) = open_child_dir(self.fd.as_fd(), name.as_ref(), create)
-            .map_err(|e| fail(format!("not a symlink-free directory: {e}")))?
-        else {
-            return Ok(None);
-        };
-        let st = fstat(&fd).map_err(|e| fail(format!("fstat: {e}")))?;
-        if st.st_uid != kubelet_euid() || st.st_mode & 0o077 != 0 {
-            return Err(fail(format!(
-                "uid {}, mode {:o}",
-                st.st_uid,
-                st.st_mode & 0o7777
-            )));
-        }
-        Ok(Some(Self { fd, path }))
-    }
-
-    /// Like [`Self::child`] with `create = false`, and additionally verifies via
-    /// `statx(STATX_MNT_ID)` ([`rk_mount::mount_id`]) that the opened child
-    /// directory lies on the **exact same mount** as `self` (refusing any
-    /// foreign bind mount at `name` **before** enumerating or unlinking).
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if `name` is invalid, a symlink, not private, or
-    /// crosses a mount boundary; `Ok(None)` if missing.
-    pub fn child_same_mount(&self, name: &str) -> Result<Option<Self>> {
-        let Some(child) = self.child(name, false)? else {
-            return Ok(None);
-        };
-        require_same_mount(self.fd.as_fd(), child.fd.as_fd(), &child.path)?;
-        Ok(Some(child))
-    }
-
-    /// Reads at most `limit` entry names directly beneath this directory,
-    /// bounding memory and work **while** enumerating rather than after
-    /// collecting the whole directory. Returns `(batch, has_more)`, where
-    /// `has_more` is `true` iff at least one additional entry remained unread.
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if the directory cannot be read.
-    pub fn entries_bounded(&self, limit: usize) -> Result<(Vec<std::ffi::CString>, bool)> {
-        use rk_mount::rustix::fs::{Dir, Mode, OFlags, openat};
-        let rd_err = |e: &dyn core::fmt::Display| {
-            err(
-                ErrorKind::Volume,
-                format!("read {}: {e}", self.path.display()),
-            )
-        };
-        // `"."` of the pinned descriptor: the verified directory itself.
-        let rd = openat(
-            &self.fd,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| rd_err(&e))?;
-        let mut dir = Dir::new(rd).map_err(|e| rd_err(&e))?;
-        let mut out = Vec::with_capacity(limit.min(64));
-        let mut has_more = false;
-        while let Some(ent) = dir.read() {
-            let ent = ent.map_err(|e| rd_err(&e))?;
-            let name = ent.file_name();
-            if name.to_bytes() == b"." || name.to_bytes() == b".." {
-                continue;
+                euid,
+            )?
+            else {
+                return Ok(None);
+            };
+            if staging_st.st_uid != euid || staging_st.st_mode & 0o077 != 0 {
+                return Err(fail(
+                    &staging_path,
+                    format!(
+                        "owned by uid {} (kubelet uid {euid}) or mode {:o} is not 0700",
+                        staging_st.st_uid,
+                        staging_st.st_mode & 0o7777
+                    ),
+                ));
             }
-            if out.len() >= limit {
-                has_more = true;
-                break;
-            }
-            out.push(name.to_owned());
+            let leaf_name = std::ffi::CString::new(staging_name)
+                .map_err(|e| fail(&staging_path, format!("invalid staging dir name: {e}")))?;
+            Ok(Some((
+                pod_fd,
+                leaf_name,
+                Self {
+                    fd: staging_fd,
+                    path: staging_path,
+                },
+            )))
         }
-        Ok((out, has_more))
-    }
 
-    /// Names of every entry directly beneath this directory.
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if it cannot be read.
-    pub fn entries(&self) -> Result<Vec<std::ffi::CString>> {
-        use rk_mount::rustix::fs::{Dir, Mode, OFlags, openat};
-        let rd_err = |e: &dyn core::fmt::Display| {
-            err(
-                ErrorKind::Volume,
-                format!("read {}: {e}", self.path.display()),
+        /// `fchmod(0700)` of the pinned directory (through a readable
+        /// descriptor of `"."` relative to it: no path lookup).
+        fn tighten(fd: &OwnedFd) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
+            use rk_mount::rustix::fs::{Mode, OFlags, fchmod, openat};
+            let rd = openat(
+                fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            fchmod(&rd, Mode::from_raw_mode(0o700))
+        }
+
+        /// The verified path (diagnostics, and what a runtime is handed).
+        #[must_use]
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Opens (creating it `0700` when `create`) the private child directory
+        /// `name` relative to this directory's pinned descriptor (`O_NOFOLLOW`:
+        /// a planted symlink fails). It must be owned by the kubelet and carry
+        /// no group/other permission bits.
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] for an invalid name or a child that is a
+        /// symlink / not private; `Ok(None)` if missing and not `create`.
+        pub fn child(&self, name: &str, create: bool) -> Result<Option<Self>> {
+            use rk_mount::rustix::fs::fstat;
+            let path = self.path.join(name);
+            let fail = |what: String| {
+                err(
+                    ErrorKind::Volume,
+                    format!(
+                        "{}: not a kubelet-private directory ({what}); nothing was created or removed in it",
+                        path.display()
+                    ),
+                )
+            };
+            if !is_component(name) {
+                return Err(fail("not a single path component".to_owned()));
+            }
+            let Some(fd) = open_child_dir(self.fd.as_fd(), name.as_ref(), create)
+                .map_err(|e| fail(format!("not a symlink-free directory: {e}")))?
+            else {
+                return Ok(None);
+            };
+            let st = fstat(&fd).map_err(|e| fail(format!("fstat: {e}")))?;
+            if st.st_uid != kubelet_euid() || st.st_mode & 0o077 != 0 {
+                return Err(fail(format!(
+                    "uid {}, mode {:o}",
+                    st.st_uid,
+                    st.st_mode & 0o7777
+                )));
+            }
+            Ok(Some(Self { fd, path }))
+        }
+
+        /// Like [`Self::child`] with `create = false`, and additionally verifies via
+        /// `statx(STATX_MNT_ID)` ([`rk_mount::mount_id`]) that the opened child
+        /// directory lies on the **exact same mount** as `self` (refusing any
+        /// foreign bind mount at `name` **before** enumerating or unlinking).
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if `name` is invalid, a symlink, not private, or
+        /// crosses a mount boundary; `Ok(None)` if missing.
+        pub fn child_same_mount(&self, name: &str) -> Result<Option<Self>> {
+            let Some(child) = self.child(name, false)? else {
+                return Ok(None);
+            };
+            require_same_mount(self.fd.as_fd(), child.fd.as_fd(), &child.path)?;
+            Ok(Some(child))
+        }
+
+        /// Reads at most `limit` entry names directly beneath this directory,
+        /// bounding memory and work **while** enumerating rather than after
+        /// collecting the whole directory. Returns `(batch, has_more)`, where
+        /// `has_more` is `true` iff at least one additional entry remained unread.
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if the directory cannot be read.
+        pub fn entries_bounded(&self, limit: usize) -> Result<(Vec<std::ffi::CString>, bool)> {
+            use rk_mount::rustix::fs::{Dir, Mode, OFlags, openat};
+            let rd_err = |e: &dyn core::fmt::Display| {
+                err(
+                    ErrorKind::Volume,
+                    format!("read {}: {e}", self.path.display()),
+                )
+            };
+            // `"."` of the pinned descriptor: the verified directory itself.
+            let rd = openat(
+                &self.fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
             )
-        };
-        // `"."` of the pinned descriptor: the verified directory itself.
-        let rd = openat(
-            &self.fd,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| rd_err(&e))?;
-        let mut dir = Dir::new(rd).map_err(|e| rd_err(&e))?;
-        let mut out = Vec::new();
-        while let Some(ent) = dir.read() {
-            let ent = ent.map_err(|e| rd_err(&e))?;
-            let name = ent.file_name();
-            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            .map_err(|e| rd_err(&e))?;
+            let mut dir = Dir::new(rd).map_err(|e| rd_err(&e))?;
+            let mut out = Vec::with_capacity(limit.min(64));
+            let mut has_more = false;
+            while let Some(ent) = dir.read() {
+                let ent = ent.map_err(|e| rd_err(&e))?;
+                let name = ent.file_name();
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
+                if out.len() >= limit {
+                    has_more = true;
+                    break;
+                }
                 out.push(name.to_owned());
             }
+            Ok((out, has_more))
         }
-        Ok(out)
-    }
 
-    /// Detaches (`MNT_DETACH | UMOUNT_NOFOLLOW` of the fd-anchored
-    /// `/proc/self/fd/<dir>/<name>`) and removes (`unlinkat`) every entry
-    /// [`Mount::stage_host_path`] published directly beneath this
-    /// directory. Entries are never recursed into, so a staging that could
-    /// not be detached fails (`EBUSY` / `ENOTEMPTY`) instead of touching
-    /// the volume's contents, and a planted symlink is only unlinked
-    /// (never followed).
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if an entry cannot be detached or removed.
-    pub fn unstage_entries(&self) -> Result<()> {
-        for name in self.entries()? {
-            self.unstage_entry(&name)?;
-        }
-        Ok(())
-    }
-
-    /// Bounded version of [`Self::unstage_entries`]: reads and processes at
-    /// most `limit` entries per pass ([`Self::entries_bounded`]), returning
-    /// `Ok(true)` when more entries remain so retries make monotonic forward
-    /// progress without unbounded memory or per-pass work.
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if an entry cannot be detached or removed.
-    pub fn unstage_entries_bounded(&self, limit: usize) -> Result<bool> {
-        let (batch, has_more) = self.entries_bounded(limit)?;
-        for name in batch {
-            self.unstage_entry(&name)?;
-        }
-        Ok(has_more)
-    }
-
-    fn unstage_entry(&self, name: &std::ffi::CStr) -> Result<()> {
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-
-        use rk_mount::rustix::fs::{AtFlags, FileType, statat};
-        use rk_mount::rustix::io::Errno;
-        use rk_mount::rustix::mount::{UnmountFlags, unmount};
-        let os = std::ffi::OsStr::from_bytes(name.to_bytes());
-        let shown = self.path.join(os);
-        let rm_err = |e: &dyn core::fmt::Display| {
-            err(
-                ErrorKind::Volume,
-                format!("unstage {}: {e}", shown.display()),
+        /// Names of every entry directly beneath this directory.
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if it cannot be read.
+        pub fn entries(&self) -> Result<Vec<std::ffi::CString>> {
+            use rk_mount::rustix::fs::{Dir, Mode, OFlags, openat};
+            let rd_err = |e: &dyn core::fmt::Display| {
+                err(
+                    ErrorKind::Volume,
+                    format!("read {}: {e}", self.path.display()),
+                )
+            };
+            // `"."` of the pinned descriptor: the verified directory itself.
+            let rd = openat(
+                &self.fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
             )
-        };
-        let anchored = PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd())).join(os);
-        // EINVAL: not (or no longer) a mount point; EPERM: no mount
-        // privileges (then nothing was staged — and removing a mount point
-        // that is still attached fails with EBUSY below, never touching the
-        // volume); ENOENT: already gone.
-        match unmount(&anchored, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
-            Ok(()) | Err(Errno::INVAL | Errno::NOENT | Errno::PERM) => {}
-            Err(e) => return Err(rm_err(&e)),
+            .map_err(|e| rd_err(&e))?;
+            let mut dir = Dir::new(rd).map_err(|e| rd_err(&e))?;
+            let mut out = Vec::new();
+            while let Some(ent) = dir.read() {
+                let ent = ent.map_err(|e| rd_err(&e))?;
+                let name = ent.file_name();
+                if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                    out.push(name.to_owned());
+                }
+            }
+            Ok(out)
         }
-        let st = match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) => st,
-            Err(Errno::NOENT) => return Ok(()),
-            Err(e) => return Err(rm_err(&e)),
-        };
-        let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
-        self.unlink(name, is_dir).map_err(|e| rm_err(&e))
-    }
 
-    /// `unlinkat` of entry `name` (`AT_REMOVEDIR` for a directory); a
-    /// missing entry is success.
-    fn unlink(
-        &self,
-        name: &std::ffi::CStr,
-        is_dir: bool,
-    ) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
-        use rk_mount::rustix::fs::{AtFlags, unlinkat};
-        use rk_mount::rustix::io::Errno;
-        let flags = if is_dir {
-            AtFlags::REMOVEDIR
-        } else {
-            AtFlags::empty()
-        };
-        match unlinkat(&self.fd, name, flags) {
-            Ok(()) | Err(Errno::NOENT) => Ok(()),
-            Err(e) => Err(e),
+        /// Detaches (`MNT_DETACH | UMOUNT_NOFOLLOW` of the fd-anchored
+        /// `/proc/self/fd/<dir>/<name>`) and removes (`unlinkat`) every entry
+        /// [`Mount::stage_host_path`] published directly beneath this
+        /// directory. Entries are never recursed into, so a staging that could
+        /// not be detached fails (`EBUSY` / `ENOTEMPTY`) instead of touching
+        /// the volume's contents, and a planted symlink is only unlinked
+        /// (never followed).
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if an entry cannot be detached or removed.
+        pub fn unstage_entries(&self) -> Result<()> {
+            for name in self.entries()? {
+                self.unstage_entry(&name)?;
+            }
+            Ok(())
         }
-    }
 
-    /// Unstages ([`Self::unstage_entries`]) and removes the private child
-    /// directory `name`; a missing child is success. Refuses any mount-ID
-    /// change at `name` ([`Self::child_same_mount`]) before enumerating.
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if it is not private, crosses a mount boundary, or
-    /// cannot be emptied / removed.
-    pub fn remove_staging_child(&self, name: &str) -> Result<()> {
-        let Some(child) = self.child_same_mount(name)? else {
-            return Ok(());
-        };
-        child.unstage_entries()?;
-        drop(child);
-        let c = std::ffi::CString::new(name)
-            .map_err(|e| err(ErrorKind::Volume, format!("{}: {e}", self.path.display())))?;
-        self.unlink(&c, true).map_err(|e| {
-            err(
-                ErrorKind::Volume,
-                format!("remove {}: {e}", self.path.join(name).display()),
-            )
-        })
-    }
-
-    /// Bounded, mount-boundary-checked version of [`Self::remove_staging_child`]:
-    /// refuses any symlink or mount-ID change at child `name`
-    /// ([`Self::child_same_mount`]) **before** enumerating, drains at most
-    /// `max_slots` entries per pass ([`Self::unstage_entries_bounded`]), and
-    /// unlinks `name` relative to `self.fd` once drained. Returns `Ok(true)` if
-    /// more slots remain for the next retry pass (strict forward progress).
-    ///
-    /// # Errors
-    /// [`ErrorKind::Volume`] if `name` is not private, crosses a mount boundary,
-    /// or an entry cannot be detached / removed.
-    pub fn remove_staging_child_bounded(&self, name: &str, max_slots: usize) -> Result<bool> {
-        let Some(child) = self.child_same_mount(name)? else {
-            return Ok(false);
-        };
-        let has_more = child.unstage_entries_bounded(max_slots)?;
-        drop(child);
-        if has_more {
-            return Ok(true);
+        /// Bounded version of [`Self::unstage_entries`]: reads and processes at
+        /// most `limit` entries per pass ([`Self::entries_bounded`]), returning
+        /// `Ok(true)` when more entries remain so retries make monotonic forward
+        /// progress without unbounded memory or per-pass work.
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if an entry cannot be detached or removed.
+        pub fn unstage_entries_bounded(&self, limit: usize) -> Result<bool> {
+            let (batch, has_more) = self.entries_bounded(limit)?;
+            for name in batch {
+                self.unstage_entry(&name)?;
+            }
+            Ok(has_more)
         }
-        let c = std::ffi::CString::new(name)
-            .map_err(|e| err(ErrorKind::Volume, format!("{}: {e}", self.path.display())))?;
-        self.unlink(&c, true).map_err(|e| {
-            err(
-                ErrorKind::Volume,
-                format!("remove {}: {e}", self.path.join(name).display()),
-            )
-        })?;
-        Ok(false)
+
+        fn unstage_entry(&self, name: &std::ffi::CStr) -> Result<()> {
+            use std::os::fd::AsRawFd as _;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            use rk_mount::rustix::fs::{AtFlags, FileType, statat};
+            use rk_mount::rustix::io::Errno;
+            use rk_mount::rustix::mount::{UnmountFlags, unmount};
+            let os = std::ffi::OsStr::from_bytes(name.to_bytes());
+            let shown = self.path.join(os);
+            let rm_err = |e: &dyn core::fmt::Display| {
+                err(
+                    ErrorKind::Volume,
+                    format!("unstage {}: {e}", shown.display()),
+                )
+            };
+            let anchored = PathBuf::from(format!("/proc/self/fd/{}", self.fd.as_raw_fd())).join(os);
+            // EINVAL: not (or no longer) a mount point; EPERM: no mount
+            // privileges (then nothing was staged — and removing a mount point
+            // that is still attached fails with EBUSY below, never touching the
+            // volume); ENOENT: already gone.
+            match unmount(&anchored, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
+                Ok(()) | Err(Errno::INVAL | Errno::NOENT | Errno::PERM) => {}
+                Err(e) => return Err(rm_err(&e)),
+            }
+            let st = match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(Errno::NOENT) => return Ok(()),
+                Err(e) => return Err(rm_err(&e)),
+            };
+            let is_dir = FileType::from_raw_mode(st.st_mode) == FileType::Directory;
+            self.unlink(name, is_dir).map_err(|e| rm_err(&e))
+        }
+
+        /// `unlinkat` of entry `name` (`AT_REMOVEDIR` for a directory); a
+        /// missing entry is success.
+        fn unlink(
+            &self,
+            name: &std::ffi::CStr,
+            is_dir: bool,
+        ) -> core::result::Result<(), rk_mount::rustix::io::Errno> {
+            use rk_mount::rustix::fs::{AtFlags, unlinkat};
+            use rk_mount::rustix::io::Errno;
+            let flags = if is_dir {
+                AtFlags::REMOVEDIR
+            } else {
+                AtFlags::empty()
+            };
+            match unlinkat(&self.fd, name, flags) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Unstages ([`Self::unstage_entries`]) and removes the private child
+        /// directory `name`; a missing child is success. Refuses any mount-ID
+        /// change at `name` ([`Self::child_same_mount`]) before enumerating.
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if it is not private, crosses a mount boundary, or
+        /// cannot be emptied / removed.
+        pub fn remove_staging_child(&self, name: &str) -> Result<()> {
+            let Some(child) = self.child_same_mount(name)? else {
+                return Ok(());
+            };
+            child.unstage_entries()?;
+            drop(child);
+            let c = std::ffi::CString::new(name)
+                .map_err(|e| err(ErrorKind::Volume, format!("{}: {e}", self.path.display())))?;
+            self.unlink(&c, true).map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("remove {}: {e}", self.path.join(name).display()),
+                )
+            })
+        }
+
+        /// Bounded, mount-boundary-checked version of [`Self::remove_staging_child`]:
+        /// refuses any symlink or mount-ID change at child `name`
+        /// ([`Self::child_same_mount`]) **before** enumerating, drains at most
+        /// `max_slots` entries per pass ([`Self::unstage_entries_bounded`]), and
+        /// unlinks `name` relative to `self.fd` once drained. Returns `Ok(true)` if
+        /// more slots remain for the next retry pass (strict forward progress).
+        ///
+        /// # Errors
+        /// [`ErrorKind::Volume`] if `name` is not private, crosses a mount boundary,
+        /// or an entry cannot be detached / removed.
+        pub fn remove_staging_child_bounded(&self, name: &str, max_slots: usize) -> Result<bool> {
+            let Some(child) = self.child_same_mount(name)? else {
+                return Ok(false);
+            };
+            let has_more = child.unstage_entries_bounded(max_slots)?;
+            drop(child);
+            if has_more {
+                return Ok(true);
+            }
+            let c = std::ffi::CString::new(name)
+                .map_err(|e| err(ErrorKind::Volume, format!("{}: {e}", self.path.display())))?;
+            self.unlink(&c, true).map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("remove {}: {e}", self.path.join(name).display()),
+                )
+            })?;
+            Ok(false)
+        }
     }
 }
+#[cfg(target_os = "linux")]
+use linux_private_dir::dir_path_flags;
+#[cfg(all(test, target_os = "linux"))]
+use linux_private_dir::kubelet_euid;
+#[cfg(target_os = "linux")]
+pub use linux_private_dir::{PrivateDir, check_private_path, ensure_private_dir};
 
 /// Effective seccomp profile resolved from container + pod `securityContext`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1717,6 +1743,8 @@ pub struct SecurityConfig {
     pub seccomp_profile: SeccompProfile,
     /// Effective `AppArmor` profile (F-286).
     pub apparmor_profile: AppArmorProfile,
+    /// Effective Windows container security options (`None` for Linux containers).
+    pub windows: Option<WindowsSecurityOptions>,
 }
 
 /// cgroup limits.
@@ -2742,245 +2770,5 @@ pub(crate) fn private_test_tmp(prefix: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn user_namespace_mappings_must_isolate() {
-        let r = |host_id, container_id, length| IdMapping {
-            host_id,
-            container_id,
-            length,
-        };
-        let ok = UserNamespaceMapping {
-            uids: vec![r(65_536, 0, 65_536)],
-            gids: vec![r(65_536, 0, 65_536)],
-        };
-        assert!(ok.is_valid());
-        for bad in [
-            UserNamespaceMapping::default(),
-            UserNamespaceMapping {
-                gids: Vec::new(),
-                ..ok.clone()
-            },
-            UserNamespaceMapping {
-                uids: vec![r(0, 0, 65_536)],
-                ..ok.clone()
-            },
-            UserNamespaceMapping {
-                gids: vec![r(1, 0, 0)],
-                ..ok.clone()
-            },
-            UserNamespaceMapping {
-                uids: vec![r(u32::MAX, 0, 2)],
-                ..ok
-            },
-        ] {
-            assert!(!bad.is_valid(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn private_paths_need_a_kubelet_owned_0700_root_and_immutable_parents() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let chmod = |p: &Path, m: u32| {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
-        };
-        let Some(base) = super::private_test_tmp("rk-kubelet-private") else {
-            return;
-        };
-        let root = base.join("root");
-        let vol = root.join("pods/u/volumes/v");
-        // Explicit 0755: never the host umask (a `002` one makes them
-        // group-writable, which the walk below rightly refuses).
-        crate::volumes::create_kubelet_dirs(&vol).expect("mkdir");
-        chmod(&base, 0o755);
-        chmod(&root, 0o700);
-        check_private_path(&root, &vol).expect("private");
-        // The private root must be 0700.
-        chmod(&root, 0o750);
-        assert!(check_private_path(&root, &vol).is_err());
-        chmod(&root, 0o700);
-        // No group/other-writable directory on the way.
-        chmod(&root.join("pods"), 0o777);
-        assert!(check_private_path(&root, &vol).is_err());
-        chmod(&root.join("pods"), 0o755);
-        chmod(&base, 0o777);
-        assert!(check_private_path(&root, &vol).is_err(), "mutable ancestor");
-        chmod(&base, 0o755);
-        // Strictly beneath the root, canonical, symlink-free.
-        assert!(check_private_path(&root, &root).is_err());
-        assert!(check_private_path(&root, &base.join("elsewhere")).is_err());
-        assert!(check_private_path(&root, &root.join("pods/../pods/u")).is_err());
-        std::os::unix::fs::symlink(root.join("pods"), root.join("link")).expect("symlink");
-        assert!(check_private_path(&root, &root.join("link/u/volumes/v")).is_err());
-        // A private staging directory is created / tightened to 0700.
-        let stage = base.join("stage/a");
-        ensure_private_dir(&stage).expect("stage dir");
-        let mode = std::fs::metadata(&stage)
-            .expect("stat")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o700);
-        chmod(&stage, 0o755);
-        ensure_private_dir(&stage).expect("tightened");
-        let parent = PrivateDir::open_root(&base.join("stage"), false)
-            .expect("private")
-            .expect("present");
-        parent.remove_staging_child("a").expect("empty dir removed");
-        assert!(!stage.exists());
-        parent
-            .remove_staging_child("a")
-            .expect("missing is success");
-        let _cleanup = std::fs::remove_dir_all(&base).is_err();
-    }
-
-    /// Astra R3 P1-7: staging setup and cleanup are anchored at verified
-    /// directory descriptors — a symlink anywhere in a pre-existing staging
-    /// hierarchy (root, pod or container level) or a group/other-writable
-    /// ancestor is refused before any `mkdir` / `chmod` / `unlink`, and no
-    /// entry outside the verified directory is ever removed or changed.
-    #[test]
-    fn staging_dirs_refuse_symlinks_and_mutable_ancestors_before_mutating() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
-        let mode = |p: &Path| {
-            std::fs::symlink_metadata(p)
-                .expect("stat")
-                .permissions()
-                .mode()
-                & 0o7777
-        };
-        let base = std::fs::canonicalize(std::env::temp_dir())
-            .expect("tmp")
-            .join(format!("rk-kubelet-stage-sym-{}", std::process::id()));
-        let _fresh = std::fs::remove_dir_all(&base).is_err();
-        std::fs::create_dir_all(&base).expect("mkdir");
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        // A victim directory outside the staging hierarchy, with entries
-        // that a path-based cleanup following a symlink would delete.
-        let victim = base.join("victim");
-        std::fs::create_dir_all(victim.join("c1/0")).expect("victim");
-        std::fs::write(victim.join("c1/keep"), b"x").expect("victim file");
-        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let intact = |why: &str| {
-            assert!(victim.join("c1/0").is_dir(), "{why}: victim entry kept");
-            assert!(victim.join("c1/keep").is_file(), "{why}: victim file kept");
-            assert_eq!(mode(&victim), 0o755, "{why}: victim never chmodded");
-        };
-
-        // 1. The staging root itself is a symlink to the victim.
-        let root_link = base.join("root-link");
-        symlink(&victim, &root_link).expect("symlink");
-        assert_eq!(
-            PrivateDir::open_root(&root_link, true)
-                .expect_err("symlinked root")
-                .kind(),
-            ErrorKind::Volume
-        );
-        assert!(PrivateDir::open_root(&root_link, false).is_err());
-        assert!(ensure_private_dir(&root_link).is_err());
-        intact("symlinked root");
-
-        // 2. A symlinked ancestor of the staging root.
-        let anc_link = base.join("anc-link");
-        symlink(&base, &anc_link).expect("symlink");
-        assert!(PrivateDir::open_root(&anc_link.join("victim"), true).is_err());
-        intact("symlinked ancestor");
-
-        // 3. A pod-level symlink inside a genuine private root.
-        let root = base.join("staging");
-        let pr = PrivateDir::open_root(&root, true)
-            .expect("private root")
-            .expect("created");
-        assert_eq!(mode(&root), 0o700);
-        symlink(&victim, root.join("pod")).expect("symlink");
-        assert!(pr.child("pod", false).is_err(), "symlinked pod dir");
-        assert!(pr.child("pod", true).is_err(), "never replaced or followed");
-        assert!(pr.remove_staging_child("pod").is_err());
-        intact("symlinked pod dir");
-
-        // 4. A container-level symlink inside a genuine pod directory.
-        let pod = pr.child("pod2", true).expect("pod").expect("created");
-        symlink(victim.join("c1"), root.join("pod2/c1")).expect("symlink");
-        assert!(pod.remove_staging_child("c1").is_err());
-        intact("symlinked container dir");
-        // Unstaging the pod directory's entries only unlinks the planted
-        // symlink itself (never its target).
-        pod.unstage_entries().expect("unlinks the link");
-        assert!(std::fs::symlink_metadata(root.join("pod2/c1")).is_err());
-        intact("unlinked symlink entry");
-
-        // 5. A group/other-writable (non-sticky) ancestor: refused before
-        // anything is created beneath it.
-        let open = base.join("open");
-        std::fs::create_dir_all(&open).expect("mkdir");
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
-        assert!(PrivateDir::open_root(&open.join("staging"), true).is_err());
-        assert!(!open.join("staging").exists(), "nothing created");
-        assert_eq!(mode(&open), 0o777, "never chmodded");
-
-        // 6. A non-private existing root is refused (never tightened)
-        // without `create`.
-        let loose = base.join("loose");
-        std::fs::create_dir_all(&loose).expect("mkdir");
-        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o750)).expect("chmod");
-        assert!(PrivateDir::open_root(&loose, false).is_err());
-        assert_eq!(mode(&loose), 0o750, "cleanup never mutates");
-        let _cleanup = std::fs::remove_dir_all(&base).is_err();
-    }
-
-    /// Astra R3 P2-3: credential material is scrubbed from runtime error
-    /// text — the known secret values, the base64 `user:pass` pair and any
-    /// `Basic` / `Bearer` token.
-    #[test]
-    fn pull_errors_are_scrubbed_of_credentials() {
-        assert_eq!(base64_std(b"user:pass"), "dXNlcjpwYXNz");
-        assert_eq!(base64_std(b"a"), "YQ==");
-        assert_eq!(base64_std(b"ab"), "YWI=");
-        let auth = RegistryAuth {
-            username: "user".to_owned(),
-            password: "pass".to_owned(),
-            auth: "QUxMOlNFQ1JFVA==".to_owned(),
-            server_address: String::new(),
-            identity_token: "id-tok-123".to_owned(),
-            registry_token: "reg.tok.456".to_owned(),
-        };
-        let msg = "pull failed: password pass, auth QUxMOlNFQ1JFVA==, identity id-tok-123, \
-                   token reg.tok.456, header Authorization: Basic dXNlcjpwYXNz; \
-                   www-authenticate: Bearer other.jwt.value done";
-        let out = redact_credentials(msg, Some(&auth));
-        for secret in [
-            "pass,",
-            "QUxMOlNFQ1JFVA",
-            "id-tok-123",
-            "reg.tok.456",
-            "dXNlcjpwYXNz",
-            "other.jwt.value",
-        ] {
-            assert!(!out.contains(secret), "{secret} leaked: {out}");
-        }
-        assert!(out.starts_with("pull failed: "), "{out}");
-        assert!(out.ends_with(" done"), "{out}");
-        assert!(out.contains(REDACTED));
-        // Without a credential only authorization tokens are scrubbed.
-        assert_eq!(
-            redact_credentials("BEARER abc.def x", None),
-            "BEARER <redacted> x"
-        );
-        assert_eq!(
-            redact_credentials("no secrets here", None),
-            "no secrets here"
-        );
-    }
-
-    #[test]
-    fn container_ids_are_uid_scoped_and_round_trip_attempts() {
-        let a = container_id("uid-1", "app", 0);
-        let b = container_id("uid-2", "app", 0);
-        assert_ne!(a, b, "same name, different pod UID must never alias");
-        assert!(a.len() <= MAX_CONTAINER_ID);
-        assert_eq!(parse_attempt(&container_id("u", "c", 17)), 17);
-        assert_eq!(parse_attempt("foreign"), 0);
-        assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
-    }
-}
+#[path = "runtime_tests.rs"]
+mod tests;

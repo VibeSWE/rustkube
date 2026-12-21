@@ -6,7 +6,22 @@ use std::collections::BTreeMap;
 
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::wellknown::{Format, Quantity};
+#[cfg(target_os = "linux")]
 use rk_device_plugin::api::is_extended_resource_name;
+
+#[cfg(not(target_os = "linux"))]
+fn is_extended_resource_name(name: &str) -> bool {
+    let Some((domain, res)) = name.split_once('/') else {
+        return false;
+    };
+    if domain.is_empty() || res.is_empty() || res.contains('/') {
+        return false;
+    }
+    !(domain == "kubernetes.io"
+        || domain.ends_with(".kubernetes.io")
+        || domain == "requests"
+        || domain.starts_with("requests."))
+}
 
 use super::KUBELET_RESOURCES;
 

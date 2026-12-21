@@ -315,7 +315,7 @@ const TIER1_EXACT: &[&str] = &[
 /// other non-test workspace crate may reach them through its resolved normal
 /// dependency closure. Wiring one into a binary must go through a
 /// non-default Cargo feature.
-pub const OPT_IN_BACKEND_CRATES: &[&str] = &["rustkube-cri-client"];
+pub const OPT_IN_BACKEND_CRATES: &[&str] = &["rustkube-cri-client", "rustkube-cri-server"];
 
 /// Returns `true` if `name` is in [`OPT_IN_BACKEND_CRATES`].
 #[must_use]

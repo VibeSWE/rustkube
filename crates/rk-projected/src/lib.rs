@@ -37,17 +37,18 @@ mod hostpath;
 mod payload;
 mod sources;
 mod token;
+#[cfg(target_os = "linux")]
 mod writer;
 
 pub use emptydir::{
-    EMPTY_DIR_MODE, EMPTY_DIR_TMPFS_MODE, EmptyDirMedium, EmptyDirVolume, empty_dir_mode,
-    setup_empty_dir, setup_memory_backed_dir, setup_volume_dir, validate_volume_name,
+    EMPTY_DIR_MODE, EMPTY_DIR_TMPFS_MODE, EmptyDirMedium, empty_dir_mode, validate_volume_name,
 };
+#[cfg(target_os = "linux")]
+pub use emptydir::{EmptyDirVolume, setup_empty_dir, setup_memory_backed_dir, setup_volume_dir};
 pub use error::{Error, Result};
-pub use hostpath::{
-    HOST_PATH_DIR_MODE, HOST_PATH_FILE_MODE, HostPathType, host_path_mount_attrs,
-    prepare_host_path, validate_host_path,
-};
+pub use hostpath::{HOST_PATH_DIR_MODE, HOST_PATH_FILE_MODE, HostPathType, validate_host_path};
+#[cfg(target_os = "linux")]
+pub use hostpath::{host_path_mount_attrs, prepare_host_path};
 pub use payload::{
     FileProjection, MAX_FILE_NAME_LENGTH, MAX_MODE, MAX_PATH_DEPTH, MAX_PATH_LENGTH, Payload,
     clean_item_path, top_level, validate_item_path, validate_mode, validate_payload,
@@ -61,7 +62,10 @@ pub use sources::{
     configmap_payload, deduplicate_pem_certificates, downward_api_payload, format_map, go_quote,
     pod_certificate_payload, projected_payload, secret_payload, token_file_mode, token_payload,
 };
-pub use token::{MAX_REFRESH_INTERVAL_SECONDS, TokenLifetime, TokenRotator, unix_seconds};
+#[cfg(target_os = "linux")]
+pub use token::TokenRotator;
+pub use token::{MAX_REFRESH_INTERVAL_SECONDS, TokenLifetime, unix_seconds};
+#[cfg(target_os = "linux")]
 pub use writer::{
     AtomicWriter, DATA_DIR_NAME, NEW_DATA_DIR_NAME, SweepReport, WriteOutcome, is_generation_name,
     utc_timestamp,

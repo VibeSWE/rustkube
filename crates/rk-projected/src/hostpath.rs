@@ -2,8 +2,11 @@
 //! `O_PATH` fd so the later bind mount ([`rk_mount::clone_tree`]) publishes
 //! exactly what was validated (no check-then-mount TOCTOU).
 
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::fd::OwnedFd;
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::fs::{self, CWD, FileType, Mode, OFlags, ResolveFlags};
+#[cfg(target_os = "linux")]
 use rk_mount::{Errno, MountAttrs, Resolved};
 
 use crate::error::{Error, Result};
@@ -52,6 +55,7 @@ impl HostPathType {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn expected(self) -> Option<FileType> {
         match self {
             Self::Unset => None,
@@ -64,6 +68,7 @@ impl HostPathType {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn type_name(t: FileType) -> &'static str {
     match t {
         FileType::Directory => "found a directory",
@@ -99,6 +104,7 @@ pub fn validate_host_path(path: &str, ty: HostPathType) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn open_host(path: &str, oflags: OFlags, mode: Mode) -> core::result::Result<OwnedFd, Errno> {
     // Host paths are administrator-chosen and may legitimately traverse
     // symlinks (`/var/run -> /run`); magic links are still refused.
@@ -111,6 +117,7 @@ fn open_host(path: &str, oflags: OFlags, mode: Mode) -> core::result::Result<Own
     )
 }
 
+#[cfg(target_os = "linux")]
 fn mkdir_all(path: &str) -> Result<()> {
     let mut cur = open_host("/", OFlags::PATH | OFlags::DIRECTORY, Mode::empty())
         .map_err(Error::sys("openat2(/)"))?;
@@ -145,6 +152,7 @@ fn mkdir_all(path: &str) -> Result<()> {
 /// # Errors
 /// [`Error::HostPath`] on validation / type mismatch, [`Error::Mount`] on
 /// syscall failures.
+#[cfg(target_os = "linux")]
 pub fn prepare_host_path(path: &str, ty: HostPathType) -> Result<Resolved> {
     validate_host_path(path, ty)?;
     let bad = |reason| Error::HostPath {
@@ -190,6 +198,7 @@ pub fn prepare_host_path(path: &str, ty: HostPathType) -> Result<Resolved> {
 /// already set on the source mount are still preserved by
 /// [`rk_mount::DetachedTree::attach`].
 #[must_use]
+#[cfg(target_os = "linux")]
 pub fn host_path_mount_attrs(resolved: &Resolved, base: MountAttrs) -> MountAttrs {
     let mut attrs = base;
     if matches!(

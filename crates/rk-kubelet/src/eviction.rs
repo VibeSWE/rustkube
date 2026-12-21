@@ -1607,6 +1607,7 @@ impl HostSummaryProvider {
         self
     }
 
+    #[cfg(target_os = "linux")]
     fn fs(&self, path: &std::path::Path, out: &mut BTreeMap<Signal, Observation>, image: bool) {
         let Ok(v) = rk_mount::rustix::fs::statvfs(path) else {
             return;
@@ -1619,6 +1620,9 @@ impl HostSummaryProvider {
             out.insert(sig, obs);
         }
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn fs(&self, _path: &std::path::Path, _out: &mut BTreeMap<Signal, Observation>, _image: bool) {}
 }
 
 impl SummaryProvider for HostSummaryProvider {
@@ -1660,12 +1664,19 @@ impl SummaryProvider for HostSummaryProvider {
     }
 
     fn dedicated_image_fs(&self) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-        let Some(img) = &self.image_fs else {
-            return false;
-        };
-        let dev = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-        matches!((dev(&self.node_fs), dev(img)), (Some(a), Some(b)) if a != b)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let Some(img) = &self.image_fs else {
+                return false;
+            };
+            let dev = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+            matches!((dev(&self.node_fs), dev(img)), (Some(a), Some(b)) if a != b)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 }
 

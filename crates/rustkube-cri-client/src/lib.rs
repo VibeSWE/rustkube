@@ -38,12 +38,25 @@
 pub mod client;
 pub mod endpoint;
 pub mod error;
+pub mod images;
+mod linux_consts;
+pub mod network;
 pub mod proto;
 pub mod runtime;
 pub mod visibility;
+pub mod vm_bridge;
+pub mod windows;
 
 pub use client::{CriClient, CriTimeouts};
-pub use endpoint::{CriEndpoint, EndpointError, HandlerSpec};
+pub use endpoint::{
+    CriEndpoint, CriTransport, EndpointError, HandlerSpec,
+    WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS, check_windows_pipe_path,
+};
 pub use error::CriError;
+pub use images::CriImageService;
+pub use network::CriPodNetwork;
 pub use runtime::{CriPodRuntime, CriRuntimeConfig, cri_router};
 pub use visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};
+pub use vm_bridge::{
+    VmMountTranslator, check_vm_socket_mode_and_owner, verify_vm_socket_permissions,
+};

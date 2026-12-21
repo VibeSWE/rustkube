@@ -46,27 +46,48 @@
     )
 )]
 
+#[cfg(target_os = "linux")]
+pub mod adapters;
+#[cfg(not(target_os = "linux"))]
+#[path = "adapters_portable.rs"]
 pub mod adapters;
 pub mod allocation;
 mod allocation_retry;
 pub mod api;
 pub mod apparmor;
 pub mod cdi;
+#[cfg(target_os = "linux")]
+pub mod checkpoint;
+#[cfg(not(target_os = "linux"))]
+#[path = "checkpoint_portable.rs"]
 pub mod checkpoint;
 pub mod clock;
 pub mod config;
 pub mod container_journal;
 pub mod context;
 pub(crate) mod csi_claim;
+#[cfg(target_os = "linux")]
+pub mod devices;
+#[cfg(not(target_os = "linux"))]
+#[path = "devices_portable.rs"]
 pub mod devices;
 pub mod dns;
 pub mod downward;
+#[cfg(target_os = "linux")]
+pub mod dra;
+#[cfg(not(target_os = "linux"))]
+#[path = "dra_portable.rs"]
 pub mod dra;
 pub mod error;
 pub mod events;
 pub mod eviction;
 pub mod eviction_checkpoint;
 pub mod fake;
+pub mod host_probe;
+#[cfg(target_os = "linux")]
+pub mod image_volume;
+#[cfg(not(target_os = "linux"))]
+#[path = "image_volume_portable.rs"]
 pub mod image_volume;
 pub mod lease;
 pub mod lifecycle;
@@ -81,12 +102,21 @@ pub mod node_drain;
 pub mod node_shutdown;
 pub mod pod_lookup;
 pub mod pod_resources;
+#[cfg(target_os = "linux")]
+pub mod pod_resources_api;
+#[cfg(not(target_os = "linux"))]
+#[path = "pod_resources_api_portable.rs"]
 pub mod pod_resources_api;
 pub(crate) mod pod_worker;
+#[cfg(not(target_os = "linux"))]
+pub(crate) mod pod_worker_portable;
+pub mod portable_volumes;
 pub mod prior_checkpoint;
 pub mod probes;
 pub mod router;
 pub mod runtime;
+#[cfg(not(target_os = "linux"))]
+pub(crate) mod runtime_portable;
 pub(crate) mod static_pod_yaml;
 pub mod static_pods;
 #[cfg(test)]
@@ -99,16 +129,28 @@ pub mod userns;
 pub mod volume_expansion;
 pub mod volume_metrics;
 pub mod volumes;
+#[cfg(target_os = "linux")]
 pub(crate) mod volumes_local;
+#[cfg(not(target_os = "linux"))]
+#[path = "volumes_local_portable.rs"]
+pub(crate) mod volumes_local;
+#[cfg(target_os = "linux")]
+pub(crate) mod volumes_nfs;
+#[cfg(not(target_os = "linux"))]
+#[path = "volumes_nfs_portable.rs"]
 pub(crate) mod volumes_nfs;
 pub(crate) mod volumes_rro;
+pub mod windows_sec;
 
 pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
 pub use config::KubeletConfig;
 pub use context::{Deps, KubeletEnv, PodRegistry, WorkerStage};
+#[cfg(not(target_os = "linux"))]
+pub use dra::DraPluginRegistry;
 pub use error::{Error, ErrorKind, Result};
 pub use log_layout::LogLayout;
 pub use manager::{Kubelet, KubeletStats};
+#[cfg(target_os = "linux")]
 pub use rk_csi_node::DraPluginRegistry;
 pub use status::KubeletPodLookup;
 

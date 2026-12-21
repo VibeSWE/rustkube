@@ -31,12 +31,17 @@
 //!   never touches a recreated pod with the same `namespace/name`.
 
 use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(target_os = "linux")]
 use rk_mount::Errno;
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags};
 
 use crate::error::{ErrorKind, Result, err};
@@ -260,9 +265,20 @@ pub fn legacy_container_log_target(
 /// # Errors
 /// [`ErrorKind::Volume`] if either directory cannot be created or is a symlink
 /// / non-directory.
+#[cfg(target_os = "linux")]
 pub fn ensure_log_dirs(layout: &LogLayout) -> Result<()> {
     let _pod_fd = open_confined_dir(&layout.pod_logs_dir, true, POD_LOGS_DIR_MODE)?;
     let _ctr_fd = open_confined_dir(&layout.container_logs_dir, true, CONTAINER_LOGS_DIR_MODE)?;
+    Ok(())
+}
+
+/// Ensures `layout.pod_logs_dir` exists on non-Linux hosts (refusing symlinks).
+///
+/// # Errors
+/// [`ErrorKind::Volume`] if creation fails or the path is a symlink.
+#[cfg(not(target_os = "linux"))]
+pub fn ensure_log_dirs(layout: &LogLayout) -> Result<()> {
+    let _ = crate::runtime::PrivateDir::open_root(&layout.pod_logs_dir, true)?;
     Ok(())
 }
 
@@ -278,6 +294,7 @@ pub fn ensure_log_dirs(layout: &LogLayout) -> Result<()> {
 /// [`ErrorKind::Invalid`] for invalid names / over-long filenames;
 /// [`ErrorKind::Volume`] for symlinked `container_logs_dir`, non-symlink
 /// collisions, or syscall errors.
+#[cfg(target_os = "linux")]
 pub fn create_legacy_container_log_symlink(
     layout: &LogLayout,
     pod_namespace: &str,
@@ -311,6 +328,23 @@ pub fn create_legacy_container_log_symlink(
     create_or_replace_symlink_at(dir_fd.as_fd(), &link_name, &target)
 }
 
+/// Non-Linux no-op counterpart of [`create_legacy_container_log_symlink`].
+///
+/// # Errors
+/// Never fails on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub fn create_legacy_container_log_symlink(
+    _layout: &LogLayout,
+    _pod_namespace: &str,
+    _pod_name: &str,
+    _pod_uid: &str,
+    _container_name: &str,
+    _container_id: &str,
+    _attempt: u32,
+) -> Result<()> {
+    Ok(())
+}
+
 /// Safely removes a single legacy container log symlink (used only when rolling
 /// back an unstarted `Created` container whose `StartContainer` never ran).
 ///
@@ -320,6 +354,7 @@ pub fn create_legacy_container_log_symlink(
 /// # Errors
 /// [`ErrorKind::Volume`] if `container_logs_dir` is a symlink or a syscall
 /// fails.
+#[cfg(target_os = "linux")]
 pub fn remove_legacy_container_log_symlink(
     layout: &LogLayout,
     pod_name: &str,
@@ -338,6 +373,21 @@ pub fn remove_legacy_container_log_symlink(
     unlink_symlink_only_at(dir_fd.as_fd(), &link_name)
 }
 
+/// Non-Linux no-op counterpart of [`remove_legacy_container_log_symlink`].
+///
+/// # Errors
+/// Never fails on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub fn remove_legacy_container_log_symlink(
+    _layout: &LogLayout,
+    _pod_name: &str,
+    _pod_namespace: &str,
+    _container_name: &str,
+    _container_id: &str,
+) -> Result<()> {
+    Ok(())
+}
+
 /// Safely removes all legacy container log symlinks in
 /// `layout.container_logs_dir` whose `readlinkat` target belongs to
 /// `<ns>_<name>_<uid>` under `layout.pod_logs_dir`.
@@ -352,6 +402,7 @@ pub fn remove_legacy_container_log_symlink(
 /// # Errors
 /// [`ErrorKind::Volume`] if `container_logs_dir` is a symlink or directory
 /// iteration / unlink fails.
+#[cfg(target_os = "linux")]
 pub fn remove_pod_container_log_symlinks(
     layout: &LogLayout,
     pod_namespace: &str,
@@ -374,6 +425,20 @@ pub fn remove_pod_container_log_symlinks(
     Ok(())
 }
 
+/// Non-Linux no-op counterpart of [`remove_pod_container_log_symlinks`].
+///
+/// # Errors
+/// Never fails on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub fn remove_pod_container_log_symlinks(
+    _layout: &LogLayout,
+    _pod_namespace: &str,
+    _pod_name: &str,
+    _pod_uid: &str,
+) -> Result<()> {
+    Ok(())
+}
+
 /// Safely removes all legacy container log symlinks in
 /// `layout.container_logs_dir` whose `readlinkat` target points into any
 /// validated pod log directory owned by `uid` (`<rel_prefix>/<ns>_<pod>_<uid>/...`).
@@ -381,6 +446,7 @@ pub fn remove_pod_container_log_symlinks(
 /// # Errors
 /// [`ErrorKind::Volume`] if `container_logs_dir` is a symlink or directory
 /// iteration / unlink fails.
+#[cfg(target_os = "linux")]
 pub fn remove_orphan_container_log_symlinks(layout: &LogLayout, uid: &str) -> Result<()> {
     if uid.is_empty() || uid.contains('/') || uid.contains('\0') {
         return Ok(());
@@ -399,6 +465,15 @@ pub fn remove_orphan_container_log_symlinks(layout: &LogLayout, uid: &str) -> Re
     Ok(())
 }
 
+/// Non-Linux no-op counterpart of [`remove_orphan_container_log_symlinks`].
+///
+/// # Errors
+/// Never fails on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub fn remove_orphan_container_log_symlinks(_layout: &LogLayout, _uid: &str) -> Result<()> {
+    Ok(())
+}
+
 /// Lists `(namespace, name, uid)` of every pod referenced by a legacy container
 /// log symlink in `layout.container_logs_dir` pointing beneath
 /// `layout.pod_logs_dir`.
@@ -408,6 +483,7 @@ pub fn remove_orphan_container_log_symlinks(layout: &LogLayout, uid: &str) -> Re
 ///
 /// # Errors
 /// [`ErrorKind::Volume`] when `container_logs_dir` is a symlink or unreadable.
+#[cfg(target_os = "linux")]
 pub fn list_container_log_symlink_pods(
     layout: &LogLayout,
 ) -> Result<Vec<(String, String, String)>> {
@@ -461,6 +537,17 @@ pub fn list_container_log_symlink_pods(
     Ok(out)
 }
 
+/// Non-Linux counterpart of [`list_container_log_symlink_pods`] (always empty).
+///
+/// # Errors
+/// Never fails on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub fn list_container_log_symlink_pods(
+    _layout: &LogLayout,
+) -> Result<Vec<(String, String, String)>> {
+    Ok(Vec::new())
+}
+
 /// `true` for a lowercase RFC 1123 name of `max` bytes at most (`[a-z0-9]`
 /// plus the `extra` punctuation, alphanumeric first and last).
 fn is_rfc1123_name(s: &str, max: usize, extra: &[u8]) -> bool {
@@ -494,6 +581,7 @@ pub fn parse_pod_log_dir_name(dir: &str) -> Option<(&str, &str, &str)> {
     Some((ns, name, uid))
 }
 
+#[cfg(target_os = "linux")]
 fn target_pod_identity<'a>(
     target: &'a str,
     base_prefix: &str,
@@ -506,6 +594,7 @@ fn target_pod_identity<'a>(
     parse_pod_log_dir_name(pod_dir)
 }
 
+#[cfg(target_os = "linux")]
 fn create_or_replace_symlink_at(
     dir_fd: BorrowedFd<'_>,
     link_name: &str,
@@ -577,12 +666,14 @@ fn create_or_replace_symlink_at(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn symlink_matches_at(dir_fd: BorrowedFd<'_>, link_name: &str, expected: &Path) -> Result<bool> {
     let current = rfs::readlinkat(dir_fd, link_name, Vec::new())
         .map_err(|e| err(ErrorKind::Volume, format!("readlinkat {link_name:?}: {e}")))?;
     Ok(current.as_bytes() == expected.as_os_str().as_bytes())
 }
 
+#[cfg(target_os = "linux")]
 fn unlink_symlink_only_at(dir_fd: BorrowedFd<'_>, name: &str) -> Result<()> {
     let st = match rfs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
@@ -606,6 +697,7 @@ fn unlink_symlink_only_at(dir_fd: BorrowedFd<'_>, name: &str) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn matching_symlinks_at(
     dir_fd: BorrowedFd<'_>,
     predicate: impl Fn(&str) -> bool,
@@ -655,6 +747,7 @@ fn matching_symlinks_at(
 /// so a symlink at `dir` is always refused (`ELOOP` / `ENOTDIR`).
 /// When `create` is `false`, a missing or inaccessible directory (`ENOENT`,
 /// `EACCES`, `EPERM`) returns `Ok(None)`.
+#[cfg(target_os = "linux")]
 fn open_confined_dir(dir: &Path, create: bool, mode: u32) -> Result<Option<OwnedFd>> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match rfs::open(dir, flags, Mode::empty()) {

@@ -1968,6 +1968,7 @@ fn cgroup_hierarchy_caps(mount: &Path, start: &Path) -> (Option<i64>, Option<i64
 
 /// Reads total filesystem bytes of `path` (or its nearest existing ancestor)
 /// via `statvfs`.
+#[cfg(target_os = "linux")]
 fn fs_capacity_bytes(path: &Path) -> Option<i64> {
     let mut cur: Option<&Path> = Some(path);
     while let Some(p) = cur {
@@ -1979,6 +1980,11 @@ fn fs_capacity_bytes(path: &Path) -> Option<i64> {
         }
         cur = p.parent();
     }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fs_capacity_bytes(_path: &Path) -> Option<i64> {
     None
 }
 

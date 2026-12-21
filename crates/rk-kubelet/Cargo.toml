@@ -25,9 +25,6 @@ rk-api-resource.workspace = true
 rk-api-storage.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true
-rk-cni.workspace = true
-rk-csi-node.workspace = true
-rk-device-plugin.workspace = true
 rk-event-record.workspace = true
 rk-informer.workspace = true
 rk-metrics.workspace = true
@@ -35,13 +32,16 @@ rk-mount.workspace = true
 rk-projected.workspace = true
 rk-volume-binding.workspace = true
 rk-wire.workspace = true
-rustkube-oci.workspace = true
 # HTTPS probes (upstream skips certificate verification) and gRPC health probes.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rk-cni.workspace = true
+rk-csi-node.workspace = true
+rk-device-plugin.workspace = true
+rustkube-oci.workspace = true
 # Graceful node shutdown (logind D-Bus SCM_RIGHTS) and static pod inotify watcher.
 rustix = { workspace = true, features = ["fs", "net", "process", "std"] }
 

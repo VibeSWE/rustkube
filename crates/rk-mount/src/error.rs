@@ -4,7 +4,34 @@
 
 use core::fmt;
 
+#[cfg(target_os = "linux")]
 pub use rustix::io::Errno;
+
+/// Portable errno placeholder on non-Linux targets (Linux uses `rustix::io::Errno`).
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Errno(i32);
+
+#[cfg(not(target_os = "linux"))]
+impl Errno {
+    /// Cross-device link / escape sentinel (`EXDEV`).
+    pub const XDEV: Self = Self(18);
+    /// Function not implemented (`ENOSYS`).
+    pub const NOSYS: Self = Self(38);
+
+    /// Returns the raw integer errno value.
+    #[must_use]
+    pub const fn raw_os_error(self) -> i32 {
+        self.0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl fmt::Display for Errno {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "errno({})", self.0)
+    }
+}
 
 /// Result alias used throughout `rk-mount`.
 pub type Result<T, E = Error> = core::result::Result<T, E>;

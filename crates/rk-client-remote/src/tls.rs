@@ -55,6 +55,7 @@ pub(crate) struct FileStat {
 }
 
 impl FileStat {
+    #[cfg(unix)]
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt as _;
         Self {
@@ -64,6 +65,29 @@ impl FileStat {
             mtime_sec: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
             mode: meta.mode(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::windows::fs::MetadataExt as _;
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| {
+                (
+                    i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                    i64::from(d.subsec_nanos()),
+                )
+            });
+        Self {
+            dev: 0,
+            ino: 0,
+            len: meta.len(),
+            mtime_sec,
+            mtime_nsec,
+            mode: meta.file_attributes(),
         }
     }
 }
@@ -350,14 +374,26 @@ pub(crate) async fn stat_client_cert_files_async(
 }
 
 async fn stat_one_async(path: &Path, private: bool) -> Option<FileStat> {
-    use std::os::unix::fs::MetadataExt as _;
     let meta = if private {
         tokio::fs::symlink_metadata(path).await.ok()?
     } else {
         tokio::fs::metadata(path).await.ok()?
     };
-    if private && (!meta.file_type().is_file() || meta.mode() & 0o077 != 0) {
-        return None;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if private && (!meta.file_type().is_file() || meta.mode() & 0o077 != 0) {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if private && (is_reparse || meta.file_type().is_symlink() || !meta.file_type().is_file()) {
+            return None;
+        }
     }
     Some(FileStat::from_metadata(&meta))
 }

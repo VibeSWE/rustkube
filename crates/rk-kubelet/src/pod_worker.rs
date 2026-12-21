@@ -48,10 +48,7 @@ use crate::config::defaults;
 use crate::container_journal::{Entry, Kind, Observed, Phase};
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::devices::DeviceRunOptions;
-use crate::dns::{
-    read_host_etc_hosts, read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_hosts,
-    render_pod_resolv_conf,
-};
+use crate::dns::{read_host_etc_hosts, render_pod_hosts};
 mod restart_all;
 
 use crate::downward::{PodRuntimeFacts, expand};
@@ -1344,13 +1341,16 @@ const MSG_POD_OS_NOT_SUPPORTED: &str = "Failed to admit pod as the OS field does
 /// Mirrors upstream `pkg/kubelet/lifecycle/predicate.go:133-146,275-305`
 /// (`predicateAdmitHandler.Admit`, `rejectPodAdmissionBasedOnOSSelector`,
 /// `rejectPodAdmissionBasedOnOSField`).
-pub(crate) fn admit_pod(pod: &v1::Pod) -> std::result::Result<(), (&'static str, &'static str)> {
+pub(crate) fn admit_pod(
+    pod: &v1::Pod,
+    node_os: &str,
+) -> std::result::Result<(), (&'static str, &'static str)> {
     if pod
         .metadata
         .labels
         .as_ref()
         .and_then(|labels| labels.get(crate::node::labels::OS))
-        .is_some_and(|os_label| os_label != crate::node::NODE_OS)
+        .is_some_and(|os_label| os_label != node_os)
     {
         return Err((
             reason::POD_OS_SELECTOR_NODE_LABEL_DOES_NOT_MATCH,
@@ -1361,7 +1361,7 @@ pub(crate) fn admit_pod(pod: &v1::Pod) -> std::result::Result<(), (&'static str,
         .spec
         .os
         .as_deref()
-        .is_some_and(|pod_os| pod_os.name != crate::node::NODE_OS)
+        .is_some_and(|pod_os| pod_os.name != node_os)
     {
         return Err((reason::POD_OS_NOT_SUPPORTED, MSG_POD_OS_NOT_SUPPORTED));
     }
@@ -1950,7 +1950,8 @@ impl<E: KubeletEnv> Worker<E> {
                     self.sh.node_shutdown.admit_message().to_owned(),
                 ))
             } else {
-                admit_pod(&self.pod).map_err(|(why, msg)| (why, msg.to_owned()))
+                admit_pod(&self.pod, self.sh.config.effective_node_os())
+                    .map_err(|(why, msg)| (why, msg.to_owned()))
             };
             let rejected = first.and_then(|()| {
                 // Upstream `sysctl.patternAllowlist` admit handler.
@@ -3745,28 +3746,20 @@ impl<E: KubeletEnv> Worker<E> {
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
-        let resolv_path = self.sh.config.resolv_conf_path.clone();
         let kubelet_cfg = self.sh.config.clone();
         let pod_snapshot = Arc::clone(&self.pod);
         let res = self
             .spawn_blocking_cancellable(move || {
                 let v = vols.setup(&uid, &plans)?;
-                // `hostNetwork` pods share the host's loopback (a stub resolver
-                // is reachable); everyone else gets the pod-reachable upstream.
-                let host_resolv = if pod_snapshot.spec.host_network {
-                    read_host_resolv_conf_raw(&resolv_path)
-                } else {
-                    read_host_resolv_conf(&resolv_path)
-                };
-                let rendered =
-                    render_pod_resolv_conf(&pod_snapshot, &kubelet_cfg, host_resolv.as_deref())
-                        .map_err(|e| err(ErrorKind::Config, format!("pod DNS config: {e}")))?;
-                let resolv_file = match rendered {
-                    Some(content) => {
-                        vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
-                    }
-                    None => None,
-                };
+                let resolv_file =
+                    match crate::dns::render_pod_resolv_for_worker(&pod_snapshot, &kubelet_cfg)
+                        .map_err(|e| err(ErrorKind::Config, format!("pod DNS config: {e}")))?
+                    {
+                        Some(content) => {
+                            vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
+                        }
+                        None => None,
+                    };
                 Ok::<_, Error>((v, resolv_file))
             })
             .await?;
@@ -4602,17 +4595,21 @@ impl<E: KubeletEnv> Worker<E> {
         };
         self.st.runtime_handler = Some(runtime_handler.clone());
         let mut cfg = sandbox_config(&self.uid, &pod, runtime_handler);
-        if !pod.spec.host_network {
-            match pod_kernel_hostname(&pod, &self.sh.config.cluster_domain) {
-                Ok(h) => cfg.hostname = h,
-                Err(e) => {
-                    let msg = format!("Failed to create pod sandbox: {e}");
-                    self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
-                        .await;
-                    self.retry_sandbox();
-                    return Ok(None);
+        let setup_res = crate::dns::sandbox_dns_config(&pod, &self.sh.config)
+            .map_err(|e| format!("pod DNS config: {e}"))
+            .and_then(|d| {
+                cfg.dns_config = d;
+                if !pod.spec.host_network {
+                    cfg.hostname = pod_kernel_hostname(&pod, &self.sh.config.cluster_domain)?;
                 }
-            }
+                Ok(())
+            });
+        if let Err(e) = setup_res {
+            let msg = format!("Failed to create pod sandbox: {e}");
+            self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                .await;
+            self.retry_sandbox();
+            return Ok(None);
         }
         let precheck = if !rt.supports_runtime_handler(&cfg.runtime_handler) {
             Err(err(
@@ -7963,6 +7960,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// The pod's kubelet-rendered `/etc/hosts`, unless a mount already
     /// covers that path.
     fn etc_hosts_mount(&self, mounts: &[Mount]) -> Option<Mount> {
+        if crate::windows_sec::is_windows_pod(&self.pod) {
+            return None;
+        }
         let (host_path, handle) = self.st.etc_hosts.as_ref()?;
         if mounts.iter().any(|m| m.container_path == "/etc/hosts") {
             return None;
@@ -8997,8 +8997,6 @@ impl<E: KubeletEnv> Worker<E> {
         let term_path = c.termination_message_path.clone();
         let term_policy = c.termination_message_policy.clone();
         let read = tokio::task::spawn_blocking(move || {
-            use std::os::fd::AsFd as _;
-
             use crate::termination::{FileRead, MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH as MAX};
             let file = match source {
                 TermSource::None => FileRead::Missing,
@@ -9007,15 +9005,9 @@ impl<E: KubeletEnv> Worker<E> {
                     Ok(None) => FileRead::Missing,
                     Err(e) => FileRead::Error(e.detail().to_owned()),
                 },
-                TermSource::Volume(v) => match v.mount.open_source() {
-                    Ok(fd) => {
-                        match crate::termination::read_tail_recorded(fd.as_fd(), v.ident, MAX) {
-                            Ok(d) => FileRead::Data(d),
-                            Err(e) => FileRead::Error(e.to_string()),
-                        }
-                    }
-                    Err(e) => FileRead::Error(e.detail().to_owned()),
-                },
+                TermSource::Volume(v) => {
+                    crate::termination::read_mount_tail(&v.mount, v.ident, MAX)
+                }
                 TermSource::Unknown(why) => FileRead::Error(why),
             };
             let mut used_logs = false;
@@ -10517,6 +10509,11 @@ async fn kill_listed<E: KubeletEnv>(
 /// (`ENAMETOOLONG`): a valid pod name of 211+ bytes yields a 256+ byte
 /// `<ns>_<name>_<uid>` name that no directory can ever have carried, so
 /// deletion must finalize instead of retrying forever.
+#[cfg(not(target_os = "linux"))]
+pub(crate) use crate::pod_worker_portable::{
+    list_pod_log_dirs, remove_orphan_pod_logs, remove_pod_logs_dir,
+};
+#[cfg(target_os = "linux")]
 pub(crate) fn remove_pod_logs_dir(
     log_root: &std::path::Path,
     namespace: &str,
@@ -10559,6 +10556,7 @@ pub(crate) fn remove_pod_logs_dir(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) use crate::log_layout::parse_pod_log_dir_name;
 
 /// `(namespace, name, uid)` of every validated pod log directory
@@ -10570,6 +10568,7 @@ pub(crate) use crate::log_layout::parse_pod_log_dir_name;
 /// # Errors
 /// [`ErrorKind::Volume`] when `log_root` (or an entry) cannot be read: the
 /// sweep stays pending instead of concluding that no log directory leaked.
+#[cfg(target_os = "linux")]
 pub(crate) fn list_pod_log_dirs(
     log_root: &std::path::Path,
 ) -> Result<Vec<(String, String, String)>> {
@@ -10615,6 +10614,7 @@ pub(crate) fn list_pod_log_dirs(
 
 /// Safely removes any `<log_root>/*_<uid>` directories owned by an orphaned pod
 /// UID without following symlinks or crossing mount boundaries.
+#[cfg(target_os = "linux")]
 pub(crate) fn remove_orphan_pod_logs(log_root: &std::path::Path, uid: &str) -> Result<()> {
     use rk_mount::rustix::fs::{Dir, Mode, OFlags};
     if uid.is_empty() || uid.contains('/') || uid.contains('\0') {
@@ -10909,6 +10909,8 @@ fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxC
         user_ns: None,
         sysctls: crate::sysctl::pod_sysctls(pod),
         port_mappings: crate::allocation::pod_port_mappings(pod),
+        windows: crate::windows_sec::extract_pod_windows_options(pod),
+        dns_config: None,
     }
 }
 

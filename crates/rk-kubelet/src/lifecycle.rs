@@ -957,6 +957,9 @@ pub fn verify_run_as_non_root(
     run_as_user: Option<i64>,
     img: &ImageUser,
 ) -> Result<()> {
+    if crate::windows_sec::is_windows_pod(pod) {
+        return crate::windows_sec::verify_windows_run_as_non_root(pod, c, &img.name);
+    }
     let psc = pod.spec.security_context.as_deref();
     let csc = c.security_context.as_deref();
     let non_root = csc
@@ -1123,6 +1126,14 @@ pub fn security_config_with_seccomp_default(
         accounts.user_by_name(&img.name).cloned()
     };
     verify_run_as_non_root(pod, c, run_as_user, &img)?;
+    if crate::windows_sec::is_windows_pod(pod) {
+        let seccomp = resolve_seccomp_profile(&c.name, false, psc, csc, seccomp_default)?;
+        let apparmor = crate::apparmor::resolve(pod, &c.name, csc)
+            .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
+        return Ok(crate::windows_sec::build_windows_security_config(
+            pod, c, &img.name, seccomp, apparmor,
+        ));
+    }
     let uid = match run_as_user {
         Some(u) => u32::try_from(u).map_err(|_range| {
             err(
@@ -1220,6 +1231,7 @@ pub fn security_config_with_seccomp_default(
         unmasked_proc_mount: csc.and_then(|s| s.proc_mount.as_deref()) == Some("Unmasked"),
         seccomp_profile,
         apparmor_profile,
+        windows: crate::windows_sec::extract_container_windows_options(pod, c),
     })
 }
 

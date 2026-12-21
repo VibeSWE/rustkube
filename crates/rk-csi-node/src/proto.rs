@@ -281,6 +281,32 @@ pub mod field {
         }
     }
 
+    /// `bytes`.
+    pub mod bytes {
+        use super::{DecodeError, Decoder, WireType, encode_len_delimited, expect};
+
+        /// Encodes a non-empty byte slice.
+        pub fn encode(tag: u32, v: &[u8], buf: &mut Vec<u8>) {
+            if !v.is_empty() {
+                encode_len_delimited(tag, v, buf);
+            }
+        }
+
+        /// Decodes (last value wins).
+        ///
+        /// # Errors
+        /// Wrong wire type or truncated buffer.
+        pub fn merge(
+            v: &mut Vec<u8>,
+            wire: WireType,
+            dec: &mut Decoder<'_>,
+        ) -> Result<(), DecodeError> {
+            expect(wire, WireType::Len)?;
+            *v = dec.read_len_delimited()?.to_vec();
+            Ok(())
+        }
+    }
+
     /// `bool`.
     pub mod boolean {
         use super::{DecodeError, Decoder, WireType, encode_key, encode_varint, expect};
@@ -413,6 +439,36 @@ pub mod field {
                     Err(DecodeError("unexpected wire type for field"))
                 }
             }
+        }
+    }
+
+    /// `uint32`.
+    pub mod uint32 {
+        use super::{DecodeError, Decoder, WireType, encode_key, encode_varint, expect};
+
+        /// Encodes non-zero values.
+        pub fn encode(tag: u32, v: &u32, buf: &mut Vec<u8>) {
+            if *v != 0 {
+                encode_key(tag, WireType::Varint, buf);
+                encode_varint(u64::from(*v), buf);
+            }
+        }
+
+        /// Decodes (truncating like every protobuf runtime).
+        ///
+        /// # Errors
+        /// Wrong wire type.
+        pub fn merge(
+            v: &mut u32,
+            wire: WireType,
+            dec: &mut Decoder<'_>,
+        ) -> Result<(), DecodeError> {
+            expect(wire, WireType::Varint)?;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *v = dec.read_varint()? as u32;
+            }
+            Ok(())
         }
     }
 

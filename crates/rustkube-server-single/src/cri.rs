@@ -114,6 +114,8 @@ pub fn connect_runtime(
         timeouts: CriTimeouts::default(),
         private_root: kcfg.root_dir.clone(),
         staging_root: staging_root.to_path_buf(),
+        allow_windows_host_process: false,
+        vm_mount_translator: None,
     };
     CriPodRuntime::connect(endpoint, cfg)
         .map(CriPodRuntime::serving_default)

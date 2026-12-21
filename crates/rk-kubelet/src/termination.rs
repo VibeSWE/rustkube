@@ -25,12 +25,16 @@
 
 use std::fs::File;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 
 use rk_api_core::core_v1 as v1;
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::io::Errno;
 
 /// Upstream `kubecontainer.MaxContainerTerminationMessageLength` (4 KiB).
@@ -176,9 +180,78 @@ pub fn is_file_name(name: &str) -> bool {
 ///
 /// # Errors
 /// `fstat` failure.
+#[cfg(target_os = "linux")]
 pub fn ident_of(fd: impl AsFd) -> io::Result<(u64, u64)> {
     let st = fstat(fd)?;
     Ok((st.st_dev, st.st_ino))
+}
+
+/// Portable file identity on non-Linux hosts (`(0, 0)` when unavailable).
+///
+/// # Errors
+/// Returns an I/O error if the target path cannot be stat'd or is a symlink.
+#[cfg(not(target_os = "linux"))]
+pub fn ident_of(handle: &crate::runtime::VolumeHandle) -> io::Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(handle.as_path())?;
+    if meta.file_type().is_symlink() {
+        return Err(not_regular());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, meta.len()))
+    }
+}
+
+/// Reads the termination-message tail from a volume-backed mount.
+#[must_use]
+pub(crate) fn read_mount_tail(
+    mount: &crate::runtime::Mount,
+    expect: Option<(u64, u64)>,
+    max: usize,
+) -> FileRead {
+    #[cfg(target_os = "linux")]
+    {
+        match mount.open_source() {
+            Ok(fd) => match read_tail_recorded(fd.as_fd(), expect, max) {
+                Ok(d) => FileRead::Data(d),
+                Err(e) => FileRead::Error(e.to_string()),
+            },
+            Err(e) => FileRead::Error(e.detail().to_owned()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expect;
+        match mount.open_source() {
+            Ok(path) => match read_tail_path(&path, max) {
+                Ok(d) => FileRead::Data(d),
+                Err(e) => FileRead::Error(e.to_string()),
+            },
+            Err(e) => FileRead::Error(e.detail().to_owned()),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_tail_path(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(not_regular());
+    }
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    let want = u64::try_from(max).unwrap_or(u64::MAX).min(size);
+    let start = size - want;
+    f.seek(SeekFrom::Start(start))?;
+    let mut out = Vec::with_capacity(usize::try_from(want).unwrap_or(max));
+    f.take(want).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Identity record of a termination-message file: `"<dev> <ino>\n"`.
@@ -204,6 +277,7 @@ pub fn parse_ident(raw: &[u8]) -> Option<(u64, u64)> {
 /// # Errors
 /// Any other open / `fstat` / read failure, an entry that is not a regular
 /// file, or one whose identity differs from `expect` (`InvalidData`).
+#[cfg(target_os = "linux")]
 pub fn read_tail_at(
     dir: impl AsFd,
     name: &str,
@@ -240,6 +314,7 @@ pub fn read_tail_at(
 ///
 /// # Errors
 /// A pinned inode that is not a regular file, or any reopen / read failure.
+#[cfg(target_os = "linux")]
 pub fn read_tail_pinned(fd: BorrowedFd<'_>, max: usize) -> io::Result<Vec<u8>> {
     use std::os::fd::AsRawFd as _;
     let st = fstat(fd)?;
@@ -268,6 +343,7 @@ pub fn read_tail_pinned(fd: BorrowedFd<'_>, max: usize) -> io::Result<Vec<u8>> {
 /// # Errors
 /// No recorded identity, a different inode (`InvalidData`: the file was
 /// replaced), or any [`read_tail_pinned`] failure.
+#[cfg(target_os = "linux")]
 pub fn read_tail_recorded(
     fd: BorrowedFd<'_>,
     expect: Option<(u64, u64)>,
@@ -295,6 +371,7 @@ fn not_regular() -> io::Error {
 }
 
 /// [`read_tail_at`] on an opened file: regular files only.
+#[cfg(target_os = "linux")]
 fn read_tail_fd(f: &File, max: usize) -> io::Result<Vec<u8>> {
     let st = fstat(f)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
@@ -340,6 +417,7 @@ pub fn read_log_tail(log_root: &Path, rel: &str) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read_log_tail_bytes(log_root: &Path, rel: &str) -> io::Result<Vec<u8>> {
     let root = openat(
         CWD,
@@ -357,6 +435,35 @@ fn read_log_tail_bytes(log_root: &Path, rel: &str) -> io::Result<Vec<u8>> {
     let size = f.metadata()?.len();
     let raw = read_tail_fd(&f, LOG_TAIL_WINDOW)?;
     // A window that does not start at offset 0 may begin mid-record.
+    let skip_first = size > u64::try_from(LOG_TAIL_WINDOW).unwrap_or(u64::MAX);
+    Ok(cri_tail(&raw, skip_first))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_log_tail_bytes(log_root: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\0')
+        || rel.split(['/', '\\']).any(|c| c == "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid relative log path",
+        ));
+    }
+    let path = log_root.join(rel);
+    let meta = std::fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(not_regular());
+    }
+    let mut f = File::open(&path)?;
+    let size = f.metadata()?.len();
+    let want = u64::try_from(LOG_TAIL_WINDOW).unwrap_or(u64::MAX).min(size);
+    let start = size - want;
+    f.seek(SeekFrom::Start(start))?;
+    let mut raw = Vec::with_capacity(usize::try_from(want).unwrap_or(LOG_TAIL_WINDOW));
+    f.take(want).read_to_end(&mut raw)?;
     let skip_first = size > u64::try_from(LOG_TAIL_WINDOW).unwrap_or(u64::MAX);
     Ok(cri_tail(&raw, skip_first))
 }

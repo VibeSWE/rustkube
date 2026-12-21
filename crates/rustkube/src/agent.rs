@@ -148,6 +148,8 @@ use zeroize::Zeroizing;
 
 pub mod cluster_settings;
 pub mod control;
+mod cri;
+mod cri_server;
 pub mod default_network;
 pub mod kubelet_endpoint;
 pub mod kubelet_webhook;
@@ -217,6 +219,11 @@ options:
   --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock);
                                   run that rustkube-rt with --volume-root <data-dir>/kubelet/pods
                                   (hostPath volumes are passed as pinned SCM_RIGHTS fds)
+  --cri-endpoint <PATH>           opt-in CRI v1 runtime Unix socket (requires --features cri;
+                                  e.g. /run/containerd/containerd.sock); excludes --fake-runtime,
+                                  --runtime-socket, --cgroup-parent, --cni-conf-dir, --cni-bin-dir
+  --cri-staging-root <PATH>       kubelet-owned staging dir for non-private volumes with
+                                  --cri-endpoint (default: /run/rustkube/cri-staging)
   --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d; when it has
                                   no config and ptp, host-local and portmap are installed, the
                                   agent writes <data-dir>/cni/net.d/10-rustkube.conflist over the
@@ -406,6 +413,15 @@ pub enum AgentRuntime {
         /// `<parent>/pod-<uid>`): pod / container usage of the kubelet
         /// endpoint and offline pod teardown.
         cgroup_parent: PathBuf,
+    },
+    /// Opt-in CRI v1 runtime (`--features cri`, `--cri-endpoint <socket>`):
+    /// external `containerd` / CRI-O owns pod networking and container execution.
+    #[cfg(feature = "cri")]
+    Cri {
+        /// Canonical Unix socket path of the CRI v1 runtime.
+        socket: PathBuf,
+        /// Kubelet-owned directory where non-private volumes are staged.
+        staging_root: PathBuf,
     },
 }
 
@@ -604,6 +620,8 @@ pub struct AgentConfig {
     pub labels: BTreeMap<String, String>,
     /// Kubelet runtime.
     pub runtime: AgentRuntime,
+    /// Opt-in read-only CRI v1 Unix socket exposure (`--expose-cri-socket`, default OFF).
+    pub cri_server: cri_server::ExposeCriSocketConfig,
     /// Exact loopback registry authorities explicitly configured for HTTP.
     pub insecure_registries: Vec<String>,
     /// Explicitly opt in to stripping leading `/` from regular-file and
@@ -714,6 +732,7 @@ impl AgentConfig {
             taints: Vec::new(),
             labels: BTreeMap::new(),
             runtime: AgentRuntime::Fake,
+            cri_server: cri_server::ExposeCriSocketConfig::default(),
             default_cni: true,
             rotation_fraction: DEFAULT_ROTATION_FRACTION,
             cert_expiration: None,
@@ -848,6 +867,14 @@ impl AgentConfig {
                 return Err(agent_err("--cgroup-parent must be an absolute path"));
             }
         }
+        #[cfg(feature = "cri")]
+        if let AgentRuntime::Cri {
+            socket,
+            staging_root,
+        } = &self.runtime
+        {
+            cri::validate_cri_runtime(socket, staging_root)?;
+        }
         if !(self.rotation_fraction > 0.0 && self.rotation_fraction < 1.0) {
             return Err(agent_err("--cert-rotation-fraction must be in (0, 1)"));
         }
@@ -933,6 +960,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut network_policy: Option<NetworkPolicyMode> = None;
     let mut lb_interface: Option<String> = None;
     let mut socket = None;
+    let mut cri_endpoint = None;
+    let mut cri_staging_root = None;
+    let mut cri_server = cri_server::ExposeCriSocketConfig::default();
     let mut cni_conf = None;
     let mut cni_bin = None;
     let mut insecure_registries = Vec::new();
@@ -992,6 +1022,16 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--clear-device-plugin-sockets" => {
                 clear_device_plugin_sockets = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
+            "--cri-socket-rw" => {
+                cri_server.read_write = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
+            "--cri-socket-allow-exec" => {
+                cri_server.allow_exec = bool_switch(flag, inline.as_deref())?;
                 i += 1;
                 continue;
             }
@@ -1082,6 +1122,15 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--pod-cidr" => pod_cidr = Some(value),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
+            "--cri-endpoint" => cri_endpoint = Some(PathBuf::from(value)),
+            "--cri-staging-root" => cri_staging_root = Some(PathBuf::from(value)),
+            "--expose-cri-socket" => cri_server.socket_path = Some(PathBuf::from(value)),
+            "--cri-socket-mode" => {
+                cri_server.socket_mode = Some(cri_server::parse_socket_mode(&value)?);
+            }
+            "--cri-socket-allowed-uid" => cri_server
+                .allowed_uids
+                .push(cri_server::parse_allowed_uid(&value)?),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
             "--device-plugin-dir" => {
@@ -1232,6 +1281,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 network_policy,
                 lb_interface,
                 socket,
+                cri_endpoint,
+                cri_staging_root,
+                cri_server,
                 cni_conf,
                 cni_bin,
                 insecure_registries,
@@ -1310,6 +1362,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             network_policy,
             lb_interface,
             socket,
+            cri_endpoint,
+            cri_staging_root,
+            cri_server,
             cni_conf,
             cni_bin,
             insecure_registries,
@@ -1345,6 +1400,9 @@ struct CommonFlags {
     network_policy: Option<NetworkPolicyMode>,
     lb_interface: Option<String>,
     socket: Option<PathBuf>,
+    cri_endpoint: Option<PathBuf>,
+    cri_staging_root: Option<PathBuf>,
+    cri_server: cri_server::ExposeCriSocketConfig,
     cni_conf: Option<PathBuf>,
     cni_bin: Option<PathBuf>,
     insecure_registries: Vec<String>,
@@ -1357,9 +1415,9 @@ struct CommonFlags {
 
 /// Applies [`CommonFlags`] to `cfg` and validates the result.
 fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
-    if f.fake && (f.socket.is_some() || f.cgroup_parent.is_some()) {
-        return Err("--fake-runtime excludes --runtime-socket and --cgroup-parent".to_owned());
-    }
+    let runtime = cri::select_agent_runtime(&f)?;
+    cri_server::validate_config(&f.cri_server)?;
+    cfg.cri_server = f.cri_server;
     cfg.node_ip_auto = f.node_ip.is_none();
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
@@ -1389,7 +1447,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     if let Some(r) = f.resolv_conf {
         cfg.resolv_conf = r;
     }
-    cfg.default_cni = f.cni_conf.is_none() && !f.no_default_cni;
+    cfg.default_cni = f.cri_endpoint.is_none() && f.cni_conf.is_none() && !f.no_default_cni;
     // F-140: an independently configured pod network policy (the control
     // plane's --pod-cidr / --node-cidr-mask-size) for the default network.
     cfg.pod_network = match (f.cluster_cidr, f.node_cidr_mask) {
@@ -1405,22 +1463,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
             .map_err(|e| format!("--cluster-cidr / {e}"))?,
         ),
     };
-    cfg.runtime = if f.fake {
-        AgentRuntime::Fake
-    } else {
-        AgentRuntime::Rt {
-            socket: f
-                .socket
-                .unwrap_or_else(|| PathBuf::from("/run/rustkube/rt.sock")),
-            cni_conf_dir: f
-                .cni_conf
-                .unwrap_or_else(|| PathBuf::from("/etc/cni/net.d")),
-            cni_bin_dir: f.cni_bin.unwrap_or_else(|| PathBuf::from("/opt/cni/bin")),
-            cgroup_parent: f
-                .cgroup_parent
-                .unwrap_or_else(|| PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT)),
-        }
-    };
+    cfg.runtime = runtime;
     cfg.proxy = match f.proxy {
         Some(true) => AgentProxy::Nftables,
         None if !f.fake => AgentProxy::Nftables,
@@ -2641,6 +2684,7 @@ impl KubeletEnv for AgentRtEnv {
 struct AgentKubelet {
     kubelet: Kubelet<UnifiedKubeletEnv>,
     is_fake: bool,
+    cri_server: cri_server::CriSocketGuard,
 }
 
 /// Pre-creates the standard kubelet subdirectories (`pods`, `plugins`,
@@ -2686,6 +2730,8 @@ fn init_agent_rt(
         pod_cgroup_parent: match &cfg.runtime {
             AgentRuntime::Rt { cgroup_parent, .. } => Some(cgroup_parent.clone()),
             AgentRuntime::Fake => None,
+            #[cfg(feature = "cri")]
+            AgentRuntime::Cri { .. } => None,
         },
         pod_cgroup_root: None,
         // Negotiated via `Request::Version` (starts false until
@@ -2761,7 +2807,7 @@ fn install_agent_eviction_provider(
 /// Before, the worker started with the driver unavailable, reported no
 /// volumes in use and could finish teardown over live mounts.
 fn agent_csi_preflight(cfg: &AgentConfig) -> Result<(), AgentError> {
-    if !matches!(cfg.runtime, AgentRuntime::Rt { .. }) {
+    if matches!(cfg.runtime, AgentRuntime::Fake) {
         return Ok(());
     }
     let checked = if cfg.local_csi {
@@ -2928,34 +2974,7 @@ impl AgentKubelet {
         }
         let clock = Arc::new(SystemClock);
         match &cfg.runtime {
-            AgentRuntime::Fake => {
-                let runtime = Arc::new(FakeRuntime::new(clock.clone()));
-                let deps = Deps::<UnifiedKubeletEnv> {
-                    client: Arc::new(NodeClient::Remote(client)),
-                    runtime: Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime))),
-                    images: Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default()))),
-                    volumes: Arc::new(NodeVolumeManager::Fake(Arc::new(FakeVolumes::default()))),
-                    network: Arc::new(NodePodNetwork::Fake(Arc::new(
-                        match cfg.pod_cidr.as_deref() {
-                            Some(cidr) => FakeNetwork::default().with_pod_cidr(cidr),
-                            None => FakeNetwork::default(),
-                        },
-                    ))),
-                    clock,
-                };
-                let kubelet = Kubelet::new(deps, kcfg.clone())
-                    .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
-                install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), true);
-                Ok((
-                    Self {
-                        kubelet,
-                        is_fake: true,
-                    },
-                    NodeRuntime::Fake(runtime),
-                    None,
-                    None,
-                ))
-            }
+            AgentRuntime::Fake => cri::build_fake_kubelet(cfg, client, &kcfg, clock),
             AgentRuntime::Rt {
                 socket,
                 cni_conf_dir,
@@ -3005,10 +3024,17 @@ impl AgentKubelet {
                     network = network.with_add_gate(gate.clone());
                 }
                 let network = Arc::new(network);
+                let rt = Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime)));
+                let imgs = Arc::new(NodeImageService::Oci(images));
+                let cri_srv = cri_server::CriSocketGuard::maybe_start(
+                    cfg,
+                    Arc::clone(&rt),
+                    Arc::clone(&imgs),
+                )?;
                 let deps = Deps::<UnifiedKubeletEnv> {
                     client: Arc::new(NodeClient::Remote(client)),
-                    runtime: Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime))),
-                    images: Arc::new(NodeImageService::Oci(images)),
+                    runtime: rt,
+                    images: imgs,
                     volumes: Arc::new(NodeVolumeManager::Host(volumes)),
                     network: Arc::new(NodePodNetwork::Cni(network)),
                     clock,
@@ -3020,12 +3046,18 @@ impl AgentKubelet {
                     Self {
                         kubelet,
                         is_fake: false,
+                        cri_server: cri_srv,
                     },
                     NodeRuntime::Rt(runtime),
                     add_gate,
                     csi_driver,
                 ))
             }
+            #[cfg(feature = "cri")]
+            AgentRuntime::Cri {
+                socket,
+                staging_root,
+            } => cri::build_cri_kubelet(cfg, client, kcfg, clock, socket, staging_root),
         }
     }
 
@@ -3041,6 +3073,7 @@ impl AgentKubelet {
     }
 
     async fn shutdown(&self) {
+        self.cri_server.shutdown().await;
         self.kubelet.shutdown().await;
     }
 
@@ -3104,6 +3137,8 @@ impl AgentKubelet {
         let runtime = match &cfg.runtime {
             AgentRuntime::Fake => ConfigzRuntime::Fake,
             AgentRuntime::Rt { .. } => ConfigzRuntime::Native,
+            #[cfg(feature = "cri")]
+            AgentRuntime::Cri { socket, .. } => ConfigzRuntime::Cri { socket },
         };
         render(
             kcfg,
@@ -3127,6 +3162,10 @@ impl AgentKubelet {
             AgentRuntime::Fake => UsageMode::Fake,
             AgentRuntime::Rt { cgroup_parent, .. } => UsageMode::Cgroup {
                 pod_parent: cgroup_parent.clone(),
+            },
+            #[cfg(feature = "cri")]
+            AgentRuntime::Cri { .. } => UsageMode::Cgroup {
+                pod_parent: PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT),
             },
         }
     }
@@ -3912,6 +3951,8 @@ async fn start_netpol(
     let conf_dir = match &cfg.runtime {
         AgentRuntime::Rt { cni_conf_dir, .. } => cni_conf_dir.clone(),
         AgentRuntime::Fake => PathBuf::new(),
+        #[cfg(feature = "cri")]
+        AgentRuntime::Cri { .. } => PathBuf::new(),
     };
     let retry_dir = conf_dir.clone();
     // The bridge sysctls are per netns: ensured where the enforcer runs.

@@ -24,10 +24,16 @@ use crate::config::KubeletConfig;
 use crate::error::{Error, Result};
 use crate::runtime::PodRuntime;
 
-/// Operating system reported by this kubelet (`kubernetes.io/os` and
-/// `status.nodeInfo.operatingSystem`), matching upstream `runtime.GOOS` on Linux
-/// nodes (`pkg/kubelet/lifecycle/predicate.go:280-305`).
-pub const NODE_OS: &str = "linux";
+/// Operating system reported by this kubelet (`kubernetes.io/os`, `runtime.GOOS`).
+pub const NODE_OS: &str = if cfg!(target_os = "linux") {
+    "linux"
+} else if cfg!(target_os = "macos") {
+    "darwin"
+} else if cfg!(target_os = "windows") {
+    "windows"
+} else {
+    std::env::consts::OS
+};
 
 /// Label keys set by the kubelet.
 pub mod labels {
@@ -476,9 +482,12 @@ pub fn node_labels(cfg: &KubeletConfig) -> BTreeMap<String, String> {
     let mut l = cfg.labels.clone();
     let arch = cfg.node_info.architecture.clone();
     l.insert(labels::HOSTNAME.to_owned(), cfg.hostname.clone());
-    l.insert(labels::OS.to_owned(), NODE_OS.to_owned());
+    l.insert(labels::OS.to_owned(), cfg.effective_node_os().to_owned());
     l.insert(labels::ARCH.to_owned(), arch.clone());
-    l.insert(labels::BETA_OS.to_owned(), NODE_OS.to_owned());
+    l.insert(
+        labels::BETA_OS.to_owned(),
+        cfg.effective_node_os().to_owned(),
+    );
     l.insert(labels::BETA_ARCH.to_owned(), arch);
     l
 }
@@ -509,7 +518,7 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
         os_image: i.os_image.clone(),
         container_runtime_version: i.container_runtime_version.clone(),
         kubelet_version: i.kubelet_version.clone(),
-        operating_system: NODE_OS.to_owned(),
+        operating_system: cfg.effective_node_os().to_owned(),
         architecture: i.architecture.clone(),
         ..v1::NodeSystemInfo::default()
     }
@@ -810,13 +819,15 @@ async fn adopt_node<C: RkClient>(
             Err(e) if e.is_not_found() => return Ok(None),
             Err(e) => return Err(Error::api("get node", e)),
         };
+        let taints_changed = cfg.reconcile_required_taints(&mut existing.0);
         let want = node_labels(cfg);
         let labels = existing.0.metadata.labels.get_or_insert_with(BTreeMap::new);
         let missing = want.iter().any(|(k, v)| labels.get(k) != Some(v));
-        if !missing {
+        if !missing && !taints_changed {
             return Ok(Some(existing.0));
         }
         labels.extend(want);
+        let op = KubeletConfig::adopt_update_op(taints_changed);
         match client
             .update_typed(ctx, &existing, &UpdateOptions::default())
             .await
@@ -824,7 +835,7 @@ async fn adopt_node<C: RkClient>(
             Ok(n) => return Ok(Some(n.0)),
             Err(e) if e.is_conflict() => {}
             Err(e) if e.is_not_found() => return Ok(None),
-            Err(e) => return Err(Error::api("update node labels", e)),
+            Err(e) => return Err(Error::api(op, e)),
         }
     }
     Err(crate::error::err(

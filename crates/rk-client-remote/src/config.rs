@@ -809,10 +809,14 @@ pub(crate) fn read_file_bounded_zeroizing(
     read_file_bounded_zeroizing_with_meta(path, max_bytes, label, as_transport).map(|(b, _)| b)
 }
 
-/// Opens a PRIVATE credential file: `O_NOFOLLOW` (a symlink is refused,
-/// never followed), `O_NONBLOCK` (a FIFO cannot hang the open), then
-/// `fstat` on the opened descriptor (no stat-then-open race) requiring a
-/// regular file with no group/other permission bits.
+/// Opens a PRIVATE credential file without following symlinks:
+/// - On Unix (Linux & macOS): `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, then
+///   `fstat` on the opened descriptor requiring a regular file with no
+///   group/other permission bits (`mode & 0o077 == 0`).
+/// - On Windows: `FILE_FLAG_OPEN_REPARSE_POINT` (safe `OpenOptionsExt`),
+///   then rejects reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`, covering
+///   symlinks and junctions) and non-regular files on the opened handle.
+#[cfg(unix)]
 pub(crate) fn open_private_file(
     path: &Path,
     label: &str,
@@ -841,6 +845,39 @@ pub(crate) fn open_private_file(
              (mode {:o})",
             path.display(),
             st.mode() & 0o7777
+        )));
+    }
+    Ok((file, st))
+}
+
+#[cfg(windows)]
+pub(crate) fn open_private_file(
+    path: &Path,
+    label: &str,
+) -> Result<(fs::File, fs::Metadata), ClientError> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| {
+            ClientError::transport(format!(
+                "refusing {label} {}: open (must not be a symlink): {e}",
+                path.display()
+            ))
+        })?;
+    let st = file.metadata().map_err(|e| {
+        ClientError::transport(format!("failed to stat {label} {}: {e}", path.display()))
+    })?;
+    let is_reparse = (st.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if is_reparse || st.file_type().is_symlink() || !st.file_type().is_file() {
+        return Err(ClientError::transport(format!(
+            "refusing {label} {}: must be a regular file (not a symlink or reparse point)",
+            path.display()
         )));
     }
     Ok((file, st))

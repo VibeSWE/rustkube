@@ -1,8 +1,11 @@
 //! `emptyDir` (disk or size-capped `tmpfs`) and memory-backed volume
 //! directories for Secrets / bound tokens (zero plaintext on NVMe).
 
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::fs::{self, Mode, OFlags};
+#[cfg(target_os = "linux")]
 use rk_mount::{Errno, MountAttrs, NoSwap, TmpfsMount, TmpfsOptions, mount_tmpfs, remove_tree_at};
 
 use crate::error::{Error, Result};
@@ -42,6 +45,7 @@ pub enum EmptyDirMedium {
 }
 
 /// A set-up `emptyDir` (or memory-backed secret/token volume directory).
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct EmptyDirVolume {
     dir: OwnedFd,
@@ -50,6 +54,7 @@ pub struct EmptyDirVolume {
     adopted: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl EmptyDirVolume {
     /// fd on the volume root (the tmpfs root when memory-backed).
     #[must_use]
@@ -109,6 +114,7 @@ pub fn validate_volume_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn open_dir(parent: BorrowedFd<'_>, name: &str) -> Result<OwnedFd> {
     fs::openat(
         parent,
@@ -136,6 +142,7 @@ fn open_dir(parent: BorrowedFd<'_>, name: &str) -> Result<OwnedFd> {
 /// [`Error::InvalidVolumeName`] or [`Error::Mount`] (including when
 /// `parent/name` is a mountpoint of a non-tmpfs filesystem, or a weaker
 /// tmpfs: [`rk_mount::Error::AdoptMismatch`]).
+#[cfg(target_os = "linux")]
 pub fn setup_volume_dir(
     parent: impl AsFd,
     name: &str,
@@ -145,6 +152,7 @@ pub fn setup_volume_dir(
     setup_volume_dir_with(parent, name, medium, mode, NoSwap::IfSupported)
 }
 
+#[cfg(target_os = "linux")]
 fn setup_volume_dir_with(
     parent: impl AsFd,
     name: &str,
@@ -206,6 +214,7 @@ fn setup_volume_dir_with(
 ///
 /// # Errors
 /// As [`setup_volume_dir`].
+#[cfg(target_os = "linux")]
 pub fn setup_empty_dir(
     parent: impl AsFd,
     name: &str,
@@ -225,6 +234,7 @@ pub fn setup_empty_dir(
 /// # Errors
 /// As [`setup_volume_dir`]; [`Error::Mount`] (`Unsupported`) when `noswap`
 /// cannot be guaranteed.
+#[cfg(target_os = "linux")]
 pub fn setup_memory_backed_dir(
     parent: impl AsFd,
     name: &str,

@@ -14,7 +14,7 @@ const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
 /// Opens `rel_path` strictly beneath `root` without following any symlink in
 /// intermediate directories or the leaf file, returning a regular-file handle
 /// verified to be within [`MAX_ENV_FILE_BYTES`].
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn open_confined_env_file(
     root: &Path,
     rel_path: &str,
@@ -95,7 +95,7 @@ fn open_confined_env_file(
     Ok(Some(std::fs::File::from(file_fd)))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn open_confined_env_file(
     root: &Path,
     rel_path: &str,

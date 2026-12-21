@@ -19,14 +19,32 @@
 //! file-system check is repeated on every (re)connect.
 
 use core::fmt;
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
 /// Handler prefix selecting the CRI backend.
 pub const HANDLER_PREFIX: &str = "cri:";
 
+/// Canonical URI prefix for local Windows CRI named pipes (`npipe:////./pipe/<name>`).
+pub const NPIPE_URI_PREFIX: &str = "npipe:////./pipe/";
+
+/// Canonical Win32 device prefix for local Windows CRI named pipes (`\\.\pipe\<name>`).
+pub const NPIPE_LOCAL_PREFIX: &str = r"\\.\pipe\";
+
 /// Longest socket path a `sockaddr_un` holds (108 bytes incl. the NUL).
 pub const MAX_SOCKET_PATH: usize = 107;
+
+/// Longest local Windows named pipe `<name>` (Win32 max 256 incl. `\\.\pipe\`).
+pub const MAX_WINDOWS_PIPE_NAME: usize = 240;
+
+/// Win32 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` flags passed to
+/// `tokio::net::windows::named_pipe::ClientOptions::security_qos_flags`.
+///
+/// Formally proved in `RustKube.N4WindowsNamedPipe::client_sqos_forbids_impersonation`:
+/// prevents a rogue local pipe server from impersonating `NT AUTHORITY\SYSTEM`
+/// via `ImpersonateNamedPipeClient`.
+pub const WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS: u32 = 0x0010_0000 | 0x0001_0000;
 
 /// Why a handler spec or socket path was rejected.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,11 +74,21 @@ impl fmt::Display for EndpointError {
 
 impl std::error::Error for EndpointError {}
 
-/// A lexically validated CRI endpoint: the Unix socket and the handler to
-/// request inside the remote runtime.
+/// Underlying local transport for a [`CriEndpoint`].
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum CriTransport {
+    /// Local Unix domain socket (Linux / macOS).
+    UnixSocket(PathBuf),
+    /// Local Windows named pipe normalized to `\\.\pipe\<name>` (Windows only).
+    WindowsNamedPipe(String),
+}
+
+/// A lexically validated CRI endpoint: the local transport (Unix socket or
+/// local Windows named pipe) and the handler to request inside the remote
+/// runtime.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct CriEndpoint {
-    socket: PathBuf,
+    transport: CriTransport,
     remote_handler: String,
 }
 
@@ -125,19 +153,61 @@ pub fn check_socket_path(path: &str) -> Result<(), EndpointError> {
     Ok(())
 }
 
+/// Lexical local-host-only Windows named pipe check (no I/O).
+///
+/// Enforces the invariants proved in `RustKube.N4WindowsNamedPipe`:
+/// - Accepts ONLY local pipes (`\\.\pipe\<name>` or `npipe:////./pipe/<name>`).
+/// - Rejects remote SMB hosts (`\\server\pipe\...`, `npipe://host/...`),
+///   device namespaces (`\\?\...`), empty/overlong names (`> 240`), `.`/`..`,
+///   and any path separator, NUL, or non-`[A-Za-z0-9._-]` character.
+/// - Returns the canonical Win32 path `\\.\pipe\<name>`.
+///
+/// # Errors
+/// [`EndpointError`] naming the first violated rule.
+pub fn check_windows_pipe_path(raw: &str) -> Result<String, EndpointError> {
+    let pipe_name = if let Some(name) = raw.strip_prefix(NPIPE_LOCAL_PREFIX) {
+        name
+    } else if let Some(name) = raw.strip_prefix(NPIPE_URI_PREFIX) {
+        name
+    } else {
+        return Err(EndpointError::new(format!(
+            "Windows CRI named pipe {raw:?} must be local ({NPIPE_LOCAL_PREFIX}<name> or {NPIPE_URI_PREFIX}<name>); remote SMB pipes are forbidden"
+        )));
+    };
+    if pipe_name.is_empty() || pipe_name.len() > MAX_WINDOWS_PIPE_NAME {
+        return Err(EndpointError::new(format!(
+            "Windows CRI pipe name {pipe_name:?} length must be within 1..={MAX_WINDOWS_PIPE_NAME}"
+        )));
+    }
+    if pipe_name == "." || pipe_name == ".." {
+        return Err(EndpointError::new(format!(
+            "Windows CRI pipe name {pipe_name:?} is not allowed"
+        )));
+    }
+    if !pipe_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(EndpointError::new(format!(
+            "Windows CRI pipe name {pipe_name:?} contains forbidden characters (permitted: [A-Za-z0-9._-])"
+        )));
+    }
+    Ok(format!("{NPIPE_LOCAL_PREFIX}{pipe_name}"))
+}
+
 impl CriEndpoint {
-    /// Parses `cri:<socket>[#<remote-handler>]` (lexical checks only).
+    /// Parses `cri:<socket-or-local-npipe>[#<remote-handler>]` (lexical checks only).
     ///
     /// # Errors
-    /// [`EndpointError`] for a missing prefix, a non-canonical socket path or
-    /// an invalid remote handler.
+    /// [`EndpointError`] for a missing prefix, a non-canonical socket path,
+    /// a remote/invalid Windows named pipe, or an invalid remote handler.
     pub fn parse(spec: &str) -> Result<Self, EndpointError> {
         let Some(rest) = spec.strip_prefix(HANDLER_PREFIX) else {
             return Err(EndpointError::new(format!(
-                "runtime handler {spec:?} is not of the form {HANDLER_PREFIX}<unix-socket-path>"
+                "runtime handler {spec:?} is not of the form {HANDLER_PREFIX}<endpoint>"
             )));
         };
-        let (path, remote) = match rest.split_once('#') {
+        let (addr, remote) = match rest.split_once('#') {
             Some((p, h)) => {
                 if !is_dns_label(h) {
                     return Err(EndpointError::new(format!(
@@ -148,17 +218,62 @@ impl CriEndpoint {
             }
             None => (rest, ""),
         };
-        check_socket_path(path)?;
+        let transport = if addr.starts_with("npipe:") || addr.starts_with(r"\\") {
+            CriTransport::WindowsNamedPipe(check_windows_pipe_path(addr)?)
+        } else {
+            check_socket_path(addr)?;
+            CriTransport::UnixSocket(PathBuf::from(addr))
+        };
         Ok(Self {
-            socket: PathBuf::from(path),
+            transport,
             remote_handler: remote.to_owned(),
         })
     }
 
-    /// The socket path.
+    /// Parses a CLI `--cri-endpoint` value (`cri:...`, `unix:///...`, `/...`,
+    /// `npipe:////./pipe/...`, or `\\.\pipe\...`).
+    ///
+    /// # Errors
+    /// [`EndpointError`] if the endpoint fails lexical validation.
+    pub fn parse_cli(raw: &str) -> Result<Self, EndpointError> {
+        if raw.starts_with(HANDLER_PREFIX) {
+            Self::parse(raw)
+        } else if let Some(unix_path) = raw.strip_prefix("unix://") {
+            Self::parse(&format!("{HANDLER_PREFIX}{unix_path}"))
+        } else {
+            Self::parse(&format!("{HANDLER_PREFIX}{raw}"))
+        }
+    }
+
+    /// The underlying local transport.
+    #[must_use]
+    pub fn transport(&self) -> &CriTransport {
+        &self.transport
+    }
+
+    /// The endpoint path (Unix socket path, or canonical `\\.\pipe\<name>`).
     #[must_use]
     pub fn socket(&self) -> &Path {
-        &self.socket
+        match &self.transport {
+            CriTransport::UnixSocket(p) => p.as_path(),
+            CriTransport::WindowsNamedPipe(pipe) => Path::new(pipe),
+        }
+    }
+
+    /// Canonical Windows named pipe path (`\\.\pipe\<name>`) if this is a
+    /// Windows named pipe endpoint.
+    #[must_use]
+    pub fn windows_pipe(&self) -> Option<&str> {
+        match &self.transport {
+            CriTransport::WindowsNamedPipe(pipe) => Some(pipe.as_str()),
+            CriTransport::UnixSocket(_) => None,
+        }
+    }
+
+    /// `true` when this endpoint targets a Windows named pipe.
+    #[must_use]
+    pub fn is_windows_pipe(&self) -> bool {
+        matches!(self.transport, CriTransport::WindowsNamedPipe(_))
     }
 
     /// The handler requested inside the remote runtime (`""` = its default).
@@ -167,36 +282,74 @@ impl CriEndpoint {
         &self.remote_handler
     }
 
-    /// File-system checks: the path resolves to itself (no symlink in any
-    /// component) and names a Unix socket.
+    /// Platform & file-system checks (re-verified on every dial):
+    /// - Unix sockets are permitted only on `cfg(unix)` and must resolve to
+    ///   themselves (no symlink in any component) and name a Unix socket.
+    /// - Windows named pipes are permitted only on `cfg(windows)` and must
+    ///   pass [`check_windows_pipe_path`].
     ///
     /// # Errors
-    /// [`EndpointError`] if the socket is missing, reached through a
-    /// symlink, or not a socket.
+    /// [`EndpointError`] if the endpoint is unsupported on the host OS,
+    /// missing, reached through a symlink, or not a valid local socket/pipe.
     pub fn verify(&self) -> Result<(), EndpointError> {
-        let shown = self.socket.display();
-        let canonical = std::fs::canonicalize(&self.socket)
-            .map_err(|e| EndpointError::new(format!("CRI socket {shown}: {e}")))?;
-        if canonical != self.socket {
-            return Err(EndpointError::new(format!(
-                "CRI socket {shown} is reached through a symlink (resolves to {})",
-                canonical.display()
-            )));
+        match &self.transport {
+            CriTransport::UnixSocket(socket) => {
+                #[cfg(unix)]
+                {
+                    let shown = socket.display();
+                    let canonical = std::fs::canonicalize(socket)
+                        .map_err(|e| EndpointError::new(format!("CRI socket {shown}: {e}")))?;
+                    if canonical != *socket {
+                        return Err(EndpointError::new(format!(
+                            "CRI socket {shown} is reached through a symlink (resolves to {})",
+                            canonical.display()
+                        )));
+                    }
+                    let meta = std::fs::symlink_metadata(socket)
+                        .map_err(|e| EndpointError::new(format!("CRI socket {shown}: {e}")))?;
+                    if !meta.file_type().is_socket() {
+                        return Err(EndpointError::new(format!(
+                            "CRI socket {shown} is not a Unix domain socket"
+                        )));
+                    }
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(EndpointError::new(format!(
+                        "CRI Unix domain socket {} is not supported on this operating system (use npipe:////./pipe/<name> on Windows)",
+                        socket.display()
+                    )))
+                }
+            }
+            CriTransport::WindowsNamedPipe(pipe) => {
+                #[cfg(windows)]
+                {
+                    let canonical = check_windows_pipe_path(pipe)?;
+                    if canonical != *pipe {
+                        return Err(EndpointError::new(format!(
+                            "Windows CRI pipe {pipe:?} is not canonical (expected {canonical:?})"
+                        )));
+                    }
+                    Ok(())
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(EndpointError::new(format!(
+                        "CRI Windows named pipe {pipe:?} is only supported on Windows"
+                    )))
+                }
+            }
         }
-        let meta = std::fs::symlink_metadata(&self.socket)
-            .map_err(|e| EndpointError::new(format!("CRI socket {shown}: {e}")))?;
-        if !meta.file_type().is_socket() {
-            return Err(EndpointError::new(format!(
-                "CRI socket {shown} is not a Unix domain socket"
-            )));
-        }
-        Ok(())
     }
 }
 
 impl fmt::Display for CriEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{HANDLER_PREFIX}{}", self.socket.display())?;
+        match &self.transport {
+            CriTransport::UnixSocket(p) => write!(f, "{HANDLER_PREFIX}{}", p.display())?,
+            CriTransport::WindowsNamedPipe(pipe) => write!(f, "{HANDLER_PREFIX}{pipe}")?,
+        }
         if !self.remote_handler.is_empty() {
             write!(f, "#{}", self.remote_handler)?;
         }
@@ -288,5 +441,72 @@ mod tests {
         assert!(HandlerSpec::parse("k3s=/run/c.sock").is_err());
         assert!(HandlerSpec::parse("k3s").is_err());
         assert!(is_dns_label("a-1") && !is_dns_label("-a") && !is_dns_label("a-"));
+    }
+
+    #[test]
+    fn windows_named_pipe_local_only_and_sqos_invariants() {
+        // Canonical local pipe forms (Win32 backslash & CRI URI) normalize to `\\.\pipe\<name>`.
+        let from_uri =
+            CriEndpoint::parse("cri:npipe:////./pipe/containerd-containerd").expect("uri");
+        assert!(from_uri.is_windows_pipe());
+        assert_eq!(
+            from_uri.windows_pipe(),
+            Some(r"\\.\pipe\containerd-containerd")
+        );
+        assert_eq!(from_uri.remote_handler(), "");
+
+        let from_win =
+            CriEndpoint::parse(r"cri:\\.\pipe\containerd-containerd#runhcs-wcow-process")
+                .expect("win");
+        assert_eq!(
+            from_win.windows_pipe(),
+            Some(r"\\.\pipe\containerd-containerd")
+        );
+        assert_eq!(from_win.remote_handler(), "runhcs-wcow-process");
+
+        let from_cli_uri =
+            CriEndpoint::parse_cli("npipe:////./pipe/containerd-containerd").expect("cli uri");
+        let from_cli_win =
+            CriEndpoint::parse_cli(r"\\.\pipe\containerd-containerd").expect("cli win");
+        assert_eq!(from_cli_uri, from_cli_win);
+
+        // Remote SMB hosts, device namespaces, traversal, separators, NUL, and overlong names
+        // are strictly rejected (`RustKube.N4WindowsNamedPipe`).
+        for bad in [
+            r"cri:\\10.0.0.1\pipe\containerd-containerd",
+            r"cri:\\evil-host\pipe\containerd-containerd",
+            r"cri:\\localhost\pipe\containerd-containerd",
+            r"cri:\\?\pipe\containerd-containerd",
+            "cri:npipe://evil-host/pipe/containerd-containerd",
+            "cri:npipe:////10.0.0.1/pipe/containerd-containerd",
+            "cri:npipe:////./pipe/",
+            r"cri:\\.\pipe\",
+            r"cri:\\.\pipe\..",
+            r"cri:\\.\pipe\.",
+            r"cri:\\.\pipe\sub\pipe",
+            "cri:npipe:////./pipe/sub/pipe",
+            "cri:npipe:////./pipe/bad pipe",
+            "cri:npipe:////./pipe/bad\0pipe",
+            "cri:npipe:////./pipe/bad:pipe",
+        ] {
+            assert!(CriEndpoint::parse(bad).is_err(), "{bad:?} must be rejected");
+        }
+        let too_long = format!(
+            "cri:npipe:////./pipe/{}",
+            "a".repeat(MAX_WINDOWS_PIPE_NAME + 1)
+        );
+        assert!(CriEndpoint::parse(&too_long).is_err());
+
+        // Cross-OS transport isolation: Unix host must refuse verifying a Windows named pipe.
+        #[cfg(unix)]
+        assert!(from_uri.verify().is_err());
+
+        // Anti-impersonation SQOS bitmask matches `RustKube.N4WindowsNamedPipe`:
+        // SECURITY_SQOS_PRESENT (0x0010_0000) set; SECURITY_IMPERSONATION (0x0002_0000) clear.
+        assert_eq!(
+            WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS & 0x0010_0000,
+            0x0010_0000
+        );
+        assert_eq!(WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS & 0x0002_0000, 0);
     }
 }

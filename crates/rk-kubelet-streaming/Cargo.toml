@@ -17,7 +17,7 @@ bytes.workspace = true
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 http = "1"
 http-body = "1"
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rk-authn.workspace = true
 rk-authz.workspace = true

@@ -3,10 +3,14 @@
 
 use std::time::SystemTime;
 
+#[cfg(target_os = "linux")]
 use rk_mount::rustix::fd::BorrowedFd;
 
+#[cfg(target_os = "linux")]
 use crate::error::Result;
+#[cfg(target_os = "linux")]
 use crate::payload::Payload;
+#[cfg(target_os = "linux")]
 use crate::writer::{AtomicWriter, WriteOutcome};
 
 /// Upstream token manager `maxTTL`: refresh at least every 24 hours.
@@ -80,17 +84,20 @@ pub fn unix_seconds(t: SystemTime) -> u64 {
 
 /// Tracks the live token of one projected volume and rotates it through
 /// the [`AtomicWriter`] when due.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct TokenRotator {
     lifetime: Option<TokenLifetime>,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for TokenRotator {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl TokenRotator {
     /// A rotator with no token written yet (first call always fetches).
     #[must_use]

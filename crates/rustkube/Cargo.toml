@@ -55,6 +55,8 @@ rk-wire.workspace = true
 # `fs`, `net`: `agent` control socket lockfile (`flock`) and non-blocking stale-socket probe.
 rustix = { workspace = true, features = ["termios", "fs", "net"] }
 rustkube-anchor.workspace = true
+rustkube-cri-client = { workspace = true, optional = true }
+rustkube-cri-server = { workspace = true, optional = true }
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
 # `ctl pods|ps|logs|exec`: the rt API client + CRI log parser (no protocol copy).
@@ -87,6 +89,12 @@ default = ["mimalloc"]
 # `--no-default-features` to fall back to the system allocator.
 mimalloc = ["dep:mimalloc", "rustkube-server-single/mimalloc"]
 console = ["rustkube-server-single/console"]
+# Opt-in CRI v1 runtime backend (`--cri-endpoint` on `rustkube server` and `rustkube agent`).
+# Never a default feature (`cargo xtask dep-lint` rule 6).
+cri = ["dep:rustkube-cri-client", "rustkube-server-single/cri"]
+# Opt-in read-only CRI v1 Unix socket server (`--expose-cri-socket` on `rustkube agent`).
+# Never a default feature (`cargo xtask dep-lint` rule 6).
+cri-server = ["dep:rustkube-cri-server"]
 # F-115: honor the `RK_TEST_EXPORT_PUBLISH_FAULT` publication fault hook of
 # `migrate export-snapshot`. Test builds only (enabled through the self
 # dev-dependency below); a shipped binary never reads the variable.
