@@ -63,6 +63,7 @@ pub fn apply_object_defaults(attrs: &AdmissionAttributes, obj: &mut AdmissionObj
         | AdmissionObject::PriorityClass(_)
         | AdmissionObject::CertificateSigningRequest(_)
         | AdmissionObject::PodCertificateRequest(_)
+        | AdmissionObject::ResourceSlice(_)
         | AdmissionObject::Ingress(_)
         | AdmissionObject::Connect(_)
         | AdmissionObject::Other(_)

@@ -86,10 +86,11 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(f & a)
         self.assertEqual(a, d | s)
         self.assertGreater(len(d), 1070)
-        self.assertGreater(len(f), 145)
+        self.assertGreater(len(f), 125)
         for feat in ("InPlacePodVerticalScaling", "VolumeAttributesClass",
                      "UserNamespacesSupport", "SupplementalGroupsPolicy",
-                     "EnvFiles", "SCTPConnectivity", "StorageCapacityScoring"):
+                     "EnvFiles", "SCTPConnectivity", "StorageCapacityScoring",
+                     "PodLevelResources"):
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in a), f"missing graduated Feature:{feat}")
         self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in (a | f)))
         self.assertFalse(any("[Alpha]" in n or "[Feature:OffByDefault]" in n or "[Feature:SELinux]" in n for n in f))

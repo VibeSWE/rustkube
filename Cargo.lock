@@ -1554,6 +1554,7 @@ dependencies = [
  "rk-api-meta",
  "rk-api-networking",
  "rk-api-policy",
+ "rk-api-resource",
  "rk-authn",
  "rk-cel",
  "rk-client-api",

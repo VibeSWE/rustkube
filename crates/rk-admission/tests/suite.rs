@@ -1911,6 +1911,87 @@ fn node_restriction_token_request_lease_pvc_csinode_resourceslice_csr() {
 }
 
 #[test]
+fn node_restriction_resource_slice_scoped_to_caller_node() {
+    use rk_api_resource::{ResourcePool, ResourceSlice, ResourceSliceSpec};
+
+    let chain = AdmissionChain::new();
+    let state = FakeClusterState::with_defaults();
+    let node1 = Identity::node("node-1").expect("valid node identity");
+    let gvr = GroupVersionResource::new("resource.k8s.io", "v1", "resourceslices");
+
+    let mk_slice = |name: &str, node: Option<&str>| {
+        AdmissionObject::resource_slice(ResourceSlice {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: ResourceSliceSpec {
+                driver: "dra.example.com".to_owned(),
+                node_name: node.map(str::to_owned),
+                pool: ResourcePool {
+                    name: node.unwrap_or("cluster").to_owned(),
+                    generation: 1,
+                    resource_slice_count: 1,
+                },
+                ..ResourceSliceSpec::default()
+            },
+            ..ResourceSlice::default()
+        })
+    };
+
+    // Own node ResourceSlice: Create, Update, Delete allowed.
+    let mut own = mk_slice("slice-n1", Some("node-1"));
+    for op in [
+        AdmissionOperation::Create,
+        AdmissionOperation::Update,
+        AdmissionOperation::Delete,
+    ] {
+        let attrs = AdmissionAttributes::new(gvr.clone(), op, node1.clone()).with_name("slice-n1");
+        let old = (op != AdmissionOperation::Create).then(|| mk_slice("slice-n1", Some("node-1")));
+        chain
+            .admit(&attrs, &mut own, old.as_ref(), &state)
+            .expect("node must be allowed to manage its own ResourceSlice");
+    }
+
+    // Other node and cluster-scoped (nodeName=None) ResourceSlices: forbidden.
+    for (name, owner) in [("slice-n2", Some("node-2")), ("slice-cluster", None)] {
+        for op in [
+            AdmissionOperation::Create,
+            AdmissionOperation::Update,
+            AdmissionOperation::Delete,
+        ] {
+            let mut obj = mk_slice(name, owner);
+            let attrs = AdmissionAttributes::new(gvr.clone(), op, node1.clone()).with_name(name);
+            let old = (op != AdmissionOperation::Create).then(|| mk_slice(name, owner));
+            assert!(
+                chain
+                    .admit(&attrs, &mut obj, old.as_ref(), &state)
+                    .expect_err("node must not manage foreign/cluster ResourceSlice")
+                    .is_forbidden()
+            );
+        }
+    }
+
+    // Cross-node Update hijack attempts (own -> foreign and foreign -> own): forbidden.
+    for (old_owner, new_owner) in [
+        (Some("node-1"), Some("node-2")),
+        (Some("node-2"), Some("node-1")),
+    ] {
+        let old = mk_slice("slice-hijack", old_owner);
+        let mut new = mk_slice("slice-hijack", new_owner);
+        let attrs =
+            AdmissionAttributes::new(gvr.clone(), AdmissionOperation::Update, node1.clone())
+                .with_name("slice-hijack");
+        assert!(
+            chain
+                .admit(&attrs, &mut new, Some(&old), &state)
+                .expect_err("cross-node ResourceSlice Update must be forbidden")
+                .is_forbidden()
+        );
+    }
+}
+
+#[test]
 fn node_restriction_csr_cn_must_match_caller_node() {
     use rk_api_certificates::{CertificateSigningRequest, CertificateSigningRequestSpec};
     let chain = AdmissionChain::new();

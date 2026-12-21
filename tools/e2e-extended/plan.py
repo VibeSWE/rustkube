@@ -48,6 +48,7 @@ FEATURE_ALLOW = frozenset({
     "EnvFiles",
     "SCTPConnectivity",
     "StorageCapacityScoring",
+    "PodLevelResources",
 })
 # Opt-in [Feature:*] probe tier (`--tier features`): features already implemented (or partially
 # implemented) in RustKube that are probed side-by-side against upstream kind before graduating
@@ -57,7 +58,6 @@ FEATURE_PROBES = frozenset({
     "LoadBalancer",
     "LocalhostNodePorts",
     "NodeLogQuery",
-    "PodLevelResources",
     "VolumeSourceXFS",
 })
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})

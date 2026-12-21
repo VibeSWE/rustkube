@@ -8190,6 +8190,7 @@ fn dra_driver_case_warnings(driver: &str) -> Vec<String> {
 // `resourceslice` strategy: `metadata.generation` tracks the spec
 // (`gen = true` in the registry).
 api_kind!(ResourceSlice, rk_api_resource::ResourceSliceList, RESOURCESLICES {
+    admission_variant!(ResourceSlice);
     validators!(validate_resource_slice, validate_resource_slice_update);
     default_table!();
     spec_eq!();
