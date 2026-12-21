@@ -264,3 +264,59 @@ fn intel_gpu_plugin_allocation_shape_maps_card_render_and_by_path() {
     assert!(second.warnings.is_empty(), "{:?}", second.warnings);
     assert!(cdi_err.contains("CDI-only response"), "{cdi_err}");
 }
+
+/// Upstream DRA e2e "supports extended resources together with ResourceClaim":
+/// `sample-device-plugin` answers `Allocate` with `/tmp/Dev-N` binds that do
+/// not exist on the host; like containerd's CRI the kubelet creates them as
+/// directories instead of failing `CreateContainerConfigError`.
+#[test]
+fn missing_plugin_mount_host_path_is_created_as_a_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("tmp/Dev-1");
+    let existing = dir.path().join("present");
+    std::fs::write(&existing, b"x").unwrap();
+    let plugin = [
+        PluginMount {
+            host_path: missing.to_string_lossy().into_owned(),
+            container_path: "/tmp/Dev-1".to_owned(),
+            read_only: false,
+        },
+        PluginMount {
+            host_path: existing.to_string_lossy().into_owned(),
+            container_path: "/present".to_owned(),
+            read_only: true,
+        },
+    ];
+    let mounts = with_plugin_mounts(&plugin, Vec::new()).unwrap();
+    let md = std::fs::metadata(&missing).unwrap();
+    assert!(md.is_dir());
+    assert_eq!(md.permissions().mode() & 0o777, 0o755 & !current_umask());
+    assert_eq!(
+        mounts
+            .iter()
+            .map(|m| m.container_path.as_str())
+            .collect::<Vec<_>>(),
+        ["/tmp/Dev-1", "/present"]
+    );
+    assert!(mounts.iter().all(|m| m.root.is_some() && m.is_host_path));
+    // An existing file is pinned as is, never replaced by a directory.
+    assert!(std::fs::metadata(&existing).unwrap().is_file());
+
+    // A path under a regular file cannot be created: still a config error.
+    let bad = [PluginMount {
+        host_path: existing.join("sub").to_string_lossy().into_owned(),
+        container_path: "/bad".to_owned(),
+        read_only: false,
+    }];
+    let e = with_plugin_mounts(&bad, Vec::new()).unwrap_err();
+    assert!(e.to_string().contains("device plugin mount /bad"), "{e}");
+}
+
+fn current_umask() -> u32 {
+    let probe = tempfile::tempdir().unwrap();
+    let p = probe.path().join("m");
+    std::fs::DirBuilder::new().create(&p).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    0o777 & !std::fs::metadata(&p).unwrap().permissions().mode()
+}
