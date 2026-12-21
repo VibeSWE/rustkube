@@ -5,7 +5,7 @@
 #   FORGE_HOME=/path scripts/install-forge.sh <version> <host> [fork|upstream]
 #
 # Source defaults to RUSTKUBE_FORGE_SOURCE, then FORGE_SOURCE, then "fork":
-#   fork     VibeSWE/forge v0.2.3-rk3 (Stage 2 PGO on ubuntu-22.04(-arm), glibc <= 2.35; macOS v0.2.3-rk1)
+#   fork     VibeSWE/forge v0.2.3-rk4 (Stage 2 PGO on ubuntu-22.04(-arm), glibc <= 2.35; macOS v0.2.3-rk1)
 #   upstream 0xtlt/forge v0.2.3       (requires glibc >= 2.39 on Linux, SHA-256 + SSH signature)
 set -euo pipefail
 umask 077
@@ -16,21 +16,21 @@ source=${3:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
 case "$source" in
     fork)
         case "$version" in
-            v0.2.3|v0.2.3-rk3) version=v0.2.3-rk3 ;;
+            v0.2.3|v0.2.3-rk4) version=v0.2.3-rk4 ;;
             v0.2.3-rk1) version=v0.2.3-rk1 ;;
-            *) echo "install-forge.sh (fork) only knows the digests for v0.2.3-rk3 (and v0.2.3-rk1 on macOS)" >&2; exit 2 ;;
+            *) echo "install-forge.sh (fork) only knows the digests for v0.2.3-rk4 (and v0.2.3-rk1 on macOS)" >&2; exit 2 ;;
         esac
         repo=VibeSWE/forge
         verify_sig=0
-        # SHA-256 digests for VibeSWE/forge v0.2.3-rk3 (79c4434c, Stage 2 PGO on Linux);
-        # macOS falls back to v0.2.3-rk1 (49afef94) until macOS runner builds rk3.
+        # SHA-256 digests for VibeSWE/forge v0.2.3-rk4 (c03c465e, Stage 2 PGO on Linux);
+        # macOS falls back to v0.2.3-rk1 (49afef94) until macOS runner builds rk4.
         case "$host" in
             x86_64-unknown-linux-gnu)
-                version=v0.2.3-rk3
-                digest=2131ccaae7d2584a18d3cc3e13e880b5b0e14a190289a77de873a503f1c752fe ;;
+                version=v0.2.3-rk4
+                digest=e0cf558dd29b85228c5650de5002133d2b43b72119bf846bfcd097befc7d7496 ;;
             aarch64-unknown-linux-gnu)
-                version=v0.2.3-rk3
-                digest=d5ca15ab55d7cfc80f54293ef45908844751d4e0c4f3d0b3fd6d7d581fee01be ;;
+                version=v0.2.3-rk4
+                digest=a20987d56688a046b4a6c67ee2663c985cef96f8c9bb67e08b5b2c1e5ac76bd3 ;;
             aarch64-apple-darwin)
                 version=v0.2.3-rk1
                 digest=0ed36c91d6ac84b62573cf5eb12f83b8358171ba2047b005f91875b4622bf62d ;;

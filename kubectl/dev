@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Independent Rust kubectl (`kctl`) development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge (fork v0.2.3-rk3 by default) for dev, release, clippy, xtask, checks and tests
+#   ./dev [cargo-command ...]   Forge (fork v0.2.3-rk4 by default) for dev, release, clippy, xtask, checks and tests
 #   ./dev --print-dev-tool      show the builder selected (forge)
 #   ./dev --print-forge-source  show the Forge source (fork or upstream)
 #   ./dev --print-forge-version show the pinned Forge release tag for the active source
@@ -18,7 +18,7 @@ repo_root=$(cd "$root/.." && pwd)
 cd "$root"
 forge_source=${KCTL_FORGE_SOURCE:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
 case "$forge_source" in
-    fork)     forge_version=v0.2.3-rk3 ;;
+    fork)     forge_version=v0.2.3-rk4 ;;
     upstream) forge_version=v0.2.3 ;;
     *) echo "kubectl/dev: FORGE_SOURCE must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
 esac

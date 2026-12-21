@@ -40,7 +40,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
-  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk3' || 'v0.2.3' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.3-rk4' || 'v0.2.3' }}
   CARGO_BUILD_JOBS: "4"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
