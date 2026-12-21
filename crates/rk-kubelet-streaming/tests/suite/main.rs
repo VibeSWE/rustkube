@@ -6846,3 +6846,266 @@ async fn kubelet_x509_memo_is_per_connection_and_never_serves_an_invalid_chain()
     assert_eq!(authn.last(), (other_memo, 2));
     handle.shutdown().await;
 }
+
+/// N0 (`proofs/n0_cri_security.lean`): end-to-end TLS kubelet streaming server
+/// reverse-proxying `/exec` and `/portForward` to a loopback CRI streaming server
+/// while stripping sensitive request/response headers, refusing SSRF URLs, and
+/// refusing `302` redirects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cri_streaming_proxy_tunnels_and_enforces_security_invariants() {
+    use hyper::server::conn::http1 as server_http1;
+    use hyper::service::service_fn;
+    use rk_kubelet_streaming::StreamProxyKind;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[derive(Clone)]
+    struct CriProxyBackend {
+        exec_url: String,
+        pf_url: String,
+        ssrf_url: String,
+        redirect_url: String,
+    }
+
+    impl StreamingBackend for CriProxyBackend {
+        fn exec<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("local exec must not be called")) })
+        }
+        fn attach<'a>(
+            &'a self,
+            _target: &'a ContainerRef,
+            _req: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("local attach must not be called")) })
+        }
+        fn dial<'a>(
+            &'a self,
+            _pod: &'a PodRef,
+            _port: u16,
+        ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+            Box::pin(async { Err(BackendError::internal("local dial must not be called")) })
+        }
+        fn log_target(
+            &self,
+            _target: &ContainerRef,
+            _previous: bool,
+        ) -> Result<ConfinedLogTarget, BackendError> {
+            Err(BackendError::not_found("unused"))
+        }
+        fn stream_proxy_url<'a>(
+            &'a self,
+            kind: StreamProxyKind<'a>,
+        ) -> BoxFuture<'a, Result<Option<String>, BackendError>> {
+            let url = match kind {
+                StreamProxyKind::Exec { target, .. } => match target.container.as_str() {
+                    "ssrf" => self.ssrf_url.clone(),
+                    "redir" => self.redirect_url.clone(),
+                    _ => self.exec_url.clone(),
+                },
+                StreamProxyKind::Attach { .. } => self.exec_url.clone(),
+                StreamProxyKind::PortForward { .. } => self.pf_url.clone(),
+            };
+            Box::pin(async move { Ok(Some(url)) })
+        }
+    }
+
+    // Start a mock loopback CRI streaming HTTP/1.1 server.
+    let cri_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cri_addr = cri_listener.local_addr().unwrap();
+    let seen_paths: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_paths_srv = Arc::clone(&seen_paths);
+    let cri_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = cri_listener.accept().await {
+            let seen = Arc::clone(&seen_paths_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let path_q = req
+                            .uri()
+                            .path_and_query()
+                            .map(|pq| pq.as_str().to_owned())
+                            .unwrap_or_default();
+                        seen.lock().unwrap().push(path_q.clone());
+
+                        // Prove sensitive client headers were stripped and Host rewritten.
+                        assert!(
+                            req.headers().get("authorization").is_none(),
+                            "Authorization header leaked to CRI streaming server"
+                        );
+                        assert!(
+                            req.headers().get("cookie").is_none(),
+                            "Cookie header leaked to CRI streaming server"
+                        );
+                        assert_eq!(
+                            req.headers()
+                                .get("host")
+                                .and_then(|v| v.to_str().ok()),
+                            Some(cri_addr.to_string().as_str())
+                        );
+
+                        if path_q.starts_with("/redirect/") {
+                            let resp = http::Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header("location", "http://169.254.169.254:80/evil")
+                                .body(http_body_util::Full::new(Bytes::from_static(b"redirect")))
+                                .unwrap();
+                            return Ok::<_, core::convert::Infallible>(resp);
+                        }
+
+                        let on_upgrade = hyper::upgrade::on(req);
+                        tokio::spawn(async move {
+                            if let Ok(upgraded) = on_upgrade.await {
+                                let mut io = TokioIo::new(upgraded);
+                                let mut buf = [0u8; 64];
+                                if let Ok(n) = io.read(&mut buf).await {
+                                    let mut reply = b"echo:".to_vec();
+                                    reply.extend_from_slice(&buf[..n]);
+                                    let _ = io.write_all(&reply).await;
+                                    let _ = io.shutdown().await;
+                                }
+                            }
+                        });
+
+                        let resp = http::Response::builder()
+                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                            .header("upgrade", "websocket")
+                            .header("connection", "Upgrade")
+                            .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                            .header("sec-websocket-protocol", "v5.channel.k8s.io")
+                            // Forbidden header: kubelet proxy must strip it!
+                            .header("set-cookie", "evil=1")
+                            .body(http_body_util::Full::new(Bytes::new()))
+                            .unwrap();
+                        Ok::<_, core::convert::Infallible>(resp)
+                    }
+                });
+                let _ = server_http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+
+    let pki = TestPki::new();
+    let backend = Arc::new(CriProxyBackend {
+        exec_url: format!("http://{cri_addr}/exec/tok-exec"),
+        pf_url: format!("http://{cri_addr}/portforward/tok-pf"),
+        ssrf_url: "http://169.254.169.254:80/latest/meta-data".to_owned(),
+        redirect_url: format!("http://{cri_addr}/redirect/tok-redir"),
+    });
+    let handle = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap()
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let send_ws = |path: &str, proto: &str| {
+        let pki_ref = &pki;
+        let path = path.to_owned();
+        let proto = proto.to_owned();
+        async move {
+            let connector = pki_ref.tls_connector(Some(&pki_ref.admin_client));
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.with_upgrades().await;
+            });
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(&path)
+                .header("host", "localhost")
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-protocol", &proto)
+                .header("authorization", "Bearer must-not-leak")
+                .header("cookie", "sid=must-not-leak")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            (resp, conn_task)
+        }
+    };
+
+    // 1. Exec WebSocket reverse proxy: bidirectional tunnel + Set-Cookie stripped.
+    let (resp, conn_task) = send_ws(
+        "/exec/default/demo/app?command=sh&input=1&output=1",
+        "v5.channel.k8s.io",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert!(
+        resp.headers().get("set-cookie").is_none(),
+        "forbidden Set-Cookie header must be stripped from 101 response"
+    );
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+    let mut io = TokioIo::new(upgraded);
+    io.write_all(b"ping-cri").await.unwrap();
+    let mut echoed = Vec::new();
+    io.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"echo:ping-cri");
+    conn_task.abort();
+
+    // 2. PortForward WebSocket reverse proxy: propagates numeric port query params.
+    let (resp, conn_task) = send_ws(
+        "/portForward/default/demo?port=8080&port=8443",
+        "v4.channel.k8s.io",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(resp).await.unwrap();
+    let mut io = TokioIo::new(upgraded);
+    io.write_all(b"pf-ok").await.unwrap();
+    let mut echoed = Vec::new();
+    io.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"echo:pf-ok");
+    conn_task.abort();
+    assert!(
+        seen_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "/portforward/tok-pf?port=8080&port=8443"),
+        "expected port query params forwarded to CRI portforward endpoint, saw {:?}",
+        *seen_paths.lock().unwrap()
+    );
+
+    // 3. SSRF target rejected before dialing.
+    let (resp, conn_task) = send_ws(
+        "/exec/default/demo/ssrf?command=sh&output=1",
+        "v5.channel.k8s.io",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    conn_task.abort();
+
+    // 4. Upstream 302 redirect rejected with 502 and never followed.
+    let (resp, conn_task) = send_ws(
+        "/exec/default/demo/redir?command=sh&output=1",
+        "v5.channel.k8s.io",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(resp.headers().get("location").is_none());
+    conn_task.abort();
+
+    handle.shutdown().await;
+    cri_task.abort();
+}

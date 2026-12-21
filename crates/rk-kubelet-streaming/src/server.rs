@@ -35,11 +35,13 @@ use crate::auth::{
     is_unauthenticated_identity,
 };
 use crate::backend::{
-    BoxFuture, ContainerRef, PodRef, PreparedExec, ProcessIo, StreamRequest, StreamingBackend,
+    BoxFuture, ContainerRef, PodRef, PreparedExec, ProcessIo, StreamProxyKind, StreamRequest,
+    StreamingBackend,
 };
 use crate::body::{self, ResBody};
 use crate::cadvisor::{self, CadvisorStatsSource};
 use crate::compress;
+use crate::cri_proxy;
 use crate::error::BackendError;
 use crate::exec;
 use crate::logs::{self, DEFAULT_FOLLOW_POLL, DEFAULT_MAX_TAIL_BYTES, LogOptions};
@@ -1450,13 +1452,24 @@ async fn open_proc_source(
     }
 }
 
+fn reject_upgrade(
+    state: &SharedState,
+    method: &http::Method,
+    path: &str,
+    request_upgrade: &str,
+    resp: Response<ResBody>,
+) -> Response<ResBody> {
+    observe_upgrade(state, method, path, request_upgrade, "", "", resp.status());
+    resp
+}
+
 async fn handle_exec_or_attach(
     req: Request<Incoming>,
     target: ContainerRef,
     query: &Query,
     is_exec: bool,
     state: Arc<SharedState>,
-    permit: Option<OwnedSemaphorePermit>,
+    mut permit: Option<OwnedSemaphorePermit>,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
     let req_method = req.method().clone();
@@ -1471,67 +1484,79 @@ async fn handle_exec_or_attach(
     let stream_req = match route::stream_request(query, is_exec) {
         Ok(r) => r,
         Err(err) => {
-            let resp = body::from_route_error(&err);
-            observe_upgrade(
+            return reject_upgrade(
                 &state,
                 &req_method,
                 &req_path,
                 &req_upgrade,
-                "",
-                "",
-                resp.status(),
+                body::from_route_error(&err),
             );
-            return resp;
         }
     };
     let upgrade = match exec::negotiate_upgrade(req.version(), req.method(), req.headers()) {
         Ok(u) => u,
         Err(err) => {
-            let resp = exec::upgrade_error_response(&err);
-            observe_upgrade(
+            return reject_upgrade(
                 &state,
                 &req_method,
                 &req_path,
                 &req_upgrade,
-                "",
-                "",
-                resp.status(),
+                exec::upgrade_error_response(&err),
             );
-            return resp;
         }
     };
     if !state.websockets_enabled && matches!(upgrade, exec::ExecUpgrade::WebSocket { .. }) {
-        let resp = exec::upgrade_error_response(&exec::UpgradeError::bad_request(
-            "websockets are not supported by this kubelet",
-        ));
-        observe_upgrade(
+        return reject_upgrade(
             &state,
             &req_method,
             &req_path,
             &req_upgrade,
-            "",
-            "",
-            resp.status(),
+            exec::upgrade_error_response(&exec::UpgradeError::bad_request(
+                "websockets are not supported by this kubelet",
+            )),
         );
-        return resp;
     }
+    let proxy_kind = if is_exec {
+        StreamProxyKind::Exec {
+            target: &target,
+            req: &stream_req,
+        }
+    } else {
+        StreamProxyKind::Attach {
+            target: &target,
+            req: &stream_req,
+        }
+    };
+    let req = match run_cri_proxy(
+        req,
+        proxy_kind,
+        &[],
+        &req_method,
+        &req_path,
+        &req_upgrade,
+        &state,
+        &mut permit,
+        &conn_permit,
+    )
+    .await
+    {
+        cri_proxy::CriProxyOutcome::Handled(resp) => return resp,
+        cri_proxy::CriProxyOutcome::Passthrough(req) => *req,
+    };
+
     // A deferred TTY exec is validated now (HTTP errors stay HTTP errors) but started
     // only after the upgrade, sized to the client's first resize: see
     // `StreamingBackend::defers_tty_exec`.
     let proc_src = match open_proc_source(&state.backend, target, &stream_req, is_exec).await {
         Ok(src) => src,
         Err(err) => {
-            let resp = body::from_backend_error(&err);
-            observe_upgrade(
+            return reject_upgrade(
                 &state,
                 &req_method,
                 &req_path,
                 &req_upgrade,
-                "",
-                "",
-                resp.status(),
+                body::from_backend_error(&err),
             );
-            return resp;
         }
     };
 
@@ -1594,7 +1619,7 @@ async fn handle_port_forward(
     pod: PodRef,
     query: &Query,
     state: Arc<SharedState>,
-    permit: Option<OwnedSemaphorePermit>,
+    mut permit: Option<OwnedSemaphorePermit>,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
     let req_method = req.method().clone();
@@ -1610,17 +1635,13 @@ async fn handle_port_forward(
         match portforward::negotiate_upgrade(req.version(), req.method(), req.headers(), query) {
             Ok(u) => u,
             Err(err) => {
-                let resp = exec::upgrade_error_response(&err);
-                observe_upgrade(
+                return reject_upgrade(
                     &state,
                     &req_method,
                     &req_path,
                     &req_upgrade,
-                    "",
-                    "",
-                    resp.status(),
+                    exec::upgrade_error_response(&err),
                 );
-                return resp;
             }
         };
     if !state.websockets_enabled
@@ -1630,20 +1651,37 @@ async fn handle_port_forward(
                 | portforward::PortForwardUpgrade::WsSpdyTunnel { .. }
         )
     {
-        let resp = exec::upgrade_error_response(&exec::UpgradeError::bad_request(
-            "websockets are not supported by this kubelet",
-        ));
-        observe_upgrade(
+        return reject_upgrade(
             &state,
             &req_method,
             &req_path,
             &req_upgrade,
-            "",
-            "",
-            resp.status(),
+            exec::upgrade_error_response(&exec::UpgradeError::bad_request(
+                "websockets are not supported by this kubelet",
+            )),
         );
-        return resp;
     }
+    let (ws_ports, cri_ports) = cri_proxy::port_forward_ports(&upgrade);
+    let req = match run_cri_proxy(
+        req,
+        StreamProxyKind::PortForward {
+            pod: &pod,
+            ports: &cri_ports,
+        },
+        &ws_ports,
+        &req_method,
+        &req_path,
+        &req_upgrade,
+        &state,
+        &mut permit,
+        &conn_permit,
+    )
+    .await
+    {
+        cri_proxy::CriProxyOutcome::Handled(resp) => return resp,
+        cri_proxy::CriProxyOutcome::Passthrough(req) => *req,
+    };
+
     // Resolve and pin the Pod identity AND active sandbox (`PodSandboxId`) BEFORE
     // returning `101 Switching Protocols`, matching upstream
     // `pkg/kubelet/server/server.go:1251-1266` (`getPortForward` -> `GetPortForward`)
@@ -1651,39 +1689,16 @@ async fn handle_port_forward(
     let target = match state.dialer.resolve_target(&pod).await {
         Ok(resolved) => resolved,
         Err(err) => {
-            let resp = body::from_backend_error(&err);
-            observe_upgrade(
+            return reject_upgrade(
                 &state,
                 &req_method,
                 &req_path,
                 &req_upgrade,
-                "",
-                "",
-                resp.status(),
+                body::from_backend_error(&err),
             );
-            return resp;
         }
     };
-    let (resp_upgrade, proto) = match &upgrade {
-        portforward::PortForwardUpgrade::WsChannel {
-            echo_protocol: false,
-            ..
-        } => ("websocket", ""),
-        portforward::PortForwardUpgrade::WsChannel {
-            base64: true,
-            echo_protocol: true,
-            ..
-        } => ("websocket", "v4.base64.channel.k8s.io"),
-        portforward::PortForwardUpgrade::WsChannel {
-            base64: false,
-            echo_protocol: true,
-            ..
-        } => ("websocket", "v4.channel.k8s.io"),
-        portforward::PortForwardUpgrade::WsSpdyTunnel { .. } => {
-            ("websocket", "SPDY/3.1+portforward.k8s.io")
-        }
-        portforward::PortForwardUpgrade::Spdy => ("SPDY/3.1", "portforward.k8s.io"),
-    };
+    let (resp_upgrade, proto) = cri_proxy::port_forward_upgrade_meta(&upgrade);
     let resp = portforward::upgrade_response(&upgrade);
     observe_upgrade(
         &state,
@@ -1718,6 +1733,45 @@ async fn handle_port_forward(
         );
     });
     resp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cri_proxy(
+    req: Request<Incoming>,
+    kind: StreamProxyKind<'_>,
+    ws_ports: &[u16],
+    req_method: &http::Method,
+    req_path: &str,
+    req_upgrade: &str,
+    state: &Arc<SharedState>,
+    permit: &mut Option<OwnedSemaphorePermit>,
+    conn_permit: &Arc<OwnedSemaphorePermit>,
+) -> cri_proxy::CriProxyOutcome {
+    let (outcome, obs, tunnel) = cri_proxy::try_cri_proxy(
+        req,
+        kind,
+        ws_ports,
+        &state.backend,
+        &state.shutdown,
+        permit,
+        conn_permit,
+    )
+    .await;
+    if let Some((resp_upgrade, proto, status)) = obs {
+        observe_upgrade(
+            state,
+            req_method,
+            req_path,
+            req_upgrade,
+            &resp_upgrade,
+            &proto,
+            status,
+        );
+    }
+    if let Some(tunnel) = tunnel {
+        state.tasks.spawn(tunnel);
+    }
+    outcome
 }
 
 #[cfg(test)]

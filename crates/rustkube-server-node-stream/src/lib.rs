@@ -79,7 +79,7 @@ use rk_kubelet_streaming::backend::{
 };
 use rk_kubelet_streaming::{
     BackendError, ConfinedLogTarget, ContainerRef, ErrorKind, PodRef, PreparedExec, ProcessIo,
-    ProcessStdio, StreamRequest, StreamingBackend, TerminalSize,
+    ProcessStdio, StreamProxyKind, StreamRequest, StreamingBackend, TerminalSize,
 };
 use rustkube_kubelet_rt::{RtPodRuntime, StreamingExec};
 use tokio::io::unix::AsyncFd;
@@ -87,6 +87,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+
+mod cri_stream;
 
 /// The commands the fake runtime's exec simulation understands (also inside
 /// `sh -c '<cmd>; <cmd> …'`, where `echo … >&2` writes to stderr).
@@ -1109,6 +1111,13 @@ impl StreamingBackend for NodeStreamingBackend {
             self.pods.as_ref(),
             true,
         )))
+    }
+
+    fn stream_proxy_url<'a>(
+        &'a self,
+        kind: StreamProxyKind<'a>,
+    ) -> BoxFuture<'a, Result<Option<String>, BackendError>> {
+        Box::pin(cri_stream::resolve_cri_stream_url(self, kind))
     }
 }
 

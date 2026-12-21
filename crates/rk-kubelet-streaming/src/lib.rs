@@ -48,6 +48,7 @@ pub mod backend;
 mod body;
 pub mod cadvisor;
 mod compress;
+pub mod cri_proxy;
 mod error;
 pub mod exec;
 mod fdio;
@@ -63,8 +64,8 @@ pub mod volume_metrics;
 
 pub use backend::{
     AttemptState, ConfinedLogTarget, ContainerLogStatus, ContainerRef, ExitFuture, PodRef,
-    PortForwardTarget, PreparedExec, ProcessIo, ProcessStdio, StreamRequest, StreamingBackend,
-    TerminalSize,
+    PortForwardTarget, PreparedExec, ProcessIo, ProcessStdio, StreamProxyKind, StreamRequest,
+    StreamingBackend, TerminalSize,
 };
 pub use error::{BackendError, ErrorKind};
 pub use server::{
