@@ -5019,14 +5019,7 @@ fn apply_bind_mounts(
             "open mount target",
             open_mount_target_for(rootfs, &m.container_path, src.is_dir, userns),
         )?;
-        // Astra R2 #3: inspect the ALREADY-PINNED target right before the
-        // attach (no path re-walk, so a swapped symlink cannot redirect it):
-        // never onto the `cgroup2` view (incl. a single interface file such as
-        // `/sys/fs/cgroup/cpu.max`), and for non-privileged containers
-        // (`harden_kernel_fs`) never onto `sysfs`. Privileged containers
-        // (`!harden_kernel_fs`) may still bind-mount host paths beneath `/sys`
-        // (e.g. `/sys/kernel`, `/sys/kernel/config`, `/sys/fs/bpf`) outside
-        // the cgroup2 view refused above, matching runc/containerd.
+        // Astra R2 #3: pinned target never lies on cgroup2, or on sysfs when hardened.
         #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
         let target_fs = rustix::fs::fstatfs(&target)?.f_type as i64;
         if harden_kernel_fs || target_fs == CGROUP2_SUPER_MAGIC {
