@@ -127,6 +127,9 @@ pub struct KubeletConfig {
     pub labels: BTreeMap<String, String>,
     /// Startup taints (e.g. the tainted-worker K3s interop milestone).
     pub taints: Vec<TaintSpec>,
+    /// Mandatory node taints reconciled on BOTH node creation and adoption of
+    /// an existing Node object (e.g. `rustkube.io/native-macos=true:NoSchedule`).
+    pub required_taints: Vec<TaintSpec>,
     /// Capacity.
     pub resources: NodeResources,
     /// `status.nodeInfo`.
@@ -237,6 +240,7 @@ impl KubeletConfig {
             internal_ips: Vec::new(),
             labels: BTreeMap::new(),
             taints: Vec::new(),
+            required_taints: Vec::new(),
             resources: NodeResources::default(),
             node_info: NodeInfoSpec {
                 kernel_version: detect_kernel_version(),
@@ -292,6 +296,31 @@ impl KubeletConfig {
         } else {
             crate::node::NODE_OS
         }
+    }
+
+    /// Reconciles [`Self::required_taints`] onto `node.spec.taints`, returning
+    /// `true` if any required taint was added (so callers persist the update).
+    pub(crate) fn reconcile_required_taints(&self, node: &mut rk_api_core::Node) -> bool {
+        if self.required_taints.is_empty() {
+            return false;
+        }
+        let taints = &mut node.spec.taints;
+        let mut changed = false;
+        for req in &self.required_taints {
+            let exists = taints
+                .iter()
+                .any(|t| t.key == req.key && t.value == req.value && t.effect == req.effect);
+            if !exists {
+                taints.push(rk_api_core::Taint {
+                    key: req.key.clone(),
+                    value: req.value.clone(),
+                    effect: req.effect.clone(),
+                    time_added: None,
+                });
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// `status.hostIP` (first internal IP, or empty).

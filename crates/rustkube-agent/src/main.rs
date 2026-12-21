@@ -19,6 +19,8 @@
 )]
 
 mod cli;
+#[cfg(feature = "macos-native-runner")]
+mod native_macos;
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -60,6 +62,18 @@ impl KubeletEnv for CriAgentEnv {
     #[cfg(not(target_os = "linux"))]
     type Volumes = rk_kubelet::portable_volumes::PortableVolumeManager;
     type Network = rustkube_cri_client::CriPodNetwork;
+}
+
+#[cfg(feature = "macos-native-runner")]
+struct NativeMacOsAgentEnv;
+
+#[cfg(feature = "macos-native-runner")]
+impl KubeletEnv for NativeMacOsAgentEnv {
+    type Client = RemoteClient;
+    type Runtime = native_macos::NativeMacOsRuntime;
+    type Images = native_macos::NativeMacOsImageService;
+    type Volumes = rk_kubelet::portable_volumes::PortableVolumeManager;
+    type Network = native_macos::NativeMacOsNetwork;
 }
 
 fn log_stderr(msg: &str) {
@@ -371,7 +385,191 @@ async fn run_cri_agent(
         args.node_name,
         rk_kubelet::config::host_arch()
     ));
-    let _sig = tokio::signal::ctrl_c().await.is_ok();
+    wait_shutdown_signal().await;
+    Box::pin(kubelet.shutdown()).await;
+    Ok(())
+}
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _sig = tokio::signal::ctrl_c().await.is_ok();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _sig = tokio::signal::ctrl_c().await.is_ok();
+    }
+}
+
+#[cfg(feature = "macos-native-runner")]
+fn prepare_native_macos_dirs(
+    raw_allowlist: &[std::path::PathBuf],
+    data_dir: &std::path::Path,
+    kubelet_cfg: &mut KubeletConfig,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+        let mut db = std::fs::DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(data_dir)
+            .map_err(|e| format!("create --data-dir {}: {e}", data_dir.display()))?;
+        // Verify effective UID != 0 via a freshly created file owned by the current euid.
+        let probe = data_dir.join(format!(".uid-probe-{}", std::process::id()));
+        let probe_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)
+            .map_err(|e| format!("probe --data-dir {}: {e}", data_dir.display()))?;
+        let euid = probe_file
+            .metadata()
+            .map_err(|e| format!("stat uid probe: {e}"))?
+            .uid();
+        drop(probe_file);
+        let _rm = std::fs::remove_file(&probe).is_ok();
+        if euid == 0 {
+            return Err(
+                "--enable-native-macos-runner refuses to run as root (euid 0); use a dedicated unprivileged user"
+                    .to_owned(),
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("create --data-dir {}: {e}", data_dir.display()))?;
+
+    let canonical_data = std::fs::canonicalize(data_dir)
+        .map_err(|e| format!("canonicalize --data-dir {}: {e}", data_dir.display()))?;
+    kubelet_cfg.root_dir = canonical_data.join("kubelet");
+    kubelet_cfg.log_root = canonical_data.join("logs");
+
+    let mut out = Vec::with_capacity(raw_allowlist.len());
+    for dir in raw_allowlist {
+        let _ = native_macos::validate_allowlist_dir_lexical(dir)
+            .map_err(|e| format!("invalid --native-exec-allowlist {}: {e}", dir.display()))?;
+        let canon = std::fs::canonicalize(dir).map_err(|e| {
+            format!(
+                "canonicalize --native-exec-allowlist {}: {e}",
+                dir.display()
+            )
+        })?;
+        let validated = native_macos::validate_allowlist_dir_lexical(&canon)
+            .map_err(|e| format!("canonical --native-exec-allowlist {}: {e}", canon.display()))?;
+        if !canon.is_dir() {
+            return Err(format!(
+                "--native-exec-allowlist {} is not a directory",
+                canon.display()
+            ));
+        }
+        // PERF-ALLOW(unpinned-fs-confinement): startup CLI overlap check on macOS (openat2 is Linux-only); runtime confinement is enforced by Seatbelt.
+        if canon.strip_prefix(&canonical_data).is_ok()
+            || canonical_data.strip_prefix(&canon).is_ok()
+        {
+            return Err(format!(
+                "--native-exec-allowlist {} must not overlap --data-dir {}",
+                canon.display(),
+                canonical_data.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::symlink_metadata(&canon)
+                .map_err(|e| format!("stat --native-exec-allowlist {}: {e}", canon.display()))?;
+            if meta.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "--native-exec-allowlist {} mode {:#o} must not be group/world-writable",
+                    canon.display(),
+                    meta.mode() & 0o7777
+                ));
+            }
+        }
+        out.push(validated);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "macos-native-runner")]
+async fn run_native_macos_agent(
+    args: &AgentArgs,
+    client: Arc<RemoteClient>,
+    mut kubelet_cfg: KubeletConfig,
+    clock: rk_kubelet::SharedClock,
+    raw_allowlist: &[std::path::PathBuf],
+    allow_network: bool,
+) -> Result<(), String> {
+    let allowlist = prepare_native_macos_dirs(raw_allowlist, &args.data_dir, &mut kubelet_cfg)?;
+    kubelet_cfg.vm_linux_os = false;
+    native_macos::ensure_mandatory_native_taint(&mut kubelet_cfg);
+    kubelet_cfg
+        .labels
+        .insert("rustkube.io/host-os".to_owned(), NODE_OS.to_owned());
+    kubelet_cfg.labels.insert(
+        "rustkube.io/runtime-isolation".to_owned(),
+        "seatbelt-native".to_owned(),
+    );
+    "seatbelt-native://0.1.0".clone_into(&mut kubelet_cfg.node_info.container_runtime_version);
+
+    if args.oneshot_register {
+        return Box::pin(run_oneshot_register(
+            &client,
+            &kubelet_cfg,
+            &clock,
+            "seatbelt-native",
+            true,
+            true,
+        ))
+        .await;
+    }
+
+    let runtime = Arc::new(native_macos::NativeMacOsRuntime::new(
+        native_macos::NativeMacOsConfig {
+            kubelet_root: kubelet_cfg.root_dir.clone(),
+            allowlist: allowlist.clone(),
+            allow_network,
+            node_ip: kubelet_cfg.internal_ips.first().cloned(),
+        },
+    ));
+    let images = Arc::new(native_macos::NativeMacOsImageService::new(allowlist));
+    let volumes = Arc::new(rk_kubelet::portable_volumes::PortableVolumeManager::new(
+        kubelet_cfg.root_dir.clone(),
+    ));
+    let network = Arc::new(native_macos::NativeMacOsNetwork);
+    kubelet_cfg.checkpoints = Some(Arc::new(
+        rk_kubelet::checkpoint::CheckpointDir::open(&kubelet_cfg.root_dir.join("checkpoints"))
+            .map_err(|e| format!("open checkpoints: {e}"))?,
+    ));
+    let effective_os = kubelet_cfg.effective_node_os();
+    let deps = Deps::<NativeMacOsAgentEnv> {
+        client,
+        runtime,
+        images,
+        volumes,
+        network,
+        clock,
+    };
+    let kubelet =
+        Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init native macOS kubelet: {e}"))?;
+    Box::pin(kubelet.start())
+        .await
+        .map_err(|e| format!("start native macOS kubelet: {e}"))?;
+    log_stderr(&format!(
+        "rustkube-agent: node {} ready (os={effective_os}, arch={}, runtime=seatbelt-native)",
+        args.node_name,
+        rk_kubelet::config::host_arch()
+    ));
+    wait_shutdown_signal().await;
     Box::pin(kubelet.shutdown()).await;
     Ok(())
 }
@@ -382,6 +580,31 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
     let clock: rk_kubelet::SharedClock = Arc::new(SystemClock);
 
     match &args.runtime {
+        RuntimeMode::NativeMacOs {
+            allowlist,
+            allow_network,
+        } => {
+            #[cfg(feature = "macos-native-runner")]
+            {
+                Box::pin(run_native_macos_agent(
+                    &args,
+                    client,
+                    kubelet_cfg,
+                    clock,
+                    allowlist,
+                    *allow_network,
+                ))
+                .await
+            }
+            #[cfg(not(feature = "macos-native-runner"))]
+            {
+                let _ = (allowlist, allow_network);
+                Err(
+                    "--enable-native-macos-runner requires building rustkube-agent with `--features macos-native-runner`"
+                        .to_owned(),
+                )
+            }
+        }
         RuntimeMode::Fake => {
             if args.oneshot_register {
                 return Box::pin(run_oneshot_register(
@@ -412,7 +635,7 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
                 args.node_name,
                 rk_kubelet::config::host_arch()
             ));
-            let _sig = tokio::signal::ctrl_c().await.is_ok();
+            wait_shutdown_signal().await;
             Box::pin(kubelet.shutdown()).await;
             Ok(())
         }

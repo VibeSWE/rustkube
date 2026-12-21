@@ -819,10 +819,11 @@ async fn adopt_node<C: RkClient>(
             Err(e) if e.is_not_found() => return Ok(None),
             Err(e) => return Err(Error::api("get node", e)),
         };
+        let taints_changed = cfg.reconcile_required_taints(&mut existing.0);
         let want = node_labels(cfg);
         let labels = existing.0.metadata.labels.get_or_insert_with(BTreeMap::new);
         let missing = want.iter().any(|(k, v)| labels.get(k) != Some(v));
-        if !missing {
+        if !missing && !taints_changed {
             return Ok(Some(existing.0));
         }
         labels.extend(want);

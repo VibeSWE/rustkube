@@ -29,6 +29,13 @@ pub(crate) enum RuntimeMode {
         /// with `rustkube.io/host-os=darwin` + `rustkube.io/runtime-isolation=vm`).
         vm_linux_cri: bool,
     },
+    /// Opt-in native macOS non-OCI Seatbelt process runner (`--features macos-native-runner`).
+    NativeMacOs {
+        /// Canonical allowlisted executable directories (`--native-exec-allowlist`).
+        allowlist: Vec<PathBuf>,
+        /// Whether Seatbelt profiles permit outbound/inbound network access (default OFF).
+        allow_network: bool,
+    },
     /// Explicit opt-in deterministic fake runtime for bring-up / testing.
     Fake,
 }
@@ -102,6 +109,9 @@ RUNTIME (required, mutually exclusive):
   --allow-windows-host-process  Allow Windows HostProcess pods (default OFF; requires --cri-endpoint)
   --vm-shared-dir <HOST:VM>  Translate host volume/log paths into a Linux VM CRI runtime (macOS/Lima/Colima)
   --vm-linux-cri             Advertise VM-backed macOS CRI worker as kubernetes.io/os=linux (requires --vm-shared-dir)
+  --enable-native-macos-runner  Opt-in native macOS Seatbelt non-OCI process runner (requires --features macos-native-runner & --native-exec-allowlist)
+  --native-exec-allowlist <DIR> Allowlisted executable directory for native macOS runner (repeatable)
+  --native-allow-network     Allow network access inside native macOS Seatbelt profiles (default OFF)
   --fake-runtime             Run with in-memory fake runtime (explicit opt-in for bring-up)
 
 OPTIONS:
@@ -140,6 +150,9 @@ struct RawArgs {
     allow_windows_host_process: bool,
     vm_shared_dir: Option<String>,
     vm_linux_cri: bool,
+    enable_native_macos_runner: bool,
+    native_exec_allowlist: Vec<PathBuf>,
+    native_allow_network: bool,
     fake_runtime: bool,
     oneshot_register: bool,
 }
@@ -153,7 +166,12 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    parse_args_with_env(iter, cfg!(feature = "cri"), std::env::consts::OS)
+    parse_args_with_features_and_os(
+        iter,
+        cfg!(feature = "cri"),
+        cfg!(feature = "macos-native-runner"),
+        std::env::consts::OS,
+    )
 }
 
 #[cfg(test)]
@@ -165,12 +183,26 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    parse_args_with_env(iter, cri_feature_compiled, std::env::consts::OS)
+    parse_args_with_features_and_os(iter, cri_feature_compiled, false, std::env::consts::OS)
 }
 
+#[cfg(test)]
 fn parse_args_with_env<I, S>(
     iter: I,
     cri_feature_compiled: bool,
+    target_os: &str,
+) -> Result<Option<AgentArgs>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    parse_args_with_features_and_os(iter, cri_feature_compiled, false, target_os)
+}
+
+fn parse_args_with_features_and_os<I, S>(
+    iter: I,
+    cri_feature_compiled: bool,
+    native_macos_feature_compiled: bool,
     target_os: &str,
 ) -> Result<Option<AgentArgs>, String>
 where
@@ -274,12 +306,24 @@ where
                 raw.vm_shared_dir = Some(next_val(&mut it, "--vm-shared-dir")?);
             }
             "--vm-linux-cri" => raw.vm_linux_cri = true,
+            "--enable-native-macos-runner" => raw.enable_native_macos_runner = true,
+            "--native-exec-allowlist" => {
+                raw.native_exec_allowlist
+                    .push(PathBuf::from(next_val(&mut it, "--native-exec-allowlist")?));
+            }
+            "--native-allow-network" => raw.native_allow_network = true,
             "--fake-runtime" => raw.fake_runtime = true,
             "--oneshot-register" => raw.oneshot_register = true,
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
-    validate_raw(raw, cri_feature_compiled, target_os).map(Some)
+    validate_raw(
+        raw,
+        cri_feature_compiled,
+        native_macos_feature_compiled,
+        target_os,
+    )
+    .map(Some)
 }
 
 fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
@@ -427,23 +471,13 @@ fn parse_taint(spec: &str) -> Result<(String, String, String), String> {
     Ok((key.to_owned(), val.to_owned(), effect.to_owned()))
 }
 
-fn validate_raw(
-    raw: RawArgs,
-    cri_feature_compiled: bool,
-    target_os: &str,
-) -> Result<AgentArgs, String> {
-    let Some(node_name) = raw.node_name.filter(|s| !s.is_empty()) else {
-        return Err("--node-name is required".to_owned());
-    };
-
-    let auth = match (raw.kubeconfig, raw.server) {
-        (Some(_), Some(_)) => {
-            return Err("--kubeconfig and --server are mutually exclusive".to_owned());
-        }
-        (Some(kc), None) => AuthConfig::Kubeconfig(kc),
+fn validate_auth(raw: &mut RawArgs) -> Result<AuthConfig, String> {
+    match (raw.kubeconfig.take(), raw.server.take()) {
+        (Some(_), Some(_)) => Err("--kubeconfig and --server are mutually exclusive".to_owned()),
+        (Some(kc), None) => Ok(AuthConfig::Kubeconfig(kc)),
         (None, Some(server)) => {
             validate_server_url(&server)?;
-            let client_cert = match (raw.client_cert, raw.client_key) {
+            let client_cert = match (raw.client_cert.take(), raw.client_key.take()) {
                 (Some(c), Some(k)) => Some((c, k)),
                 (Some(_), None) | (None, Some(_)) => {
                     return Err("--client-cert and --client-key must be set together".to_owned());
@@ -456,19 +490,24 @@ fn validate_raw(
                         .to_owned(),
                 );
             }
-            AuthConfig::Direct {
+            Ok(AuthConfig::Direct {
                 server,
-                ca_cert: raw.ca_cert,
-                token: raw.token,
-                token_file: raw.token_file,
+                ca_cert: raw.ca_cert.take(),
+                token: raw.token.take(),
+                token_file: raw.token_file.take(),
                 client_cert,
-            }
+            })
         }
-        (None, None) => {
-            return Err("either --kubeconfig or --server is required".to_owned());
-        }
-    };
+        (None, None) => Err("either --kubeconfig or --server is required".to_owned()),
+    }
+}
 
+fn validate_runtime(
+    raw: &mut RawArgs,
+    cri_feature_compiled: bool,
+    native_macos_feature_compiled: bool,
+    target_os: &str,
+) -> Result<RuntimeMode, String> {
     if raw.cri_staging_root.is_some() && raw.cri_endpoint.is_none() {
         return Err("--cri-staging-root requires --cri-endpoint".to_owned());
     }
@@ -486,12 +525,25 @@ fn validate_raw(
     if raw.vm_linux_cri && (raw.cri_endpoint.is_none() || raw.vm_shared_dir.is_none()) {
         return Err("--vm-linux-cri requires both --cri-endpoint and --vm-shared-dir".to_owned());
     }
+    if (!raw.native_exec_allowlist.is_empty() || raw.native_allow_network)
+        && !raw.enable_native_macos_runner
+    {
+        return Err(
+            "--native-exec-allowlist and --native-allow-network require --enable-native-macos-runner"
+                .to_owned(),
+        );
+    }
 
-    let runtime = match (raw.cri_endpoint, raw.fake_runtime) {
-        (Some(_), true) => {
-            return Err("--cri-endpoint and --fake-runtime are mutually exclusive".to_owned());
-        }
-        (Some(endpoint), false) => {
+    match (
+        raw.cri_endpoint.take(),
+        raw.enable_native_macos_runner,
+        raw.fake_runtime,
+    ) {
+        (Some(_), true, _) | (Some(_), _, true) | (_, true, true) => Err(
+            "--cri-endpoint, --enable-native-macos-runner, and --fake-runtime are mutually exclusive"
+                .to_owned(),
+        ),
+        (Some(endpoint), false, false) => {
             if !cri_feature_compiled {
                 return Err(
                     "--cri-endpoint requires building rustkube-agent with `--features cri` on a supported CRI target"
@@ -501,23 +553,77 @@ fn validate_raw(
             if endpoint.is_empty() {
                 return Err("--cri-endpoint must not be empty".to_owned());
             }
-            RuntimeMode::Cri {
+            Ok(RuntimeMode::Cri {
                 endpoint,
-                staging_root: raw.cri_staging_root,
+                staging_root: raw.cri_staging_root.take(),
                 allow_windows_host_process: raw.allow_windows_host_process,
-                vm_shared_dir: raw.vm_shared_dir,
+                vm_shared_dir: raw.vm_shared_dir.take(),
                 vm_linux_cri: raw.vm_linux_cri,
+            })
+        }
+        (None, true, false) => {
+            if !native_macos_feature_compiled {
+                return Err(
+                    "--enable-native-macos-runner requires building rustkube-agent with `--features macos-native-runner`"
+                        .to_owned(),
+                );
             }
+            if target_os != "macos" {
+                return Err(format!(
+                    "--enable-native-macos-runner is only supported on macOS hosts (current host OS: {target_os})"
+                ));
+            }
+            if raw.native_exec_allowlist.is_empty() {
+                return Err(
+                    "--enable-native-macos-runner requires at least one --native-exec-allowlist <DIR>"
+                        .to_owned(),
+                );
+            }
+            if raw.taints.iter().any(|(k, v, e)| {
+                k == "rustkube.io/native-macos" && (v != "true" || e != "NoSchedule")
+            }) {
+                return Err(
+                    "--taint cannot override mandatory rustkube.io/native-macos=true:NoSchedule taint"
+                        .to_owned(),
+                );
+            }
+            Ok(RuntimeMode::NativeMacOs {
+                allowlist: std::mem::take(&mut raw.native_exec_allowlist),
+                allow_network: raw.native_allow_network,
+            })
         }
-        (None, true) => RuntimeMode::Fake,
-        (None, false) => {
-            return Err(
-                "an explicit runtime mode is required (--cri-endpoint or --fake-runtime)"
-                    .to_owned(),
-            );
-        }
-    };
+        (None, false, true) => Ok(RuntimeMode::Fake),
+        (None, false, false) => Err(
+            "an explicit runtime mode is required (--cri-endpoint, --enable-native-macos-runner, or --fake-runtime)"
+                .to_owned(),
+        ),
+    }
+}
 
+fn validate_raw(
+    mut raw: RawArgs,
+    cri_feature_compiled: bool,
+    native_macos_feature_compiled: bool,
+    target_os: &str,
+) -> Result<AgentArgs, String> {
+    let Some(node_name) = raw.node_name.take().filter(|s| !s.is_empty()) else {
+        return Err("--node-name is required".to_owned());
+    };
+    let auth = validate_auth(&mut raw)?;
+    let runtime = validate_runtime(
+        &mut raw,
+        cri_feature_compiled,
+        native_macos_feature_compiled,
+        target_os,
+    )?;
+    if matches!(runtime, RuntimeMode::NativeMacOs { .. })
+        && matches!(auth, AuthConfig::Direct { token: Some(_), .. })
+    {
+        return Err(
+            "literal --token on the command line is forbidden with --enable-native-macos-runner (use --token-file, --client-cert + --client-key, or --kubeconfig)"
+                .to_owned(),
+        );
+    }
     let node_ips = validate_node_ips(&raw.node_ips, raw.fake_runtime)?;
 
     Ok(AgentArgs {
@@ -847,6 +953,142 @@ mod tests {
         assert_eq!(
             ok.node_ips,
             vec!["100.64.0.42".to_owned(), "fd7a:115c:a1e0::1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn native_macos_runner_enforces_triple_opt_in_and_allowlist() {
+        // Requires feature compiled.
+        assert!(
+            parse_args_with_features_and_os(
+                [
+                    "--node-name",
+                    "mac-native-1",
+                    "--server",
+                    "https://10.0.0.1:6443",
+                    "--token",
+                    "t",
+                    "--enable-native-macos-runner",
+                    "--native-exec-allowlist",
+                    "/opt/rk-runners",
+                ],
+                false,
+                false,
+                "macos",
+            )
+            .is_err()
+        );
+        // Requires macOS host.
+        for non_mac in ["linux", "windows"] {
+            assert!(
+                parse_args_with_features_and_os(
+                    [
+                        "--node-name",
+                        "non-mac",
+                        "--server",
+                        "https://10.0.0.1:6443",
+                        "--token",
+                        "t",
+                        "--enable-native-macos-runner",
+                        "--native-exec-allowlist",
+                        "/opt/rk-runners",
+                    ],
+                    false,
+                    true,
+                    non_mac,
+                )
+                .is_err()
+            );
+        }
+        // Requires non-empty --native-exec-allowlist.
+        assert!(
+            parse_args_with_features_and_os(
+                [
+                    "--node-name",
+                    "mac-native-1",
+                    "--server",
+                    "https://10.0.0.1:6443",
+                    "--token",
+                    "t",
+                    "--enable-native-macos-runner",
+                ],
+                false,
+                true,
+                "macos",
+            )
+            .is_err()
+        );
+        // Succeeds on macOS with feature compiled, token-file, and allowlist; network defaults OFF.
+        let ok = parse_args_with_features_and_os(
+            [
+                "--node-name",
+                "mac-native-1",
+                "--server",
+                "https://10.0.0.1:6443",
+                "--token-file",
+                "/etc/rk/token",
+                "--enable-native-macos-runner",
+                "--native-exec-allowlist",
+                "/opt/rk-runners",
+            ],
+            false,
+            true,
+            "macos",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ok.runtime,
+            RuntimeMode::NativeMacOs {
+                allowlist: vec![PathBuf::from("/opt/rk-runners")],
+                allow_network: false,
+            }
+        );
+    }
+
+    #[test]
+    fn native_macos_runner_rejects_literal_token_and_conflicting_taint() {
+        // Rejects literal --token on argv under native macOS runner.
+        assert!(
+            parse_args_with_features_and_os(
+                [
+                    "--node-name",
+                    "mac-native-1",
+                    "--server",
+                    "https://10.0.0.1:6443",
+                    "--token",
+                    "secret-in-argv",
+                    "--enable-native-macos-runner",
+                    "--native-exec-allowlist",
+                    "/opt/rk-runners",
+                ],
+                false,
+                true,
+                "macos",
+            )
+            .is_err()
+        );
+        // Rejects conflicting --taint on rustkube.io/native-macos.
+        assert!(
+            parse_args_with_features_and_os(
+                [
+                    "--node-name",
+                    "mac-native-1",
+                    "--server",
+                    "https://10.0.0.1:6443",
+                    "--token-file",
+                    "/etc/rk/token",
+                    "--taint",
+                    "rustkube.io/native-macos=false:NoSchedule",
+                    "--enable-native-macos-runner",
+                    "--native-exec-allowlist",
+                    "/opt/rk-runners",
+                ],
+                false,
+                true,
+                "macos",
+            )
+            .is_err()
         );
     }
 
