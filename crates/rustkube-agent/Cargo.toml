@@ -16,10 +16,8 @@ cri = ["dep:rustkube-cri-client"]
 rk-client-api.workspace = true
 rk-client-remote.workspace = true
 rk-kubelet.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 rustkube-cri-client = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 
 [lints]
 workspace = true

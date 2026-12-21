@@ -39,6 +39,7 @@
 //! The `/proc` reads go through the injectable [`MountNamespaceProbe`] seam.
 
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -119,6 +120,7 @@ pub trait MountNamespaceProbe: Send + Sync + core::fmt::Debug {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProcMountNamespaceProbe;
 
+#[cfg(unix)]
 fn proc_path(pid: Option<u32>, leaf: &str) -> PathBuf {
     match pid {
         Some(p) => PathBuf::from(format!("/proc/{p}/{leaf}")),
@@ -128,16 +130,49 @@ fn proc_path(pid: Option<u32>, leaf: &str) -> PathBuf {
 
 impl MountNamespaceProbe for ProcMountNamespaceProbe {
     fn mount_ns(&self, pid: Option<u32>) -> io::Result<MountNsId> {
-        let m = std::fs::metadata(proc_path(pid, "ns/mnt"))?;
-        Ok((m.dev(), m.ino()))
+        #[cfg(unix)]
+        {
+            let m = std::fs::metadata(proc_path(pid, "ns/mnt"))?;
+            Ok((m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mount namespaces require Linux /proc",
+            ))
+        }
     }
 
     fn mountinfo(&self, pid: Option<u32>) -> io::Result<String> {
-        std::fs::read_to_string(proc_path(pid, "mountinfo"))
+        #[cfg(unix)]
+        {
+            std::fs::read_to_string(proc_path(pid, "mountinfo"))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mountinfo requires Linux /proc",
+            ))
+        }
     }
 
     fn stat_in_root(&self, pid: u32, path: &Path) -> io::Result<(u64, u64)> {
-        stat_in_root_dir(&proc_path(Some(pid), "root"), path)
+        #[cfg(unix)]
+        {
+            stat_in_root_dir(&proc_path(Some(pid), "root"), path)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (pid, path);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "confined resolution requires Linux openat2(2)",
+            ))
+        }
     }
 }
 

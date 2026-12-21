@@ -321,7 +321,7 @@ impl ContainerInfo {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use crate::runtime_portable::{PrivateDir, VolumeHandle};
+pub use crate::runtime_portable::{PrivateDir, VolumeHandle, check_private_path, ensure_private_dir};
 /// Validated, pinned (`O_PATH`) handle on a materialised volume root.
 /// Mounts carry the handle opened at volume setup instead of a raw path string.
 #[cfg(target_os = "linux")]

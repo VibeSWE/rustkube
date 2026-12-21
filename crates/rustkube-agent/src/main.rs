@@ -2,6 +2,9 @@
 //!
 //! Compiles natively for Linux, macOS (Apple Silicon / Darwin), and Windows
 //! without linking Linux-only control-plane, storage, CNI, or OCI crates.
+//! With opt-in `--features cri`, connects to an external CRI v1 runtime over
+//! a local Unix socket (Linux/macOS) or local Windows named pipe
+//! (`npipe:////./pipe/containerd-containerd` with anti-impersonation SQOS).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -44,15 +47,18 @@ impl KubeletEnv for FakeAgentEnv {
     type Network = FakeNetwork;
 }
 
-#[cfg(all(feature = "cri", target_os = "linux"))]
+#[cfg(feature = "cri")]
 struct CriAgentEnv;
 
-#[cfg(all(feature = "cri", target_os = "linux"))]
+#[cfg(feature = "cri")]
 impl KubeletEnv for CriAgentEnv {
     type Client = RemoteClient;
     type Runtime = rustkube_cri_client::CriPodRuntime;
-    type Images = FakeImages;
+    type Images = rustkube_cri_client::CriImageService;
+    #[cfg(target_os = "linux")]
     type Volumes = rk_kubelet::volumes::HostVolumeManager;
+    #[cfg(not(target_os = "linux"))]
+    type Volumes = FakeVolumes;
     type Network = FakeNetwork;
 }
 
@@ -122,6 +128,7 @@ async fn run_oneshot_register(
     client: &RemoteClient,
     kubelet_cfg: &KubeletConfig,
     clock: &rk_kubelet::SharedClock,
+    runtime_label: &str,
 ) -> Result<(), String> {
     let id = Identity::node(&kubelet_cfg.node_name)
         .map_err(|e| format!("invalid node identity {:?}: {e}", kubelet_cfg.node_name))?;
@@ -148,7 +155,7 @@ async fn run_oneshot_register(
         .await
         .map_err(|e| format!("renew node lease: {e}"))?;
     log_stderr(&format!(
-        "rustkube-agent: registered node {} (os={NODE_OS}, arch={}) and renewed lease",
+        "rustkube-agent: registered node {} (os={NODE_OS}, arch={}, runtime={runtime_label}) and renewed lease",
         kubelet_cfg.node_name,
         rk_kubelet::config::host_arch()
     ));
@@ -163,7 +170,7 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
     match &args.runtime {
         RuntimeMode::Fake => {
             if args.oneshot_register {
-                return Box::pin(run_oneshot_register(&client, &kubelet_cfg, &clock)).await;
+                return Box::pin(run_oneshot_register(&client, &kubelet_cfg, &clock, "fake")).await;
             }
             let deps = Deps::<FakeAgentEnv> {
                 client,
@@ -191,13 +198,10 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
             endpoint,
             staging_root,
         } => {
-            #[cfg(all(feature = "cri", target_os = "linux"))]
+            #[cfg(feature = "cri")]
             {
-                let raw_ep = endpoint.to_str().ok_or_else(|| {
-                    format!("--cri-endpoint {} is not valid UTF-8", endpoint.display())
-                })?;
-                let parsed_ep = rustkube_cri_client::CriEndpoint::parse(&format!("cri:{raw_ep}"))
-                    .map_err(|e| format!("invalid --cri-endpoint: {e}"))?;
+                let parsed_ep = rustkube_cri_client::CriEndpoint::parse_cli(endpoint)
+                    .map_err(|e| format!("invalid --cri-endpoint {endpoint:?}: {e}"))?;
                 let staging = staging_root
                     .clone()
                     .unwrap_or_else(|| args.data_dir.join("cri-staging"));
@@ -205,28 +209,45 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
                     parsed_ep,
                     rustkube_cri_client::CriTimeouts::default(),
                 )
-                .map_err(|e| format!("connect CRI {}: {e}", endpoint.display()))?;
+                .map_err(|e| format!("connect CRI {endpoint:?}: {e}"))?;
+                let ver = Box::pin(cri_client.version())
+                    .await
+                    .map_err(|e| format!("CRI Version handshake on {endpoint:?}: {e}"))?;
+                let runtime_label = format!("cri:{}/{}", ver.runtime_name, ver.runtime_version);
+                kubelet_cfg.node_info.container_runtime_version =
+                    format!("{}://{}", ver.runtime_name, ver.runtime_version);
+                if args.oneshot_register {
+                    return Box::pin(run_oneshot_register(
+                        &client,
+                        &kubelet_cfg,
+                        &clock,
+                        &runtime_label,
+                    ))
+                    .await;
+                }
                 let rt_cfg = rustkube_cri_client::CriRuntimeConfig {
                     log_root: kubelet_cfg.log_root.clone(),
                     private_root: kubelet_cfg.root_dir.clone(),
                     staging_root: staging,
                     ..rustkube_cri_client::CriRuntimeConfig::default()
                 };
+                let images = Arc::new(rustkube_cri_client::CriImageService::new(
+                    cri_client.clone(),
+                ));
                 let runtime = Arc::new(rustkube_cri_client::CriPodRuntime::new(cri_client, rt_cfg));
-                let images = Arc::new(FakeImages::default());
+                #[cfg(target_os = "linux")]
                 let volumes = Arc::new(rk_kubelet::volumes::HostVolumeManager::new(
                     &kubelet_cfg.root_dir,
                     false,
                 ));
+                #[cfg(not(target_os = "linux"))]
+                let volumes = Arc::new(FakeVolumes::default());
                 kubelet_cfg.checkpoints = Some(Arc::new(
                     rk_kubelet::checkpoint::CheckpointDir::open(
                         &kubelet_cfg.root_dir.join("checkpoints"),
                     )
                     .map_err(|e| format!("open checkpoints: {e}"))?,
                 ));
-                if args.oneshot_register {
-                    return Box::pin(run_oneshot_register(&client, &kubelet_cfg, &clock)).await;
-                }
                 let deps = Deps::<CriAgentEnv> {
                     client,
                     runtime,
@@ -240,15 +261,20 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
                 Box::pin(kubelet.start())
                     .await
                     .map_err(|e| format!("start CRI kubelet: {e}"))?;
+                log_stderr(&format!(
+                    "rustkube-agent: node {} ready (os={NODE_OS}, arch={}, runtime={runtime_label})",
+                    args.node_name,
+                    rk_kubelet::config::host_arch()
+                ));
                 let _sig = tokio::signal::ctrl_c().await.is_ok();
                 Box::pin(kubelet.shutdown()).await;
                 Ok(())
             }
-            #[cfg(not(all(feature = "cri", target_os = "linux")))]
+            #[cfg(not(feature = "cri"))]
             {
                 let _ = (endpoint, staging_root, &mut kubelet_cfg);
                 Err(
-                    "CRI runtime requires building rustkube-agent with `--features cri` on a supported CRI target"
+                    "CRI runtime requires building rustkube-agent with `--features cri`"
                         .to_owned(),
                 )
             }

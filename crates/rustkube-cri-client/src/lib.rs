@@ -38,12 +38,17 @@
 pub mod client;
 pub mod endpoint;
 pub mod error;
+pub mod images;
 pub mod proto;
 pub mod runtime;
 pub mod visibility;
 
 pub use client::{CriClient, CriTimeouts};
-pub use endpoint::{CriEndpoint, EndpointError, HandlerSpec};
+pub use endpoint::{
+    CriEndpoint, CriTransport, EndpointError, HandlerSpec,
+    WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS, check_windows_pipe_path,
+};
 pub use error::CriError;
+pub use images::CriImageService;
 pub use runtime::{CriPodRuntime, CriRuntimeConfig, cri_router};
 pub use visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};

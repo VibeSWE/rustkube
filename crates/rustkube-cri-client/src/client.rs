@@ -17,11 +17,16 @@ use std::time::Duration;
 use http::Uri;
 use http::uri::PathAndQuery;
 use hyper_util::rt::TokioIo;
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tonic::client::Grpc;
 use tonic::codec::ProstCodec;
 use tonic::transport::{Channel, Endpoint};
 
+#[cfg(windows)]
+use crate::endpoint::WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS;
 use crate::endpoint::{CriEndpoint, EndpointError};
 use crate::error::CriError;
 use crate::proto::{
@@ -70,10 +75,12 @@ impl Default for CriTimeouts {
     }
 }
 
-/// Dials the (re-verified) CRI socket for the lazy `tonic` channel.
+/// Dials the (re-verified) CRI Unix socket for the lazy `tonic` channel.
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 struct UdsConnector(Arc<CriEndpoint>);
 
+#[cfg(unix)]
 impl tower_service::Service<Uri> for UdsConnector {
     type Response = TokioIo<UnixStream>;
     type Error = io::Error;
@@ -88,6 +95,57 @@ impl tower_service::Service<Uri> for UdsConnector {
         Box::pin(async move {
             ep.verify().map_err(io::Error::other)?;
             UnixStream::connect(ep.socket()).await.map(TokioIo::new)
+        })
+    }
+}
+
+/// Dials the (re-verified) local Windows named pipe with anti-impersonation
+/// SQOS flags (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`).
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+struct NamedPipeConnector(Arc<CriEndpoint>);
+
+#[cfg(windows)]
+impl tower_service::Service<Uri> for NamedPipeConnector {
+    type Response = TokioIo<NamedPipeClient>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        const MAX_BUSY_RETRIES: u32 = 16;
+        let ep = Arc::clone(&self.0);
+        Box::pin(async move {
+            ep.verify().map_err(io::Error::other)?;
+            let pipe = ep
+                .windows_pipe()
+                .ok_or_else(|| io::Error::other("expected a Windows named pipe endpoint"))?;
+            let mut opts = ClientOptions::new();
+            // Security invariant (`RustKube.N4WindowsNamedPipe::client_sqos_forbids_impersonation`):
+            // Cap SQOS at SECURITY_IDENTIFICATION so a rogue pipe server can never
+            // impersonate NT AUTHORITY\SYSTEM via ImpersonateNamedPipeClient.
+            opts.security_qos_flags(WINDOWS_PIPE_SECURITY_IDENTIFICATION_FLAGS);
+            let mut attempts = 0u32;
+            let mut backoff_ms = 50u64;
+            loop {
+                match opts.open(pipe) {
+                    Ok(client) => return Ok(TokioIo::new(client)),
+                    Err(e)
+                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                            && attempts < MAX_BUSY_RETRIES =>
+                    {
+                        attempts += 1;
+                        // PERF-ALLOW(fast-polling-timer): Win32 ERROR_PIPE_BUSY requires brief bounded backoff while containerd spawns the next named-pipe instance.
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(250);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         })
     }
 }
@@ -110,11 +168,15 @@ impl CriClient {
     pub fn connect(endpoint: CriEndpoint, timeouts: CriTimeouts) -> Result<Self, EndpointError> {
         endpoint.verify()?;
         let endpoint = Arc::new(endpoint);
-        let channel = Endpoint::from_static("http://cri.sock")
+        let builder = Endpoint::from_static("http://cri.sock")
             .connect_timeout(timeouts.connect)
             .initial_stream_window_size(1024 * 1024)
-            .initial_connection_window_size(2 * 1024 * 1024)
-            .connect_with_connector_lazy(UdsConnector(Arc::clone(&endpoint)));
+            .initial_connection_window_size(2 * 1024 * 1024);
+        #[cfg(unix)]
+        let channel = builder.connect_with_connector_lazy(UdsConnector(Arc::clone(&endpoint)));
+        #[cfg(windows)]
+        let channel =
+            builder.connect_with_connector_lazy(NamedPipeConnector(Arc::clone(&endpoint)));
         let grpc = Grpc::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -139,23 +201,30 @@ impl CriClient {
     /// [`CriError`] (`Unavailable`) if the socket fails verification or
     /// cannot be dialled within [`CriTimeouts::connect`].
     pub async fn peer_pid(&self) -> Result<Option<u32>, CriError> {
-        const METHOD: &str = "SO_PEERCRED";
-        let unavailable = |e: &dyn core::fmt::Display| {
-            CriError::new(tonic::Code::Unavailable, METHOD, e.to_string())
-        };
-        self.endpoint.verify().map_err(|e| unavailable(&e))?;
-        let stream = tokio::time::timeout(
-            self.timeouts.connect,
-            UnixStream::connect(self.endpoint.socket()),
-        )
-        .await
-        .map_err(|_elapsed| CriError::timeout(METHOD, self.timeouts.connect))?
-        .map_err(|e| unavailable(&e))?;
-        let cred = stream.peer_cred().map_err(|e| unavailable(&e))?;
-        Ok(cred
-            .pid()
-            .and_then(|p| u32::try_from(p).ok())
-            .filter(|p| *p > 0))
+        #[cfg(unix)]
+        {
+            const METHOD: &str = "SO_PEERCRED";
+            let unavailable = |e: &dyn core::fmt::Display| {
+                CriError::new(tonic::Code::Unavailable, METHOD, e.to_string())
+            };
+            self.endpoint.verify().map_err(|e| unavailable(&e))?;
+            let stream = tokio::time::timeout(
+                self.timeouts.connect,
+                UnixStream::connect(self.endpoint.socket()),
+            )
+            .await
+            .map_err(|_elapsed| CriError::timeout(METHOD, self.timeouts.connect))?
+            .map_err(|e| unavailable(&e))?;
+            let cred = stream.peer_cred().map_err(|e| unavailable(&e))?;
+            Ok(cred
+                .pid()
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(None)
+        }
     }
 
     /// The deadlines.

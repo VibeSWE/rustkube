@@ -16,8 +16,9 @@ use std::path::PathBuf;
 pub(crate) enum RuntimeMode {
     /// External CRI v1 runtime endpoint (requires `--features cri`).
     Cri {
-        /// CRI endpoint path (Unix socket or future Windows named pipe).
-        endpoint: PathBuf,
+        /// CRI endpoint string (Unix socket path, `unix:///...`,
+        /// `npipe:////./pipe/<name>`, or `\\.\pipe\<name>`).
+        endpoint: String,
         /// Optional private staging root for projected/emptyDir mounts.
         staging_root: Option<PathBuf>,
     },
@@ -108,7 +109,7 @@ struct RawArgs {
     data_dir: Option<PathBuf>,
     labels: Vec<(String, String)>,
     taints: Vec<(String, String, String)>,
-    cri_endpoint: Option<PathBuf>,
+    cri_endpoint: Option<String>,
     cri_staging_root: Option<PathBuf>,
     fake_runtime: bool,
     oneshot_register: bool,
@@ -123,7 +124,7 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    parse_args_with_cri_feature(iter, cfg!(all(feature = "cri", target_os = "linux")))
+    parse_args_with_cri_feature(iter, cfg!(feature = "cri"))
 }
 
 fn parse_args_with_cri_feature<I, S>(
@@ -164,7 +165,7 @@ where
                 raw.taints.push(parse_taint(&spec)?);
             }
             "--cri-endpoint" => {
-                raw.cri_endpoint = Some(PathBuf::from(next_val(&mut it, "--cri-endpoint")?));
+                raw.cri_endpoint = Some(next_val(&mut it, "--cri-endpoint")?);
             }
             "--cri-staging-root" => {
                 raw.cri_staging_root =
@@ -258,7 +259,7 @@ fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, S
                         .to_owned(),
                 );
             }
-            if endpoint.as_os_str().is_empty() {
+            if endpoint.is_empty() {
                 return Err("--cri-endpoint must not be empty".to_owned());
             }
             RuntimeMode::Cri {
@@ -339,7 +340,30 @@ mod tests {
         assert_eq!(
             ok.runtime,
             RuntimeMode::Cri {
-                endpoint: PathBuf::from("/run/containerd/containerd.sock"),
+                endpoint: "/run/containerd/containerd.sock".to_owned(),
+                staging_root: None,
+            }
+        );
+
+        let win_ok = parse_args_with_cri_feature(
+            [
+                "--node-name",
+                "win-1",
+                "--server",
+                "https://10.0.0.1:6443",
+                "--token",
+                "t",
+                "--cri-endpoint",
+                "npipe:////./pipe/containerd-containerd",
+            ],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            win_ok.runtime,
+            RuntimeMode::Cri {
+                endpoint: "npipe:////./pipe/containerd-containerd".to_owned(),
                 staging_root: None,
             }
         );
