@@ -27,9 +27,9 @@ on:
         type: string
         default: ""
       tier:
-        description: "default (~436 specs), slow (~143 [Slow]), all, or serial (9 pure [Serial], procs=1)"
+        description: "default (~436 specs), slow (~143 [Slow]), all, serial (9 pure [Serial]), or phase2 (systemd restart + podresources, procs=1)"
         type: choice
-        options: [default, slow, all, serial]
+        options: [default, slow, all, serial, phase2]
         default: default
       shards:
         description: "Parallel shards per side (1-10)"
@@ -114,9 +114,9 @@ jobs:
                 tools/e2e-node/run-upstream.sh tools/e2e-node/node-conformance-v1.37.3.tsv
                 tools/e2e-extended/plan.py tools/e2e-extended/compare.py"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
-          case "$TIER" in default|slow|all|serial) ;; *) echo "tier must be default, slow, all or serial"; exit 2 ;; esac
+          case "$TIER" in default|slow|all|serial|phase2) ;; *) echo "tier must be default, slow, all, serial or phase2"; exit 2 ;; esac
           procs=$IN_PROCS
-          if [ "$TIER" = "serial" ]; then procs=1; fi
+          if [ "$TIER" = "serial" ] || [ "$TIER" = "phase2" ]; then procs=1; fi
           want=$IN_REF
           if [ -z "$want" ]; then
             if has_all HEAD; then want=$GITHUB_SHA
@@ -151,7 +151,7 @@ jobs:
           set -euo pipefail
           [[ "$SHARDS" =~ ^([1-9]|10)$ ]] || { echo "shards must be 1..10"; exit 2; }
           [[ "$LIMIT" =~ ^[0-9]{1,5}$ ]] || { echo "limit must be a number"; exit 2; }
-          if [ "$TIER" = "serial" ]; then SHARDS=1; fi
+          if [ "$TIER" = "serial" ] || [ "$TIER" = "phase2" ]; then SHARDS=1; fi
           git fetch --no-tags --depth 1 origin "$SHA"
           mkdir -p "$RUNNER_TEMP/src" plan
           git archive "$SHA" tools/e2e-node tools/e2e-extended | tar -x -C "$RUNNER_TEMP/src"
@@ -256,10 +256,13 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ needs.resolve.outputs.procs }}
+          TIER: ${{ needs.resolve.outputs.tier }}
         # sudo -E is ignored on GitHub runners (env_reset): pass variables explicitly.
         run: |
+          extra=()
+          if [ "$TIER" = "phase2" ]; then extra+=(--systemd); fi
           sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" bash tools/e2e-node/run-rustkube.sh \
-            --rustkube "$RUNNER_TEMP/rk/bin/rustkube" --focus-file "dl/plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS"
+            --rustkube "$RUNNER_TEMP/rk/bin/rustkube" --focus-file "dl/plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS" "${extra[@]}"
 
       - name: Collect results
         if: always()

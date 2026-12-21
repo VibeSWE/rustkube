@@ -511,6 +511,36 @@ impl DeviceManager {
         self.lock().in_use(resource).len()
     }
 
+    /// Device-plugin allocations for one active container (`(resource_name, device_ids)`),
+    /// backing kubelet's `PodResourcesLister` API (`List` / `Get`).
+    #[must_use]
+    pub(crate) fn pod_devices(&self, uid: &str, container: &str) -> Vec<(String, Vec<String>)> {
+        let st = self.lock();
+        if st.inactive.contains(uid) {
+            return Vec::new();
+        }
+        st.pods
+            .get(uid)
+            .and_then(|cs| cs.get(container))
+            .map(|rs| rs.iter().map(|(r, e)| (r.clone(), e.ids.clone())).collect())
+            .unwrap_or_default()
+    }
+
+    /// Allocatable (healthy) devices advertised by all connected device plugins,
+    /// backing kubelet's `PodResourcesLister/GetAllocatableResources`.
+    #[must_use]
+    pub(crate) fn allocatable_devices(&self) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        for name in self.plugins.resource_names() {
+            if let Some(res) = self.plugins.resource(&name) {
+                if !res.healthy.is_empty() {
+                    out.push((name, res.healthy));
+                }
+            }
+        }
+        out
+    }
+
     /// During restart, a completed pod may still hold a checkpoint while
     /// its worker confirms the stop. Defer only if releasing those holders
     /// would make the entire request fit. Never give their IDs to a caller.

@@ -4,7 +4,7 @@
 # `rustkube server` started exactly as README's quick start does (`sudo rustkube server`, distro CNI
 # plugins), with the suite in "already running node" mode (--start-services=false).
 #
-# Usage: sudo run-rustkube.sh --rustkube <bin> --focus-file <shard.focus> --out <dir> [--procs N]
+# Usage: sudo run-rustkube.sh --rustkube <bin> --focus-file <shard.focus> --out <dir> [--procs N] [--systemd]
 # Needs root on a fresh host (GitHub-hosted ubuntu runner): no other Kubernetes, no /var/lib/rustkube,
 # containernetworking-plugins installed, swap off (the upstream side needs it off; both sides match).
 # The suite talks to the API server with --host + --bearer-token only (node e2e mode ignores
@@ -16,13 +16,14 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tools/e2e-node/common.sh
 . "$HERE/common.sh"
-RK=""; FOCUS_FILE=""; OUT=""; PROCS=4
+RK=""; FOCUS_FILE=""; OUT=""; PROCS=4; USE_SYSTEMD=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --rustkube) RK=$2; shift 2 ;;
     --focus-file) FOCUS_FILE=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --procs) PROCS=$2; shift 2 ;;
+    --systemd) USE_SYSTEMD=1; shift ;;
     -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
@@ -48,18 +49,44 @@ mkdir -p "$MANIFEST_DIR"
 # [NodeConformance] specs find both CRI logs and legacy container log symlinks at their standard paths.
 # Enable --pod-manifest-path so MirrorPod and MirrorPodWithGracePeriod [NodeConformance] specs read
 # staticPodPath from /configz and exercise local static pods.
-"$RK" server --kubelet-port 10250 --healthz-port 10248 --read-only-port 10255 --log-root /var/log/pods --pod-manifest-path "$MANIFEST_DIR" > "$OUT/server.stdout" 2> "$OUT/server.log" &
-SRV=$!
-cleanup() {
-  kill -TERM "$SRV" 2>/dev/null || true
-  wait "$SRV" 2>/dev/null || true
-}
+# Expose RustKube's kubelet pod-resources socket at upstream's default path
+# (/var/lib/kubelet/pod-resources/kubelet.sock) so e2e_node PodResourcesAPI specs
+# dial the live UDS gRPC server directly.
+mkdir -p /var/lib/kubelet /var/lib/rustkube/kubelet/pod-resources
+if [ ! -e /var/lib/kubelet/pod-resources ]; then
+  ln -s /var/lib/rustkube/kubelet/pod-resources /var/lib/kubelet/pod-resources
+fi
+
+SERVER_ARGS=(server --kubelet-port 10250 --healthz-port 10248 --read-only-port 10255 --log-root /var/log/pods --pod-manifest-path "$MANIFEST_DIR")
+SRV=""
+if [ "$USE_SYSTEMD" = 1 ]; then
+  # Unit name matches upstream findKubeletServiceName regex `(kubelet-\w+)`.
+  systemctl stop kubelet-rustkube 2>/dev/null || true
+  systemctl reset-failed kubelet-rustkube 2>/dev/null || true
+  systemd-run --unit=kubelet-rustkube -p Delegate=yes -p KillMode=process \
+    -p "StandardOutput=file:$OUT/server.stdout" -p "StandardError=file:$OUT/server.log" \
+    "$RK" "${SERVER_ARGS[@]}"
+  cleanup() {
+    systemctl stop kubelet-rustkube 2>/dev/null || true
+  }
+else
+  "$RK" "${SERVER_ARGS[@]}" > "$OUT/server.stdout" 2> "$OUT/server.log" &
+  SRV=$!
+  cleanup() {
+    kill -TERM "$SRV" 2>/dev/null || true
+    wait "$SRV" 2>/dev/null || true
+  }
+fi
 trap cleanup EXIT
 KC=""
 for _ in $(seq 1 600); do
-  KC=$(sed -n 's/^next: export KUBECONFIG=\([^ ]*\) && kubectl get nodes$/\1/p' "$OUT/server.stdout" | head -1)
+  KC=$(sed -n 's/^next: export KUBECONFIG=\([^ ]*\) && kubectl get nodes$/\1/p' "$OUT/server.stdout" 2>/dev/null | head -1)
   [ -z "$KC" ] || break
-  kill -0 "$SRV" 2>/dev/null || { tail -50 "$OUT/server.log"; echo "server exited before ready"; exit 4; }
+  if [ "$USE_SYSTEMD" = 1 ]; then
+    systemctl is-active --quiet kubelet-rustkube || { tail -50 "$OUT/server.log"; echo "kubelet-rustkube exited before ready"; exit 4; }
+  else
+    kill -0 "$SRV" 2>/dev/null || { tail -50 "$OUT/server.log"; echo "server exited before ready"; exit 4; }
+  fi
   sleep 0.5
 done
 [ -n "$KC" ] || { tail -50 "$OUT/server.log"; echo "server never printed its next: line"; exit 4; }

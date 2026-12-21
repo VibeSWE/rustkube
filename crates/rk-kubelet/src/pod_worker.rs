@@ -7821,18 +7821,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         self.st.container_users.insert(
             c.name.clone(),
-            v1::ContainerUser {
-                linux: Some(Box::new(v1::LinuxContainerUser {
-                    uid: i64::from(cfg.security.uid),
-                    gid: i64::from(cfg.security.gid),
-                    supplemental_groups: cfg
-                        .security
-                        .groups
-                        .iter()
-                        .map(|&g| i64::from(g))
-                        .collect(),
-                })),
-            },
+            crate::lifecycle::container_user_from_security(&cfg.security),
         );
         // Upstream reads the termination message from the first mount at
         // `terminationMessagePath`: when that is a pod volume (the kubelet's

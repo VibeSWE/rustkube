@@ -1103,6 +1103,7 @@ pub(crate) fn host_path_for(kubelet_root: &Path, path: &str) -> PathBuf {
         Some(f) if f == "pods" => kubelet_root.join("csi").join("pods"),
         Some(f) if f == "plugins" => kubelet_root.join("csi").join("plugins"),
         Some(f) if f == "plugins_registry" => kubelet_root.join("plugins_registry"),
+        Some(f) if f == "pod-resources" => kubelet_root.join("pod-resources"),
         Some(f) if f == "csi" => kubelet_root.join("csi"),
         _ => return raw.to_path_buf(),
     };

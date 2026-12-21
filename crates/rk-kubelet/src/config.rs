@@ -196,6 +196,9 @@ pub struct KubeletConfig {
     pub dra_plugins: Option<rk_csi_node::DraPluginRegistry>,
     /// Override CDI spec search directories (`None` uses `/etc/cdi`, `/var/run/cdi`).
     pub cdi_spec_dirs: Option<Vec<PathBuf>>,
+    /// UDS path for the kubelet `PodResourcesLister` gRPC endpoint
+    /// (`<root_dir>/pod-resources/kubelet.sock`). `None` disables the listener.
+    pub pod_resources_socket: Option<PathBuf>,
     /// Node-pressure eviction thresholds and timing.
     pub eviction: crate::eviction::EvictionConfig,
     /// `--allowed-unsafe-sysctls`: patterns (exact names, or prefixes ending
@@ -267,6 +270,7 @@ impl KubeletConfig {
             device_plugins: None,
             dra_plugins: None,
             cdi_spec_dirs: None,
+            pod_resources_socket: None,
             eviction: crate::eviction::EvictionConfig::default(),
             node_shutdown: crate::node_shutdown::NodeShutdownConfig::default(),
             allowed_unsafe_sysctls: Vec::new(),

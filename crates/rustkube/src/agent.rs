@@ -2952,6 +2952,8 @@ impl AgentKubelet {
                 let (volumes, csi_driver, dra_plugins) =
                     agent_volume_manager_with_driver(cfg, &kcfg.root_dir, &client)?;
                 kcfg.dra_plugins = dra_plugins;
+                kcfg.pod_resources_socket =
+                    Some(kcfg.root_dir.join("pod-resources").join("kubelet.sock"));
                 let volumes = Arc::new(volumes);
                 let (conf_dir, bin_dirs) = net.map_or_else(
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),

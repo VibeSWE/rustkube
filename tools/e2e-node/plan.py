@@ -52,7 +52,9 @@ _spec.loader.exec_module(ext)
 EXCLUDE_TAGS = ("Serial", "Disruptive", "Flaky", "Alpha")
 SERIAL_EXCLUDE_TAGS = ("Disruptive", "Flaky", "Alpha")
 PHASE2_NEEDS = ("kubelet-config", "kubelet-restart", "cri", "podresources")
-TIERS = (*ext.TIERS, "serial")
+PHASE2_SUPPORTED_NEEDS = ("kubelet-restart", "podresources")
+PHASE2_ALLOWED_FEATURES = ("Feature:PodResourcesAPI",)
+TIERS = (*ext.TIERS, "serial", "phase2")
 _RAN = re.compile(r"Ran (\d+) of (\d+) Specs")
 
 
@@ -114,6 +116,21 @@ def is_pure_serial(name, needs=(), registered=None):
             and exclusion_reason(name, needs, registered, include_serial=True) is None)
 
 
+def is_phase2(name, needs=(), registered=None):
+    """True when `name` is a Phase-2 [NodeConformance] spec needing only systemd kubelet restart
+    and/or the podresources socket (no CRI socket, no kubelet-config rewrite, no Disruptive/Flaky/Alpha)."""
+    if registered is not None and norm(name) not in registered:
+        return False
+    if not needs or any(n not in PHASE2_SUPPORTED_NEEDS for n in needs):
+        return False
+    tg = ext.tags(name)
+    if any(t in tg for t in SERIAL_EXCLUDE_TAGS):
+        return False
+    if any(t.startswith("Feature:") and t not in PHASE2_ALLOWED_FEATURES for t in tg):
+        return False
+    return True
+
+
 def focus_regex(names):
     """Exact-match focus. Ginkgo's --focus text skips empty container texts while the spec's
     FullText (the JUnit name, what the list holds) keeps them as a double space
@@ -128,6 +145,9 @@ def build_plan(rows, tier, shards, limit=0, registered=None):
         raise ValueError("shards must be 1..10")
     if tier == "serial":
         picked = ext.thin(sorted(n for n, needs in rows if is_pure_serial(n, needs, registered)),
+                          limit)
+    elif tier == "phase2":
+        picked = ext.thin(sorted(n for n, needs in rows if is_phase2(n, needs, registered)),
                           limit)
     else:
         tiers = {n: classify(n, needs, registered) for n, needs in rows}
@@ -231,7 +251,7 @@ def main(argv=None):
         plan = build_plan(rows, a.tier, a.shards, a.limit, registered)
     except ValueError as e:
         raise SystemExit(str(e))
-    plan["excluded"] = excluded_summary(rows, registered, include_serial=(a.tier == "serial"))
+    plan["excluded"] = excluded_summary(rows, registered, include_serial=(a.tier in ("serial", "phase2")))
     ext.write(plan, a.out)
     print(f"tier={a.tier} selected={plan['selected']} of {len(rows)} specs in {len(plan['shards'])} shards: "
           + ", ".join(f"{s['id']}={s['count']}" for s in plan["shards"]))
