@@ -188,6 +188,49 @@ pub fn container_resource_limits(
     requirements_limits(&eff)
 }
 
+/// Aggregated pod-level cgroup limits for a `Guaranteed` QoS pod that specifies
+/// only container-level resources (`!is_pod_level_resources_set(pod)`), matching
+/// upstream `pod_container_manager_linux.go:ResourceConfigForPod`.
+#[must_use]
+pub fn guaranteed_pod_cgroup_limits(pod: &v1::Pod) -> Option<ResourceLimits> {
+    if is_pod_level_resources_set(pod) || qos_class(pod) != "Guaranteed" {
+        return None;
+    }
+    let mut lims: BTreeMap<String, Quantity> = BTreeMap::new();
+    for c in pod.spec.containers.iter().flatten() {
+        if let Some(m) = c.resources.limits.as_ref() {
+            add_qty_map(&mut lims, m);
+        }
+    }
+    let mut sidecars: BTreeMap<String, Quantity> = BTreeMap::new();
+    let mut init_max: BTreeMap<String, Quantity> = BTreeMap::new();
+    for c in &pod.spec.init_containers {
+        if is_sidecar(c) {
+            if let Some(m) = c.resources.limits.as_ref() {
+                add_qty_map(&mut lims, m);
+                add_qty_map(&mut sidecars, m);
+            }
+            max_qty_map(&mut init_max, &sidecars);
+        } else {
+            let mut combined = sidecars.clone();
+            if let Some(m) = c.resources.limits.as_ref() {
+                add_qty_map(&mut combined, m);
+            }
+            max_qty_map(&mut init_max, &combined);
+        }
+    }
+    max_qty_map(&mut lims, &init_max);
+    if let Some(o) = pod.spec.overhead.as_ref() {
+        add_qty_map(&mut lims, o);
+    }
+    let reqs = v1::ResourceRequirements {
+        limits: Some(lims.clone()),
+        requests: Some(lims),
+        ..v1::ResourceRequirements::default()
+    };
+    crate::lifecycle::pod_resource_limits(&reqs).ok()
+}
+
 /// Upstream `pkg/kubelet/qos/policy.go` `GetContainerOOMScoreAdjust` (v1.37,
 /// `PodLevelResources` enabled).
 ///
@@ -333,6 +376,13 @@ mod tests {
         let mut empty = v1::Pod::default();
         empty.spec.containers = Some(vec![v1::Container::default()]);
         assert_eq!(pod_requests_list(&empty), None);
+
+        let mut g = v1::Pod::default();
+        g.spec.containers = Some(vec![ctr("c1", "60m", "60Mi"), ctr("c2", "60m", "60Mi")]);
+        let glim = guaranteed_pod_cgroup_limits(&g).expect("guaranteed pod cgroup limits");
+        assert_eq!(glim.cpu_quota_us, 12_000);
+        assert_eq!(glim.cpu_period_us, 100_000);
+        assert_eq!(glim.memory_max, 120 * 1024 * 1024);
     }
 
     #[test]

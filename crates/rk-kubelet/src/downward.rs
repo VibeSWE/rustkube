@@ -118,7 +118,16 @@ pub fn resource_field_value(
             format!("bad resource {:?}", sel.resource),
         ));
     }
-    let q = quantity_of(&c.resources, which, res);
+    let q = quantity_of(&c.resources, which, res).or_else(|| {
+        if which == "limits" {
+            pod.spec
+                .resources
+                .as_deref()
+                .and_then(|r| quantity_of(r, "limits", res))
+        } else {
+            None
+        }
+    });
     match res {
         "cpu" => {
             let milli = q
@@ -216,5 +225,45 @@ mod tests {
             "10.0.0.2"
         );
         assert!(field_ref_value(&pod, "spec.bogus", &facts).is_err());
+    }
+
+    #[test]
+    fn resource_field_falls_back_to_pod_level_limits_then_node_allocatable() {
+        let mut pod = v1::Pod::default();
+        pod.spec.containers = Some(vec![v1::Container {
+            name: "app".to_owned(),
+            ..v1::Container::default()
+        }]);
+        pod.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            limits: Some(
+                [(
+                    "cpu".to_owned(),
+                    Quantity::parse("2").expect("cpu quantity"),
+                )]
+                .into(),
+            ),
+            ..v1::ResourceRequirements::default()
+        }));
+        let facts = PodRuntimeFacts {
+            node_cpu_millis: 4_000,
+            node_memory_bytes: 16_000_000_000,
+            ..PodRuntimeFacts::default()
+        };
+        let cpu_sel = v1::ResourceFieldSelector {
+            resource: "limits.cpu".to_owned(),
+            ..v1::ResourceFieldSelector::default()
+        };
+        let mem_sel = v1::ResourceFieldSelector {
+            resource: "limits.memory".to_owned(),
+            ..v1::ResourceFieldSelector::default()
+        };
+        assert_eq!(
+            resource_field_value(&pod, "app", &cpu_sel, &facts).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            resource_field_value(&pod, "app", &mem_sel, &facts).unwrap(),
+            "16000000000"
+        );
     }
 }
