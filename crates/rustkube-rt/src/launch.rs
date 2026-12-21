@@ -5019,13 +5019,12 @@ fn apply_bind_mounts(
             "open mount target",
             open_mount_target_for(rootfs, &m.container_path, src.is_dir, userns),
         )?;
-        // Astra R2 #3: inspect the ALREADY-PINNED target right before the
-        // attach (no path re-walk, so a swapped symlink cannot redirect it):
-        // never onto sysfs or the `cgroup2` view, incl. a single interface
-        // file such as `/sys/fs/cgroup/cpu.max`.
+        // Astra R2 #3: pinned target never lies on cgroup2, or on sysfs when hardened.
         #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
         let target_fs = rustix::fs::fstatfs(&target)?.f_type as i64;
-        check_bind_target_fs(target_fs, &m.container_path)?;
+        if harden_kernel_fs || target_fs == CGROUP2_SUPER_MAGIC {
+            check_bind_target_fs(target_fs, &m.container_path)?;
+        }
         check_attach_parent(m, target.as_fd(), mi)?;
         let propagation = m.propagation.propagation();
         let (fd, mount_id) = match src.tree {

@@ -94,6 +94,10 @@ LOCAL_CSI=${RK_2N_LOCAL_CSI:-}
 [ -z "$LOCAL_CSI" ] || [ "$LOCAL_CSI" = 1 ] || { echo "bad RK_2N_LOCAL_CSI '$LOCAL_CSI' (1 or unset)"; exit 2; }
 ALLOW_INSECURE_APISERVICE_TLS=${RK_2N_ALLOW_INSECURE_APISERVICE_TLS:-}
 [ -z "$ALLOW_INSECURE_APISERVICE_TLS" ] || [ "$ALLOW_INSECURE_APISERVICE_TLS" = 1 ] || { echo "bad RK_2N_ALLOW_INSECURE_APISERVICE_TLS '$ALLOW_INSECURE_APISERVICE_TLS' (1 or unset)"; exit 2; }
+LB_MODE=${RK_2N_LB_MODE:-}
+[ -z "$LB_MODE" ] || [[ "$LB_MODE" =~ ^(off|l2|node-ip)$ ]] || { echo "bad RK_2N_LB_MODE '$LB_MODE'"; exit 2; }
+LB_POOL=${RK_2N_LB_POOL:-}
+[ -z "$LB_POOL" ] || [[ "$LB_POOL" =~ ^[0-9a-zA-Z.:,/=-]+$ ]] || { echo "bad RK_2N_LB_POOL '$LB_POOL'"; exit 2; }
 MSS=${RK_2N_MVCC_STATS_SECS:-}
 [ -z "$MSS" ] || { [[ "$MSS" =~ ^[0-9]{1,4}$ ]] && [ "$MSS" -le 3600 ]; } || { echo "bad RK_2N_MVCC_STATS_SECS '$MSS' (0..3600)"; exit 2; }
 SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
@@ -515,7 +519,8 @@ RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string
 "$H/run.sh" up --server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir "$P" \
   --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
   --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} ${MSS:+--mvcc-stats-secs "$MSS"} \
-  ${LOCAL_CSI:+--local-csi} ${ALLOW_INSECURE_APISERVICE_TLS:+--allow-insecure-apiservice-tls} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
+  ${LOCAL_CSI:+--local-csi} ${ALLOW_INSECURE_APISERVICE_TLS:+--allow-insecure-apiservice-tls} \
+  ${LB_MODE:+--lb-mode "$LB_MODE"} ${LB_POOL:+--lb-pool "$LB_POOL"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
 UP_PID=$!
 while kill -0 "$UP_PID" 2>/dev/null; do
   tripped && { say "guard trip during cluster up: killing it (no teardown I/O now)"; kill -KILL "$UP_PID" 2>/dev/null; wait "$UP_PID"; finish stopped 20; }
