@@ -1,16 +1,20 @@
-//! Opt-in read-only CRI v1 Unix socket server wiring for `rustkube agent`
-//! (`--features cri-server`, `--expose-cri-socket <PATH>`).
+//! Opt-in CRI v1 Unix socket server wiring for `rustkube agent`
+//! (`--features cri-server`, `--expose-cri-socket <PATH>`, optional
+//! `--cri-socket-rw` and `--cri-socket-allow-exec`).
 //!
-//! Enforces the N2 security invariants (`RustKube.N2CriServerSecurity`):
+//! Enforces the N2 & N3 security invariants (`RustKube.N2CriServerSecurity`,
+//! `RustKube.N3CriRwSecurity`):
 //! - Disabled by default (`None`); never binds a socket unless explicitly opted in.
 //! - Fails closed when built without `--features cri-server`.
-//! - Only permits `0600` (default) or `0660` socket modes (zero world bits).
+//! - Read-only mode permits `0600` (default) or `0660`; read-write mode
+//!   (`--cri-socket-rw`) strictly requires `0600` owner-only permissions.
+//! - `--cri-socket-allow-exec` strictly requires `--cri-socket-rw`.
 //! - Validates absolute Unix socket paths (`<= 107` bytes, no `.`/`..`/NUL).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 #[cfg(feature = "cri-server")]
 use std::sync::{Mutex, PoisonError};
-use std::sync::Arc;
 #[cfg(feature = "cri-server")]
 use std::time::Duration;
 
@@ -23,11 +27,17 @@ use super::{AgentConfig, AgentError};
 pub struct ExposeCriSocketConfig {
     /// Socket path to bind when opted in (`None` = disabled).
     pub socket_path: Option<PathBuf>,
-    /// POSIX socket permissions (`0o600` default; only `0o600` or `0o660` allowed).
+    /// POSIX socket permissions (`0o600` default; `0o660` allowed only in
+    /// read-only mode; read-write mode strictly requires `0o600`).
     pub socket_mode: Option<u32>,
     /// Additional Unix UIDs permitted via `SO_PEERCRED` beyond root (`0`) and
     /// the agent's effective UID.
     pub allowed_uids: Vec<u32>,
+    /// Opt-in hardened read-write lifecycle facade (`--cri-socket-rw`, default OFF).
+    pub read_write: bool,
+    /// Opt-in bounded `ExecSync` RPC (`--cri-socket-allow-exec`, default OFF;
+    /// requires `--cri-socket-rw`).
+    pub allow_exec: bool,
 }
 
 /// Parses an octal mode string (e.g. `"0600"` or `"600"`).
@@ -55,7 +65,8 @@ pub(super) fn parse_allowed_uid(raw: &str) -> Result<u32, String> {
 }
 
 /// Validates `--expose-cri-socket` flags (fail closed on missing feature,
-/// orphaned companion flags, world-accessible mode, or invalid path).
+/// orphaned companion flags, RW/exec ordering, world-accessible or RW-group
+/// mode, or invalid path).
 pub(super) fn validate_config(cfg: &ExposeCriSocketConfig) -> Result<(), String> {
     validate_config_with_feature(cfg, cfg!(feature = "cri-server"))
 }
@@ -71,12 +82,24 @@ fn validate_config_with_feature(
         if !cfg.allowed_uids.is_empty() {
             return Err("--cri-socket-allowed-uid requires --expose-cri-socket".to_owned());
         }
+        if cfg.read_write {
+            return Err("--cri-socket-rw requires --expose-cri-socket".to_owned());
+        }
+        if cfg.allow_exec {
+            return Err(
+                "--cri-socket-allow-exec requires --expose-cri-socket and --cri-socket-rw"
+                    .to_owned(),
+            );
+        }
         return Ok(());
     };
     if !feature_compiled {
         return Err(
             "--expose-cri-socket requires a build with --features cri-server".to_owned(),
         );
+    }
+    if cfg.allow_exec && !cfg.read_write {
+        return Err("--cri-socket-allow-exec requires --cri-socket-rw".to_owned());
     }
     let Some(s) = path.to_str() else {
         return Err(format!(
@@ -95,17 +118,22 @@ fn validate_config_with_feature(
             "--expose-cri-socket {s:?} must be a clean absolute Unix socket path (<= 107 bytes)"
         ));
     }
-    if let Some(mode) = cfg.socket_mode {
-        if mode != 0o600 && mode != 0o660 {
+    let effective_mode = cfg.socket_mode.unwrap_or(0o600);
+    if cfg.read_write {
+        if effective_mode != 0o600 {
             return Err(format!(
-                "--cri-socket-mode {mode:#o} is not allowed (permitted: 0600 or 0660)"
+                "--cri-socket-rw strictly requires socket mode 0600 (got {effective_mode:#o}; 0660 is forbidden)"
             ));
         }
+    } else if effective_mode != 0o600 && effective_mode != 0o660 {
+        return Err(format!(
+            "--cri-socket-mode {effective_mode:#o} is not allowed (permitted: 0600 or 0660)"
+        ));
     }
     Ok(())
 }
 
-/// Lifecycle guard for an optional read-only CRI v1 Unix socket server.
+/// Lifecycle guard for an optional CRI v1 Unix socket server.
 pub(super) struct CriSocketGuard {
     #[cfg(feature = "cri-server")]
     handle: Mutex<Option<rustkube_cri_server::GrpcServerHandle>>,
@@ -127,7 +155,7 @@ impl CriSocketGuard {
         }
     }
 
-    /// Starts the read-only CRI server when `--expose-cri-socket` is set.
+    /// Starts the CRI server when `--expose-cri-socket` is set.
     pub(super) fn maybe_start(
         cfg: &AgentConfig,
         runtime: Arc<NodePodRuntime>,
@@ -143,12 +171,19 @@ impl CriSocketGuard {
                 .cri_server
                 .socket_mode
                 .unwrap_or(rustkube_cri_server::DEFAULT_SOCKET_MODE);
+            srv_cfg.access_mode = if cfg.cri_server.read_write {
+                rustkube_cri_server::AccessMode::ReadWrite {
+                    allow_exec: cfg.cri_server.allow_exec,
+                }
+            } else {
+                rustkube_cri_server::AccessMode::ReadOnly
+            };
             srv_cfg.allowed_uids.clone_from(&cfg.cri_server.allowed_uids);
             srv_cfg.image_fs_root = Some(cfg.data_dir.join("images"));
-            let handle = rustkube_cri_server::serve_readonly(&srv_cfg, runtime, images)
-                .map_err(|e| {
+            let handle =
+                rustkube_cri_server::serve_cri(&srv_cfg, runtime, images).map_err(|e| {
                     super::agent_err(format!(
-                        "expose read-only CRI socket {}: {e}",
+                        "expose CRI socket {}: {e}",
                         socket_path.display()
                     ))
                 })?;
@@ -192,26 +227,76 @@ mod tests {
         assert!(validate_config_with_feature(&ExposeCriSocketConfig::default(), false).is_ok());
 
         let orphan_mode = ExposeCriSocketConfig {
-            socket_path: None,
             socket_mode: Some(0o600),
-            allowed_uids: Vec::new(),
+            ..ExposeCriSocketConfig::default()
         };
         assert!(validate_config_with_feature(&orphan_mode, true).is_err());
 
         let orphan_uid = ExposeCriSocketConfig {
-            socket_path: None,
-            socket_mode: None,
             allowed_uids: vec![1000],
+            ..ExposeCriSocketConfig::default()
         };
         assert!(validate_config_with_feature(&orphan_uid, true).is_err());
+
+        let orphan_rw = ExposeCriSocketConfig {
+            read_write: true,
+            ..ExposeCriSocketConfig::default()
+        };
+        assert!(validate_config_with_feature(&orphan_rw, true).is_err());
+
+        let orphan_exec = ExposeCriSocketConfig {
+            allow_exec: true,
+            ..ExposeCriSocketConfig::default()
+        };
+        assert!(validate_config_with_feature(&orphan_exec, true).is_err());
 
         let enabled = ExposeCriSocketConfig {
             socket_path: Some(PathBuf::from("/run/rustkube/cri.sock")),
             socket_mode: Some(0o600),
-            allowed_uids: Vec::new(),
+            ..ExposeCriSocketConfig::default()
         };
         assert!(validate_config_with_feature(&enabled, false).is_err());
         assert!(validate_config_with_feature(&enabled, true).is_ok());
+    }
+
+    #[test]
+    fn rw_mode_requires_0600_and_exec_requires_rw() {
+        let exec_no_rw = ExposeCriSocketConfig {
+            socket_path: Some(PathBuf::from("/run/rustkube/cri.sock")),
+            socket_mode: Some(0o600),
+            read_write: false,
+            allow_exec: true,
+            ..ExposeCriSocketConfig::default()
+        };
+        assert!(validate_config_with_feature(&exec_no_rw, true).is_err());
+
+        let rw_0660 = ExposeCriSocketConfig {
+            socket_path: Some(PathBuf::from("/run/rustkube/cri.sock")),
+            socket_mode: Some(0o660),
+            read_write: true,
+            allow_exec: false,
+            ..ExposeCriSocketConfig::default()
+        };
+        assert!(validate_config_with_feature(&rw_0660, true).is_err());
+
+        let rw_0600 = ExposeCriSocketConfig {
+            socket_path: Some(PathBuf::from("/run/rustkube/cri.sock")),
+            socket_mode: Some(0o600),
+            read_write: true,
+            allow_exec: false,
+            ..ExposeCriSocketConfig::default()
+        };
+        assert!(validate_config_with_feature(&rw_0600, false).is_err());
+        assert!(validate_config_with_feature(&rw_0600, true).is_ok());
+
+        let rw_exec_0600 = ExposeCriSocketConfig {
+            socket_path: Some(PathBuf::from("/run/rustkube/cri.sock")),
+            socket_mode: None,
+            read_write: true,
+            allow_exec: true,
+            ..ExposeCriSocketConfig::default()
+        };
+        assert!(validate_config_with_feature(&rw_exec_0600, true).is_ok());
     }
 
     #[test]
@@ -225,14 +310,14 @@ mod tests {
         let traversal = ExposeCriSocketConfig {
             socket_path: Some(PathBuf::from("/run/../tmp/cri.sock")),
             socket_mode: Some(0o600),
-            allowed_uids: Vec::new(),
+            ..ExposeCriSocketConfig::default()
         };
         assert!(validate_config_with_feature(&traversal, true).is_err());
 
         let relative = ExposeCriSocketConfig {
             socket_path: Some(PathBuf::from("cri.sock")),
             socket_mode: Some(0o600),
-            allowed_uids: Vec::new(),
+            ..ExposeCriSocketConfig::default()
         };
         assert!(validate_config_with_feature(&relative, true).is_err());
     }

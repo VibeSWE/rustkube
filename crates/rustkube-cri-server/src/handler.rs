@@ -14,19 +14,21 @@ use rk_kubelet::runtime::{ContainerInfo, ContainerRunState, ImageService, PodRun
 use crate::policy::{AccessMode, RpcDisposition, classify_method};
 use crate::proto;
 
-/// Read-only CRI v1 gRPC handler backed by any `rk-kubelet` [`PodRuntime`] and
-/// [`ImageService`].
+/// CRI v1 gRPC handler backed by any `rk-kubelet` [`PodRuntime`] and
+/// [`ImageService`]. Defaults to [`AccessMode::ReadOnly`]; opt-in hardened
+/// read-write mode is constructed via [`Self::with_access_mode`].
 #[derive(Debug)]
 pub struct CriReadOnlyHandler<R, I> {
-    runtime: Arc<R>,
-    images: Arc<I>,
+    pub(crate) runtime: Arc<R>,
+    pub(crate) images: Arc<I>,
     runtime_name: String,
     runtime_version: String,
     image_fs_root: Option<PathBuf>,
+    pub(crate) access_mode: AccessMode,
 }
 
 impl<R, I> CriReadOnlyHandler<R, I> {
-    /// Creates a read-only CRI v1 handler.
+    /// Creates a strictly read-only CRI v1 handler.
     #[must_use]
     pub fn new(
         runtime: Arc<R>,
@@ -35,12 +37,33 @@ impl<R, I> CriReadOnlyHandler<R, I> {
         runtime_version: String,
         image_fs_root: Option<PathBuf>,
     ) -> Self {
+        Self::with_access_mode(
+            runtime,
+            images,
+            runtime_name,
+            runtime_version,
+            image_fs_root,
+            AccessMode::ReadOnly,
+        )
+    }
+
+    /// Creates a CRI v1 handler enforcing `access_mode`.
+    #[must_use]
+    pub fn with_access_mode(
+        runtime: Arc<R>,
+        images: Arc<I>,
+        runtime_name: String,
+        runtime_version: String,
+        image_fs_root: Option<PathBuf>,
+        access_mode: AccessMode,
+    ) -> Self {
         Self {
             runtime,
             images,
             runtime_name,
             runtime_version,
             image_fs_root,
+            access_mode,
         }
     }
 }
@@ -96,7 +119,7 @@ fn labels_match(actual: &BTreeMap<String, String>, selector: &BTreeMap<String, S
         .all(|(k, want)| actual.get(k).is_some_and(|got| got == want))
 }
 
-fn map_rt_err(op: &str, e: &rk_kubelet::Error) -> Status {
+pub(crate) fn map_rt_err(op: &str, e: &rk_kubelet::Error) -> Status {
     Status::new(Code::Internal, format!("{op}: {e}"))
 }
 
@@ -596,20 +619,22 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
 
 impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
     async fn call(&self, method: &str, request: Bytes) -> Result<Vec<u8>, Status> {
-        match classify_method(AccessMode::ReadOnly, method) {
+        match classify_method(self.access_mode, method) {
             RpcDisposition::PermissionDenied => {
                 return Err(Status::new(
                     Code::PermissionDenied,
-                    format!("CRI socket is read-only; mutating RPC {method} is disabled"),
+                    format!("CRI RPC {method} is disabled by socket access policy"),
                 ));
             }
             RpcDisposition::Unimplemented => {
                 return Err(Status::new(
                     Code::Unimplemented,
-                    format!("unknown CRI method {method}"),
+                    format!("CRI method {method} is not supported"),
                 ));
             }
-            RpcDisposition::AllowReadOnly => {}
+            RpcDisposition::AllowReadOnly
+            | RpcDisposition::AllowLifecycle
+            | RpcDisposition::AllowExecSync => {}
         }
         match method {
             "/runtime.v1.RuntimeService/Version" => self.handle_version(request).await,
@@ -641,9 +666,32 @@ impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
             "/runtime.v1.ImageService/ImageStatus" => self.handle_image_status(request).await,
             "/runtime.v1.ImageService/ListImages" => self.handle_list_images(request).await,
             "/runtime.v1.ImageService/ImageFsInfo" => self.handle_image_fs_info(request).await,
+            "/runtime.v1.RuntimeService/RunPodSandbox" => {
+                self.handle_run_pod_sandbox(request).await
+            }
+            "/runtime.v1.RuntimeService/StopPodSandbox" => {
+                self.handle_stop_pod_sandbox(request).await
+            }
+            "/runtime.v1.RuntimeService/RemovePodSandbox" => {
+                self.handle_remove_pod_sandbox(request).await
+            }
+            "/runtime.v1.RuntimeService/CreateContainer" => {
+                self.handle_create_container(request).await
+            }
+            "/runtime.v1.RuntimeService/StartContainer" => {
+                self.handle_start_container(request).await
+            }
+            "/runtime.v1.RuntimeService/StopContainer" => {
+                self.handle_stop_container(request).await
+            }
+            "/runtime.v1.RuntimeService/RemoveContainer" => {
+                self.handle_remove_container(request).await
+            }
+            "/runtime.v1.ImageService/PullImage" => self.handle_pull_image(request).await,
+            "/runtime.v1.RuntimeService/ExecSync" => self.handle_exec_sync(request).await,
             _ => Err(Status::new(
                 Code::Unimplemented,
-                format!("unknown CRI method {method}"),
+                format!("CRI method {method} is not supported"),
             )),
         }
     }

@@ -24,6 +24,15 @@ pub const CONTAINER_EXITED: i32 = 2;
 /// `ContainerState.CONTAINER_UNKNOWN`.
 pub const CONTAINER_UNKNOWN: i32 = 3;
 
+/// `NamespaceMode.POD` (shared by all containers in the pod).
+pub const NAMESPACE_MODE_POD: i32 = 0;
+/// `NamespaceMode.CONTAINER` (private to one container).
+pub const NAMESPACE_MODE_CONTAINER: i32 = 1;
+/// `NamespaceMode.NODE` (host namespace — forbidden in N3 RW mode).
+pub const NAMESPACE_MODE_NODE: i32 = 2;
+/// `NamespaceMode.TARGET` (another container's namespace).
+pub const NAMESPACE_MODE_TARGET: i32 = 3;
+
 proto_message! {
     VersionRequest {
         1 => version: String = string,
@@ -412,5 +421,214 @@ proto_message! {
 proto_message! {
     ImageFsInfoResponse {
         1 => image_filesystems: Vec<FilesystemUsage> = messages,
+    }
+}
+
+proto_message! {
+    Int64Value {
+        1 => value: i64 = int64,
+    }
+}
+
+proto_message! {
+    NamespaceOption {
+        1 => network: i32 = int32,
+        2 => pid: i32 = int32,
+        3 => ipc: i32 = int32,
+        4 => target_id: String = string,
+    }
+}
+
+proto_message! {
+    LinuxSandboxSecurityContext {
+        1 => namespace_options: Option<NamespaceOption> = message,
+        6 => privileged: bool = boolean,
+    }
+}
+
+proto_message! {
+    LinuxPodSandboxConfig {
+        1 => cgroup_parent: String = string,
+        2 => security_context: Option<LinuxSandboxSecurityContext> = message,
+        3 => sysctls: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    PodSandboxConfig {
+        1 => metadata: Option<PodSandboxMetadata> = message,
+        2 => hostname: String = string,
+        3 => log_directory: String = string,
+        6 => labels: BTreeMap<String, String> = string_map,
+        7 => annotations: BTreeMap<String, String> = string_map,
+        8 => linux: Option<LinuxPodSandboxConfig> = message,
+    }
+}
+
+proto_message! {
+    RunPodSandboxRequest {
+        1 => config: Option<PodSandboxConfig> = message,
+        2 => runtime_handler: String = string,
+    }
+}
+
+proto_message! {
+    RunPodSandboxResponse {
+        1 => pod_sandbox_id: String = string,
+    }
+}
+
+proto_message! {
+    StopPodSandboxRequest {
+        1 => pod_sandbox_id: String = string,
+    }
+}
+
+proto_message! {
+    StopPodSandboxResponse {}
+}
+
+proto_message! {
+    RemovePodSandboxRequest {
+        1 => pod_sandbox_id: String = string,
+    }
+}
+
+proto_message! {
+    RemovePodSandboxResponse {}
+}
+
+proto_message! {
+    KeyValue {
+        1 => key: String = string,
+        2 => value: String = string,
+    }
+}
+
+proto_message! {
+    Mount {
+        1 => container_path: String = string,
+        2 => host_path: String = string,
+        3 => readonly: bool = boolean,
+        4 => selinux_relabel: bool = boolean,
+        5 => propagation: i32 = int32,
+    }
+}
+
+proto_message! {
+    Device {
+        1 => container_path: String = string,
+        2 => host_path: String = string,
+        3 => permissions: String = string,
+    }
+}
+
+proto_message! {
+    LinuxContainerSecurityContext {
+        2 => privileged: bool = boolean,
+        3 => namespace_options: Option<NamespaceOption> = message,
+        5 => run_as_user: Option<Int64Value> = message,
+        7 => readonly_rootfs: bool = boolean,
+        11 => no_new_privs: bool = boolean,
+        12 => run_as_group: Option<Int64Value> = message,
+    }
+}
+
+proto_message! {
+    LinuxContainerConfig {
+        2 => security_context: Option<LinuxContainerSecurityContext> = message,
+    }
+}
+
+proto_message! {
+    ContainerConfig {
+        1 => metadata: Option<ContainerMetadata> = message,
+        2 => image: Option<ImageSpec> = message,
+        3 => command: Vec<String> = strings,
+        4 => args: Vec<String> = strings,
+        5 => working_dir: String = string,
+        6 => envs: Vec<KeyValue> = messages,
+        7 => mounts: Vec<Mount> = messages,
+        8 => devices: Vec<Device> = messages,
+        9 => labels: BTreeMap<String, String> = string_map,
+        10 => annotations: BTreeMap<String, String> = string_map,
+        11 => log_path: String = string,
+        12 => stdin: bool = boolean,
+        13 => stdin_once: bool = boolean,
+        14 => tty: bool = boolean,
+        15 => linux: Option<LinuxContainerConfig> = message,
+    }
+}
+
+proto_message! {
+    CreateContainerRequest {
+        1 => pod_sandbox_id: String = string,
+        2 => config: Option<ContainerConfig> = message,
+        3 => sandbox_config: Option<PodSandboxConfig> = message,
+    }
+}
+
+proto_message! {
+    CreateContainerResponse {
+        1 => container_id: String = string,
+    }
+}
+
+proto_message! {
+    StartContainerRequest {
+        1 => container_id: String = string,
+    }
+}
+
+proto_message! {
+    StartContainerResponse {}
+}
+
+proto_message! {
+    StopContainerRequest {
+        1 => container_id: String = string,
+        2 => timeout: i64 = int64,
+    }
+}
+
+proto_message! {
+    StopContainerResponse {}
+}
+
+proto_message! {
+    RemoveContainerRequest {
+        1 => container_id: String = string,
+    }
+}
+
+proto_message! {
+    RemoveContainerResponse {}
+}
+
+proto_message! {
+    ExecSyncRequest {
+        1 => container_id: String = string,
+        2 => cmd: Vec<String> = strings,
+        3 => timeout: i64 = int64,
+    }
+}
+
+proto_message! {
+    ExecSyncResponse {
+        1 => stdout: Vec<u8> = bytes,
+        2 => stderr: Vec<u8> = bytes,
+        3 => exit_code: i32 = int32,
+    }
+}
+
+proto_message! {
+    PullImageRequest {
+        1 => image: Option<ImageSpec> = message,
+    }
+}
+
+proto_message! {
+    PullImageResponse {
+        1 => image_ref: String = string,
     }
 }

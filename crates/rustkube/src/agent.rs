@@ -1025,6 +1025,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 i += 1;
                 continue;
             }
+            "--cri-socket-rw" => { cri_server.read_write = bool_switch(flag, inline.as_deref())?; i += 1; continue; }
+            "--cri-socket-allow-exec" => { cri_server.allow_exec = bool_switch(flag, inline.as_deref())?; i += 1; continue; }
             "--enable-proxy" | "--disable-proxy" => {
                 let on = flag == "--enable-proxy";
                 if proxy.is_some_and(|p| p != on) {
