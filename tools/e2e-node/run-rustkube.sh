@@ -60,14 +60,33 @@ fi
 SERVER_ARGS=(server --kubelet-port 10250 --healthz-port 10248 --read-only-port 10255 --log-root /var/log/pods --pod-manifest-path "$MANIFEST_DIR")
 SRV=""
 if [ "$USE_SYSTEMD" = 1 ]; then
+  # Persistent runtime unit (not transient systemd-run, which unloads on `systemctl stop`
+  # and breaks `systemctl start` during e2e_node's `MirrorPod when kubelet restarts` test).
   # Unit name matches upstream findKubeletServiceName regex `(kubelet-\w+)`.
+  UNIT_FILE=/run/systemd/system/kubelet-rustkube.service
   systemctl stop kubelet-rustkube 2>/dev/null || true
   systemctl reset-failed kubelet-rustkube 2>/dev/null || true
-  systemd-run --unit=kubelet-rustkube -p Delegate=yes -p KillMode=process \
-    -p "StandardOutput=file:$OUT/server.stdout" -p "StandardError=file:$OUT/server.log" \
-    "$RK" "${SERVER_ARGS[@]}"
+  {
+    echo "[Unit]"
+    echo "Description=RustKube node e2e server"
+    echo "[Service]"
+    echo "Type=simple"
+    echo "Delegate=yes"
+    echo "KillMode=process"
+    echo "StandardOutput=append:$OUT/server.stdout"
+    echo "StandardError=append:$OUT/server.log"
+    printf 'ExecStart="%s"' "$RK"
+    for arg in "${SERVER_ARGS[@]}"; do
+      printf ' "%s"' "$arg"
+    done
+    printf '\n'
+  } > "$UNIT_FILE"
+  systemctl daemon-reload
+  systemctl start kubelet-rustkube
   cleanup() {
     systemctl stop kubelet-rustkube 2>/dev/null || true
+    rm -f "$UNIT_FILE"
+    systemctl daemon-reload 2>/dev/null || true
   }
 else
   "$RK" "${SERVER_ARGS[@]}" > "$OUT/server.stdout" 2> "$OUT/server.log" &
