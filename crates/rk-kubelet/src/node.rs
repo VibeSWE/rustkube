@@ -24,10 +24,16 @@ use crate::config::KubeletConfig;
 use crate::error::{Error, Result};
 use crate::runtime::PodRuntime;
 
-/// Operating system reported by this kubelet (`kubernetes.io/os` and
-/// `status.nodeInfo.operatingSystem`), matching upstream `runtime.GOOS` on Linux
-/// nodes (`pkg/kubelet/lifecycle/predicate.go:280-305`).
-pub const NODE_OS: &str = "linux";
+/// Operating system reported by this kubelet (`kubernetes.io/os`, `runtime.GOOS`).
+pub const NODE_OS: &str = if cfg!(target_os = "linux") {
+    "linux"
+} else if cfg!(target_os = "macos") {
+    "darwin"
+} else if cfg!(target_os = "windows") {
+    "windows"
+} else {
+    std::env::consts::OS
+};
 
 /// Label keys set by the kubelet.
 pub mod labels {

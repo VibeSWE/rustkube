@@ -11,8 +11,11 @@
 //! to its pod and restart count without any side database.
 
 use core::future::Future;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -317,41 +320,27 @@ impl ContainerInfo {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub use crate::runtime_portable::{PrivateDir, VolumeHandle};
 /// Validated, pinned (`O_PATH`) handle on a materialised volume root.
-///
-/// Mounts carry the handle opened (and type-checked) at volume setup instead
-/// of a raw path string, so a later swap of the host path for a symlink can
-/// never redirect a bind (TOCTOU). Equality is handle identity.
+/// Mounts carry the handle opened at volume setup instead of a raw path string.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub struct VolumeHandle(Arc<OwnedFd>);
-
+#[cfg(target_os = "linux")]
 impl VolumeHandle {
     /// Wraps a pinned volume-root fd.
     #[must_use]
-    pub fn new(fd: OwnedFd) -> Self {
-        Self(Arc::new(fd))
-    }
-
-    /// Weak reference to the underlying fd, used by test doubles to verify
-    /// every cached handle was dropped before volume teardown (`umount`).
+    pub fn new(fd: OwnedFd) -> Self { Self(Arc::new(fd)) }
+    /// Weak reference to the underlying fd for teardown tests.
     #[must_use]
-    pub(crate) fn downgrade(&self) -> std::sync::Weak<OwnedFd> {
-        Arc::downgrade(&self.0)
-    }
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<OwnedFd> { Arc::downgrade(&self.0) }
 }
-
-impl AsFd for VolumeHandle {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-
-impl PartialEq for VolumeHandle {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
+#[cfg(target_os = "linux")]
+impl AsFd for VolumeHandle { fn as_fd(&self) -> BorrowedFd<'_> { self.0.as_fd() } }
+#[cfg(target_os = "linux")]
+impl PartialEq for VolumeHandle { fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) } }
+#[cfg(target_os = "linux")]
 impl Eq for VolumeHandle {}
 
 /// `volumeMounts[].mountPropagation` of a [`Mount`] (re-exported so runtime
@@ -452,6 +441,7 @@ pub const fn sub_path_dir_mode(root_mode: u32) -> u32 {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Mount {
     /// Resolves the bind source fd-only: `subPath` is opened beneath the
     /// pinned volume root with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
@@ -776,15 +766,19 @@ pub fn is_component(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\0'])
 }
 
+#[cfg(target_os = "linux")]
+mod linux_private_dir {
+    use super::*;
+
 /// `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`: every directory of a
 /// verified walk is pinned with these (a symlink fails, never followed).
-fn dir_path_flags() -> rk_mount::rustix::fs::OFlags {
+pub(super) fn dir_path_flags() -> rk_mount::rustix::fs::OFlags {
     use rk_mount::rustix::fs::OFlags;
     OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
 /// Kernel UID the kubelet runs as.
-fn kubelet_euid() -> u32 {
+pub(super) fn kubelet_euid() -> u32 {
     rk_mount::rustix::process::geteuid().as_raw()
 }
 
@@ -1597,6 +1591,13 @@ impl PrivateDir {
         Ok(false)
     }
 }
+}
+#[cfg(target_os = "linux")]
+pub use linux_private_dir::{PrivateDir, check_private_path, ensure_private_dir};
+#[cfg(target_os = "linux")]
+use linux_private_dir::dir_path_flags;
+#[cfg(all(test, target_os = "linux"))]
+use linux_private_dir::kubelet_euid;
 
 /// Effective seccomp profile resolved from container + pod `securityContext`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

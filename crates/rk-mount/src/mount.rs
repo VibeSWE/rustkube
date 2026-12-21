@@ -38,20 +38,7 @@ use rustix::mount::{
 };
 
 use crate::error::{Errno, Error, Result};
-
-/// Mount propagation, applied recursively (`MS_REC`), mapped from the
-/// Kubernetes `mountPropagation` field.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Propagation {
-    /// `rprivate` — Kubernetes `None` (default).
-    #[default]
-    RPrivate,
-    /// `rslave` — Kubernetes `HostToContainer`.
-    RSlave,
-    /// `rshared` — Kubernetes `Bidirectional` (CSI node plugins such as
-    /// SeaweedFS).
-    RShared,
-}
+use crate::propagation::Propagation;
 
 impl Propagation {
     fn flags(self) -> MountPropagationFlags {
@@ -61,144 +48,6 @@ impl Propagation {
             Self::RShared => MountPropagationFlags::SHARED,
         };
         base | MountPropagationFlags::REC
-    }
-}
-
-/// Kubernetes `volumeMounts[].mountPropagation` (`core/v1.MountPropagationMode`),
-/// the single mapping shared by the kubelet, its runtime adapters and
-/// `rustkube-rt`. [`Self::propagation`] is the recursive kernel propagation
-/// type each mode is published with:
-///
-/// | Kubernetes | [`Propagation`] | host → container | container → host |
-/// | :--- | :--- | :---: | :---: |
-/// | `None` (default) | [`Propagation::RPrivate`] | no | no |
-/// | `HostToContainer` | [`Propagation::RSlave`] | yes | no |
-/// | `Bidirectional` | [`Propagation::RShared`] | yes | yes |
-///
-/// Both `HostToContainer` (`rslave`) and `Bidirectional` (`rshared`) are
-/// privileged-only in RustKube (deliberate security divergence from upstream
-/// Kubernetes `pkg/kubelet/kubelet_pods.go:468`); every layer that publishes
-/// them re-checks that itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MountPropagation {
-    /// `None`: private binds, nothing propagates either way.
-    #[default]
-    None,
-    /// `HostToContainer`: host mounts beneath the source propagate into the
-    /// container; mounts made in the container never reach the host.
-    HostToContainer,
-    /// `Bidirectional`: as `HostToContainer`, and mounts made in the
-    /// container beneath the volume propagate back to the host (CSI node
-    /// plugins, FUSE mounters).
-    Bidirectional,
-}
-
-impl MountPropagation {
-    /// Parses the API value; an unset or empty field is `None` (the
-    /// upstream default). Values are case-sensitive, like the API enum.
-    #[must_use]
-    pub fn parse(v: Option<&str>) -> Option<Self> {
-        match v {
-            None | Some("" | "None") => Some(Self::None),
-            Some("HostToContainer") => Some(Self::HostToContainer),
-            Some("Bidirectional") => Some(Self::Bidirectional),
-            Some(_) => None,
-        }
-    }
-
-    /// The API spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::HostToContainer => "HostToContainer",
-            Self::Bidirectional => "Bidirectional",
-        }
-    }
-
-    /// The recursive kernel propagation type of the published bind.
-    #[must_use]
-    pub const fn propagation(self) -> Propagation {
-        match self {
-            Self::None => Propagation::RPrivate,
-            Self::HostToContainer => Propagation::RSlave,
-            Self::Bidirectional => Propagation::RShared,
-        }
-    }
-
-    /// Wire code (`0` / `1` / `2`), the CRI `MountPropagation` numbering.
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::HostToContainer => 1,
-            Self::Bidirectional => 2,
-        }
-    }
-
-    /// Inverse of [`Self::code`]; unknown codes are `None` (fail closed).
-    #[must_use]
-    pub const fn from_code(c: u8) -> Option<Self> {
-        match c {
-            0 => Some(Self::None),
-            1 => Some(Self::HostToContainer),
-            2 => Some(Self::Bidirectional),
-            _ => None,
-        }
-    }
-
-    /// The one authorization policy every layer applies (the kubelet's
-    /// validation, `rustkube-kubelet-rt`, the CRI backend and `rustkube-rt`
-    /// at create, start and in the launcher — defense in depth, fail
-    /// closed). `Err` carries the reason, phrased to follow
-    /// `"mountPropagation <mode> "`:
-    /// * `None` (`rprivate`) is always allowed and isolates the bind from
-    ///   incoming or outgoing mounts;
-    /// * **any** propagating mode (`HostToContainer` or `Bidirectional`, for
-    ///   any volume type: `hostPath`, passed-fd, CSI publish, `emptyDir` on a
-    ///   shared source, `local`, etc.) requires a `privileged` container (and
-    ///   in `rustkube-rt`, explicit `privileged: true` + `PRIVILEGED_CAPS`):
-    ///   Linux `MS_SLAVE` / `MS_SHARED` delivers mounts created after startup
-    ///   verbatim with raw host flags, so there is no kernel mechanism to
-    ///   enforce `nodev,nosuid` or kernel-filesystem `ro,noexec` on late
-    ///   arrivals;
-    /// * any propagating mode is refused on a `read_only` mount and in a
-    ///   user-namespaced pod (`hostUsers: false`): a submount that arrives
-    ///   **later** through the peer group / master is created by the kernel
-    ///   without the bind's `MOUNT_ATTR_RDONLY` or `MOUNT_ATTR_IDMAP`, so
-    ///   neither guarantee could be kept for it.
-    ///
-    /// Authorizes `self` per upstream Kubernetes (`pkg/kubelet/kubelet_pods.go:468`
-    /// & KEP-127 user namespaces):
-    /// * `None` (`rprivate`): always allowed;
-    /// * `HostToContainer` (`rslave`): allowed for both privileged and
-    ///   non-privileged containers and on read-only mounts (required by
-    ///   `node-exporter`, `fluent-bit`, `promtail`, etc.); disallowed in pods
-    ///   with `hostUsers: false` (submounts propagated in later would not be
-    ///   idmapped);
-    /// * `Bidirectional` (`rshared`): requires `securityContext.privileged: true`,
-    ///   a writable mount, and `hostUsers: true` (host user namespace).
-    ///
-    /// # Errors
-    /// The violated rule.
-    pub const fn authorize(
-        self,
-        privileged: bool,
-        read_only: bool,
-        user_namespaced: bool,
-    ) -> Result<(), &'static str> {
-        match self {
-            Self::Bidirectional if !privileged => Err(
-                "is available only to privileged containers (late host submounts cannot be hardened with nodev,nosuid/ro,noexec)",
-            ),
-            Self::Bidirectional if read_only => Err(
-                "is not allowed on a read-only mount (submounts propagated in later would not be read-only)",
-            ),
-            Self::HostToContainer | Self::Bidirectional if user_namespaced => Err(
-                "is not allowed in a pod with hostUsers: false (submounts propagated in later would not be idmapped)",
-            ),
-            Self::None | Self::HostToContainer | Self::Bidirectional => Ok(()),
-        }
     }
 }
 
@@ -934,7 +783,7 @@ mod tests {
 
     #[test]
     fn mount_propagation_maps_api_values_onto_kernel_types() {
-        use MountPropagation as M;
+        use crate::MountPropagation as M;
         for (v, want, prop) in [
             (None, M::None, Propagation::RPrivate),
             (Some(""), M::None, Propagation::RPrivate),

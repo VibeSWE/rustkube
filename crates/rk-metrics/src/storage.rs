@@ -462,7 +462,13 @@ const _: () = assert!(core::mem::size_of::<TotalPvCount>() <= 56);
 const _: () = assert!(core::mem::size_of::<StorageClassPvCount>() <= 32);
 const _: () = assert!(core::mem::size_of::<PvcCount>() <= 80);
 const _: () = assert!(core::mem::size_of::<StorageSnapshot>() <= 144);
+#[cfg(target_os = "linux")]
 const _: () = assert!(core::mem::size_of::<StorageMetrics>() <= 256);
+// On macOS, `std::sync::Mutex` wraps a 64-byte `pthread_mutex_t` (vs Linux's
+// 4-byte futex), expanding each `LabeledTable` inside `StorageMetrics` (which
+// is lazily heap-boxed inside `MetricsRegistry::storage`).
+#[cfg(not(target_os = "linux"))]
+const _: () = assert!(core::mem::size_of::<StorageMetrics>() <= 384);
 
 #[cfg(test)]
 mod tests {

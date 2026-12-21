@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 rk-mount.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
 
 [lints]

@@ -60,9 +60,13 @@ use crate::csi_claim::{check_claim_volume_mode, volume_used};
 use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
 pub use crate::image_volume::ImageVolume;
-use crate::runtime::{Mount, PrivateDir, VolumeHandle};
+#[cfg(target_os = "linux")]
+use crate::runtime::PrivateDir;
+use crate::runtime::{Mount, VolumeHandle};
 pub use crate::volumes_local::LocalVolume;
+#[cfg(target_os = "linux")]
 use crate::volumes_local::{LOCAL_MARKERS_DIR, LocalVolumes};
+#[cfg(target_os = "linux")]
 use crate::volumes_nfs::NFS_MARKERS_DIR;
 pub use crate::volumes_nfs::NfsVolume;
 
@@ -304,6 +308,7 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     ///
     /// # Errors
     /// As [`Self::publish`], or an open failure.
+    #[cfg(target_os = "linux")]
     fn publish_pinned(
         &self,
         pod_uid: &str,
@@ -4655,62 +4660,39 @@ pub fn container_volume_devices(
 /// are serialised; different pods almost never contend).
 pub const VOLUME_LOCK_STRIPES: usize = 64;
 
-/// `getdents64` buffer used by teardown's in-lock enumeration (allocated
-/// before the stripe is taken; holds dozens of entries per syscall).
-const TEARDOWN_DIRENT_BUF: usize = 8 * 1024;
-
-/// Incremental FNV-1a (content fingerprints; no allocation).
-struct Fnv(u64);
-
-impl Fnv {
-    const fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-
-    fn write_len(&mut self, n: usize) {
-        self.write(&u64::try_from(n).unwrap_or(u64::MAX).to_le_bytes());
-    }
-}
-
-/// Pass-through hasher for [`StripeState`]: its keys are already FNV-1a
-/// digests ([`volume_key`]), so re-hashing them with SipHash is wasted work.
-#[derive(Default)]
-struct PreHashed(u64);
-
-impl std::hash::Hasher for PreHashed {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // Only reached for non-`u64` keys (never, here): fold in FNV-1a.
-        let mut h = Fnv(self.0);
-        h.write(bytes);
-        self.0 = h.0;
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n;
-    }
-}
-
 /// Stable key of volume `name` of pod `pod_uid` in a stripe's state.
 #[must_use]
 pub fn volume_key(pod_uid: &str, name: &str) -> u64 {
     crate::runtime::fnv1a64(&[pod_uid.as_bytes(), name.as_bytes()])
 }
 
+/// Names of the `medium: Memory` `emptyDir` volumes of a trusted pod spec.
+#[must_use]
+pub fn memory_empty_dir_names(spec: &v1::PodSpec) -> BTreeSet<String> {
+    spec.volumes.iter().filter(|v| v.volume_source.empty_dir.as_ref().is_some_and(|ed| ed.medium == "Memory")).map(|v| v.name.clone()).collect()
+}
+
+#[cfg(target_os = "linux")]
+mod host_volume_manager {
+use super::*;
+const TEARDOWN_DIRENT_BUF: usize = 8 * 1024;
+struct Fnv(u64);
+impl Fnv {
+    const fn new() -> Self { Self(0xcbf2_9ce4_8422_2325) }
+    fn write(&mut self, bytes: &[u8]) { for &b in bytes { self.0 ^= u64::from(b); self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3); } }
+    fn write_len(&mut self, n: usize) { self.write(&(n as u64).to_le_bytes()); }
+}
+#[derive(Default)]
+struct PreHashed(u64);
+impl std::hash::Hasher for PreHashed {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, bytes: &[u8]) { let mut h = Fnv::new(); h.write(bytes); self.0 = h.0; }
+    fn write_u64(&mut self, n: u64) { self.0 = n; }
+}
 /// Per-stripe state: content fingerprint of every volume materialised by
 /// the last successful setup ([`volume_key`] → fingerprint).
 #[derive(Debug, Default)]
-struct StripeState {
+pub(super) struct StripeState {
     written: std::collections::HashMap<u64, Written, std::hash::BuildHasherDefault<PreHashed>>,
 }
 
@@ -4855,7 +4837,7 @@ fn same_inode(parent: &std::fs::File, name: &str, fd: &std::os::fd::OwnedFd) -> 
 /// every volume mount, so no workload can create, remove or spoof it, and a
 /// payload whose first projection failed before publishing `..data` is
 /// still recorded.
-const PAYLOAD_MARKERS_DIR: &str = "payload-volumes";
+pub(super) const PAYLOAD_MARKERS_DIR: &str = "payload-volumes";
 
 /// Kubelet-owned sibling of `<pod>/volumes`: one empty marker file per
 /// `medium: Memory` `emptyDir` of the pod, created BEFORE its tmpfs is
@@ -4863,7 +4845,7 @@ const PAYLOAD_MARKERS_DIR: &str = "payload-volumes";
 /// Like [`PAYLOAD_MARKERS_DIR`] it lives outside every volume mount; it is
 /// the ONLY on-disk evidence that keeps a tmpfs mounted across the shutdown
 /// release (a workload-created `..data` inside the mount never counts).
-const EMPTY_DIR_MARKERS_DIR: &str = "emptydir-volumes";
+pub(super) const EMPTY_DIR_MARKERS_DIR: &str = "emptydir-volumes";
 
 /// Kubelet-owned sibling of `<pod>/volumes`: one empty marker file per
 /// `emptyDir` of the pod (either medium) whose setup — fsGroup ownership
@@ -4948,28 +4930,11 @@ fn volume_marked(markers: Option<&std::fs::File>, name: &str) -> Result<bool> {
     }
 }
 
-/// Names of the `medium: Memory` `emptyDir` volumes of a trusted pod spec
-/// (the API object from the kubelet's pod cache — never anything a
-/// workload can write). The shutdown release keeps an UNMARKED mount (left
-/// by a kubelet that predates [`EMPTY_DIR_MARKERS_DIR`]) only when its name
-/// is listed here.
-#[must_use]
-pub fn memory_empty_dir_names(spec: &v1::PodSpec) -> BTreeSet<String> {
-    spec.volumes
-        .iter()
-        .filter(|v| {
-            v.volume_source
-                .empty_dir
-                .as_ref()
-                .is_some_and(|ed| ed.medium == "Memory")
-        })
-        .map(|v| v.name.clone())
-        .collect()
-}
+
 
 /// Which teardown pass enumerates a pod's volume directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TeardownMode {
+pub(super) enum TeardownMode {
     /// Orderly node shutdown: the pod lives on (same UID after the restart).
     ShutdownRelease,
     /// Pod deletion / orphan cleanup: the pod directory goes away.
@@ -4979,7 +4944,7 @@ enum TeardownMode {
 /// What kubelet-owned metadata (never the workload-writable mount) says
 /// about one enumerated volume.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordedKind {
+pub(super) enum RecordedKind {
     /// Marked in [`PAYLOAD_MARKERS_DIR`] (wins over every other record).
     Payload,
     /// Marked in [`EMPTY_DIR_MARKERS_DIR`], or — unmarked legacy mount — a
@@ -5015,7 +4980,7 @@ fn recorded_kind(
 /// workload-writable mount is consulted: a `..data` planted in a marked
 /// memory `emptyDir` keeps it mounted, and a payload tmpfs whose first
 /// projection failed (no `..data`) is still detached.
-const fn detach_volume(mode: TeardownMode, is_mount: bool, kind: RecordedKind) -> bool {
+pub(super) const fn detach_volume(mode: TeardownMode, is_mount: bool, kind: RecordedKind) -> bool {
     is_mount
         && (matches!(mode, TeardownMode::PodDeletion)
             || !matches!(kind, RecordedKind::MemoryEmptyDir))
@@ -5192,7 +5157,7 @@ fn child_dir(
 }
 
 /// [`child_dir`] that creates the directory (`mode`) when missing.
-fn ensure_child_dir(parent: &std::fs::File, name: &str, mode: u32) -> Result<std::fs::File> {
+pub(super) fn ensure_child_dir(parent: &std::fs::File, name: &str, mode: u32) -> Result<std::fs::File> {
     child_dir(parent, name, Some(mode))?
         .ok_or_else(|| err(ErrorKind::Volume, format!("open {name}: missing")))
 }
@@ -5212,7 +5177,7 @@ struct PodDirs {
 /// The mount-table side of a teardown pass, statically dispatched: the
 /// kernel ([`KernelMounts`]) in production, an in-memory table in the
 /// unprivileged unit tests (which therefore always run every assertion).
-trait MountTable {
+pub(super) trait MountTable {
     /// Whether `vol` — pinned `O_PATH` beneath `parent`, at host `path` — is
     /// the root of a mount.
     fn is_mount_root(
@@ -5286,7 +5251,7 @@ impl HostVolumeManager {
     /// mounted by e2e tests) are returned verbatim, not redirected into the
     /// private data dir. Paths outside the legacy prefix are unchanged too.
     #[must_use]
-    fn host_path_for(&self, path: &str) -> PathBuf {
+    pub(super) fn host_path_for(&self, path: &str) -> PathBuf {
         crate::volumes_local::host_path_for(&self.kubelet_root, path)
     }
 
@@ -5396,7 +5361,7 @@ impl HostVolumeManager {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn stripe(&self, pod_uid: &str) -> std::sync::MutexGuard<'_, StripeState> {
+    pub(super) fn stripe(&self, pod_uid: &str) -> std::sync::MutexGuard<'_, StripeState> {
         let [first, ..] = &self.locks;
         let m = self.locks.get(volume_lock_stripe(pod_uid)).unwrap_or(first);
         m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -5900,7 +5865,7 @@ impl HostVolumeManager {
     }
 
     /// [`Self::release_memory_counted`] over the given [`MountTable`].
-    fn release_memory_counted_with<M: MountTable>(
+    pub(super) fn release_memory_counted_with<M: MountTable>(
         &self,
         mounts: &M,
         pod_uid: &str,
@@ -5953,14 +5918,14 @@ impl HostVolumeManager {
 
     /// [`VolumeManager::teardown`], returning the number of volume entries
     /// enumerated under the stripe.
-    fn teardown_counted(&self, pod_uid: &str) -> Result<usize> {
+    pub(super) fn teardown_counted(&self, pod_uid: &str) -> Result<usize> {
         self.teardown_counted_with(&KernelMounts, pod_uid)
             .map(|(seen, _)| seen)
     }
 
     /// [`Self::teardown_counted`] over the given [`MountTable`]: the volume
     /// entries enumerated and the mounts detached.
-    fn teardown_counted_with<M: MountTable>(
+    pub(super) fn teardown_counted_with<M: MountTable>(
         &self,
         mounts: &M,
         pod_uid: &str,
@@ -6895,6 +6860,16 @@ impl HostVolumeManager {
         )
     }
 }
+}
+#[cfg(target_os = "linux")]
+pub use host_volume_manager::{HostVolumeManager, volume_lock_stripe};
+#[cfg(target_os = "linux")]
+pub(crate) use host_volume_manager::create_kubelet_dirs;
+#[cfg(all(test, target_os = "linux"))]
+use host_volume_manager::{
+    EMPTY_DIR_MARKERS_DIR, KUBELET_DIR_MODE, MountTable, PAYLOAD_MARKERS_DIR, RecordedKind,
+    TeardownMode, detach_volume, ensure_child_dir,
+};
 
 #[cfg(test)]
 mod binding_tests {

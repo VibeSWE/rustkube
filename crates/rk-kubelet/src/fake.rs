@@ -2632,6 +2632,7 @@ impl FakeRuntime {
     /// O_DIRECTORY | O_NOFOLLOW)` — a `<uid>` that is a symlink (or anything
     /// but a directory) is refused, so no pin is ever created or removed
     /// outside the root. `uid` must already be validated ([`Self::netns_pin`]).
+    #[cfg(target_os = "linux")]
     fn open_pin_dir(
         root: &std::path::Path,
         uid: &str,
@@ -2663,6 +2664,7 @@ impl FakeRuntime {
     /// existing `net` (a sandbox re-created over its pin) is kept only when
     /// `fstatat(AT_SYMLINK_NOFOLLOW)` shows a REGULAR file — a planted
     /// symlink or anything else fails.
+    #[cfg(target_os = "linux")]
     fn pin_netns(st: &RtState, cfg: &SandboxConfig) -> Result<()> {
         use rk_mount::rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
         if cfg.host_network {
@@ -2695,6 +2697,9 @@ impl FakeRuntime {
 
     /// Unpins (`unlinkat(<root>/<uid> dirfd, "net")`) through the verified
     /// `O_NOFOLLOW` dirfd ([`Self::open_pin_dir`]); never follows a link.
+    #[cfg(not(target_os = "linux"))]
+    fn pin_netns(_st: &RtState, _cfg: &SandboxConfig) -> Result<()> { Ok(()) }
+    #[cfg(target_os = "linux")]
     fn unpin_netns(st: &RtState, pod_uid: &str) {
         let (Some(root), Ok(Some(_))) = (&st.netns_root, Self::netns_pin(st, pod_uid)) else {
             return;
@@ -2705,6 +2710,9 @@ impl FakeRuntime {
                     .is_err();
         }
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn unpin_netns(_st: &RtState, _pod_uid: &str) {}
 
     /// `reject = true`: the runtime cannot establish user namespaces (like
     /// `RtPodRuntime`), so `hostUsers: false` sandboxes fail
@@ -4917,7 +4925,10 @@ pub struct FakeVolumes {
     image_records: Mutex<BTreeMap<String, BTreeMap<String, crate::volumes::ImageVolume>>>,
     /// Weak refs to `VolumeHandle`s returned by [`VolumeManager::setup`] per
     /// pod UID, inspected when [`VolumeManager::teardown`] runs.
+    #[cfg(target_os = "linux")]
     issued_handles: Mutex<BTreeMap<String, Vec<std::sync::Weak<std::os::fd::OwnedFd>>>>,
+    #[cfg(not(target_os = "linux"))]
+    issued_handles: Mutex<BTreeMap<String, Vec<std::sync::Weak<PathBuf>>>>,
     /// Number of issued `VolumeHandle`s still alive when
     /// [`VolumeManager::teardown`] ran for each pod UID.
     live_handles_at_teardown: Mutex<BTreeMap<String, usize>>,
@@ -5154,7 +5165,9 @@ impl VolumeManager for FakeVolumes {
                     .insert(p.name.clone(), iv.as_ref().clone());
             }
         }
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut handles = BTreeMap::new();
+        #[cfg(target_os = "linux")]
         if *lock(&self.pin_host_paths) {
             use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
             for p in plans {
@@ -5342,15 +5355,12 @@ impl VolumeManager for FakeVolumes {
         if !*lock(&self.termination_log_mounts) {
             return Ok(None);
         }
-        let fd = std::fs::File::open("/dev/null")
-            .map_err(|e| err(ErrorKind::Volume, format!("open /dev/null: {e}")))?;
-        Ok(Some((
-            PathBuf::from(format!(
-                "/fake/pods/{pod_uid}/{}/{file}",
-                crate::termination::TERMINATION_LOG_DIR
-            )),
-            VolumeHandle::new(fd.into()),
-        )))
+        let p = PathBuf::from(format!("/fake/pods/{pod_uid}/{}/{file}", crate::termination::TERMINATION_LOG_DIR));
+        #[cfg(target_os = "linux")]
+        let h = VolumeHandle::new(std::fs::File::open("/dev/null").map_err(|e| err(ErrorKind::Volume, format!("open /dev/null: {e}")))?.into());
+        #[cfg(not(target_os = "linux"))]
+        let h = VolumeHandle::new(p.clone());
+        Ok(Some((p, h)))
     }
 
     fn read_termination_log(
@@ -5386,16 +5396,14 @@ impl VolumeManager for FakeVolumes {
         _volume: &str,
         host_path: Option<&str>,
     ) -> Result<Option<(PathBuf, VolumeHandle)>> {
-        use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
-        // As `setup` pins host paths (when enabled): read-only `O_PATH`.
-        let Some(path) = host_path.filter(|_| *lock(&self.pin_host_paths)) else {
-            return Ok(None);
-        };
-        Ok(
-            openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
-                .ok()
-                .map(|fd| (PathBuf::from(path), VolumeHandle::new(fd))),
-        )
+        let Some(path) = host_path.filter(|_| *lock(&self.pin_host_paths)) else { return Ok(None); };
+        #[cfg(target_os = "linux")]
+        {
+            use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
+            Ok(openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok().map(|fd| (PathBuf::from(path), VolumeHandle::new(fd))))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Some((PathBuf::from(path), VolumeHandle::new(PathBuf::from(path)))))
     }
 
     fn volumes_in_use(&self) -> Vec<String> {

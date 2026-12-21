@@ -1,0 +1,25 @@
+[package]
+name = "rustkube-agent"
+description = "Tier 3: Thin cross-platform RustKube worker node agent (Linux, macOS, Windows) over rk-kubelet and rk-client-remote."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Opt-in CRI v1 runtime backend (never compiled into default builds; ADR-020 / dep-lint).
+cri = ["dep:rustkube-cri-client"]
+
+[dependencies]
+rk-client-api.workspace = true
+rk-client-remote.workspace = true
+rk-kubelet.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustkube-cri-client = { workspace = true, optional = true }
+
+[lints]
+workspace = true

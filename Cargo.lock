@@ -2815,6 +2815,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustkube-agent"
+version = "0.0.1"
+dependencies = [
+ "rk-client-api",
+ "rk-client-remote",
+ "rk-kubelet",
+ "rustkube-cri-client",
+ "tokio",
+]
+
+[[package]]
 name = "rustkube-anchor"
 version = "0.0.1"
 dependencies = [

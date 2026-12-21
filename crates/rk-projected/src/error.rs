@@ -67,6 +67,7 @@ impl From<rk_mount::Error> for Error {
 }
 
 impl Error {
+    #[cfg(target_os = "linux")]
     pub(crate) fn sys(op: &'static str) -> impl FnOnce(rk_mount::Errno) -> Self {
         move |errno| Self::Mount(rk_mount::Error::Sys { op, errno })
     }

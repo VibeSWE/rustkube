@@ -31,32 +31,50 @@
     )
 )]
 
+#[cfg(target_os = "linux")]
 mod acl;
 mod error;
+#[cfg(target_os = "linux")]
 mod fsgroup;
+#[cfg(target_os = "linux")]
 mod mkdir;
+#[cfg(target_os = "linux")]
 mod mount;
+mod propagation;
+#[cfg(target_os = "linux")]
 mod resolve;
+#[cfg(target_os = "linux")]
 mod tree;
 
 pub use error::{Errno, Error, Result};
+pub use propagation::{MountPropagation, Propagation};
+
+/// Default recursion limit for directory walks (fd-exhaustion guard).
+#[cfg(not(target_os = "linux"))]
+pub const DEFAULT_MAX_DEPTH: usize = 512;
+
+#[cfg(target_os = "linux")]
 pub use fsgroup::{
     DEFAULT_MAX_DEPTH, FsGroupChangePolicy, FsGroupOptions, FsGroupReport, apply_fs_group,
     requires_permission_change,
 };
+#[cfg(target_os = "linux")]
 pub use mount::{
-    AttachedMount, DetachedTree, MountAttrs, MountPropagation, NoSwap, Propagation, ST_NOSYMFOLLOW,
-    TMPFS_MAGIC, TmpfsMount, TmpfsOptions, bind_subpath, clone_tree, inherited_mount_flags,
-    is_mount_root, mount_flags_from_statvfs, mount_id, mount_tmpfs,
+    AttachedMount, DetachedTree, MountAttrs, NoSwap, ST_NOSYMFOLLOW, TMPFS_MAGIC, TmpfsMount,
+    TmpfsOptions, bind_subpath, clone_tree, inherited_mount_flags, is_mount_root,
+    mount_flags_from_statvfs, mount_id, mount_tmpfs,
 };
+#[cfg(target_os = "linux")]
 pub use resolve::{
     MAX_COMPONENT_LEN, MAX_PATH_LEN, Resolved, ensure_dir_beneath, ensure_dir_beneath_strict,
     open_beneath, open_beneath_no_symlinks, open_beneath_no_xdev, open_in_root,
     resolve_internal_in_root, resolve_subpath_beneath, resolve_subpath_beneath_strict,
     validate_relative_path,
 };
+#[cfg(target_os = "linux")]
 pub use tree::{remove_dir_contents, remove_tree_at};
 
 /// Re-export of the `rustix` crate so callers name the exact fd/flag types
 /// used in this API.
+#[cfg(target_os = "linux")]
 pub use rustix;

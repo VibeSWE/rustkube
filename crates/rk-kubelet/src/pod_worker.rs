@@ -8997,8 +8997,6 @@ impl<E: KubeletEnv> Worker<E> {
         let term_path = c.termination_message_path.clone();
         let term_policy = c.termination_message_policy.clone();
         let read = tokio::task::spawn_blocking(move || {
-            use std::os::fd::AsFd as _;
-
             use crate::termination::{FileRead, MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH as MAX};
             let file = match source {
                 TermSource::None => FileRead::Missing,
@@ -9007,15 +9005,9 @@ impl<E: KubeletEnv> Worker<E> {
                     Ok(None) => FileRead::Missing,
                     Err(e) => FileRead::Error(e.detail().to_owned()),
                 },
-                TermSource::Volume(v) => match v.mount.open_source() {
-                    Ok(fd) => {
-                        match crate::termination::read_tail_recorded(fd.as_fd(), v.ident, MAX) {
-                            Ok(d) => FileRead::Data(d),
-                            Err(e) => FileRead::Error(e.to_string()),
-                        }
-                    }
-                    Err(e) => FileRead::Error(e.detail().to_owned()),
-                },
+                TermSource::Volume(v) => {
+                    crate::termination::read_mount_tail(&v.mount, v.ident, MAX)
+                }
                 TermSource::Unknown(why) => FileRead::Error(why),
             };
             let mut used_logs = false;
@@ -10517,6 +10509,11 @@ async fn kill_listed<E: KubeletEnv>(
 /// (`ENAMETOOLONG`): a valid pod name of 211+ bytes yields a 256+ byte
 /// `<ns>_<name>_<uid>` name that no directory can ever have carried, so
 /// deletion must finalize instead of retrying forever.
+#[cfg(not(target_os = "linux"))]
+pub(crate) use crate::pod_worker_portable::{
+    list_pod_log_dirs, remove_orphan_pod_logs, remove_pod_logs_dir,
+};
+#[cfg(target_os = "linux")]
 pub(crate) fn remove_pod_logs_dir(
     log_root: &std::path::Path,
     namespace: &str,
@@ -10559,6 +10556,7 @@ pub(crate) fn remove_pod_logs_dir(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) use crate::log_layout::parse_pod_log_dir_name;
 
 /// `(namespace, name, uid)` of every validated pod log directory
@@ -10570,6 +10568,7 @@ pub(crate) use crate::log_layout::parse_pod_log_dir_name;
 /// # Errors
 /// [`ErrorKind::Volume`] when `log_root` (or an entry) cannot be read: the
 /// sweep stays pending instead of concluding that no log directory leaked.
+#[cfg(target_os = "linux")]
 pub(crate) fn list_pod_log_dirs(
     log_root: &std::path::Path,
 ) -> Result<Vec<(String, String, String)>> {
@@ -10615,6 +10614,7 @@ pub(crate) fn list_pod_log_dirs(
 
 /// Safely removes any `<log_root>/*_<uid>` directories owned by an orphaned pod
 /// UID without following symlinks or crossing mount boundaries.
+#[cfg(target_os = "linux")]
 pub(crate) fn remove_orphan_pod_logs(log_root: &std::path::Path, uid: &str) -> Result<()> {
     use rk_mount::rustix::fs::{Dir, Mode, OFlags};
     if uid.is_empty() || uid.contains('/') || uid.contains('\0') {

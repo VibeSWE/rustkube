@@ -193,7 +193,7 @@ pub struct KubeletConfig {
     pub device_plugins: Option<crate::devices::DevicePluginsHandle>,
     /// DRA kubelet plugins discovered via `plugins_registry` (KEP-4381).
     /// `None` disables DRA claim preparation on this kubelet.
-    pub dra_plugins: Option<rk_csi_node::DraPluginRegistry>,
+    pub dra_plugins: Option<crate::DraPluginRegistry>,
     /// Override CDI spec search directories (`None` uses `/etc/cdi`, `/var/run/cdi`).
     pub cdi_spec_dirs: Option<Vec<PathBuf>>,
     /// UDS path for the kubelet `PodResourcesLister` gRPC endpoint

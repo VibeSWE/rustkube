@@ -1,0 +1,277 @@
+//! `rustkube-agent` — thin, cross-platform RustKube worker node agent.
+//!
+//! Compiles natively for Linux, macOS (Apple Silicon / Darwin), and Windows
+//! without linking Linux-only control-plane, storage, CNI, or OCI crates.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
+
+mod cli;
+
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use rk_client_api::{Identity, RequestContext, USER_AGENT_KUBELET};
+use rk_client_remote::{
+    DEFAULT_CERT_RELOAD_INTERVAL, DEFAULT_TOKEN_RELOAD_INTERVAL, RemoteClient, RemoteClientConfig,
+};
+use rk_kubelet::clock::SystemClock;
+use rk_kubelet::config::TaintSpec;
+use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+use rk_kubelet::lease::LeaseController;
+use rk_kubelet::node::{NODE_OS, NodeHealth, register_node};
+use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
+
+use crate::cli::{AgentArgs, AuthConfig, RuntimeMode, USAGE, parse_args};
+
+struct FakeAgentEnv;
+
+impl KubeletEnv for FakeAgentEnv {
+    type Client = RemoteClient;
+    type Runtime = FakeRuntime;
+    type Images = FakeImages;
+    type Volumes = FakeVolumes;
+    type Network = FakeNetwork;
+}
+
+#[cfg(all(feature = "cri", target_os = "linux"))]
+struct CriAgentEnv;
+
+#[cfg(all(feature = "cri", target_os = "linux"))]
+impl KubeletEnv for CriAgentEnv {
+    type Client = RemoteClient;
+    type Runtime = rustkube_cri_client::CriPodRuntime;
+    type Images = FakeImages;
+    type Volumes = rk_kubelet::volumes::HostVolumeManager;
+    type Network = FakeNetwork;
+}
+
+fn log_stderr(msg: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ignored = writeln!(err, "{msg}").is_ok();
+}
+
+fn write_stdout(msg: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ignored = write!(out, "{msg}").is_ok();
+}
+
+fn build_remote_client(auth: &AuthConfig) -> Result<RemoteClient, String> {
+    let mut cfg = match auth {
+        AuthConfig::Kubeconfig(path) => RemoteClientConfig::from_kubeconfig_file(path)
+            .map_err(|e| format!("load kubeconfig {}: {e}", path.display()))?,
+        AuthConfig::Direct {
+            server,
+            ca_cert,
+            token,
+            token_file,
+            client_cert,
+        } => {
+            let mut c = RemoteClientConfig::new(server.clone())
+                .map_err(|e| format!("invalid --server {server:?}: {e}"))?;
+            if let Some(ca) = ca_cert {
+                c = c.with_ca_file(ca.clone());
+            }
+            if let Some(tok) = token {
+                c = c.with_bearer_token(tok.clone());
+            } else if let Some(tok_file) = token_file {
+                c = c.with_bearer_token_file(tok_file.clone(), DEFAULT_TOKEN_RELOAD_INTERVAL);
+            } else if let Some((cert, key)) = client_cert {
+                c = c.with_private_client_cert_files(
+                    cert.clone(),
+                    key.clone(),
+                    DEFAULT_CERT_RELOAD_INTERVAL,
+                );
+            }
+            c
+        }
+    };
+    cfg = cfg.with_user_agent(USER_AGENT_KUBELET);
+    RemoteClient::from_config(cfg).map_err(|e| format!("create API client: {e}"))
+}
+
+fn build_kubelet_config(args: &AgentArgs) -> KubeletConfig {
+    let mut cfg = KubeletConfig::new(&args.node_name);
+    cfg.internal_ips.clone_from(&args.node_ips);
+    cfg.root_dir = args.data_dir.join("kubelet");
+    cfg.log_root = args.data_dir.join("logs");
+    for (k, v) in &args.labels {
+        cfg.labels.insert(k.clone(), v.clone());
+    }
+    for (key, value, effect) in &args.taints {
+        cfg.taints.push(TaintSpec {
+            key: key.clone(),
+            value: value.clone(),
+            effect: effect.clone(),
+        });
+    }
+    cfg
+}
+
+async fn run_oneshot_register(
+    client: &RemoteClient,
+    kubelet_cfg: &KubeletConfig,
+    clock: &rk_kubelet::SharedClock,
+) -> Result<(), String> {
+    let id = Identity::node(&kubelet_cfg.node_name)
+        .map_err(|e| format!("invalid node identity {:?}: {e}", kubelet_cfg.node_name))?;
+    let ctx = RequestContext::new(id).with_user_agent(USER_AGENT_KUBELET);
+    let health = NodeHealth::default();
+    health.set_runtime_ready(true);
+    health.set_network_ready(true);
+    let node = Box::pin(register_node(
+        client,
+        &ctx,
+        kubelet_cfg,
+        health.snapshot(),
+        clock.now(),
+    ))
+    .await
+    .map_err(|e| format!("register node: {e}"))?;
+    let lease = LeaseController::new(
+        &kubelet_cfg.node_name,
+        kubelet_cfg.node_lease_duration_seconds,
+        Arc::clone(clock),
+    );
+    lease.set_node_uid(&node.metadata.uid);
+    let _outcome = Box::pin(lease.renew(client, &ctx))
+        .await
+        .map_err(|e| format!("renew node lease: {e}"))?;
+    log_stderr(&format!(
+        "rustkube-agent: registered node {} (os={NODE_OS}, arch={}) and renewed lease",
+        kubelet_cfg.node_name,
+        rk_kubelet::config::host_arch()
+    ));
+    Ok(())
+}
+
+async fn run_agent(args: AgentArgs) -> Result<(), String> {
+    let client = Arc::new(build_remote_client(&args.auth)?);
+    let mut kubelet_cfg = build_kubelet_config(&args);
+    let clock: rk_kubelet::SharedClock = Arc::new(SystemClock);
+
+    match &args.runtime {
+        RuntimeMode::Fake => {
+            if args.oneshot_register {
+                return Box::pin(run_oneshot_register(&client, &kubelet_cfg, &clock)).await;
+            }
+            let deps = Deps::<FakeAgentEnv> {
+                client,
+                runtime: Arc::new(FakeRuntime::default()),
+                images: Arc::new(FakeImages::default()),
+                volumes: Arc::new(FakeVolumes::default()),
+                network: Arc::new(FakeNetwork::default()),
+                clock,
+            };
+            let kubelet =
+                Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init kubelet: {e}"))?;
+            Box::pin(kubelet.start())
+                .await
+                .map_err(|e| format!("start kubelet: {e}"))?;
+            log_stderr(&format!(
+                "rustkube-agent: node {} ready (os={NODE_OS}, arch={}, runtime=fake)",
+                args.node_name,
+                rk_kubelet::config::host_arch()
+            ));
+            let _sig = tokio::signal::ctrl_c().await.is_ok();
+            Box::pin(kubelet.shutdown()).await;
+            Ok(())
+        }
+        RuntimeMode::Cri {
+            endpoint,
+            staging_root,
+        } => {
+            #[cfg(all(feature = "cri", target_os = "linux"))]
+            {
+                let raw_ep = endpoint.to_str().ok_or_else(|| {
+                    format!("--cri-endpoint {} is not valid UTF-8", endpoint.display())
+                })?;
+                let parsed_ep = rustkube_cri_client::CriEndpoint::parse(&format!("cri:{raw_ep}"))
+                    .map_err(|e| format!("invalid --cri-endpoint: {e}"))?;
+                let staging = staging_root
+                    .clone()
+                    .unwrap_or_else(|| args.data_dir.join("cri-staging"));
+                let cri_client = rustkube_cri_client::CriClient::connect(
+                    parsed_ep,
+                    rustkube_cri_client::CriTimeouts::default(),
+                )
+                .map_err(|e| format!("connect CRI {}: {e}", endpoint.display()))?;
+                let rt_cfg = rustkube_cri_client::CriRuntimeConfig {
+                    log_root: kubelet_cfg.log_root.clone(),
+                    private_root: kubelet_cfg.root_dir.clone(),
+                    staging_root: staging,
+                    ..rustkube_cri_client::CriRuntimeConfig::default()
+                };
+                let runtime = Arc::new(rustkube_cri_client::CriPodRuntime::new(cri_client, rt_cfg));
+                let images = Arc::new(FakeImages::default());
+                let volumes = Arc::new(rk_kubelet::volumes::HostVolumeManager::new(
+                    &kubelet_cfg.root_dir,
+                    false,
+                ));
+                kubelet_cfg.checkpoints = Some(Arc::new(
+                    rk_kubelet::checkpoint::CheckpointDir::open(
+                        &kubelet_cfg.root_dir.join("checkpoints"),
+                    )
+                    .map_err(|e| format!("open checkpoints: {e}"))?,
+                ));
+                if args.oneshot_register {
+                    return Box::pin(run_oneshot_register(&client, &kubelet_cfg, &clock)).await;
+                }
+                let deps = Deps::<CriAgentEnv> {
+                    client,
+                    runtime,
+                    images,
+                    volumes,
+                    network: Arc::new(FakeNetwork::default()),
+                    clock,
+                };
+                let kubelet =
+                    Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init CRI kubelet: {e}"))?;
+                Box::pin(kubelet.start())
+                    .await
+                    .map_err(|e| format!("start CRI kubelet: {e}"))?;
+                let _sig = tokio::signal::ctrl_c().await.is_ok();
+                Box::pin(kubelet.shutdown()).await;
+                Ok(())
+            }
+            #[cfg(not(all(feature = "cri", target_os = "linux")))]
+            {
+                let _ = (endpoint, staging_root, &mut kubelet_cfg);
+                Err(
+                    "CRI runtime requires building rustkube-agent with `--features cri` on a supported CRI target"
+                        .to_owned(),
+                )
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            write_stdout(USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Err(msg) => {
+            log_stderr(&format!("error: {msg}"));
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(msg) = Box::pin(run_agent(args)).await {
+        log_stderr(&format!("error: {msg}"));
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
