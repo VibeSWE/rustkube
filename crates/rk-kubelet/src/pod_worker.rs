@@ -4449,6 +4449,9 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.st.sandbox_attempted = true;
+        if let Some(lim) = crate::pod_resources::guaranteed_pod_cgroup_limits(&pod) {
+            drop(rt.update_pod_resources(&self.uid, &lim).await);
+        }
         if pod.spec.host_network {
             self.st.pod_ips.clone_from(&self.sh.config.internal_ips);
         } else if !Box::pin(self.ensure_network(adopted)).await {
