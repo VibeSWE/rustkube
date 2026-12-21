@@ -21,6 +21,7 @@ use rk_api_core::{
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata};
 use rk_api_networking::Ingress;
 use rk_api_policy::Eviction;
+use rk_api_resource::ResourceSlice;
 use rk_client_api::{GroupVersionResource, Identity, Subresource};
 
 /// Lightweight representation of a `scheduling.k8s.io/v1` `PriorityClass`
@@ -409,6 +410,8 @@ pub enum AdmissionObject {
     CertificateSigningRequest(Box<CertificateSigningRequest>),
     /// `certificates.k8s.io/v1` `PodCertificateRequest`.
     PodCertificateRequest(Box<PodCertificateRequest>),
+    /// `resource.k8s.io/v1` `ResourceSlice`.
+    ResourceSlice(Box<ResourceSlice>),
     /// `networking.k8s.io/v1` `Ingress`.
     Ingress(Box<Ingress>),
     /// `apps/v1` `Deployment`.
@@ -568,6 +571,12 @@ impl AdmissionObject {
         Self::PodCertificateRequest(Box::new(pcr))
     }
 
+    /// Wraps a `resource.k8s.io/v1` [`ResourceSlice`].
+    #[must_use]
+    pub fn resource_slice(slice: ResourceSlice) -> Self {
+        Self::ResourceSlice(Box::new(slice))
+    }
+
     /// Wraps a `networking.k8s.io/v1` [`Ingress`].
     #[must_use]
     pub fn ingress(ingress: Ingress) -> Self {
@@ -713,6 +722,7 @@ impl AdmissionObject {
             Self::PriorityClass(o) => &o.metadata,
             Self::CertificateSigningRequest(o) => &o.metadata,
             Self::PodCertificateRequest(o) => &o.metadata,
+            Self::ResourceSlice(o) => &o.metadata,
             Self::Ingress(o) => &o.metadata,
             Self::Deployment(o) => &o.metadata,
             Self::ReplicaSet(o) => &o.metadata,
@@ -755,6 +765,7 @@ impl AdmissionObject {
             Self::PriorityClass(o) => &mut o.metadata,
             Self::CertificateSigningRequest(o) => &mut o.metadata,
             Self::PodCertificateRequest(o) => &mut o.metadata,
+            Self::ResourceSlice(o) => &mut o.metadata,
             Self::Ingress(o) => &mut o.metadata,
             Self::Deployment(o) => &mut o.metadata,
             Self::ReplicaSet(o) => &mut o.metadata,
@@ -1011,6 +1022,16 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&ResourceSlice)` for a `resource.k8s.io/v1` `ResourceSlice`.
+    #[inline]
+    #[must_use]
+    pub fn as_resource_slice(&self) -> Option<&ResourceSlice> {
+        match self {
+            Self::ResourceSlice(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&Ingress)` for a `networking.k8s.io/v1` `Ingress`.
     #[inline]
     #[must_use]
@@ -1061,6 +1082,7 @@ impl AdmissionObject {
                 | Self::Node(_)
                 | Self::PriorityClass(_)
                 | Self::CertificateSigningRequest(_)
+                | Self::ResourceSlice(_)
                 | Self::SelfSubjectReview(_)
                 | Self::TokenReview(_)
                 | Self::SelfSubjectAccessReview(_)
@@ -1175,6 +1197,12 @@ impl From<CertificateSigningRequest> for AdmissionObject {
 impl From<PodCertificateRequest> for AdmissionObject {
     fn from(v: PodCertificateRequest) -> Self {
         Self::pod_certificate_request(v)
+    }
+}
+
+impl From<ResourceSlice> for AdmissionObject {
+    fn from(v: ResourceSlice) -> Self {
+        Self::resource_slice(v)
     }
 }
 

@@ -186,7 +186,9 @@ pub fn admit(
         ("", "serviceaccounts") => admit_service_account(attrs, obj, state, caller_node),
         ("coordination.k8s.io", "leases") => admit_lease(attrs, obj, caller_node),
         ("storage.k8s.io", "csinodes") => admit_csi_node(attrs, obj, caller_node),
-        ("resource.k8s.io", "resourceslices") => admit_resource_slice(attrs, obj),
+        ("resource.k8s.io", "resourceslices") => {
+            admit_resource_slice(attrs, obj, old_obj, caller_node)
+        }
         ("certificates.k8s.io", "certificatesigningrequests") => admit_csr(attrs, obj, caller_node),
         _ => Ok(()),
     }
@@ -1151,20 +1153,62 @@ fn admit_csi_node(
 fn admit_resource_slice(
     attrs: &AdmissionAttributes,
     obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
+    caller_node: &str,
 ) -> Result<(), AdmissionError> {
-    if matches!(
-        attrs.operation,
-        AdmissionOperation::Create | AdmissionOperation::Delete
-    ) {
-        let name = attrs.effective_name(obj);
-        return Err(AdmissionError::forbidden(
+    let name = attrs.effective_name(obj);
+    let forbidden = |msg: &str| {
+        AdmissionError::forbidden(
             PLUGIN_NAME,
             GroupResource::new("resource.k8s.io", "resourceslices"),
             name,
-            "unexpected object type for ResourceSlice",
-        ));
+            msg,
+        )
+    };
+    match attrs.operation {
+        AdmissionOperation::Create => {
+            let Some(slice) = obj.as_resource_slice() else {
+                return Err(forbidden("unexpected object type for ResourceSlice"));
+            };
+            if slice.spec.node_name.as_deref() != Some(caller_node) {
+                return Err(forbidden(&format!(
+                    "node \"{caller_node}\" can only create ResourceSlices with spec.nodeName set to itself"
+                )));
+            }
+            Ok(())
+        }
+        AdmissionOperation::Update => {
+            let (Some(new_slice), Some(old_slice)) = (
+                obj.as_resource_slice(),
+                old_obj.and_then(AdmissionObject::as_resource_slice),
+            ) else {
+                return Err(forbidden("unexpected object type for ResourceSlice"));
+            };
+            if old_slice.spec.node_name.as_deref() != Some(caller_node)
+                || new_slice.spec.node_name.as_deref() != Some(caller_node)
+            {
+                return Err(forbidden(&format!(
+                    "node \"{caller_node}\" can only update ResourceSlices with spec.nodeName set to itself"
+                )));
+            }
+            Ok(())
+        }
+        AdmissionOperation::Delete => {
+            let Some(slice) = old_obj
+                .and_then(AdmissionObject::as_resource_slice)
+                .or_else(|| obj.as_resource_slice())
+            else {
+                return Err(forbidden("unexpected object type for ResourceSlice"));
+            };
+            if slice.spec.node_name.as_deref() != Some(caller_node) {
+                return Err(forbidden(&format!(
+                    "node \"{caller_node}\" can only delete ResourceSlices with spec.nodeName set to itself"
+                )));
+            }
+            Ok(())
+        }
+        AdmissionOperation::Connect => Ok(()),
     }
-    Ok(())
 }
 
 /// Upstream `admitCSR`: a node may only create a

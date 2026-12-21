@@ -1144,7 +1144,14 @@ pub fn node_rules() -> Vec<Rule> {
             .groups(["node.k8s.io"])
             .resources(["runtimeclasses"]),
         Rule::new([
-            "get", "list", "watch", "create", "update", "patch", "delete",
+            "get",
+            "list",
+            "watch",
+            "create",
+            "update",
+            "patch",
+            "delete",
+            "deletecollection",
         ])
         .groups(["resource.k8s.io"])
         .resources(["resourceslices"]),
@@ -2638,16 +2645,20 @@ mod tests {
             ),
             NO
         );
-        // ResourceSlices are allowed by node_rules().
-        assert_eq!(
-            ask(
-                "system:node:node-a",
-                "create",
-                "",
-                ResourceAttrs::new("resource.k8s.io", "resourceslices")
-            ),
-            Decision::Allow
-        );
+        // ResourceSlices are allowed by node_rules() (including deletecollection
+        // for kubelet's delayed DRA plugin ResourceSlice wipe).
+        for verb in ["create", "delete", "deletecollection"] {
+            assert_eq!(
+                ask(
+                    "system:node:node-a",
+                    verb,
+                    "",
+                    ResourceAttrs::new("resource.k8s.io", "resourceslices")
+                ),
+                Decision::Allow,
+                "verb {verb} on resourceslices"
+            );
+        }
         // Deleting the pod removes the claim edges cleanly.
         graph.delete_pod("ns", "gpu-pod");
         assert_eq!(
