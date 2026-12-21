@@ -240,34 +240,7 @@ pub const DEFAULT_PRIVATE_ROOT: &str = "/var/lib/rustkube/kubelet";
 /// Default [`CriRuntimeConfig::staging_root`].
 pub const DEFAULT_STAGING_ROOT: &str = "/run/rustkube/cri-staging";
 
-/// Upstream default masked paths for `procMount: Default`
-/// (`pkg/securitycontext` `defaultMaskedPaths`, Kubernetes v1.37, kept in
-/// sync with moby); [`default_masked_paths`] adds the node's per-CPU
-/// `thermal_throttle` directories like upstream.
-pub const DEFAULT_MASKED_PATHS: [&str; 12] = [
-    "/proc/asound",
-    "/proc/acpi",
-    "/proc/interrupts",
-    "/proc/kcore",
-    "/proc/keys",
-    "/proc/latency_stats",
-    "/proc/timer_list",
-    "/proc/timer_stats",
-    "/proc/sched_debug",
-    "/proc/scsi",
-    "/sys/firmware",
-    "/sys/devices/virtual/powercap",
-];
-
-/// Upstream default read-only paths for `procMount: Default`
-/// (`pkg/securitycontext` `defaultReadonlyPaths`, Kubernetes v1.37).
-pub const DEFAULT_READONLY_PATHS: [&str; 5] = [
-    "/proc/bus",
-    "/proc/fs",
-    "/proc/irq",
-    "/proc/sys",
-    "/proc/sysrq-trigger",
-];
+pub use crate::linux_consts::{CAPABILITY_NAMES, DEFAULT_MASKED_PATHS, DEFAULT_READONLY_PATHS};
 
 /// Largest CPU number considered for `thermal_throttle` masking.
 const MAX_CPUS: u32 = 8192;
@@ -277,51 +250,6 @@ pub const EXEC_OUTPUT_LIMIT: usize = 10 * 1024;
 
 /// Default kubelet pod log root.
 pub const DEFAULT_LOG_ROOT: &str = "/var/log/pods";
-
-/// Linux capability names by bit number (`CAP_CHOWN` = 0 … `CAP_CHECKPOINT_RESTORE` = 40).
-pub const CAPABILITY_NAMES: [&str; 41] = [
-    "CAP_CHOWN",
-    "CAP_DAC_OVERRIDE",
-    "CAP_DAC_READ_SEARCH",
-    "CAP_FOWNER",
-    "CAP_FSETID",
-    "CAP_KILL",
-    "CAP_SETGID",
-    "CAP_SETUID",
-    "CAP_SETPCAP",
-    "CAP_LINUX_IMMUTABLE",
-    "CAP_NET_BIND_SERVICE",
-    "CAP_NET_BROADCAST",
-    "CAP_NET_ADMIN",
-    "CAP_NET_RAW",
-    "CAP_IPC_LOCK",
-    "CAP_IPC_OWNER",
-    "CAP_SYS_MODULE",
-    "CAP_SYS_RAWIO",
-    "CAP_SYS_CHROOT",
-    "CAP_SYS_PTRACE",
-    "CAP_SYS_PACCT",
-    "CAP_SYS_ADMIN",
-    "CAP_SYS_BOOT",
-    "CAP_SYS_NICE",
-    "CAP_SYS_RESOURCE",
-    "CAP_SYS_TIME",
-    "CAP_SYS_TTY_CONFIG",
-    "CAP_MKNOD",
-    "CAP_LEASE",
-    "CAP_AUDIT_WRITE",
-    "CAP_AUDIT_CONTROL",
-    "CAP_SETFCAP",
-    "CAP_MAC_OVERRIDE",
-    "CAP_MAC_ADMIN",
-    "CAP_SYSLOG",
-    "CAP_WAKE_ALARM",
-    "CAP_BLOCK_SUSPEND",
-    "CAP_AUDIT_READ",
-    "CAP_PERFMON",
-    "CAP_BPF",
-    "CAP_CHECKPOINT_RESTORE",
-];
 
 /// `LinuxPodSandboxConfig.cgroup_parent` sent to a runtime whose CRI
 /// `RuntimeConfig` reports the **systemd** cgroup driver when
@@ -380,6 +308,8 @@ pub struct CriRuntimeConfig {
     /// Kubelet-owned directory (created `0700`) where every other volume's
     /// pinned inode is staged for the runtime.
     pub staging_root: PathBuf,
+    /// Opt-in gate permitting Windows `HostProcess` pods/containers (default `false`).
+    pub allow_windows_host_process: bool,
 }
 
 impl Default for CriRuntimeConfig {
@@ -390,6 +320,7 @@ impl Default for CriRuntimeConfig {
             timeouts: CriTimeouts::default(),
             private_root: PathBuf::from(DEFAULT_PRIVATE_ROOT),
             staging_root: PathBuf::from(DEFAULT_STAGING_ROOT),
+            allow_windows_host_process: false,
         }
     }
 }
@@ -1518,6 +1449,7 @@ impl CriPodRuntime {
                 encode_port_mappings(&cfg.port_mappings),
             );
         }
+        crate::windows::insert_windows_sandbox_annotations(&mut annotations, cfg.windows.as_ref());
         PodSandboxConfig {
             metadata: Some(PodSandboxMetadata {
                 name: cfg.name.clone(),
@@ -1543,17 +1475,19 @@ impl CriPodRuntime {
             port_mappings: cfg.port_mappings.iter().map(cri_port_mapping).collect(),
             labels,
             annotations,
-            linux: Some(LinuxPodSandboxConfig {
+            linux: (!self.client.endpoint().is_windows_pipe()).then(|| LinuxPodSandboxConfig {
                 cgroup_parent: self.cgroup_parent().to_owned(),
                 security_context: Some(LinuxSandboxSecurityContext {
                     namespace_options: Some(pod_namespace_options(cfg)),
-                    // Upstream `HasPrivilegedContainer`: containerd refuses a
-                    // privileged container in an unprivileged sandbox.
                     privileged: cfg.privileged,
                 }),
-                // Kubelet-admitted pod sysctls (a later duplicate wins).
                 sysctls: cfg.sysctls.iter().cloned().collect(),
             }),
+            windows: self
+                .client
+                .endpoint()
+                .is_windows_pipe()
+                .then(|| crate::windows::build_windows_sandbox_config(cfg)),
         }
     }
 
@@ -1584,6 +1518,7 @@ impl CriPodRuntime {
             port_mappings: ann(ANNOTATION_PORT_MAPPINGS)
                 .and_then(decode_port_mappings)
                 .unwrap_or_default(),
+            windows: crate::windows::decode_windows_sandbox_annotations(&sb.annotations),
         }
     }
 
@@ -2173,6 +2108,9 @@ impl CriPodRuntime {
         requested: Option<PodNamespaceModes>,
         sandbox_cfg: &SandboxConfig,
     ) -> Result<NamespaceOption> {
+        if self.client.endpoint().is_windows_pipe() {
+            return crate::windows::verify_windows_namespace_modes(requested, sandbox_cfg);
+        }
         let Some(requested) = requested else {
             return Err(kerr(
                 ErrorKind::Runtime,
@@ -2318,13 +2256,18 @@ impl CriPodRuntime {
             stdin: cfg.stdin,
             stdin_once: cfg.stdin_once,
             tty: cfg.tty,
-            linux: Some(LinuxContainerConfig {
+            linux: (!self.client.endpoint().is_windows_pipe()).then(|| LinuxContainerConfig {
                 resources: Some(LinuxContainerResources {
                     oom_score_adj: i64::from(cfg.oom_score_adj.unwrap_or(0)),
                     ..linux_resources(&cfg.resources)
                 }),
                 security_context: Some(security_context(&cfg.security, ctr_ns)),
             }),
+            windows: self
+                .client
+                .endpoint()
+                .is_windows_pipe()
+                .then(|| crate::windows::build_windows_container_config(cfg)),
             ..crate::proto::ContainerConfig::default()
         };
         Ok(CreateContainerRequest {
@@ -2335,7 +2278,11 @@ impl CriPodRuntime {
     }
 
     async fn create_sandbox_impl(&self, cfg: &SandboxConfig) -> Result<()> {
-        // Fail closed before the runtime is contacted.
+        crate::windows::validate_sandbox_for_endpoint(
+            self.client.endpoint().is_windows_pipe(),
+            cfg,
+            self.cfg.allow_windows_host_process,
+        )?;
         self.check_handler(&cfg.runtime_handler)?;
         Self::check_user_namespace(cfg)?;
         // A mapping needs a handler that affirmatively supports it.
@@ -2480,17 +2427,20 @@ impl CriPodRuntime {
             return Ok(None);
         };
         let mut info = self.sandbox_info(pod_uid.to_owned(), &sb);
-        // Astra R2 P1-2: the namespace modes the runtime actually reports.
-        let status = self.client.pod_sandbox_status(&sb.id).await?;
-        let modes = status
-            .status
-            .as_ref()
-            .map(reported_namespace_modes)
-            .unwrap_or_default();
-        info.host_pid = modes.host_pid;
-        info.host_ipc = modes.host_ipc;
-        info.share_pid = modes.share_pid;
-        info.host_network = modes.host_network;
+        if self.client.endpoint().is_windows_pipe() {
+            crate::windows::apply_windows_sandbox_modes(&sb, &mut info);
+        } else {
+            let status = self.client.pod_sandbox_status(&sb.id).await?;
+            let modes = status
+                .status
+                .as_ref()
+                .map(reported_namespace_modes)
+                .unwrap_or_default();
+            info.host_pid = modes.host_pid;
+            info.host_ipc = modes.host_ipc;
+            info.share_pid = modes.share_pid;
+            info.host_network = modes.host_network;
+        }
         info.user_namespace = Box::pin(self.sandbox_user_namespace(&sb)).await?;
         info.user_ns = info
             .user_namespace
@@ -2548,6 +2498,13 @@ impl CriPodRuntime {
             ));
         };
         let sandbox_cfg = self.sandbox_config_of(&sb);
+        crate::windows::validate_container_for_endpoint(
+            self.client.endpoint().is_windows_pipe(),
+            cfg,
+            sandbox_cfg.host_network,
+            sandbox_cfg.windows.as_ref().is_some_and(|w| w.host_process),
+            self.cfg.allow_windows_host_process,
+        )?;
         Box::pin(self.check_container_user_namespace(cfg, &sb, &sandbox_cfg)).await?;
         let namespaces =
             Box::pin(self.verified_namespace_options(&sb, cfg.pod_namespaces, &sandbox_cfg))
@@ -2571,7 +2528,7 @@ impl CriPodRuntime {
                 sandbox_cfg.user_namespace.is_some() || sandbox_cfg.user_namespace_required;
             let (mounts, pins) = self.handed_mounts(cfg, &visibility, user_namespaced)?;
             let req = self.container_request(cfg, &sb, &image_id, mounts, namespaces)?;
-            let cri = self.client.create_container(req).await?;
+            let cri = Box::pin(self.client.create_container(req)).await?;
             Ok::<_, rk_kubelet::Error>((cri, pins))
         };
         match Box::pin(created).await {
@@ -2744,16 +2701,21 @@ impl CriPodRuntime {
 impl PodRuntime for CriPodRuntime {
     /// F-286: the CRI runtime receives every profile
     /// (`LinuxContainerSecurityContext.apparmor`) and enforces it.
-    fn supports_apparmor_profile(&self, _profile: &AppArmorProfile) -> bool {
-        true
+    fn supports_apparmor_profile(&self, profile: &AppArmorProfile) -> bool {
+        !self.client.endpoint().is_windows_pipe()
+            || matches!(
+                profile,
+                AppArmorProfile::Unset | AppArmorProfile::Unconfined
+            )
     }
 
-    fn supports_seccomp_profile(&self, _profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
-        true
+    fn supports_seccomp_profile(&self, profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
+        !self.client.endpoint().is_windows_pipe()
+            || matches!(profile, rk_kubelet::runtime::SeccompProfile::Unconfined)
     }
 
     fn supports_resource_update(&self) -> bool {
-        true
+        !self.client.endpoint().is_windows_pipe()
     }
 
     fn update_container_resources(
@@ -2763,7 +2725,14 @@ impl PodRuntime for CriPodRuntime {
     ) -> impl core::future::Future<Output = Result<()>> + Send {
         let id = id.to_owned();
         let linux = linux_resources(limits);
+        let is_win = self.client.endpoint().is_windows_pipe();
         Box::pin(async move {
+            if is_win {
+                return Err(kerr(
+                    ErrorKind::Unsupported,
+                    "in-place container resource resize is not supported on Windows CRI endpoints",
+                ));
+            }
             let cri_id = self
                 .cri_id(&id)
                 .await?
@@ -2781,11 +2750,11 @@ impl PodRuntime for CriPodRuntime {
     }
 
     fn supports_pid_target(&self) -> bool {
-        true
+        !self.client.endpoint().is_windows_pipe()
     }
 
     async fn device_mappings_support(&self) -> Option<bool> {
-        Some(true)
+        Some(!self.client.endpoint().is_windows_pipe())
     }
 
     async fn supplemental_groups_policy_support(&self) -> Option<bool> {
@@ -2805,6 +2774,11 @@ impl PodRuntime for CriPodRuntime {
     }
 
     fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        crate::windows::validate_sandbox_for_endpoint(
+            self.client.endpoint().is_windows_pipe(),
+            cfg,
+            self.cfg.allow_windows_host_process,
+        )?;
         self.check_handler(&cfg.runtime_handler)?;
         if let Some(m) = &cfg.user_namespace {
             if !m.is_valid() {

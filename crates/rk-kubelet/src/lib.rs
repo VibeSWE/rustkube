@@ -73,6 +73,7 @@ pub mod devices;
 pub mod devices;
 pub mod dns;
 pub mod downward;
+pub mod windows_sec;
 #[cfg(target_os = "linux")]
 pub mod dra;
 #[cfg(not(target_os = "linux"))]

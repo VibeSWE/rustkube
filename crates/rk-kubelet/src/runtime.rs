@@ -44,6 +44,9 @@ pub enum SandboxNetworkMode {
     Unknown,
 }
 
+/// Effective Windows security options (`windowsOptions`).
+pub use crate::windows_sec::WindowsSecurityOptions;
+
 /// Sandbox creation request.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SandboxConfig {
@@ -104,6 +107,8 @@ pub struct SandboxConfig {
     /// `hostNetwork` pods). The node-owned runtime installs them through
     /// CNI ([`NetworkAttachment::port_mappings`]).
     pub port_mappings: Vec<HostPortMapping>,
+    /// Effective Windows sandbox security options (`None` for Linux pods).
+    pub windows: Option<WindowsSecurityOptions>,
 }
 
 /// One pod's user-namespace ID mapping: container IDs `0..length` map to
@@ -1718,6 +1723,8 @@ pub struct SecurityConfig {
     pub seccomp_profile: SeccompProfile,
     /// Effective `AppArmor` profile (F-286).
     pub apparmor_profile: AppArmorProfile,
+    /// Effective Windows container security options (`None` for Linux containers).
+    pub windows: Option<WindowsSecurityOptions>,
 }
 
 /// cgroup limits.

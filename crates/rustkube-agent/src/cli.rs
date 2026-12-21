@@ -21,6 +21,8 @@ pub(crate) enum RuntimeMode {
         endpoint: String,
         /// Optional private staging root for projected/emptyDir mounts.
         staging_root: Option<PathBuf>,
+        /// Opt-in flag allowing Windows `HostProcess` workloads (default OFF).
+        allow_windows_host_process: bool,
     },
     /// Explicit opt-in deterministic fake runtime for bring-up / testing.
     Fake,
@@ -84,6 +86,7 @@ AUTH (with --server):
 RUNTIME (required, mutually exclusive):
   --cri-endpoint <PATH>      Connect to a CRI v1 runtime (requires `--features cri`)
   --cri-staging-root <PATH>  Private mount staging root (only valid with --cri-endpoint)
+  --allow-windows-host-process  Allow Windows HostProcess pods (default OFF; requires --cri-endpoint)
   --fake-runtime             Run with in-memory fake runtime (explicit opt-in for bring-up)
 
 OPTIONS:
@@ -111,6 +114,7 @@ struct RawArgs {
     taints: Vec<(String, String, String)>,
     cri_endpoint: Option<String>,
     cri_staging_root: Option<PathBuf>,
+    allow_windows_host_process: bool,
     fake_runtime: bool,
     oneshot_register: bool,
 }
@@ -141,13 +145,21 @@ where
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--node-name" => raw.node_name = Some(next_val(&mut it, "--node-name")?),
-            "--kubeconfig" => raw.kubeconfig = Some(PathBuf::from(next_val(&mut it, "--kubeconfig")?)),
+            "--kubeconfig" => {
+                raw.kubeconfig = Some(PathBuf::from(next_val(&mut it, "--kubeconfig")?));
+            }
             "--server" => raw.server = Some(next_val(&mut it, "--server")?),
             "--ca-cert" => raw.ca_cert = Some(PathBuf::from(next_val(&mut it, "--ca-cert")?)),
             "--token" => raw.token = Some(next_val(&mut it, "--token")?),
-            "--token-file" => raw.token_file = Some(PathBuf::from(next_val(&mut it, "--token-file")?)),
-            "--client-cert" => raw.client_cert = Some(PathBuf::from(next_val(&mut it, "--client-cert")?)),
-            "--client-key" => raw.client_key = Some(PathBuf::from(next_val(&mut it, "--client-key")?)),
+            "--token-file" => {
+                raw.token_file = Some(PathBuf::from(next_val(&mut it, "--token-file")?));
+            }
+            "--client-cert" => {
+                raw.client_cert = Some(PathBuf::from(next_val(&mut it, "--client-cert")?));
+            }
+            "--client-key" => {
+                raw.client_key = Some(PathBuf::from(next_val(&mut it, "--client-key")?));
+            }
             "--node-ip" => raw.node_ips.push(next_val(&mut it, "--node-ip")?),
             "--data-dir" => raw.data_dir = Some(PathBuf::from(next_val(&mut it, "--data-dir")?)),
             "--label" => {
@@ -171,6 +183,7 @@ where
                 raw.cri_staging_root =
                     Some(PathBuf::from(next_val(&mut it, "--cri-staging-root")?));
             }
+            "--allow-windows-host-process" => raw.allow_windows_host_process = true,
             "--fake-runtime" => raw.fake_runtime = true,
             "--oneshot-register" => raw.oneshot_register = true,
             other => return Err(format!("unknown argument {other:?} (try --help)")),
@@ -247,6 +260,9 @@ fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, S
     if raw.cri_staging_root.is_some() && raw.cri_endpoint.is_none() {
         return Err("--cri-staging-root requires --cri-endpoint".to_owned());
     }
+    if raw.allow_windows_host_process && raw.cri_endpoint.is_none() {
+        return Err("--allow-windows-host-process requires --cri-endpoint".to_owned());
+    }
 
     let runtime = match (raw.cri_endpoint, raw.fake_runtime) {
         (Some(_), true) => {
@@ -265,6 +281,7 @@ fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, S
             RuntimeMode::Cri {
                 endpoint,
                 staging_root: raw.cri_staging_root,
+                allow_windows_host_process: raw.allow_windows_host_process,
             }
         }
         (None, true) => RuntimeMode::Fake,
@@ -297,7 +314,14 @@ mod tests {
     #[test]
     fn never_silently_uses_fake_runtime() {
         let err = parse_args_with_cri_feature(
-            ["--node-name", "win-1", "--server", "https://10.0.0.1:6443", "--token", "t"],
+            [
+                "--node-name",
+                "win-1",
+                "--server",
+                "https://10.0.0.1:6443",
+                "--token",
+                "t",
+            ],
             false,
         )
         .unwrap_err();
@@ -342,6 +366,7 @@ mod tests {
             RuntimeMode::Cri {
                 endpoint: "/run/containerd/containerd.sock".to_owned(),
                 staging_root: None,
+                allow_windows_host_process: false,
             }
         );
 
@@ -355,6 +380,7 @@ mod tests {
                 "t",
                 "--cri-endpoint",
                 "npipe:////./pipe/containerd-containerd",
+                "--allow-windows-host-process",
             ],
             true,
         )
@@ -365,7 +391,25 @@ mod tests {
             RuntimeMode::Cri {
                 endpoint: "npipe:////./pipe/containerd-containerd".to_owned(),
                 staging_root: None,
+                allow_windows_host_process: true,
             }
+        );
+
+        assert!(
+            parse_args_with_cri_feature(
+                [
+                    "--node-name",
+                    "win-1",
+                    "--server",
+                    "https://10.0.0.1:6443",
+                    "--token",
+                    "t",
+                    "--fake-runtime",
+                    "--allow-windows-host-process",
+                ],
+                true,
+            )
+            .is_err()
         );
     }
 
@@ -390,17 +434,21 @@ mod tests {
     #[test]
     fn requires_explicit_auth_and_node_name() {
         let err = parse_args_with_cri_feature(
-            ["--node-name", "n1", "--server", "https://10.0.0.1:6443", "--fake-runtime"],
+            [
+                "--node-name",
+                "n1",
+                "--server",
+                "https://10.0.0.1:6443",
+                "--fake-runtime",
+            ],
             false,
         )
         .unwrap_err();
         assert!(err.contains("explicit authentication"), "{err}");
 
-        let err2 = parse_args_with_cri_feature(
-            ["--kubeconfig", "/tmp/kc", "--fake-runtime"],
-            false,
-        )
-        .unwrap_err();
+        let err2 =
+            parse_args_with_cri_feature(["--kubeconfig", "/tmp/kc", "--fake-runtime"], false)
+                .unwrap_err();
         assert!(err2.contains("--node-name"), "{err2}");
     }
 }

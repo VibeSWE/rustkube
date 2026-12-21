@@ -39,9 +39,11 @@ pub mod client;
 pub mod endpoint;
 pub mod error;
 pub mod images;
+mod linux_consts;
 pub mod proto;
 pub mod runtime;
 pub mod visibility;
+pub mod windows;
 
 pub use client::{CriClient, CriTimeouts};
 pub use endpoint::{

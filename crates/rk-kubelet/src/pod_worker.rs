@@ -10909,6 +10909,7 @@ fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxC
         user_ns: None,
         sysctls: crate::sysctl::pod_sysctls(pod),
         port_mappings: crate::allocation::pod_port_mappings(pod),
+        windows: crate::windows_sec::extract_pod_windows_options(pod),
     }
 }
 

@@ -208,6 +208,24 @@ pub struct PortMapping {
     pub host_ip: String,
 }
 
+/// `WindowsSandboxSecurityContext` (`PodSandboxConfig.windows.security_context`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct WindowsSandboxSecurityContext {
+    #[prost(string, tag = "1")]
+    pub run_as_username: String,
+    #[prost(string, tag = "2")]
+    pub credential_spec: String,
+    #[prost(bool, tag = "3")]
+    pub host_process: bool,
+}
+
+/// `WindowsPodSandboxConfig` (`PodSandboxConfig.windows`, tag 9).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct WindowsPodSandboxConfig {
+    #[prost(message, optional, tag = "1")]
+    pub security_context: Option<WindowsSandboxSecurityContext>,
+}
+
 /// `PodSandboxConfig`.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct PodSandboxConfig {
@@ -225,6 +243,8 @@ pub struct PodSandboxConfig {
     pub annotations: BTreeMap<String, String>,
     #[prost(message, optional, tag = "8")]
     pub linux: Option<LinuxPodSandboxConfig>,
+    #[prost(message, optional, tag = "9")]
+    pub windows: Option<WindowsPodSandboxConfig>,
 }
 
 /// `RunPodSandboxRequest`.
@@ -591,6 +611,41 @@ pub struct Device {
     pub permissions: String,
 }
 
+/// `WindowsContainerResources` (`WindowsContainerConfig.resources`, tag 1).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct WindowsContainerResources {
+    #[prost(int64, tag = "1")]
+    pub cpu_shares: i64,
+    #[prost(int64, tag = "2")]
+    pub cpu_count: i64,
+    #[prost(int64, tag = "3")]
+    pub cpu_maximum: i64,
+    #[prost(int64, tag = "4")]
+    pub memory_limit_in_bytes: i64,
+    #[prost(int64, tag = "5")]
+    pub rootfs_size_in_bytes: i64,
+}
+
+/// `WindowsContainerSecurityContext` (`WindowsContainerConfig.security_context`, tag 2).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct WindowsContainerSecurityContext {
+    #[prost(string, tag = "1")]
+    pub run_as_username: String,
+    #[prost(string, tag = "2")]
+    pub credential_spec: String,
+    #[prost(bool, tag = "3")]
+    pub host_process: bool,
+}
+
+/// `WindowsContainerConfig` (`ContainerConfig.windows`, tag 16).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct WindowsContainerConfig {
+    #[prost(message, optional, tag = "1")]
+    pub resources: Option<WindowsContainerResources>,
+    #[prost(message, optional, tag = "2")]
+    pub security_context: Option<WindowsContainerSecurityContext>,
+}
+
 /// `ContainerConfig`.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct ContainerConfig {
@@ -624,6 +679,8 @@ pub struct ContainerConfig {
     pub tty: bool,
     #[prost(message, optional, tag = "15")]
     pub linux: Option<LinuxContainerConfig>,
+    #[prost(message, optional, tag = "16")]
+    pub windows: Option<WindowsContainerConfig>,
 }
 
 /// `CreateContainerRequest`.

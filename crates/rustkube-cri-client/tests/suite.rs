@@ -981,6 +981,7 @@ fn runtime_config(log_root: &Path) -> CriRuntimeConfig {
         timeouts: fast_timeouts(),
         private_root: log_root.to_path_buf(),
         staging_root: log_root.join("cri-staging"),
+        allow_windows_host_process: false,
     }
 }
 
