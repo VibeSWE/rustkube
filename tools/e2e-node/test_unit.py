@@ -219,7 +219,14 @@ class WorkflowTest(unittest.TestCase):
         with open(os.path.join(HERE, "run-rustkube.sh")) as f:
             rk_sh = f.read()
         self.assertIn("/run/systemd/system/kubelet-rustkube.service", rk_sh)
+        self.assertIn("/run/systemd/system/rustkube-agent-rt.service", rk_sh)
+        self.assertIn("systemctl start rustkube-agent-rt", rk_sh)
         self.assertIn("systemctl start kubelet-rustkube", rk_sh)
+        self.assertIn("--disable-agent", rk_sh)
+        self.assertIn("--healthz-port 10248", rk_sh)
+        self.assertIn("--read-only-port 10255", rk_sh)
+        self.assertIn("/var/lib/rustkube-agent/kubelet/pod-resources", rk_sh)
+        self.assertIn("kubernetes.io/kubelet-serving", rk_sh)
 
 
 class PrivacyTest(unittest.TestCase):

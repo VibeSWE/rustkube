@@ -26,6 +26,7 @@ use crate::mirror_pod::{
     delete_mirror_pod, has_mirror_annotation, has_node_controller_owner_ref, mirror_hash,
 };
 use crate::pod_worker::run_worker;
+use crate::runtime::PodRuntime as _;
 use crate::static_pod_yaml::yaml_or_json_to_json_docs;
 use crate::status::{is_terminal_phase, restart_policy};
 
@@ -636,6 +637,45 @@ impl<E: KubeletEnv> Controller<E> {
         format!("{config_hash}-g{seq}")
     }
 
+    fn adopt_existing_static_uid(
+        sandboxes: &[crate::runtime::SandboxInfo],
+        key: &(String, String),
+        config_hash: &str,
+    ) -> Option<String> {
+        let prefix = format!("{config_hash}-g");
+        let chosen = sandboxes
+            .iter()
+            .filter(|s| {
+                s.namespace == key.0
+                    && s.name == key.1
+                    && (s.pod_uid == config_hash || s.pod_uid.starts_with(&prefix))
+            })
+            .max_by_key(|s| (s.ready, s.created_ns))?;
+        if let Some(gen_str) = chosen.pod_uid.strip_prefix(&prefix) {
+            if let Ok(gen_num) = gen_str.parse::<u64>() {
+                STATIC_GEN_SEQ.fetch_max(gen_num.saturating_add(1), Ordering::Relaxed);
+            }
+        }
+        Some(chosen.pod_uid.clone())
+    }
+
+    fn adopt_existing_mirror(
+        &self,
+        key: &(String, String),
+        config_hash: &str,
+    ) -> Option<Arc<PodObj>> {
+        let cached = self.lister.get(&key.0, &key.1)?;
+        let node_uid = self.sh.mirrors.node_uid();
+        if cached.0.metadata.deletion_timestamp.is_some()
+            || mirror_hash(&cached.0) != Some(config_hash)
+            || !has_node_controller_owner_ref(&cached.0, &self.sh.config.node_name, &node_uid)
+            || is_terminal_phase(&cached.0.status.phase)
+        {
+            return None;
+        }
+        Some(cached)
+    }
+
     fn spawn_worker(&self, pod: v1::Pod) {
         let uid = pod.metadata.uid.clone();
         let pod_obj = Arc::new(Typed(pod));
@@ -685,7 +725,11 @@ impl<E: KubeletEnv> Controller<E> {
         }
     }
 
-    async fn apply_desired(&mut self, desired: BTreeMap<(String, String), DesiredStaticPod>) {
+    async fn apply_desired(
+        &mut self,
+        desired: BTreeMap<(String, String), DesiredStaticPod>,
+        startup_sandboxes: Option<&[crate::runtime::SandboxInfo]>,
+    ) {
         // 1. Handle slots whose manifest disappeared or changed.
         let keys: Vec<(String, String)> = self.slots.keys().cloned().collect();
         for key in keys {
@@ -745,7 +789,26 @@ impl<E: KubeletEnv> Controller<E> {
             if self.slots.contains_key(&key) {
                 continue;
             }
-            self.start_generation(key, spec, None).await;
+            if let Some(sandboxes) = startup_sandboxes {
+                let adopted_uid =
+                    Self::adopt_existing_static_uid(sandboxes, &key, &spec.config_hash);
+                let existing_mirror = self.adopt_existing_mirror(&key, &spec.config_hash);
+                let reuse_mirror = existing_mirror.as_ref().map(|cached| {
+                    let mut status = cached.0.status.clone();
+                    status.observed_generation = 0;
+                    (cached.0.metadata.uid.clone(), status)
+                });
+                self.start_generation(
+                    key,
+                    spec,
+                    reuse_mirror,
+                    adopted_uid,
+                    existing_mirror.as_deref(),
+                )
+                .await;
+            } else {
+                self.start_generation(key, spec, None, None, None).await;
+            }
         }
     }
 
@@ -754,18 +817,25 @@ impl<E: KubeletEnv> Controller<E> {
         key: (String, String),
         spec: DesiredStaticPod,
         reuse_mirror: Option<(String, v1::PodStatus)>,
+        adopted_static_uid: Option<String>,
+        observed_mirror: Option<&PodObj>,
     ) {
-        let static_uid = Self::alloc_static_uid(&spec.config_hash);
+        let static_uid =
+            adopted_static_uid.unwrap_or_else(|| Self::alloc_static_uid(&spec.config_hash));
         self.sh.mirrors.register_static_name(&key.0, &key.1);
         self.sh.mirrors.register_static_uid(&static_uid);
 
         let mut worker_pod = spec.pod.clone();
         worker_pod.metadata.uid = static_uid.clone();
         let mirror_uid = if let Some((existing_uid, existing_status)) = reuse_mirror {
-            // Seed the recreated identical static pod with the surviving mirror's
-            // non-terminal status so `first_attempt` advances `restartCount`.
+            // Seed the static pod worker with the surviving mirror's
+            // non-terminal status so kubelet restart preserves probe/container
+            // readiness and recreated identical static pods advance `restartCount`.
             worker_pod.status = existing_status;
             self.sh.mirrors.bind(&static_uid, &existing_uid);
+            if let Some(mirror_pod) = observed_mirror {
+                self.sh.status.observe_api(&mirror_pod.0);
+            }
             Some(existing_uid)
         } else {
             None
@@ -785,7 +855,9 @@ impl<E: KubeletEnv> Controller<E> {
         self.spawn_worker(worker_pod);
 
         if mirror_uid.is_some() {
-            self.sh.status.rebind_static_mirror(&static_uid);
+            if observed_mirror.is_none() {
+                self.sh.status.rebind_static_mirror(&static_uid);
+            }
         } else {
             self.ensure_mirror_for_key(&key).await;
         }
@@ -830,12 +902,12 @@ impl<E: KubeletEnv> Controller<E> {
                         &next,
                     );
                     if let Some((m_uid, m_status)) = reusable {
-                        self.start_generation(key, next, Some((m_uid, m_status)))
+                        self.start_generation(key, next, Some((m_uid, m_status)), None, None)
                             .await;
                     } else {
                         self.delete_or_queue_mirror(&key, old_mirror_uid.as_deref())
                             .await;
-                        self.start_generation(key, next, None).await;
+                        self.start_generation(key, next, None, None, None).await;
                     }
                 }
             },
@@ -1203,6 +1275,7 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
     manifest_path: PathBuf,
     lister: Lister<PodObj>,
     mut mirror_rx: mpsc::Receiver<MirrorInformerEvent>,
+    initial_ready: tokio::sync::oneshot::Sender<()>,
 ) {
     let mut stop = sh.shutdown.clone();
     let (worker_done_tx, mut worker_done_rx) = mpsc::channel(256);
@@ -1235,8 +1308,18 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
     let (desired, mut fast_retry) = ctrl
         .scan_blocking(std::mem::take(&mut deleted_names), inotify_active)
         .await;
+    let startup_sandboxes = ctrl
+        .sh
+        .deps
+        .runtime
+        .list_sandboxes()
+        .await
+        .unwrap_or_default();
     ctrl.initial_scan_done = true;
-    ctrl.apply_desired(desired).await;
+    ctrl.apply_desired(desired, Some(&startup_sandboxes)).await;
+    // Signal after static UIDs are registered so startup orphan sweeps never
+    // reap surviving static pod sandboxes across a kubelet restart.
+    let _signaled = initial_ready.send(());
     if !ctrl.reconcile_mirrors().await {
         fast_retry = true;
     }
@@ -1280,7 +1363,7 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
                 let (desired, transient) = ctrl
                     .scan_blocking(std::mem::take(&mut deleted_names), active)
                     .await;
-                ctrl.apply_desired(desired).await;
+                ctrl.apply_desired(desired, None).await;
                 let mirrors_ok = ctrl.reconcile_mirrors().await;
                 fast_retry = transient || !mirrors_ok;
             }

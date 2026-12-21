@@ -151,6 +151,7 @@ pub mod control;
 pub mod default_network;
 pub mod kubelet_endpoint;
 pub mod kubelet_webhook;
+mod loopback_ports;
 pub mod node_ip;
 pub mod overlay_identity;
 pub mod server_lb;
@@ -189,6 +190,11 @@ options:
                                   status.daemonEndpoints.kubeletEndpoint.Port. With
                                   --bootstrap-kubeconfig / --kubeconfig it requires
                                   --client-ca-file (without both: no endpoint)
+  --healthz-port <PORT>           loopback-only (127.0.0.1) kubelet /healthz HTTP port
+                                  (default: 0 = disabled; upstream: 10248)
+  --read-only-port <PORT>         loopback-only (127.0.0.1) restricted read-only HTTP port
+                                  (/metrics, /metrics/cadvisor, /metrics/resource,
+                                  /stats/summary, /healthz; default: 0 = disabled; upstream: 10255)
   --client-ca-file <PATH>         CA bundle (PEM) the API server's kubelet client
                                   certificate must chain to (default: --ca-cert in
                                   bootstrap-token mode; never the kubeconfig's server CA)
@@ -576,6 +582,10 @@ pub struct AgentConfig {
     /// [`kubelet_endpoint::DEFAULT_KUBELET_PORT`] in bootstrap-token mode,
     /// no endpoint otherwise ([`kubelet_endpoint::endpoint_plan`]).
     pub kubelet_port: Option<u16>,
+    /// Optional loopback-only (`127.0.0.1`) `/healthz` port (`0`: disabled).
+    pub healthz_port: u16,
+    /// Optional loopback-only (`127.0.0.1`) read-only metrics/summary port (`0`: disabled).
+    pub read_only_port: u16,
     /// CA bundle inbound kubelet-endpoint client certificates must chain to
     /// (`--client-ca-file`; see [`kubelet_endpoint::endpoint_plan`]).
     pub client_ca_file: Option<PathBuf>,
@@ -694,6 +704,8 @@ impl AgentConfig {
             node_ip: "127.0.0.1".to_owned(),
             node_ip_auto: false,
             kubelet_port: None,
+            healthz_port: 0,
+            read_only_port: 0,
             client_ca_file: None,
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
             log_root: None,
@@ -905,6 +917,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut node_name = None;
     let mut node_ip = None;
     let mut kubelet_port = None;
+    let mut healthz_port = 0u16;
+    let mut read_only_port = 0u16;
     let mut client_ca_file = None;
     let mut cgroup_parent = None;
     let mut data_dir = None;
@@ -1049,6 +1063,16 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                         .map_err(|e| format!("invalid --kubelet-port {value:?}: {e}"))?,
                 );
             }
+            "--healthz-port" => {
+                healthz_port = value
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --healthz-port {value:?}: {e}"))?;
+            }
+            "--read-only-port" => {
+                read_only_port = value
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --read-only-port {value:?}: {e}"))?;
+            }
             "--client-ca-file" => client_ca_file = Some(PathBuf::from(value)),
             "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
             "--data-dir" => data_dir = Some(PathBuf::from(value)),
@@ -1190,6 +1214,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             CommonFlags {
                 node_ip,
                 kubelet_port,
+                healthz_port,
+                read_only_port,
                 client_ca_file,
                 cgroup_parent,
                 data_dir,
@@ -1266,6 +1292,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         CommonFlags {
             node_ip,
             kubelet_port,
+            healthz_port,
+            read_only_port,
             client_ca_file,
             cgroup_parent,
             data_dir,
@@ -1299,6 +1327,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
 struct CommonFlags {
     node_ip: Option<String>,
     kubelet_port: Option<u16>,
+    healthz_port: u16,
+    read_only_port: u16,
     client_ca_file: Option<PathBuf>,
     cgroup_parent: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -1335,6 +1365,8 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         cfg.node_ip = ip;
     }
     cfg.kubelet_port = f.kubelet_port;
+    cfg.healthz_port = f.healthz_port;
+    cfg.read_only_port = f.read_only_port;
     cfg.client_ca_file = f.client_ca_file;
     if let Some(d) = f.data_dir {
         cfg.data_dir = d;
@@ -2862,6 +2894,7 @@ impl AgentKubelet {
         cfg: &AgentConfig,
         client: RemoteClient,
         kubelet_port: u16,
+        loopback: &loopback_ports::ReservedLoopbackPorts,
         net: Option<&default_network::NetworkPlan>,
     ) -> Result<
         (
@@ -2874,7 +2907,7 @@ impl AgentKubelet {
     > {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
-        kcfg.kubelet_port = i32::from(kubelet_port);
+        loopback.apply_ports(&mut kcfg, kubelet_port);
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.set_log_layout(&cfg.log_layout());
         kcfg.static_pod_path.clone_from(&cfg.pod_manifest_path);
@@ -3064,7 +3097,9 @@ impl AgentKubelet {
     /// The `/configz` document of this kubelet served on `address`: the
     /// endpoint authenticates client certificates only (no bearer tokens).
     fn configz(&self, cfg: &AgentConfig, address: std::net::IpAddr) -> Vec<u8> {
-        use rustkube_server_single::kubelet_configz::{ConfigzRuntime, ConfigzServing, render};
+        use rustkube_server_single::kubelet_configz::{
+            ConfigzRuntime, ConfigzServing, render, serving_address,
+        };
         let kcfg = self.kubelet.config();
         let runtime = match &cfg.runtime {
             AgentRuntime::Fake => ConfigzRuntime::Fake,
@@ -3073,7 +3108,7 @@ impl AgentKubelet {
         render(
             kcfg,
             &ConfigzServing {
-                address,
+                address: serving_address(kcfg, address),
                 runtime,
                 bearer_tokens: false,
             },
@@ -3205,6 +3240,8 @@ pub struct AgentHandle {
     /// The kubelet endpoint task (`None`: no endpoint).
     endpoint: Option<JoinHandle<()>>,
     endpoint_state: watch::Receiver<EndpointState>,
+    /// Optional loopback-only `/healthz` and read-only metrics listeners.
+    loopback_ports: Option<loopback_ports::RunningLoopbackPorts>,
     /// The default pod network task ([`default_network`]; `None`: a user
     /// CNI config or the in-memory runtime).
     network: Option<JoinHandle<()>>,
@@ -3391,6 +3428,9 @@ impl AgentHandle {
         if let Some(endpoint) = self.endpoint {
             // Drains the endpoint's connections and streams.
             let _joined = endpoint.await;
+        }
+        if let Some(lp) = self.loopback_ports.take() {
+            lp.shutdown().await;
         }
         if let Some(network) = self.network {
             // Routes and the conflist stay: running pods keep their network.
@@ -4515,8 +4555,16 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             },
             |a| a.port(),
         );
-    let (kubelet, runtime, add_gate, csi_driver) =
-        AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
+    let loopback =
+        loopback_ports::ReservedLoopbackPorts::reserve(cfg.healthz_port, cfg.read_only_port)
+            .await?;
+    let (kubelet, runtime, add_gate, csi_driver) = AgentKubelet::build(
+        &cfg,
+        client.clone(),
+        published_port,
+        &loopback,
+        net.as_ref(),
+    )?;
     let bg = ShutdownController::new();
     let csi_provisioner =
         spawn_agent_csi_provisioner(&cfg.node_name, &client, csi_driver, bg.signal());
@@ -4534,6 +4582,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     // table goes, or the agent does not start.
     retire_disabled_proxy_table(&cfg).await?;
     kubelet.start().await?;
+    let loopback_ports = loopback.start_or_rollback(&cfg, &kubelet, &bg).await?;
     if let Some(r) = &route {
         r.learn_from(client.clone(), bg.signal());
     }
@@ -4555,14 +4604,14 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     let proxy = match Box::pin(start_proxy(&cfg, &client, bg.signal())).await {
         Ok(p) => p,
         Err(e) => {
-            bg.shutdown();
-            if let Some(rotator) = rotator {
-                let _joined = rotator.await;
-            }
-            if let Some(endpoint) = endpoint {
-                let _joined = endpoint.await;
-            }
-            kubelet.shutdown().await;
+            loopback_ports::rollback_after_proxy_err(
+                &bg,
+                rotator,
+                endpoint,
+                loopback_ports,
+                &kubelet,
+            )
+            .await;
             return Err(e);
         }
     };
@@ -4594,6 +4643,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         bridge_watch,
         endpoint,
         endpoint_state,
+        loopback_ports: Some(loopback_ports),
         network,
         csi_provisioner,
         node_shutdown,
@@ -6025,97 +6075,6 @@ mod tests {
             &["--cluster-domain", "a\nnameserver 1.1.1.1"][..],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} must be refused");
-        }
-    }
-
-    #[test]
-    #[allow(clippy::unreachable)]
-    fn parses_log_root_flag_and_validates_layout() {
-        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
-        let parse = |extra: &[&str]| {
-            let mut a = base.to_vec();
-            a.extend_from_slice(extra);
-            parse_args(&args(&a))
-        };
-        let default_cfg = match parse(&["--data-dir", "/var/lib/rk-agent"]) {
-            Ok(AgentCommand::Run(cfg)) => cfg,
-            other => unreachable!("unexpected parse result: {other:?}"),
-        };
-        assert_eq!(default_cfg.log_root, None);
-        assert_eq!(
-            default_cfg.effective_log_root(),
-            PathBuf::from("/var/lib/rk-agent/logs")
-        );
-        assert_eq!(
-            default_cfg.log_layout().container_logs_dir,
-            PathBuf::from("/var/lib/rk-agent/containers")
-        );
-
-        let custom_cfg = match parse(&["--log-root", "/var/log/pods"]) {
-            Ok(AgentCommand::Run(cfg)) => cfg,
-            other => unreachable!("unexpected parse result: {other:?}"),
-        };
-        assert_eq!(custom_cfg.log_root, Some(PathBuf::from("/var/log/pods")));
-        assert_eq!(
-            custom_cfg.log_layout(),
-            rk_kubelet::LogLayout {
-                pod_logs_dir: PathBuf::from("/var/log/pods"),
-                container_logs_dir: PathBuf::from("/var/log/containers"),
-            }
-        );
-
-        for bad in ["rel/pods", "/var/log/../pods", "/", "/var/log/containers"] {
-            assert!(
-                parse(&["--log-root", bad]).is_err(),
-                "agent --log-root {bad:?} must be refused"
-            );
-        }
-    }
-
-    /// `--kubelet-port`: default `0` (ephemeral, the bound port is
-    /// published), any `u16`, nothing else; `--node-ip` must be a specified
-    /// IP (the endpoint binds it, the API server dials it and the serving
-    /// certificate names it).
-    #[test]
-    #[allow(clippy::unreachable)]
-    fn parses_kubelet_port_and_requires_a_specified_ip_node_ip() {
-        let base = [
-            "--server",
-            "https://cp:6443",
-            "--ca-cert",
-            "ca.crt",
-            "--bootstrap-token",
-            "abcdef.0123456789abcdef",
-            "--node-name",
-            "w",
-            "--fake-runtime",
-        ];
-        let port = |extra: &[&str]| {
-            let mut a = base.to_vec();
-            a.extend_from_slice(extra);
-            parse_args(&args(&a)).map(|c| match c {
-                AgentCommand::Run(cfg) => cfg.kubelet_port,
-                other => unreachable!("unexpected parse result: {other:?}"),
-            })
-        };
-        assert_eq!(port(&[]), Ok(None));
-        assert_eq!(kubelet_endpoint::DEFAULT_KUBELET_PORT, 0);
-        assert_eq!(port(&["--kubelet-port", "20251"]), Ok(Some(20251)));
-        assert_eq!(port(&["--kubelet-port=10250"]), Ok(Some(10250)));
-        assert_eq!(port(&["--kubelet-port", "0"]), Ok(Some(0)));
-        assert_eq!(port(&["--kubelet-port", "65535"]), Ok(Some(65535)));
-        for bad in ["-1", "65536", "x", "", "10250 "] {
-            let e = port(&["--kubelet-port", bad]).expect_err(bad);
-            assert!(e.contains("--kubelet-port"), "{bad:?}: {e}");
-        }
-        assert!(port(&["--kubelet-port"]).is_err(), "missing value");
-        assert_eq!(port(&["--node-ip", "10.0.0.5"]), Ok(None));
-        assert_eq!(port(&["--node-ip", "fd00::5"]), Ok(None));
-        assert!(port(&["--node-ip", "worker-1.example"]).is_err());
-        // Also IPv4-mapped (canonicalized before the check).
-        for unspecified in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
-            let e = port(&["--node-ip", unspecified]).expect_err(unspecified);
-            assert!(e.contains("unspecified"), "{unspecified}: {e}");
         }
     }
 

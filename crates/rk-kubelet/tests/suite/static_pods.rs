@@ -737,3 +737,143 @@ async fn negative_security_forged_annotations_and_stale_mirror_uid_precondition(
     );
     h.kubelet.shutdown().await;
 }
+
+/// Upstream `[sig-node] MirrorPod when kubelet restarts should not change
+/// container status [NodeConformance] [Serial]`: restarting the kubelet while
+/// the container runtime keeps running MUST adopt the surviving static pod
+/// sandbox and live mirror pod without restarting the container or flipping
+/// `phase`, `started`, or `ready` on any watch event.
+#[tokio::test(start_paused = true)]
+async fn mirror_pod_restart_preserves_container_status_with_probes() {
+    use rk_client_api::{
+        ClientWatchEvent, NamespaceScope, RequestContext, RkClient as _, WatchOptions,
+        WatchStream as _,
+    };
+    use rk_kubelet::api::PodObj;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = config();
+    cfg.static_pod_path = Some(dir.path().to_path_buf());
+    let mut h = Harness::start_with(cfg).await;
+
+    let static_name = "static-restart-probes";
+    let mirror_name = format!("{static_name}-{NODE}");
+    let yaml = format!(
+        "apiVersion: v1\n\
+         kind: Pod\n\
+         metadata:\n  name: {static_name}\n  namespace: {NS}\n\
+         spec:\n  containers:\n  - name: container\n    image: registry.local/busybox:1\n\
+             command: [\"sleep\", \"3600\"]\n\
+             startupProbe:\n      exec:\n        command: [\"/bin/true\"]\n      initialDelaySeconds: 1\n      periodSeconds: 1\n\
+             readinessProbe:\n      exec:\n        command: [\"/bin/true\"]\n      initialDelaySeconds: 1\n      periodSeconds: 1\n"
+    );
+    write_trunc_manifest(dir.path(), NS, static_name, &yaml);
+
+    wait_until(
+        "mirror pod ready before restart",
+        Duration::from_secs(20),
+        || {
+            h.pod(&mirror_name).is_some_and(|p| {
+                p.status.phase == "Running"
+                    && p.status.container_statuses.iter().any(|cs| {
+                        cs.name == "container"
+                            && cs.restart_count == 0
+                            && cs.started == Some(true)
+                            && cs.ready
+                            && !cs.container_id.is_empty()
+                    })
+            })
+        },
+    )
+    .await;
+
+    let before = h.pod(&mirror_name).expect("mirror pod before restart");
+    let before_uid = before.metadata.uid.clone();
+    let before_cid = before.status.container_statuses[0].container_id.clone();
+    let before_rv = before.metadata.resource_version.clone();
+
+    let api = h.api.clone();
+    let watch_name = mirror_name.clone();
+    let violations: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let violations_w = Arc::clone(&violations);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let watcher = tokio::spawn(async move {
+        let ctx = RequestContext::new(rk_client_api::Identity::node(NODE).expect("id"));
+        let opts = WatchOptions {
+            resource_version: before_rv,
+            ..WatchOptions::default()
+        };
+        let mut stream = api
+            .watch_typed::<PodObj>(&ctx, NamespaceScope::namespaced(NS), &opts)
+            .await
+            .expect("watch pods");
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                ev = stream.next_event() => {
+                    let Some(ev) = ev else { break };
+                    if let Ok(ClientWatchEvent::Modified(p)) = ev {
+                        if p.metadata.name != watch_name {
+                            continue;
+                        }
+                        if p.status.phase != "Running" {
+                            violations_w
+                                .lock()
+                                .expect("v")
+                                .push(format!("phase={}", p.status.phase));
+                        }
+                        for cs in &p.status.container_statuses {
+                            if cs.restart_count > 0 {
+                                violations_w
+                                    .lock()
+                                    .expect("v")
+                                    .push(format!("restart_count={}", cs.restart_count));
+                            }
+                            if cs.started != Some(true) {
+                                violations_w
+                                    .lock()
+                                    .expect("v")
+                                    .push(format!("started={:?}", cs.started));
+                            }
+                            if !cs.ready {
+                                violations_w.lock().expect("v").push("ready=false".to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Restart kubelet while runtime & API stay up.
+    h.restart_kubelet().await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+
+    let _sent = stop_tx.send(());
+    watcher.await.expect("watcher join");
+
+    let recorded = violations.lock().expect("v").clone();
+    assert!(
+        recorded.is_empty(),
+        "kubelet restart changed mirror pod container status: {recorded:?}"
+    );
+
+    let after = h.pod(&mirror_name).expect("mirror pod after restart");
+    assert_eq!(
+        after.metadata.uid, before_uid,
+        "mirror pod UID must survive restart"
+    );
+    assert_eq!(after.status.phase, "Running");
+    assert_eq!(after.status.container_statuses.len(), 1);
+    let cs = &after.status.container_statuses[0];
+    assert_eq!(
+        cs.container_id, before_cid,
+        "container must be adopted, not recreated"
+    );
+    assert_eq!(cs.restart_count, 0);
+    assert_eq!(cs.started, Some(true));
+    assert!(cs.ready);
+
+    h.kubelet.shutdown().await;
+}

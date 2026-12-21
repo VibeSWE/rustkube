@@ -74,8 +74,8 @@ mod https;
 pub mod kube_proxy_urls;
 pub mod kubelet_configz;
 pub mod kubelet_env;
-mod kubelet_healthz;
-mod kubelet_readonly;
+pub mod kubelet_healthz;
+pub mod kubelet_readonly;
 pub mod kubelet_volume_metrics;
 pub mod lb;
 mod lease_fence;
@@ -157,7 +157,7 @@ pub use kubelet_env::{
 };
 #[cfg(target_os = "linux")]
 pub use kubelet_env::{NodeNftBackend, open_node_netlink_proxy};
-pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
+pub use node_proxy::{NodeKubeletSources, node_kubelet_server, node_readonly_sources};
 pub use node_stream::NodeRuntime;
 pub use pki::ClusterPki;
 pub use rk_apiserver::{CompactionConfig, CompactionStats};

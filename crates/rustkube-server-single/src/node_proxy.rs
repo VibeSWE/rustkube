@@ -405,6 +405,7 @@ impl KubeletEndpointSetup {
                         cadvisor: Arc::clone(&cadvisor),
                         stats: Arc::clone(&stats),
                         summary: Some(Arc::clone(&summary)),
+                        volume_metrics: Some(Arc::clone(&volume_metrics)),
                     },
                 )
             })
@@ -524,6 +525,27 @@ fn build_node_metric_sources(
     let volume_metrics =
         crate::kubelet_volume_metrics::node_volume_metrics_source(data_dir, pods.clone());
     (stats, cadvisor, summary, volume_metrics)
+}
+
+/// Builds the loopback read-only listener's [`ReadOnlySources`] for a node
+/// (shared between `rustkube-server-single` and `rustkube agent`).
+#[must_use]
+pub fn node_readonly_sources(
+    node_name: &str,
+    data_dir: &std::path::Path,
+    usage: &UsageMode,
+    pods: &KubeletPodLookup,
+    log_root: &std::path::Path,
+) -> ReadOnlySources {
+    let (stats, cadvisor, summary, volume_metrics) =
+        build_node_metric_sources(node_name, data_dir, usage, pods, log_root);
+    ReadOnlySources {
+        node_name: node_name.to_owned(),
+        cadvisor,
+        stats,
+        summary: Some(summary),
+        volume_metrics: Some(volume_metrics),
+    }
 }
 
 /// The kubelet endpoint of a node, built identically for the embedded node of

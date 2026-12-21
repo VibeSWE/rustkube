@@ -1,20 +1,22 @@
 //! Minimal opt-in loopback-only (`127.0.0.1`) restricted kubelet read-only HTTP
 //! listener (`--read-only-port`, default `0` = disabled; upstream `10255`).
 //!
-//! Upstream node conformance tests (`ContainerMetrics` / `ResourceMetricsAPI`)
-//! query `http://localhost:10255/metrics/cadvisor` (and `/metrics/resource`)
-//! directly on the loopback read-only port without proxy/auth.
+//! Upstream node conformance tests (`ContainerMetrics`, `ResourceMetricsAPI`,
+//! and `PodResourcesAPI`) query `http://localhost:10255/metrics/cadvisor`,
+//! `/metrics/resource`, `/stats/summary`, and `/metrics` directly on the
+//! loopback read-only port without proxy/auth.
 //!
 //! Security boundary: this listener is strictly separate from
 //! `rk_kubelet_streaming::KubeletServer`. It is disabled by default (`0`),
 //! binds ONLY `127.0.0.1`, speaks HTTP/1.1 only, and exposes ONLY:
+//! * `GET`/`HEAD` `/metrics`
 //! * `GET`/`HEAD` `/metrics/cadvisor`
 //! * `GET`/`HEAD` `/metrics/resource`
 //! * `GET`/`HEAD` `/healthz`
 //! * `GET`/`HEAD` `/stats/summary`
 //!
 //! Every other path (`/`, `/configz`, `/pods`, `/runningpods`, `/logs`,
-//! `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics`, ...)
+//! `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/probes`, ...)
 //! strictly returns `404 Not Found`. Non-`GET`/`HEAD` methods on matched paths
 //! return `405 Method Not Allowed`.
 
@@ -35,6 +37,7 @@ use rk_kubelet_streaming::stats::{self, ResourceStatsSource};
 use rk_kubelet_streaming::summary::{
     CollectCtx, Summary, SummaryError, SummaryOptions, SummarySource, encode_summary, unix_now,
 };
+use rk_kubelet_streaming::volume_metrics::{VolumeMetricsSource, encode_volume_metrics};
 use rk_metrics::PROMETHEUS_CONTENT_TYPE;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -56,11 +59,17 @@ const SCRAPE_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(2);
 
 /// Data sources wired into the restricted loopback read-only listener.
-pub(crate) struct ReadOnlySources {
-    pub(crate) node_name: String,
-    pub(crate) cadvisor: Arc<dyn CadvisorStatsSource>,
-    pub(crate) stats: Arc<dyn ResourceStatsSource>,
-    pub(crate) summary: Option<Arc<dyn SummarySource>>,
+pub struct ReadOnlySources {
+    /// Node name reported in `/stats/summary`.
+    pub node_name: String,
+    /// `/metrics/cadvisor` collector.
+    pub cadvisor: Arc<dyn CadvisorStatsSource>,
+    /// `/metrics/resource` collector.
+    pub stats: Arc<dyn ResourceStatsSource>,
+    /// Optional `/stats/summary` collector.
+    pub summary: Option<Arc<dyn SummarySource>>,
+    /// Optional kubelet volume metrics included in `/metrics`.
+    pub volume_metrics: Option<Arc<dyn VolumeMetricsSource>>,
 }
 
 struct ReadOnlyState {
@@ -68,6 +77,7 @@ struct ReadOnlyState {
     cadvisor: Arc<dyn CadvisorStatsSource>,
     stats: Arc<dyn ResourceStatsSource>,
     summary: Option<Arc<dyn SummarySource>>,
+    volume_metrics: Option<Arc<dyn VolumeMetricsSource>>,
     scrape_permits: Arc<Semaphore>,
 }
 
@@ -76,7 +86,7 @@ struct ReadOnlyState {
 ///
 /// # Errors
 /// Bind failure (for example `EADDRINUSE` on a pinned `--read-only-port`).
-pub(crate) async fn reserve(port: u16) -> Result<Option<TcpListener>, ServerError> {
+pub async fn reserve(port: u16) -> Result<Option<TcpListener>, ServerError> {
     if port == 0 {
         return Ok(None);
     }
@@ -91,7 +101,7 @@ pub(crate) async fn reserve(port: u16) -> Result<Option<TcpListener>, ServerErro
 
 /// The bound port of a reserved loopback read-only listener (`0` when disabled).
 #[must_use]
-pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> u16 {
+pub fn reserved_port(listener: Option<&TcpListener>) -> u16 {
     listener
         .and_then(|l| l.local_addr().ok())
         .map_or(0, |a| a.port())
@@ -99,7 +109,7 @@ pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> u16 {
 
 /// Handle to the running loopback restricted read-only HTTP server.
 #[derive(Debug)]
-pub(crate) struct KubeletReadOnlyHandle {
+pub struct KubeletReadOnlyHandle {
     addr: SocketAddr,
     stop_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
@@ -108,13 +118,13 @@ pub(crate) struct KubeletReadOnlyHandle {
 impl KubeletReadOnlyHandle {
     /// Actual bound loopback address (`127.0.0.1:<port>`).
     #[must_use]
-    pub(crate) const fn local_addr(&self) -> SocketAddr {
+    pub const fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
     /// Signals shutdown and waits (bounded by [`SHUTDOWN_DRAIN`]) for the
     /// accept loop to exit cleanly.
-    pub(crate) async fn shutdown(mut self) {
+    pub async fn shutdown(mut self) {
         self.stop_tx.send_replace(true);
         if let Some(mut task) = self.task.take() {
             if tokio::time::timeout(SHUTDOWN_DRAIN, &mut task)
@@ -141,7 +151,7 @@ impl Drop for KubeletReadOnlyHandle {
 ///
 /// # Errors
 /// Returns an error if `listener.local_addr()` fails or is not loopback.
-pub(crate) fn serve_on(
+pub fn serve_on(
     listener: TcpListener,
     sources: ReadOnlySources,
 ) -> Result<KubeletReadOnlyHandle, ServerError> {
@@ -158,6 +168,7 @@ pub(crate) fn serve_on(
         cadvisor: sources.cadvisor,
         stats: sources.stats,
         summary: sources.summary,
+        volume_metrics: sources.volume_metrics,
         scrape_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCRAPES)),
     });
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -239,6 +250,7 @@ async fn serve_conn(
 #[derive(Clone, Copy)]
 enum ReadOnlyRoute {
     Healthz,
+    Metrics,
     MetricsCadvisor,
     MetricsResource,
     StatsSummary,
@@ -247,6 +259,7 @@ enum ReadOnlyRoute {
 fn match_route(path: &str) -> Option<ReadOnlyRoute> {
     match path {
         "/healthz" => Some(ReadOnlyRoute::Healthz),
+        "/metrics" => Some(ReadOnlyRoute::Metrics),
         "/metrics/cadvisor" => Some(ReadOnlyRoute::MetricsCadvisor),
         "/metrics/resource" => Some(ReadOnlyRoute::MetricsResource),
         "/stats/summary" => Some(ReadOnlyRoute::StatsSummary),
@@ -299,6 +312,24 @@ async fn handle_request(
                     None,
                 )
             }
+        }
+        ReadOnlyRoute::Metrics => {
+            serve_blocking_scrape(state, is_head, PROMETHEUS_CONTENT_TYPE, |st| {
+                let mut body = Vec::new();
+                let mut encoder = rk_metrics::MetricsEncoder::new();
+                let volume_snapshot = st.volume_metrics.as_ref().map(|source| source.snapshot());
+                encoder
+                    .encode_custom_to_io(&mut body, |w| {
+                        rk_metrics::global().encode_kubelet(w)?;
+                        if let Some(snapshot) = &volume_snapshot {
+                            encode_volume_metrics(w, snapshot)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|_io_err| SummaryError::TooLarge)?;
+                Ok(body)
+            })
+            .await
         }
         ReadOnlyRoute::MetricsCadvisor => {
             serve_blocking_scrape(state, is_head, PROMETHEUS_CONTENT_TYPE, |st| {
@@ -526,6 +557,7 @@ mod tests {
             cadvisor,
             stats,
             summary: None,
+            volume_metrics: None,
         }
     }
 
@@ -537,7 +569,31 @@ mod tests {
         let addr = handle.local_addr();
         assert!(addr.ip().is_loopback());
 
-        // Allowed routes: /metrics/cadvisor, /metrics/resource, /healthz, /stats/summary.
+        // Allowed routes: /metrics, /metrics/cadvisor, /metrics/resource, /healthz, /stats/summary.
+        let km = rk_metrics::global().kubelet();
+        km.pod_resources_endpoint_requests_total.inc();
+        km.pod_resources_endpoint_requests_list.inc();
+        km.pod_resources_endpoint_requests_get_allocatable.inc();
+        km.pod_resources_endpoint_requests_get.inc();
+        let (code, ct, body) = send_request(addr, Method::GET, "/metrics").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(ct, PROMETHEUS_CONTENT_TYPE);
+        let metrics_text = String::from_utf8(body).unwrap();
+        for name in [
+            "kubelet_pod_resources_endpoint_requests_total",
+            "kubelet_pod_resources_endpoint_requests_list",
+            "kubelet_pod_resources_endpoint_requests_get_allocatable",
+            "kubelet_pod_resources_endpoint_requests_get",
+        ] {
+            assert!(
+                metrics_text.contains(name),
+                "GET /metrics on read-only port missing {name}"
+            );
+        }
+        let (code, _, head_body) = send_request(addr, Method::HEAD, "/metrics").await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(head_body.is_empty());
+
         let (code, ct, body) = send_request(addr, Method::GET, "/metrics/cadvisor").await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(ct, PROMETHEUS_CONTENT_TYPE);
@@ -589,7 +645,6 @@ mod tests {
             "/attach/default/pod/ctr",
             "/portForward",
             "/portForward/default/pod",
-            "/metrics",
             "/metrics/probes",
         ] {
             let (code, _, _) = send_request(addr, Method::GET, path).await;

@@ -1009,15 +1009,16 @@ impl<E: KubeletEnv> Kubelet<E> {
             .wait_for_sync()
             .await
             .map_err(|e| err(ErrorKind::Api, format!("pod informer sync: {e}")))?;
-        if let (Some(manifest_path), Some(mirror_rx)) =
-            (sh.config.static_pod_path.clone(), static_mirror_rx)
-        {
+        if let (Some(path), Some(rx)) = (sh.config.static_pod_path.clone(), static_mirror_rx) {
+            let (tx, ready) = tokio::sync::oneshot::channel();
             self.spawn(crate::static_pods::run_controller(
                 Arc::clone(sh),
-                manifest_path,
+                path,
                 self.informer.lister(),
-                mirror_rx,
+                rx,
+                tx,
             ));
+            let _ready = ready.await;
         }
         if !complete_history_recovery(sh, &self.informer).await {
             self.orphans_pending.store(true, Ordering::Release);
