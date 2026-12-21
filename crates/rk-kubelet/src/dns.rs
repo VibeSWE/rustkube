@@ -281,32 +281,30 @@ fn format_resolv_conf(r: &ParsedResolv) -> String {
     s
 }
 
-/// Renders the pod's `/etc/resolv.conf` contents according to `pod.spec.dnsPolicy`,
-/// `pod.spec.dnsConfig`, `cfg.cluster_dns` / `cfg.cluster_domain`, and the host's
-/// `resolv.conf` (`host_resolv`: verbatim for `hostNetwork` pods, the
-/// pod-reachable upstream variant otherwise — see [`read_host_resolv_conf`]).
-///
-/// * `ClusterFirst` (non-`hostNetwork`) / `ClusterFirstWithHostNet`: cluster
-///   nameservers, then `<ns>.svc.<domain> svc.<domain> <domain>` followed by
-///   the host's search suffixes, `ndots:5`.
-/// * `Default` (or `ClusterFirst` with `hostNetwork`): the host's resolvers;
-///   loopback stubs are kept only for `hostNetwork` pods. Works without
-///   any `cluster_dns`.
-/// * `None`: only `dnsConfig`.
-///
-/// Returns `Ok(None)` for a cluster policy when the kubelet has no
-/// `cluster_dns` and the pod specifies no `dnsConfig` (minimal/hermetic
-/// setups), or when nothing at all would be rendered.
+/// Resolved pod DNS configuration suitable for both `/etc/resolv.conf`
+/// rendering (Linux) and CRI `PodSandboxConfig.dns_config` (Linux & Windows).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PodDnsConfig {
+    /// DNS resolver IP addresses (`<= 3`).
+    pub servers: Vec<String>,
+    /// DNS search domains (`<= 32`).
+    pub searches: Vec<String>,
+    /// Resolver options (`name` or `name:value`).
+    pub options: Vec<String>,
+}
+
+/// Resolves pod DNS servers, search domains, and options according to
+/// `pod.spec.dnsPolicy`, `pod.spec.dnsConfig`, `cfg.cluster_dns`,
+/// `cfg.cluster_domain`, and `host_resolv`.
 ///
 /// # Errors
-/// An invalid `cluster_dns` / `cluster_domain` / `dnsConfig` token or a
-/// `dnsConfig` list over the API limits (never rendered, so no resolver
-/// directive can be injected).
-pub fn render_pod_resolv_conf(
+/// An invalid `cluster_dns` / `cluster_domain` / `dnsConfig` token or list
+/// over API limits.
+pub fn resolve_pod_dns_config(
     pod: &v1::Pod,
     cfg: &KubeletConfig,
     host_resolv: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<PodDnsConfig>, String> {
     let policy = if pod.spec.dns_policy.is_empty() {
         "ClusterFirst"
     } else {
@@ -359,7 +357,6 @@ pub fn render_pod_resolv_conf(
             push_unique(&mut out.searches, format!("svc.{domain}"));
             push_unique(&mut out.searches, domain.to_owned());
         }
-        // Upstream appends the host's search suffixes after the cluster ones.
         if let Some(h) = host {
             for d in h.searches {
                 push_unique(&mut out.searches, d);
@@ -367,9 +364,6 @@ pub fn render_pod_resolv_conf(
         }
         push_unique(&mut out.options, "ndots:5".to_owned());
     } else if let Some(host) = host_resolv {
-        // `dnsPolicy: Default` (or `ClusterFirst` with `hostNetwork: true`):
-        // inherit host resolvers; unreachable loopback stubs are filtered for
-        // pods with their own network namespace only.
         out = parse_resolv_conf(host, !pod.spec.host_network);
     }
 
@@ -381,7 +375,73 @@ pub fn render_pod_resolv_conf(
     if out.nameservers.is_empty() && out.searches.is_empty() && out.options.is_empty() {
         return Ok(None);
     }
-    Ok(Some(format_resolv_conf(&out)))
+    Ok(Some(PodDnsConfig {
+        servers: out.nameservers,
+        searches: out.searches,
+        options: out.options,
+    }))
+}
+
+/// Resolves CRI `PodSandboxConfig.dns_config` for `pod` (fail-closed on
+/// invalid `cluster_dns`, `cluster_domain`, or `dnsConfig`).
+///
+/// # Errors
+/// Invalid resolver configuration or list over API limits.
+pub fn sandbox_dns_config(
+    pod: &v1::Pod,
+    cfg: &KubeletConfig,
+) -> Result<Option<PodDnsConfig>, String> {
+    let host_resolv = if pod.spec.host_network {
+        read_host_resolv_conf_raw(&cfg.resolv_conf_path)
+    } else {
+        read_host_resolv_conf(&cfg.resolv_conf_path)
+    };
+    resolve_pod_dns_config(pod, cfg, host_resolv.as_deref())
+}
+
+/// Renders `/etc/resolv.conf` for a kubelet pod worker (returns `Ok(None)` on
+/// Windows pods, which receive DNS via CRI `PodSandboxConfig.dns_config`).
+///
+/// # Errors
+/// Invalid resolver configuration or list over API limits.
+pub fn render_pod_resolv_for_worker(
+    pod: &v1::Pod,
+    cfg: &KubeletConfig,
+) -> Result<Option<String>, String> {
+    if crate::windows_sec::is_windows_pod(pod) {
+        return Ok(None);
+    }
+    let host_resolv = if pod.spec.host_network {
+        read_host_resolv_conf_raw(&cfg.resolv_conf_path)
+    } else {
+        read_host_resolv_conf(&cfg.resolv_conf_path)
+    };
+    render_pod_resolv_conf(pod, cfg, host_resolv.as_deref())
+}
+
+/// Renders the pod's `/etc/resolv.conf` contents according to `pod.spec.dnsPolicy`,
+/// `pod.spec.dnsConfig`, `cfg.cluster_dns` / `cfg.cluster_domain`, and the host's
+/// `resolv.conf` (`host_resolv`: verbatim for `hostNetwork` pods, the
+/// pod-reachable upstream variant otherwise — see [`read_host_resolv_conf`]).
+///
+/// # Errors
+/// An invalid `cluster_dns` / `cluster_domain` / `dnsConfig` token or a
+/// `dnsConfig` list over the API limits (never rendered, so no resolver
+/// directive can be injected).
+pub fn render_pod_resolv_conf(
+    pod: &v1::Pod,
+    cfg: &KubeletConfig,
+    host_resolv: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(resolved) = resolve_pod_dns_config(pod, cfg, host_resolv)? else {
+        return Ok(None);
+    };
+    let parsed = ParsedResolv {
+        nameservers: resolved.servers,
+        searches: resolved.searches,
+        options: resolved.options,
+    };
+    Ok(Some(format_resolv_conf(&parsed)))
 }
 
 /// Reads the host `/etc/hosts` file (used for `hostNetwork: true` pods when no

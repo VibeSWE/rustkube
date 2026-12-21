@@ -4588,7 +4588,10 @@ pub fn container_mounts(
                 mount_non_recursive_read_only(vm, forced_ro, supports_rro)?;
             let propagation =
                 validate_mount_propagation(vm, privileged, effective_ro, user_namespaced)?;
-            if !vm.mount_path.starts_with('/') {
+            if !vm.mount_path.starts_with('/')
+                && !(crate::node::NODE_OS == "windows"
+                    && crate::windows_sec::is_windows_drive_absolute(&vm.mount_path))
+            {
                 return Err(err(
                     ErrorKind::Config,
                     format!("mountPath {:?} must be absolute", vm.mount_path),

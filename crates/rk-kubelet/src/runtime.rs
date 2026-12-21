@@ -109,6 +109,8 @@ pub struct SandboxConfig {
     pub port_mappings: Vec<HostPortMapping>,
     /// Effective Windows sandbox security options (`None` for Linux pods).
     pub windows: Option<WindowsSecurityOptions>,
+    /// Resolved pod DNS configuration for CRI `PodSandboxConfig.dns_config`.
+    pub dns_config: Option<crate::dns::PodDnsConfig>,
 }
 
 /// One pod's user-namespace ID mapping: container IDs `0..length` map to

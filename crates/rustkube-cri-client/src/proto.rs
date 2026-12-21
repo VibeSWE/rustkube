@@ -226,6 +226,17 @@ pub struct WindowsPodSandboxConfig {
     pub security_context: Option<WindowsSandboxSecurityContext>,
 }
 
+/// `DNSConfig` (`PodSandboxConfig.dns_config`, tag 4).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DnsConfig {
+    #[prost(string, repeated, tag = "1")]
+    pub servers: Vec<String>,
+    #[prost(string, repeated, tag = "2")]
+    pub searches: Vec<String>,
+    #[prost(string, repeated, tag = "3")]
+    pub options: Vec<String>,
+}
+
 /// `PodSandboxConfig`.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct PodSandboxConfig {
@@ -235,6 +246,8 @@ pub struct PodSandboxConfig {
     pub hostname: String,
     #[prost(string, tag = "3")]
     pub log_directory: String,
+    #[prost(message, optional, tag = "4")]
+    pub dns_config: Option<DnsConfig>,
     #[prost(message, repeated, tag = "5")]
     pub port_mappings: Vec<PortMapping>,
     #[prost(btree_map = "string, string", tag = "6")]

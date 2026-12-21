@@ -58,7 +58,7 @@ impl KubeletEnv for CriAgentEnv {
     #[cfg(target_os = "linux")]
     type Volumes = rk_kubelet::volumes::HostVolumeManager;
     #[cfg(not(target_os = "linux"))]
-    type Volumes = FakeVolumes;
+    type Volumes = rk_kubelet::portable_volumes::PortableVolumeManager;
     type Network = FakeNetwork;
 }
 
@@ -106,11 +106,19 @@ fn build_remote_client(auth: &AuthConfig) -> Result<RemoteClient, String> {
     RemoteClient::from_config(cfg).map_err(|e| format!("create API client: {e}"))
 }
 
-fn build_kubelet_config(args: &AgentArgs) -> KubeletConfig {
+fn build_kubelet_config(args: &AgentArgs) -> Result<KubeletConfig, String> {
+    let data_dir = std::path::absolute(&args.data_dir)
+        .map_err(|e| format!("resolve --data-dir {}: {e}", args.data_dir.display()))?;
     let mut cfg = KubeletConfig::new(&args.node_name);
     cfg.internal_ips.clone_from(&args.node_ips);
-    cfg.root_dir = args.data_dir.join("kubelet");
-    cfg.log_root = args.data_dir.join("logs");
+    if !args.cluster_dns.is_empty() {
+        cfg.cluster_dns.clone_from(&args.cluster_dns);
+    }
+    if let Some(domain) = &args.cluster_domain {
+        cfg.cluster_domain.clone_from(domain);
+    }
+    cfg.root_dir = data_dir.join("kubelet");
+    cfg.log_root = data_dir.join("logs");
     for (k, v) in &args.labels {
         cfg.labels.insert(k.clone(), v.clone());
     }
@@ -121,7 +129,7 @@ fn build_kubelet_config(args: &AgentArgs) -> KubeletConfig {
             effect: effect.clone(),
         });
     }
-    cfg
+    Ok(cfg)
 }
 
 async fn run_oneshot_register(
@@ -174,10 +182,11 @@ async fn run_cri_agent(
 ) -> Result<(), String> {
     let parsed_ep = rustkube_cri_client::CriEndpoint::parse_cli(endpoint)
         .map_err(|e| format!("invalid --cri-endpoint {endpoint:?}: {e}"))?;
-    let staging = staging_root.map_or_else(
-        || args.data_dir.join("cri-staging"),
-        std::path::Path::to_path_buf,
-    );
+    let staging = staging_root
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| format!("resolve --cri-staging-root: {e}"))?
+        .unwrap_or_else(|| kubelet_cfg.root_dir.join("cri-staging"));
     let cri_client = rustkube_cri_client::CriClient::connect(
         parsed_ep,
         rustkube_cri_client::CriTimeouts::default(),
@@ -215,7 +224,9 @@ async fn run_cri_agent(
         false,
     ));
     #[cfg(not(target_os = "linux"))]
-    let volumes = Arc::new(FakeVolumes::default());
+    let volumes = Arc::new(rk_kubelet::portable_volumes::PortableVolumeManager::new(
+        kubelet_cfg.root_dir.clone(),
+    ));
     kubelet_cfg.checkpoints = Some(Arc::new(
         rk_kubelet::checkpoint::CheckpointDir::open(&kubelet_cfg.root_dir.join("checkpoints"))
             .map_err(|e| format!("open checkpoints: {e}"))?,
@@ -244,7 +255,7 @@ async fn run_cri_agent(
 
 async fn run_agent(args: AgentArgs) -> Result<(), String> {
     let client = Arc::new(build_remote_client(&args.auth)?);
-    let kubelet_cfg = build_kubelet_config(&args);
+    let kubelet_cfg = build_kubelet_config(&args)?;
     let clock: rk_kubelet::SharedClock = Arc::new(SystemClock);
 
     match &args.runtime {

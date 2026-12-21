@@ -57,6 +57,10 @@ pub(crate) struct AgentArgs {
     pub(crate) auth: AuthConfig,
     /// Node `InternalIP` addresses to advertise.
     pub(crate) node_ips: Vec<String>,
+    /// Cluster DNS resolver IP addresses (`--cluster-dns`).
+    pub(crate) cluster_dns: Vec<String>,
+    /// Cluster DNS domain (`--cluster-domain`, default `"cluster.local"`).
+    pub(crate) cluster_domain: Option<String>,
     /// Local kubelet data directory.
     pub(crate) data_dir: PathBuf,
     /// Extra `key=value` node labels.
@@ -91,6 +95,8 @@ RUNTIME (required, mutually exclusive):
 
 OPTIONS:
   --node-ip <IP>             Advertise node InternalIP (repeatable)
+  --cluster-dns <IP>         Cluster DNS server IP for pods (repeatable)
+  --cluster-domain <DOMAIN>  Cluster DNS domain (default: cluster.local)
   --data-dir <PATH>          Kubelet state root directory (default: ./rustkube-agent-data)
   --label <K=V>              Extra node label (repeatable)
   --taint <K=V:EFFECT>       Node taint (NoSchedule | PreferNoSchedule | NoExecute)
@@ -109,6 +115,8 @@ struct RawArgs {
     client_cert: Option<PathBuf>,
     client_key: Option<PathBuf>,
     node_ips: Vec<String>,
+    cluster_dns: Vec<String>,
+    cluster_domain: Option<String>,
     data_dir: Option<PathBuf>,
     labels: Vec<(String, String)>,
     taints: Vec<(String, String, String)>,
@@ -161,6 +169,19 @@ where
                 raw.client_key = Some(PathBuf::from(next_val(&mut it, "--client-key")?));
             }
             "--node-ip" => raw.node_ips.push(next_val(&mut it, "--node-ip")?),
+            "--cluster-dns" => {
+                let ip = next_val(&mut it, "--cluster-dns")?;
+                if ip.parse::<std::net::IpAddr>().is_err() {
+                    return Err(format!("--cluster-dns {ip:?} is not a valid IP address"));
+                }
+                raw.cluster_dns.push(ip);
+            }
+            "--cluster-domain" => {
+                let dom = next_val(&mut it, "--cluster-domain")?;
+                let normalized = rk_kubelet::dns::normalize_cluster_domain(&dom)
+                    .ok_or_else(|| format!("--cluster-domain {dom:?} is not a valid DNS domain"))?;
+                raw.cluster_domain = Some(normalized);
+            }
             "--data-dir" => raw.data_dir = Some(PathBuf::from(next_val(&mut it, "--data-dir")?)),
             "--label" => {
                 let kv = next_val(&mut it, "--label")?;
@@ -297,6 +318,8 @@ fn validate_raw(raw: RawArgs, cri_feature_compiled: bool) -> Result<AgentArgs, S
         node_name,
         auth,
         node_ips: raw.node_ips,
+        cluster_dns: raw.cluster_dns,
+        cluster_domain: raw.cluster_domain,
         data_dir: raw
             .data_dir
             .unwrap_or_else(|| PathBuf::from("rustkube-agent-data")),

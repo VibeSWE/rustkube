@@ -48,10 +48,7 @@ use crate::config::defaults;
 use crate::container_journal::{Entry, Kind, Observed, Phase};
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::devices::DeviceRunOptions;
-use crate::dns::{
-    read_host_etc_hosts, read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_hosts,
-    render_pod_resolv_conf,
-};
+use crate::dns::{read_host_etc_hosts, render_pod_hosts};
 mod restart_all;
 
 use crate::downward::{PodRuntimeFacts, expand};
@@ -3745,28 +3742,20 @@ impl<E: KubeletEnv> Worker<E> {
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
-        let resolv_path = self.sh.config.resolv_conf_path.clone();
         let kubelet_cfg = self.sh.config.clone();
         let pod_snapshot = Arc::clone(&self.pod);
         let res = self
             .spawn_blocking_cancellable(move || {
                 let v = vols.setup(&uid, &plans)?;
-                // `hostNetwork` pods share the host's loopback (a stub resolver
-                // is reachable); everyone else gets the pod-reachable upstream.
-                let host_resolv = if pod_snapshot.spec.host_network {
-                    read_host_resolv_conf_raw(&resolv_path)
-                } else {
-                    read_host_resolv_conf(&resolv_path)
-                };
-                let rendered =
-                    render_pod_resolv_conf(&pod_snapshot, &kubelet_cfg, host_resolv.as_deref())
-                        .map_err(|e| err(ErrorKind::Config, format!("pod DNS config: {e}")))?;
-                let resolv_file = match rendered {
-                    Some(content) => {
-                        vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
-                    }
-                    None => None,
-                };
+                let resolv_file =
+                    match crate::dns::render_pod_resolv_for_worker(&pod_snapshot, &kubelet_cfg)
+                        .map_err(|e| err(ErrorKind::Config, format!("pod DNS config: {e}")))?
+                    {
+                        Some(content) => {
+                            vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
+                        }
+                        None => None,
+                    };
                 Ok::<_, Error>((v, resolv_file))
             })
             .await?;
@@ -4602,17 +4591,21 @@ impl<E: KubeletEnv> Worker<E> {
         };
         self.st.runtime_handler = Some(runtime_handler.clone());
         let mut cfg = sandbox_config(&self.uid, &pod, runtime_handler);
-        if !pod.spec.host_network {
-            match pod_kernel_hostname(&pod, &self.sh.config.cluster_domain) {
-                Ok(h) => cfg.hostname = h,
-                Err(e) => {
-                    let msg = format!("Failed to create pod sandbox: {e}");
-                    self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
-                        .await;
-                    self.retry_sandbox();
-                    return Ok(None);
+        let setup_res = crate::dns::sandbox_dns_config(&pod, &self.sh.config)
+            .map_err(|e| format!("pod DNS config: {e}"))
+            .and_then(|d| {
+                cfg.dns_config = d;
+                if !pod.spec.host_network {
+                    cfg.hostname = pod_kernel_hostname(&pod, &self.sh.config.cluster_domain)?;
                 }
-            }
+                Ok(())
+            });
+        if let Err(e) = setup_res {
+            let msg = format!("Failed to create pod sandbox: {e}");
+            self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                .await;
+            self.retry_sandbox();
+            return Ok(None);
         }
         let precheck = if !rt.supports_runtime_handler(&cfg.runtime_handler) {
             Err(err(
@@ -7963,6 +7956,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// The pod's kubelet-rendered `/etc/hosts`, unless a mount already
     /// covers that path.
     fn etc_hosts_mount(&self, mounts: &[Mount]) -> Option<Mount> {
+        if crate::windows_sec::is_windows_pod(&self.pod) {
+            return None;
+        }
         let (host_path, handle) = self.st.etc_hosts.as_ref()?;
         if mounts.iter().any(|m| m.container_path == "/etc/hosts") {
             return None;
@@ -10910,6 +10906,7 @@ fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxC
         sysctls: crate::sysctl::pod_sysctls(pod),
         port_mappings: crate::allocation::pod_port_mappings(pod),
         windows: crate::windows_sec::extract_pod_windows_options(pod),
+        dns_config: None,
     }
 }
 

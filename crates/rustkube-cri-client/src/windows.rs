@@ -29,12 +29,15 @@ use rk_kubelet::runtime::{
 };
 
 use crate::proto::{
-    NamespaceOption, PodSandbox, WindowsContainerConfig, WindowsContainerResources,
+    DnsConfig, NamespaceOption, PodSandbox, WindowsContainerConfig, WindowsContainerResources,
     WindowsContainerSecurityContext, WindowsPodSandboxConfig, WindowsSandboxSecurityContext,
 };
 
-/// Maximum permitted `runAsUserName` length (bytes).
-pub const MAX_WINDOWS_USERNAME_LEN: usize = 256;
+/// Maximum permitted `runAsUserName` domain length (matches `rk-api-core`).
+pub const MAX_WINDOWS_DOMAIN_LEN: usize = 256;
+
+/// Maximum permitted `runAsUserName` user length (matches `rk-api-core`).
+pub const MAX_WINDOWS_USER_LEN: usize = 104;
 
 /// Maximum permitted `gmsaCredentialSpec` length (64 KiB).
 pub const MAX_GMSA_CREDENTIAL_SPEC_BYTES: usize = 64 * 1024;
@@ -55,16 +58,148 @@ fn cfg_err(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::Config, msg)
 }
 
+fn is_valid_netbios_domain(domain: &str) -> bool {
+    let mut chars = domain.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let forbidden = |c: char| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+    if first == '.' || forbidden(first) {
+        return false;
+    }
+    let mut count = 1usize;
+    for c in chars {
+        count += 1;
+        if count > 15 || forbidden(c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_windows_domain_dns(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+                return false;
+            };
+            bytes.len() <= 63
+                && first.is_ascii_alphanumeric()
+                && last.is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
+}
+
+/// Validates a Windows `runAsUserName` with 1:1 `rk-api-core` parity
+/// (`validate_windows_run_as_user_name`).
+///
+/// # Errors
+/// [`ErrorKind::Config`] on invalid domain, user, length, or forbidden chars.
+pub fn validate_windows_run_as_user_name(who: &str, run_as: &str) -> Result<()> {
+    if run_as.is_empty() {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName cannot be empty"
+        )));
+    }
+    if run_as.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName {run_as:?} contains control characters"
+        )));
+    }
+    if run_as.matches('\\').count() > 1 {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName {run_as:?} cannot contain more than one backslash"
+        )));
+    }
+    let (has_domain, domain, user) = match run_as.split_once('\\') {
+        Some((d, u)) => (true, d, u),
+        None => (false, "", run_as),
+    };
+    if domain.len() >= MAX_WINDOWS_DOMAIN_LEN {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName domain length must be under {MAX_WINDOWS_DOMAIN_LEN}"
+        )));
+    }
+    if has_domain && !(is_valid_netbios_domain(domain) || is_valid_windows_domain_dns(domain)) {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName domain {domain:?} is neither NetBIOS nor DNS"
+        )));
+    }
+    if user.is_empty() || user.len() > MAX_WINDOWS_USER_LEN {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName user length must be 1..={MAX_WINDOWS_USER_LEN}"
+        )));
+    }
+    if user.bytes().all(|b| b == b'.' || b == b' ') {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName user {user:?} cannot contain only periods or spaces"
+        )));
+    }
+    if user.bytes().any(|b| {
+        matches!(
+            b,
+            b'"' | b'/'
+                | b'\\'
+                | b':'
+                | b';'
+                | b'|'
+                | b'='
+                | b','
+                | b'+'
+                | b'*'
+                | b'?'
+                | b'<'
+                | b'>'
+                | b'@'
+                | b'['
+                | b']'
+        )
+    }) {
+        return Err(cfg_err(format!(
+            "{who}: windowsOptions.runAsUserName user {user:?} contains forbidden characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Normalizes a container mount path for a Windows CRI runtime (`containerd` +
+/// HCS): converts POSIX-style `/x/y` paths to `C:\x\y` and replaces `/` with `\`.
+#[must_use]
+pub fn normalize_windows_container_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix('/') {
+        format!(r"C:\{}", rest.replace('/', r"\"))
+    } else {
+        path.replace('/', r"\")
+    }
+}
+
+/// Returns the CRI container mount path (`C:\...` on Windows pipe endpoints,
+/// verbatim on Unix).
+#[must_use]
+pub fn container_mount_path(is_windows_pipe: bool, path: &str) -> String {
+    if is_windows_pipe {
+        normalize_windows_container_path(path)
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Converts [`rk_kubelet::dns::PodDnsConfig`] into CRI [`DnsConfig`] (tag 4).
+#[must_use]
+pub fn build_cri_dns_config(dns: Option<&rk_kubelet::dns::PodDnsConfig>) -> Option<DnsConfig> {
+    dns.map(|d| DnsConfig {
+        servers: d.servers.clone(),
+        searches: d.searches.clone(),
+        options: d.options.clone(),
+    })
+}
+
 fn validate_username_and_cred(who: &str, w: &WindowsSecurityOptions) -> Result<()> {
     if let Some(user) = &w.run_as_username {
-        if user.is_empty()
-            || user.len() > MAX_WINDOWS_USERNAME_LEN
-            || user.chars().any(char::is_control)
-        {
-            return Err(cfg_err(format!(
-                "{who}: invalid windowsOptions.runAsUserName {user:?}"
-            )));
-        }
+        validate_windows_run_as_user_name(who, user)?;
     }
     if let Some(spec) = &w.credential_spec {
         if spec.is_empty() || spec.len() > MAX_GMSA_CREDENTIAL_SPEC_BYTES || spec.contains('\0') {
@@ -611,5 +746,27 @@ mod tests {
         assert_eq!(res.cpu_shares, 0);
         assert_eq!(res.cpu_maximum, 625);
         assert_eq!(res.memory_limit_in_bytes, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn windows_run_as_username_matches_api_server_rules() {
+        assert!(validate_windows_run_as_user_name("c", "ContainerUser").is_ok());
+        assert!(validate_windows_run_as_user_name("c", r"NT AUTHORITY\SYSTEM").is_ok());
+        assert!(validate_windows_run_as_user_name("c", r"corp.example.com\svc_app").is_ok());
+        for bad in [
+            "",
+            r"a\b\c",
+            r"bad/domain\user",
+            r"DOMAIN\",
+            "...",
+            "user@bad",
+            "user:bad",
+            "user\x00",
+        ] {
+            assert!(
+                validate_windows_run_as_user_name("c", bad).is_err(),
+                "{bad:?} must fail"
+            );
+        }
     }
 }

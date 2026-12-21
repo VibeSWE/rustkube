@@ -102,6 +102,7 @@ pub mod node_drain;
 pub mod node_shutdown;
 pub mod pod_lookup;
 pub mod pod_resources;
+pub mod portable_volumes;
 #[cfg(target_os = "linux")]
 pub mod pod_resources_api;
 #[cfg(not(target_os = "linux"))]

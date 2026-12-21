@@ -19,6 +19,16 @@ pub struct WindowsSecurityOptions {
     pub host_process_conflict: bool,
 }
 
+/// `true` for a Windows drive-absolute path (e.g. `C:\data` or `C:/data`).
+#[must_use]
+pub fn is_windows_drive_absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3
+        && b.first().is_some_and(u8::is_ascii_alphabetic)
+        && b.get(1) == Some(&b':')
+        && matches!(b.get(2), Some(b'\\' | b'/'))
+}
+
 /// `true` when `pod` targets Windows (`spec.os.name == "windows"`) or this
 /// kubelet itself runs on Windows (`NODE_OS == "windows"`).
 #[must_use]

@@ -1471,6 +1471,7 @@ impl CriPodRuntime {
             )
             .to_string_lossy()
             .into_owned(),
+            dns_config: crate::windows::build_cri_dns_config(cfg.dns_config.as_ref()),
             // The kubelet-validated `hostPort` forwards, exactly as admitted.
             port_mappings: cfg.port_mappings.iter().map(cri_port_mapping).collect(),
             labels,
@@ -1519,6 +1520,7 @@ impl CriPodRuntime {
                 .and_then(decode_port_mappings)
                 .unwrap_or_default(),
             windows: crate::windows::decode_windows_sandbox_annotations(&sb.annotations),
+            dns_config: None,
         }
     }
 
@@ -1961,7 +1963,10 @@ impl CriPodRuntime {
                 }
             };
             mounts.push(CriMount {
-                container_path: resolved.container_path.clone(),
+                container_path: crate::windows::container_mount_path(
+                    self.client.endpoint().is_windows_pipe(),
+                    &resolved.container_path,
+                ),
                 host_path: pin.0.host_path.to_string_lossy().into_owned(),
                 readonly: resolved.read_only,
                 propagation: cri_propagation(resolved.propagation) as i32,
