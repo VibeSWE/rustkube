@@ -443,6 +443,15 @@ async fn loopback_readonly_listener_serves_cadvisor_rejects_sensitive_routes_and
         assert!(body.contains(expected), "missing {expected:?} in {body}");
     }
 
+    let (code, metrics_body) = loopback_http(ro_addr, http::Method::GET, "/metrics", None).await;
+    assert_eq!(code, 200, "GET /metrics on read-only port: {metrics_body}");
+    assert!(
+        metrics_body.contains("kubelet_running_pods"),
+        "expected kubelet metrics on read-only /metrics: {metrics_body}"
+    );
+    let (code, _) = loopback_http(ro_addr, http::Method::HEAD, "/metrics", None).await;
+    assert_eq!(code, 200, "HEAD /metrics on read-only port");
+
     for path in [
         "/configz",
         "/pods",
@@ -453,7 +462,7 @@ async fn loopback_readonly_listener_serves_cadvisor_rejects_sensitive_routes_and
         "/containerLogs",
         "/containerLogs/default/stats-busybox-0/busybox-container",
         "/portForward",
-        "/metrics",
+        "/metrics/probes",
     ] {
         let (code, body) = loopback_http(ro_addr, http::Method::GET, path, None).await;
         assert_eq!(code, 404, "GET {path} on read-only port: {body}");
