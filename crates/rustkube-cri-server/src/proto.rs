@@ -1,0 +1,416 @@
+//! Wire-accurate read-only CRI v1 protobuf messages (`package runtime.v1`),
+//! encoded with `rk-csi-node`'s zero-`prost` proto3 codec.
+//!
+//! Field tags match `k8s.io/cri-api/pkg/apis/runtime/v1/api.proto` and
+//! `rustkube-cri-client/src/proto.rs` 1:1.
+
+#![allow(missing_docs)]
+
+use std::collections::BTreeMap;
+
+use rk_csi_node::proto_message;
+
+/// `PodSandboxState.SANDBOX_READY`.
+pub const SANDBOX_READY: i32 = 0;
+/// `PodSandboxState.SANDBOX_NOTREADY`.
+pub const SANDBOX_NOTREADY: i32 = 1;
+
+/// `ContainerState.CONTAINER_CREATED`.
+pub const CONTAINER_CREATED: i32 = 0;
+/// `ContainerState.CONTAINER_RUNNING`.
+pub const CONTAINER_RUNNING: i32 = 1;
+/// `ContainerState.CONTAINER_EXITED`.
+pub const CONTAINER_EXITED: i32 = 2;
+/// `ContainerState.CONTAINER_UNKNOWN`.
+pub const CONTAINER_UNKNOWN: i32 = 3;
+
+proto_message! {
+    VersionRequest {
+        1 => version: String = string,
+    }
+}
+
+proto_message! {
+    VersionResponse {
+        1 => version: String = string,
+        2 => runtime_name: String = string,
+        3 => runtime_version: String = string,
+        4 => runtime_api_version: String = string,
+    }
+}
+
+proto_message! {
+    StatusRequest {
+        1 => verbose: bool = boolean,
+    }
+}
+
+proto_message! {
+    RuntimeCondition {
+        1 => r#type: String = string,
+        2 => status: bool = boolean,
+        3 => reason: String = string,
+        4 => message: String = string,
+    }
+}
+
+proto_message! {
+    RuntimeStatus {
+        1 => conditions: Vec<RuntimeCondition> = messages,
+    }
+}
+
+proto_message! {
+    StatusResponse {
+        1 => status: Option<RuntimeStatus> = message,
+        2 => info: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    PodSandboxMetadata {
+        1 => name: String = string,
+        2 => uid: String = string,
+        3 => namespace: String = string,
+        4 => attempt: u32 = uint32,
+    }
+}
+
+proto_message! {
+    PodSandboxStateValue {
+        1 => state: i32 = int32,
+    }
+}
+
+proto_message! {
+    PodSandboxFilter {
+        1 => id: String = string,
+        2 => state: Option<PodSandboxStateValue> = message,
+        3 => label_selector: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    ListPodSandboxRequest {
+        1 => filter: Option<PodSandboxFilter> = message,
+    }
+}
+
+proto_message! {
+    PodSandbox {
+        1 => id: String = string,
+        2 => metadata: Option<PodSandboxMetadata> = message,
+        3 => state: i32 = int32,
+        4 => created_at: i64 = int64,
+        5 => labels: BTreeMap<String, String> = string_map,
+        6 => annotations: BTreeMap<String, String> = string_map,
+        7 => runtime_handler: String = string,
+    }
+}
+
+proto_message! {
+    ListPodSandboxResponse {
+        1 => items: Vec<PodSandbox> = messages,
+    }
+}
+
+proto_message! {
+    PodSandboxStatusRequest {
+        1 => pod_sandbox_id: String = string,
+        2 => verbose: bool = boolean,
+    }
+}
+
+proto_message! {
+    PodIp {
+        1 => ip: String = string,
+    }
+}
+
+proto_message! {
+    PodSandboxNetworkStatus {
+        1 => ip: String = string,
+        2 => additional_ips: Vec<PodIp> = messages,
+    }
+}
+
+proto_message! {
+    PodSandboxStatus {
+        1 => id: String = string,
+        2 => metadata: Option<PodSandboxMetadata> = message,
+        3 => state: i32 = int32,
+        4 => created_at: i64 = int64,
+        5 => network: Option<PodSandboxNetworkStatus> = message,
+        7 => labels: BTreeMap<String, String> = string_map,
+        8 => annotations: BTreeMap<String, String> = string_map,
+        9 => runtime_handler: String = string,
+    }
+}
+
+proto_message! {
+    PodSandboxStatusResponse {
+        1 => status: Option<PodSandboxStatus> = message,
+        2 => info: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    ContainerMetadata {
+        1 => name: String = string,
+        2 => attempt: u32 = uint32,
+    }
+}
+
+proto_message! {
+    ImageSpec {
+        1 => image: String = string,
+        2 => annotations: BTreeMap<String, String> = string_map,
+        18 => user_specified_image: String = string,
+        19 => runtime_handler: String = string,
+        20 => image_ref: String = string,
+    }
+}
+
+proto_message! {
+    ContainerStateValue {
+        1 => state: i32 = int32,
+    }
+}
+
+proto_message! {
+    ContainerFilter {
+        1 => id: String = string,
+        2 => state: Option<ContainerStateValue> = message,
+        3 => pod_sandbox_id: String = string,
+        4 => label_selector: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    ListContainersRequest {
+        1 => filter: Option<ContainerFilter> = message,
+    }
+}
+
+proto_message! {
+    Container {
+        1 => id: String = string,
+        2 => pod_sandbox_id: String = string,
+        3 => metadata: Option<ContainerMetadata> = message,
+        4 => image: Option<ImageSpec> = message,
+        5 => image_ref: String = string,
+        6 => state: i32 = int32,
+        7 => created_at: i64 = int64,
+        8 => labels: BTreeMap<String, String> = string_map,
+        9 => annotations: BTreeMap<String, String> = string_map,
+        10 => image_id: String = string,
+    }
+}
+
+proto_message! {
+    ListContainersResponse {
+        1 => containers: Vec<Container> = messages,
+    }
+}
+
+proto_message! {
+    ContainerStatusRequest {
+        1 => container_id: String = string,
+        2 => verbose: bool = boolean,
+    }
+}
+
+proto_message! {
+    ContainerStatus {
+        1 => id: String = string,
+        2 => metadata: Option<ContainerMetadata> = message,
+        3 => state: i32 = int32,
+        4 => created_at: i64 = int64,
+        5 => started_at: i64 = int64,
+        6 => finished_at: i64 = int64,
+        7 => exit_code: i32 = int32,
+        8 => image: Option<ImageSpec> = message,
+        9 => image_ref: String = string,
+        10 => reason: String = string,
+        11 => message: String = string,
+        12 => labels: BTreeMap<String, String> = string_map,
+        13 => annotations: BTreeMap<String, String> = string_map,
+        15 => log_path: String = string,
+        17 => image_id: String = string,
+    }
+}
+
+proto_message! {
+    ContainerStatusResponse {
+        1 => status: Option<ContainerStatus> = message,
+        2 => info: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    UInt64Value {
+        1 => value: u64 = uint64,
+    }
+}
+
+proto_message! {
+    ContainerAttributes {
+        1 => id: String = string,
+        2 => metadata: Option<ContainerMetadata> = message,
+        3 => labels: BTreeMap<String, String> = string_map,
+        4 => annotations: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    ContainerStats {
+        1 => attributes: Option<ContainerAttributes> = message,
+    }
+}
+
+proto_message! {
+    ContainerStatsRequest {
+        1 => container_id: String = string,
+    }
+}
+
+proto_message! {
+    ContainerStatsResponse {
+        1 => stats: Option<ContainerStats> = message,
+    }
+}
+
+proto_message! {
+    ContainerStatsFilter {
+        1 => id: String = string,
+        2 => pod_sandbox_id: String = string,
+        3 => label_selector: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    ListContainerStatsRequest {
+        1 => filter: Option<ContainerStatsFilter> = message,
+    }
+}
+
+proto_message! {
+    ListContainerStatsResponse {
+        1 => stats: Vec<ContainerStats> = messages,
+    }
+}
+
+proto_message! {
+    PodSandboxAttributes {
+        1 => id: String = string,
+        2 => metadata: Option<PodSandboxMetadata> = message,
+        3 => labels: BTreeMap<String, String> = string_map,
+        4 => annotations: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    PodSandboxStats {
+        1 => attributes: Option<PodSandboxAttributes> = message,
+    }
+}
+
+proto_message! {
+    PodSandboxStatsRequest {
+        1 => pod_sandbox_id: String = string,
+    }
+}
+
+proto_message! {
+    PodSandboxStatsResponse {
+        1 => stats: Option<PodSandboxStats> = message,
+    }
+}
+
+proto_message! {
+    PodSandboxStatsFilter {
+        1 => id: String = string,
+        2 => label_selector: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    ListPodSandboxStatsRequest {
+        1 => filter: Option<PodSandboxStatsFilter> = message,
+    }
+}
+
+proto_message! {
+    ListPodSandboxStatsResponse {
+        1 => stats: Vec<PodSandboxStats> = messages,
+    }
+}
+
+proto_message! {
+    ImageFilter {
+        1 => image: Option<ImageSpec> = message,
+    }
+}
+
+proto_message! {
+    ListImagesRequest {
+        1 => filter: Option<ImageFilter> = message,
+    }
+}
+
+proto_message! {
+    Image {
+        1 => id: String = string,
+        2 => repo_tags: Vec<String> = strings,
+        3 => repo_digests: Vec<String> = strings,
+        4 => size: u64 = uint64,
+        6 => username: String = string,
+        7 => spec: Option<ImageSpec> = message,
+        8 => pinned: bool = boolean,
+    }
+}
+
+proto_message! {
+    ListImagesResponse {
+        1 => images: Vec<Image> = messages,
+    }
+}
+
+proto_message! {
+    ImageStatusRequest {
+        1 => image: Option<ImageSpec> = message,
+        2 => verbose: bool = boolean,
+    }
+}
+
+proto_message! {
+    ImageStatusResponse {
+        1 => image: Option<Image> = message,
+        2 => info: BTreeMap<String, String> = string_map,
+    }
+}
+
+proto_message! {
+    ImageFsInfoRequest {}
+}
+
+proto_message! {
+    FilesystemIdentifier {
+        1 => mountpoint: String = string,
+    }
+}
+
+proto_message! {
+    FilesystemUsage {
+        1 => timestamp: i64 = int64,
+        2 => fs_id: Option<FilesystemIdentifier> = message,
+        3 => used_bytes: Option<UInt64Value> = message,
+        4 => inodes_used: Option<UInt64Value> = message,
+    }
+}
+
+proto_message! {
+    ImageFsInfoResponse {
+        1 => image_filesystems: Vec<FilesystemUsage> = messages,
+    }
+}

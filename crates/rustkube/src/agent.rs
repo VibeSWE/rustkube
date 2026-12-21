@@ -149,6 +149,7 @@ use zeroize::Zeroizing;
 pub mod cluster_settings;
 pub mod control;
 mod cri;
+mod cri_server;
 pub mod default_network;
 pub mod kubelet_endpoint;
 pub mod kubelet_webhook;
@@ -619,6 +620,8 @@ pub struct AgentConfig {
     pub labels: BTreeMap<String, String>,
     /// Kubelet runtime.
     pub runtime: AgentRuntime,
+    /// Opt-in read-only CRI v1 Unix socket exposure (`--expose-cri-socket`, default OFF).
+    pub cri_server: cri_server::ExposeCriSocketConfig,
     /// Exact loopback registry authorities explicitly configured for HTTP.
     pub insecure_registries: Vec<String>,
     /// Explicitly opt in to stripping leading `/` from regular-file and
@@ -729,6 +732,7 @@ impl AgentConfig {
             taints: Vec::new(),
             labels: BTreeMap::new(),
             runtime: AgentRuntime::Fake,
+            cri_server: cri_server::ExposeCriSocketConfig::default(),
             default_cni: true,
             rotation_fraction: DEFAULT_ROTATION_FRACTION,
             cert_expiration: None,
@@ -958,6 +962,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut socket = None;
     let mut cri_endpoint = None;
     let mut cri_staging_root = None;
+    let mut cri_server = cri_server::ExposeCriSocketConfig::default();
     let mut cni_conf = None;
     let mut cni_bin = None;
     let mut insecure_registries = Vec::new();
@@ -1109,6 +1114,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cri-endpoint" => cri_endpoint = Some(PathBuf::from(value)),
             "--cri-staging-root" => cri_staging_root = Some(PathBuf::from(value)),
+            "--expose-cri-socket" => cri_server.socket_path = Some(PathBuf::from(value)),
+            "--cri-socket-mode" => cri_server.socket_mode = Some(cri_server::parse_socket_mode(&value)?),
+            "--cri-socket-allowed-uid" => cri_server.allowed_uids.push(cri_server::parse_allowed_uid(&value)?),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
             "--device-plugin-dir" => {
@@ -1261,6 +1269,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 socket,
                 cri_endpoint,
                 cri_staging_root,
+                cri_server,
                 cni_conf,
                 cni_bin,
                 insecure_registries,
@@ -1341,6 +1350,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             socket,
             cri_endpoint,
             cri_staging_root,
+            cri_server,
             cni_conf,
             cni_bin,
             insecure_registries,
@@ -1378,6 +1388,7 @@ struct CommonFlags {
     socket: Option<PathBuf>,
     cri_endpoint: Option<PathBuf>,
     cri_staging_root: Option<PathBuf>,
+    cri_server: cri_server::ExposeCriSocketConfig,
     cni_conf: Option<PathBuf>,
     cni_bin: Option<PathBuf>,
     insecure_registries: Vec<String>,
@@ -1391,6 +1402,8 @@ struct CommonFlags {
 /// Applies [`CommonFlags`] to `cfg` and validates the result.
 fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     let runtime = cri::select_agent_runtime(&f)?;
+    cri_server::validate_config(&f.cri_server)?;
+    cfg.cri_server = f.cri_server;
     cfg.node_ip_auto = f.node_ip.is_none();
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
@@ -2657,6 +2670,7 @@ impl KubeletEnv for AgentRtEnv {
 struct AgentKubelet {
     kubelet: Kubelet<UnifiedKubeletEnv>,
     is_fake: bool,
+    cri_server: cri_server::CriSocketGuard,
 }
 
 /// Pre-creates the standard kubelet subdirectories (`pods`, `plugins`,
@@ -2996,10 +3010,13 @@ impl AgentKubelet {
                     network = network.with_add_gate(gate.clone());
                 }
                 let network = Arc::new(network);
+                let rt = Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime)));
+                let imgs = Arc::new(NodeImageService::Oci(images));
+                let cri_srv = cri_server::CriSocketGuard::maybe_start(cfg, Arc::clone(&rt), Arc::clone(&imgs))?;
                 let deps = Deps::<UnifiedKubeletEnv> {
                     client: Arc::new(NodeClient::Remote(client)),
-                    runtime: Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime))),
-                    images: Arc::new(NodeImageService::Oci(images)),
+                    runtime: rt,
+                    images: imgs,
                     volumes: Arc::new(NodeVolumeManager::Host(volumes)),
                     network: Arc::new(NodePodNetwork::Cni(network)),
                     clock,
@@ -3011,6 +3028,7 @@ impl AgentKubelet {
                     Self {
                         kubelet,
                         is_fake: false,
+                        cri_server: cri_srv,
                     },
                     NodeRuntime::Rt(runtime),
                     add_gate,
@@ -3037,6 +3055,7 @@ impl AgentKubelet {
     }
 
     async fn shutdown(&self) {
+        self.cri_server.shutdown().await;
         self.kubelet.shutdown().await;
     }
 

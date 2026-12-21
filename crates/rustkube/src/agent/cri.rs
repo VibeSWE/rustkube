@@ -90,10 +90,17 @@ pub(super) fn build_fake_kubelet(
     };
 
     let runtime = Arc::new(FakeRuntime::new(clock.clone()));
+    let rt = Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime)));
+    let imgs = Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default())));
+    let cri_srv = super::cri_server::CriSocketGuard::maybe_start(
+        cfg,
+        Arc::clone(&rt),
+        Arc::clone(&imgs),
+    )?;
     let deps = Deps::<UnifiedKubeletEnv> {
         client: Arc::new(NodeClient::Remote(client)),
-        runtime: Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime))),
-        images: Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default()))),
+        runtime: rt,
+        images: imgs,
         volumes: Arc::new(NodeVolumeManager::Fake(Arc::new(FakeVolumes::default()))),
         network: Arc::new(NodePodNetwork::Fake(Arc::new(
             match cfg.pod_cidr.as_deref() {
@@ -110,6 +117,7 @@ pub(super) fn build_fake_kubelet(
         super::AgentKubelet {
             kubelet,
             is_fake: true,
+            cri_server: cri_srv,
         },
         NodeRuntime::Fake(runtime),
         None,
@@ -199,10 +207,17 @@ pub(super) fn build_cri_kubelet(
     let network = Arc::new(rustkube_server_single::cri::CriRuntimeNetwork::new(
         Arc::clone(&runtime),
     ));
+    let rt = Arc::new(NodePodRuntime::Cri(Arc::clone(&runtime)));
+    let imgs = Arc::new(NodeImageService::Oci(images));
+    let cri_srv = super::cri_server::CriSocketGuard::maybe_start(
+        cfg,
+        Arc::clone(&rt),
+        Arc::clone(&imgs),
+    )?;
     let deps = Deps::<UnifiedKubeletEnv> {
         client: Arc::new(NodeClient::Remote(client)),
-        runtime: Arc::new(NodePodRuntime::Cri(Arc::clone(&runtime))),
-        images: Arc::new(NodeImageService::Oci(images)),
+        runtime: rt,
+        images: imgs,
         volumes: Arc::new(NodeVolumeManager::Host(volumes)),
         network: Arc::new(NodePodNetwork::Cri(network)),
         clock,
@@ -214,6 +229,7 @@ pub(super) fn build_cri_kubelet(
         super::AgentKubelet {
             kubelet,
             is_fake: false,
+            cri_server: cri_srv,
         },
         NodeRuntime::Cri(runtime),
         None,

@@ -189,6 +189,7 @@ members = [
     "crates/rk-device-plugin",
     "crates/rk-shadow-mirror",
     "crates/rustkube-cri-client",
+    "crates/rustkube-cri-server",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
@@ -391,6 +392,7 @@ rk-device-plugin = { path = "crates/rk-device-plugin" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
 rk-csi-local = { path = "crates/rk-csi-local" }
 rustkube-cri-client = { path = "crates/rustkube-cri-client" }
+rustkube-cri-server = { path = "crates/rustkube-cri-server" }
 # External crates — keep this list short. Every addition needs a reason.
 # Wait-free snapshot reads (`ArcSwap::load`) for read-mostly MVCC, RBAC, APF,
 # and catalog state (eliminates shared RwLock reader-count cache-line bouncing

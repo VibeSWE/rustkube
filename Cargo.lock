@@ -2798,6 +2798,7 @@ dependencies = [
  "rustkube",
  "rustkube-anchor",
  "rustkube-cri-client",
+ "rustkube-cri-server",
  "rustkube-kubelet-rt",
  "rustkube-oci",
  "rustkube-rt",
@@ -2847,6 +2848,19 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tower-service",
+]
+
+[[package]]
+name = "rustkube-cri-server"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "rk-csi-node",
+ "rk-kubelet",
+ "rustix 1.1.6",
+ "rustkube-cri-client",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
