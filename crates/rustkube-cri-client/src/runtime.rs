@@ -533,6 +533,9 @@ pub fn security_context(s: &SecurityConfig, ns: NamespaceOption) -> LinuxContain
         seccomp: Some(cri_seccomp(&s.seccomp_profile)),
         apparmor_profile: cri_apparmor_deprecated(&s.apparmor_profile),
         apparmor: cri_apparmor(&s.apparmor_profile),
+        supplemental_groups_policy: crate::proto::SupplementalGroupsPolicy::from(
+            s.supplemental_groups_policy,
+        ) as i32,
     }
 }
 
@@ -2783,6 +2786,15 @@ impl PodRuntime for CriPodRuntime {
 
     async fn device_mappings_support(&self) -> Option<bool> {
         Some(true)
+    }
+
+    async fn supplemental_groups_policy_support(&self) -> Option<bool> {
+        self.client
+            .status(false)
+            .await
+            .ok()
+            .and_then(|r| r.features)
+            .map(|f| f.supplemental_groups_policy)
     }
 
     fn create_sandbox(

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::Quantity;
 
+use crate::allocation::ContainerAlloc;
 use crate::error::Result;
 use crate::eviction::{PodSource, is_critical_pod_with_source};
 use crate::lifecycle::requirements_limits;
@@ -188,11 +189,12 @@ pub fn container_resource_limits(
     requirements_limits(&eff)
 }
 
-/// Aggregated pod-level cgroup limits for a `Guaranteed` QoS pod that specifies
-/// only container-level resources (`!is_pod_level_resources_set(pod)`), matching
-/// upstream `pod_container_manager_linux.go:ResourceConfigForPod`.
+/// Aggregated pod-level cgroup target as a [`ContainerAlloc`] for a
+/// `Guaranteed` QoS pod that specifies only container-level resources
+/// (`!is_pod_level_resources_set(pod)`), matching upstream
+/// `pod_container_manager_linux.go:ResourceConfigForPod`.
 #[must_use]
-pub fn guaranteed_pod_cgroup_limits(pod: &v1::Pod) -> Option<ResourceLimits> {
+pub fn guaranteed_pod_cgroup_alloc(pod: &v1::Pod) -> Option<ContainerAlloc> {
     if is_pod_level_resources_set(pod) || qos_class(pod) != "Guaranteed" {
         return None;
     }
@@ -228,7 +230,32 @@ pub fn guaranteed_pod_cgroup_limits(pod: &v1::Pod) -> Option<ResourceLimits> {
         requests: Some(lims),
         ..v1::ResourceRequirements::default()
     };
-    crate::lifecycle::pod_resource_limits(&reqs).ok()
+    let a = ContainerAlloc::of(&reqs);
+    (!a.is_empty()).then_some(a)
+}
+
+/// Effective pod-level parent cgroup target derived strictly from the accepted
+/// allocation: explicit `pod_alloc` (`spec.resources`) when present, else the
+/// implicit `Guaranteed` pod container-limit aggregation of `pod` (which is
+/// already projected from the accepted container allocations).
+#[must_use]
+pub fn effective_pod_cgroup_alloc(
+    pod: &v1::Pod,
+    pod_alloc: Option<&ContainerAlloc>,
+) -> Option<ContainerAlloc> {
+    if let Some(pa) = pod_alloc {
+        return Some(pa.clone());
+    }
+    guaranteed_pod_cgroup_alloc(pod)
+}
+
+/// Aggregated pod-level cgroup limits for a `Guaranteed` QoS pod that specifies
+/// only container-level resources (`!is_pod_level_resources_set(pod)`), matching
+/// upstream `pod_container_manager_linux.go:ResourceConfigForPod`.
+#[must_use]
+pub fn guaranteed_pod_cgroup_limits(pod: &v1::Pod) -> Option<ResourceLimits> {
+    let a = guaranteed_pod_cgroup_alloc(pod)?;
+    crate::lifecycle::pod_resource_limits(&a.requirements()).ok()
 }
 
 /// Upstream `pkg/kubelet/qos/policy.go` `GetContainerOOMScoreAdjust` (v1.37,
@@ -383,6 +410,36 @@ mod tests {
         assert_eq!(glim.cpu_quota_us, 12_000);
         assert_eq!(glim.cpu_period_us, 100_000);
         assert_eq!(glim.memory_max, 120 * 1024 * 1024);
+
+        let eff = effective_pod_cgroup_alloc(&g, None).expect("implicit guaranteed alloc");
+        assert_eq!(eff.cpu_limit.as_ref().map(Quantity::as_str), Some("120m"));
+        assert_eq!(
+            eff.memory_limit.as_ref().map(Quantity::as_str),
+            Some("120Mi")
+        );
+
+        let explicit = ContainerAlloc::of(&v1::ResourceRequirements {
+            requests: Some(BTreeMap::from([("cpu".to_owned(), q("500m"))])),
+            limits: Some(BTreeMap::from([("cpu".to_owned(), q("500m"))])),
+            ..v1::ResourceRequirements::default()
+        });
+        let eff_explicit =
+            effective_pod_cgroup_alloc(&g, Some(&explicit)).expect("explicit pod alloc wins");
+        assert_eq!(
+            eff_explicit.cpu_limit.as_ref().map(Quantity::as_str),
+            Some("500m")
+        );
+
+        // Burstable pod without explicit spec.resources has no implicit parent cgroup target.
+        let mut burstable = v1::Pod::default();
+        let mut c = ctr("c1", "50m", "64Mi");
+        c.resources
+            .limits
+            .as_mut()
+            .unwrap()
+            .insert("cpu".to_owned(), q("100m"));
+        burstable.spec.containers = Some(vec![c]);
+        assert!(effective_pod_cgroup_alloc(&burstable, None).is_none());
     }
 
     #[test]

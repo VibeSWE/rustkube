@@ -1314,6 +1314,11 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         self.default.device_cgroup_support()
     }
 
+    /// KEP-3619: the default backend's `SupplementalGroupsPolicy` capability.
+    fn supplemental_groups_policy_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        self.default.supplemental_groups_policy_support()
+    }
+
     /// F-303: the default backend applies `AppArmor` profiles.
     fn localhost_apparmor_support(
         &self,

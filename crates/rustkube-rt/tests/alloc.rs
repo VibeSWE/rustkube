@@ -114,7 +114,7 @@ fn exec_child_is_allocation_free() {
             "--",
             "/bin/sh",
             "-c",
-            "env; echo reached-execve",
+            "env; grep ^SigIgn: /proc/self/status; echo reached-execve",
         ])
         .env_clear()
         .env(ROLE, "launcher")
@@ -157,6 +157,16 @@ fn exec_child_is_allocation_free() {
     assert!(
         user_pos < k8s_pos,
         "exec must preserve env insertion order (user_a=b before KUBERNETES_*): {out:?}"
+    );
+    let sigign_hex = out
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .expect("SigIgn line in exec output");
+    let sigign = u64::from_str_radix(sigign_hex.trim(), 16).unwrap();
+    assert_eq!(
+        sigign & (1u64 << (13 - 1)),
+        0,
+        "exec child must inherit SIGPIPE=SIG_DFL, SigIgn={sigign_hex}"
     );
 }
 

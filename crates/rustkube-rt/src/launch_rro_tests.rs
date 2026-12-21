@@ -578,11 +578,44 @@ fn bind_target_on_kernel_interface_fs_is_refused() {
     for ok in [rk_mount::TMPFS_MAGIC, PROC_SUPER_MAGIC, 0x794C_7630, 0xEF53] {
         check_bind_target_fs(ok, Path::new("/data")).unwrap();
     }
-    // Privileged containers still fail closed on cgroup2 even when sysfs
-    // subpaths (e.g. /sys/kernel, /sys/fs/bpf) are permitted outside the
-    // cgroup view.
+    // Astra 6.3 L4: exercise the actual production decision helper for
+    // hardened (non-privileged) vs unhardened (privileged) containers so
+    // reverting the privileged `/sys` submount branch deterministically fails.
+    let non_priv_harden = should_harden_volume_kernel_fs(false);
+    let priv_harden = should_harden_volume_kernel_fs(true);
+    assert!(non_priv_harden);
+    assert!(!priv_harden);
+
+    // Non-privileged rejects both sysfs and cgroup2.
+    assert!(
+        check_bind_target_fs_for_mode(SYSFS_MAGIC, Path::new("/sys/kernel"), non_priv_harden)
+            .is_err()
+    );
+    assert!(
+        check_bind_target_fs_for_mode(
+            CGROUP2_SUPER_MAGIC,
+            Path::new("/sys/fs/cgroup"),
+            non_priv_harden
+        )
+        .is_err()
+    );
+
+    // Privileged allows sysfs subpaths outside the cgroup view (e.g. /sys/kernel,
+    // /sys/fs/bpf, iSCSI /sys/devices), while STILL failing closed on cgroup2.
+    check_bind_target_fs_for_mode(SYSFS_MAGIC, Path::new("/sys/kernel"), priv_harden)
+        .expect("privileged container may bind-mount /sys/kernel");
+    check_bind_target_fs_for_mode(SYSFS_MAGIC, Path::new("/sys/fs/bpf"), priv_harden)
+        .expect("privileged container may bind-mount /sys/fs/bpf");
+    assert!(
+        check_bind_target_fs_for_mode(
+            CGROUP2_SUPER_MAGIC,
+            Path::new("/sys/fs/cgroup"),
+            priv_harden
+        )
+        .is_err(),
+        "privileged container must still refuse cgroup2 targets"
+    );
     assert!(!is_cgroup_view_path(Path::new("/sys/kernel")));
     assert!(!is_cgroup_view_path(Path::new("/sys/fs/bpf")));
     assert!(is_cgroup_view_path(Path::new("/sys/fs/cgroup")));
-    assert!(check_bind_target_fs(CGROUP2_SUPER_MAGIC, Path::new("/sys/fs/cgroup")).is_err());
 }

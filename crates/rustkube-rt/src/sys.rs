@@ -267,6 +267,8 @@ impl OrderedExec {
             argv.push(CString::new(a.as_bytes()).map_err(|_e| bad("argv contains NUL"))?);
         }
         let mut pairs: Vec<(String, String)> = Vec::with_capacity(env_in.len() + 2);
+        let mut index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(env_in.len() + 2);
         let (mut has_path, mut has_home) = (false, false);
         for e in env_in {
             let b = e.as_encoded_bytes();
@@ -281,20 +283,26 @@ impl OrderedExec {
             };
             has_path |= k == "PATH";
             has_home |= k == "HOME";
-            match pairs.iter_mut().find(|(ek, _)| ek == k) {
-                Some(slot) => v.clone_into(&mut slot.1),
-                None => pairs.push((k.to_owned(), v.to_owned())),
+            if let Some(&pos) = index.get(k) {
+                if let Some(slot) = pairs.get_mut(pos) {
+                    v.clone_into(&mut slot.1);
+                }
+            } else {
+                let pos = pairs.len();
+                pairs.push((k.to_owned(), v.to_owned()));
+                index.insert(k, pos);
             }
         }
         if !has_path {
+            index.insert("PATH", pairs.len());
             pairs.push(("PATH".to_owned(), default_path.to_owned()));
         }
         if !has_home {
             pairs.push(("HOME".to_owned(), default_home.to_owned()));
         }
-        let path_value = pairs
-            .iter()
-            .find(|(k, _)| k == "PATH")
+        let path_value = index
+            .get("PATH")
+            .and_then(|&pos| pairs.get(pos))
             .map(|(_, v)| v.as_bytes().to_vec())
             .unwrap_or_default();
         let mut envp = Vec::with_capacity(pairs.len());
@@ -322,6 +330,16 @@ impl OrderedExec {
     /// Replaces the current process image via `execve(2)` using the exact
     /// insertion-ordered `envp`. Async-signal-safe and allocation-free.
     pub(crate) fn exec_in_place(&self) -> io::Error {
+        // Restore `SIGPIPE` to `SIG_DFL` before direct `execve(2)`: Rust's
+        // startup sets `SIGPIPE` to `SIG_IGN`, whereas `std::process::Command`
+        // resets it to `SIG_DFL` for child processes. Direct `init` and
+        // `pre_exec` callers share this path, so resetting here keeps both
+        // consistent with zero heap allocations.
+        // SAFETY: installs the kernel-handled `SIG_DFL` disposition — no user
+        // signal handler runs, async-signal-safe, allocation-free.
+        unsafe {
+            let _ = signal(SIGPIPE, SIG_DFL);
+        }
         let argv = self.argv_ptrs.as_ptr().cast::<*const c_char>();
         let envp = self.envp_ptrs.as_ptr().cast::<*const c_char>();
         let prog_bytes = self.prog.as_bytes();
@@ -522,8 +540,12 @@ unsafe extern "C" {
     fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
 }
 
+/// `SIGPIPE` (`asm-generic/signal.h`, all supported architectures).
+const SIGPIPE: core::ffi::c_int = 13;
 /// `SIGCHLD` (`asm-generic/signal.h`, all supported architectures).
 const SIGCHLD: core::ffi::c_int = 17;
+/// `SIG_DFL` (`(__sighandler_t)0`).
+const SIG_DFL: usize = 0;
 /// `SIG_IGN` (`(__sighandler_t)1`).
 const SIG_IGN: usize = 1;
 /// `SIG_ERR` (`(__sighandler_t)-1`).
@@ -1480,18 +1502,189 @@ mod tests {
 
     #[test]
     fn ordered_exec_preserves_env_insertion_order() {
-        let env = ["user_a=b", "KUBERNETES_SERVICE_HOST=10.0.0.1", "PATH=/bin"].map(OsString::from);
+        let env = [
+            "user_a=first",
+            "KUBERNETES_SERVICE_HOST=10.0.0.1",
+            "user_a=last",
+            "PATH=/first",
+            "EXTRA=1",
+            "PATH=/bin",
+        ]
+        .map(OsString::from);
         let exec =
             OrderedExec::from_parts(&[OsString::from("env")], &env, "/usr/bin", "/").unwrap();
         let envs: Vec<&str> = exec._envp.iter().map(|c| c.to_str().unwrap()).collect();
         assert_eq!(
             envs,
             vec![
-                "user_a=b",
+                "user_a=last",
                 "KUBERNETES_SERVICE_HOST=10.0.0.1",
                 "PATH=/bin",
+                "EXTRA=1",
                 "HOME=/"
             ]
         );
+        assert_eq!(exec.path_value, b"/bin");
+    }
+
+    #[test]
+    fn ordered_exec_path_and_error_semantics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("rk-ordered-exec-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        let d_noexec = base.join("noexec");
+        let d_badfmt = base.join("badfmt");
+        let d_good = base.join("good");
+        std::fs::create_dir_all(&d_noexec).unwrap();
+        std::fs::create_dir_all(&d_badfmt).unwrap();
+        std::fs::create_dir_all(&d_good).unwrap();
+
+        let noexec_file = d_noexec.join("tool");
+        std::fs::write(&noexec_file, b"#!/bin/sh\necho no\n").unwrap();
+        std::fs::set_permissions(&noexec_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let badfmt_file = d_badfmt.join("badbin");
+        std::fs::write(&badfmt_file, b"not-an-elf-or-shebang\n").unwrap();
+        std::fs::set_permissions(&badfmt_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Save and restore test-runner SIGPIPE since `exec_in_place` resets it to SIG_DFL.
+        // SAFETY: `signal(SIGPIPE, ...)` with saved kernel disposition.
+        let saved_sigpipe = unsafe { signal(SIGPIPE, SIG_IGN) };
+
+        // 1. Empty PATH= returns ENOENT without searching CWD or default_path.
+        let empty_path = OrderedExec::from_parts(
+            &[OsString::from("tool")],
+            &[OsString::from("PATH=")],
+            "/bin",
+            "/",
+        )
+        .unwrap();
+        assert_eq!(empty_path.path_value, b"");
+        assert_eq!(
+            empty_path.exec_in_place().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+
+        // 2. Missing executable across non-empty PATH returns ENOENT.
+        let missing = OrderedExec::from_parts(
+            &[OsString::from("definitely-missing-binary-xyz")],
+            &[OsString::from(format!("PATH={}", d_good.display()))],
+            "/bin",
+            "/",
+        )
+        .unwrap();
+        assert_eq!(missing.exec_in_place().raw_os_error(), Some(libc::ENOENT));
+
+        // 3. Non-executable candidate in PATH returns EACCES when no later dir succeeds.
+        let eacces = OrderedExec::from_parts(
+            &[OsString::from("tool")],
+            &[OsString::from(format!(
+                "PATH={}:{}",
+                d_noexec.display(),
+                d_good.display()
+            ))],
+            "/bin",
+            "/",
+        )
+        .unwrap();
+        assert_eq!(eacces.exec_in_place().raw_os_error(), Some(libc::EACCES));
+
+        // 4. Executable text file without recognized header returns ENOEXEC (no sh fallback).
+        let enoexec = OrderedExec::from_parts(
+            &[OsString::from("badbin")],
+            &[OsString::from(format!("PATH={}", d_badfmt.display()))],
+            "/bin",
+            "/",
+        )
+        .unwrap();
+        assert_eq!(enoexec.exec_in_place().raw_os_error(), Some(libc::ENOEXEC));
+
+        // SAFETY: restore saved SIGPIPE disposition.
+        unsafe {
+            let _ = signal(SIGPIPE, saved_sigpipe);
+        }
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn ordered_exec_restores_sigpipe_default_for_direct_init_and_exec() {
+        use std::process::{Command, Stdio};
+
+        const INNER: &str = "RK_TEST_ORDERED_EXEC_SIGPIPE";
+        const NAME: &str =
+            "sys::tests::ordered_exec_restores_sigpipe_default_for_direct_init_and_exec";
+
+        if let Ok(mode) = std::env::var(INNER) {
+            // Explicitly set SIGPIPE=SIG_IGN (as Rust's runtime does on startup)
+            // before invoking OrderedExec so the test proves restoration.
+            // SAFETY: installs kernel-handled SIG_IGN disposition.
+            unsafe {
+                let _ = signal(SIGPIPE, SIG_IGN);
+            }
+            let argv = [
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("printf '\\n'; grep ^SigIgn: /proc/self/status"),
+            ];
+            let env = [OsString::from("PATH=/usr/bin:/bin")];
+            let exec = OrderedExec::from_parts(&argv, &env, "/usr/bin:/bin", "/").unwrap();
+            match mode.as_str() {
+                "direct_init" => {
+                    let e = exec.exec_in_place();
+                    panic!("direct exec_in_place failed: {e}");
+                }
+                "spawn_exec" => {
+                    use std::os::unix::process::CommandExt;
+
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.stdin(Stdio::null()).stdout(Stdio::inherit());
+                    // SAFETY: `pre_exec` performs only async-signal-safe `signal`
+                    // + `OrderedExec::exec_in_place` with zero heap allocation.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            // Explicitly re-ignore SIGPIPE after `Command::spawn`'s
+                            // own reset so the test proves `exec_in_place` restores it.
+                            let _ = signal(SIGPIPE, SIG_IGN);
+                            Err(exec.exec_in_place())
+                        });
+                    }
+                    let st = cmd.status().unwrap();
+                    assert!(st.success(), "spawn_exec child failed: {st}");
+                }
+                other => panic!("unexpected mode {other:?}"),
+            }
+            return;
+        }
+
+        const SIGPIPE_MASK: u64 = 1u64 << (13 - 1);
+        for mode in ["direct_init", "spawn_exec"] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(INNER, mode)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed ({}): stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let hex = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("SigIgn:"))
+                .map_or_else(
+                    || panic!("no SigIgn line in mode={mode}: {stdout:?}"),
+                    str::trim,
+                );
+            let sigign = u64::from_str_radix(hex, 16).unwrap();
+            assert_eq!(
+                sigign & SIGPIPE_MASK,
+                0,
+                "mode={mode}: SIGPIPE must be SIG_DFL (not ignored) in child, SigIgn={hex}"
+            );
+        }
     }
 }

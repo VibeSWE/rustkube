@@ -118,16 +118,23 @@ pub fn resource_field_value(
             format!("bad resource {:?}", sel.resource),
         ));
     }
-    let q = quantity_of(&c.resources, which, res).or_else(|| {
-        if which == "limits" {
-            pod.spec
-                .resources
-                .as_deref()
-                .and_then(|r| quantity_of(r, "limits", res))
-        } else {
-            None
-        }
-    });
+    let q = if which == "limits" {
+        quantity_of(&c.resources, "limits", res)
+            .filter(|q| !q.is_zero())
+            .or_else(|| {
+                matches!(res, "cpu" | "memory")
+                    .then(|| {
+                        pod.spec
+                            .resources
+                            .as_deref()
+                            .and_then(|r| quantity_of(r, "limits", res))
+                            .filter(|q| !q.is_zero())
+                    })
+                    .flatten()
+            })
+    } else {
+        quantity_of(&c.resources, which, res)
+    };
     match res {
         "cpu" => {
             let milli = q
@@ -265,5 +272,112 @@ mod tests {
             resource_field_value(&pod, "app", &mem_sel, &facts).unwrap(),
             "16000000000"
         );
+    }
+
+    #[test]
+    fn resource_field_limit_fallback_matrix_filters_explicit_zero() {
+        let facts = PodRuntimeFacts {
+            node_cpu_millis: 4_000,
+            node_memory_bytes: 16_000_000_000,
+            ..PodRuntimeFacts::default()
+        };
+        let cpu_sel = v1::ResourceFieldSelector {
+            resource: "limits.cpu".to_owned(),
+            ..v1::ResourceFieldSelector::default()
+        };
+        let mem_sel = v1::ResourceFieldSelector {
+            resource: "limits.memory".to_owned(),
+            ..v1::ResourceFieldSelector::default()
+        };
+        let req_cpu_sel = v1::ResourceFieldSelector {
+            resource: "requests.cpu".to_owned(),
+            ..v1::ResourceFieldSelector::default()
+        };
+
+        let make_pod = |ctr_cpu: Option<&str>,
+                        pod_cpu: Option<&str>,
+                        ctr_mem: Option<&str>,
+                        pod_mem: Option<&str>| {
+            let mut ctr_limits = std::collections::BTreeMap::new();
+            if let Some(v) = ctr_cpu {
+                ctr_limits.insert("cpu".to_owned(), Quantity::parse(v).unwrap());
+            }
+            if let Some(v) = ctr_mem {
+                ctr_limits.insert("memory".to_owned(), Quantity::parse(v).unwrap());
+            }
+            let mut pod_limits = std::collections::BTreeMap::new();
+            if let Some(v) = pod_cpu {
+                pod_limits.insert("cpu".to_owned(), Quantity::parse(v).unwrap());
+            }
+            if let Some(v) = pod_mem {
+                pod_limits.insert("memory".to_owned(), Quantity::parse(v).unwrap());
+            }
+            let mut pod = v1::Pod::default();
+            pod.spec.containers = Some(vec![v1::Container {
+                name: "app".to_owned(),
+                resources: v1::ResourceRequirements {
+                    limits: (!ctr_limits.is_empty()).then_some(ctr_limits),
+                    requests: Some([("cpu".to_owned(), Quantity::parse("0").unwrap())].into()),
+                    ..v1::ResourceRequirements::default()
+                },
+                ..v1::Container::default()
+            }]);
+            if !pod_limits.is_empty() {
+                pod.spec.resources = Some(Box::new(v1::ResourceRequirements {
+                    limits: Some(pod_limits),
+                    ..v1::ResourceRequirements::default()
+                }));
+            }
+            pod
+        };
+
+        // Complete 3x3 matrix: container in {absent, 0, positive} x pod in {absent, 0, positive}.
+        let cpu_cases = [
+            (None, None, "4"),
+            (None, Some("0"), "4"),
+            (None, Some("0m"), "4"),
+            (None, Some("2"), "2"),
+            (Some("0"), None, "4"),
+            (Some("0m"), Some("0"), "4"),
+            (Some("0"), Some("2"), "2"),
+            (Some("1"), None, "1"),
+            (Some("1"), Some("0"), "1"),
+            (Some("1"), Some("2"), "1"),
+        ];
+        for (ctr_cpu, pod_cpu, want) in cpu_cases {
+            let pod = make_pod(ctr_cpu, pod_cpu, None, None);
+            assert_eq!(
+                resource_field_value(&pod, "app", &cpu_sel, &facts).unwrap(),
+                want,
+                "limits.cpu for ctr={ctr_cpu:?} pod={pod_cpu:?}"
+            );
+            // requests.cpu=0 never falls back to pod limit or node allocatable.
+            assert_eq!(
+                resource_field_value(&pod, "app", &req_cpu_sel, &facts).unwrap(),
+                "0",
+                "requests.cpu for ctr={ctr_cpu:?} pod={pod_cpu:?}"
+            );
+        }
+
+        let mem_cases = [
+            (None, None, "16000000000"),
+            (None, Some("0"), "16000000000"),
+            (None, Some("0Mi"), "16000000000"),
+            (None, Some("512Mi"), "536870912"),
+            (Some("0"), None, "16000000000"),
+            (Some("0Mi"), Some("0"), "16000000000"),
+            (Some("0"), Some("512Mi"), "536870912"),
+            (Some("256Mi"), None, "268435456"),
+            (Some("256Mi"), Some("0"), "268435456"),
+            (Some("256Mi"), Some("512Mi"), "268435456"),
+        ];
+        for (ctr_mem, pod_mem, want) in mem_cases {
+            let pod = make_pod(None, None, ctr_mem, pod_mem);
+            assert_eq!(
+                resource_field_value(&pod, "app", &mem_sel, &facts).unwrap(),
+                want,
+                "limits.memory for ctr={ctr_mem:?} pod={pod_mem:?}"
+            );
+        }
     }
 }

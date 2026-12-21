@@ -234,6 +234,10 @@ impl PodRuntime for NodePodRuntime {
         dispatch_rt_async!(self, r => r.device_cgroup_support())
     }
 
+    async fn supplemental_groups_policy_support(&self) -> Option<bool> {
+        dispatch_rt_async!(self, r => r.supplemental_groups_policy_support())
+    }
+
     fn supports_pid_target(&self) -> bool {
         dispatch_rt!(self, r => r.supports_pid_target())
     }

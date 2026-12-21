@@ -84,6 +84,9 @@ pub struct NodeHealth {
     /// F-301 [`HealthSnapshot::device_cgroup`]: 0 not reported, 1 attached,
     /// 2 not attached.
     device_cgroup: AtomicU8,
+    /// KEP-3619 [`HealthSnapshot::supplemental_groups_policy`]: 0 not reported,
+    /// 1 supported, 2 unsupported.
+    supplemental_groups_policy: AtomicU8,
     changed: Notify,
 }
 
@@ -101,6 +104,7 @@ impl Default for NodeHealth {
             pod_network_holds: AtomicU8::new(0),
             localhost_apparmor: AtomicU8::new(0),
             device_cgroup: AtomicU8::new(0),
+            supplemental_groups_policy: AtomicU8::new(0),
             changed: Notify::new(),
         }
     }
@@ -142,6 +146,10 @@ pub struct HealthSnapshot {
     /// reported (a runtime without one, or no answer yet), and the condition
     /// keeps its last reported status.
     pub device_cgroup: Option<bool>,
+    /// KEP-3619: whether the container runtime advertises support for
+    /// `PodSecurityContext.supplementalGroupsPolicy` (`None`: not reported,
+    /// omitting `Node.status.features`).
+    pub supplemental_groups_policy: Option<bool>,
 }
 
 impl HealthSnapshot {
@@ -331,6 +339,19 @@ impl NodeHealth {
             self.changed.notify_one();
         }
     }
+    /// KEP-3619: the runtime's `SupplementalGroupsPolicy` capability
+    /// (`Some(true)` / `Some(false)` advertised in `Node.status.features`;
+    /// `None` omits it).
+    pub fn set_supplemental_groups_policy(&self, supported: Option<bool>) {
+        let v = match supported {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        if self.supplemental_groups_policy.swap(v, Ordering::SeqCst) != v {
+            self.changed.notify_one();
+        }
+    }
     /// Holds new pod networks for `reason` ([`HealthSnapshot::pod_network_holds`]).
     pub fn hold_pod_network(&self, reason: PodNetworkHold) {
         if self
@@ -374,6 +395,12 @@ impl NodeHealth {
                 _ => None,
             },
             device_cgroup: match self.device_cgroup.load(Ordering::SeqCst) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
+            supplemental_groups_policy: match self.supplemental_groups_policy.load(Ordering::SeqCst)
+            {
                 1 => Some(true),
                 2 => Some(false),
                 _ => None,
@@ -488,10 +515,12 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
     }
 }
 
-fn node_features() -> Option<Box<v1::NodeFeatures>> {
-    Some(Box::new(v1::NodeFeatures {
-        supplemental_groups_policy: Some(true),
-    }))
+fn node_features(health: HealthSnapshot) -> Option<Box<v1::NodeFeatures>> {
+    health.supplemental_groups_policy.map(|supported| {
+        Box::new(v1::NodeFeatures {
+            supplemental_groups_policy: Some(supported),
+        })
+    })
 }
 
 /// Builds the initial `Node` object for registration.
@@ -526,7 +555,7 @@ pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) 
             },
         },
         node_info: node_info(cfg),
-        features: node_features(),
+        features: node_features(health),
         ..v1::NodeStatus::default()
     };
     node
@@ -968,7 +997,7 @@ fn build_node_status_patch(
         node_info: node_info(cfg),
         volumes_in_use: volumes_in_use.to_vec(),
         runtime_handlers: runtime_handlers.map(ToOwned::to_owned).unwrap_or_default(),
-        features: node_features(),
+        features: node_features(health),
         ..v1::NodeStatus::default()
     };
     let mut status_json = crate::api::encode_json_bytes(&patch_status)
@@ -1912,5 +1941,49 @@ mod tests {
             to_time(monotonic_heartbeat_time(&conds_ahead, t10)).unix_seconds(),
             13
         );
+    }
+
+    #[test]
+    fn node_features_follows_runtime_supplemental_groups_policy_capability() {
+        let cfg = KubeletConfig::new("n1");
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        let sgp = |n: &v1::Node| {
+            n.status
+                .features
+                .as_deref()
+                .and_then(|f| f.supplemental_groups_policy)
+        };
+
+        assert_eq!(build_node(&cfg, h.snapshot(), now).status.features, None);
+        for want in [false, true] {
+            h.set_supplemental_groups_policy(Some(want));
+            assert_eq!(sgp(&build_node(&cfg, h.snapshot(), now)), Some(want));
+        }
+
+        let (cap, alloc) = node_resources(&cfg);
+        let patch_str = |supported| {
+            let snap = HealthSnapshot {
+                supplemental_groups_policy: supported,
+                ..HealthSnapshot::default()
+            };
+            let p = build_node_status_patch(
+                &cfg,
+                "1",
+                &[],
+                snap,
+                now,
+                &[],
+                cap.clone(),
+                alloc.clone(),
+                &[],
+                None,
+            )
+            .unwrap();
+            String::from_utf8(p.bytes.to_vec()).unwrap()
+        };
+        assert!(patch_str(Some(false)).contains(r#""supplementalGroupsPolicy":false"#));
+        assert!(patch_str(Some(true)).contains(r#""supplementalGroupsPolicy":true"#));
+        assert!(!patch_str(None).contains("supplementalGroupsPolicy"));
     }
 }

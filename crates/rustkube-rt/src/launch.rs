@@ -3201,31 +3201,32 @@ pub fn check_container_cgroup2(
     check_cgroup2_mount_flags(flags)
 }
 
-/// A volume is never attached onto a kernel-interface filesystem the
-/// launcher mounted for the container: the **pinned** target fd's `f_type`
-/// must be neither `sysfs` (`SYSFS_MAGIC`) nor `cgroup2`
-/// (`CGROUP2_SUPER_MAGIC`) — directory or single file alike.
-///
-/// # Errors
-/// The target lies on sysfs or cgroup2.
-pub fn check_bind_target_fs(f_type: i64, dst: &Path) -> io::Result<()> {
+/// Rejects `cgroup2` always and `sysfs` when `harden_kernel_fs` is true.
+pub(crate) fn check_bind_target_fs_for_mode(
+    f_type: i64,
+    dst: &Path,
+    harden_kernel_fs: bool,
+) -> io::Result<()> {
     let (fs, hint) = match f_type {
         CGROUP2_SUPER_MAGIC => ("cgroup2 (/sys/fs/cgroup)", ""),
-        SYSFS_MAGIC => (
+        SYSFS_MAGIC if harden_kernel_fs => (
             "sysfs (/sys)",
             " (RustKube already mounts /sys read-only; remove redundant identical read-only \
              /sys hostPath mounts such as /sys/class/drm)",
         ),
         _ => return Ok(()),
     };
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!(
-            "mount destination {} lies on the container's {fs}: volumes never cover \
-             kernel interfaces{hint}",
-            dst.display()
-        ),
-    ))
+    let d = dst.display();
+    Err(bad(&format!(
+        "mount destination {d} lies on the container's {fs}: volumes never cover kernel interfaces{hint}"
+    )))
+}
+
+/// Rejects `sysfs` and `cgroup2` bind targets (`harden_kernel_fs = true`).
+/// # Errors
+/// The target lies on sysfs or cgroup2.
+pub fn check_bind_target_fs(f_type: i64, dst: &Path) -> io::Result<()> {
+    check_bind_target_fs_for_mode(f_type, dst, true)
 }
 
 /// `true` if the container destination with normal components `comps` is
@@ -5022,9 +5023,7 @@ fn apply_bind_mounts(
         // Astra R2 #3: pinned target never lies on cgroup2, or on sysfs when hardened.
         #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
         let target_fs = rustix::fs::fstatfs(&target)?.f_type as i64;
-        if harden_kernel_fs || target_fs == CGROUP2_SUPER_MAGIC {
-            check_bind_target_fs(target_fs, &m.container_path)?;
-        }
+        check_bind_target_fs_for_mode(target_fs, &m.container_path, harden_kernel_fs)?;
         check_attach_parent(m, target.as_fd(), mi)?;
         let propagation = m.propagation.propagation();
         let (fd, mount_id) = match src.tree {
@@ -13683,7 +13682,7 @@ mod tests {
         );
         // Astra R2 #3: the pinned target is inspected between open and attach.
         let open_at = binds.find("open_mount_target_for(").expect("open target");
-        let check_at = binds.find("check_bind_target_fs(").expect("fd fs check");
+        let check_at = binds.find("check_bind_target_fs_for_mode(").expect("fd fs");
         let attach_at = binds.find(".attach(").expect("attach");
         assert!(open_at < check_at && check_at < attach_at);
         assert!(

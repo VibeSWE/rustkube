@@ -1199,10 +1199,16 @@ pub fn security_config_with_seccomp_default(
     let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc, seccomp_default)?;
     let apparmor_profile = crate::apparmor::resolve(pod, &c.name, csc)
         .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
+    let supplemental_groups_policy = match psc.and_then(|s| s.supplemental_groups_policy.as_deref())
+    {
+        Some("Strict") => crate::runtime::SupplementalGroupsPolicy::Strict,
+        _ => crate::runtime::SupplementalGroupsPolicy::Merge,
+    };
     Ok(SecurityConfig {
         uid,
         gid,
         groups,
+        supplemental_groups_policy,
         readonly_rootfs: csc
             .and_then(|s| s.read_only_root_filesystem)
             .unwrap_or(false),
