@@ -8550,6 +8550,10 @@ mod legacy_kubelet_path_tests {
             Path::new("/data/kubelet/plugins_registry")
         );
         assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/pod-resources/kubelet.sock"),
+            Path::new("/data/kubelet/pod-resources/kubelet.sock")
+        );
+        assert_eq!(
             mgr.host_path_for("/var/lib/kubelet/plugins/csi-mock/csi.sock"),
             Path::new("/data/kubelet/csi/plugins/csi-mock/csi.sock")
         );
