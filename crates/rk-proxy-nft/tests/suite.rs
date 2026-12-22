@@ -7751,6 +7751,8 @@ fn dual_stack_load_balancer_source_ranges_fail_closed_for_omitted_family() {
     );
 }
 
+#[path = "suite/localhost_np.rs"]
+mod localhost_np;
 #[path = "suite/udp_r10.rs"]
 mod udp_r10;
 #[path = "suite/udp_r11.rs"]

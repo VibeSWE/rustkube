@@ -4244,7 +4244,7 @@ async fn start_proxy(
                 ))
             })?;
             let ctl = ProxyController::new(
-                pcfg.without_health_check_server(),
+                pcfg.without_host_listeners(),
                 NodeNftBackend::Netlink(backend),
             )
             .map_err(|e| agent_err(format!("start proxy: {e}")))?;
@@ -4255,7 +4255,7 @@ async fn start_proxy(
                 .acquire_table_ownership(&table)
                 .map_err(|e| agent_err(format!("proxy table ownership: {e}")))?;
             let ctl = ProxyController::new(
-                pcfg.without_health_check_server(),
+                pcfg.without_host_listeners(),
                 NodeNftBackend::Fake(Arc::clone(backend)),
             )
             .map_err(|e| agent_err(format!("start proxy: {e}")))?;

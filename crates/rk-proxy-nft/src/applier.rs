@@ -719,6 +719,7 @@ pub struct ProxyNftApplier<B> {
     tailscale: TailscaleConfig,
     cluster_cidrs: Vec<IpCidr>,
     node_port_addresses: Vec<IpAddr>,
+    localhost_node_ports: bool,
     conntrack_cleaner: Option<Box<dyn ConntrackCleaner>>,
     /// RC16FC-07: the upstream cleanup filter of the last committed state
     /// ([`UdpStaleFilter::for_state`]), `None` before this applier's first
@@ -894,6 +895,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             tailscale,
             cluster_cidrs: Vec::new(),
             node_port_addresses: Vec::new(),
+            localhost_node_ports: false,
             conntrack_cleaner,
             udp_committed: None,
             udp_slices_seen: None,
@@ -918,6 +920,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         applier
             .node_port_addresses
             .clone_from(&config.node_port_addresses);
+        applier.localhost_node_ports = config.localhost_node_ports;
         Ok(applier)
     }
 
@@ -1087,6 +1090,7 @@ impl<B> ProxyNftApplier<B> {
             tailscale: self.tailscale.clone(),
             cluster_cidrs: self.cluster_cidrs.clone(),
             node_port_addresses: self.node_port_addresses.clone(),
+            localhost_node_ports: self.localhost_node_ports,
             ..ProxyConfig::default()
         }
     }
@@ -1096,11 +1100,13 @@ impl<B> ProxyNftApplier<B> {
         self.cluster_cidrs.clone_from(&config.cluster_cidrs);
         self.node_port_addresses
             .clone_from(&config.node_port_addresses);
+        self.localhost_node_ports = config.localhost_node_ports;
     }
 
     fn config_differs_from(&self, config: &ProxyConfig) -> bool {
         self.cluster_cidrs != config.cluster_cidrs
             || self.node_port_addresses != config.node_port_addresses
+            || self.localhost_node_ports != config.localhost_node_ports
             || self.tailscale != config.tailscale
     }
 }
@@ -2595,11 +2601,17 @@ fn queue_generation_dispatch_chains(
     }
 
     // NAT dispatch chain (`disp_nat_g<N>`, jumped to by `prerouting` and `output`).
-    let nat_rules = [
+    let localhost_rules = [IpFamily::V4, IpFamily::V6]
+        .into_iter()
+        .filter(|&family| config.localhost_node_port_addr(family).is_some())
+        .map(build_localhost_tcp_return_rule);
+    let vip_rules = [
         build_vip_vmap_rule(IpFamily::V4, gen_names),
         build_vip_single_dnat_dispatch_rule(IpFamily::V4, gen_names, !cidrs_v4.is_empty()),
         build_vip_vmap_rule(IpFamily::V6, gen_names),
         build_vip_single_dnat_dispatch_rule(IpFamily::V6, gen_names, !cidrs_v6.is_empty()),
+    ];
+    let nodeport_rules = [
         build_nodeport_vmap_rule(
             IpFamily::V4,
             gen_names,
@@ -2613,7 +2625,12 @@ fn queue_generation_dispatch_chains(
             has_explicit_np_addrs,
         )?,
     ];
-    for rule in nat_rules {
+    // Only NodePort rules follow the loopback returns: a VIP match stays first.
+    for rule in vip_rules
+        .into_iter()
+        .chain(localhost_rules)
+        .chain(nodeport_rules)
+    {
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
             table: table.to_string(),
@@ -4346,6 +4363,43 @@ fn build_vip_single_dnat_rule(
         flags: None,
     });
     push_dnat_from_reg1(&mut exprs, family, mark);
+    exprs
+}
+
+/// `meta l4proto tcp ip daddr 127.0.0.0/8 return` (`ip6 daddr ::1`): the
+/// userspace proxy's listener takes the connection, not the NodePort rules.
+fn build_localhost_tcp_return_rule(family: IpFamily) -> Vec<NftExpr> {
+    let mut exprs = Vec::with_capacity(8);
+    push_nfproto_match(&mut exprs, family);
+    exprs.push(NftExpr::MetaLoad {
+        key: NFT_META_L4PROTO,
+        dreg: NFT_REG_1,
+    });
+    exprs.push(NftExpr::Cmp {
+        sreg: NFT_REG_1,
+        op: NFT_CMP_EQ,
+        data: vec![Protocol::Tcp.number()],
+    });
+    let (offset, prefix) = match family {
+        IpFamily::V4 => (16, vec![127]),
+        IpFamily::V6 => (24, Ipv6Addr::LOCALHOST.octets().to_vec()),
+    };
+    exprs.push(NftExpr::PayloadLoad {
+        base: NFT_PAYLOAD_NETWORK_HEADER,
+        offset,
+        // 127.0.0.0/8 is the first address byte.
+        len: if family == IpFamily::V4 { 1 } else { 16 },
+        dreg: NFT_REG_1,
+    });
+    exprs.push(NftExpr::Cmp {
+        sreg: NFT_REG_1,
+        op: NFT_CMP_EQ,
+        data: prefix,
+    });
+    exprs.push(NftExpr::ImmediateVerdict {
+        code: NFT_RETURN,
+        chain: None,
+    });
     exprs
 }
 

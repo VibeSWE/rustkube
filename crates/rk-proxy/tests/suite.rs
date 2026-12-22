@@ -45,6 +45,9 @@ use rk_proxy_nft::{
     SET_SVC_VMAP_V4, encode_endpoint_v4, encode_svc_key_v4,
 };
 
+#[path = "suite/localhost_np.rs"]
+mod localhost_np;
+
 fn build_service(ns: &str, name: &str, rv: &str, spec: ServiceSpec) -> Service {
     Service {
         metadata: ObjectMeta {
