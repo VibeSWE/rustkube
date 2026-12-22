@@ -8,7 +8,7 @@ and proves the three exit criteria end to end:
 
 1. Served bootstrap: `flowcontrol.apiserver.k8s.io/v1` is discoverable and serves
    the 11 upstream bootstrap FlowSchemas and 8 PriorityLevelConfigurations (exact
-   upstream v1.37.3 specs, `apf.kubernetes.io/autoupdate-spec: "true"`, `Dangling`
+   upstream v1.37.4 specs, `apf.kubernetes.io/autoupdate-spec: "true"`, `Dangling`
    status written by the config consumer, kubectl tables). Admin edits are honoured
    the upstream way: a mandatory spec edit is rejected, a suggested object whose
    auto-update annotation is `false` keeps the admin spec across a restart, and a
@@ -64,7 +64,7 @@ HDR_PL = "x-kubernetes-pf-prioritylevel-uid"
 KUBECTL_SLOT = "1.37"
 KUBECTL_VERSION = "v1.37.3"
 
-# Upstream v1.37.3 `apiserver/pkg/apis/flowcontrol/bootstrap/default.go`.
+# Upstream v1.37.4 `apiserver/pkg/apis/flowcontrol/bootstrap/default.go`.
 # name -> (priority level, matchingPrecedence, distinguisher type or None)
 FS_EXPECT: dict[str, tuple[str, int, str | None]] = {
     "exempt": ("exempt", 1, None),
@@ -961,7 +961,7 @@ class Gate:
             return True
 
         wait_until("bootstrap FlowSchemas/PriorityLevelConfigurations", 60.0, bootstrapped, interval=1.0)
-        self.ok("11 FlowSchemas + 8 PriorityLevelConfigurations served with exact upstream v1.37.3 specs")
+        self.ok("11 FlowSchemas + 8 PriorityLevelConfigurations served with exact upstream v1.37.4 specs")
 
         fs_tab = self.kc("get", "flowschemas").stdout
         check(table_header(fs_tab) == FS_COLUMNS, f"flowschemas table header {table_header(fs_tab)}")

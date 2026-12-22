@@ -57,7 +57,7 @@ TOTAL = 462
 MIN_70 = 324
 HERE = pathlib.Path(__file__).resolve().parent
 GATES_PY = HERE.parent / "nightly-conformance" / "gates.py"
-BADGE_LABEL = "conformance v1.37.3"
+BADGE_LABEL = "conformance v1.37.4"
 NOT_PASSING = ("failed", "notrun", "interrupted", "skipped", "multinode", "vacuous")
 
 
@@ -235,7 +235,7 @@ def badge(last_complete: dict[str, Any] | None) -> dict[str, Any]:
 
 def summary_md(a: dict[str, Any], gates_line: str, iter_line: str, run_url: str, top: int,
                baseline_label: str, updated: bool) -> str:
-    L = ["## Conformance (upstream v1.37.3, two nspawn nodes)", ""]
+    L = ["## Conformance (upstream v1.37.4, two nspawn nodes)", ""]
     if a["status"] == "missing":
         L += ["**No results**: the run produced no run directory (build/setup failure; see the job log).", ""]
         return "\n".join(L) + "\n"

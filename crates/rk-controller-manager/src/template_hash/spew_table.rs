@@ -1,4 +1,4 @@
-//! @generated from `apigen/ir/v1.37.3` by `template_hash::tests::spew_table_is_generated_from_apigen_ir`
+//! @generated from `apigen/ir/v1.37.4` by `template_hash::tests::spew_table_is_generated_from_apigen_ir`
 //! (`RK_BLESS_SPEW_TABLE=1 cargo test -p rk-controller-manager --lib spew_table`).
 //! Do not edit. Go struct layouts reachable from `core/v1.PodTemplateSpec`.
 

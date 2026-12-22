@@ -1,26 +1,26 @@
 {
  "schema": "rustkube.apigen.ir/v1",
- "kubernetes": "v1.37.3",
+ "kubernetes": "v1.37.4",
  "modules": [
   {
    "path": "k8s.io/api",
-   "version": "v0.37.3",
-   "sum": "h1:FJiwAdL36Qacogp5Q78ANthlzjGHHOo3cNYsI3p4F7I="
+   "version": "v0.37.4",
+   "sum": "h1:nsUhFkIZbo2sAv1lssWDFpB340LFBkdHbYrkvDBTD50="
   },
   {
    "path": "k8s.io/apimachinery",
-   "version": "v0.37.3",
-   "sum": "h1:0fC5KINyhJo/QZBIkJ2IeqdWtrI+0WGNAFMnTE8HIjI="
+   "version": "v0.37.4",
+   "sum": "h1:3Rljh1RoRMWTDya7/vk7vK/7zlpatNpppTJxqktk6gs="
   },
   {
    "path": "k8s.io/apiextensions-apiserver",
-   "version": "v0.37.3",
-   "sum": "h1:U66onuXqgzTNfIhH1v7f/kE7MaChTk4nwefHDK9eILo="
+   "version": "v0.37.4",
+   "sum": "h1:hEf2Z3uoEycl6g+eSRmh9cx+z+S71HSVfzQRmgko48c="
   },
   {
    "path": "k8s.io/kube-aggregator",
-   "version": "v0.37.3",
-   "sum": "h1:ih3FF1SUbJEW5lYTBA99Q1mrwLwReYDppPD3XV3TvS4="
+   "version": "v0.37.4",
+   "sum": "h1:iJ6TffDq1eC9tT/ZBh3Eudp5NIC60ZyLckM4lvzcFys="
   }
  ],
  "openapi_v3": [

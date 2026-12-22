@@ -311,14 +311,14 @@ fn ledger_check_passes_on_checked_in_ledger_and_rejects_regressions() {
     let checked_in = repo_root().join("conformance/ledger.toml");
     let loaded = ledger::load_ledger(&checked_in).expect("checked-in ledger must parse");
     assert_eq!(loaded.schema_version, 1);
-    assert_eq!(loaded.kubernetes_version, "v1.37.3");
+    assert_eq!(loaded.kubernetes_version, "v1.37.4");
     let summary = ledger::check_ratchet(None, &loaded).expect("checked-in ledger must validate");
     assert_eq!(summary.total, summary.passed + summary.pending);
 
     // Verify empty-ledger fixture parses cleanly without tying live ledger to 0 entries.
     let empty_fixture = ledger::parse_ledger(
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 tests = []
 "#,
@@ -350,7 +350,7 @@ tests = []
     let baseline = ws.write_file(
         "baseline.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -361,7 +361,7 @@ status = "pass"
     let regressed = ws.write_file(
         "candidate.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]

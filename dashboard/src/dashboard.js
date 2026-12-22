@@ -131,7 +131,7 @@ function conformancePanel(c) {
   if (!c) {
     section.hidden = false;
     section.append(
-      el("h2", { text: "Conformance (upstream v1.37.3)" }),
+      el("h2", { text: "Conformance (upstream v1.37.4)" }),
       el("p", { class: "empty", text: "No published conformance status yet (the conformance-status branch is created by the first full run on main)." }),
     );
     return;
@@ -139,7 +139,7 @@ function conformancePanel(c) {
   const shown = c.last_complete || c.latest;
   if (!shown) {
     section.hidden = false;
-    section.append(el("h2", { text: "Conformance (upstream v1.37.3)" }), el("p", { class: "empty", text: "No complete run published yet." }));
+    section.append(el("h2", { text: "Conformance (upstream v1.37.4)" }), el("p", { class: "empty", text: "No complete run published yet." }));
     return;
   }
   const counts = shown.counts || {};
@@ -151,7 +151,7 @@ function conformancePanel(c) {
     .map(([name, n]) => el("span", {}, `${name} `, el("b", { text: String(n) })));
   section.hidden = false;
   section.append(
-    el("h2", { text: `Conformance (upstream v1.37.3${shown.mode === "partial" ? ", partial" : ""})` }),
+    el("h2", { text: `Conformance (upstream v1.37.4${shown.mode === "partial" ? ", partial" : ""})` }),
     el("div", { class: "score" },
       el("span", { class: "big", text: String(shown.pass ?? "?") }),
       el("span", { class: "of", text: `of ${shown.total ?? "?"} specs passed` }),

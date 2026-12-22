@@ -1650,7 +1650,7 @@ class SelfTest(unittest.TestCase):
                 return subprocess.CompletedProcess(list(a), 0, "", "")
 
             def raw(self, path):
-                return {"gitVersion": "v1.37.3-rk"}
+                return {"gitVersion": "v1.37.4-rk"}
 
             def json(self, *a):
                 return {"items": [{"metadata": {"name": "cp"}}]}

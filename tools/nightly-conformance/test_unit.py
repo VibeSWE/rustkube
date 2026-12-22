@@ -606,7 +606,7 @@ class AnalyzeTest(unittest.TestCase):
             self.assertIn("Qualifying | no", summary)
 
     def _ledger_toml(self, statuses: dict[str, str]) -> str:
-        head = 'schema_version = 1\nkubernetes_version = "v1.37.3"\nwire_content_type = "application/vnd.kubernetes.protobuf"\n'
+        head = 'schema_version = 1\nkubernetes_version = "v1.37.4"\nwire_content_type = "application/vnd.kubernetes.protobuf"\n'
         return head + "".join(f'\n[[tests]]\nid = "{i}"\nstatus = "{statuses.get(i, "pending")}"\ntrack = "t"\n'
                               for i in self.IDS)
 

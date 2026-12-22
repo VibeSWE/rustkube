@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run-upstream-kind.sh - the upstream baseline for .github/workflows/e2e-extended.yml: runs one
-# plan.py shard on a two-node upstream Kubernetes v1.37.3 cluster (kind: control plane + worker, the
+# plan.py shard on a two-node upstream Kubernetes v1.37.4 cluster (kind: control plane + worker, the
 # control-plane taint removed so both nodes schedule pods, like the RustKube server + agent pair),
 # with exactly the ginkgo/e2e.test invocation of tools/nightly-conformance/nightly-2n.sh
 # (run-2n-e2e.sh), so a spec that passes here and fails on RustKube is a RustKube gap, not the venue.
@@ -14,11 +14,11 @@
 # Writes <out>/junit_01.xml, <out>/ginkgo.log, <out>/cluster.txt. Exit 0 once ginkgo ran (the
 # results are in the JUnit), 2 usage, 4 setup failure.
 set -euo pipefail
-K8S=v1.37.3
+K8S=v1.37.4
 KIND_VER=v0.33.0
 KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
-KT_SHA256=57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33
-KUBECTL_SHA256=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+KT_SHA256=584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4
+KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
 FOCUS_FILE=""; OUT=""; PROCS=4; TM=225; SETUP_CMD=""; E2E_EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in

@@ -26,7 +26,7 @@
 //!
 //! ```text
 //! k8s.io/api + apimachinery v0.37.3 ─┐
-//! generated.proto, Go markers ───────┼─ tools/apigen-ir (Go, by hand) ─▶ apigen/ir/v1.37.3/*.json
+//! generated.proto, Go markers ───────┼─ tools/apigen-ir (Go, by hand) ─▶ apigen/ir/v1.37.4/*.json
 //! OpenAPI v3 (11 docs, sha256-pinned)┘                                   │ (checked in, sha256 per file)
 //!                                                                        ▼
 //! apigen/manifest.json ──────── cargo xtask apigen (pure Rust, offline) ─▶ crates/rk-api-<group>/src/generated/ (×12)

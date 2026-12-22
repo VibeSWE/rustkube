@@ -19,7 +19,7 @@ kubectl get events -A --sort-by=.metadata.creationTimestamp
 
 A healthy API returns `ok` for both probes. Liveness checks the process. Readiness determines whether it can serve requests. On HA, check each voter's endpoint directly with its own kubeconfig. A healthy load balancer can hide a lagging voter.
 
-RustKube advertises Kubernetes v1.37.3. Record the RustKube commit and binary checksum separately. Read the [conformance results](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml) for the revision you plan to deploy. The fake runtime exercises the API and controllers. Validate networking, storage and workload behavior on a real node before upgrading.
+RustKube advertises Kubernetes v1.37.4. Record the RustKube commit and binary checksum separately. Read the [conformance results](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml) for the revision you plan to deploy. The fake runtime exercises the API and controllers. Validate networking, storage and workload behavior on a real node before upgrading.
 
 ## Investigate slow or failed requests
 

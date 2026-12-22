@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extended upstream e2e selection + sharding for .github/workflows/e2e-extended.yml.
 
-Picks the non-[Conformance] upstream kubernetes/kubernetes e2e.test v1.37.3 specs that a
+Picks the non-[Conformance] upstream kubernetes/kubernetes e2e.test v1.37.4 specs that a
 production cluster should pass (the 462 [Conformance] specs have their own workflow), splits them
 into N shards and writes, per shard, an exact-match ginkgo --focus regex. The same shard files drive
 the RustKube run (tools/nightly-conformance/nightly-2n.sh --focus) and the upstream kind baseline

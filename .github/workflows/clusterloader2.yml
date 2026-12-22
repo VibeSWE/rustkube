@@ -4,7 +4,7 @@
 #   * RustKube: one `rustkube server --ha-cluster --disable-agent --no-coredns` voter (stock WAL
 #     settings, no DNS container on the simulated nodes) plus N
 #     `rustkube agent --fake-runtime` nodes on loopback (tools/clusterloader2/rk_cluster.py), and
-#   * upstream v1.37.3: one kind control-plane node plus N kubemark hollow nodes built from the same
+#   * upstream v1.37.4: one kind control-plane node plus N kubemark hollow nodes built from the same
 #     release (tools/clusterloader2/kind-cluster.sh),
 # on the same runner type with identical clusterloader2 overrides. clusterloader2's Prometheus-based
 # SLO measurements are evaluated with its own PromQL against an external Prometheus that scrapes the
@@ -36,7 +36,7 @@ on:
         options: [both, load, density]
         default: both
       upstream:
-        description: "Also run the same configs on upstream v1.37.3 (kind + kubemark) and compare"
+        description: "Also run the same configs on upstream v1.37.4 (kind + kubemark) and compare"
         type: boolean
         default: true
       ceiling:
@@ -313,7 +313,7 @@ jobs:
       - name: Unpack
         run: mkdir -p "$RUNNER_TEMP/tools" && tar -C "$RUNNER_TEMP/tools" -xf dl/cl2-tools.tar
 
-      - name: Bring up upstream v1.37.3 (kind control plane + ${{ env.NODES }} hollow nodes)
+      - name: Bring up upstream v1.37.4 (kind control plane + ${{ env.NODES }} hollow nodes)
         run: bash tools/clusterloader2/kind-cluster.sh up --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" --nodes "$NODES"
 
       - name: clusterloader2 ${{ matrix.config }}

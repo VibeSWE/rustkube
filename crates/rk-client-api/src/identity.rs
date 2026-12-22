@@ -54,16 +54,16 @@ pub const USER_APISERVER: &str = "system:apiserver";
 /// `DefaultKubernetesUserAgent`, whose prefix before `/` becomes the
 /// `managedFields` manager `"kube-controller-manager"` via
 /// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go:259-284`).
-pub const USER_AGENT_KUBE_CONTROLLER_MANAGER: &str = "kube-controller-manager/v1.37.3";
+pub const USER_AGENT_KUBE_CONTROLLER_MANAGER: &str = "kube-controller-manager/v1.37.4";
 /// Default `User-Agent` for `kube-scheduler` (manager `"kube-scheduler"`).
-pub const USER_AGENT_KUBE_SCHEDULER: &str = "kube-scheduler/v1.37.3";
+pub const USER_AGENT_KUBE_SCHEDULER: &str = "kube-scheduler/v1.37.4";
 /// Default `User-Agent` for `kubelet` (manager `"kubelet"`).
-pub const USER_AGENT_KUBELET: &str = "kubelet/v1.37.3";
+pub const USER_AGENT_KUBELET: &str = "kubelet/v1.37.4";
 /// Default `User-Agent` for `kube-proxy` (manager `"kube-proxy"`).
-pub const USER_AGENT_KUBE_PROXY: &str = "kube-proxy/v1.37.3";
+pub const USER_AGENT_KUBE_PROXY: &str = "kube-proxy/v1.37.4";
 /// Default `User-Agent` for `kube-apiserver` bootstrap / internal loopback
 /// writes (manager `"kube-apiserver"`).
-pub const USER_AGENT_KUBE_APISERVER: &str = "kube-apiserver/v1.37.3";
+pub const USER_AGENT_KUBE_APISERVER: &str = "kube-apiserver/v1.37.4";
 
 /// Prefix for node identities (`system:node:<node-name>`).
 pub const NODE_USER_PREFIX: &str = "system:node:";

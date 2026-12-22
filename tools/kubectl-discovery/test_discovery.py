@@ -638,7 +638,7 @@ class Runner:
         expect(cv["gitVersion"] == self.version, f"client gitVersion {cv['gitVersion']} != {self.version}")
         expect(sv["major"] == "1", f"server major {sv['major']}")
         expect(sv["minor"] == "37", f"server minor {sv['minor']}")
-        expect(sv["gitVersion"] == "v1.37.3", f"server gitVersion {sv['gitVersion']}")
+        expect(sv["gitVersion"] == "v1.37.4", f"server gitVersion {sv['gitVersion']}")
         expect(sv["emulationMajor"] == "1" and sv["emulationMinor"] == "37", f"emulation {sv}")
         expect(sv["minCompatibilityMajor"] == "1" and sv["minCompatibilityMinor"] == "36", f"minCompat {sv}")
         self._assert_golden_stdout("version-json", _version(doc), "version -o json")

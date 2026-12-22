@@ -52,8 +52,8 @@ import test_seaweedfs_csi as mod  # noqa: E402
 
 TOKEN = "0123456789"
 NODE = "node-a"
-RUSTKUBE_VERSION = {"gitVersion": "v1.37.3", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
-CONTROL_VERSION = {"gitVersion": "v1.37.3", "gitCommit": "0123abc", "compiler": "gc", "platform": "linux/amd64"}
+RUSTKUBE_VERSION = {"gitVersion": "v1.37.4", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
+CONTROL_VERSION = {"gitVersion": "v1.37.4", "gitCommit": "0123abc", "compiler": "gc", "platform": "linux/amd64"}
 EPOCH = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 START = 1000.0
 

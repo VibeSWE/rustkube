@@ -3,7 +3,7 @@
 //
 // It is the only Go in the apigen pipeline. It reflects the pinned
 // k8s.io/api / k8s.io/apimachinery modules (see go.mod, currently v0.37.3 =
-// Kubernetes v1.37.3) and writes the deterministic, sorted JSON IR checked in
+// Kubernetes v1.37.4) and writes the deterministic, sorted JSON IR checked in
 // under apigen/ir/<tag>/. It runs when the pinned Kubernetes version is
 // bumped, never during a Rust build or in CI: `cargo xtask apigen` generates
 // Rust from the checked-in IR offline, without Go or network access.
@@ -89,7 +89,7 @@ func main() {
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("extract", flag.ExitOnError)
-	out := fs.String("out", "", "output directory for the IR (e.g. apigen/ir/v1.37.3)")
+	out := fs.String("out", "", "output directory for the IR (e.g. apigen/ir/v1.37.4)")
 	openapiDir := fs.String("openapi-dir", "", "directory holding the pinned upstream api/openapi-spec/v3/*.json files")
 	skipOpenAPI := fs.Bool("skip-openapi", false, "skip the OpenAPI v3 cross-check (never for the checked-in IR)")
 	if err := fs.Parse(os.Args[2:]); err != nil {

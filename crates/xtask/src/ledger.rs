@@ -80,7 +80,7 @@ pub struct TestEntry {
 pub struct ConformanceLedger {
     /// Ledger format schema version (currently `1`).
     pub schema_version: u32,
-    /// Target upstream Kubernetes version (e.g., `"v1.37.3"`).
+    /// Target upstream Kubernetes version (e.g., `"v1.37.4"`).
     pub kubernetes_version: String,
     /// Wire content type enforced for Sonobuoy/e2e runs.
     pub wire_content_type: String,
@@ -781,7 +781,7 @@ pub fn validate_ledger(ledger: &ConformanceLedger) -> Vec<LedgerViolation> {
     if !is_valid_k8s_version(&ledger.kubernetes_version) {
         violations.push(LedgerViolation {
             message: format!(
-                "invalid kubernetes_version `{}` (expected semver tag like `v1.37.3`)",
+                "invalid kubernetes_version `{}` (expected semver tag like `v1.37.4`)",
                 ledger.kubernetes_version
             ),
         });
@@ -945,14 +945,14 @@ mod tests {
     const EMPTY_LEDGER: &str = r#"
 # Empty initial ledger
 schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 tests = []
 "#;
 
     const BASELINE_LEDGER: &str = r#"
 schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -969,7 +969,7 @@ status = "pending"
     fn parses_and_validates_empty_ledger() {
         let ledger = parse_ledger(EMPTY_LEDGER).expect("parse empty ledger");
         assert_eq!(ledger.schema_version, 1);
-        assert_eq!(ledger.kubernetes_version, "v1.37.3");
+        assert_eq!(ledger.kubernetes_version, "v1.37.4");
         assert!(ledger.tests.is_empty());
 
         let summary = check_ratchet(None, &ledger).expect("valid empty ledger");
@@ -1039,7 +1039,7 @@ status = "pending"
     fn round_trips_special_characters_in_ginkgo_test_ids() {
         let ledger = ConformanceLedger {
             schema_version: EXPECTED_SCHEMA_VERSION,
-            kubernetes_version: "v1.37.3".to_owned(),
+            kubernetes_version: "v1.37.4".to_owned(),
             wire_content_type: REQUIRED_WIRE_CONTENT_TYPE.to_owned(),
             tests: vec![
                 TestEntry {

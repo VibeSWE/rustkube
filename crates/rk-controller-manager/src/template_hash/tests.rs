@@ -24,7 +24,7 @@ const CORPUS: &str = include_str!("testdata/corpus.json");
 /// Checked-in generated table.
 const TABLE: &str = include_str!("spew_table.rs");
 /// IR the table is generated from.
-const IR_TAG: &str = "v1.37.3";
+const IR_TAG: &str = "v1.37.4";
 
 fn decode(template: &Value) -> PodTemplateSpec {
     let raw = serde_json::to_vec(template).unwrap();

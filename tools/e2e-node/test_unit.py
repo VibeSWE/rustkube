@@ -20,7 +20,7 @@ sys.path.insert(0, HERE)
 import classify  # noqa: E402
 import plan  # noqa: E402
 
-LIST = os.path.join(HERE, "node-conformance-v1.37.3.tsv")
+LIST = os.path.join(HERE, "node-conformance-v1.37.4.tsv")
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-node.yml")
 
 
@@ -193,7 +193,7 @@ class WorkflowTest(unittest.TestCase):
         with open(WORKFLOW) as f:
             wf = f.read()
         for f in ("tools/e2e-node/plan.py", "tools/e2e-node/run-rustkube.sh", "tools/e2e-node/run-upstream.sh",
-                  "tools/e2e-node/common.sh", "tools/e2e-node/node-conformance-v1.37.3.tsv",
+                  "tools/e2e-node/common.sh", "tools/e2e-node/node-conformance-v1.37.4.tsv",
                   "tools/e2e-extended/compare.py"):
             self.assertIn(f, wf)
             self.assertTrue(os.path.exists(os.path.join(REPO, f)), f)

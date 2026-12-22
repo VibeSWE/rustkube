@@ -1,6 +1,6 @@
-# Upstream kubectl command suite: kubernetes test/cmd v1.37.3 (hack/make-rules/test-cmd.sh, the
+# Upstream kubectl command suite: kubernetes test/cmd v1.37.4 (hack/make-rules/test-cmd.sh, the
 # ~90 bash functions that drive kubectl and assert its output), run unmodified against a single-node
-# `rustkube server` AND against upstream v1.37.3 kube-apiserver + kube-controller-manager + etcd
+# `rustkube server` AND against upstream v1.37.4 kube-apiserver + kube-controller-manager + etcd
 # release binaries on the same runner type. Only functions that pass upstream and fail on RustKube
 # are gaps (tools/kubectl-test-cmd/compare.py); every way the RustKube run differs from upstream's
 # is listed in tools/kubectl-test-cmd/deviations.json.
@@ -38,7 +38,7 @@ on:
         type: string
         default: ""
       upstream:
-        description: "Also run the same shards on upstream v1.37.3 and diff"
+        description: "Also run the same shards on upstream v1.37.4 and diff"
         type: boolean
         default: true
       admission_variant:
@@ -107,7 +107,7 @@ jobs:
           set -euo pipefail
           need="tools/kubectl-test-cmd/fetch.sh tools/kubectl-test-cmd/plan.py tools/kubectl-test-cmd/compare.py
                 tools/kubectl-test-cmd/rk-test-cmd.sh tools/kubectl-test-cmd/upstream-test-cmd.sh
-                tools/kubectl-test-cmd/pins.json tools/kubectl-skew-harness/versions.json"
+                tools/kubectl-test-cmd/pins.json"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
           want=$IN_REF
           if [ -z "$want" ]; then
@@ -135,7 +135,7 @@ jobs:
           [[ "$SHARDS" =~ ^[1-6]$ ]] || { echo "shards must be 1..6"; exit 2; }
           git fetch --no-tags --depth 1 origin "$SHA"
           mkdir -p "$RUNNER_TEMP/src" plan
-          git archive "$SHA" tools/kubectl-test-cmd tools/kubectl-skew-harness/versions.json | tar -x -C "$RUNNER_TEMP/src"
+          git archive "$SHA" tools/kubectl-test-cmd | tar -x -C "$RUNNER_TEMP/src"
           T=$RUNNER_TEMP/src/tools/kubectl-test-cmd
           python3 -I "$T/test_unit.py"
           bash "$T/fetch.sh" --dir "$RUNNER_TEMP/w" --side rustkube
@@ -263,21 +263,21 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: echo "sha=$(sha256sum "plan/${SHARD}.what" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
-      # Upstream v1.37.3 binaries are invariant across RustKube commits; reuse
+      # Upstream v1.37.4 binaries are invariant across RustKube commits; reuse
       # cached upstream shard results on push to main when pins & plan match.
-      - name: Cache upstream v1.37.3 shard results
+      - name: Cache upstream v1.37.4 shard results
         id: up-cache
         if: github.event_name == 'push'
         uses: actions/cache@v4
         with:
           path: results/${{ matrix.shard }}
-          key: kubectl-test-cmd-up-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('tools/kubectl-test-cmd/pins.json', 'tools/kubectl-test-cmd/upstream-test-cmd.sh', 'tools/kubectl-test-cmd/shims.sh', 'tools/kubectl-skew-harness/versions.json') }}-${{ steps.plan-hash.outputs.sha }}
+          key: kubectl-test-cmd-up-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('tools/kubectl-test-cmd/pins.json', 'tools/kubectl-test-cmd/upstream-test-cmd.sh', 'tools/kubectl-test-cmd/shims.sh') }}-${{ steps.plan-hash.outputs.sha }}
 
       - name: Stage the upstream suite + release binaries
         if: steps.up-cache.outputs.cache-hit != 'true'
         run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side upstream
 
-      - name: Run the shard on upstream v1.37.3
+      - name: Run the shard on upstream v1.37.4
         if: steps.up-cache.outputs.cache-hit != 'true'
         env:
           SHARD: ${{ matrix.shard }}
@@ -322,7 +322,7 @@ jobs:
       - name: Stage the upstream suite + release binaries
         run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side upstream
 
-      - name: Run the shard on upstream v1.37.3 with RustKube's admission plugins
+      - name: Run the shard on upstream v1.37.4 with RustKube's admission plugins
         env:
           SHARD: ${{ matrix.shard }}
         run: |

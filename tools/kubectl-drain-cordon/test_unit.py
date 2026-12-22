@@ -227,8 +227,8 @@ class Predicates(unittest.TestCase):
 class Parsers(unittest.TestCase):
     def test_node_status_column(self) -> None:
         out = ("NAME              STATUS                     ROLES    AGE   VERSION\n"
-               "rk-drain-cp       Ready                      <none>   10s   v1.37.3\n"
-               "rk-drain-worker   Ready,SchedulingDisabled   <none>   9s    v1.37.3\n")
+               "rk-drain-cp       Ready                      <none>   10s   v1.37.4\n"
+               "rk-drain-worker   Ready,SchedulingDisabled   <none>   9s    v1.37.4\n")
         self.assertEqual(g.node_status_column(out, "rk-drain-worker"), "Ready,SchedulingDisabled")
         self.assertEqual(g.node_status_column(out, "rk-drain-cp"), "Ready")
         self.assertEqual(g.node_status_column(out, "missing"), "")

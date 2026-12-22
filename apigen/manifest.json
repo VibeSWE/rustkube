@@ -1,5 +1,5 @@
 {
-  "ir": "apigen/ir/v1.37.3",
+  "ir": "apigen/ir/v1.37.4",
   "crates": [
     {
       "name": "rk-api-meta",

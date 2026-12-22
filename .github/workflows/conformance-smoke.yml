@@ -1,4 +1,4 @@
-# PR smoke of the upstream v1.37.3 [Conformance] suite: two of the 16 nightly slices
+# PR smoke of the upstream v1.37.4 [Conformance] suite: two of the 16 nightly slices
 # (tools/nightly-conformance/slices/sNN.regex, ~29 specs each) on the same two-node systemd-nspawn venue
 # as conformance.yml, driven by nightly-2n.sh --focus (MODE=partial: never a ratchet data point, never
 # touches conformance/ledger.toml or the gates).

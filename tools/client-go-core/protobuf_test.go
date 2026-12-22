@@ -72,8 +72,8 @@ func TestTypedProtobufClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ServerVersion: %v", err)
 	}
-	if ver.GitVersion != "v1.37.3" {
-		t.Fatalf("expected server gitVersion v1.37.3, got %q", ver.GitVersion)
+	if ver.GitVersion != "v1.37.4" {
+		t.Fatalf("expected server gitVersion v1.37.4, got %q", ver.GitVersion)
 	}
 
 	wire.Reset()

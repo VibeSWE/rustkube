@@ -1,6 +1,6 @@
-# Extended upstream e2e: the non-[Conformance] kubernetes/kubernetes e2e.test v1.37.3 specs a
+# Extended upstream e2e: the non-[Conformance] kubernetes/kubernetes e2e.test v1.37.4 specs a
 # production cluster should pass (tools/e2e-extended/plan.py picks and shards them), run on a two-node
-# RustKube cluster AND on a two-node upstream v1.37.3 kind cluster on the same runner type. Only specs
+# RustKube cluster AND on a two-node upstream v1.37.4 kind cluster on the same runner type. Only specs
 # that pass upstream and fail on RustKube are gaps (tools/e2e-extended/compare.py); everything that
 # fails on both is the venue.
 #
@@ -38,7 +38,7 @@ on:
         type: string
         default: "4"
       upstream:
-        description: "Also run the same shards on upstream v1.37.3 (kind) and diff"
+        description: "Also run the same shards on upstream v1.37.4 (kind) and diff"
         type: boolean
         default: true
       profile:
@@ -84,7 +84,7 @@ jobs:
           set -euo pipefail
           need="tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh
                 conformance/ledger.toml tools/e2e-extended/plan.py tools/e2e-extended/compare.py
-                tools/e2e-extended/run-upstream-kind.sh tools/e2e-disruptive/upstream-e2e-v1.37.3-list-tests.txt"
+                tools/e2e-extended/run-upstream-kind.sh tools/e2e-disruptive/upstream-e2e-v1.37.4-list-tests.txt"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
           want=$IN_REF
           if [ -z "$want" ]; then
@@ -100,12 +100,12 @@ jobs:
           { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "tier=$TIER"; } >> "$GITHUB_OUTPUT"
           echo "testing $want @ $sha (tier $TIER)"
 
-      - name: Fetch upstream e2e.test v1.37.3 (sha256-pinned)
+      - name: Fetch upstream e2e.test v1.37.4 (sha256-pinned)
         if: steps.ref.outputs.ok == 'true'
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.37.3/kubernetes-test-linux-amd64.tar.gz
-          echo "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33  kt.tgz" | sha256sum -c -
+          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.37.4/kubernetes-test-linux-amd64.tar.gz
+          echo "584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4  kt.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/kt" && tar -xzf kt.tgz -C "$RUNNER_TEMP/kt" kubernetes/test/bin/e2e.test && rm kt.tgz
 
       - name: Plan + verify shards (ginkgo dry-run must select exactly the planned specs)
@@ -122,9 +122,9 @@ jobs:
           [[ "$LIMIT" =~ ^[0-9]{1,5}$ ]] || { echo "limit must be a number"; exit 2; }
           git fetch --no-tags --depth 1 origin "$SHA"
           mkdir -p "$RUNNER_TEMP/src" plan
-          git archive "$SHA" tools/e2e-extended tools/e2e-disruptive/upstream-e2e-v1.37.3-list-tests.txt | tar -x -C "$RUNNER_TEMP/src"
+          git archive "$SHA" tools/e2e-extended tools/e2e-disruptive/upstream-e2e-v1.37.4-list-tests.txt | tar -x -C "$RUNNER_TEMP/src"
           python3 -I "$RUNNER_TEMP/src/tools/e2e-extended/plan.py" \
-            --list "$RUNNER_TEMP/src/tools/e2e-disruptive/upstream-e2e-v1.37.3-list-tests.txt" \
+            --list "$RUNNER_TEMP/src/tools/e2e-disruptive/upstream-e2e-v1.37.4-list-tests.txt" \
             --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --out plan \
             --verify-e2e "$RUNNER_TEMP/kt/kubernetes/test/bin/e2e.test" --matrix-out matrix.json
           echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
@@ -302,7 +302,7 @@ jobs:
           name: e2e-ext-plan
           path: plan
 
-      - name: Run the shard on upstream v1.37.3 (kind)
+      - name: Run the shard on upstream v1.37.4 (kind)
         env:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ inputs.procs || '4' }}

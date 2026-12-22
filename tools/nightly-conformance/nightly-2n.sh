@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nightly-2n.sh - the full upstream v1.37.3 [Conformance] suite (all 462 specs, ONE ginkgo run) on a
+# nightly-2n.sh - the full upstream v1.37.4 [Conformance] suite (all 462 specs, ONE ginkgo run) on a
 # two-node RustKube cluster, so the 2 multi-node specs run too. It replaces that night's nightly.sh run
 # and records into the same ledger, ratchet.log and gates.
 #

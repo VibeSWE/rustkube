@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run-rustkube.sh - the RustKube side of .github/workflows/e2e-node.yml: one plan.py shard of the
-# upstream node e2e suite (e2e_node.test v1.37.3, [NodeConformance]) against a single-node
+# upstream node e2e suite (e2e_node.test v1.37.4, [NodeConformance]) against a single-node
 # `rustkube server` started exactly as README's quick start does (`sudo rustkube server`, distro CNI
 # plugins), with the suite in "already running node" mode (--start-services=false).
 #

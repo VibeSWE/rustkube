@@ -4,7 +4,7 @@
 Two suites, one plan (the same shard files drive the RustKube two-node run and the upstream kind
 baseline, exactly like tools/e2e-extended/plan.py, whose focus / shard / exclusion rules this reuses):
 
-  external  upstream e2e.test v1.37.3's own storage testsuite instantiated for a CSI driver through
+  external  upstream e2e.test v1.37.4's own storage testsuite instantiated for a CSI driver through
             `--storage.testdriver` (test/e2e/storage/external): every
             `External Storage [Driver: <driver>]` spec of `e2e.test --list-tests --storage.testdriver=...`
             except [Disruptive], [Flaky], [Alpha], [Provider:*], Windows and [Feature:*] outside

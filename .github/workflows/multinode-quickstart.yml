@@ -237,8 +237,8 @@ jobs:
             got=$(sha256sum "$KIT/bin/rustkube" | cut -c1-64)
             [ "$got" = "$RC_SHA256" ] || { echo "::error::kit rustkube $got != RC $RC_SHA256"; exit 1; }
           fi
-          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
-          echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
+          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
+          echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
           chmod 0755 "$KIT/kubectl"
 
       - name: Boot the nspawn nodes

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diff the storage e2e results of RustKube against the upstream v1.37.3 kind baseline.
+"""Diff the storage e2e results of RustKube against the upstream v1.37.4 kind baseline.
 
 tools/e2e-extended/compare.py's buckets and report, with two storage-specific steps:
   * the baseline ran the external suite against csi-driver-host-path, so its
@@ -99,9 +99,9 @@ def main(argv=None):
     os.makedirs(a.out, exist_ok=True)
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note}
     text = ext.render(rows, counts, regressions, meta, have_up, False)
-    text = text.replace("## Extended e2e: RustKube vs upstream v1.37.3",
+    text = text.replace("## Extended e2e: RustKube vs upstream v1.37.4",
                         f"## Storage e2e ({plan.get('driver')} external suite + in-tree subset): "
-                        "RustKube vs upstream v1.37.3", 1)
+                        "RustKube vs upstream v1.37.4", 1)
     by_suite = {}
     for n, _, r, b in rows:
         k = (suites.get(n, "?"), b)

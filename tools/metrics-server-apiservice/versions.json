@@ -1,7 +1,7 @@
 {
   "comment": "Pins for the Phase-2 gate test-metrics-server-apiservice. The image digest is the multi-arch manifest-list digest registry.k8s.io serves for the tag (docker-content-digest, re-hashed locally from the downloaded manifest bytes on 2026-12-05). components_yaml.sha256 is the SHA-256 of the release asset (equal to the GitHub release asset API digest); the harness renders the same nine objects in Python (verified equal to the parsed release asset on 2026-12-05); rendered_objects_sha256 is the SHA-256 of their canonical JSON (sort_keys, compact separators) with the plain release tag, re-checked by the harness at run time. At deploy time only the image tag becomes tag@digest and an ownership label/annotation is added. v0.9.1 was published 2026-10-29 (more than two weeks before pinning). kubectl comes from the kubectl-skew-harness pin file (slot 1.37 = v1.37.3).",
   "resolved_on": "2026-12-05",
-  "kubernetes_version": "v1.37.3",
+  "kubernetes_version": "v1.37.4",
   "metrics_server": {
     "version": "v0.9.1",
     "release_url": "https://github.com/kubernetes-sigs/metrics-server/releases/tag/v0.9.1",

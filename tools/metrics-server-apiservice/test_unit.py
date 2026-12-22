@@ -68,7 +68,7 @@ PREREQ = (
     "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:auth-delegator",
 )
 PIN_IMAGE = "registry.k8s.io/metrics-server/metrics-server:v0.9.1@sha256:9b0ba1926e1d3089673f45461c3c1416109dea33b3ba3434048defd380df329b"
-RUSTKUBE_VERSION = {"major": "1", "minor": "37", "gitVersion": "v1.37.3", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
+RUSTKUBE_VERSION = {"major": "1", "minor": "37", "gitVersion": "v1.37.4", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
 K3S_VERSION = {"major": "1", "minor": "33", "gitVersion": "v1.33.4+k3s1", "gitCommit": "0123abcd", "compiler": "gc", "platform": "linux/amd64"}
 WALL0 = 1_800_000_000  # 2027-01-15
 
@@ -895,7 +895,7 @@ class TestPinsAndManifests(unittest.TestCase):
             out = h.stage_kubectl(base / "cache", stage, good, lambda url, dest: dest.write_bytes(payload))
             self.assertEqual(out.read_bytes(), payload)
             self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
-            bad = h.ToolPin("kubectl", "v1.37.4", good.url, "f" * 64)
+            bad = h.ToolPin("kubectl", "v1.37.3", good.url, "f" * 64)
             with self.assertRaises(h.GateError):
                 h.stage_kubectl(base / "cache", stage, bad, lambda url, dest: dest.write_bytes(payload))
 

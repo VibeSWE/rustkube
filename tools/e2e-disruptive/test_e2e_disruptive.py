@@ -14,13 +14,13 @@ Design invariants (fail-closed):
   * Binary verification: `e2e.test` MUST be a non-symlink regular file matching
     a verified 64-hex SHA-256 pin; it is copied into a private 0700 stage dir,
     re-hashed there, and executed only from the verified stage copy. In
-    release-gate mode the ONLY accepted pin is the checked-in upstream v1.37.3
+    release-gate mode the ONLY accepted pin is the checked-in upstream v1.37.4
     `e2e_binary.sha256_by_platform[<host platform>]` digest (a caller-supplied
     `--e2e-sha256` can never select a different binary), enforced before the
     binary executes and again by the release-credit judge. `--e2e-sha256`
     overrides are honoured only in diagnostic (`--allow-non-gate-runs`) runs,
     which never count.
-  * Fault coverage: upstream e2e.test v1.37.3 has no attainable node-partition,
+  * Fault coverage: upstream e2e.test v1.37.4 has no attainable node-partition,
     node-reboot, or converged-component-restart spec (see
     `upstream_absent_categories`, each verified against the real spec list), so
     release credit additionally binds the companion gates' producer-native
@@ -33,7 +33,7 @@ Design invariants (fail-closed):
     build digest: `--rustkube-bin` is hashed by this harness (an optional
     `--rustkube-sha256` may only restate it), re-hashed after `/version`, and
     must embed the live server gitVersion (necessary, never sufficient: every
-    build reports the generic "v1.37.3"). Release credit additionally needs
+    build reports the generic "v1.37.4"). Release credit additionally needs
     build-specific proof that the RUNNING server is that exact build: a
     build-specific `/version` gitCommit / digest embedded in `--rustkube-bin`
     (Path A), or `--server-pid` whose `/proc/<pid>/exe` hashes to the
@@ -63,7 +63,7 @@ Design invariants (fail-closed):
     use explicit `if ...: raise ...` so `-O0`, `-O1`, and `-O2` behave
     identically.
   * Upstream selection proof: every focus/skip regex is checked against the
-    real `e2e.test v1.37.3 --list-tests` names (checked-in fixture and, at run
+    real `e2e.test v1.37.4 --list-tests` names (checked-in fixture and, at run
     time, the staged binary's own `--list-tests`) and must select >= `min_passed`
     tagged specs; every selected spec must then pass in every run.
   * Release credit (`counts_for_gate: true`) is bound to the checked-in release
@@ -136,12 +136,12 @@ from typing import Any, Callable, Iterator
 
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_FOCUSES_FILE = HERE / "focuses.json"
-UPSTREAM_SPEC_LIST_FILE = HERE / "upstream-e2e-v1.37.3-list-tests.txt"
+UPSTREAM_SPEC_LIST_FILE = HERE / "upstream-e2e-v1.37.4-list-tests.txt"
 
 # SHA-256 of the checked-in release manifest (`focuses.json`). Only a run driven
 # by a manifest with exactly this digest can ever earn `counts_for_gate: true`.
 # Editing `focuses.json` requires updating this pin (enforced by `--self-test`).
-RELEASE_MANIFEST_SHA256 = "021fb30a7bf805341e1146bb89f5c49549a4116ee9f4132bd1ce6a9c6f4546f6"
+RELEASE_MANIFEST_SHA256 = "1d8d75154355be1c8f12f4ab8584616f0eef3257e76819b45e04e8232cd73775"
 
 GATE = "test-e2e-disruptive"
 LEDGER_SECTION = "disruptive"
@@ -352,7 +352,7 @@ _SOURCE_KEY_RE = re.compile(
 )
 
 # Companion release gates whose verified reports bind the fault scenarios that
-# upstream e2e.test v1.37.3 cannot exercise on converged RustKube HA (node
+# upstream e2e.test v1.37.4 cannot exercise on converged RustKube HA (node
 # partition, converged component restart, node reboot / crash recovery).
 # `focuses.json` `companion_gates` must equal this exactly.
 COMPANION_GATES: dict[str, dict[str, Any]] = {
@@ -746,7 +746,7 @@ def hash_deployed_binary(path: pathlib.Path, needles: dict[str, bytes] | None = 
 
 # Build-specific identity a live `/version` may expose (Path A): a full 40-hex
 # git commit, or a `sha256:<64-hex>` / bare 64-hex build digest. The fixed
-# RustKube placeholders (`gitCommit: "rustkube"`, `gitVersion: "v1.37.3"`) are
+# RustKube placeholders (`gitCommit: "rustkube"`, `gitVersion: "v1.37.4"`) are
 # NOT build-specific: every rustkube-server-single build reports them, so a
 # binary containing them proves nothing about which build is serving.
 BUILD_ID_EXACT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64}|sha256:[0-9a-f]{64})$")
@@ -4904,7 +4904,7 @@ def resolve_deployed_build(args: argparse.Namespace) -> dict[str, Any] | None:
         "embeds_live_git_version": None,
         # Build-specific proof that the RUNNING server is this exact build.
         # Embedding the generic gitVersion above is necessary but never
-        # sufficient: every rustkube-server-single build reports "v1.37.3".
+        # sufficient: every rustkube-server-single build reports "v1.37.4".
         "binding_paths": [],
         "build_binding_verified": False,
         "live_build_id": None,
@@ -5887,7 +5887,7 @@ if args[:1] == ["version"]:
     sv = state.get("serverVersion", {
         "major": "1",
         "minor": "37",
-        "gitVersion": "v1.37.3+rustkube",
+        "gitVersion": "v1.37.4+rustkube",
         "gitCommit": "rustkube",
         "compiler": "rustc",
         "goVersion": "rustc1.88.0",
@@ -6138,7 +6138,7 @@ _FAKE_SELECTION_CACHE: dict[str, dict[str, list[str]]] = {}
 _SELFTEST_COMPANION_CLI: list[str] = []
 
 FAKE_KUBE_SYSTEM_UID = "uid-kube-system-0001"
-FAKE_SERVER_GIT_VERSION = "v1.37.3+rustkube"
+FAKE_SERVER_GIT_VERSION = "v1.37.4+rustkube"
 FAKE_SERVER_PLATFORM = "linux/amd64"
 # Fake deployed RustKube binary (content embeds the fake live gitVersion); its
 # digest is computed by run_self_tests and bound into the companion fixtures.
@@ -6557,8 +6557,8 @@ def run_self_tests() -> int:
             f"RELEASE_MANIFEST_SHA256 ({RELEASE_MANIFEST_SHA256}) != sha256(focuses.json) ({actual}); update the pin",
         )
 
-    # 4. Every focus + skip regex selects real upstream e2e.test v1.37.3 specs (P1-1).
-    def test_manifest_matches_upstream_v1_37_3_specs() -> None:
+    # 4. Every focus + skip regex selects real upstream e2e.test v1.37.4 specs (P1-1).
+    def test_manifest_matches_upstream_v1_37_4_specs() -> None:
         m = load_manifest(DEFAULT_FOCUSES_FILE)
         require(m.upstream_spec_list == UPSTREAM_SPEC_LIST_FILE.name, "manifest must reference the upstream spec list")
         header, names = load_upstream_spec_list(UPSTREAM_SPEC_LIST_FILE)
@@ -6581,7 +6581,7 @@ def run_self_tests() -> int:
                 require(any(t in n for t in ("[Disruptive]", "[Serial]")), f"focus {f.id} selects untagged {n!r}")
         total = sum(len(v) for v in selection.values())
         require(total == sum(f.min_passed for f in m.focuses), "min_passed must equal the exact upstream selection size")
-        # P1-1: the checked-in pins are the verified upstream v1.37.3 digests (fixture header).
+        # P1-1: the checked-in pins are the verified upstream v1.37.4 digests (fixture header).
         require(
             m.e2e_sha256_by_platform.get("linux/amd64") == header.get("e2e_test_sha256_linux_amd64")
             and m.e2e_sha256_by_platform.get("linux/arm64") == header.get("e2e_test_sha256_linux_arm64"),
@@ -6668,7 +6668,7 @@ def run_self_tests() -> int:
             "    k8s.io/kubernetes/test/e2e/node/taints.go:284: [sig-node] NoExecuteTaintManager Single Pod removing taint cancels eviction [Conformance] [Disruptive] [Serial]\n"
         )
         require(parsed == ["[sig-node] NoExecuteTaintManager Single Pod removing taint cancels eviction [Conformance] [Disruptive] [Serial]"], f"bad parse: {parsed}")
-        # Optional live proof against a real binary: RK_E2E_TEST_BIN=<path to e2e.test v1.37.3>.
+        # Optional live proof against a real binary: RK_E2E_TEST_BIN=<path to e2e.test v1.37.4>.
         live_bin = os.environ.get("RK_E2E_TEST_BIN")
         if live_bin:
             res = run_cmd([live_bin, "--list-tests"], clean_kube_env(), 300.0)
@@ -7280,7 +7280,7 @@ def run_self_tests() -> int:
             got = summarize_system_pods(doc)["unhealthy"]
             require(bool(got) == want_bad, f"system pod case {label}: unhealthy={got}")
 
-        non_rk_sv = {"major": "1", "minor": "37", "gitVersion": "v1.37.3", "gitCommit": "upstream", "compiler": "gc"}
+        non_rk_sv = {"major": "1", "minor": "37", "gitVersion": "v1.37.4", "gitCommit": "upstream", "compiler": "gc"}
         rc, ledger, e2e_st, _ = _invoke_gate_harness(
             tmp, fake_e2e, fake_e2e_sha, fake_kubectl, good_kc, {}, {"serverVersion": non_rk_sv}
         )
@@ -7958,31 +7958,31 @@ def run_self_tests() -> int:
         commit = "3f2a9c1e" * 5
         digest = "sha256:" + "5e" * 32
         for sv in (
-            {"gitVersion": "v1.37.3", "gitCommit": "rustkube"},
-            {"gitVersion": "v1.37.3", "gitCommit": ""},
-            {"gitVersion": "v1.37.3", "gitCommit": "unknown"},
-            {"gitVersion": "v1.37.3", "gitCommit": "abc1234"},
-            {"gitVersion": "v1.37.3", "gitCommit": "0" * 40},
-            {"gitVersion": "v1.37.3", "gitCommit": commit.upper()},
-            {"gitVersion": "v1.37.3", "gitCommit": commit[:39]},
-            {"gitVersion": "v1.37.3+rustkube", "gitCommit": None},
-            {"gitVersion": f"v1.37.3+{commit}x", "gitCommit": "rustkube"},
-            {"gitVersion": "v1.37.3", "gitCommit": "sha256:" + "0" * 64},
+            {"gitVersion": "v1.37.4", "gitCommit": "rustkube"},
+            {"gitVersion": "v1.37.4", "gitCommit": ""},
+            {"gitVersion": "v1.37.4", "gitCommit": "unknown"},
+            {"gitVersion": "v1.37.4", "gitCommit": "abc1234"},
+            {"gitVersion": "v1.37.4", "gitCommit": "0" * 40},
+            {"gitVersion": "v1.37.4", "gitCommit": commit.upper()},
+            {"gitVersion": "v1.37.4", "gitCommit": commit[:39]},
+            {"gitVersion": "v1.37.4+rustkube", "gitCommit": None},
+            {"gitVersion": f"v1.37.4+{commit}x", "gitCommit": "rustkube"},
+            {"gitVersion": "v1.37.4", "gitCommit": "sha256:" + "0" * 64},
             None,
         ):
             require(live_build_id(sv) is None, f"{sv!r} must not be a build-specific identity")
-        require(live_build_id({"gitVersion": "v1.37.3", "gitCommit": commit}) == commit, "40-hex gitCommit")
-        require(live_build_id({"gitVersion": f"v1.37.3+{commit}", "gitCommit": "rustkube"}) == commit, "gitVersion commit")
-        require(live_build_id({"gitVersion": "v1.37.3", "gitCommit": digest}) == digest, "sha256 digest")
+        require(live_build_id({"gitVersion": "v1.37.4", "gitCommit": commit}) == commit, "40-hex gitCommit")
+        require(live_build_id({"gitVersion": f"v1.37.4+{commit}", "gitCommit": "rustkube"}) == commit, "gitVersion commit")
+        require(live_build_id({"gitVersion": "v1.37.4", "gitCommit": digest}) == digest, "sha256 digest")
 
-        # Two DISTINCT real builds that both embed the generic gitVersion "v1.37.3".
+        # Two DISTINCT real builds that both embed the generic gitVersion "v1.37.4".
         bin_a, sha_a = _make_fake_server_exe(tmp / f"rk-build-a-{secrets.token_hex(4)}", b"build-A")
         bin_b, sha_b = _make_fake_server_exe(tmp / f"rk-build-b-{secrets.token_hex(4)}", b"build-B")
-        require(sha_a != sha_b and b"v1.37.3" in bin_a.read_bytes() and b"v1.37.3" in bin_b.read_bytes(), "distinct v1.37.3 builds")
-        generic_sv = {"major": "1", "minor": "37", "gitVersion": "v1.37.3", "gitCommit": "rustkube", "compiler": "rustc",
+        require(sha_a != sha_b and b"v1.37.4" in bin_a.read_bytes() and b"v1.37.4" in bin_b.read_bytes(), "distinct v1.37.4 builds")
+        generic_sv = {"major": "1", "minor": "37", "gitVersion": "v1.37.4", "gitCommit": "rustkube", "compiler": "rustc",
                       "goVersion": "rustc1.88.0", "platform": "linux/amd64"}
         generic = {"serverVersion": generic_sv}
-        v137 = {"gitVersion": "v1.37.3"}
+        v137 = {"gitVersion": "v1.37.4"}
 
         # (1) No --server-pid + generic /version: neither build is bound, so neither can earn credit
         # (and so neither can cross-credit the other's companion evidence).
@@ -8149,7 +8149,7 @@ def run_self_tests() -> int:
         bin_pa, sha_pa = _make_fake_server_exe(tmp / f"rk-build-pa-{secrets.token_hex(4)}", b"build-PA\x00" + commit.encode())
         bin_pb, sha_pb = _make_fake_server_exe(tmp / f"rk-build-pb-{secrets.token_hex(4)}", b"build-PB")
         commit_state = {"serverVersion": dict(generic_sv, gitCommit=commit)}
-        ident = {"gitVersion": "v1.37.3", "gitCommit": commit}
+        ident = {"gitVersion": "v1.37.4", "gitCommit": commit}
         rc, ledger, e2e_st, _ = run(commit_state, reports_for(sha_pa, ident) + ["--rustkube-bin", str(bin_pa)])
         db = ledger["deployed_build"]
         require(rc == 0 and e2e_st["invocations"] and ledger["cluster_safety"]["server_identity"] == "rustkube",
@@ -8527,7 +8527,7 @@ def run_self_tests() -> int:
     run_test("no_bare_asserts", test_no_bare_asserts)
     run_test("manifest_validation_and_mutations", test_manifest_validation_and_mutations)
     run_test("release_manifest_digest_pinned", test_release_manifest_digest_pinned)
-    run_test("manifest_matches_upstream_v1_37_3_specs", test_manifest_matches_upstream_v1_37_3_specs)
+    run_test("manifest_matches_upstream_v1_37_4_specs", test_manifest_matches_upstream_v1_37_4_specs)
     run_test("kubeconfig_parser_formats", test_kubeconfig_parser_formats)
     run_test("run_sh_signal_delivery", test_run_sh_signal_delivery)
 
@@ -8672,7 +8672,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="PID of the local running RustKube API server process. Its /proc/<pid>/exe is hashed by descriptor at "
         "preflight, before and after /version, and after the run, and must equal the --rustkube-bin digest (same "
         "process start time and exe inode throughout). Required for release credit unless /version reports a "
-        "build-specific gitCommit/digest embedded in --rustkube-bin (the generic 'v1.37.3' never binds a build).",
+        "build-specific gitCommit/digest embedded in --rustkube-bin (the generic 'v1.37.4' never binds a build).",
     )
     p.add_argument(
         "--rustkube-sha256",
