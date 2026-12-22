@@ -90,7 +90,7 @@ class PlanTest(unittest.TestCase):
         for feat in ("InPlacePodVerticalScaling", "VolumeAttributesClass",
                      "UserNamespacesSupport", "SupplementalGroupsPolicy",
                      "EnvFiles", "SCTPConnectivity", "StorageCapacityScoring",
-                     "PodLevelResources"):
+                     "PodLevelResources", "LocalhostNodePorts"):
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in a), f"missing graduated Feature:{feat}")
         self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in (a | f)))
         self.assertFalse(any("[Alpha]" in n or "[Feature:OffByDefault]" in n or "[Feature:SELinux]" in n for n in f))
