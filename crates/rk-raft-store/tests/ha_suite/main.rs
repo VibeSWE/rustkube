@@ -78,6 +78,8 @@
 //!   the event loop (no loop stall, step-down or election; writes and reads succeed).
 //! * [`regress_f053`] — F-053: leader-crash failover p99 below the `three-node-ha`
 //!   budget at the production election timing (split pre-votes converge in one round).
+//! * [`regress_held_snapshot`] — a delayed snapshot of entries a follower already holds
+//!   durably never voids the acknowledged entries above it.
 
 #![allow(
     clippy::unwrap_used,
@@ -104,6 +106,7 @@ mod offline;
 mod regress;
 mod regress_check_align;
 mod regress_f053;
+mod regress_held_snapshot;
 mod regress_r11;
 mod regress_r12;
 mod regress_r13;
