@@ -20,6 +20,8 @@
 #   etcd-robustness     tools/etcd-robustness-k8s: upstream etcd's own robustness suite (Kubernetes traffic,
 #                       Porcupine + watch + serializable validators) against 3 rk-raft-store voters on disk
 #                       under kill, partition, blackhole, snapshot catch-up, delay, drop and slow fsync.
+#                       Two clusters at a time: with four, a 4-core runner falls below the 100 qps the
+#                       suite requires before it trusts a run.
 #   linearizability     tools/apiserver-linearizability: concurrent CRUD + watch histories of the shipped
 #                       server in JSON, protobuf and mixed mode, checked by Porcupine, one seed per round.
 #   raft-dst            tests/ha_suite nemesis campaign: deterministic simulation of 3 and 5 voters on seeds
@@ -203,7 +205,7 @@ jobs:
                              tools/crash-powerloss/run.sh --bin-dir "$B" --work-dir "$HOME/rk-crash-work" \
                                --kill-cycles "$KILL_CYCLES" --report-out "$R" ;;
             etcd-robustness) RK_ETCD_SHIM_BIN="$T/rk-etcd-shim" tools/etcd-robustness-k8s/run.sh --real-disk \
-                               --runs "$ROBUSTNESS_RUNS" --seed "$GITHUB_RUN_ID" --parallel 4 --report-out "$R" ;;
+                               --runs "$ROBUSTNESS_RUNS" --seed "$GITHUB_RUN_ID" --parallel 2 --report-out "$R" ;;
             linearizability) RK_SERVER_BIN="$B/rustkube-server-single" RK_LINCHECK_BIN="$T/rk-linearizability" \
                                tools/apiserver-linearizability/run-rounds.sh --rounds 10 --seed "$GITHUB_RUN_ID" \
                                --report-out "$R" ;;
