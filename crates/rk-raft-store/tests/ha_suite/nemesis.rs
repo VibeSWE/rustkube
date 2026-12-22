@@ -591,6 +591,13 @@ fn run(seed: u64, planted: Option<Planted>, traced: bool, chaos_ms: u64) -> Outc
             let ids: Vec<u64> = c.nodes.keys().copied().collect();
             for id in ids {
                 nemesis.clear_ckpt_faults(&mut c, id);
+                // Its supervisor restarts it, as during the schedule; settling starts it.
+                if c.replica(id)
+                    .is_some_and(rk_raft_store::ha::Replica::is_poisoned)
+                {
+                    c.crash(id);
+                    w.forget_node(id);
+                }
             }
             settle_and_check(&mut c, &mut w)
         }
