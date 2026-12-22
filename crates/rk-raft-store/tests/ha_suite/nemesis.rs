@@ -668,6 +668,34 @@ fn replay_one_seed_from_env() {
     }
 }
 
+/// Seeds campaigns failed on, all fixed: acknowledged entries voided by a late snapshot
+/// (`regress_held_snapshot`), a snapshot confirmed before its entries were durable, and a
+/// replica the harness left stopped.
+const FOUND: [u64; 13] = [
+    0xbe_5681_80f0_0bef,
+    0xbe_5681_80f0_247f,
+    0xbe_5681_80f0_27c0,
+    0xbe_5681_80f0_2fa6,
+    0xbe_5681_80f0_2fbd,
+    0xbe_5681_80f0_31b0,
+    0xbe_5681_80f0_3d10,
+    0xbe_5ecc_20e0_19bf,
+    0xbe_5ecc_20e0_2037,
+    0xbe_5ecc_20e0_2391,
+    0xbe_5ecc_20e0_2e60,
+    0xbe_5ecc_20e0_4004,
+    0xbe_5ecc_20e0_597d,
+];
+
+#[test]
+fn seeds_that_found_a_bug_pass() {
+    for seed in FOUND {
+        if let Err(e) = run(seed, None, false, CHAOS_MS).result {
+            panic!("nemesis seed {seed:#x} failed ({}):\n  {e}", replay(seed));
+        }
+    }
+}
+
 #[test]
 fn nemesis_is_deterministic_per_seed() {
     let mut seen = Vec::new();
