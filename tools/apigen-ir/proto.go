@@ -289,7 +289,7 @@ func (x *extractor) checkProtoField(g *groupState, m *msgState, i int, pf *proto
 }
 
 // knownLabelQuirks are upstream struct tags whose opt/rep label disagrees with
-// generated.proto (kubernetes v1.37.3). The wire follows the .proto; number,
+// generated.proto (kubernetes v1.37.4). The wire follows the .proto; number,
 // name and type are still checked. A quirk that disappears upstream fails
 // extraction too, so the list cannot go stale.
 var knownLabelQuirks = map[string]bool{

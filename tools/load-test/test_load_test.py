@@ -95,7 +95,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(snap["per_verb"]["create"]["errors"], 1)
 
     def test_metrics_require_all_verbs_on_the_measured_resource(self) -> None:
-        rows = ['kubernetes_build_info{git_version="v1.37.3"} 1',
+        rows = ['kubernetes_build_info{git_version="v1.37.4"} 1',
                 'process_cpu_seconds_total 0.5', 'process_resident_memory_bytes 10000']
         rows.extend('apiserver_request_sli_duration_seconds_count{resource="configmaps",verb="'
                     + verb + '",version="v1"} 3' for verb in ("GET", "LIST", "POST", "PUT", "DELETE"))

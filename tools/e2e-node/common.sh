@@ -2,10 +2,10 @@
 # common.sh - sourced by run-rustkube.sh and run-upstream.sh: pinned downloads and THE one
 # e2e_node.test invocation both sides use, so a spec that passes upstream and fails on RustKube is a
 # RustKube gap, not a flag difference. Not executable on its own.
-K8S=v1.37.3
+K8S=v1.37.4
 # kubernetes-test-linux-amd64.tar.gz (conformance/ledger.toml): e2e_node.test + ginkgo.
-KT_SHA256=57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33
-KUBECTL_SHA256=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+KT_SHA256=584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4
+KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
 NODE_E2E_TIMEOUT_MIN=${NODE_E2E_TIMEOUT_MIN:-150}
 
 say() { echo "[$(date +%FT%T)] $*"; }

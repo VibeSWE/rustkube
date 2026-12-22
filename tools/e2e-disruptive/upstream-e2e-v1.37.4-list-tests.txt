@@ -1,9 +1,9 @@
-# Upstream kubernetes/kubernetes e2e.test v1.37.3 --list-tests spec names (sorted, de-duplicated).
-# k8s_version: v1.37.3
-# source_archive: https://dl.k8s.io/release/v1.37.3/kubernetes-test-linux-amd64.tar.gz
-# source_archive_sha256: 57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33
-# e2e_test_sha256_linux_amd64: 8cc673218a2768e651d477de460ecb10cf3eed5ac645d64de610f47076075671
-# e2e_test_sha256_linux_arm64: 3f2c9af7601fd7f606f4b46838305dc5e1ba68eda3098652ef357f7bd0410303
+# Upstream kubernetes/kubernetes e2e.test v1.37.4 --list-tests spec names (sorted, de-duplicated).
+# k8s_version: v1.37.4
+# source_archive: https://dl.k8s.io/release/v1.37.4/kubernetes-test-linux-amd64.tar.gz
+# source_archive_sha256: 584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4
+# e2e_test_sha256_linux_amd64: 9cecabf8eb35bc8ba2fee9423fe04e4e1f7fcf12432e876f5d6cba0f40fdd265
+# e2e_test_sha256_linux_arm64: c2979e44727a6a43af0b00789c3dee5ff9c32b3ff4fce81367c81f9527463628
 # spec_count: 3206
 [sig-api-machinery] API Streaming (aka. WatchList) [FeatureGate:WatchList] reflector doesn't support receiving resources as Tables [Beta]
 [sig-api-machinery] API Streaming (aka. WatchList) [FeatureGate:WatchList] reflector using standard List doesn't support receiving resources as Tables [Beta]

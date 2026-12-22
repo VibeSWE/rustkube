@@ -27,7 +27,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 ENV = os.environ
-KUBE_VERSION = ENV.get("FAKE_KUBE_VERSION", "v1.37.3")
+KUBE_VERSION = ENV.get("FAKE_KUBE_VERSION", "v1.37.4")
 # Mirrors rustkube-server-single main.rs: printed ONLY on the graceful path after the
 # SIGINT/SIGTERM handler cancelled the run (qualify_artifact.GRACEFUL_SHUTDOWN_LINE).
 GRACEFUL_SHUTDOWN_LINE = "rustkube-server-single stopped"

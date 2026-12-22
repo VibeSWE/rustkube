@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Upstream node e2e (test/e2e_node) [NodeConformance] selection + sharding for .github/workflows/e2e-node.yml.
 
-Source: tools/e2e-node/node-conformance-v1.37.3.tsv (classify.py: every [NodeConformance] spec of the
-pinned e2e_node.test v1.37.3 with the kubelet facilities it needs). The same shard files drive the
+Source: tools/e2e-node/node-conformance-v1.37.4.tsv (classify.py: every [NodeConformance] spec of the
+pinned e2e_node.test v1.37.4 with the kubelet facilities it needs). The same shard files drive the
 RustKube run (run-rustkube.sh: a single-node `rustkube server` on the runner) and the upstream baseline
-(run-upstream.sh: e2e_node.test starting its own apiserver + upstream v1.37.3 kubelet + containerd on the
+(run-upstream.sh: e2e_node.test starting its own apiserver + upstream v1.37.4 kubelet + containerd on the
 same runner type), so both sides run exactly the same specs with the same e2e_node.test flags.
 
 Phase 1 runs a kubelet that the suite does not manage. Excluded, with the reason recorded in plan.json:
@@ -32,7 +32,7 @@ Ginkgo matches --focus against "<suite description> <spec text>", so a spec is s
 selects exactly the planned number of specs.
 
 Usage:
-  plan.py --list node-conformance-v1.37.3.tsv --tier default --shards 3 [--limit N] --out <dir>
+  plan.py --list node-conformance-v1.37.4.tsv --tier default --shards 3 [--limit N] --out <dir>
           [--verify-e2e <e2e_node.test>] [--matrix-out matrix.json]
 Writes <dir>/plan.json and <dir>/<shard>.focus (+ <shard>.txt, the plain spec names).
 """

@@ -2,30 +2,30 @@
   "schema_version": 1,
   "gate": "test-e2e-disruptive",
   "ledger_section": "disruptive",
-  "description": "Curated core-recovery upstream kubernetes/kubernetes e2e.test [Disruptive]/[Serial] focus manifest for Phase-3 release gate test-e2e-disruptive (docs/build-graph/graph.yaml). Every focus/skip regex is verified against the real e2e.test v1.37.3 --list-tests spec names in upstream-e2e-v1.37.3-list-tests.txt; min_passed equals the exact upstream selection size so every selected spec must run and pass. Fault categories with no attainable upstream spec on converged RustKube HA (component restart, node partition, node reboot) are declared in upstream_absent_categories, whose spec_groups name EVERY restart / reboot / kill / partition candidate in the full upstream spec list with its real runtime prerequisite (verified by scanning the whole list, not just the names listed here), and are bound to the producer-native companion_gates reports (test-ha-chaos gate-pass, test-crash-powerloss PASS) via fault_coverage.",
-  "k8s_version": "v1.37.3",
+  "description": "Curated core-recovery upstream kubernetes/kubernetes e2e.test [Disruptive]/[Serial] focus manifest for Phase-3 release gate test-e2e-disruptive (docs/build-graph/graph.yaml). Every focus/skip regex is verified against the real e2e.test v1.37.4 --list-tests spec names in upstream-e2e-v1.37.4-list-tests.txt; min_passed equals the exact upstream selection size so every selected spec must run and pass. Fault categories with no attainable upstream spec on converged RustKube HA (component restart, node partition, node reboot) are declared in upstream_absent_categories, whose spec_groups name EVERY restart / reboot / kill / partition candidate in the full upstream spec list with its real runtime prerequisite (verified by scanning the whole list, not just the names listed here), and are bound to the producer-native companion_gates reports (test-ha-chaos gate-pass, test-crash-powerloss PASS) via fault_coverage.",
+  "k8s_version": "v1.37.4",
   "k8s_major": "1",
   "k8s_minor": "37",
   "required_runs": 3,
   "required_api_content_type": "application/vnd.kubernetes.protobuf",
   "required_min_nodes": 3,
   "required_min_control_plane_nodes": 3,
-  "upstream_spec_list": "upstream-e2e-v1.37.3-list-tests.txt",
+  "upstream_spec_list": "upstream-e2e-v1.37.4-list-tests.txt",
   "e2e_binary": {
     "name": "e2e.test",
-    "k8s_version": "v1.37.3",
-    "archive_url_template": "https://dl.k8s.io/release/v1.37.3/kubernetes-test-linux-{arch}.tar.gz",
+    "k8s_version": "v1.37.4",
+    "archive_url_template": "https://dl.k8s.io/release/v1.37.4/kubernetes-test-linux-{arch}.tar.gz",
     "archive_member": "kubernetes/test/bin/e2e.test",
     "sha256_by_platform": {
-      "linux/amd64": "8cc673218a2768e651d477de460ecb10cf3eed5ac645d64de610f47076075671",
-      "linux/arm64": "3f2c9af7601fd7f606f4b46838305dc5e1ba68eda3098652ef357f7bd0410303"
+      "linux/amd64": "9cecabf8eb35bc8ba2fee9423fe04e4e1f7fcf12432e876f5d6cba0f40fdd265",
+      "linux/arm64": "c2979e44727a6a43af0b00789c3dee5ff9c32b3ff4fce81367c81f9527463628"
     },
-    "note": "Verified upstream v1.37.3 digests of kubernetes/test/bin/e2e.test from kubernetes-test-linux-{amd64,arm64}.tar.gz (the amd64 archive itself is sha256 57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33; both digests match the upstream-e2e-v1.37.3-list-tests.txt header). Release-gate mode executes ONLY a binary matching the pin for the host platform; --e2e-sha256 overrides are accepted for diagnostic (--allow-non-gate-runs) runs only, which never count."
+    "note": "Verified upstream v1.37.4 digests of kubernetes/test/bin/e2e.test from kubernetes-test-linux-{amd64,arm64}.tar.gz (the amd64 archive itself is sha256 584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4; both digests match the upstream-e2e-v1.37.4-list-tests.txt header). Release-gate mode executes ONLY a binary matching the pin for the host platform; --e2e-sha256 overrides are accepted for diagnostic (--allow-non-gate-runs) runs only, which never count."
   },
   "upstream_absent_categories": [
     {
       "category": "component_restart",
-      "reason": "Every upstream e2e.test v1.37.3 component-restart candidate (kube-apiserver, kube-proxy, kube-controller-manager, kube-scheduler and kubelet restarts) is listed below with its real runtime prerequisite: labelled kube-system component pods that converged RustKube HA does not have, the gce/aws/local/azure providers, the APIServerIdentity feature on gce, or SSH access to the node to stop/restart a systemd kubelet (the skeleton provider has no SSH signer and the converged rustkube-server process is not a systemd kubelet unit). None is attainable on converged RustKube HA, so converged component restart is credited only to the verified test-ha-chaos leader-kill / process-stall and test-crash-powerloss SIGKILL-restart (kill) evidence.",
+      "reason": "Every upstream e2e.test v1.37.4 component-restart candidate (kube-apiserver, kube-proxy, kube-controller-manager, kube-scheduler and kubelet restarts) is listed below with its real runtime prerequisite: labelled kube-system component pods that converged RustKube HA does not have, the gce/aws/local/azure providers, the APIServerIdentity feature on gce, or SSH access to the node to stop/restart a systemd kubelet (the skeleton provider has no SSH signer and the converged rustkube-server process is not a systemd kubelet unit). None is attainable on converged RustKube HA, so converged component restart is credited only to the verified test-ha-chaos leader-kill / process-stall and test-crash-powerloss SIGKILL-restart (kill) evidence.",
       "companion_evidence": [
         "test-ha-chaos:leader-kill",
         "test-ha-chaos:process-stall",
@@ -270,7 +270,7 @@
     },
     {
       "category": "node_reboot",
-      "reason": "The only reboot spec in e2e.test v1.37.3 is the Windows-only [sig-windows] [Feature:Windows] RebootHost spec, which never runs on Linux RustKube nodes. Reboot / crash recovery is bound to the verified test-crash-powerloss SIGKILL crash-restart (kill), power-loss torn-tail, mid-file WAL corruption, and post-recovery watch evidence.",
+      "reason": "The only reboot spec in e2e.test v1.37.4 is the Windows-only [sig-windows] [Feature:Windows] RebootHost spec, which never runs on Linux RustKube nodes. Reboot / crash recovery is bound to the verified test-crash-powerloss SIGKILL crash-restart (kill), power-loss torn-tail, mid-file WAL corruption, and post-recovery watch evidence.",
       "companion_evidence": [
         "test-crash-powerloss:kill",
         "test-crash-powerloss:torn-tail",
@@ -290,7 +290,7 @@
     },
     {
       "category": "static_pod_reconciliation",
-      "reason": "The only StaticPods spec in e2e.test v1.37.3 is [sig-storage] StaticPods [Feature:Kind], which requires the kind provider's node access and is not attainable on RustKube; other static/mirror pod specs live only in the separate e2e_node suite. Not a test-e2e-disruptive exit criterion.",
+      "reason": "The only StaticPods spec in e2e.test v1.37.4 is [sig-storage] StaticPods [Feature:Kind], which requires the kind provider's node access and is not attainable on RustKube; other static/mirror pod specs live only in the separate e2e_node suite. Not a test-e2e-disruptive exit criterion.",
       "companion_evidence": [],
       "spec_groups": [
         {

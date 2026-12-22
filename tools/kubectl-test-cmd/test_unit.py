@@ -15,7 +15,6 @@ import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-REPO = HERE.parent.parent
 
 
 def _load(name: str):
@@ -238,8 +237,8 @@ class FilesTest(unittest.TestCase):
             self.assertRegex(b["sha256"], r"^[0-9a-f]{64}$")
             self.assertTrue(b["url"].startswith("https://"))
             self.assertIn(p["tag"], b["url"]) if "dl.k8s.io" in b["url"] else None
-        v = json.loads((REPO / "tools/kubectl-skew-harness/versions.json").read_text())
-        self.assertEqual(v["kubectl"][p["kubectl_slot"]]["version"], p["tag"])
+        for name in ("kubectl", "kubectl-convert"):
+            self.assertEqual(sorted(p["binaries"][name]["sides"]), ["rustkube", "upstream"])
 
     def test_every_deviation_is_implemented_and_named(self) -> None:
         devs = json.loads((HERE / "deviations.json").read_text())["deviations"]

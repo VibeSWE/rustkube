@@ -14,13 +14,13 @@ Those checked-in documents are generated with `OpenAPIEnums=false`
 (hack/update-openapi-spec.sh:73-85), which strips every `enum` and the
 "Possible enum values:" section of the description
 (staging/src/k8s.io/apiserver/pkg/util/openapi/enablement.go:57-73). A
-running v1.37.3 kube-apiserver serves them (the gate is on by default), so
+running v1.37.4 kube-apiserver serves them (the gate is on by default), so
 the `+enum` values and the full descriptions of those properties come from
 the openapi-gen output itself (ENUM_SOURCES, `zz_generated.openapi.go`):
 per property `"e"` (enum), `"ie"` (enum of the array items) and `"ae"`
 (enum of the map values), with `"d"` replaced by the full description.
 
-    scripts/openapi-meta.py <kubernetes v1.37.3 source root> [--check]
+    scripts/openapi-meta.py <kubernetes v1.37.4 source root> [--check]
 
 Every input file is verified against the SHA-256 pins below (the v3 pins
 are the same as apigen/ir/<tag>/index.json) before it is read. The output
@@ -35,9 +35,9 @@ import os
 import re
 import sys
 
-KUBERNETES = "v1.37.3"
+KUBERNETES = "v1.37.4"
 
-# upstream file -> sha256 (kubernetes v1.37.3 api/openapi-spec/v3; the two
+# upstream file -> sha256 (kubernetes v1.37.4 api/openapi-spec/v3; the two
 # root discovery documents carry the meta/v1 APIVersions / APIGroupList).
 SOURCES = {
     "api_openapi.json": "c8b5ff931e265a81bce87df0e27a8d512fa056623b99b7a7d307b6ad9f9c0f8e",
@@ -64,7 +64,7 @@ SOURCES = {
     "apis__storage.k8s.io__v1_openapi.json": "96c4f09112d51adc3d64c73f782927e88956ba6db4fa74b12fff2cf23ea7e5fe",
 }
 
-# openapi-gen output (source-root relative) -> sha256 (kubernetes v1.37.3):
+# openapi-gen output (source-root relative) -> sha256 (kubernetes v1.37.4):
 # the `+enum` values and full enum descriptions a live server publishes.
 ENUM_SOURCES = {
     "pkg/generated/openapi/zz_generated.openapi.go": "4d061e7f069da328bbd292c36fc6c33a4c08b54aa0865a120dd1c743d203ec7f",

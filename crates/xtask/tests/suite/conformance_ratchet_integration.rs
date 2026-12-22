@@ -207,7 +207,7 @@ fn sync_from_dry_run_populates_ledger_preserves_pass_and_passes_ledger_check() {
         .arg("--ledger")
         .arg(&ledger_path)
         .arg("--kubernetes-version")
-        .arg("v1.37.3")
+        .arg("v1.37.4")
         .output()
         .expect("run conformance-ratchet --from-e2e-dry-run");
     assert!(
@@ -217,7 +217,7 @@ fn sync_from_dry_run_populates_ledger_preserves_pass_and_passes_ledger_check() {
     );
 
     let loaded = ledger::load_ledger(&ledger_path).expect("synced ledger must parse");
-    assert_eq!(loaded.kubernetes_version, "v1.37.3");
+    assert_eq!(loaded.kubernetes_version, "v1.37.4");
     assert_eq!(loaded.wire_content_type, REQUIRED_WIRE_CONTENT_TYPE);
     assert_eq!(loaded.tests.len(), 2);
     assert_eq!(
@@ -293,7 +293,7 @@ fn verify_and_apply_report_promote_reject_regressions_and_archive_artifacts() {
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -426,7 +426,7 @@ fn run_enforces_native_protobuf_rejects_json_and_archives_e2e_and_sonobuoy() {
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -684,15 +684,15 @@ exit 2
 }
 
 #[test]
-fn checked_in_conformance_ledger_contains_real_v1_37_3_conformance_suite() {
+fn checked_in_conformance_ledger_contains_real_v1_37_4_conformance_suite() {
     let checked_in = repo_root().join("conformance/ledger.toml");
     let ledger = ledger::load_ledger(&checked_in).expect("checked-in ledger must parse");
     assert_eq!(ledger.schema_version, 1);
-    assert_eq!(ledger.kubernetes_version, "v1.37.3");
+    assert_eq!(ledger.kubernetes_version, "v1.37.4");
     assert_eq!(ledger.wire_content_type, REQUIRED_WIRE_CONTENT_TYPE);
     assert!(
         ledger.tests.len() >= 350,
-        "expected full v1.37.3 CNCF Conformance suite (>= 350 tests), found {}",
+        "expected full v1.37.4 CNCF Conformance suite (>= 350 tests), found {}",
         ledger.tests.len()
     );
 
@@ -738,7 +738,7 @@ fn run_rejects_dry_run_reserved_flags_nodes_on_e2e_and_leaves_no_stray_archive_d
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -851,7 +851,7 @@ fn verify_rejects_dry_run_json_junit_and_dry_run_text_without_promoting_or_archi
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -948,7 +948,7 @@ fn failed_sonobuoy_run_never_calls_retrieve_or_promotes() {
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1031,17 +1031,17 @@ fn sonobuoy_args_pin_k8s_version_forward_focus_skip_nodes_and_emit_protobuf_last
     };
 
     let args =
-        conformance_ratchet::build_sonobuoy_args(&config, "v1.37.3").expect("build sonobuoy args");
-    assert!(args.contains(&"--kubernetes-version=v1.37.3".to_owned()));
+        conformance_ratchet::build_sonobuoy_args(&config, "v1.37.4").expect("build sonobuoy args");
+    assert!(args.contains(&"--kubernetes-version=v1.37.4".to_owned()));
     assert!(args.contains(&r"--plugin-env=e2e.E2E_FOCUS=\[sig-node\].*\[Conformance\]".to_owned()));
     assert!(args.contains(&r"--plugin-env=e2e.E2E_SKIP=\[Slow\]".to_owned()));
     assert!(
         args.contains(&"--plugin-env=e2e.E2E_PARALLEL=y".to_owned()),
-        "K8s v1.37.3 go-runner requires boolean E2E_PARALLEL=y for --nodes > 1, got: {args:?}"
+        "K8s v1.37.4 go-runner requires boolean E2E_PARALLEL=y for --nodes > 1, got: {args:?}"
     );
     assert!(
         !args.iter().any(|a| a == "--plugin-env=e2e.E2E_PARALLEL=4"),
-        "numeric E2E_PARALLEL=4 is ignored by K8s v1.37.3 go-runner"
+        "numeric E2E_PARALLEL=4 is ignored by K8s v1.37.4 go-runner"
     );
     assert!(args.contains(&"--timeout=7200".to_owned()));
     assert_eq!(
@@ -1056,21 +1056,21 @@ fn sonobuoy_args_pin_k8s_version_forward_focus_skip_nodes_and_emit_protobuf_last
     let mut nodes_one = config.clone();
     nodes_one.nodes = Some(1);
     let args_one =
-        conformance_ratchet::build_sonobuoy_args(&nodes_one, "v1.37.3").expect("nodes=1 args");
+        conformance_ratchet::build_sonobuoy_args(&nodes_one, "v1.37.4").expect("nodes=1 args");
     assert!(args_one.contains(&"--plugin-env=e2e.E2E_PARALLEL=false".to_owned()));
 
     // --nodes None omits E2E_PARALLEL.
     let mut nodes_none = config.clone();
     nodes_none.nodes = None;
     let args_none =
-        conformance_ratchet::build_sonobuoy_args(&nodes_none, "v1.37.3").expect("nodes=None args");
+        conformance_ratchet::build_sonobuoy_args(&nodes_none, "v1.37.4").expect("nodes=None args");
     assert!(!args_none.iter().any(|a| a.contains("E2E_PARALLEL")));
 
     // --nodes 0 is rejected.
     let mut nodes_zero = config;
     nodes_zero.nodes = Some(0);
     assert!(
-        conformance_ratchet::build_sonobuoy_args(&nodes_zero, "v1.37.3").is_err(),
+        conformance_ratchet::build_sonobuoy_args(&nodes_zero, "v1.37.4").is_err(),
         "sonobuoy must reject --nodes 0"
     );
 }
@@ -1081,7 +1081,7 @@ fn rejects_empty_unrecognized_json_and_missing_state() {
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1155,7 +1155,7 @@ fn duplicate_outcomes_aggregate_deterministically_regardless_of_order() {
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1288,7 +1288,7 @@ fn sync_parses_sig_bracket_text_file_and_rejects_existing_fail_entries() {
     let bad_ledger_path = tmp.write_file(
         "bad-ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1347,18 +1347,18 @@ fn junit_xml_preserves_cdata_entities_without_double_unescaping() {
 #[test]
 fn promote_preserves_sha256_header_and_unions_concurrent_promotions() {
     let tmp = TempDir::new("header-and-merge");
-    let custom_sha = "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33";
+    let custom_sha = "584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4";
     let ledger_path = tmp.write_file(
         "ledger.toml",
         &format!(
             r#"# RustKube CNCF Conformance Ratchet Ledger (ADR-012 / Track 10 §3)
 #
 # Upstream test suite source:
-#   Kubernetes v1.37.3 kubernetes-test-linux-amd64.tar.gz
+#   Kubernetes v1.37.4 kubernetes-test-linux-amd64.tar.gz
 #   SHA256: {custom_sha}
 
 schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1447,7 +1447,7 @@ fn scoped_vs_full_runs_handle_unobserved_pass_tests_and_require_ledger_coverage(
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1543,7 +1543,7 @@ fn twenty_concurrent_scoped_promotions_persist_all_updates_via_lockfile() {
 
     let mut ledger_toml = String::from(
         "schema_version = 1\n\
-kubernetes_version = \"v1.37.3\"\n\
+kubernetes_version = \"v1.37.4\"\n\
 wire_content_type = \"application/vnd.kubernetes.protobuf\"\n",
     );
     for idx in 0..20usize {
@@ -1640,7 +1640,7 @@ fn sonobuoy_and_e2e_reject_help_and_all_overriding_extra_args_before_spawning() 
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1789,7 +1789,7 @@ fn junit_xml_rejects_truncated_and_unbalanced_elements() {
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -1838,7 +1838,7 @@ fn verify_rejects_conflicting_report_flags_and_merges_json_with_junit_worst_seve
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -2070,7 +2070,7 @@ fn empty_baseline_ledger_is_rejected_in_both_full_and_scoped_modes() {
     let empty_ledger_path = tmp.write_file(
         "empty-ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 tests = []
@@ -2127,7 +2127,7 @@ fn verify_archive_write_failure_cleans_up_partial_run_directory() {
     let ledger_path = tmp.write_file(
         "ledger.toml",
         r#"schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]

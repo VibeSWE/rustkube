@@ -22,7 +22,7 @@ use crate::catalog::{ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo};
 use crate::error::{ApiError, ApiResult};
 
 /// Kubernetes version this server implements.
-pub const KUBE_VERSION: &str = "v1.37.3";
+pub const KUBE_VERSION: &str = "v1.37.4";
 
 const _: () = {
     let mut a = KUBE_VERSION.as_bytes();
@@ -773,7 +773,7 @@ mod tests {
         assert!(
             String::from_utf8(version_json())
                 .unwrap()
-                .contains("v1.37.3")
+                .contains("v1.37.4")
         );
     }
 

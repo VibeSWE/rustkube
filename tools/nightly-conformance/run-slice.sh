@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Root. run-slice.sh <slice>: upstream v1.37.3 e2e.test on the [Conformance] specs in slices/<slice>.regex.
+# Root. run-slice.sh <slice>: upstream v1.37.4 e2e.test on the [Conformance] specs in slices/<slice>.regex.
 # Output: $C/out/<slice>/{ginkgo.log,junit_01.xml,server.log}; EXIT line appended to ginkgo.log.
 # Ginkgo suite timeout 72m (graceful, still writes JUnit); hard kill at 78m.
 set -uo pipefail

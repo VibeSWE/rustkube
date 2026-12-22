@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nightly.sh - RustKube nightly CNCF [Conformance] run (upstream v1.37.3, 462 specs), unattended.
+# nightly.sh - RustKube nightly CNCF [Conformance] run (upstream v1.37.4, 462 specs), unattended.
 #
 # Usage:
 #   nightly.sh --node <ssh-host> [--slices "s00 s01 ..."] [--sha <rev>] [--branch <name>]

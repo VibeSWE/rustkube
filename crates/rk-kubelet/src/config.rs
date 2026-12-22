@@ -108,7 +108,7 @@ pub struct NodeInfoSpec {
     pub os_image: String,
     /// `rustkube-rt://<version>`.
     pub container_runtime_version: String,
-    /// Kubelet version (e.g. `v1.37.3-rustkube`).
+    /// Kubelet version (e.g. `v1.37.4-rustkube`).
     pub kubelet_version: String,
     /// `amd64` / `arm64`.
     pub architecture: String,
@@ -357,7 +357,7 @@ impl KubeletConfig {
 }
 
 /// Default kubelet version matching the served Kubernetes API version
-/// (`<KUBERNETES_VERSION>-rustkube`, e.g. `v1.37.3-rustkube`).
+/// (`<KUBERNETES_VERSION>-rustkube`, e.g. `v1.37.4-rustkube`).
 #[must_use]
 pub fn default_kubelet_version() -> String {
     format!("{}-rustkube", rk_api_meta::generated::KUBERNETES_VERSION)
@@ -488,9 +488,9 @@ mod tests {
 
     #[test]
     fn default_kubelet_version_matches_served_kubernetes_version() {
-        assert_eq!(default_kubelet_version(), "v1.37.3-rustkube");
+        assert_eq!(default_kubelet_version(), "v1.37.4-rustkube");
         let cfg = KubeletConfig::new("node-test");
-        assert_eq!(cfg.node_info.kubelet_version, "v1.37.3-rustkube");
+        assert_eq!(cfg.node_info.kubelet_version, "v1.37.4-rustkube");
         #[cfg(target_os = "linux")]
         {
             assert!(

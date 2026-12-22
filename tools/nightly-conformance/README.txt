@@ -1,7 +1,7 @@
 RustKube nightly conformance runbook
 ====================================
 
-Unattended nightly run of the upstream v1.37.3 [Conformance] suite (462 specs) against the
+Unattended nightly run of the upstream v1.37.4 [Conformance] suite (462 specs) against the
 RELEASE rustkube-server-single binary on one idle single-node venue. No agent is needed.
 
 Files in this directory

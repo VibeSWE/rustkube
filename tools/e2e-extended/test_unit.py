@@ -17,7 +17,7 @@ sys.path.insert(0, HERE)
 import compare  # noqa: E402
 import plan  # noqa: E402
 
-LIST = os.path.join(REPO, "tools", "e2e-disruptive", "upstream-e2e-v1.37.3-list-tests.txt")
+LIST = os.path.join(REPO, "tools", "e2e-disruptive", "upstream-e2e-v1.37.4-list-tests.txt")
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-extended.yml")
 
 
@@ -251,7 +251,7 @@ class PinsTest(unittest.TestCase):
             wf = f.read()
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "--verify-e2e", "nightly-2n.sh",
-                       "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33",
+                       "584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4",
                        "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
 

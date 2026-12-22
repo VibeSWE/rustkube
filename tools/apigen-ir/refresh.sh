@@ -4,7 +4,7 @@
 #   tools/apigen-ir/refresh.sh [--check]
 #
 # Environment:
-#   K8S_TAG      Kubernetes release tag (default: v1.37.3). Must match
+#   K8S_TAG      Kubernetes release tag (default: v1.37.4). Must match
 #                ^v[0-9]+\.[0-9]+\.[0-9]+$ and the k8s.io/api +
 #                k8s.io/apimachinery versions pinned in go.mod (v1.X.Y <-> v0.X.Y);
 #                checked before anything is downloaded or removed.
@@ -31,7 +31,7 @@ esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$here/../.." && pwd)
-tag=${K8S_TAG:-v1.37.3}
+tag=${K8S_TAG:-v1.37.4}
 
 # K8S_TAG becomes a path component (and `rm -rf` target) below: accept only a
 # plain release tag, never `../..` or an absolute path.

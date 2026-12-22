@@ -239,7 +239,7 @@ func checkGate(gate string) error {
 }
 
 // defaultSpec ports one effect of an upstream `SetDefaults_*` function
-// (kubernetes v1.37.3, pkg/apis/<group>/v1/defaults.go). Literal effects are
+// (kubernetes v1.37.4, pkg/apis/<group>/v1/defaults.go). Literal effects are
 // emitted as data; conditional or derived effects are `computed` with a stable
 // rule name that the hand-written defaulting stage implements.
 type defaultSpec struct {

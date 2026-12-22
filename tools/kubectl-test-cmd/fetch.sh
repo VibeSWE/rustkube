@@ -11,7 +11,6 @@
 # No Go build of Kubernetes. Exit 0 ok, 2 usage, 4 fetch or verification failure.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-REPO=$(cd "$HERE/../.." && pwd)
 W=""; SIDE=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -61,11 +60,6 @@ if [ ! -f "$K/hack/make-rules/test-cmd.sh" ] || [ ! -f "$K/test/cmd/legacy-scrip
 # 2. Binaries into THIS_PLATFORM_BIN.
 B=$K/_output/bin
 mkdir -p "$B"
-slot=$(pin kubectl_slot)
-kurl=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["kubectl"][sys.argv[2]]["artifacts"]["linux/amd64"]["url"])' "$REPO/tools/kubectl-skew-harness/versions.json" "$slot")
-ksha=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["kubectl"][sys.argv[2]]["artifacts"]["linux/amd64"]["sha256"])' "$REPO/tools/kubectl-skew-harness/versions.json" "$slot")
-case "$kurl" in */"$TAG"/*) ;; *) echo "kubectl slot $slot ($kurl) is not $TAG"; exit 4 ;; esac
-fetch "$kurl" "$ksha" "$B/kubectl"
 for name in $(python3 -I -c 'import json,sys; print(" ".join(k for k,v in json.load(open(sys.argv[1]))["binaries"].items() if sys.argv[2] in v["sides"]))' "$HERE/pins.json" "$SIDE"); do
   fetch "$(pin binaries "$name" url)" "$(pin binaries "$name" sha256)" "$B/$name"
 done

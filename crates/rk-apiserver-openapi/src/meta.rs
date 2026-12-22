@@ -12,7 +12,7 @@
 //!
 //! The checked-in upstream documents are generated with `OpenAPIEnums=false`
 //! (`hack/update-openapi-spec.sh:73-85`), so the enum values and the full
-//! "Possible enum values:" descriptions a live v1.37.3 server publishes
+//! "Possible enum values:" descriptions a live v1.37.4 server publishes
 //! (the gate defaults on; `staging/src/k8s.io/apiserver/pkg/util/openapi/
 //! enablement.go:43-73` only prunes them when it is off) come from the
 //! pinned `openapi-gen` output (`pkg/generated/openapi/zz_generated.openapi.go`).
@@ -30,7 +30,7 @@ static BLOB: &[u8] = include_bytes!("builtin_meta.json.gz");
 const MAX_JSON: u64 = 8 * 1024 * 1024;
 
 /// The Kubernetes release the metadata was extracted from.
-pub const KUBERNETES: &str = "v1.37.3";
+pub const KUBERNETES: &str = "v1.37.4";
 
 /// Transiently loaded upstream metadata map (dropped immediately after
 /// OpenAPI rendering completes so ~3.5–5 MiB of parsed JSON DOM is never

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diff the extended e2e results of RustKube against upstream v1.37.3 (kind) on the same runner type.
+"""Diff the extended e2e results of RustKube against upstream v1.37.4 (kind) on the same runner type.
 
 Inputs are the per-shard artifacts of .github/workflows/e2e-extended.yml: every directory under
 --rk / --up that contains a junit_01.xml (searched recursively) contributes results. Only specs in the
@@ -27,7 +27,7 @@ import xml.etree.ElementTree as ET
 STATES = ("pass", "fail", "skip", "missing")
 GAP_BUCKETS = ("gap", "gap-skip", "gap-missing")
 SUMMARY_LIST_CAP = 250
-DEFAULT_TITLE = "Extended e2e: RustKube vs upstream v1.37.3"
+DEFAULT_TITLE = "Extended e2e: RustKube vs upstream v1.37.4"
 DEFAULT_UP_LABEL = "Upstream (kind)"
 _SIG = re.compile(r"^\[(sig-[a-z-]+)\]")
 

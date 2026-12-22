@@ -2178,7 +2178,7 @@ kubelet_running_pods{node="node-3"} 22
                 "for arg in \"$@\"; do\n"
                 "  case \"$arg\" in\n"
                 "    version)\n"
-                "      echo '{\"serverVersion\":{\"gitVersion\":\"v1.37.3-rustkube\"}}'\n"
+                "      echo '{\"serverVersion\":{\"gitVersion\":\"v1.37.4-rustkube\"}}'\n"
                 "      exit 0\n"
                 "      ;;\n"
                 "    --field-selector=status.phase=Running,spec.nodeName=local-worker-a)\n"
@@ -2202,7 +2202,7 @@ kubelet_running_pods{node="node-3"} 22
             self.assertTrue(meta["node_scoped"])
             self.assertEqual(meta["running_pods"], 5)
             self.assertEqual(meta["running_pods_scope"], "node")
-            self.assertEqual(meta["server_version"], "v1.37.3-rustkube")
+            self.assertEqual(meta["server_version"], "v1.37.4-rustkube")
 
             # Injection characters in node_name are rejected
             bad_meta = measure.probe_kubectl_metadata(
@@ -2309,7 +2309,7 @@ class TestAstraR4Fixes(unittest.TestCase):
     def test_r4_p1_5_pod_count_refreshed_and_paired_per_interval(self) -> None:
         """Pods leave mid-capture (30 -> 10): every interval's per-pod runtime share uses ITS OWN pod count,
         never the startup kubectl count."""
-        startup_meta = {"available": True, "reason": None, "server_version": "v1.37.3-rustkube",
+        startup_meta = {"available": True, "reason": None, "server_version": "v1.37.4-rustkube",
                         "running_pods": 30, "running_pods_scope": "node", "node_scoped": True}
         calls: list[int] = []
 

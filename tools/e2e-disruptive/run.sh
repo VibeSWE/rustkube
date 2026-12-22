@@ -10,7 +10,7 @@
 #     tools/e2e-disruptive/run.sh --self-test
 #
 #   Release-gate run against a throwaway 3-node RustKube HA cluster (the
-#   e2e.test binary must be the upstream v1.37.3 release whose SHA-256 is pinned
+#   e2e.test binary must be the upstream v1.37.4 release whose SHA-256 is pinned
 #   per platform in focuses.json; no --e2e-sha256 override is accepted here):
 #     tools/e2e-disruptive/run.sh \
 #       --kubeconfig <path> \
@@ -36,7 +36,7 @@
 #   server's user or root so /proc/<pid>/fd is readable. It may be omitted
 #   only when /version reports a build-specific
 #   gitCommit (40-hex / sha256 digest) embedded in --rustkube-bin; the generic
-#   gitVersion "v1.37.3" never binds a build, so without either proof the run
+#   gitVersion "v1.37.4" never binds a build, so without either proof the run
 #   is refused in release-gate mode and never earns release credit.
 #
 #   Diagnostic runs (never count for the gate): add --allow-non-gate-runs

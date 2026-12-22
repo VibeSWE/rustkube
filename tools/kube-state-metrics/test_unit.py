@@ -52,7 +52,7 @@ TYPES: dict[str, str] = dict(PIN["default_resources"])
 RUSTKUBE_VERSION = {
     "major": "1",
     "minor": "37",
-    "gitVersion": "v1.37.3",
+    "gitVersion": "v1.37.4",
     "gitCommit": "rustkube",
     "gitTreeState": "clean",
     "goVersion": "rustc",

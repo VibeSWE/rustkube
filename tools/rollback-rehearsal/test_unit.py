@@ -21,7 +21,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rollback_rehearsal as rr  # noqa: E402
 
-RK_VERSION = {"gitVersion": "v1.37.3", "compiler": "rustc", "gitCommit": "rustkube"}
+RK_VERSION = {"gitVersion": "v1.37.4", "compiler": "rustc", "gitCommit": "rustkube"}
 K3S_VERSION = {"gitVersion": "v1.37.3+k3s1", "compiler": "gc", "gitCommit": "abc"}
 KINDS = {"Namespace": "namespace", "ConfigMap": "configmap", "Secret": "secret",
          "RehearsalRecord": rr.CRD_NAME, "ServiceAccount": "serviceaccount",

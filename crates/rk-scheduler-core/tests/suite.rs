@@ -5551,6 +5551,122 @@ mod dra_tests {
         );
     }
 
+    /// Upstream v1.37.4 `admin-access-*` allocator cases (#144189): admin
+    /// access never blocks the pod's OTHER claims, whatever the claim order,
+    /// in the search and in `reserve`; one claim still never gets the same
+    /// exclusive device twice.
+    #[test]
+    fn dra_v1_37_4_admin_access_does_not_block_other_claims() {
+        let snap = snap_with(&[node("n1")]);
+        let n1 = snap.node_id("n1").unwrap();
+        let state = |devices: &[&str]| {
+            let mut dra = DraState::new();
+            dra.upsert_device_class(DeviceClassInput {
+                name: "gpu".to_owned(),
+                cel_selectors: Vec::new(),
+                ..DeviceClassInput::default()
+            });
+            dra.upsert_resource_slice(slice_in_pool(
+                "s1",
+                "p0",
+                1,
+                devices
+                    .iter()
+                    .map(|d| DraDeviceInput {
+                        name: (*d).to_owned(),
+                        ..DraDeviceInput::default()
+                    })
+                    .collect(),
+            ));
+            dra
+        };
+        let req = |name: &str, admin: bool, mode: DraAllocationMode| {
+            let mut r = exact_req(name, "gpu", mode);
+            if let DraRequestMode::Exactly(s) = &mut r.mode {
+                s.admin_access = admin;
+            }
+            r
+        };
+        let claim = |name: &str, requests: Vec<DraRequestInput>| ResourceClaimInput {
+            namespace: "ns".to_owned(),
+            name: name.to_owned(),
+            uid: format!("uid-{name}"),
+            resource_version: "1".to_owned(),
+            requests,
+            ..ResourceClaimInput::default()
+        };
+        let one = DraAllocationMode::ExactCount(1);
+
+        // Two claims of one pod share the only device, in both orders.
+        for order in [["admin", "normal"], ["normal", "admin"]] {
+            let mut dra = state(&["g0"]);
+            dra.upsert_resource_claim(claim("admin", vec![req("r", true, one)]));
+            dra.upsert_resource_claim(claim("normal", vec![req("r", false, one)]));
+            let refs: Vec<_> = order.iter().flat_map(|c| claim_ref(c)).collect();
+            let pf = dra.prefilter_pod("p", &refs).unwrap();
+            let plan = alloc(&dra, &snap, n1, &pf)
+                .unwrap_or_else(|e| panic!("{order:?} must share g0: {e:?}"));
+            assert_eq!(plan.new_allocations.len(), 2);
+            for (key, a) in &plan.new_allocations {
+                assert_eq!(a.results[0].device, "g0", "{key}");
+                assert_eq!(a.results[0].admin_access, key == "ns/admin", "{key}");
+            }
+            dra.reserve("p", 1, &pod_consumer("p"), &plan)
+                .unwrap_or_else(|e| panic!("{order:?} must reserve: {e}"));
+
+            // The normal claim still holds g0 against another normal claim.
+            dra.upsert_resource_claim(claim("late", vec![req("r", false, one)]));
+            let late = dra.prefilter_pod("p2", &claim_ref("late")).unwrap();
+            assert_eq!(
+                alloc(&dra, &snap, n1, &late),
+                Err(FailReason::DraCannotAllocate)
+            );
+        }
+
+        // Two normal claims never share the device.
+        let mut dra = state(&["g0"]);
+        dra.upsert_resource_claim(claim("a", vec![req("r", false, one)]));
+        dra.upsert_resource_claim(claim("b", vec![req("r", false, one)]));
+        let refs: Vec<_> = ["a", "b"].iter().flat_map(|c| claim_ref(c)).collect();
+        let pf = dra.prefilter_pod("p", &refs).unwrap();
+        assert_eq!(
+            alloc(&dra, &snap, n1, &pf),
+            Err(FailReason::DraCannotAllocate)
+        );
+
+        for first_admin in [true, false] {
+            // Same claim, one device: never the same device twice.
+            for second in [one, DraAllocationMode::All] {
+                let mut dra = state(&["g0"]);
+                dra.upsert_resource_claim(claim(
+                    "c",
+                    vec![req("r0", first_admin, one), req("r1", !first_admin, second)],
+                ));
+                let pf = dra.prefilter_pod("p", &claim_ref("c")).unwrap();
+                assert_eq!(
+                    alloc(&dra, &snap, n1, &pf),
+                    Err(FailReason::DraCannotAllocate),
+                    "first_admin={first_admin} {second:?}"
+                );
+            }
+            // Same claim, two devices: the second request moves on.
+            let mut dra = state(&["g0", "g1"]);
+            dra.upsert_resource_claim(claim(
+                "c",
+                vec![req("r0", first_admin, one), req("r1", !first_admin, one)],
+            ));
+            let pf = dra.prefilter_pod("p", &claim_ref("c")).unwrap();
+            let plan = alloc(&dra, &snap, n1, &pf).unwrap();
+            let got: Vec<_> = plan.new_allocations[0]
+                .1
+                .results
+                .iter()
+                .map(|r| (r.device.as_str(), r.admin_access))
+                .collect();
+            assert_eq!(got, [("g0", first_admin), ("g1", !first_admin)]);
+        }
+    }
+
     /// R6 Finding 16 (P1): Authorized admin requests must:
     /// (a) not select the same exclusive device twice within ONE claim;
     /// (b) apply shared-capacity accounting and emit share_id on multi-allocatable devices;

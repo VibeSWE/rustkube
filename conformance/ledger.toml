@@ -15,11 +15,11 @@
 #   (`application/vnd.kubernetes.protobuf`); forcing JSON is prohibited.
 #
 # Upstream test suite source:
-#   Kubernetes v1.37.3 kubernetes-test-linux-amd64.tar.gz
-#   SHA256: 57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33
+#   Kubernetes v1.37.4 kubernetes-test-linux-amd64.tar.gz
+#   SHA256: 584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4
 
 schema_version = 1
-kubernetes_version = "v1.37.3"
+kubernetes_version = "v1.37.4"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]

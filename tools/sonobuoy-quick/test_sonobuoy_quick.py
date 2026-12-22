@@ -7,7 +7,7 @@ judged from its own results tarball.
 Pins (`versions.json`, never edited at run time):
   * Sonobuoy release archive URL + archive SHA-256 (publisher checksums.txt)
     + SHA-256 of the extracted `sonobuoy` binary, per platform.
-  * Digest-pinned images: Kubernetes conformance image `v1.37.3`, Sonobuoy
+  * Digest-pinned images: Kubernetes conformance image `v1.37.4`, Sonobuoy
     aggregator/worker image, systemd-logs DaemonSet plugin image.
   * kubectl v1.37.3 comes from `tools/kubectl-skew-harness/versions.json`.
 Pinned archives are downloaded into `--cache-dir`, but nothing is ever
@@ -58,7 +58,7 @@ Gate flow (both cluster modes):
      namespace), and records the server-assigned UID. A run that loses this
      race stops WITHOUT running or deleting anything.
   4. `sonobuoy run --skip-preflight --mode quick --kubernetes-version
-     v1.37.3 --wait=<m>` with the pinned images into the claimed namespace
+     v1.37.4 --wait=<m>` with the pinned images into the claimed namespace
      (no forced JSON content type: clients negotiate as they would against
      upstream; Sonobuoy's own preflight would refuse the namespace we
      pre-created, our pre-flight above replaces it).
@@ -227,7 +227,7 @@ SKEW_VERSIONS = TOOLS / "kubectl-skew-harness" / "versions.json"
 COREDNS_GATE = TOOLS / "coredns-stock" / "test_coredns_stock.py"
 
 GATE = "test-sonobuoy-quick"
-K8S_VERSION = "v1.37.3"
+K8S_VERSION = "v1.37.4"
 SONOBUOY_NS = "sonobuoy"
 E2E_PLUGIN = "e2e"
 DAEMONSET_PLUGIN = "systemd-logs"

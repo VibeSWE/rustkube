@@ -204,7 +204,7 @@ def rk_node(hostname: str, **kw: Any) -> Dict[str, Any]:
         cp_pss=24 * MIB, rt_pss=2 * MIB, shim_count=0, shim_pss_each=0, pods=23,
         api_all=_lat(4.0, 12.0, 20.0, 400_000, 4.6), api_writes=_lat(5.0, 14.0, 22.0, 60_000, 0.7),
         api_reads=_lat(3.0, 8.0, 12.0, 340_000, 3.9), etcd=(1.0, 4.0, 9.0), idle_cpu=0.5, wakeups=1.0,
-        version="v1.37.3-rustkube",
+        version="v1.37.4-rustkube",
     )
     args.update(kw)
     return node_report("rustkube", hostname, **args)
@@ -312,7 +312,7 @@ def cli_report(mod: Any, *, nodes: Optional[List[Any]] = None, rk_report: Any = 
 
 RK_VERSION = {
     "clientVersion": {"gitVersion": "v1.37.3", "gitCommit": "abc123", "compiler": "gc"},
-    "serverVersion": {"major": "1", "minor": "37", "gitVersion": "v1.37.3", "gitCommit": "rustkube",
+    "serverVersion": {"major": "1", "minor": "37", "gitVersion": "v1.37.4", "gitCommit": "rustkube",
                       "gitTreeState": "clean", "goVersion": "rustc", "compiler": "rustc",
                       "platform": "linux/amd64"},
 }
@@ -1557,7 +1557,7 @@ R5_HOST_KEY = "bench-node-a"
 
 def r5_object_version_nodes(value: Any = None) -> List[Dict[str, Any]]:
     nodes = rk_nodes()
-    nodes[0]["target"]["version"] = {R5_HOST_KEY: "v1.37.3"} if value is None else value
+    nodes[0]["target"]["version"] = {R5_HOST_KEY: "v1.37.4"} if value is None else value
     return nodes
 
 
@@ -1571,7 +1571,7 @@ def r5_object_version(mod: Any) -> Dict[str, Any]:
 
 def r5_provenance_published_typed(mod: Any) -> Dict[str, Any]:
     """Even when validation fails, an object-valued version is never copied into the published provenance."""
-    cand = set_path(rk_cluster(), ("target", "version"), {R5_HOST_KEY: "v1.37.3"})
+    cand = set_path(rk_cluster(), ("target", "version"), {R5_HOST_KEY: "v1.37.4"})
     rep = mod.compare(k3s_cluster(), cand, mod.verify_rustkube_identity(RK_VERSION))
     bad = [side for side in ("baseline_k3s", "rustkube")
            if not isinstance((rep.get(side) or {}).get("version"), (str, type(None)))]
@@ -2920,7 +2920,7 @@ class AstraR3BlockerTests(unittest.TestCase):
                     f'etcd_request_duration_seconds_bucket{{operation="put",le="0.01"}} {120 + n * 20}\n'
                     f'etcd_request_duration_seconds_bucket{{operation="put",le="+Inf"}} {120 + n * 20}\n'
                     f'rk_alloc_bytes_total {10_000_000 + n * 2048}\n'
-                    f'rustkube_build_info{{git_version="v1.37.3-rustkube"}} 1\n'
+                    f'rustkube_build_info{{git_version="v1.37.4-rustkube"}} 1\n'
                 ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4")
@@ -4011,7 +4011,7 @@ class AstraR5BlockerTests(unittest.TestCase):
                                   "r", "rustkube")
         self.assertIn("r: capture.duration_actual_sec non_numeric", errs)
         # a hostname used as an OBJECT KEY is redacted like any value, and never published at all here
-        cand = set_path(rk_cluster(), ("target", "version"), {R5_HOST_KEY: "v1.37.3"})
+        cand = set_path(rk_cluster(), ("target", "version"), {R5_HOST_KEY: "v1.37.4"})
         rep = run_compare(k3s_cluster(), cand)
         self.assertIsNone(rep["rustkube"]["version"])
         self.assertNotIn(R5_HOST_KEY, json.dumps(rep))
