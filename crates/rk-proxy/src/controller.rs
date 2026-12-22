@@ -25,6 +25,7 @@ use tokio::sync::watch;
 
 use crate::error::{ProxyError, ProxyErrorKind};
 use crate::healthcheck::HealthCheckServerManager;
+use crate::localhost_nodeport::LocalhostNodePortProxy;
 use crate::mode::ProxyMode;
 use crate::resources::{EndpointSliceResource, ServiceResource};
 use crate::stats::{ProxyStatsInner, ProxyStatsSnapshot};
@@ -88,7 +89,10 @@ impl Default for ProxyControllerConfig {
             ..InformerConfig::default()
         };
         Self {
-            proxy: ProxyConfig::default(),
+            proxy: ProxyConfig {
+                localhost_node_ports: true,
+                ..ProxyConfig::default()
+            },
             table_name: RUSTKUBE_TABLE.to_owned(),
             min_sync_period: DEFAULT_MIN_SYNC_PERIOD,
             max_sync_delay: DEFAULT_MAX_SYNC_DELAY,
@@ -109,7 +113,10 @@ impl ProxyControllerConfig {
     #[must_use]
     pub fn for_node(node_name: impl Into<String>) -> Self {
         Self {
-            proxy: ProxyConfig::for_node(node_name),
+            proxy: ProxyConfig {
+                localhost_node_ports: true,
+                ..ProxyConfig::for_node(node_name)
+            },
             ..Self::default()
         }
     }
@@ -153,6 +160,14 @@ impl ProxyControllerConfig {
     pub const fn without_health_check_server(mut self) -> Self {
         self.health_check_bind_addr = None;
         self
+    }
+
+    /// Opens no listener on this process's host addresses (`healthCheckNodePort`,
+    /// loopback NodePorts): for a dataplane in another network namespace.
+    #[must_use]
+    pub const fn without_host_listeners(mut self) -> Self {
+        self.proxy.localhost_node_ports = false;
+        self.without_health_check_server()
     }
 
     /// Validates configuration invariants.
@@ -637,6 +652,7 @@ struct SyncLoopContext {
     stats: Arc<ProxyStatsInner>,
     applier: Option<Box<dyn DynApplier>>,
     health_mgr: Option<HealthCheckServerManager>,
+    localhost: LocalhostNodePortProxy,
     svc_lister: Lister<ServiceResource>,
     eps_lister: Lister<EndpointSliceResource>,
     eps_index_verified: bool,
@@ -1083,6 +1099,10 @@ async fn run_started_mono(
         }
     }
 
+    let mut localhost = LocalhostNodePortProxy::default();
+    localhost.sync_from_state(&initial_state).await;
+    stats.record_localhost(&localhost);
+
     stats.record_apply(report, init_elapsed, initial_state.service_count());
     stats.mark_synced();
     synced_tx.send_replace(true);
@@ -1109,6 +1129,7 @@ async fn run_started_mono(
         stats,
         applier: Some(applier),
         health_mgr,
+        localhost,
         svc_lister,
         eps_lister,
         eps_index_verified,
@@ -1132,6 +1153,7 @@ async fn run_started_mono(
     if let Some(mgr) = loop_ctx.health_mgr.as_mut() {
         mgr.shutdown().await;
     }
+    loop_ctx.localhost.shutdown().await;
     drop(factory_handle.shutdown_and_join().await);
     // R3 P1-6: never `?` here — a failed final flush still hands back the
     // applier that programmed the table.
@@ -1593,6 +1615,8 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
             ctx.applier = Some(returned_applier);
             ctx.stats
                 .record_apply(report, start.elapsed(), target.service_count());
+            ctx.localhost.sync_from_state(&target).await;
+            ctx.stats.record_localhost(&ctx.localhost);
             ctx.current = Some(target);
             if let Some(mgr) = ctx.health_mgr.as_mut() {
                 if let Some(cur) = ctx.current.as_deref() {
@@ -1618,6 +1642,8 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
                 // so `dirty = true` + exponential retry backoff drains pending evictions!
                 ctx.stats
                     .record_apply(report, start.elapsed(), target.service_count());
+                ctx.localhost.sync_from_state(&target).await;
+                ctx.stats.record_localhost(&ctx.localhost);
                 ctx.current = Some(target);
                 if let Some(mgr) = ctx.health_mgr.as_mut() {
                     if let Some(cur) = ctx.current.as_deref() {

@@ -47,6 +47,7 @@ FEATURE_ALLOW = frozenset({
     "SupplementalGroupsPolicy",
     "EnvFiles",
     "SCTPConnectivity",
+    "LocalhostNodePorts",
     "StorageCapacityScoring",
     "PodLevelResources",
 })
@@ -56,7 +57,6 @@ FEATURE_ALLOW = frozenset({
 FEATURE_PROBES = frozenset({
     "DynamicResourceAllocation",
     "LoadBalancer",
-    "LocalhostNodePorts",
     "NodeLogQuery",
     "VolumeSourceXFS",
 })
