@@ -803,7 +803,7 @@ impl Cluster {
             }
         }
         if let Some(l) = n.lying_disk.as_mut() {
-            if l.flushed.is_none() || now % l.every_ms == 0 {
+            if l.flushed.is_none() || now.is_multiple_of(l.every_ms) {
                 l.flushed = Some((n.disk.fork(), n.ckpts.inner.clone()));
             }
         }

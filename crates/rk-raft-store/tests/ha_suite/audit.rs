@@ -92,7 +92,7 @@ impl Audit {
 
     fn emit(&mut self, line: std::fmt::Arguments<'_>) {
         if let Some(t) = self.trace.as_mut() {
-            let _ = t.write_fmt(line);
+            t.write_fmt(line).unwrap();
             t.push('\n');
         }
     }
@@ -244,7 +244,7 @@ impl Audit {
         }
         let mut line = format!("append {id}");
         for (t, d) in entries {
-            let _ = write!(line, " {t}:{d:x}");
+            write!(line, " {t}:{d:x}").unwrap();
         }
         self.emit(format_args!("{line}"));
     }

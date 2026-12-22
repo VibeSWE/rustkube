@@ -616,7 +616,7 @@ fn replay(seed: u64) -> String {
     )
 }
 
-fn sweep(base: u64, n: u64) {
+fn sweep(base: u64, n: u64) -> String {
     let mut faults = Faults::default();
     let mut ok = 0;
     for seed in base..base + n {
@@ -628,14 +628,14 @@ fn sweep(base: u64, n: u64) {
         faults.add(&o.faults);
     }
     assert!(ok > n * 100, "workload too thin: {ok} ok ops");
-    eprintln!("{n} seeds: {ok} ok ops, {faults:?}");
+    format!("{n} seeds: {ok} ok ops, {faults:?}")
 }
 
 macro_rules! nemesis_sweeps {
     ($($name:ident: $base:expr;)*) => {$(
         #[test]
         fn $name() {
-            sweep($base, 10);
+            eprintln!("{}", sweep($base, 10));
         }
     )*};
 }
@@ -703,30 +703,30 @@ const CONTROLS: [(Planted, &[&str]); 4] = [
     (Planted::UnfencedLease, &["stale read"]),
 ];
 
-fn planted(i: usize) {
+fn planted(i: usize) -> String {
     let (p, symptoms) = CONTROLS[i];
     let (n, e) = catch(p, 0xBAD_0000, 60, symptoms);
-    eprintln!("{p:?} caught after {n} seeds: {e}");
+    format!("{p:?} caught after {n} seeds: {e}")
 }
 
 #[test]
 fn planted_lying_disk_is_caught() {
-    planted(0);
+    eprintln!("{}", planted(0));
 }
 
 #[test]
 fn planted_double_vote_is_caught() {
-    planted(1);
+    eprintln!("{}", planted(1));
 }
 
 #[test]
 fn planted_stale_log_vote_is_caught() {
-    planted(2);
+    eprintln!("{}", planted(2));
 }
 
 #[test]
 fn planted_unfenced_lease_read_is_caught() {
-    planted(3);
+    eprintln!("{}", planted(3));
 }
 
 fn env(name: &str) -> Option<u64> {
@@ -740,7 +740,7 @@ fn json_str(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                write!(out, "\\u{:04x}", u32::from(c)).unwrap();
             }
             c => out.push(c),
         }
