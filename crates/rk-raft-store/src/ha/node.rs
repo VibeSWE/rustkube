@@ -1596,11 +1596,10 @@ impl RaftNode {
         if matches!(
             m.body,
             MsgBody::AppendResp { reject: false, .. } | MsgBody::SnapshotResp { reject: false, .. }
-        )
-            && self
-                .deferred
-                .back()
-                .is_some_and(|(seq, last)| *seq == need && *last == m)
+        ) && self
+            .deferred
+            .back()
+            .is_some_and(|(seq, last)| *seq == need && *last == m)
         {
             return;
         }
