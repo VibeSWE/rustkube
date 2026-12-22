@@ -20,11 +20,12 @@ use rk_client_api::{
     ListResult, PatchBody, PatchOptions, RawObject, RequestContext, WatchOptions,
 };
 use rk_controller_manager::csr::{
-    CLAIM_NAMESPACE, CertFingerprint, ClaimIssuer, CsrControllerConfig, CsrObj, ExtendOutcome,
-    IssuedRecord, MAX_CLAIM_FINGERPRINTS, NodeClaim, PinError, PinRequest,
-    REASON_NODE_IDENTITY_CLAIMED, ReconcileOutcome, SignOutcome, claim_name, extend_claim,
-    is_approved, pin_installed_certificate, reconcile_csr_at, reconcile_csr_outcome_at,
-    request_sha256, sign_request,
+    ApprovedServingSans, CLAIM_KEY_APPROVED_SERVING_SANS, CLAIM_NAMESPACE, CertFingerprint,
+    ClaimIssuer, CsrControllerConfig, CsrObj, ExtendOutcome, IssuedRecord, MAX_CLAIM_FINGERPRINTS,
+    NodeClaim, PinError, PinRequest, REASON_NODE_IDENTITY_CLAIMED, REASON_SERVING_RENEWAL,
+    ReconcileOutcome, SignOutcome, claim_name, extend_claim, is_approved,
+    pin_installed_certificate, reconcile_csr_at, reconcile_csr_outcome_at, request_sha256,
+    sign_request,
 };
 
 use super::*;
@@ -2130,5 +2131,455 @@ async fn rc17_client_signer_retries_ca_expiry_and_signs_earlier_release_subjects
     assert_eq!(
         leaf.subject_der,
         unhex("3020310e300c060355041113053738373031310e300c06035504031305616c696365")
+    );
+}
+
+/// A serving request as [`submit_serving_renewal`] stores it, of the node
+/// `sr-a` unless a case changes a field.
+struct ServingRenewal<'a> {
+    node: &'a str,
+    user: &'a str,
+    groups: &'a [&'a str],
+    dns: &'a [&'a str],
+    ips: &'a [&'a str],
+    usages: &'a [&'a str],
+    /// Server-stamped fingerprint of the authenticating client certificate.
+    presented: Option<String>,
+}
+
+const SERVING_USAGES: [&str; 2] = [usages::DIGITAL_SIGNATURE, usages::SERVER_AUTH];
+
+impl ServingRenewal<'_> {
+    /// `sr-a`'s own request for its name and `10.9.0.1`, authenticated by
+    /// the client certificate of [`serving_claim`].
+    fn own() -> Self {
+        Self {
+            node: "sr-a",
+            user: "system:node:sr-a",
+            groups: &["system:nodes"],
+            dns: &["sr-a"],
+            ips: &["10.9.0.1"],
+            usages: &SERVING_USAGES,
+            presented: Some(serving_fp()),
+        }
+    }
+}
+
+fn serving_fp() -> String {
+    sha256_hex(b"client certificate of the current owner")
+}
+
+async fn submit_serving_renewal(server: &FakeServer, name: &str, r: &ServingRenewal<'_>, now: i64) {
+    let dns: Vec<String> = r.dns.iter().map(|d| (*d).to_owned()).collect();
+    let ips: Vec<std::net::IpAddr> = r.ips.iter().map(|i| i.parse().unwrap()).collect();
+    let g = rk_authn::generate_node_serving_csr(r.node, &dns, &ips).unwrap();
+    let mut csr = CertificateSigningRequest::default();
+    csr.metadata.name = name.to_owned();
+    csr.metadata.creation_timestamp = Time::from_unix_seconds(now);
+    csr.spec = CertificateSigningRequestSpec {
+        request: Some(g.csr_pem.into_bytes()),
+        signer_name: rk_authn::SIGNER_KUBELET_SERVING.to_owned(),
+        usages: r.usages.iter().map(|u| (*u).to_owned()).collect(),
+        username: r.user.to_owned(),
+        groups: r.groups.iter().map(|g| (*g).to_owned()).collect(),
+        extra: r
+            .presented
+            .clone()
+            .map(|fp| BTreeMap::from([(EXTRA_CLIENT_CERT_SHA256.to_owned(), Some(vec![fp]))])),
+        ..CertificateSigningRequestSpec::default()
+    };
+    server
+        .create_typed(
+            &RequestContext::default(),
+            &Kube(csr),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The claim of `sr-a`, held by the owner of [`serving_fp`].
+fn serving_claim(now: i64) -> NodeClaim {
+    NodeClaim {
+        node: "sr-a".to_owned(),
+        csr_uid: "uid-sr-a".to_owned(),
+        expires_at: now + 3600,
+        claimed_at: now - 60,
+        owner_generation: 1,
+        owner_public_key: String::new(),
+        cert_fingerprints: vec![CertFingerprint {
+            sha256: serving_fp(),
+            not_after: now + 3600,
+        }],
+        fingerprints_tracked: true,
+        legacy_owner_migration_pending: false,
+        issued_recoveries: BTreeMap::new(),
+    }
+}
+
+async fn serving_claim_cm(server: &FakeServer) -> Kube<ConfigMap> {
+    server
+        .get_typed(
+            &RequestContext::default(),
+            NamespaceScope::Namespaced(CLAIM_NAMESPACE.to_owned()),
+            &claim_name("sr-a").unwrap(),
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap()
+}
+
+/// A server with `sr-a`'s claim, a CA and the renewal policy switched on.
+async fn serving_renewal_setup(now: i64) -> (FakeServer, ClusterCa, CsrControllerConfig) {
+    let server = FakeServer::new();
+    make_ns(&server, CLAIM_NAMESPACE).await;
+    server
+        .create_typed(
+            &RequestContext::default(),
+            &Kube(serving_claim(now).to_config_map(&claim_name("sr-a").unwrap())),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let cfg = CsrControllerConfig {
+        approve_serving_renewals: true,
+        ..CsrControllerConfig::default()
+    };
+    (server, ca, cfg)
+}
+
+async fn reconciled(
+    server: &FakeServer,
+    ca: &ClusterCa,
+    cfg: &CsrControllerConfig,
+    name: &str,
+    now: i64,
+) -> CertificateSigningRequest {
+    let ctx = RequestContext::default();
+    assert!(Box::pin(reconcile_csr_at(server, &ctx, ca, cfg, name, now)).await);
+    fetch_csr(server, name).await
+}
+
+fn approved_reason(csr: &CertificateSigningRequest) -> Option<&str> {
+    csr.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Approved")
+        .map(|c| c.reason.as_str())
+}
+
+/// `approve_serving_renewals`: a node's first serving request waits for an
+/// operator, whose approval pins its SANs; the next request for the same
+/// SANs is approved and signed alone. Every request that differs in any
+/// checked property stays pending: no condition, no certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serving_renewals_are_approved_only_for_the_sans_an_operator_approved() {
+    let now = unix_now();
+    let (server, ca, cfg) = serving_renewal_setup(now).await;
+
+    submit_serving_renewal(&server, "first", &ServingRenewal::own(), now).await;
+    let first = reconciled(&server, &ca, &cfg, "first", now).await;
+    assert!(first.status.conditions.is_empty(), "{:?}", first.status);
+    assert_eq!(
+        ApprovedServingSans::from_config_map(&serving_claim_cm(&server).await.0),
+        None,
+        "a pending request pins nothing"
+    );
+    operator_approve(&server, "first", now).await;
+    let first = reconciled(&server, &ca, &cfg, "first", now).await;
+    assert!(first.status.certificate.is_some(), "{:?}", first.status);
+    assert_eq!(
+        ApprovedServingSans::from_config_map(&serving_claim_cm(&server).await.0),
+        Some(ApprovedServingSans {
+            owner_generation: 1,
+            dns_names: vec!["sr-a".to_owned()],
+            ip_addresses: vec!["10.9.0.1".parse().unwrap()],
+        })
+    );
+
+    submit_serving_renewal(&server, "renewal", &ServingRenewal::own(), now).await;
+    let renewal = reconciled(&server, &ca, &cfg, "renewal", now).await;
+    assert_eq!(approved_reason(&renewal), Some(REASON_SERVING_RENEWAL));
+    let pem = String::from_utf8(renewal.status.certificate.expect("signed")).unwrap();
+    let der = decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0);
+    let leaf = parse_certificate(&der).unwrap();
+    assert_eq!(leaf.subject_cn.as_deref(), Some("system:node:sr-a"));
+    assert_eq!(leaf.dns_names, vec!["sr-a".to_owned()]);
+    assert_eq!(
+        leaf.ip_addresses,
+        vec!["10.9.0.1".parse::<std::net::IpAddr>().unwrap()]
+    );
+
+    let own = ServingRenewal::own;
+    let with_client_auth = [
+        usages::DIGITAL_SIGNATURE,
+        usages::SERVER_AUTH,
+        usages::CLIENT_AUTH,
+    ];
+    let refused = [
+        (
+            "another-ip",
+            ServingRenewal {
+                ips: &["10.9.0.2"],
+                ..own()
+            },
+        ),
+        (
+            "added-ip",
+            ServingRenewal {
+                ips: &["10.9.0.1", "10.9.0.2"],
+                ..own()
+            },
+        ),
+        ("no-ip", ServingRenewal { ips: &[], ..own() }),
+        ("no-dns", ServingRenewal { dns: &[], ..own() }),
+        (
+            "added-dns",
+            ServingRenewal {
+                dns: &["sr-a", "kubernetes.default.svc"],
+                ..own()
+            },
+        ),
+        (
+            "wildcard",
+            ServingRenewal {
+                dns: &["*"],
+                ..own()
+            },
+        ),
+        (
+            "client-usage",
+            ServingRenewal {
+                usages: &with_client_auth,
+                ..own()
+            },
+        ),
+        (
+            "another-node",
+            ServingRenewal {
+                user: "system:node:sr-b",
+                ..own()
+            },
+        ),
+        (
+            "not-a-node",
+            ServingRenewal {
+                user: "alice",
+                ..own()
+            },
+        ),
+        (
+            "not-in-nodes",
+            ServingRenewal {
+                groups: &["system:authenticated"],
+                ..own()
+            },
+        ),
+        (
+            "unknown-client-cert",
+            ServingRenewal {
+                presented: Some(sha256_hex(b"an earlier owner's certificate")),
+                ..own()
+            },
+        ),
+        (
+            "no-client-cert",
+            ServingRenewal {
+                presented: None,
+                ..own()
+            },
+        ),
+        (
+            "unclaimed-node",
+            ServingRenewal {
+                node: "sr-c",
+                user: "system:node:sr-c",
+                dns: &["sr-c"],
+                ..own()
+            },
+        ),
+    ];
+    for (name, request) in &refused {
+        submit_serving_renewal(&server, name, request, now).await;
+        let c = reconciled(&server, &ca, &cfg, name, now).await;
+        assert!(c.status.conditions.is_empty(), "{name}: {:?}", c.status);
+        assert!(c.status.certificate.is_none(), "{name}");
+    }
+
+    // Switched off: the very request approved above waits for an operator.
+    submit_serving_renewal(&server, "off", &own(), now).await;
+    let off = reconciled(&server, &ca, &CsrControllerConfig::default(), "off", now).await;
+    assert!(off.status.conditions.is_empty(), "{:?}", off.status);
+}
+
+/// The pin belongs to one ownership generation. Claim writes of that
+/// generation keep it; once another owner takes the name over, neither the
+/// old owner's nor the new owner's request is approved until an operator
+/// approves again, and the operator's new approval replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serving_pin_survives_renewals_and_ends_with_the_ownership_generation() {
+    let now = unix_now();
+    let ctx = RequestContext::default();
+    let (server, ca, cfg) = serving_renewal_setup(now).await;
+    submit_serving_renewal(&server, "first", &ServingRenewal::own(), now).await;
+    operator_approve(&server, "first", now).await;
+    let _first = reconciled(&server, &ca, &cfg, "first", now).await;
+    let pin = ApprovedServingSans::from_config_map(&serving_claim_cm(&server).await.0);
+    assert!(pin.is_some());
+
+    // The node renews its CLIENT certificate: the claim is rewritten.
+    let key = generate_node_client_csr("sr-a").unwrap();
+    let client = self_renewal_csr(
+        "client-renewal",
+        "sr-a",
+        key.csr_pem,
+        &serving_fp(),
+        &sha256_hex(b"key"),
+        now,
+        false,
+    );
+    server
+        .create_typed(&ctx, &Kube(client), &CreateOptions::default())
+        .await
+        .unwrap();
+    let client = reconciled(&server, &ca, &cfg, "client-renewal", now).await;
+    let client_pem = String::from_utf8(client.status.certificate.expect("renewed")).unwrap();
+    let cm = serving_claim_cm(&server).await;
+    let claim = NodeClaim::from_config_map(&cm.0).unwrap();
+    assert!(
+        claim.has_fingerprint(&cert_sha256(&client_pem)),
+        "rewritten"
+    );
+    assert_eq!(ApprovedServingSans::from_config_map(&cm.0), pin, "kept");
+
+    // … and the serving renewal authenticated by the NEW one is approved.
+    let renewed = ServingRenewal {
+        presented: Some(cert_sha256(&client_pem)),
+        ..ServingRenewal::own()
+    };
+    submit_serving_renewal(&server, "renewal", &renewed, now).await;
+    let renewal = reconciled(&server, &ca, &cfg, "renewal", now).await;
+    assert_eq!(approved_reason(&renewal), Some(REASON_SERVING_RENEWAL));
+
+    // Another owner takes the name over; the stale pin is still stored.
+    let new_owner = sha256_hex(b"client certificate of the next owner");
+    let next = NodeClaim {
+        csr_uid: "uid-next".to_owned(),
+        owner_generation: 2,
+        cert_fingerprints: vec![CertFingerprint {
+            sha256: new_owner.clone(),
+            not_after: now + 3600,
+        }],
+        ..serving_claim(now)
+    };
+    let mut taken = Kube(next.to_config_map(&cm.0.metadata.name));
+    taken.0.metadata = serving_claim_cm(&server).await.0.metadata;
+    taken.0.data.as_mut().unwrap().insert(
+        CLAIM_KEY_APPROVED_SERVING_SANS.to_owned(),
+        cm.0.data.as_ref().unwrap()[CLAIM_KEY_APPROVED_SERVING_SANS].clone(),
+    );
+    server
+        .update_typed(&ctx, &taken, &UpdateOptions::default())
+        .await
+        .unwrap();
+    let next_request = ServingRenewal {
+        presented: Some(new_owner),
+        ..ServingRenewal::own()
+    };
+    submit_serving_renewal(&server, "old-owner", &renewed, now).await;
+    submit_serving_renewal(&server, "new-owner", &next_request, now).await;
+    for name in ["old-owner", "new-owner"] {
+        let c = reconciled(&server, &ca, &cfg, name, now).await;
+        assert!(c.status.conditions.is_empty(), "{name}: {:?}", c.status);
+    }
+
+    operator_approve(&server, "new-owner", now).await;
+    let _issued = reconciled(&server, &ca, &cfg, "new-owner", now).await;
+    let repinned = ApprovedServingSans::from_config_map(&serving_claim_cm(&server).await.0);
+    assert_eq!(repinned.map(|p| p.owner_generation), Some(2));
+    submit_serving_renewal(&server, "new-owner-2", &next_request, now).await;
+    let c = reconciled(&server, &ca, &cfg, "new-owner-2", now).await;
+    assert_eq!(approved_reason(&c), Some(REASON_SERVING_RENEWAL));
+}
+
+/// Interrupted between approval and signing: an auto-approved renewal is
+/// re-checked, so it is signed while the pin still matches and `Failed`
+/// (never signed) once an operator removed the pin. An operator's own
+/// approval is signed whatever the pin or the claim says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_serving_renewal_is_rechecked_before_it_is_signed() {
+    let now = unix_now();
+    let ctx = RequestContext::default();
+    let (server, ca, cfg) = serving_renewal_setup(now).await;
+    submit_serving_renewal(&server, "first", &ServingRenewal::own(), now).await;
+    operator_approve(&server, "first", now).await;
+    let _first = reconciled(&server, &ca, &cfg, "first", now).await;
+
+    // Approved by the policy, then the controller stopped before signing.
+    for name in ["still-valid", "revoked"] {
+        submit_serving_renewal(&server, name, &ServingRenewal::own(), now).await;
+        let mut csr = Kube(fetch_csr(&server, name).await);
+        csr.0
+            .status
+            .conditions
+            .push(CertificateSigningRequestCondition {
+                type_: "Approved".to_owned(),
+                status: "True".to_owned(),
+                reason: REASON_SERVING_RENEWAL.to_owned(),
+                ..CertificateSigningRequestCondition::default()
+            });
+        let target = ObjectRef::new(
+            <CsrObj as ResourceObject>::gvr(),
+            NamespaceScope::Cluster,
+            name,
+        );
+        server
+            .update_subresource_typed(
+                &ctx,
+                &target,
+                &Subresource::Custom("approval".to_owned()),
+                &csr,
+                &UpdateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let c = reconciled(&server, &ca, &cfg, "still-valid", now).await;
+    assert!(c.status.certificate.is_some(), "{:?}", c.status);
+
+    let mut cm = serving_claim_cm(&server).await;
+    let removed =
+        cm.0.data
+            .as_mut()
+            .unwrap()
+            .remove(CLAIM_KEY_APPROVED_SERVING_SANS);
+    assert!(removed.is_some());
+    server
+        .update_typed(&ctx, &cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+    let c = reconciled(&server, &ca, &cfg, "revoked", now).await;
+    assert!(c.status.certificate.is_none(), "never signed");
+    assert!(
+        c.status.conditions.iter().any(|c| c.type_ == "Failed"),
+        "{:?}",
+        c.status
+    );
+
+    // An operator may approve a request the policy never would; it is
+    // signed, but pins nothing.
+    let unknown = ServingRenewal {
+        presented: None,
+        ips: &["10.9.0.9"],
+        ..ServingRenewal::own()
+    };
+    submit_serving_renewal(&server, "manual", &unknown, now).await;
+    operator_approve(&server, "manual", now).await;
+    let c = reconciled(&server, &ca, &cfg, "manual", now).await;
+    assert!(c.status.certificate.is_some(), "{:?}", c.status);
+    assert_eq!(
+        ApprovedServingSans::from_config_map(&serving_claim_cm(&server).await.0),
+        None
     );
 }

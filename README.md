@@ -85,7 +85,7 @@ sudo rustkube-uninstall.sh            # or: sudo rustkube uninstall [--dry-run] 
 The installer puts the binary in `/usr/local/bin`, writes `/etc/rustkube/config.yaml` (server flags as YAML), and installs the unit the binary generates itself (`rustkube install-service [--print]`): `KillMode=process` + `Delegate=yes` when the server detaches on stop (it has `--stop-runtime-on-exit`), so restarts and upgrades keep the pods, else `KillMode=control-group`; `rustkube features` shows which. `--url URL --sha256 HEX` downloads instead of `--binary` (the checksum is mandatory). `rustkube uninstall` does the full stop (every pod, like `--stop-runtime-on-exit`) and removes the units, mounts, cgroups, CNI interfaces and hostport rules, pod network routes, `rustkube_*` nftables tables, `/etc/rustkube`, the data dirs (kept with `--keep-data`) and the binary; it never touches K3s.
 
 ### Approve a worker's serving certificate
-A joined worker requests its kubelet serving certificate with a `kubernetes.io/kubelet-serving` CSR; RustKube never auto-approves it, nor the new request at each rotation. Until a cluster admin approves it, `kubectl logs` / `exec` / `attach` / `port-forward` for pods on that node fail with `error dialing backend`; after 10 s the agent logs `serving CSR NAME waits for a cluster admin`.
+A joined worker requests its kubelet serving certificate with a `kubernetes.io/kubelet-serving` CSR; by default RustKube never auto-approves it, nor the new request at each rotation. Until a cluster admin approves it, `kubectl logs` / `exec` / `attach` / `port-forward` for pods on that node fail with `error dialing backend`; after 10 s the agent logs `serving CSR NAME waits for a cluster admin`.
 
 ```sh
 kubectl get csr                    # the Pending kubernetes.io/kubelet-serving request
@@ -93,6 +93,8 @@ kubectl get csr NAME -o yaml       # verify the requestor and SANs first (below)
 kubectl certificate approve NAME   # or: kubectl certificate deny NAME
 ```
 Approve only when `spec.username` is `system:node:NODE` (groups include `system:nodes`) for the worker you joined, and the requested SANs (`kubectl get csr NAME -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text`) are exactly DNS `NODE` and that node's IP (`kubectl get node NODE -o wide`). Then confirm `kubectl logs` and `kubectl exec` work for a pod on that worker.
+
+To approve only once per node, run every server with `--auto-approve-serving-renewals`. Your first approval after that records the node's exact name and IPs, and rotations asking for the same ones are approved automatically. A new node, a changed IP or any other SAN still waits for you. To make a node wait again, delete `approvedServingSans` from its `kube-system/rk-node-claim-NODE` ConfigMap.
 
 ### LoadBalancer Services
 Off by default (`type: LoadBalancer` stays `<pending>`, as upstream without a cloud). `--lb-mode=l2` hands out addresses from your pools and makes one node answer ARP/NDP for each, moving it when that node fails (MetalLB layer-2 style; `metallb.io/loadBalancerIPs`, `address-pool` and `allow-shared-ip` annotations work unchanged). `--lb-mode=node-ip` uses the nodes' own addresses (one Service per port, k3s ServiceLB style).

@@ -23,9 +23,11 @@
 //!   ECDSA P-256 key and a `kubernetes.io/kubelet-serving` CSR
 //!   (`CN=system:node:<node>`, `O=system:nodes`, SANs: exactly DNS `<node>` and
 //!   IP `<node-ip>`, usages `digital signature` + `server auth`), created by
-//!   the node itself over its mTLS client. As upstream, it is never
-//!   auto-approved: it stays pending until a cluster admin approves it
-//!   (`kubectl certificate approve`), then the control plane signs it
+//!   the node itself over its mTLS client. As upstream, it
+//!   stays pending until a cluster admin approves it (`kubectl certificate
+//!   approve`), then the control plane signs it. Only a server run with
+//!   `--auto-approve-serving-renewals` approves later requests for the SANs
+//!   an admin approved before
 //!   (transient errors while waiting are retried on the SAME request and
 //!   key). Before use, the issued leaf must carry exactly the request's
 //!   public key, subject, SANs and the `serverAuth` EKU, not be a
@@ -108,7 +110,7 @@ const SERVING_MIN_REMAINING_SECS: i64 = 60;
 /// issued, denied, failed or deleted).
 const SERVING_SLOW_POLL: Duration = Duration::from_secs(5);
 /// F-152: how long a serving CSR may stay pending before the agent says it
-/// waits for an admin (RustKube never auto-approves `kubelet-serving`).
+/// waits for an admin (a node's first `kubelet-serving` request always does).
 const SERVING_PENDING_HINT_AFTER: Duration = Duration::from_secs(10);
 const _: () = assert!(SERVING_PENDING_HINT_AFTER.as_secs() < CSR_ISSUE_TIMEOUT.as_secs());
 /// First retry pause after a failed serving-certificate attempt (doubling).

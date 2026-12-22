@@ -708,6 +708,69 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
     server.shutdown().await.unwrap();
 }
 
+/// `--auto-approve-serving-renewals` end to end: the admin approves the
+/// agent's first serving request; when the agent needs a new certificate
+/// for the same name and IP it is approved and served with no admin, while
+/// the same node asking for another node's address still waits for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_serving_renewal_is_auto_approved_after_the_first_approval() {
+    let dir = test_dir("kubelet-endpoint-renewal");
+    let mut config = join_config(&dir, vec![TOKEN.to_owned()]);
+    config.agent_join.as_mut().unwrap().approve_serving_renewals = true;
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let node_ip: IpAddr = NODE_IP.parse().unwrap();
+    let mut cfg = agent_config(&url, &ca, NODE, &dir, "10.244.7.0/24", 0.5);
+    cfg.node_ip = NODE_IP.to_owned();
+    cfg.kubelet_port = Some(0);
+
+    let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    let first = eventually("node-s serving CSR", WAIT, || async {
+        serving_csrs_of(&admin, NODE).await.into_iter().next()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let first = csr_named(&admin, &first.metadata.name).await;
+    assert!(undecided(&first), "the first one waits: {:?}", first.status);
+    approve_pending_serving(&admin, NODE, node_ip).await;
+    let _addr = serving(&agent).await;
+    assert!(agent.shutdown().await.is_none());
+
+    // The agent lost its certificate: a new request, nobody approves it.
+    std::fs::remove_file(cfg.data_dir.join("pki").join(SERVING_CERT_FILE)).unwrap();
+    let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    let _addr = serving(&agent).await;
+    let renewed: Vec<_> = issued_serving_csrs(&admin, NODE)
+        .await
+        .into_iter()
+        .filter(|c| c.metadata.name != first.metadata.name)
+        .collect();
+    assert_eq!(renewed.len(), 1, "{renewed:?}");
+    assert_eq!(
+        condition(&renewed[0], "Approved"),
+        Some(rk_controller_manager::csr::REASON_SERVING_RENEWAL)
+    );
+
+    let node_client = node_client_of(&url, &ca, &cfg);
+    let foreign: IpAddr = "127.0.0.1".parse().unwrap();
+    for (name, ips) in [
+        ("renewal-foreign-ip", vec![foreign]),
+        ("renewal-added-ip", vec![node_ip, foreign]),
+    ] {
+        Box::pin(submit_serving_csr(&node_client, name, NODE, &[NODE], &ips)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for name in ["renewal-foreign-ip", "renewal-added-ip"] {
+        let c = csr_named(&admin, name).await;
+        assert!(undecided(&c), "{name}: {:?}", c.status);
+    }
+    assert!(agent.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}
+
 /// A `--kubeconfig` agent never trusts the API server's CA for inbound
 /// clients: without `--client-ca-file` an explicit `--kubelet-port` is a
 /// configuration error and no port means no endpoint (with
