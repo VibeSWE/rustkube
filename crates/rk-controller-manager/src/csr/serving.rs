@@ -134,7 +134,7 @@ pub(super) async fn serving_renewal_step<C: RkClient>(
         let held = NodeClaim::from_config_map(&cm.0)?;
         let current = held.node == node
             && presented_cert_sha256(&csr.0).is_some_and(|fp| held.has_fingerprint(fp));
-        current.then(|| (cm, held.owner_generation))
+        current.then_some((cm, held.owner_generation))
     });
     let pinned = claim.as_ref().and_then(|(cm, generation)| {
         wanted.owner_generation = *generation;
