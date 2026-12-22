@@ -26,6 +26,7 @@ pub mod bridge_nf;
 pub mod controller;
 pub mod error;
 pub mod healthcheck;
+pub mod localhost_nodeport;
 pub mod mode;
 pub mod netpol;
 pub mod resources;
@@ -47,6 +48,7 @@ pub use healthcheck::{
     HealthCheckServerManager, ServiceHealthTarget, collect_health_targets,
     format_health_http_response,
 };
+pub use localhost_nodeport::{LocalhostNodePortProxy, LocalhostTarget, collect_localhost_targets};
 pub use mode::ProxyMode;
 pub use netpol::{
     NetpolController, NetpolControllerConfig, NetpolHandle, NetpolStatsSnapshot, NetworkPolicyMode,

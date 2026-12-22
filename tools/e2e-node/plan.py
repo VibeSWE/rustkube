@@ -15,8 +15,9 @@ Phase 1 runs a kubelet that the suite does not manage. Excluded, with the reason
                                  plugins, SR-IOV, ...)
   needs kubelet-config           rewrites ./kubelet-config and restarts a `*kubelet*` unit   (phase 2)
   needs kubelet-restart          stops / restarts / kills the kubelet unit                  (phase 2)
-  needs cri                      dials the CRI runtime socket (RustKube's native runtime has none)
-  needs podresources             dials the kubelet podresources socket (not implemented)
+  needs cri                      dials the CRI runtime socket; `rustkube agent --expose-cri-socket`
+                                 serves it read-only                                        (phase 2)
+  needs podresources             dials the kubelet podresources socket                     (phase 2)
   not registered on this host    the other host variant of a spec (AppArmor on / off): with
                                  --verify-e2e the host's own dry-run decides which specs exist
 Tiers:
@@ -52,7 +53,10 @@ _spec.loader.exec_module(ext)
 EXCLUDE_TAGS = ("Serial", "Disruptive", "Flaky", "Alpha")
 SERIAL_EXCLUDE_TAGS = ("Disruptive", "Flaky", "Alpha")
 PHASE2_NEEDS = ("kubelet-config", "kubelet-restart", "cri", "podresources")
-PHASE2_SUPPORTED_NEEDS = ("kubelet-restart", "podresources")
+PHASE2_SUPPORTED_NEEDS = ("kubelet-restart", "podresources", "cri")
+# These stop a sandbox or remove a container over CRI while the kubelet is down; RustKube's CRI
+# socket is read-only and lives in the kubelet process.
+PHASE2_UNSUPPORTED_PAIR = frozenset(("kubelet-restart", "cri"))
 PHASE2_ALLOWED_FEATURES = ("Feature:PodResourcesAPI",)
 TIERS = (*ext.TIERS, "serial", "phase2")
 _RAN = re.compile(r"Ran (\d+) of (\d+) Specs")
@@ -117,11 +121,13 @@ def is_pure_serial(name, needs=(), registered=None):
 
 
 def is_phase2(name, needs=(), registered=None):
-    """True when `name` is a Phase-2 [NodeConformance] spec needing only systemd kubelet restart
-    and/or the podresources socket (no CRI socket, no kubelet-config rewrite, no Disruptive/Flaky/Alpha)."""
+    """True when `name` is a Phase-2 [NodeConformance] spec needing only a systemd kubelet restart,
+    the podresources socket or CRI reads (no kubelet-config rewrite, no Disruptive/Flaky/Alpha)."""
     if registered is not None and norm(name) not in registered:
         return False
     if not needs or any(n not in PHASE2_SUPPORTED_NEEDS for n in needs):
+        return False
+    if PHASE2_UNSUPPORTED_PAIR <= set(needs):
         return False
     tg = ext.tags(name)
     if any(t in tg for t in SERIAL_EXCLUDE_TAGS):

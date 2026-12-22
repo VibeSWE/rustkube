@@ -8,6 +8,8 @@ use rk_metrics::ProxyMetrics;
 use rk_proxy_ebpf::{FastPathOutcome, FastPathStatus};
 use rk_proxy_nft::{ApplyKind, ApplyReport};
 
+use crate::localhost_nodeport::LocalhostNodePortProxy;
+
 /// Point-in-time snapshot of [`crate::ProxyController`] health and sync metrics.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProxyStatsSnapshot {
@@ -38,6 +40,10 @@ pub struct ProxyStatsSnapshot {
     pub fast_path_fallbacks: u64,
     /// Socket-LB frontends programmed by the last fast-path sync.
     pub fast_path_frontends: u64,
+    /// Loopback TCP NodePort listeners accepting connections as of the last sync.
+    pub localhost_node_port_listeners: u64,
+    /// Loopback TCP NodePorts that another process held when first wanted.
+    pub localhost_node_port_bind_failures: u64,
 }
 
 /// Shared lock-free counter block updated by the proxy controller loop.
@@ -56,6 +62,8 @@ pub(crate) struct ProxyStatsInner {
     fast_path_syncs: AtomicU64,
     fast_path_fallbacks: AtomicU64,
     fast_path_frontends: AtomicU64,
+    localhost_node_port_listeners: AtomicU64,
+    localhost_node_port_bind_failures: AtomicU64,
     metrics: Option<Arc<ProxyMetrics>>,
 }
 
@@ -75,6 +83,8 @@ impl ProxyStatsInner {
             fast_path_syncs: AtomicU64::new(0),
             fast_path_fallbacks: AtomicU64::new(0),
             fast_path_frontends: AtomicU64::new(0),
+            localhost_node_port_listeners: AtomicU64::new(0),
+            localhost_node_port_bind_failures: AtomicU64::new(0),
             metrics,
         }
     }
@@ -114,6 +124,15 @@ impl ProxyStatsInner {
             // withdrawn; the rest keep serving.
             FastPathOutcome::Quiesced(_) | FastPathOutcome::Inactive => {}
         }
+    }
+
+    pub(crate) fn record_localhost(&self, proxy: &LocalhostNodePortProxy) {
+        self.localhost_node_port_listeners.store(
+            u64::try_from(proxy.listening().len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.localhost_node_port_bind_failures
+            .store(proxy.bind_failures(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -184,6 +203,12 @@ impl ProxyStatsInner {
             fast_path_syncs: self.fast_path_syncs.load(Ordering::Relaxed),
             fast_path_fallbacks: self.fast_path_fallbacks.load(Ordering::Relaxed),
             fast_path_frontends: self.fast_path_frontends.load(Ordering::Relaxed),
+            localhost_node_port_listeners: self
+                .localhost_node_port_listeners
+                .load(Ordering::Relaxed),
+            localhost_node_port_bind_failures: self
+                .localhost_node_port_bind_failures
+                .load(Ordering::Relaxed),
         }
     }
 }

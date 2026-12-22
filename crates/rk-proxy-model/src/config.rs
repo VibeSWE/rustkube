@@ -4,6 +4,7 @@ use core::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::error::{ModelError, ModelErrorKind};
+use crate::types::IpFamily;
 
 /// Default Kubernetes NodePort range start (inclusive).
 pub const DEFAULT_NODE_PORT_MIN: u16 = 30_000;
@@ -351,6 +352,10 @@ pub struct ProxyConfig {
     /// Optional explicit NodePort bind addresses. When empty, NodePorts match any
     /// local host address (`fib daddr type local`) excluding Tailscale CGNAT when configured.
     pub node_port_addresses: Vec<IpAddr>,
+    /// A userspace proxy on this node serves TCP NodePorts dialed on `127.0.0.1` / `::1`,
+    /// so the ruleset must leave those connections alone (a loopback source cannot be
+    /// DNATed off the host without `route_localnet`).
+    pub localhost_node_ports: bool,
     /// Cluster Pod CIDRs (used to classify pod-originated vs external traffic when needed).
     pub cluster_cidrs: Vec<IpCidr>,
     /// Tailscale coexistence settings (`tailscale0`, `100.64.0.0/10`, fwmark `0x4000`).
@@ -364,6 +369,7 @@ impl Default for ProxyConfig {
             node_zone: None,
             node_port_range: (DEFAULT_NODE_PORT_MIN, DEFAULT_NODE_PORT_MAX),
             node_port_addresses: Vec::new(),
+            localhost_node_ports: false,
             cluster_cidrs: Vec::new(),
             tailscale: TailscaleConfig::default(),
         }
@@ -418,6 +424,19 @@ impl ProxyConfig {
             ));
         }
         Ok(p)
+    }
+
+    /// The loopback address the userspace NodePort proxy listens on for `family`: `None`
+    /// when it is off, or when `node_port_addresses` does not include that address.
+    #[must_use]
+    pub fn localhost_node_port_addr(&self, family: IpFamily) -> Option<IpAddr> {
+        let ip = match family {
+            IpFamily::V4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpFamily::V6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        let wanted = self.localhost_node_ports
+            && (self.node_port_addresses.is_empty() || self.node_port_addresses.contains(&ip));
+        wanted.then_some(ip)
     }
 
     /// Returns filtered NodePort bind addresses, automatically excluding Tailscale

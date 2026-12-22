@@ -39,6 +39,7 @@
 )]
 
 pub mod handler;
+mod identity;
 pub mod policy;
 pub mod proto;
 mod rw_handler;

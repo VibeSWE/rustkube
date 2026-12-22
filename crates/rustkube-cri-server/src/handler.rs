@@ -9,10 +9,12 @@ use bytes::Bytes;
 use rk_csi_node::proto::Message;
 use rk_csi_node::server::{GrpcHandler, decode_request};
 use rk_csi_node::{Code, Status};
-use rk_kubelet::runtime::{
-    ContainerInfo, ContainerRunState, ImageService, PodRuntime, SandboxInfo,
-};
+use rk_kubelet::runtime::{ContainerRunState, ImageService, PodRuntime, SandboxInfo};
 
+use crate::identity::{
+    LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LabelledContainer, apply_selector,
+    list_labelled,
+};
 use crate::policy::{AccessMode, RpcDisposition, classify_method};
 use crate::proto;
 
@@ -99,19 +101,9 @@ fn now_unix_nanos() -> i64 {
 
 fn sandbox_labels(sb: &SandboxInfo) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
-    labels.insert("io.kubernetes.pod.name".to_owned(), sb.name.clone());
-    labels.insert(
-        "io.kubernetes.pod.namespace".to_owned(),
-        sb.namespace.clone(),
-    );
-    labels.insert("io.kubernetes.pod.uid".to_owned(), sb.pod_uid.clone());
-    labels
-}
-
-fn container_labels(c: &ContainerInfo) -> BTreeMap<String, String> {
-    let mut labels = BTreeMap::new();
-    labels.insert("io.kubernetes.container.name".to_owned(), c.name.clone());
-    labels.insert("io.kubernetes.pod.uid".to_owned(), c.pod_uid.clone());
+    labels.insert(LABEL_POD_NAME.to_owned(), sb.name.clone());
+    labels.insert(LABEL_POD_NAMESPACE.to_owned(), sb.namespace.clone());
+    labels.insert(LABEL_POD_UID.to_owned(), sb.pod_uid.clone());
     labels
 }
 
@@ -142,7 +134,8 @@ fn sandbox_to_proto(sb: &SandboxInfo) -> proto::PodSandbox {
     }
 }
 
-fn container_to_proto(c: &ContainerInfo) -> proto::Container {
+fn container_to_proto(lc: &LabelledContainer) -> proto::Container {
+    let c = &lc.info;
     proto::Container {
         id: c.id.clone(),
         pod_sandbox_id: c.pod_uid.clone(),
@@ -154,13 +147,14 @@ fn container_to_proto(c: &ContainerInfo) -> proto::Container {
         image_ref: String::new(),
         state: to_cri_container_state(c.state),
         created_at: ns_to_i64(c.created_ns),
-        labels: container_labels(c),
+        labels: lc.labels.clone(),
         annotations: BTreeMap::new(),
         image_id: String::new(),
     }
 }
 
-fn container_status_to_proto(c: &ContainerInfo) -> proto::ContainerStatus {
+fn container_status_to_proto(lc: &LabelledContainer) -> proto::ContainerStatus {
+    let c = &lc.info;
     let (finished_at, exit_code, reason, message) = match &c.exit {
         Some(ex) => (
             ns_to_i64(ex.finished_ns),
@@ -187,14 +181,15 @@ fn container_status_to_proto(c: &ContainerInfo) -> proto::ContainerStatus {
         image_ref: String::new(),
         reason,
         message,
-        labels: container_labels(c),
+        labels: lc.labels.clone(),
         annotations: BTreeMap::new(),
         log_path: String::new(),
         image_id: String::new(),
     }
 }
 
-fn container_stats_to_proto(c: &ContainerInfo) -> proto::ContainerStats {
+fn container_stats_to_proto(lc: &LabelledContainer) -> proto::ContainerStats {
+    let c = &lc.info;
     proto::ContainerStats {
         attributes: Some(proto::ContainerAttributes {
             id: c.id.clone(),
@@ -202,7 +197,7 @@ fn container_stats_to_proto(c: &ContainerInfo) -> proto::ContainerStats {
                 name: c.name.clone(),
                 attempt: c.attempt,
             }),
-            labels: container_labels(c),
+            labels: lc.labels.clone(),
             annotations: BTreeMap::new(),
         }),
     }
@@ -354,61 +349,60 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         .encode_to_vec())
     }
 
-    async fn handle_list_containers(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
-        let req: proto::ListContainersRequest = decode_request(&raw)?;
-        let pod_filter = req
-            .filter
-            .as_ref()
-            .map(|f| f.pod_sandbox_id.as_str())
-            .filter(|s| !s.is_empty());
-        let containers = self
-            .runtime
-            .list_containers(pod_filter)
-            .await
-            .map_err(|e| map_rt_err("list_containers", &e))?;
-        let items = containers
-            .iter()
-            .filter(|c| {
-                let Some(f) = &req.filter else {
-                    return true;
-                };
-                if !f.id.is_empty() && c.id != f.id {
-                    return false;
-                }
-                if !f.pod_sandbox_id.is_empty() && c.pod_uid != f.pod_sandbox_id {
-                    return false;
-                }
-                if let Some(sv) = &f.state {
-                    if to_cri_container_state(c.state) != sv.state {
-                        return false;
-                    }
-                }
-                f.label_selector.is_empty() || labels_match(&container_labels(c), &f.label_selector)
-            })
-            .map(container_to_proto)
-            .collect();
-        Ok(proto::ListContainersResponse { containers: items }.encode_to_vec())
+    /// Containers passing a list filter; every other field narrows the set
+    /// before the label selector, so an unresolved container the request
+    /// already excludes never fails it.
+    async fn select_containers(
+        &self,
+        id: &str,
+        pod_uid: &str,
+        state: Option<i32>,
+        selector: &BTreeMap<String, String>,
+    ) -> Result<Vec<LabelledContainer>, Status> {
+        let pod_filter = (!pod_uid.is_empty()).then_some(pod_uid);
+        let mut containers = list_labelled(&*self.runtime, pod_filter).await?;
+        containers.retain(|c| {
+            (id.is_empty() || c.info.id == id)
+                && (pod_uid.is_empty() || c.info.pod_uid == pod_uid)
+                && state.is_none_or(|s| to_cri_container_state(c.info.state) == s)
+        });
+        apply_selector(containers, selector)
     }
 
-    async fn handle_container_status(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
-        let req: proto::ContainerStatusRequest = decode_request(&raw)?;
-        if req.container_id.is_empty() {
+    async fn find_container(&self, id: &str) -> Result<LabelledContainer, Status> {
+        if id.is_empty() {
             return Err(Status::new(
                 Code::InvalidArgument,
                 "container_id is required",
             ));
         }
+        list_labelled(&*self.runtime, None)
+            .await?
+            .into_iter()
+            .find(|c| c.info.id == id)
+            .ok_or_else(|| Status::new(Code::NotFound, format!("container {id:?} not found")))
+    }
+
+    async fn handle_list_containers(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
+        let req: proto::ListContainersRequest = decode_request(&raw)?;
+        let f = req.filter.unwrap_or_default();
         let containers = self
-            .runtime
-            .list_containers(None)
-            .await
-            .map_err(|e| map_rt_err("list_containers", &e))?;
-        let Some(c) = containers.into_iter().find(|c| c.id == req.container_id) else {
-            return Err(Status::new(
-                Code::NotFound,
-                format!("container {:?} not found", req.container_id),
-            ));
-        };
+            .select_containers(
+                &f.id,
+                &f.pod_sandbox_id,
+                f.state.as_ref().map(|s| s.state),
+                &f.label_selector,
+            )
+            .await?
+            .iter()
+            .map(container_to_proto)
+            .collect();
+        Ok(proto::ListContainersResponse { containers }.encode_to_vec())
+    }
+
+    async fn handle_container_status(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
+        let req: proto::ContainerStatusRequest = decode_request(&raw)?;
+        let c = self.find_container(&req.container_id).await?;
         Ok(proto::ContainerStatusResponse {
             status: Some(container_status_to_proto(&c)),
             info: BTreeMap::new(),
@@ -418,23 +412,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
 
     async fn handle_container_stats(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
         let req: proto::ContainerStatsRequest = decode_request(&raw)?;
-        if req.container_id.is_empty() {
-            return Err(Status::new(
-                Code::InvalidArgument,
-                "container_id is required",
-            ));
-        }
-        let containers = self
-            .runtime
-            .list_containers(None)
-            .await
-            .map_err(|e| map_rt_err("list_containers", &e))?;
-        let Some(c) = containers.into_iter().find(|c| c.id == req.container_id) else {
-            return Err(Status::new(
-                Code::NotFound,
-                format!("container {:?} not found", req.container_id),
-            ));
-        };
+        let c = self.find_container(&req.container_id).await?;
         Ok(proto::ContainerStatsResponse {
             stats: Some(container_stats_to_proto(&c)),
         }
@@ -443,30 +421,11 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
 
     async fn handle_list_container_stats(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
         let req: proto::ListContainerStatsRequest = decode_request(&raw)?;
-        let pod_filter = req
-            .filter
-            .as_ref()
-            .map(|f| f.pod_sandbox_id.as_str())
-            .filter(|s| !s.is_empty());
-        let containers = self
-            .runtime
-            .list_containers(pod_filter)
-            .await
-            .map_err(|e| map_rt_err("list_containers", &e))?;
-        let stats = containers
+        let f = req.filter.unwrap_or_default();
+        let stats = self
+            .select_containers(&f.id, &f.pod_sandbox_id, None, &f.label_selector)
+            .await?
             .iter()
-            .filter(|c| {
-                let Some(f) = &req.filter else {
-                    return true;
-                };
-                if !f.id.is_empty() && c.id != f.id {
-                    return false;
-                }
-                if !f.pod_sandbox_id.is_empty() && c.pod_uid != f.pod_sandbox_id {
-                    return false;
-                }
-                f.label_selector.is_empty() || labels_match(&container_labels(c), &f.label_selector)
-            })
             .map(container_stats_to_proto)
             .collect();
         Ok(proto::ListContainerStatsResponse { stats }.encode_to_vec())
