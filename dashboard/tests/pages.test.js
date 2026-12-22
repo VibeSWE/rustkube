@@ -37,7 +37,7 @@ test('the dashboard, benchmarks and all guides share project navigation', () => 
     for (const item of ['', 'docs/', 'bench/', 'bench-fork/']) expect(page.nav, path).toContain(site.pathname + item)
   }
   const dashboard = pages.get(site.pathname)
-  for (const id of ['subtitle', 'workflows', 'conformance', 'error']) expect(dashboard.ids.has(id)).toBe(true)
+  for (const id of ['subtitle', 'workflows', 'conformance', 'raft-evidence', 'error']) expect(dashboard.ids.has(id)).toBe(true)
   expect(dashboard.ids.has('refresh')).toBe(existsSync(resolve(dist, 'data.json')))
 })
 

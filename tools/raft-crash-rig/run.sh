@@ -9,6 +9,8 @@
 # Env: RK_CRASH_RIG_FILESYSTEMS ("ext4 xfs"), RK_CRASH_RIG_WORK (/var/tmp/rk-crash-rig),
 # RK_CRASH_RIG_IMAGE_MB (4096), and every RK_CRASH_RIG_* knob of crash_rig.rs
 # (SOAK_SECS 600, MODES, STRIDE, MAX_N, MAX_POINTS, SYNC, SEED, STRACE, ...).
+# RK_CRASH_RIG_TEST_BIN: a prebuilt `rk-raft-store` lib test binary (skips the cargo build).
+# RK_CRASH_RIG_REPORT: also write the results there as JSON.
 # DESTRUCTIVE (loop devices, dm targets, SIGKILLs as root): disposable VMs only.
 # Exit: 0 all passed (or skipped), 1 a test failed, 2 refused.
 set -euo pipefail
@@ -26,7 +28,12 @@ esac
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo"
 export PATH="$HOME/.cargo/bin:$PATH"
-command -v cargo >/dev/null || die "cargo not in PATH"
+bin=${RK_CRASH_RIG_TEST_BIN:-}
+if [[ -n "$bin" ]]; then
+  [[ -x "$bin" ]] || die "RK_CRASH_RIG_TEST_BIN=$bin is not executable"
+else
+  command -v cargo >/dev/null || die "cargo not in PATH"
+fi
 
 prefix=ha::durability::tests
 declare -A tests=(
@@ -52,10 +59,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "== build (cargo nextest list)"
-cargo nextest list -p rk-raft-store --lib --run-ignored only -E "test(/^${prefix}::/)" >/dev/null
+if [[ -z "$bin" ]]; then
+  echo "== build (cargo nextest list)"
+  cargo nextest list -p rk-raft-store --lib --run-ignored only -E "test(/^${prefix}::/)" >/dev/null
+fi
+
+run_test() {
+  if [[ -n "$bin" ]]; then
+    # libtest exits 0 when a filter matches nothing: require that the one test ran.
+    "$bin" --ignored --exact "${prefix}::$1" --nocapture --test-threads=1 | tee "$work/libtest.out"
+    grep -q '^test result: ok. 1 passed' "$work/libtest.out"
+  else
+    cargo nextest run -p rk-raft-store --lib --run-ignored only --no-capture \
+      -E "test(=${prefix}::$1)"
+  fi
+}
 
 summary=()
+results=()
 rc=0
 for fs in ${RK_CRASH_RIG_FILESYSTEMS:-ext4 xfs}; do
   img="$work/fs-$fs.img"
@@ -78,8 +99,7 @@ for fs in ${RK_CRASH_RIG_FILESYSTEMS:-ext4 xfs}; do
     start=$SECONDS
     set +e
     RK_CRASH_RIG_DIR="$mnt/rig" RK_CRASH_RIG_FS="$fs" \
-      cargo nextest run -p rk-raft-store --lib --run-ignored only --no-capture \
-      -E "test(=${prefix}::${name})" 2>&1 | tee "$log"
+      run_test "$name" 2>&1 | tee "$log"
     st=${PIPESTATUS[0]}
     set -e
     secs=$((SECONDS - start))
@@ -92,6 +112,7 @@ for fs in ${RK_CRASH_RIG_FILESYSTEMS:-ext4 xfs}; do
       verdict=PASS
     fi
     detail=$(grep -E "^crash rig[^:]*:" "$log" | grep -vE "failed closed|SKIPPED" | tail -1 || true)
+    results+=("$(printf '%s\t%s\t%s\t%s\t%s' "$fs" "$t" "$secs" "${verdict%%:*}" "$detail")")
     summary+=("$(printf '%-5s %-6s %6ss  %s  %s' "$fs" "$t" "$secs" "$verdict" "$detail")")
   done
   umount "$mnt"
@@ -102,4 +123,13 @@ done
 echo
 echo "== raft crash rig summary (host $host, kernel $(uname -r))"
 printf '%s\n' "${summary[@]}"
+if [[ -n "${RK_CRASH_RIG_REPORT:-}" ]]; then
+  printf '%s\n' "${results[@]}" | python3 -I -c '
+import json, sys
+rows = [dict(zip(("fs", "test", "seconds", "verdict", "detail"), l.rstrip("\n").split("\t"))) for l in sys.stdin]
+ok = bool(rows) and all(r["verdict"] == "PASS" for r in rows)
+json.dump({"schema": 1, "passed": ok, "kernel": sys.argv[2], "results": rows}, open(sys.argv[1], "w"), indent=1)
+' "$RK_CRASH_RIG_REPORT" "$(uname -r)"
+  chmod 0644 "$RK_CRASH_RIG_REPORT"
+fi
 exit "$rc"

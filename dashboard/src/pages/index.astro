@@ -28,6 +28,7 @@ const hasSnapshot = existsSync(new URL('data.json', publicDir))
     </div>
     <section id="error" class="panel error" role="alert" hidden></section>
     <section id="conformance" class="panel conformance" hidden></section>
+    <section id="raft-evidence" class="panel" hidden></section>
     <section id="workflows" aria-label="Workflows"></section>
     <p class="meta">
       {hasSnapshot && 'Each square links to a run, newest first.'}

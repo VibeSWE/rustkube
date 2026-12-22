@@ -43,6 +43,7 @@ WORKFLOWS: list[tuple[str, str]] = [
 
 REPO_DEFAULT = "VibeSWE/rustkube"
 CONFORMANCE_STATUS_URL = "https://raw.githubusercontent.com/VibeSWE/rustkube/conformance-status/status.json"
+RAFT_EVIDENCE_URL = "https://raw.githubusercontent.com/VibeSWE/rustkube/raft-evidence/evidence.json"
 RUNS_PER_WORKFLOW = 12
 API = "https://api.github.com"
 
@@ -78,7 +79,7 @@ def collect(
     per_workflow: int = RUNS_PER_WORKFLOW,
 ) -> dict[str, Any]:
     """Build the dashboard payload; one workflow's failure never hides another."""
-    data: dict[str, Any] = {"repo": repo, "generated_at": now_utc(), "workflows": [], "conformance": None}
+    data: dict[str, Any] = {"repo": repo, "generated_at": now_utc(), "workflows": [], "conformance": None, "raft_evidence": None}
     for file, name in WORKFLOWS:
         entry: dict[str, Any] = {"file": file, "name": name, "latest": None, "runs": [], "error": None}
         try:
@@ -94,6 +95,10 @@ def collect(
         data["conformance"] = fetch(conformance_url, None)
     except Exception as exc:  # noqa: BLE001
         data["conformance_error"] = str(exc)
+    try:
+        data["raft_evidence"] = fetch(RAFT_EVIDENCE_URL, None)
+    except Exception as exc:  # noqa: BLE001
+        data["raft_evidence_error"] = str(exc)
     return data
 
 

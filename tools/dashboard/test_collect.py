@@ -38,6 +38,8 @@ class CollectTests(unittest.TestCase):
             calls.append(url)
             if "conformance-status" in url:
                 return {"schema": 1, "latest": {"pass": 3, "total": 462}, "last_complete": None}
+            if "raft-evidence" in url:
+                return {"schema": 1, "suites": {"raft-dst": {"passed": True}}}
             return {"workflow_runs": [run(2), run(1, "failure")]}
 
         data = collect.collect("o/r", "t", fetch=fetch)
@@ -46,13 +48,14 @@ class CollectTests(unittest.TestCase):
         self.assertEqual([r["run_number"] for r in first["runs"]], [2, 1])
         self.assertNotIn("ignored", first["latest"])
         self.assertEqual(data["conformance"]["latest"]["pass"], 3)
-        self.assertEqual(len(calls), len(collect.WORKFLOWS) + 1)
+        self.assertTrue(data["raft_evidence"]["suites"]["raft-dst"]["passed"])
+        self.assertEqual(len(calls), len(collect.WORKFLOWS) + 2)
 
     def test_one_failure_does_not_hide_the_rest(self) -> None:
         def fetch(url: str, token: str | None) -> dict:
             if "ci.yml" in url:
                 raise OSError("rate limited")
-            if "conformance-status" in url:
+            if "conformance-status" in url or "raft-evidence" in url:
                 raise OSError("no branch yet")
             return {"workflow_runs": []}
 
@@ -61,6 +64,7 @@ class CollectTests(unittest.TestCase):
         self.assertIsNone(data["workflows"][1]["error"])
         self.assertIsNone(data["conformance"])
         self.assertIn("no branch yet", data["conformance_error"])
+        self.assertIsNone(data["raft_evidence"])
 
     def test_empty_workflow_has_no_latest(self) -> None:
         data = collect.collect("o/r", None, fetch=lambda url, token: {"workflow_runs": []})

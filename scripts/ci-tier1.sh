@@ -440,6 +440,8 @@ run_parallel_harness_shell_fallback() {
     spawn_job "seaweedfs-csi unit + mutation tests (PYTHONOPTIMIZE=0)" env PYTHONOPTIMIZE=0 python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
     spawn_job "seaweedfs-csi unit + mutation tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
 
+    spawn_job "raft evidence publisher unit tests" python3 -m unittest discover -s tools/raft-evidence -p test_unit.py
+
     # Single batched py_compile (1 interpreter startup instead of 26).
     spawn_job "harness python syntax batch (26 files)" python3 -m py_compile \
         tools/quickstart-gate/recovery.py \
