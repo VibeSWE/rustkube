@@ -668,9 +668,7 @@ fn replay_one_seed_from_env() {
     }
 }
 
-/// Seeds campaigns failed on, all fixed: acknowledged entries voided by a late snapshot
-/// (`regress_held_snapshot`), a snapshot confirmed before its entries were durable, and a
-/// replica the harness left stopped.
+/// Seeds campaigns failed on.
 const FOUND: [u64; 13] = [
     0xbe_5681_80f0_0bef,
     0xbe_5681_80f0_247f,
@@ -689,11 +687,14 @@ const FOUND: [u64; 13] = [
 
 #[test]
 fn seeds_that_found_a_bug_pass() {
-    for seed in FOUND {
-        if let Err(e) = run(seed, None, false, CHAOS_MS).result {
-            panic!("nemesis seed {seed:#x} failed ({}):\n  {e}", replay(seed));
-        }
-    }
+    let failed: Vec<String> = FOUND
+        .iter()
+        .filter_map(|&seed| {
+            let e = run(seed, None, false, CHAOS_MS).result.err()?;
+            Some(format!("{seed:#x} ({}):\n  {e}", replay(seed)))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 #[test]

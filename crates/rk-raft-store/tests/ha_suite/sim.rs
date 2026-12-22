@@ -559,7 +559,11 @@ impl Cluster {
         if let Some((p, term)) = n.durable_at_crash.take() {
             let nd = replica.node();
             let kept = nd.log().last_index() >= p && nd.log().term(p).is_none_or(|t| t == term);
-            if !kept && nd.log().snapshot_index() < p {
+            // Terms never fall along a log, so `(p, term)` extends no log that holds a
+            // snapshot entry of a newer term: it was a deposed leader's uncommitted suffix.
+            let snap = nd.log().snapshot_index();
+            let superseded = nd.log().term(snap).is_some_and(|t| t > term);
+            if !kept && snap < p && !superseded {
                 self.violations.push(format!(
                     "replica {id} lost durable entries: persisted {p} (term {term}) before the crash, recovered log [{}..={}] term@{p}={:?}",
                     nd.log().first_index(),
