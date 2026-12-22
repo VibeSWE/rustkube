@@ -1,22 +1,50 @@
 {
  "schema": 1,
  "suites": {
-  "crash-powerloss": {
-   "title": "Crash durability, weekly",
+  "crash-1000": {
+   "title": "Crash durability, 1000+ kill cycles",
    "passed": true,
-   "date": "2026-12-22T19:17:32Z",
+   "date": "2026-12-22T22:43:04Z",
    "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141357085",
    "profile": "gate",
    "facts": [
-    "30 SIGKILLs, 26 of them with writes in flight",
-    "23,379 acknowledged writes, 0 lost"
+    "1,500 SIGKILLs, 1,015 of them with writes in flight",
+    "1,128,458 acknowledged writes, 0 lost"
    ],
    "limits": [
-    "short run: the 1000-crash target needs a manual dispatch",
     "simulated pods: container re-adoption and network clean-up are not covered here"
    ],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T22:43:04Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141357085"
+    }
+   ]
+  },
+  "crash-powerloss": {
+   "title": "Crash durability, weekly",
+   "passed": true,
+   "date": "2026-12-22T22:43:04Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141357085",
+   "profile": "gate",
+   "facts": [
+    "1,500 SIGKILLs, 1,015 of them with writes in flight",
+    "1,128,458 acknowledged writes, 0 lost"
+   ],
+   "limits": [
+    "simulated pods: container re-adoption and network clean-up are not covered here"
+   ],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T22:43:04Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141357085"
+    },
     {
      "passed": true,
      "date": "2026-12-22T19:17:32Z",
@@ -178,5 +206,5 @@
    ]
   }
  },
- "updated": "2026-12-22T19:17:32Z"
+ "updated": "2026-12-22T22:43:04Z"
 }
