@@ -95,7 +95,8 @@
 //! 4. `WalWriter::adopt_recovered_tip` sets the watermark to
 //!    `max(recovered watermark, recovered log end)` and makes it durable (one mark write)
 //!    before `open` returns.
-//! 5. `RaftNode::new` sets `term = max(hs.term, log.last_term())` and
+//! 5. `RaftNode::new` sets `term = max(hs.term, log.last_term())` (without a vote when
+//!    the log's term is the higher one: `hs.vote` belongs to the lower) and
 //!    `commit = hs.commit.clamp(snapshot, log end)`. `Replica::assemble` re-applies
 //!    `snapshot+1 ..= commit` from the WAL. Every later commit advance comes from the
 //!    leader, and heartbeats are bounded by `verified`.

@@ -637,6 +637,13 @@ impl RaftNode {
             watermark,
         } = state;
         let snap = log.snapshot_index();
+        // A snapshot can be durable before the term it arrived in: the replica then recovers
+        // in the term of the snapshot's last entry, in which it cannot have voted yet.
+        let (term, vote) = if log.last_term() > hard_state.term {
+            (log.last_term(), 0)
+        } else {
+            (hard_state.term, hard_state.vote)
+        };
         let commit = hard_state.commit.clamp(snap, log.last_index());
         let persisted_at_open = log.last_index();
         let mut conf_log = VecDeque::new();
@@ -657,8 +664,8 @@ impl RaftNode {
         let pending_conf_index = conf_log.back().map_or(0, |&(i, _)| i);
         let mut n = RaftNode {
             cfg,
-            term: hard_state.term.max(log.last_term()),
-            vote: hard_state.vote,
+            term,
+            vote,
             lineage: hard_state.lineage_id,
             role: Role::Follower,
             leader: 0,

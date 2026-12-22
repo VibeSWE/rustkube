@@ -7,12 +7,12 @@
 //! durable: a crash in between lost `S + 1..=N`, which the leader had already counted.
 
 use bytes::Bytes;
-use rk_raft_store::ha::log::HaEntry;
+use rk_raft_store::ha::log::{HaEntry, RaftLog};
 use rk_raft_store::ha::msg::{Message, MsgBody, SnapshotChunk};
-use rk_raft_store::ha::node::PersistJob;
+use rk_raft_store::ha::node::{HardState, NodeConfig, NodeState, PersistJob, RaftNode};
 use rk_raft_store::ha::replica::ReqId;
 use rk_raft_store::ha::snapshot::SnapshotBlob;
-use rk_raft_store::ha::{HaConfig, lineage};
+use rk_raft_store::ha::{HaConfig, Membership, lineage};
 
 use crate::regress_r5::Joiner;
 use crate::regress_r7::{checkpoint, ok_write};
@@ -267,4 +267,43 @@ fn a_snapshot_message_without_a_lineage_is_checked_in_full() {
     f.lineage = 0;
     f.snapshot(&snap);
     assert_eq!(f.j.r.node().commit(), 0);
+}
+
+/// A replica voted for itself in term 3, then got a snapshot that ends in term 4 and lost
+/// power before its new term was durable. It recovers in term 4, where it has not voted.
+#[test]
+fn a_vote_is_not_carried_into_the_term_of_a_recovered_snapshot() {
+    let recover = |hs_term: u64| {
+        let mut n = RaftNode::new(
+            NodeConfig::new(CLUSTER, 2),
+            NodeState {
+                hard_state: HardState {
+                    term: hs_term,
+                    vote: 2,
+                    ..HardState::default()
+                },
+                log: RaftLog::new(378, 4),
+                membership: Membership::with_voters(&[1, 2, 3]),
+                pending_reset: Some((378, 4)),
+                ..NodeState::default()
+            },
+        );
+        let (_, jobs) = n.take_ready();
+        let written = jobs.last().expect("the reset marker").hard_state;
+        assert_eq!(
+            (written.term, written.vote),
+            (n.term(), n.hard_state().vote)
+        );
+        (written.term, written.vote)
+    };
+    assert_eq!(
+        recover(3),
+        (4, 0),
+        "the vote of term 3 is not one of term 4"
+    );
+    assert_eq!(
+        recover(4),
+        (4, 2),
+        "a vote of the snapshot's own term stays"
+    );
 }
