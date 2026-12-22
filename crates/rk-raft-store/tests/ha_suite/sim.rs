@@ -26,6 +26,8 @@ use rk_raft_store::{CheckpointStore, MemCheckpointStore, ambiguous_publish};
 use rk_store_api::{WatchCursor, WatchEvent};
 use rk_wal::{BlockStore, Geometry, MemStore};
 
+use crate::audit::Audit;
+
 pub const CLUSTER: u64 = 0xC1u64 << 32 | 0x5eed;
 pub const TICK_MS: u64 = 10;
 
@@ -298,6 +300,27 @@ pub struct SimNode {
     durable_at_crash: Option<(u64, u64)>,
     /// Network partition: every message from these replicas is dropped on delivery.
     pub cut_from: BTreeSet<u64>,
+    /// This replica's own clock and its rate error in ppm (`None`: the shared clock).
+    drift: Option<(SimClock, i64)>,
+    /// Planted fault: the disk reports writes durable that a power cut loses.
+    pub lying_disk: Option<LyingDisk>,
+}
+
+/// A device that acknowledges flushes it did not do: a power cut takes WAL and snapshots
+/// back to the last real flush, `every_ms` apart.
+#[derive(Debug)]
+pub struct LyingDisk {
+    pub every_ms: u64,
+    flushed: Option<(Disk, MemCheckpointStore)>,
+}
+
+impl LyingDisk {
+    pub fn new(every_ms: u64) -> Self {
+        LyingDisk {
+            every_ms,
+            flushed: None,
+        }
+    }
 }
 
 impl SimNode {
@@ -389,6 +412,8 @@ pub struct ClusterSpec {
     pub tune: fn(&mut HaConfig),
     /// Every replica's snapshot store holds the design-C mark slots ([`SimCkpts::marks`]).
     pub marks: bool,
+    /// Clock-rate errors in ppm per replica (absent: the shared, exact clock).
+    pub drift_ppm: BTreeMap<u64, i64>,
 }
 
 impl ClusterSpec {
@@ -403,6 +428,7 @@ impl ClusterSpec {
             disk: (256 * 1024, 64),
             tune: |_| {},
             marks: false,
+            drift_ppm: BTreeMap::new(),
         }
     }
 }
@@ -424,6 +450,8 @@ pub struct Cluster {
     pub history: History,
     leaders: BTreeMap<u64, u64>,
     pub violations: Vec<String>,
+    /// Raft-level invariants checked after every message, disk completion and poll.
+    pub audit: Option<Audit>,
     size: usize,
 }
 
@@ -466,6 +494,7 @@ impl Cluster {
             history: History::default(),
             leaders: BTreeMap::new(),
             violations: Vec::new(),
+            audit: None,
             size,
         };
         for (&id, voters) in spec
@@ -497,6 +526,11 @@ impl Cluster {
                 restarts: 0,
                 durable_at_crash: None,
                 cut_from: BTreeSet::new(),
+                drift: spec.drift_ppm.get(&id).map(|&ppm| {
+                    let own = SimClock::new(1_000_000_000, 1_700_000_000_000_000_000);
+                    (own, ppm)
+                }),
+                lying_disk: None,
             };
             c.nodes.insert(id, node);
             c.start(id);
@@ -516,8 +550,9 @@ impl Cluster {
     /// (Re)opens replica `id` from its disk + snapshots.
     pub fn start(&mut self, id: u64) {
         let t = self.transport(id);
-        let clock = self.clock.clone();
+        let shared = self.clock.clone();
         let n = self.nodes.get_mut(&id).unwrap();
+        let clock = n.drift.as_ref().map_or(shared, |(own, _)| own.clone());
         assert!(n.driver.is_none());
         let (replica, wal) = Replica::open(n.boot_cfg(), n.disk.clone(), &mut n.ckpts)
             .unwrap_or_else(|e| panic!("replica {id} failed to reopen: {e}"));
@@ -534,7 +569,22 @@ impl Cluster {
             }
         }
         n.wal = Some(wal);
+        if let Some(a) = self.audit.as_mut() {
+            a.started(id, &replica);
+        }
         n.driver = Some(HaDriver::new(replica, t, clock, TICK_MS));
+    }
+
+    /// Checks the Raft-level invariants from now on ([`Audit`]).
+    pub fn enable_audit(&mut self, traced: bool) {
+        let ids: Vec<u64> = self.nodes.keys().copied().collect();
+        let mut a = Audit::new(&ids, traced);
+        for n in self.nodes.values() {
+            if let Some(r) = n.replica() {
+                a.started(n.id, r);
+            }
+        }
+        self.audit = Some(a);
     }
 
     /// Replaces stopped replica `id`'s WAL disk and snapshot store (an offline seed or
@@ -549,6 +599,9 @@ impl Cluster {
 
     /// Power cut: everything not yet durable is lost.
     pub fn crash(&mut self, id: u64) {
+        if let Some(a) = self.audit.as_mut() {
+            a.crashed(id);
+        }
         let n = self.nodes.get_mut(&id).unwrap();
         n.durable_at_crash = n.replica().map(|r| {
             let p = r.node().persisted();
@@ -560,6 +613,12 @@ impl Cluster {
         n.snap_q = None;
         n.watch = None;
         n.restarts += 1;
+        if let Some((disk, ckpts)) = n.lying_disk.as_ref().and_then(|l| l.flushed.as_ref()) {
+            n.disk = disk.fork();
+            n.ckpts.inner = ckpts.clone();
+            // The client-visible checks must find the loss, not this harness shortcut.
+            n.durable_at_crash = None;
+        }
         let h = &mut self.history;
         n.flush_partial(h);
     }
@@ -616,6 +675,9 @@ impl Cluster {
         match self.nodes.get_mut(&id).and_then(|n| n.driver.as_mut()) {
             Some(d) => {
                 d.submit(req_id, req);
+                if let Some(a) = self.audit.as_mut() {
+                    a.observe(id, d.replica());
+                }
                 true
             }
             None => false,
@@ -629,6 +691,9 @@ impl Cluster {
         match self.nodes.get_mut(&to).and_then(|n| n.driver.as_mut()) {
             Some(d) => {
                 d.on_message(m);
+                if let Some(a) = self.audit.as_mut() {
+                    a.observe(to, d.replica());
+                }
                 true
             }
             None => false,
@@ -646,6 +711,9 @@ impl Cluster {
     pub fn step(&mut self) {
         self.now += 1;
         self.clock.advance(1_000_000);
+        for (own, ppm) in self.nodes.values().filter_map(|n| n.drift.as_ref()) {
+            own.advance((1_000_000 + ppm).unsigned_abs());
+        }
         self.net.tick();
         let ids: Vec<u64> = self.nodes.keys().copied().collect();
         for id in ids {
@@ -726,16 +794,38 @@ impl Cluster {
                     continue;
                 }
             }
+            if let Some(a) = self.audit.as_mut() {
+                a.delivered(&m);
+            }
             d.on_message(m);
+            if let Some(a) = self.audit.as_mut() {
+                a.observe(id, d.replica());
+            }
+        }
+        if let Some(l) = n.lying_disk.as_mut() {
+            if l.flushed.is_none() || now % l.every_ms == 0 {
+                l.flushed = Some((n.disk.fork(), n.ckpts.inner.clone()));
+            }
         }
         let wal = n.wal.as_mut().unwrap();
         let superseded = superseded_jobs(n.disk_q.iter().map(|(_, j)| j));
         n.disk_q.drain(..superseded);
+        if let Some(a) = self.audit.as_mut() {
+            a.superseded(id, superseded);
+        }
         while now >= n.stall_until && n.disk_q.front().is_some_and(|(due, _)| *due <= now) {
             let (due, job) = n.disk_q.pop_front().unwrap();
             // Sidecar hard state → WAL → sidecar watermark, then report (production order).
             match wal.persist(&job, &mut n.ckpts) {
-                Ok(done) => d.on_persisted(Ok(done)),
+                Ok(done) => {
+                    if let Some(a) = self.audit.as_mut() {
+                        a.flushed(id);
+                    }
+                    d.on_persisted(Ok(done));
+                    if let Some(a) = self.audit.as_mut() {
+                        a.observe(id, d.replica());
+                    }
+                }
                 Err(PersistFailure::RingFull) => {
                     n.disk_q.push_front((due, job));
                     d.on_persisted(Err(PersistFailure::RingFull));
@@ -763,6 +853,10 @@ impl Cluster {
             d.on_snapshot_done(task.run(&mut n.ckpts));
         }
         let ready = d.poll(&mut n.ckpts).ready;
+        if let Some(a) = self.audit.as_mut() {
+            a.observe(id, d.replica());
+            a.cut(id, ready.persist.len());
+        }
         // Floor before the new jobs, exactly like the production event loop.
         if let Some(f) = ready.wal_floor {
             if let Err(e) = wal.advance_floor(f) {

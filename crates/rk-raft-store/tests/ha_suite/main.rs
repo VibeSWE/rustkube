@@ -3,6 +3,10 @@
 //! * [`dst`] — exit criterion 1: seeded 3- / 5-voter DST under partitions, crashes,
 //!   drop / duplicate / reorder and fsync stalls; linearizability, election safety,
 //!   agreement and convergence checked per seed;
+//! * [`nemesis`] — the harsher schedule: broken links, fast restarts, cluster power loss,
+//!   membership changes, leader transfer, clock drift and snapshot-store faults, with
+//!   [`audit`]'s Raft-level invariants after every event and planted bugs that must be
+//!   caught; also the fresh-seed CI campaign;
 //! * [`catchup`] — exit criteria 2 and 3: learner catch-up from a chunked zstd snapshot
 //!   after compaction + promotion, and a 12 s stalled follower fsync;
 //! * [`forward`] — `three-node-ha`: follower → leader write forwarding (exactly-once
@@ -95,11 +99,13 @@
     missing_docs
 )]
 
+mod audit;
 mod backup;
 mod catchup;
 mod dst;
 mod forward;
 mod mtls;
+mod nemesis;
 mod offline;
 mod regress;
 mod regress_check_align;
