@@ -2284,7 +2284,12 @@ def scenario_lease_fencing(ctx: Ctx) -> dict[str, Any]:
         # resumed holder steps down and its stale-RV renew is fenced.
         for n, els in leases.items():
             t = time.monotonic()
-            holder = holder_of(n)
+            # The partition above can leave a holder whose lease is about to lapse: stall
+            # one that renewed since.
+            holder = wait_for(
+                lambda: h if (h := lease_holder(els)) is not None
+                and (h.renew_sent_at or 0.0) > t else None,
+                hold_timeout, f"lease-fencing: no holder of {n} renewed after the partition")
             contender = next(e for e in els if e is not holder)
             holder.paused.set()
             try:

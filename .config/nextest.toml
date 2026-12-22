@@ -17,3 +17,10 @@ slow-timeout = { period = "300s", terminate-after = 96 }
 [[profile.default.overrides]]
 filter = 'package(rustkube-server-single) & binary(suite) & test(=exit_criteria::boot_to_ready_under_two_seconds)'
 threads-required = "num-test-threads"
+
+# slow_sidecar runs three real replicas on a 20 ms wall-clock tick and asserts that no
+# election starts; the CPU-bound `nemesis::` simulations next to it can starve those ticks.
+# Run it ALONE so it measures the event loop, not the load; its assertions are unchanged.
+[[profile.default.overrides]]
+filter = 'package(rk-raft-store) & binary(ha_suite) & test(=slow_sidecar::slow_sidecar_fsync_never_stalls_the_event_loop)'
+threads-required = "num-test-threads"

@@ -2,6 +2,7 @@
 
 <!-- Badge reads badge.json on the conformance-status branch (conformance.yml creates it on main); it 404s until that branch exists. -->
 [![Conformance (GitHub iteration runs)](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FVibeSWE%2Frustkube%2Fconformance-status%2Fbadge.json)](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml)
+[![Raft and crash evidence](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FVibeSWE%2Frustkube%2Fraft-evidence%2Fbadge.json)](https://github.com/VibeSWE/rustkube/tree/raft-evidence)
 
 RustKube is a Kubernetes-compatible control plane and node runtime written in Rust. It targets the Kubernetes 1.37 API.
 
@@ -45,6 +46,17 @@ Once the node is Ready, follow the printed `next:` line from a shell that can re
 - [First workload and API checks](https://vibeswe.github.io/rustkube/docs/quickstart/)
 - [Health checks, troubleshooting and upgrades](https://vibeswe.github.io/rustkube/docs/operations/)
 - [Snapshot, restore and HA recovery](https://vibeswe.github.io/rustkube/docs/recovery/)
+
+## Raft and crash testing
+
+RustKube replicates state with its own Raft implementation. The [HA workflow](.github/workflows/ha-3node.yml) tests it every week and records each result, including failures, on the [`raft-evidence` branch](https://github.com/VibeSWE/rustkube/tree/raft-evidence) and the [CI dashboard](https://vibeswe.github.io/rustkube/).
+
+- **etcd's robustness suite** runs unmodified validators against three RustKube voters on disk.
+- **Deterministic simulation** runs fresh seeds of network, disk, clock and membership faults. Each campaign must first catch four planted bugs.
+- **Crash tests** kill the server under write load and replay power loss at every flush on ext4 and xfs.
+- **Linearizability checks** cover API reads, writes and watches in JSON and protobuf.
+
+The run with at least 1,000 crashes under write load is started by hand: `gh workflow run ha-3node.yml -f suites=crash-powerloss -f kill_cycles=1500`. Any failed simulation seed prints the command that replays it.
 
 ## Prove conformance on one release
 

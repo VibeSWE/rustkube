@@ -173,6 +173,31 @@ function conformancePanel(c) {
   }
 }
 
+function evidencePanel(evidence) {
+  const section = document.getElementById("raft-evidence");
+  section.hidden = false;
+  section.replaceChildren(el("h2", { text: "Raft and crash evidence" }));
+  const suites = Object.entries(evidence?.suites || {});
+  if (!suites.length) {
+    section.append(el("p", { class: "empty", text: "No results published yet." }));
+    return;
+  }
+  for (const [name, s] of suites) {
+    const verdict = { status: "completed", conclusion: s.passed ? "success" : "failure" };
+    section.append(el("article", { class: "suite" },
+      el("div", { class: "card-head" }, el("h3", { text: s.title }), pill(verdict)),
+      el("ul", {}, ...s.facts.map((text) => el("li", { text }))),
+      ...s.limits.map((text) => el("p", { class: "meta", text: `Limit: ${text}` })),
+      el("p", { class: "meta" },
+        el("a", { href: s.run_url, text: "Run" }),
+        " · ",
+        el("a", { href: `https://github.com/VibeSWE/rustkube/blob/raft-evidence/reports/${name}.json`, text: "Full report" }),
+        ` · commit ${shortSha(s.commit)} · ${relative(s.date)}`,
+      ),
+    ));
+  }
+}
+
 function showError(message) {
   const box = document.getElementById("error");
   if (!document.getElementById("workflows").childElementCount) {
@@ -191,6 +216,7 @@ function render(data) {
     `Updated ${relative(data.generated_at)} · ${repo} · ${(data.workflows || []).length} workflows`;
 
   conformancePanel(data.conformance);
+  evidencePanel(data.raft_evidence);
 
   const grid = document.getElementById("workflows");
   grid.replaceChildren(...(data.workflows || []).map(workflowCard));

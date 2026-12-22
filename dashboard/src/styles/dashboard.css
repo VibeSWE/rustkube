@@ -140,3 +140,10 @@ main:has(.dashboard) {
 .score .of { font-size: var(--text-md); }
 .counts b { color: var(--text-primary); }
 .conformance .meta { margin-top: var(--sp-2); }
+#raft-evidence { margin-top: var(--sp-3); }
+.suite {
+  margin-top: var(--sp-3);
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--sp-3);
+}
+.suite h3 { font-size: var(--text-md); }

@@ -87,7 +87,11 @@ struct Done {
 }
 
 #[derive(Default)]
-struct Workload {
+pub struct Workload {
+    any_node_writes: bool,
+    max_pending: usize,
+    /// Issues reads only.
+    pub reads_only: bool,
     next_id: ReqId,
     next_val: u64,
     pending: BTreeMap<ReqId, Pending>,
@@ -190,10 +194,17 @@ impl Workload {
         Request::Propose(p)
     }
 
-    fn issue(&mut self, c: &mut Cluster) {
-        let op = self.gen_op(c);
+    pub fn issue(&mut self, c: &mut Cluster) {
+        let op = if self.reads_only {
+            Op::Get {
+                key: key(c.rng.gen_range(0..KEYS)),
+            }
+        } else {
+            self.gen_op(c)
+        };
         let alive = c.alive();
-        let node = if op.is_write() {
+        let any = self.any_node_writes && c.rng.chance(1, 3);
+        let node = if op.is_write() && !any {
             c.leader()
                 .unwrap_or_else(|| *c.rng.choose(&alive).unwrap_or(&1))
         } else {
@@ -215,8 +226,23 @@ impl Workload {
         }
     }
 
+    /// Clients that do not wait for each other: requests stuck at a cut-off replica never
+    /// keep new ones from being sent. `any_node_writes` sends a third of the writes to any
+    /// live replica (write forwarding) instead of the leader.
+    pub fn open_loop(any_node_writes: bool) -> Self {
+        Workload {
+            any_node_writes,
+            max_pending: 1_000,
+            ..Workload::default()
+        }
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.pending.len() < self.max_pending
+    }
+
     /// Requests sent to a crashed replica never get an answer: their fate is unknown.
-    fn forget_node(&mut self, node: u64) {
+    pub fn forget_node(&mut self, node: u64) {
         let before = self.pending.len();
         self.pending.retain(|_, p| p.node != node);
         self.uncertain += (before - self.pending.len()) as u64;
@@ -230,7 +256,7 @@ impl Workload {
             .unwrap_or(0)
     }
 
-    fn collect(&mut self, c: &mut Cluster) {
+    pub fn collect(&mut self, c: &mut Cluster) {
         let hi = Self::head(c);
         for (node, id, resp) in core::mem::take(&mut c.responses) {
             let Some(p) = self.pending.remove(&id) else {
@@ -611,6 +637,7 @@ impl Chaos {
     }
 }
 
+#[derive(Debug, Default)]
 pub struct SeedReport {
     pub ok: u64,
     pub uncertain: u64,
@@ -633,22 +660,43 @@ pub fn run_seed(voters: usize, seed: u64, chaos_ms: u64) -> Result<SeedReport, S
     spec.max_delay = 6;
     spec.tune = tune;
     let mut c = Cluster::new(&spec);
-    let mut w = Workload::default();
+    let mut w = Workload {
+        max_pending: 24,
+        ..Workload::default()
+    };
     let mut chaos = Chaos::default();
     c.set_net_faults(true, 30, 20);
     let max_down = (voters - 1) / 2;
     for _ in 0..chaos_ms {
         chaos.step(&mut c, &mut w, max_down);
-        if w.pending.len() < 24 && c.rng.chance(1, 2) {
+        if w.has_room() && c.rng.chance(1, 2) {
             w.issue(&mut c);
         }
         c.step();
         w.collect(&mut c);
     }
-    // Heal everything and converge.
+    settle_and_check(&mut c, &mut w)
+}
+
+/// The replicas the current leader's configuration contains (every replica without one).
+fn members(c: &Cluster) -> Vec<u64> {
+    match c.leader().and_then(|l| c.replica(l)) {
+        Some(l) => l.node().membership().members().collect(),
+        None => c.nodes.keys().copied().collect(),
+    }
+}
+
+/// Heals every fault, waits for convergence and checks the whole recorded history.
+pub fn settle_and_check(c: &mut Cluster, w: &mut Workload) -> Result<SeedReport, String> {
     c.set_net_faults(false, 0, 0);
     c.net.heal_all();
-    for id in core::mem::take(&mut chaos.restart_at).into_keys() {
+    let down: Vec<u64> = c
+        .nodes
+        .values()
+        .filter(|n| !n.alive())
+        .map(|n| n.id)
+        .collect();
+    for id in down {
         c.start(id);
     }
     for n in c.nodes.values_mut() {
@@ -656,18 +704,19 @@ pub fn run_seed(voters: usize, seed: u64, chaos_ms: u64) -> Result<SeedReport, S
     }
     let settled = c.run_until(30_000, |c| {
         c.converged()
-            && c.nodes.values().all(|n| {
-                n.replica()
+            && members(c).into_iter().all(|id| {
+                c.replica(id)
                     .is_some_and(|r| r.node().persisted() >= r.node().commit())
             })
     });
-    w.collect(&mut c);
+    w.collect(c);
     // Everything still pending is answered within the proposal / read timeouts.
     c.run(2_000);
-    w.collect(&mut c);
+    w.collect(c);
     c.flush_history();
     let mut errs: Vec<String> = c.violations.clone();
     errs.extend(c.history.disagreements.iter().cloned());
+    errs.extend(c.audit.iter().flat_map(|a| a.violations.iter().cloned()));
     if !settled {
         errs.push(format!(
             "no convergence (now {}):\n    {}",
@@ -675,7 +724,7 @@ pub fn run_seed(voters: usize, seed: u64, chaos_ms: u64) -> Result<SeedReport, S
             c.describe()
         ));
     }
-    let head = Workload::head(&c);
+    let head = Workload::head(c);
     // Gap-free history up to the head.
     for rev in INITIAL_REVISION + 1..=head {
         if !c.history.revs.contains_key(&rev) {
@@ -687,8 +736,8 @@ pub fn run_seed(voters: usize, seed: u64, chaos_ms: u64) -> Result<SeedReport, S
     }
     // Every replica's keyspace equals the history's final state.
     let want = c.history.live_at(b"", head);
-    for n in c.nodes.values() {
-        let r = n.replica().unwrap();
+    for id in members(c) {
+        let r = c.replica(id).unwrap();
         let page = r
             .mvcc()
             .list_page_counted(b"", None, 100_000, None)
@@ -702,7 +751,7 @@ pub fn run_seed(voters: usize, seed: u64, chaos_ms: u64) -> Result<SeedReport, S
         if page.rev.get() != head || got != want {
             errs.push(format!(
                 "replica {} diverged at rev {}: {got:?} vs {want:?}",
-                n.id,
+                id,
                 page.rev.get()
             ));
         }

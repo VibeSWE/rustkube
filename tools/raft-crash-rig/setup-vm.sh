@@ -44,6 +44,10 @@ if ! command -v replay-log >/dev/null; then
 fi
 command -v replay-log >/dev/null || die "replay-log did not install"
 
+if [[ -n "${RK_CRASH_RIG_TEST_BIN:-}" ]]; then
+  echo "raft-crash-rig setup: OK (prebuilt test binary, $(command -v replay-log))"
+  exit 0
+fi
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || die "cargo not in PATH (install a Rust toolchain for root first)"
 cargo nextest --version >/dev/null 2>&1 || cargo install --locked cargo-nextest
