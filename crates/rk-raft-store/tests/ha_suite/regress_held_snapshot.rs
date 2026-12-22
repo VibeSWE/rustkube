@@ -1,6 +1,6 @@
 //! A snapshot of entries a follower already holds durably must not replace its log.
 //!
-//! Found by the nemesis campaign (GHA run 51093444623, e.g. seed `0xbe568180f031b0`).
+//! Found by the nemesis campaign (GHA run 51093444623, seed `0xbe568180f031b0`).
 //! A follower acknowledged entries up to `N` but had not yet learned that `S < N` is
 //! committed when a delayed snapshot at `S` completed. Installing it published a
 //! `requires_reset` snapshot, which voids the WAL suffix until its reset marker is
@@ -9,6 +9,7 @@
 use bytes::Bytes;
 use rk_raft_store::ha::log::HaEntry;
 use rk_raft_store::ha::msg::{Message, MsgBody, SnapshotChunk};
+use rk_raft_store::ha::node::PersistJob;
 use rk_raft_store::ha::replica::ReqId;
 use rk_raft_store::ha::snapshot::SnapshotBlob;
 use rk_raft_store::ha::{HaConfig, lineage};
@@ -104,6 +105,15 @@ impl Follower {
         }));
     }
 
+    /// The WAL writer finishes `jobs`.
+    fn persist(&mut self, jobs: &[PersistJob]) {
+        assert!(!jobs.is_empty());
+        for job in jobs {
+            let done = self.j.w.persist(job, &mut self.ck).unwrap();
+            self.j.r.on_persisted(done);
+        }
+    }
+
     fn acked(&self) -> u64 {
         let acks = self.j.sent.iter().filter_map(|m| match m.body {
             MsgBody::AppendResp {
@@ -160,18 +170,68 @@ fn a_late_snapshot_never_voids_acknowledged_entries() {
     );
 }
 
-/// Entries that only reached memory were never acknowledged: the snapshot is installed.
+/// The entries become durable (and are acknowledged) between the snapshot's arrival and
+/// its install.
 #[test]
-fn a_snapshot_still_replaces_entries_that_are_not_durable() {
+fn entries_acknowledged_while_a_snapshot_waits_are_not_voided() {
     let (log, snap) = history();
-    let mut f = Follower::new(log.last().unwrap().term);
+    let last = log.last().unwrap();
+    let mut f = Follower::new(last.term);
     f.append(&log);
-    drop(f.j.r.advance(&mut f.ck));
+    let writing = f.j.r.advance(&mut f.ck).persist;
     assert_eq!(f.acked(), 0);
 
     f.snapshot(&snap);
-    drop(f.j.r.advance(&mut f.ck));
+    f.persist(&writing);
+    let ready = f.j.r.advance(&mut f.ck);
+    f.j.sent.extend(ready.messages);
+    assert_eq!(f.acked(), last.index, "the leader counts these entries");
+
+    let j = f.crash();
+    assert_eq!(
+        j.r.node().log().last_index(),
+        last.index,
+        "acknowledged entries lost"
+    );
+}
+
+/// The leader reads the answer as "this replica holds the snapshot's entries": it waits
+/// until they are on disk (seed `0xbe5ecc20e02037`).
+#[test]
+fn a_held_snapshot_is_confirmed_only_once_its_entries_are_durable() {
+    let (log, snap) = history();
+    let mut f = Follower::new(log.last().unwrap().term);
+    f.append(&log);
+    let writing = f.j.r.advance(&mut f.ck).persist;
+    let confirmed = |sent: &[Message]| {
+        let done = |m: &Message| matches!(m.body, MsgBody::SnapshotResp { reject: false, .. });
+        sent.iter().filter(|m| done(m)).count()
+    };
+    for _ in 0..2 {
+        f.snapshot(&snap);
+        let ready = f.j.r.advance(&mut f.ck);
+        assert!(ready.persist.is_empty(), "log rewritten");
+        assert_eq!(confirmed(&ready.messages), 0, "confirmed before the write");
+    }
+    assert_eq!(f.j.r.node().commit(), snap.index);
+
+    f.persist(&writing);
+    let ready = f.j.r.advance(&mut f.ck);
+    assert_eq!(confirmed(&ready.messages), 1);
+    assert_eq!(f.j.r.stats().snapshots_installed, 0);
+}
+
+/// A log that ends below the snapshot needs it.
+#[test]
+fn a_snapshot_beyond_the_log_is_still_installed() {
+    let (log, snap) = history();
+    let mut f = Follower::new(log.last().unwrap().term);
+    f.append(&log[..2]);
+    f.j.pump(&mut f.ck);
+    f.snapshot(&snap);
+    f.j.pump(&mut f.ck);
     assert_eq!(f.j.r.stats().snapshots_installed, 1);
+    assert_eq!(f.j.r.applied(), snap.index);
 }
 
 /// A durable entry of another term at the snapshot's index is not the snapshot's entry.
