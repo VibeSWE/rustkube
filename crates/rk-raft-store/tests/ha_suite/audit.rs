@@ -12,9 +12,10 @@
 //!   crashes included.
 //!
 //! With `traced`, the audit also writes the run as a sequence of model actions (`bump`,
-//! `vote`, `elect`, `append`, `accept`, `cut`, `flush`, `crash`, `commit`, `learn`) with the
-//! observed state after each group (`obs`). The formal Raft model replays such a trace and
-//! rejects any step its proven-safe transition relation does not allow.
+//! `vote`, `elect`, `append`, `accept`, `cut`, `flush`, `crash`, `commit`, `learn`, and
+//! for snapshots `checkpoint`, `publish`, `install`) with the observed state after each
+//! group (`obs`). The formal Raft model replays such a trace and rejects any step its
+//! proven-safe transition relation does not allow.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -201,6 +202,29 @@ impl Audit {
     pub fn superseded(&mut self, id: u64, n: usize) {
         for _ in 0..n {
             self.emit(format_args!("flush {id}"));
+        }
+    }
+
+    /// A snapshot of the first `index` entries became durable. One that voids the WAL
+    /// (`voids_wal`: a leader's, or the fenced reset of a full ring) is followed by its
+    /// installation, unless the replica stopped in between.
+    pub fn published(&mut self, id: u64, index: u64, voids_wal: bool, r: &Replica) {
+        if !voids_wal {
+            self.emit(format_args!("checkpoint {id} {index}"));
+            return;
+        }
+        self.emit(format_args!("publish {id} {index}"));
+        let l = r.node().log();
+        if r.is_poisoned() || l.snapshot_index() < index {
+            return;
+        }
+        self.emit(format_args!("install {id}"));
+        // `sync` reports a snapshot that was never committed.
+        let known = self.committed.get(..at(index)).map(<[Pos]>::to_vec);
+        if let (Some(known), Some(v)) = (known, self.views.get_mut(&id)) {
+            if v.log.get(at(index) - 1) != known.last() {
+                v.log = known;
+            }
         }
     }
 
