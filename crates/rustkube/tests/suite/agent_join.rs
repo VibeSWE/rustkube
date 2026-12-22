@@ -361,6 +361,7 @@ fn join_config(dir: &Path, tokens: Vec<String>) -> ServerConfig {
         bootstrap_tokens: tokens,
         kubelet_cert_ttl: Duration::from_secs(3600),
         node_lease_grace: LEASE_GRACE,
+        ..AgentJoin::default()
     });
     config
 }

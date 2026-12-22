@@ -117,7 +117,23 @@
 //! deleted [`CsrControllerConfig::completed_ttl`] (1 h) after creation,
 //! still-pending ones after [`CsrControllerConfig::pending_ttl`] (24 h), so
 //! rotations never accumulate requests without bound.
-//! Serving (`kubelet-serving`) and third-party requests are left pending.
+//! Third-party requests are left pending, and so are serving
+//! (`kubelet-serving`) ones unless the renewal policy below applies.
+//!
+//! # Serving renewals ([`CsrControllerConfig::approve_serving_renewals`])
+//!
+//! Off by default: like upstream, nothing approves a `kubelet-serving`
+//! request but an operator. When on, an operator still approves the FIRST
+//! one of every node, and that approval is recorded: the exact SANs are
+//! pinned into the node's claim ([`CLAIM_KEY_APPROVED_SERVING_SANS`], which
+//! no node can write) for its current ownership generation. A later request
+//! is approved ([`REASON_SERVING_RENEWAL`]) only when it is the node's own,
+//! was authenticated by a client certificate of the claim's current owner
+//! (as a self-renewal is) and asks for exactly the pinned SANs. Anything
+//! else — a new node, a changed address, an extra SAN, another owner —
+//! stays pending for an operator; it is never denied. The `Node` object is
+//! deliberately not consulted: a node writes its own `status.addresses`, so
+//! they cannot vouch for an address (e.g. the API server's).
 //!
 //! # Signing ([`sign_request`])
 //!
@@ -167,6 +183,10 @@ use rk_informer::{
 };
 
 use crate::resource::Kube;
+
+mod serving;
+
+pub use serving::ApprovedServingSans;
 
 /// Identity of the in-process approver / signer.
 pub const CSR_CONTROLLER_USER: &str = "system:controller:certificate-controller";
@@ -238,6 +258,11 @@ pub const CLAIM_KEY_LEGACY_OWNER_MIGRATION_PENDING: &str = "legacyOwnerMigration
 /// keyed by [`request_sha256`] (persisted BEFORE the certificate is
 /// published on `status.certificate`; see [`RecoveryEntry`]).
 pub const CLAIM_KEY_ISSUED_RECOVERIES: &str = "issuedRecoveries";
+/// Claim data key: the SANs of the kubelet serving certificate an operator
+/// approved for the node, as the canonical JSON of [`ApprovedServingSans`].
+/// Kept across claim writes of the ownership generation it names, dropped
+/// with it.
+pub const CLAIM_KEY_APPROVED_SERVING_SANS: &str = "approvedServingSans";
 /// Legacy (R4) claim data key: the exact PEM of the most recently issued
 /// certificate. Read (migrated into [`CLAIM_KEY_ISSUED_RECOVERIES`]), never
 /// written.
@@ -263,6 +288,9 @@ const MSG_AUTO_APPROVE_NODE_CLIENT: &str =
 /// `Approved` reason of a bootstrap request that re-publishes the
 /// still-valid certificate already issued for its exact PKCS#10 request.
 pub const REASON_RECOVERED: &str = "AutoApprovedRecoveredCertificate";
+/// `Approved` reason of a serving renewal matching the SANs an operator
+/// approved for the node ([`CsrControllerConfig::approve_serving_renewals`]).
+pub const REASON_SERVING_RENEWAL: &str = "AutoApprovedServingRenewal";
 /// Extra lifetime of a fresh claim beyond the requested certificate
 /// validity (covers signing latency until `expiresAt` is set to the exact
 /// `notAfter`).
@@ -281,6 +309,10 @@ pub struct CsrControllerConfig {
     pub client_max_duration: Duration,
     /// Auto-approve `system:bootstrappers` node client requests.
     pub approve_bootstrap: bool,
+    /// Auto-approve a node's `kubelet-serving` request when it asks for
+    /// exactly the SANs an operator approved for that node before (see the
+    /// module docs). `false`: always left to an operator, like upstream.
+    pub approve_serving_renewals: bool,
     /// Delete approved / issued / denied / failed requests this long after
     /// creation.
     pub completed_ttl: Duration,
@@ -299,6 +331,7 @@ impl Default for CsrControllerConfig {
             max_duration: DEFAULT_MAX_DURATION,
             client_max_duration: DEFAULT_MAX_DURATION,
             approve_bootstrap: true,
+            approve_serving_renewals: false,
             completed_ttl: DEFAULT_COMPLETED_TTL,
             pending_ttl: DEFAULT_PENDING_TTL,
             gc_interval: DEFAULT_GC_INTERVAL,
@@ -807,6 +840,8 @@ impl NodeClaim {
             .labels
             .get_or_insert_with(BTreeMap::new)
             .insert(CLAIM_LABEL.to_owned(), "true".to_owned());
+        let serving_sans = ApprovedServingSans::from_config_map(cm)
+            .filter(|sans| sans.owner_generation == self.owner_generation);
         let mut data = BTreeMap::from([
             (CLAIM_KEY_NODE.to_owned(), self.node.clone()),
             (CLAIM_KEY_CSR_UID.to_owned(), self.csr_uid.clone()),
@@ -845,6 +880,9 @@ impl NodeClaim {
             }
         }
         cm.data = Some(data);
+        if let Some(sans) = serving_sans {
+            sans.write_into(cm);
+        }
     }
 
     /// `true` when a certificate with fingerprint `sha256` was issued in
@@ -2813,6 +2851,13 @@ async fn reconcile_csr_inner<C: RkClient>(
             Step::Return(done) => return done,
             Step::Retry => continue,
             Step::Proceed => {}
+        }
+        if cfg.approve_serving_renewals {
+            match serving::serving_renewal_step(client, ctx, &target, &mut csr, now).await {
+                Step::Return(done) => return done,
+                Step::Retry => continue,
+                Step::Proceed => {}
+            }
         }
         let mut effective_requester = requester;
         if !is_approved(&csr.0) {

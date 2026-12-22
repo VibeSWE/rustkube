@@ -185,6 +185,10 @@ Options:
                                Read bootstrap tokens (one per line, `#` comments) from a
                                regular file without group/other access (repeatable)
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
+  --auto-approve-serving-renewals
+                               Approve a joined node's kubelet-serving request when it asks
+                               for exactly the name and IPs a cluster admin approved for it
+                               before; its first request always waits for an admin
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
   --service-account-issuer <URL>

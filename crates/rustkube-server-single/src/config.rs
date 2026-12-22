@@ -12,6 +12,7 @@ use std::time::Duration;
 use rk_controller_runtime::LeaderElectionConfig;
 use rk_raft_store::ha::NodeId;
 
+pub use crate::agent_join::AgentJoin;
 use crate::error::{ServerError, err_config};
 use crate::ha_voter::{DEFAULT_CLUSTER_TOKEN, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, MAX_VOTERS};
 use crate::redact::{redact_value, scrub};
@@ -993,48 +994,6 @@ pub const MIN_CONTROLLER_NODE_LEASE_GRACE: Duration = Duration::from_secs(20);
 const _: () =
     assert!(MIN_CONTROLLER_NODE_LEASE_GRACE.as_secs() <= DEFAULT_NODE_LEASE_GRACE.as_secs());
 
-/// Remote `rustkube agent` join settings: kubelet TLS bootstrap tokens
-/// (`<id>.<secret>`, group `system:bootstrappers`), the in-process
-/// `certificates.k8s.io/v1` approver + signer, the multi-node Node
-/// authorizer, Lease-age readiness of joined workers, and an unpinned
-/// scheduler.
-///
-/// `bootstrap_tokens` may be EMPTY (`--enable-agent-join`): enrollment is
-/// then closed, yet every already joined node keeps renewing its client
-/// certificate as itself (`selfnodeclient`) and stays confined by the Node
-/// authorizer.
-#[derive(Clone, Eq, PartialEq)]
-pub struct AgentJoin {
-    /// Accepted bootstrap tokens (secret: never printed by `Debug`).
-    pub bootstrap_tokens: Vec<String>,
-    /// Upper bound of issued kubelet certificate lifetimes (a CSR's
-    /// `expirationSeconds` may only shorten it, never below 10 minutes).
-    pub kubelet_cert_ttl: Duration,
-    /// A joined worker whose Lease is older than this is tainted
-    /// `unreachable:NoSchedule` (no new Pods) until it renews again.
-    pub node_lease_grace: Duration,
-}
-
-impl Default for AgentJoin {
-    fn default() -> Self {
-        Self {
-            bootstrap_tokens: Vec::new(),
-            kubelet_cert_ttl: DEFAULT_KUBELET_CERT_TTL,
-            node_lease_grace: DEFAULT_NODE_LEASE_GRACE,
-        }
-    }
-}
-
-impl core::fmt::Debug for AgentJoin {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AgentJoin")
-            .field("bootstrap_tokens", &self.bootstrap_tokens.len())
-            .field("kubelet_cert_ttl", &self.kubelet_cert_ttl)
-            .field("node_lease_grace", &self.node_lease_grace)
-            .finish()
-    }
-}
-
 impl ServerConfig {
     pub(crate) fn registry_config(&self) -> Result<rustkube_oci::RegistryConfig, ServerError> {
         rustkube_oci::RegistryConfig::for_loopback_http(&self.insecure_registries)
@@ -1097,6 +1056,7 @@ impl ServerConfig {
             // Enrollment closed (no agent-join, or `--enable-agent-join`
             // without tokens): only `selfnodeclient` renewals are approved.
             approve_bootstrap: join.is_some_and(|j| !j.bootstrap_tokens.is_empty()),
+            approve_serving_renewals: join.is_some_and(|j| j.approve_serving_renewals),
             reserved_node_names: if self.disable_agent {
                 Vec::new()
             } else {

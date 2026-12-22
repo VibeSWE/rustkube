@@ -6,10 +6,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::agent_join::{AgentJoin, JoinFlags};
 use crate::config::{
-    AgentJoin, AuthorizationMode, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig,
-    Ipv4Cidr, ManagedRuntime, MemoryProfile, RuntimeMode, ServerConfig, StorageMode, WalSync,
-    WalTuning,
+    AuthorizationMode, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig, Ipv4Cidr,
+    ManagedRuntime, MemoryProfile, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
 use crate::error::{ErrorCode, ServerError, err_config};
 use crate::ha_voter::{
@@ -309,6 +309,10 @@ Options:
                                Read bootstrap tokens (one per line, `#` comments) from a
                                regular file without group/other access (repeatable)
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
+  --auto-approve-serving-renewals
+                               Approve a joined node's kubelet-serving request when it asks
+                               for exactly the name and IPs a cluster admin approved for it
+                               before; its first request always waits for an admin
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
   --service-account-issuer <URL>
@@ -752,7 +756,7 @@ struct ParseState {
     /// `--spawn-runtime`, else an external runtime's `--cgroup-parent`).
     rt_cgroup_parent: Option<PathBuf>,
     cni_bin_dirs: Vec<PathBuf>,
-    kubelet_cert_ttl: Option<std::time::Duration>,
+    join_flags: JoinFlags,
     /// `--runtime-socket` was given explicitly.
     runtime_socket_set: bool,
     /// `--cri-endpoint` ([`RuntimeMode::Cri`]).
@@ -795,7 +799,7 @@ impl ParseState {
             runtime_socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
             rt_cgroup_parent: None,
             cni_bin_dirs: Vec::new(),
-            kubelet_cert_ttl: None,
+            join_flags: JoinFlags::default(),
             runtime_socket_set: false,
             cri_endpoint: None,
             cri_staging_root: None,
@@ -1340,7 +1344,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             let secs: u64 = value.parse().map_err(|e| {
                 err_config(format!("invalid --kubelet-cert-ttl-secs {value:?}: {e}"))
             })?;
-            state.kubelet_cert_ttl = Some(std::time::Duration::from_secs(secs));
+            state.join_flags.kubelet_cert_ttl = Some(std::time::Duration::from_secs(secs));
         }
         "--wal-slots" => {
             state.wal_slots_explicit = true;
@@ -1623,6 +1627,9 @@ where
                     ServerConfig::new(DEFAULT_DATA_DIR).wal.sync
                 };
             }
+            "--auto-approve-serving-renewals" => {
+                state.join_flags.approve_serving_renewals = switch()?;
+            }
             "--enable-agent-join" => {
                 if switch()? {
                     let _join = state.cfg.agent_join.get_or_insert_with(AgentJoin::default);
@@ -1807,14 +1814,7 @@ fn finalize_server_state(
         state.cfg.cni.bin_dirs = core::mem::take(&mut state.cni_bin_dirs);
     }
     apply_runtime_ownership(&mut state, spawn_runtime)?;
-    if let Some(ttl) = state.kubelet_cert_ttl {
-        let Some(join) = state.cfg.agent_join.as_mut() else {
-            return Err(err_config(
-                "--kubelet-cert-ttl-secs requires --bootstrap-token[-file] or --enable-agent-join",
-            ));
-        };
-        join.kubelet_cert_ttl = ttl;
-    }
+    state.join_flags.apply(state.cfg.agent_join.as_mut())?;
     state.cfg.runtime = runtime_mode(&mut state)?;
     state.cfg.eviction = state
         .eviction
