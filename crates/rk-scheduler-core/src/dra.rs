@@ -909,6 +909,8 @@ pub struct DraPick {
     consumed_start: u32,
     consumed_len: u32,
     exclusive: bool,
+    /// Picked with `adminAccess`: only its own claim sees it as in use.
+    admin: bool,
     shared: bool,
     /// The pick reserved the device's `consumesCounters` in the scratch.
     counters: bool,
@@ -1002,7 +1004,8 @@ pub struct DraScratch {
     picks: Vec<DraPick>,
     consumed: Vec<(u32, u32, i128)>,
     /// Per inventory device: count of active non-multi-allocatable picks
-    /// across claims in the current search (upstream `allocatingDevices`).
+    /// without admin access, across claims in the current search (upstream
+    /// `allocatingDevices`).
     local_excl: Vec<u32>,
     local_shared: Vec<u32>,
     claim_counts: Vec<u32>,
@@ -2438,16 +2441,20 @@ impl DraState {
                 let blocked = usage.blocked(inv);
                 if res.share_id.is_none() {
                     if res.admin_access {
+                        // Checked within this claim only: admin access never
+                        // blocks the pod's other claims (upstream v1.37.4).
                         if !plan_excl_by_claim.insert((claim_idx, inv)) {
                             return Err(err_device_in_use(&res.key()));
                         }
-                        plan_excl_any.insert(inv);
                         continue;
                     }
-                    if blocked != 0 || plan_shared.contains(&inv) || !plan_excl_any.insert(inv) {
+                    if blocked != 0
+                        || plan_shared.contains(&inv)
+                        || !plan_excl_any.insert(inv)
+                        || !plan_excl_by_claim.insert((claim_idx, inv))
+                    {
                         return Err(err_device_in_use(&res.key()));
                     }
-                    plan_excl_by_claim.insert((claim_idx, inv));
                     continue;
                 }
                 if !res.admin_access && (blocked == 2 || plan_excl_any.contains(&inv)) {
@@ -3133,16 +3140,17 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
         let local_shared = self.s.local_shared.get(i).copied().unwrap_or(0);
         let blocked = self.usage.blocked(inv);
         if exclusive {
-            if admin {
-                if self
-                    .s
-                    .picks
-                    .iter()
-                    .any(|p| p.inv == inv && p.claim == slot.claim && p.exclusive)
-                {
-                    return false;
-                }
-            } else if blocked != 0 || local_excl_count > 0 || local_shared > 0 {
+            if !admin && (blocked != 0 || local_excl_count > 0 || local_shared > 0) {
+                return false;
+            }
+            // One claim never gets the same exclusive device twice, with or
+            // without admin access (upstream `allocatingDeviceForClaim`).
+            if self
+                .s
+                .picks
+                .iter()
+                .any(|p| p.inv == inv && p.claim == slot.claim && p.exclusive)
+            {
                 return false;
             }
         }
@@ -3211,13 +3219,16 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
             consumed_start: u32::try_from(consumed_start).unwrap_or(u32::MAX),
             consumed_len: u32::try_from(consumed_len).unwrap_or(0),
             exclusive,
+            admin,
             shared,
             counters,
         });
         if let Some(c) = self.s.claim_counts.get_mut(slot.claim as usize) {
             *c += 1;
         }
-        if exclusive {
+        // An admin pick must not block the pod's other claims (upstream
+        // v1.37.4 `allocatingAdminDevices`, kubernetes/kubernetes#144189).
+        if exclusive && !admin {
             if let Some(e) = self.s.local_excl.get_mut(i) {
                 *e = e.saturating_add(1);
             }
@@ -3314,7 +3325,7 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
                     Self::release_counters(inv, &mut s.counters_used, d);
                 }
             }
-            if p.exclusive {
+            if p.exclusive && !p.admin {
                 if let Some(e) = s.local_excl.get_mut(i) {
                     *e = e.saturating_sub(1);
                 }
