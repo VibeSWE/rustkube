@@ -124,10 +124,14 @@ class ListTest(unittest.TestCase):
 
         p2 = plan.build_plan(rows, "phase2", 1)
         p2_names = [x for sh in p2["shards"] for x in sh["names"]]
-        self.assertEqual(p2["selected"], 2)
+        self.assertEqual(p2["selected"], 7)
         self.assertTrue(any("MirrorPod when kubelet restarts" in x for x in p2_names))
         self.assertTrue(any("podresources metrics" in x for x in p2_names))
-        self.assertTrue(all("cri" not in needs_by_name[x] and "kubelet-config" not in needs_by_name[x] for x in p2_names))
+        self.assertEqual(sum(1 for x in p2_names if "GarbageCollect Garbage Collection Test" in x), 3)
+        self.assertEqual(sum(1 for x in p2_names if "Device Plugin Failures Pod Status" in x), 2)
+        self.assertTrue(all("kubelet-config" not in needs_by_name[x] for x in p2_names))
+        # Specs that write over CRI while the kubelet is down stay out.
+        self.assertFalse(any({"cri", "kubelet-restart"} <= set(needs_by_name[x]) for x in p2_names))
 
     def test_host_variants(self):
         # An AppArmor host registers the "with AppArmor" specs, not the "without" ones: the host's

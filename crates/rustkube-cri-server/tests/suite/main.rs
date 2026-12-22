@@ -12,6 +12,8 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod uds_dst;
+
 use std::fmt::Debug;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
