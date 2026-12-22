@@ -52,9 +52,9 @@
 //! * **Match rewind:** a fresh rejection at or above a follower's match index (it lost or
 //!   replaced acknowledged entries) lowers the leader's view of the match to what the
 //!   follower still holds, so the leader can always repair it.
-//! * **Held snapshot:** a snapshot of entries the log already holds durably advances the
-//!   commit index instead of replacing the log, so no acknowledged entry depends on a
-//!   reset marker that is not written yet.
+//! * **Held snapshot:** a snapshot of entries the log already holds advances the commit
+//!   index instead of replacing the log, so no acknowledged entry depends on a reset
+//!   marker that is not written yet; it is confirmed once those entries are durable.
 //! * **Snapshot rebase:** a snapshot whose WAL suffix only counts after its reset marker
 //!   ([`RaftNode::install_snapshot`], [`RaftNode::rebase_on_snapshot`]) rewrites every kept
 //!   entry above it after the marker; jobs cut before the marker never advance the
@@ -1590,9 +1590,13 @@ impl RaftNode {
             return;
         }
         // ReadIndex heartbeats can trigger repeated probes of the same unflushed
-        // entry. One identical cumulative ack covers them all. Only coalesce while
-        // queued on the same WAL job, so a retry after delivery gets a fresh ack.
-        if matches!(m.body, MsgBody::AppendResp { reject: false, .. })
+        // entry, and a leader resends an unanswered snapshot. One identical cumulative ack
+        // covers them all. Only coalesce while queued on the same WAL job, so a retry after
+        // delivery gets a fresh ack.
+        if matches!(
+            m.body,
+            MsgBody::AppendResp { reject: false, .. } | MsgBody::SnapshotResp { reject: false, .. }
+        )
             && self
                 .deferred
                 .back()
@@ -3046,15 +3050,15 @@ impl RaftNode {
         self.pump_snapshot(from);
     }
 
-    /// A snapshot whose last entry this replica already holds durably only proves that
-    /// entry committed (Log Matching: the prefixes are equal). Installing it instead would
-    /// void the WAL suffix above it until the reset marker is durable, and with it entries
-    /// the leader already counted: a crash in between would lose them. Entries above the
-    /// persisted index were never acknowledged, so an install below them stays safe.
+    /// A snapshot whose last entry is in our log only proves that entry committed (Log
+    /// Matching: the prefixes are equal). Installing it instead would void the WAL suffix
+    /// above it until the reset marker is durable, and with it entries the leader counts:
+    /// acknowledged before, or by a write that completes while the install is pending. A
+    /// crash in between would lose them. When the log does not hold the entry, no entry
+    /// above it can have been acknowledged to this leader, so an install is safe.
     fn commit_held_snapshot(&mut self, c: &SnapshotChunk) {
         if self.installing.is_none()
             && c.index > self.commit
-            && c.index <= self.persisted
             && self.log.term(c.index) == Some(c.term)
         {
             self.verified = self.verified.max(c.index);
@@ -3076,7 +3080,15 @@ impl RaftNode {
             return;
         }
         if c.index <= self.commit {
-            done(self, c.total_len, false);
+            // The leader takes this for "holds everything up to `index`": our commit index
+            // may be ahead of our own disk.
+            let body = MsgBody::SnapshotResp {
+                index: c.index,
+                next_offset: c.total_len,
+                reject: false,
+            };
+            let m = self.msg(from, self.term, body);
+            self.send_after_persist(m);
             return;
         }
         if c.total_len > self.cfg.max_snapshot_bytes {
