@@ -67,6 +67,8 @@ if [ ! -e /var/lib/kubelet/pod-resources ]; then
 fi
 
 SRV=""
+# Upstream's default CRI endpoint: the suite dials it to watch container removal.
+CRI_SOCKET=/run/containerd/containerd.sock
 RT_UNIT_FILE=/run/systemd/system/rustkube-agent-rt.service
 UNIT_FILE=/run/systemd/system/kubelet-rustkube.service
 if [ "$USE_SYSTEMD" = 1 ]; then
@@ -130,6 +132,7 @@ if [ "$USE_SYSTEMD" = 1 ]; then
 
   systemctl stop kubelet-rustkube rustkube-agent-rt 2>/dev/null || true
   systemctl reset-failed kubelet-rustkube rustkube-agent-rt 2>/dev/null || true
+  ! systemctl is-active --quiet containerd || { echo "containerd owns $CRI_SOCKET: stop it first"; exit 4; }
 
   {
     echo "[Unit]"
@@ -161,6 +164,7 @@ if [ "$USE_SYSTEMD" = 1 ]; then
     --read-only-port 10255
     --log-root /var/log/pods
     --pod-manifest-path "$MANIFEST_DIR"
+    --expose-cri-socket "$CRI_SOCKET"
   )
   {
     echo "[Unit]"
@@ -171,6 +175,7 @@ if [ "$USE_SYSTEMD" = 1 ]; then
     echo "Type=simple"
     echo "Delegate=yes"
     echo "KillMode=process"
+    echo "ExecStartPre=/bin/mkdir -p ${CRI_SOCKET%/*}"
     echo "StandardOutput=append:$OUT/agent.stdout"
     echo "StandardError=append:$OUT/agent.log"
     printf 'ExecStart="%s"' "$RK"
@@ -196,6 +201,8 @@ if [ "$USE_SYSTEMD" = 1 ]; then
     sleep 0.5
   done
   k get node "$NODE_NAME" >/dev/null 2>&1 || { tail -50 "$OUT/agent.log"; echo "agent never registered node $NODE_NAME"; exit 4; }
+  for _ in $(seq 1 80); do [ -S "$CRI_SOCKET" ] && break; sleep 0.25; done
+  [ -S "$CRI_SOCKET" ] || { tail -50 "$OUT/agent.log"; echo "agent never created $CRI_SOCKET"; exit 4; }
 fi
 
 k wait --for=condition=Ready nodes --all --timeout=300s >/dev/null \

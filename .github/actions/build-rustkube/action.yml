@@ -19,6 +19,9 @@ inputs:
   strip:
     description: "Optional strip override (none or symbols; empty = profile default)"
     default: ""
+  features:
+    description: "Optional comma-separated opt-in Cargo features of the rustkube binary (e.g. cri-server)"
+    default: ""
   extra-build-args:
     description: "Optional extra build invocation arguments (e.g. '-p rk-csi-local --example csi-sanity-serve')"
     default: ""
@@ -204,6 +207,7 @@ runs:
         PROFILE: ${{ inputs.profile }}
         TARGET: ${{ inputs.target }}
         STRIP: ${{ inputs.strip }}
+        FEATURES: ${{ inputs.features }}
         EXTRA_BUILD_ARGS: ${{ inputs.extra-build-args }}
         CARGO_BUILD_JOBS: "2"
         CARGO_INCREMENTAL: "0"
@@ -226,6 +230,7 @@ runs:
         fi
         args=(--locked --profile "$PROFILE" -p rustkube --bin rustkube)
         [[ -z "$TARGET" ]] || args+=(--target "$TARGET")
+        [[ -z "$FEATURES" ]] || args+=(--features "$FEATURES")
         "$tool" build "${args[@]}"
         if [[ -n "$EXTRA_BUILD_ARGS" ]]; then
           extra=(--locked --profile "$PROFILE")

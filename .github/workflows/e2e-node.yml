@@ -27,7 +27,7 @@ on:
         type: string
         default: ""
       tier:
-        description: "default (~436 specs), slow (~143 [Slow]), all, serial (9 pure [Serial]), or phase2 (systemd restart + podresources, procs=1)"
+        description: "default (~436 specs), slow (~143 [Slow]), all, serial (9 pure [Serial]), or phase2 (systemd restart + podresources + read-only CRI socket, procs=1)"
         type: choice
         options: [default, slow, all, serial, phase2]
         default: default
@@ -189,6 +189,8 @@ jobs:
           forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: ${{ env.PROFILE }}
           cache-key: conformance
+          # The CRI socket is opt-in; every other tier tests the default binary.
+          features: ${{ inputs.tier == 'phase2' && 'cri-server' || '' }}
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
           s3-endpoint: ${{ vars.FORGE_S3_ENDPOINT }}
           s3-region: ${{ vars.FORGE_S3_REGION || 'auto' }}
