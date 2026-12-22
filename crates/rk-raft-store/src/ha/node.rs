@@ -52,6 +52,9 @@
 //! * **Match rewind:** a fresh rejection at or above a follower's match index (it lost or
 //!   replaced acknowledged entries) lowers the leader's view of the match to what the
 //!   follower still holds, so the leader can always repair it.
+//! * **Held snapshot:** a snapshot of entries the log already holds durably advances the
+//!   commit index instead of replacing the log, so no acknowledged entry depends on a
+//!   reset marker that is not written yet.
 //! * **Snapshot rebase:** a snapshot whose WAL suffix only counts after its reset marker
 //!   ([`RaftNode::install_snapshot`], [`RaftNode::rebase_on_snapshot`]) rewrites every kept
 //!   entry above it after the marker; jobs cut before the marker never advance the
@@ -1785,6 +1788,9 @@ impl RaftNode {
             MsgBody::Snapshot(c) => {
                 let _ = self.adopt_lineage(m.lineage_id);
                 self.follow(from);
+                if m.lineage_id == self.lineage {
+                    self.commit_held_snapshot(&c);
+                }
                 self.handle_snapshot(from, &c);
             }
             MsgBody::AppendResp {
@@ -3038,6 +3044,23 @@ impl RaftNode {
             s.dup_retransmitted = None;
         }
         self.pump_snapshot(from);
+    }
+
+    /// A snapshot whose last entry this replica already holds durably only proves that
+    /// entry committed (Log Matching: the prefixes are equal). Installing it instead would
+    /// void the WAL suffix above it until the reset marker is durable, and with it entries
+    /// the leader already counted: a crash in between would lose them. Entries above the
+    /// persisted index were never acknowledged, so an install below them stays safe.
+    fn commit_held_snapshot(&mut self, c: &SnapshotChunk) {
+        if self.installing.is_none()
+            && c.index > self.commit
+            && c.index <= self.persisted
+            && self.log.term(c.index) == Some(c.term)
+        {
+            self.verified = self.verified.max(c.index);
+            self.commit_to(c.index);
+            self.inbound = None;
+        }
     }
 
     fn handle_snapshot(&mut self, from: NodeId, c: &SnapshotChunk) {
