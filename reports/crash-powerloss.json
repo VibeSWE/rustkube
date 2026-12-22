@@ -1,0 +1,1209 @@
+{
+  "binary": {
+    "path": "/home/runner/work/_temp/rk/bin/rustkube",
+    "sha256": "884f0863c534f9d212814013297e4635b13d8a7dcbc1ad0ca559e192774d9467"
+  },
+  "cleanup": {},
+  "config": {
+    "keys_per_writer": 4,
+    "kill_cycles": 30,
+    "midfile_target": "older-segment",
+    "min_acks_per_cycle": 20,
+    "runtime": "fake",
+    "scenarios": [
+      "kill",
+      "watch",
+      "torn-tail",
+      "midfile"
+    ],
+    "seed": 20261205,
+    "sequential_writes": 40,
+    "server_arg": [],
+    "writers_per_kind": 2
+  },
+  "counts_for_gate": false,
+  "exit_criteria": {
+    "containers_readopted": false,
+    "counts_for_gate": false,
+    "durability_violations": 0,
+    "gate_gaps": [
+      "kill-cycles-below-target",
+      "fake-runtime-uncovered-criteria"
+    ],
+    "idle_kills": 4,
+    "injected_crashes": 28,
+    "kills_under_write_load": 26,
+    "lost_acknowledged_writes": 0,
+    "no_acknowledged_write_lost": true,
+    "no_acknowledged_write_lost_status": "verified",
+    "no_leaked_netns_ip_mount": false,
+    "not_covered_here": [
+      "no leaked netns/IP/mount",
+      "containers re-adopted"
+    ],
+    "outcome": "prep-pass",
+    "passed": true,
+    "refused_without_readback": [
+      "midfile"
+    ],
+    "runtime": "fake",
+    "status": "prep-pass",
+    "target_injected_crashes": 1000,
+    "target_met": false
+  },
+  "finished_unix": 1797965883,
+  "gate_gaps": [
+    "kill-cycles-below-target",
+    "fake-runtime-uncovered-criteria"
+  ],
+  "node": "test-crash-powerloss",
+  "outcome": "prep-pass",
+  "passed": true,
+  "scenarios": {
+    "kill": {
+      "ack_rv_regressions": [],
+      "ack_uid_changes": [],
+      "acked_keys": 32,
+      "acks_by_kind": {
+        "ConfigMap": 6863,
+        "Deployment": 2842,
+        "Lease": 6842,
+        "Secret": 6814
+      },
+      "cycles": [
+        {
+          "acks": 470,
+          "acks_by_kind": {
+            "ConfigMap": 139,
+            "Deployment": 56,
+            "Lease": 137,
+            "Secret": 138
+          },
+          "conflicts": 53,
+          "cycle": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000000285,
+          "transport_errors": 8,
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 400,
+          "acks_by_kind": {
+            "ConfigMap": 117,
+            "Deployment": 50,
+            "Lease": 116,
+            "Secret": 117
+          },
+          "conflicts": 48,
+          "cycle": 1,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 4,
+          "inflight_at_kill": 4,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000000880,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000000922,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 4
+        },
+        {
+          "acks": 447,
+          "acks_by_kind": {
+            "ConfigMap": 130,
+            "Deployment": 56,
+            "Lease": 129,
+            "Secret": 132
+          },
+          "conflicts": 53,
+          "cycle": 2,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 2,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000001433,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000001477,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 2
+        },
+        {
+          "acks": 1063,
+          "acks_by_kind": {
+            "ConfigMap": 312,
+            "Deployment": 131,
+            "Lease": 308,
+            "Secret": 312
+          },
+          "conflicts": 127,
+          "cycle": 3,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 2,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000002052,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000002095,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 2
+        },
+        {
+          "acks": 938,
+          "acks_by_kind": {
+            "ConfigMap": 278,
+            "Deployment": 118,
+            "Lease": 272,
+            "Secret": 270
+          },
+          "conflicts": 113,
+          "cycle": 4,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000003513,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000003560,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 2,
+              "ok": 30
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 401,
+          "acks_by_kind": {
+            "ConfigMap": 120,
+            "Deployment": 48,
+            "Lease": 119,
+            "Secret": 114
+          },
+          "conflicts": 46,
+          "cycle": 5,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000004808,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000004854,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 723,
+          "acks_by_kind": {
+            "ConfigMap": 213,
+            "Deployment": 88,
+            "Lease": 213,
+            "Secret": 209
+          },
+          "conflicts": 87,
+          "cycle": 6,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000005357,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000005397,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 1192,
+          "acks_by_kind": {
+            "ConfigMap": 352,
+            "Deployment": 141,
+            "Lease": 349,
+            "Secret": 350
+          },
+          "conflicts": 138,
+          "cycle": 7,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 3,
+          "inflight_at_kill": 3,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000006347,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000006395,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 3
+        },
+        {
+          "acks": 704,
+          "acks_by_kind": {
+            "ConfigMap": 202,
+            "Deployment": 88,
+            "Lease": 209,
+            "Secret": 205
+          },
+          "conflicts": 84,
+          "cycle": 8,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000007967,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000008012,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 2,
+              "ok": 30
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 577,
+          "acks_by_kind": {
+            "ConfigMap": 168,
+            "Deployment": 72,
+            "Lease": 172,
+            "Secret": 165
+          },
+          "conflicts": 66,
+          "cycle": 9,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000008938,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000008982,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 942,
+          "acks_by_kind": {
+            "ConfigMap": 278,
+            "Deployment": 116,
+            "Lease": 277,
+            "Secret": 271
+          },
+          "conflicts": 112,
+          "cycle": 10,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 4,
+          "inflight_at_kill": 4,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000009734,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000009780,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 4
+        },
+        {
+          "acks": 654,
+          "acks_by_kind": {
+            "ConfigMap": 196,
+            "Deployment": 80,
+            "Lease": 188,
+            "Secret": 190
+          },
+          "conflicts": 74,
+          "cycle": 11,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000011030,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000011078,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 3,
+              "ok": 29
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 394,
+          "acks_by_kind": {
+            "ConfigMap": 119,
+            "Deployment": 48,
+            "Lease": 111,
+            "Secret": 116
+          },
+          "conflicts": 45,
+          "cycle": 12,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 0,
+          "kill_mode": "idle",
+          "list_rv": 1000000011928,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000011974,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 0
+        },
+        {
+          "acks": 449,
+          "acks_by_kind": {
+            "ConfigMap": 129,
+            "Deployment": 56,
+            "Lease": 131,
+            "Secret": 133
+          },
+          "conflicts": 54,
+          "cycle": 13,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000012469,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000012511,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 1137,
+          "acks_by_kind": {
+            "ConfigMap": 332,
+            "Deployment": 137,
+            "Lease": 338,
+            "Secret": 330
+          },
+          "conflicts": 136,
+          "cycle": 14,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000013089,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000013137,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 1093,
+          "acks_by_kind": {
+            "ConfigMap": 325,
+            "Deployment": 128,
+            "Lease": 318,
+            "Secret": 322
+          },
+          "conflicts": 125,
+          "cycle": 15,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 0,
+          "kill_mode": "idle",
+          "list_rv": 1000000014640,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000014682,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 0
+        },
+        {
+          "acks": 756,
+          "acks_by_kind": {
+            "ConfigMap": 218,
+            "Deployment": 91,
+            "Lease": 221,
+            "Secret": 226
+          },
+          "conflicts": 88,
+          "cycle": 16,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 3,
+          "inflight_at_kill": 3,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000016120,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000016169,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 3
+        },
+        {
+          "acks": 701,
+          "acks_by_kind": {
+            "ConfigMap": 205,
+            "Deployment": 87,
+            "Lease": 207,
+            "Secret": 202
+          },
+          "conflicts": 80,
+          "cycle": 17,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 3,
+          "inflight_at_kill": 3,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000017154,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000017202,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 2,
+              "ok": 30
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 3
+        },
+        {
+          "acks": 1160,
+          "acks_by_kind": {
+            "ConfigMap": 341,
+            "Deployment": 139,
+            "Lease": 340,
+            "Secret": 340
+          },
+          "conflicts": 136,
+          "cycle": 18,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000018120,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000018163,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 1192,
+          "acks_by_kind": {
+            "ConfigMap": 353,
+            "Deployment": 144,
+            "Lease": 350,
+            "Secret": 345
+          },
+          "conflicts": 142,
+          "cycle": 19,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 2,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000019704,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000019749,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 2
+        },
+        {
+          "acks": 471,
+          "acks_by_kind": {
+            "ConfigMap": 142,
+            "Deployment": 56,
+            "Lease": 135,
+            "Secret": 138
+          },
+          "conflicts": 54,
+          "cycle": 20,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000021332,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000021374,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 648,
+          "acks_by_kind": {
+            "ConfigMap": 191,
+            "Deployment": 80,
+            "Lease": 188,
+            "Secret": 189
+          },
+          "conflicts": 74,
+          "cycle": 21,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000021975,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000022018,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 719,
+          "acks_by_kind": {
+            "ConfigMap": 206,
+            "Deployment": 87,
+            "Lease": 217,
+            "Secret": 209
+          },
+          "conflicts": 81,
+          "cycle": 22,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 3,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000022866,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000022908,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 1139,
+          "acks_by_kind": {
+            "ConfigMap": 330,
+            "Deployment": 137,
+            "Lease": 334,
+            "Secret": 338
+          },
+          "conflicts": 135,
+          "cycle": 23,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 2,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000023849,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000023898,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 2
+        },
+        {
+          "acks": 394,
+          "acks_by_kind": {
+            "ConfigMap": 116,
+            "Deployment": 48,
+            "Lease": 119,
+            "Secret": 111
+          },
+          "conflicts": 43,
+          "cycle": 24,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 0,
+          "kill_mode": "idle",
+          "list_rv": 1000000025402,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000025449,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 0
+        },
+        {
+          "acks": 1218,
+          "acks_by_kind": {
+            "ConfigMap": 364,
+            "Deployment": 152,
+            "Lease": 353,
+            "Secret": 349
+          },
+          "conflicts": 146,
+          "cycle": 25,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 0,
+          "kill_mode": "idle",
+          "list_rv": 1000000025943,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000025990,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 0
+        },
+        {
+          "acks": 769,
+          "acks_by_kind": {
+            "ConfigMap": 224,
+            "Deployment": 96,
+            "Lease": 227,
+            "Secret": 222
+          },
+          "conflicts": 89,
+          "cycle": 26,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 4,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000027620,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000027661,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 765,
+          "acks_by_kind": {
+            "ConfigMap": 221,
+            "Deployment": 89,
+            "Lease": 227,
+            "Secret": 228
+          },
+          "conflicts": 85,
+          "cycle": 27,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000028680,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000028738,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "ok": 32
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        },
+        {
+          "acks": 922,
+          "acks_by_kind": {
+            "ConfigMap": 275,
+            "Deployment": 111,
+            "Lease": 265,
+            "Secret": 271
+          },
+          "conflicts": 108,
+          "cycle": 28,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 2,
+          "inflight_at_kill": 2,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000029716,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_watch_rv": 1000000029766,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 2
+        },
+        {
+          "acks": 923,
+          "acks_by_kind": {
+            "ConfigMap": 267,
+            "Deployment": 112,
+            "Lease": 272,
+            "Secret": 272
+          },
+          "conflicts": 110,
+          "cycle": 29,
+          "durability_violations": 0,
+          "exit_status": -9,
+          "inflight_at_dispatch_snapshot": 1,
+          "inflight_at_kill": 1,
+          "kill_mode": "under-write-load",
+          "list_rv": 1000000030975,
+          "lost": 0,
+          "observer_pids": [],
+          "orphan_pids": [],
+          "precrash_history_acks": 2,
+          "precrash_watch_rv": 1000000031021,
+          "transport_errors": 8,
+          "verify": {
+            "checked": 32,
+            "reloaded_from_disk": true,
+            "verdicts": {
+              "adopted-pending": 1,
+              "ok": 31
+            },
+            "violations": []
+          },
+          "wal_lock_free": true,
+          "writes_aborted_at_kill": 1
+        }
+      ],
+      "cycles_with_inflight_at_kill": 26,
+      "durability_violations": 0,
+      "failures": [],
+      "final_recovery": {
+        "durability_violations": 0,
+        "list_rv": 1000000032237,
+        "lost": 0,
+        "verify": {
+          "checked": 32,
+          "reloaded_from_disk": true,
+          "verdicts": {
+            "ok": 32
+          },
+          "violations": []
+        }
+      },
+      "idle_kills": 4,
+      "kill_cycles": 30,
+      "kills_under_write_load": 26,
+      "lost_acknowledged_writes": 0,
+      "max_acked_rv": 1000000032234,
+      "passed": true,
+      "precrash_watch_rv": 1000000031021,
+      "readback_status": "verified",
+      "recovery_verified": true,
+      "runtime_checks": {
+        "leak_checks_verified": false,
+        "readoption_verified": false,
+        "runtime": "fake"
+      },
+      "total_acks": 23379,
+      "unresolved_pending": 0
+    },
+    "midfile": {
+      "batch_a_exit_status": -9,
+      "batch_b_exit_status": -9,
+      "disk_untouched": true,
+      "durability_violations": 0,
+      "exit_status": 1,
+      "failures": [],
+      "injection": {
+        "byte_offset": 483930,
+        "frame_first_index": 182,
+        "frame_offset": 483328,
+        "later_frames_in_segment": 105,
+        "later_segments": 1,
+        "segment": "seg-0000.wal",
+        "segment_sha256_after_injection": "5eba9c966b797af0152b5006d6f8963efe8fd74fd563434f9d4fd251209b2ba4",
+        "target": "older-segment"
+      },
+      "log_tail": "rustkube level=INFO component=process event=rlimit-nofile soft=65536->65536\nrustkube level=INFO component=mvcc-history event=budget role=single-node min_age=75s soft=64MiB/65536 hard=512MiB/1048576 continue_leases=256\nerror: start server: Storage: open durable RaftStore: rk-raft-store wal: open WAL (rk-wal corrupt: WAL chain break or corrupt segment header; refusing to start (nothing modified))\n  code:  storage\n",
+      "lost_acknowledged_writes": 0,
+      "observer_pids": [],
+      "orphan_pids": [],
+      "passed": true,
+      "readback_status": "not-applicable-refused",
+      "recovery_verified": false,
+      "refusal_reason": "refused",
+      "restart": "refused",
+      "verdict": "refused-startup",
+      "wal_files_checked": 7,
+      "wal_lock_free": true
+    },
+    "torn-tail": {
+      "acked_keys": 12,
+      "durability_violations": 0,
+      "failures": [],
+      "followup_recovery": {
+        "list_rv": 1000000000314,
+        "verify": {
+          "checked": 12,
+          "reloaded_from_disk": true,
+          "verdicts": {
+            "ok": 12
+          },
+          "violations": []
+        }
+      },
+      "followup_restart": "ready",
+      "followup_sigterm_exit_status": 0,
+      "injection": {
+        "detected_as": "bad-crc",
+        "epoch": 1,
+        "frame_len": 8192,
+        "frames_before": 210,
+        "last_valid_index": 293,
+        "offset": 917504,
+        "segment": "seg-0000.wal",
+        "written_bytes": 4096
+      },
+      "lost_acknowledged_writes": 0,
+      "observer_pids": [],
+      "orphan_pids": [],
+      "passed": true,
+      "post_recovery_acks": 50,
+      "readback_status": "verified",
+      "recovery": {
+        "list_rv": 1000000000295,
+        "verify": {
+          "checked": 12,
+          "reloaded_from_disk": true,
+          "verdicts": {
+            "ok": 12
+          },
+          "violations": []
+        }
+      },
+      "recovery_verified": true,
+      "restart": "ready",
+      "sigterm_exit_status": 0,
+      "wal_before": {
+        "chain_breaks": [],
+        "corrupt_headers": [],
+        "last_index": 293,
+        "segments": [
+          {
+            "end_offset": 917504,
+            "epoch": 1,
+            "frames": 210,
+            "name": "seg-0000.wal",
+            "next_index": 294,
+            "stop_reason": "clean-end"
+          }
+        ]
+      },
+      "wal_lock_free": true
+    },
+    "watch": {
+      "crud_ok": true,
+      "failures": [],
+      "observer_pids": [],
+      "orphan_pids": [],
+      "passed": true,
+      "precrash_kill_exit_status": null,
+      "resume": {
+        "events": 263,
+        "from_rv": 1000000031021,
+        "history_required": 260,
+        "outcome": "streamed"
+      },
+      "sigterm_exit_status": 0,
+      "standalone_crash_recovery": false,
+      "wal_lock_free": true,
+      "watch_events": 3,
+      "watch_from_rv": 1000000032237
+    }
+  },
+  "schema": "rustkube.io/crash-powerloss-report/v1",
+  "server_argv_template": [
+    "/home/runner/work/_temp/rk/bin/rustkube",
+    "server",
+    "--single-node",
+    "--data-dir",
+    "<data-dir>",
+    "--bind-addr",
+    "127.0.0.1:0",
+    "--wal-fdatasync",
+    "--fake-runtime",
+    "--no-proxy",
+    "--no-metrics",
+    "--no-coredns"
+  ],
+  "server_identity": {
+    "compiler": "rustc",
+    "gitCommit": "rustkube",
+    "gitVersion": "v1.37.4",
+    "platform": "linux/amd64"
+  },
+  "started_unix": 1797965826,
+  "status": "prep-pass",
+  "work_dir_fstype": "ext4"
+}

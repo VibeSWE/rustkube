@@ -1,0 +1,1318 @@
+{
+  "api": {
+    "failed": 0,
+    "failures": [],
+    "max_gap_s": 25.499,
+    "ok": 2326,
+    "retries": 26
+  },
+  "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+  "budget_s": 5.0,
+  "checks": {},
+  "failover": {
+    "max": 3.528,
+    "n": 20,
+    "p50": 2.425,
+    "p99": 3.528
+  },
+  "gate": "three-node-ha",
+  "mode": "leader-kills",
+  "ok": true,
+  "rounds": [
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 5400,
+            "event": "leader_changed",
+            "idle_ms": 2600,
+            "new_term": 2,
+            "node_id": 2,
+            "old_term": 1,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2600,
+            "new_term": 2,
+            "node_id": 2,
+            "old_term": 2,
+            "reason": "discovered_leader"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 5400,
+            "event": "pre_vote_started",
+            "idle_ms": 2600,
+            "new_term": 1,
+            "node_id": 3,
+            "old_term": 1,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2600,
+            "new_term": 2,
+            "node_id": 3,
+            "old_term": 1,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2600,
+            "new_term": 2,
+            "node_id": 3,
+            "old_term": 2,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 2.598,
+      "killed": 1,
+      "new_leader": 3,
+      "new_term": 2,
+      "old_term": 1,
+      "rejoin_ready_s": 0.202,
+      "round": 1
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 3800,
+            "event": "leader_changed",
+            "idle_ms": 2100,
+            "new_term": 3,
+            "node_id": 1,
+            "old_term": 2,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2100,
+            "new_term": 3,
+            "node_id": 1,
+            "old_term": 3,
+            "reason": "discovered_leader"
+          }
+        ],
+        "2": [
+          {
+            "elapsed_ms": 4200,
+            "event": "pre_vote_started",
+            "idle_ms": 2200,
+            "new_term": 2,
+            "node_id": 2,
+            "old_term": 2,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2200,
+            "new_term": 3,
+            "node_id": 2,
+            "old_term": 2,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2200,
+            "new_term": 3,
+            "node_id": 2,
+            "old_term": 3,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 2.137,
+      "killed": 3,
+      "new_leader": 2,
+      "new_term": 3,
+      "old_term": 2,
+      "rejoin_ready_s": 0.202,
+      "round": 2
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4700,
+            "event": "leader_changed",
+            "idle_ms": 2500,
+            "new_term": 4,
+            "node_id": 1,
+            "old_term": 3,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2500,
+            "new_term": 4,
+            "node_id": 1,
+            "old_term": 4,
+            "reason": "discovered_leader"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 4300,
+            "event": "pre_vote_started",
+            "idle_ms": 2500,
+            "new_term": 3,
+            "node_id": 3,
+            "old_term": 3,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2500,
+            "new_term": 4,
+            "node_id": 3,
+            "old_term": 3,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2500,
+            "new_term": 4,
+            "node_id": 3,
+            "old_term": 4,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 2.425,
+      "killed": 2,
+      "new_leader": 3,
+      "new_term": 4,
+      "old_term": 3,
+      "rejoin_ready_s": 0.202,
+      "round": 3
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4400,
+            "event": "pre_vote_started",
+            "idle_ms": 2200,
+            "new_term": 4,
+            "node_id": 1,
+            "old_term": 4,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2200,
+            "new_term": 5,
+            "node_id": 1,
+            "old_term": 4,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2200,
+            "new_term": 5,
+            "node_id": 1,
+            "old_term": 5,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "2": [
+          {
+            "elapsed_ms": 4000,
+            "event": "leader_changed",
+            "idle_ms": 2200,
+            "new_term": 5,
+            "node_id": 2,
+            "old_term": 4,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2200,
+            "new_term": 5,
+            "node_id": 2,
+            "old_term": 5,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.222,
+      "killed": 3,
+      "new_leader": 1,
+      "new_term": 5,
+      "old_term": 4,
+      "rejoin_ready_s": 0.202,
+      "round": 4
+    },
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 4800,
+            "event": "leader_changed",
+            "idle_ms": 2700,
+            "new_term": 6,
+            "node_id": 2,
+            "old_term": 5,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2700,
+            "new_term": 6,
+            "node_id": 2,
+            "old_term": 6,
+            "reason": "discovered_leader"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 4400,
+            "event": "pre_vote_started",
+            "idle_ms": 2700,
+            "new_term": 5,
+            "node_id": 3,
+            "old_term": 5,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2700,
+            "new_term": 6,
+            "node_id": 3,
+            "old_term": 5,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2700,
+            "new_term": 6,
+            "node_id": 3,
+            "old_term": 6,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 2.708,
+      "killed": 1,
+      "new_leader": 3,
+      "new_term": 6,
+      "old_term": 5,
+      "rejoin_ready_s": 0.202,
+      "round": 5
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4100,
+            "event": "leader_changed",
+            "idle_ms": 2400,
+            "new_term": 7,
+            "node_id": 1,
+            "old_term": 6,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2400,
+            "new_term": 7,
+            "node_id": 1,
+            "old_term": 7,
+            "reason": "discovered_leader"
+          }
+        ],
+        "2": [
+          {
+            "elapsed_ms": 4500,
+            "event": "pre_vote_started",
+            "idle_ms": 2400,
+            "new_term": 6,
+            "node_id": 2,
+            "old_term": 6,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2400,
+            "new_term": 7,
+            "node_id": 2,
+            "old_term": 6,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2400,
+            "new_term": 7,
+            "node_id": 2,
+            "old_term": 7,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 2.417,
+      "killed": 3,
+      "new_leader": 2,
+      "new_term": 7,
+      "old_term": 6,
+      "rejoin_ready_s": 0.202,
+      "round": 6
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "event": "wal_slow_persist",
+            "fsync_ms": 276,
+            "hard_state": "false",
+            "node_id": 1
+          },
+          {
+            "elapsed_ms": 4200,
+            "event": "pre_vote_started",
+            "idle_ms": 2200,
+            "new_term": 7,
+            "node_id": 1,
+            "old_term": 7,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2200,
+            "new_term": 8,
+            "node_id": 1,
+            "old_term": 7,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 200,
+            "event": "leader_elected",
+            "idle_ms": 2400,
+            "new_term": 8,
+            "node_id": 1,
+            "old_term": 8,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "event": "wal_slow_persist",
+            "fsync_ms": 277,
+            "hard_state": "false",
+            "node_id": 3
+          },
+          {
+            "elapsed_ms": 3600,
+            "event": "pre_vote_started",
+            "idle_ms": 2000,
+            "new_term": 7,
+            "node_id": 3,
+            "old_term": 7,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 300,
+            "event": "leader_changed",
+            "idle_ms": 2300,
+            "new_term": 8,
+            "node_id": 3,
+            "old_term": 7,
+            "reason": "higher_term_vote",
+            "votes": "1/2"
+          },
+          {
+            "elapsed_ms": 200,
+            "event": "leader_changed",
+            "idle_ms": 2500,
+            "new_term": 8,
+            "node_id": 3,
+            "old_term": 8,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.298,
+      "killed": 2,
+      "new_leader": 1,
+      "new_term": 8,
+      "old_term": 7,
+      "rejoin_ready_s": 1.304,
+      "round": 7
+    },
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 4500,
+            "event": "leader_changed",
+            "idle_ms": 2800,
+            "new_term": 9,
+            "node_id": 2,
+            "old_term": 8,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2800,
+            "new_term": 9,
+            "node_id": 2,
+            "old_term": 9,
+            "reason": "discovered_leader"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 6000,
+            "event": "pre_vote_started",
+            "idle_ms": 2800,
+            "new_term": 8,
+            "node_id": 3,
+            "old_term": 8,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2800,
+            "new_term": 9,
+            "node_id": 3,
+            "old_term": 8,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2800,
+            "new_term": 9,
+            "node_id": 3,
+            "old_term": 9,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 2.761,
+      "killed": 1,
+      "new_leader": 3,
+      "new_term": 9,
+      "old_term": 8,
+      "rejoin_ready_s": 0.402,
+      "round": 8
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4600,
+            "event": "pre_vote_started",
+            "idle_ms": 2800,
+            "new_term": 9,
+            "node_id": 1,
+            "old_term": 9,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2800,
+            "new_term": 10,
+            "node_id": 1,
+            "old_term": 9,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2800,
+            "new_term": 10,
+            "node_id": 1,
+            "old_term": 10,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "2": [
+          {
+            "elapsed_ms": 5000,
+            "event": "leader_changed",
+            "idle_ms": 2700,
+            "new_term": 10,
+            "node_id": 2,
+            "old_term": 9,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2700,
+            "new_term": 10,
+            "node_id": 2,
+            "old_term": 10,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.734,
+      "killed": 3,
+      "new_leader": 1,
+      "new_term": 10,
+      "old_term": 9,
+      "rejoin_ready_s": 0.202,
+      "round": 9
+    },
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 4800,
+            "event": "pre_vote_started",
+            "idle_ms": 2700,
+            "new_term": 10,
+            "node_id": 2,
+            "old_term": 10,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2700,
+            "new_term": 11,
+            "node_id": 2,
+            "old_term": 10,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2700,
+            "new_term": 11,
+            "node_id": 2,
+            "old_term": 11,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 4400,
+            "event": "leader_changed",
+            "idle_ms": 2700,
+            "new_term": 11,
+            "node_id": 3,
+            "old_term": 10,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2700,
+            "new_term": 11,
+            "node_id": 3,
+            "old_term": 11,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.676,
+      "killed": 1,
+      "new_leader": 2,
+      "new_term": 11,
+      "old_term": 10,
+      "rejoin_ready_s": 0.202,
+      "round": 10
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4100,
+            "event": "pre_vote_started",
+            "idle_ms": 2300,
+            "new_term": 11,
+            "node_id": 1,
+            "old_term": 11,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2300,
+            "new_term": 12,
+            "node_id": 1,
+            "old_term": 11,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2300,
+            "new_term": 12,
+            "node_id": 1,
+            "old_term": 12,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 4400,
+            "event": "leader_changed",
+            "idle_ms": 2200,
+            "new_term": 12,
+            "node_id": 3,
+            "old_term": 11,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2200,
+            "new_term": 12,
+            "node_id": 3,
+            "old_term": 12,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.242,
+      "killed": 2,
+      "new_leader": 1,
+      "new_term": 12,
+      "old_term": 11,
+      "rejoin_ready_s": 0.202,
+      "round": 11
+    },
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 5200,
+            "event": "leader_changed",
+            "idle_ms": 3500,
+            "new_term": 13,
+            "node_id": 2,
+            "old_term": 12,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 3500,
+            "new_term": 13,
+            "node_id": 2,
+            "old_term": 13,
+            "reason": "discovered_leader"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 5600,
+            "event": "pre_vote_started",
+            "idle_ms": 3600,
+            "new_term": 12,
+            "node_id": 3,
+            "old_term": 12,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 3600,
+            "new_term": 13,
+            "node_id": 3,
+            "old_term": 12,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 3600,
+            "new_term": 13,
+            "node_id": 3,
+            "old_term": 13,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 3.528,
+      "killed": 1,
+      "new_leader": 3,
+      "new_term": 13,
+      "old_term": 12,
+      "rejoin_ready_s": 0.202,
+      "round": 12
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4900,
+            "event": "leader_changed",
+            "idle_ms": 3200,
+            "new_term": 14,
+            "node_id": 1,
+            "old_term": 13,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 3200,
+            "new_term": 14,
+            "node_id": 1,
+            "old_term": 14,
+            "reason": "discovered_leader"
+          }
+        ],
+        "2": [
+          {
+            "elapsed_ms": 5300,
+            "event": "pre_vote_started",
+            "idle_ms": 3200,
+            "new_term": 13,
+            "node_id": 2,
+            "old_term": 13,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 3200,
+            "new_term": 14,
+            "node_id": 2,
+            "old_term": 13,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 3200,
+            "new_term": 14,
+            "node_id": 2,
+            "old_term": 14,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 3.111,
+      "killed": 3,
+      "new_leader": 2,
+      "new_term": 14,
+      "old_term": 13,
+      "rejoin_ready_s": 0.402,
+      "round": 13
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4500,
+            "event": "pre_vote_started",
+            "idle_ms": 2200,
+            "new_term": 14,
+            "node_id": 1,
+            "old_term": 14,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2200,
+            "new_term": 15,
+            "node_id": 1,
+            "old_term": 14,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2200,
+            "new_term": 15,
+            "node_id": 1,
+            "old_term": 15,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 3900,
+            "event": "leader_changed",
+            "idle_ms": 2200,
+            "new_term": 15,
+            "node_id": 3,
+            "old_term": 14,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2200,
+            "new_term": 15,
+            "node_id": 3,
+            "old_term": 15,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.169,
+      "killed": 2,
+      "new_leader": 1,
+      "new_term": 15,
+      "old_term": 14,
+      "rejoin_ready_s": 0.202,
+      "round": 14
+    },
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 5200,
+            "event": "pre_vote_started",
+            "idle_ms": 3500,
+            "new_term": 15,
+            "node_id": 2,
+            "old_term": 15,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 3500,
+            "new_term": 16,
+            "node_id": 2,
+            "old_term": 15,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 3500,
+            "new_term": 16,
+            "node_id": 2,
+            "old_term": 16,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 5600,
+            "event": "pre_vote_started",
+            "idle_ms": 3500,
+            "new_term": 15,
+            "node_id": 3,
+            "old_term": 15,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 3500,
+            "new_term": 16,
+            "node_id": 3,
+            "old_term": 15,
+            "reason": "higher_term_rpc",
+            "votes": "1/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 3500,
+            "new_term": 16,
+            "node_id": 3,
+            "old_term": 16,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 3.469,
+      "killed": 1,
+      "new_leader": 2,
+      "new_term": 16,
+      "old_term": 15,
+      "rejoin_ready_s": 0.202,
+      "round": 15
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4900,
+            "event": "pre_vote_started",
+            "idle_ms": 3000,
+            "new_term": 16,
+            "node_id": 1,
+            "old_term": 16,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 3000,
+            "new_term": 17,
+            "node_id": 1,
+            "old_term": 16,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 3000,
+            "new_term": 17,
+            "node_id": 1,
+            "old_term": 17,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 5200,
+            "event": "leader_changed",
+            "idle_ms": 3000,
+            "new_term": 17,
+            "node_id": 3,
+            "old_term": 16,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 3000,
+            "new_term": 17,
+            "node_id": 3,
+            "old_term": 17,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.976,
+      "killed": 2,
+      "new_leader": 1,
+      "new_term": 17,
+      "old_term": 16,
+      "rejoin_ready_s": 0.202,
+      "round": 16
+    },
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 3900,
+            "event": "leader_changed",
+            "idle_ms": 2000,
+            "new_term": 18,
+            "node_id": 2,
+            "old_term": 17,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2000,
+            "new_term": 18,
+            "node_id": 2,
+            "old_term": 18,
+            "reason": "discovered_leader"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 4300,
+            "event": "pre_vote_started",
+            "idle_ms": 2100,
+            "new_term": 17,
+            "node_id": 3,
+            "old_term": 17,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2100,
+            "new_term": 18,
+            "node_id": 3,
+            "old_term": 17,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2100,
+            "new_term": 18,
+            "node_id": 3,
+            "old_term": 18,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ]
+      },
+      "failover_s": 2.052,
+      "killed": 1,
+      "new_leader": 3,
+      "new_term": 18,
+      "old_term": 17,
+      "rejoin_ready_s": 0.202,
+      "round": 17
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 4200,
+            "event": "pre_vote_started",
+            "idle_ms": 2400,
+            "new_term": 18,
+            "node_id": 1,
+            "old_term": 18,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2400,
+            "new_term": 19,
+            "node_id": 1,
+            "old_term": 18,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2400,
+            "new_term": 19,
+            "node_id": 1,
+            "old_term": 19,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "2": [
+          {
+            "elapsed_ms": 4600,
+            "event": "leader_changed",
+            "idle_ms": 2400,
+            "new_term": 19,
+            "node_id": 2,
+            "old_term": 18,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2400,
+            "new_term": 19,
+            "node_id": 2,
+            "old_term": 19,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.315,
+      "killed": 3,
+      "new_leader": 1,
+      "new_term": 19,
+      "old_term": 18,
+      "rejoin_ready_s": 0.202,
+      "round": 18
+    },
+    {
+      "events": {
+        "2": [
+          {
+            "elapsed_ms": 5000,
+            "event": "pre_vote_started",
+            "idle_ms": 3000,
+            "new_term": 19,
+            "node_id": 2,
+            "old_term": 19,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 3000,
+            "new_term": 20,
+            "node_id": 2,
+            "old_term": 19,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 3000,
+            "new_term": 20,
+            "node_id": 2,
+            "old_term": 20,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 4600,
+            "event": "leader_changed",
+            "idle_ms": 2900,
+            "new_term": 20,
+            "node_id": 3,
+            "old_term": 19,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2900,
+            "new_term": 20,
+            "node_id": 3,
+            "old_term": 20,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.91,
+      "killed": 1,
+      "new_leader": 2,
+      "new_term": 20,
+      "old_term": 19,
+      "rejoin_ready_s": 0.202,
+      "round": 19
+    },
+    {
+      "events": {
+        "1": [
+          {
+            "elapsed_ms": 3900,
+            "event": "pre_vote_started",
+            "idle_ms": 2300,
+            "new_term": 20,
+            "node_id": 1,
+            "old_term": 20,
+            "reason": "election_timeout"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "election_started",
+            "idle_ms": 2300,
+            "new_term": 21,
+            "node_id": 1,
+            "old_term": 20,
+            "reason": "pre_vote_won",
+            "votes": "2/2"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_elected",
+            "idle_ms": 2300,
+            "new_term": 21,
+            "node_id": 1,
+            "old_term": 21,
+            "reason": "quorum_won",
+            "votes": "2/2"
+          }
+        ],
+        "3": [
+          {
+            "elapsed_ms": 4300,
+            "event": "leader_changed",
+            "idle_ms": 2300,
+            "new_term": 21,
+            "node_id": 3,
+            "old_term": 20,
+            "reason": "higher_term_vote"
+          },
+          {
+            "elapsed_ms": 0,
+            "event": "leader_changed",
+            "idle_ms": 2300,
+            "new_term": 21,
+            "node_id": 3,
+            "old_term": 21,
+            "reason": "discovered_leader"
+          }
+        ]
+      },
+      "failover_s": 2.19,
+      "killed": 2,
+      "new_leader": 1,
+      "new_term": 21,
+      "old_term": 20,
+      "rejoin_ready_s": 0.202,
+      "round": 20
+    }
+  ],
+  "shutdown": {
+    "1": {
+      "already_exited": false,
+      "exit_code": 0,
+      "reap_timed_out": false,
+      "sigkill_escalation": false,
+      "sigterm_timed_out": false
+    },
+    "2": {
+      "already_exited": false,
+      "exit_code": 0,
+      "reap_timed_out": false,
+      "sigkill_escalation": false,
+      "sigterm_timed_out": false
+    },
+    "3": {
+      "already_exited": false,
+      "exit_code": 0,
+      "reap_timed_out": false,
+      "sigkill_escalation": false,
+      "sigterm_timed_out": false
+    }
+  }
+}

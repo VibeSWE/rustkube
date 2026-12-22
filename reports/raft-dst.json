@@ -1,0 +1,16 @@
+{
+ "schema": 1,
+ "passed": true,
+ "base_seed": "0xbe842adb600000",
+ "wall_seconds": 1200,
+ "seeds": 51303,
+ "simulated_seconds": 307818,
+ "acknowledged_ops": 81855029,
+ "unknown_outcome_ops": 8144456,
+ "committed_entries": 39554108,
+ "elections": 2775277,
+ "restarts": 718275,
+ "faults": {"partitions": 126967, "broken_links": 447324, "bridge_restarts": 116510, "crashes": 293646, "cluster_power_losses": 61548, "fsync_stalls": 256127, "leader_transfers": 133205, "membership_changes": 396353, "snapshot_store_faults": 339518, "replicas_stopped_by_faults": 8489},
+ "controls": [{"planted": "LyingDisk", "seeds_until_caught": 1, "reported_as": "t=871 leader 1 believes replica 3 matches 52, its log ends at 51:"}, {"planted": "DoubleVote", "seeds_until_caught": 4, "reported_as": "split brain: replicas 3 and 5 both lead term 22"}, {"planted": "StaleLogVote", "seeds_until_caught": 1, "reported_as": "leader completeness: replica 3 leads term 6 without committed entry 28 (term 1)"}, {"planted": "UnfencedLease", "seeds_until_caught": 18, "reported_as": "conflict of Update { key: b\"/k/3\", expect: 1000000000090, val: b\"v539\" } at 1000000000088 outside [1000000000092, 1000000000092]"}],
+ "failures": []
+}

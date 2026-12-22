@@ -1,0 +1,182 @@
+{
+ "schema": 1,
+ "suites": {
+  "crash-powerloss": {
+   "title": "Crash durability, weekly",
+   "passed": true,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "30 SIGKILLs, 26 of them with writes in flight",
+    "23,379 acknowledged writes, 0 lost"
+   ],
+   "limits": [
+    "short run: the 1000-crash target needs a manual dispatch",
+    "simulated pods: container re-adoption and network clean-up are not covered here"
+   ],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  },
+  "raft-crash-rig": {
+   "title": "Kill at every durable syscall, power loss at every flush",
+   "passed": true,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "4 of 4 crash tests passed on ext4, xfs (Linux 7.0.0-1024-azure)"
+   ],
+   "limits": [],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  },
+  "etcd-robustness": {
+   "title": "etcd robustness suite, three voters",
+   "passed": false,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "99 of 100 seeded cluster runs passed etcd's linearizability, watch and serializable checks",
+    "100 faults injected (BlackholePeerNetwork, BlackholeUntilSnapshot, DelayPeerNetwork, DropPeerNetwork, Kill, NetworkPartitionLeader, SlowDiskFsync)",
+    "164,397 key-value operations, 1,690,022 watch events"
+   ],
+   "limits": [],
+   "history": [
+    {
+     "passed": false,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  },
+  "raft-dst": {
+   "title": "Deterministic simulation of Raft",
+   "passed": true,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "51,303 fresh seeds, 307,818 simulated seconds, 0 failed",
+    "81,855,029 acknowledged operations, 2,775,277 elections, 2,179,687 faults",
+    "planted bugs caught: 4 (LyingDisk, DoubleVote, StaleLogVote, UnfencedLease)"
+   ],
+   "limits": [],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  },
+  "linearizability": {
+   "title": "API linearizability and watch order",
+   "passed": true,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "10 of 10 rounds passed (30 histories: JSON, protobuf, mixed)",
+    "12,060 operations and 10,992 watch events checked"
+   ],
+   "limits": [
+    "single server: the multi-voter histories are etcd-robustness and raft-dst"
+   ],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  },
+  "ha-chaos": {
+   "title": "Three-voter chaos",
+   "passed": true,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "faults: leader-kill, process-stall, leader-stall, disk-stall, partition, lease-fencing",
+    "17,039 acknowledged writes, 0 lost",
+    "terms with two leaders: 0"
+   ],
+   "limits": [],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  },
+  "three-node-ha": {
+   "title": "Three-voter upgrade and failover",
+   "passed": true,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "leader killed: new leader after 2.59 s",
+    "434 acknowledged writes, identical on all voters: True",
+    "rolling restart and kill: 782 API calls succeeded, 0 failed, 1 needed a retry"
+   ],
+   "limits": [],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  },
+  "leader-kills": {
+   "title": "20 leader kills",
+   "passed": true,
+   "date": "2026-12-22T19:17:32Z",
+   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "profile": "gate",
+   "facts": [
+    "20 leader kills: failover p50 2.425 s, slowest 3.528 s (budget 5.0 s)",
+    "2,326 API calls succeeded, 0 failed, 26 needed a retry"
+   ],
+   "limits": [],
+   "history": [
+    {
+     "passed": true,
+     "date": "2026-12-22T19:17:32Z",
+     "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214"
+    }
+   ]
+  }
+ },
+ "updated": "2026-12-22T19:17:32Z"
+}

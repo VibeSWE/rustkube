@@ -1,0 +1,171 @@
+{
+  "agent_shutdown": {
+    "already_exited": false,
+    "exit_code": 0,
+    "reap_timed_out": false,
+    "sigkill_escalation": false,
+    "sigterm_timed_out": false
+  },
+  "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+  "checks": {
+    "acked_writes": 434,
+    "agent_joined_via": {
+      "follower": true,
+      "voter": 2
+    },
+    "ambiguous_writes": 0,
+    "baseline": {
+      "failed": 0,
+      "failures": [],
+      "max_gap_s": 0.119,
+      "ok": 136
+    },
+    "discovery_and_agent_on_all_voters": true,
+    "initial_leader": 1,
+    "integrity": {
+      "identical_on_all_voters": true,
+      "objects_per_voter": 434
+    },
+    "lease_holders": {
+      "kube-controller-manager": "node-3-cp-3",
+      "kube-scheduler": "node-3-cp-3"
+    },
+    "raft_samples": 812,
+    "rolling": {
+      "api": {
+        "failed": 0,
+        "failures": [],
+        "max_gap_s": 0.136,
+        "ok": 304
+      },
+      "kubectl": {
+        "failed": 0,
+        "failures": [],
+        "max_gap_s": 0.451,
+        "ok": 36
+      },
+      "voters": [
+        {
+          "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+          "binary_before": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+          "exit_code": 0,
+          "ready_s": 0.203,
+          "rejoined": {
+            "applied": 372,
+            "commit": 372,
+            "role": "follower",
+            "term": 1
+          },
+          "stop_s": 0.032,
+          "voter": 2,
+          "was_leader": false
+        },
+        {
+          "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+          "binary_before": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+          "exit_code": 0,
+          "ready_s": 0.204,
+          "rejoined": {
+            "applied": 437,
+            "commit": 437,
+            "role": "follower",
+            "term": 1
+          },
+          "stop_s": 0.032,
+          "voter": 3,
+          "was_leader": false
+        },
+        {
+          "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+          "binary_before": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+          "exit_code": 0,
+          "handoff": {
+            "graceful_transfer_expected": true,
+            "graceful_transfer_logged": true,
+            "new_leader": 2,
+            "seconds": 0.034,
+            "term": 2
+          },
+          "ready_s": 0.203,
+          "rejoined": {
+            "applied": 511,
+            "commit": 511,
+            "role": "follower",
+            "term": 2
+          },
+          "stop_s": 0.248,
+          "voter": 1,
+          "was_leader": true
+        }
+      ]
+    },
+    "sigkill": {
+      "api": {
+        "failed": 0,
+        "failures": [],
+        "max_gap_s": 2.621,
+        "ok": 256
+      },
+      "failover_s": 2.59,
+      "killed": 2,
+      "kubectl": {
+        "failed": 0,
+        "failures": [],
+        "max_gap_s": 3.436,
+        "ok": 26
+      },
+      "new_leader": 3,
+      "rejoin_ready_s": 0.204,
+      "term": 3
+    },
+    "totals": {
+      "api": {
+        "failed": 0,
+        "failures": [],
+        "max_gap_s": 281.974,
+        "ok": 782,
+        "retries": 1
+      },
+      "kubectl": {
+        "failed": 1,
+        "failures": [
+          {
+            "detail": "probe-kubectl-00043: ",
+            "kind": "kubectl-read",
+            "t": 300.63
+          }
+        ],
+        "max_gap_s": 282.232,
+        "ok": 85,
+        "retries": 1
+      }
+    }
+  },
+  "gate": "three-node-ha",
+  "kubectl": "/home/runner/.cache/rustkube/kubectl-skew-harness/kubectl/v1.37.3/kubectl",
+  "ok": true,
+  "shutdown": {
+    "1": {
+      "already_exited": false,
+      "exit_code": 0,
+      "reap_timed_out": false,
+      "sigkill_escalation": false,
+      "sigterm_timed_out": false
+    },
+    "2": {
+      "already_exited": false,
+      "exit_code": 0,
+      "reap_timed_out": false,
+      "sigkill_escalation": false,
+      "sigterm_timed_out": false
+    },
+    "3": {
+      "already_exited": false,
+      "exit_code": 0,
+      "reap_timed_out": false,
+      "sigkill_escalation": false,
+      "sigterm_timed_out": false
+    }
+  },
+  "upgrade_binary": null
+}

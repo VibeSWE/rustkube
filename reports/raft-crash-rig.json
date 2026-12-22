@@ -1,0 +1,35 @@
+{
+ "schema": 1,
+ "passed": true,
+ "kernel": "7.0.0-1024-azure",
+ "results": [
+  {
+   "fs": "ext4",
+   "test": "kill9",
+   "seconds": "237",
+   "verdict": "PASS",
+   "detail": "crash rig kill9: done: Checks { kills: 88, verified: 155, wal_truncated: 72, wal_fail_closed: 12, x1: 29, marks_deleted: 45, slot_flips: 92, both_slots: 46, version_refused: 92 }"
+  },
+  {
+   "fs": "ext4",
+   "test": "power",
+   "seconds": "6",
+   "verdict": "PASS",
+   "detail": "crash rig power loss (ext4): 387 log entries, 77 flush/FUA points, 76 torn variants (0 refused by the filesystem), 7 events"
+  },
+  {
+   "fs": "xfs",
+   "test": "kill9",
+   "seconds": "242",
+   "verdict": "PASS",
+   "detail": "crash rig kill9: done: Checks { kills: 92, verified: 160, wal_truncated: 77, wal_fail_closed: 19, x1: 22, marks_deleted: 51, slot_flips: 104, both_slots: 52, version_refused: 104 }"
+  },
+  {
+   "fs": "xfs",
+   "test": "power",
+   "seconds": "6",
+   "verdict": "PASS",
+   "detail": "crash rig power loss (xfs): 285 log entries, 72 flush/FUA points, 70 torn variants (0 refused by the filesystem), 8 events"
+  }
+ ]
+}

@@ -1,0 +1,1645 @@
+{
+  "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
+  "binary_sha256": "884f0863c534f9d212814013297e4635b13d8a7dcbc1ad0ca559e192774d9467",
+  "boot_seconds": 2.659,
+  "counts_for_gate": true,
+  "duration_seconds": 71.156,
+  "exit_code": 0,
+  "exit_criteria": {
+    "any_single_node_kill_no_lost_acked_write": true,
+    "disk_stall_2s_p95_le_250ms": true,
+    "no_dual_leader_for_scheduler_controllers": true
+  },
+  "findings": [],
+  "gate": "test-ha-chaos",
+  "gate_exclusions": [],
+  "global_verified": true,
+  "initial_leader": 1,
+  "lease_fencing": {
+    "clock": "single-process CLOCK_MONOTONIC",
+    "fenced_writes": [
+      {
+        "identity": "kube-scheduler-a",
+        "if_mod_rev": 0,
+        "kind": "holder",
+        "lease": "kube-scheduler",
+        "phase": "holder-stall/kube-scheduler",
+        "revision": 1000000017066,
+        "status": 200,
+        "token": 1000000017064
+      },
+      {
+        "identity": "kube-scheduler-a",
+        "if_mod_rev": 1000000017066,
+        "kind": "stale",
+        "lease": "kube-scheduler",
+        "lease_mod_rev_at_delivery": 1000000017075,
+        "mod_rev_after": 1000000017066,
+        "object_mod_rev_at_delivery": 1000000017066,
+        "phase": "holder-stall/kube-scheduler",
+        "status": 409,
+        "token": 1000000017064
+      },
+      {
+        "identity": "kube-scheduler-b",
+        "if_mod_rev": 1000000017066,
+        "kind": "holder",
+        "lease": "kube-scheduler",
+        "phase": "holder-stall/kube-scheduler",
+        "revision": 1000000017077,
+        "status": 200,
+        "token": 1000000017075
+      },
+      {
+        "identity": "kube-controller-manager-b",
+        "if_mod_rev": 0,
+        "kind": "holder",
+        "lease": "kube-controller-manager",
+        "phase": "holder-stall/kube-controller-manager",
+        "revision": 1000000017082,
+        "status": 200,
+        "token": 1000000017080
+      },
+      {
+        "identity": "kube-controller-manager-b",
+        "if_mod_rev": 1000000017082,
+        "kind": "stale",
+        "lease": "kube-controller-manager",
+        "lease_mod_rev_at_delivery": 1000000017091,
+        "mod_rev_after": 1000000017082,
+        "object_mod_rev_at_delivery": 1000000017082,
+        "phase": "holder-stall/kube-controller-manager",
+        "status": 409,
+        "token": 1000000017080
+      },
+      {
+        "identity": "kube-controller-manager-a",
+        "if_mod_rev": 1000000017082,
+        "kind": "holder",
+        "lease": "kube-controller-manager",
+        "phase": "holder-stall/kube-controller-manager",
+        "revision": 1000000017092,
+        "status": 200,
+        "token": 1000000017091
+      },
+      {
+        "identity": "kube-controller-manager-a",
+        "if_mod_rev": 1000000017092,
+        "kind": "holder",
+        "lease": "kube-controller-manager",
+        "phase": "holder-partition",
+        "revision": 1000000017095,
+        "status": 200,
+        "token": 1000000017094
+      },
+      {
+        "identity": "kube-controller-manager-a",
+        "if_mod_rev": 1000000017095,
+        "kind": "stale",
+        "lease": "kube-controller-manager",
+        "lease_mod_rev_at_delivery": 1000000017105,
+        "mod_rev_after": 1000000017095,
+        "object_mod_rev_at_delivery": 1000000017095,
+        "phase": "holder-partition",
+        "status": 409,
+        "token": 1000000017094
+      },
+      {
+        "identity": "kube-controller-manager-b",
+        "if_mod_rev": 1000000017095,
+        "kind": "holder",
+        "lease": "kube-controller-manager",
+        "phase": "holder-partition",
+        "revision": 1000000017106,
+        "status": 200,
+        "token": 1000000017105
+      }
+    ],
+    "lease_duration_seconds": 4.0,
+    "leases": {
+      "kube-controller-manager": {
+        "conflicts_409": 1,
+        "holders": [
+          "kube-controller-manager-a",
+          "kube-controller-manager-b"
+        ],
+        "intervals": [
+          [
+            "kube-controller-manager-b",
+            0.004,
+            6.523
+          ],
+          [
+            "kube-controller-manager-b",
+            7.684,
+            21.739
+          ],
+          [
+            "kube-controller-manager-a",
+            23.214,
+            26.715
+          ],
+          [
+            "kube-controller-manager-b",
+            30.257,
+            30.533
+          ]
+        ],
+        "min_takeover_gap_seconds": 4.473,
+        "overlaps": 0,
+        "stepdowns": [
+          {
+            "at": 26.715,
+            "identity": "kube-controller-manager-a",
+            "why": "renew deadline passed"
+          },
+          {
+            "at": 6.523,
+            "identity": "kube-controller-manager-b",
+            "why": "renew deadline passed"
+          },
+          {
+            "at": 21.739,
+            "identity": "kube-controller-manager-b",
+            "why": "renew deadline passed"
+          },
+          {
+            "at": 30.533,
+            "identity": "kube-controller-manager-b",
+            "why": "stopped"
+          }
+        ],
+        "takeovers": [
+          {
+            "at": 23.212,
+            "by": "kube-controller-manager-a",
+            "from": "kube-controller-manager-b",
+            "gap_since_observed_seconds": 4.007,
+            "gap_since_prev_renew_seconds": 4.473,
+            "prev_rev": 1000000017080,
+            "rev": 1000000017091
+          },
+          {
+            "at": 30.255,
+            "by": "kube-controller-manager-b",
+            "from": "kube-controller-manager-a",
+            "gap_since_observed_seconds": 4.009,
+            "gap_since_prev_renew_seconds": 6.54,
+            "prev_rev": 1000000017094,
+            "rev": 1000000017105
+          }
+        ],
+        "unacked_writes": 10
+      },
+      "kube-scheduler": {
+        "conflicts_409": 2,
+        "holders": [
+          "kube-scheduler-a",
+          "kube-scheduler-b"
+        ],
+        "intervals": [
+          [
+            "kube-scheduler-a",
+            0.004,
+            6.522
+          ],
+          [
+            "kube-scheduler-a",
+            7.683,
+            9.944
+          ],
+          [
+            "kube-scheduler-a",
+            12.69,
+            16.19
+          ],
+          [
+            "kube-scheduler-b",
+            17.704,
+            30.533
+          ]
+        ],
+        "min_takeover_gap_seconds": 4.512,
+        "overlaps": 0,
+        "stepdowns": [
+          {
+            "at": 6.522,
+            "identity": "kube-scheduler-a",
+            "why": "renew deadline passed"
+          },
+          {
+            "at": 9.944,
+            "identity": "kube-scheduler-a",
+            "why": "renew fenced with 409"
+          },
+          {
+            "at": 16.19,
+            "identity": "kube-scheduler-a",
+            "why": "renew deadline passed"
+          },
+          {
+            "at": 30.533,
+            "identity": "kube-scheduler-b",
+            "why": "stopped"
+          }
+        ],
+        "takeovers": [
+          {
+            "at": 17.702,
+            "by": "kube-scheduler-b",
+            "from": "kube-scheduler-a",
+            "gap_since_observed_seconds": 4.01,
+            "gap_since_prev_renew_seconds": 4.512,
+            "prev_rev": 1000000017064,
+            "rev": 1000000017075
+          }
+        ],
+        "unacked_writes": 7
+      }
+    },
+    "partitioned_holder_unacked_writes": 3,
+    "phases": [
+      {
+        "end": 4.021,
+        "holders": {
+          "kube-controller-manager": "kube-controller-manager-b",
+          "kube-scheduler": "kube-scheduler-a"
+        },
+        "phase": "steady",
+        "start": 0.001
+      },
+      {
+        "end": 7.94,
+        "holders": {
+          "kube-controller-manager": "kube-controller-manager-b",
+          "kube-scheduler": "kube-scheduler-a"
+        },
+        "phase": "raft-leader-kill",
+        "raft_leader": 3,
+        "start": 4.021
+      },
+      {
+        "end": 9.943,
+        "holders": {
+          "kube-controller-manager": "kube-controller-manager-b",
+          "kube-scheduler": "kube-scheduler-a"
+        },
+        "phase": "raft-leader-stall",
+        "raft_leader": 2,
+        "resume_lateness_seconds": 0.0,
+        "start": 7.94
+      },
+      {
+        "end": 12.709,
+        "holders": {
+          "kube-controller-manager": "kube-controller-manager-b",
+          "kube-scheduler": "kube-scheduler-a"
+        },
+        "phase": "raft-leader-partition",
+        "raft_leader": 2,
+        "start": 9.943
+      },
+      {
+        "deposed": "kube-scheduler-a",
+        "end": 18.236,
+        "holders": {
+          "kube-controller-manager": "kube-controller-manager-b",
+          "kube-scheduler": "kube-scheduler-b"
+        },
+        "new_holder": "kube-scheduler-b",
+        "phase": "holder-stall/kube-scheduler",
+        "start": 12.709
+      },
+      {
+        "deposed": "kube-controller-manager-b",
+        "end": 23.261,
+        "holders": {
+          "kube-controller-manager": "kube-controller-manager-a",
+          "kube-scheduler": "kube-scheduler-b"
+        },
+        "new_holder": "kube-controller-manager-a",
+        "phase": "holder-stall/kube-controller-manager",
+        "start": 18.236
+      },
+      {
+        "deposed": "kube-controller-manager-a",
+        "end": 30.532,
+        "holders": {
+          "kube-controller-manager": "kube-controller-manager-b",
+          "kube-scheduler": "kube-scheduler-b"
+        },
+        "new_holder": "kube-controller-manager-b",
+        "partitioned_holder_unacked_writes": 3,
+        "phase": "holder-partition",
+        "raft_leader": 1,
+        "start": 23.261
+      }
+    ],
+    "proved": true,
+    "renew_deadline_seconds": 3.0,
+    "retry_period_seconds": 0.5,
+    "stale_renews": [
+      {
+        "holder_after": "kube-scheduler-b",
+        "identity": "kube-scheduler-a",
+        "lease": "kube-scheduler",
+        "rev": 1000000017064,
+        "status": 409
+      },
+      {
+        "holder_after": "kube-controller-manager-a",
+        "identity": "kube-controller-manager-b",
+        "lease": "kube-controller-manager",
+        "rev": 1000000017080,
+        "status": 409
+      },
+      {
+        "holder_after": "kube-controller-manager-b",
+        "identity": "kube-controller-manager-a",
+        "lease": "kube-controller-manager",
+        "rev": 1000000017094,
+        "status": 409
+      }
+    ],
+    "violations": []
+  },
+  "passed": true,
+  "required_scenarios": [
+    "leader-kill",
+    "process-stall",
+    "disk-stall",
+    "partition",
+    "lease-fencing"
+  ],
+  "scenarios": [
+    {
+      "metrics": {
+        "acked_writes": 1679,
+        "election_seconds": 2.386,
+        "failed_attempts": 232,
+        "first_ack_after_kill_seconds": 2.382,
+        "killed_leader": 1,
+        "linearizable_probes": 186,
+        "new_leader": 3,
+        "rejoin_catchup_seconds": 0.212
+      },
+      "name": "leader-kill",
+      "passed": true,
+      "seconds": 5.658
+    },
+    {
+      "metrics": {
+        "acked_writes": 2945,
+        "baseline_p50_ms": 1.54,
+        "baseline_p95_ms": 1.85,
+        "baseline_writes": 894,
+        "catchup_seconds": 0.007,
+        "election_seconds": null,
+        "failed_attempts": 1,
+        "failed_attempts_near_window": [],
+        "failed_attempts_so_far": 1,
+        "first_majority_ack_seconds": null,
+        "leader_after": 3,
+        "leader_before": 3,
+        "leadership_moved": false,
+        "linearizable_probes": 257,
+        "max_ms": 59.22,
+        "p50_ms": 1.44,
+        "p95_budget_ms": 250.0,
+        "p95_ms": 1.84,
+        "p95_required_window_ms": 1.84,
+        "probe_writes_acked_during_stall": 0,
+        "required_window_seconds": 2.0,
+        "resume_lateness_seconds": 0.0,
+        "scheduled_stall_seconds": 2.0,
+        "stall_seconds": 2.0,
+        "stalled_role": "follower",
+        "stalled_voter": 1,
+        "timeline_near_window": [
+          [
+            -0.999,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.997,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.995,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.994,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.992,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.991,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.989,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.988,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.986,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.985,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.983,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.981,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.98,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.978,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.977,
+            1.3,
+            3,
+            1
+          ],
+          [
+            -0.976,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.974,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.973,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.971,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.969,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.968,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.966,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.964,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.963,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.961,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.959,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.958,
+            1.8,
+            3,
+            1
+          ],
+          [
+            -0.956,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.954,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.953,
+            1.9,
+            3,
+            1
+          ],
+          [
+            -0.951,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.949,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.948,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.946,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.945,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.943,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.942,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.94,
+            1.8,
+            3,
+            1
+          ],
+          [
+            -0.938,
+            1.8,
+            3,
+            1
+          ],
+          [
+            -0.936,
+            1.9,
+            3,
+            1
+          ]
+        ],
+        "wal_stalls": null,
+        "writes_acked_during_stall": 1173,
+        "writes_in_required_window": 1174,
+        "writes_in_stall_window": 1174
+      },
+      "name": "process-stall",
+      "passed": true,
+      "seconds": 5.039
+    },
+    {
+      "metrics": {
+        "acked_writes": 2436,
+        "baseline_p50_ms": 1.55,
+        "baseline_p95_ms": 1.85,
+        "baseline_writes": 898,
+        "catchup_seconds": 0.006,
+        "election_max_seconds": 2.0,
+        "election_seconds": 3.325,
+        "failed_attempts": 2,
+        "failed_attempts_near_window": [
+          [
+            -0.002,
+            3,
+            null,
+            null,
+            4004.3
+          ]
+        ],
+        "failed_attempts_so_far": 2,
+        "first_majority_ack_seconds": 3.326,
+        "leader_after": 1,
+        "leader_before": 3,
+        "leader_stall_budget_seconds": 5.0,
+        "leader_stall_window_seconds": 5.0,
+        "leadership_moved": true,
+        "linearizable_probes": 264,
+        "max_ms": 4006.44,
+        "p50_ms": 1.42,
+        "p95_budget_ms": 250.0,
+        "p95_ms": 2.02,
+        "p95_required_window_ms": 4006.44,
+        "probe_writes_acked_during_stall": 1,
+        "raft_tick_ms": 100,
+        "required_window_seconds": 2.0,
+        "resume_lateness_seconds": 0.0,
+        "scheduled_stall_seconds": 5.0,
+        "stall_seconds": 5.0,
+        "stalled_role": "leader",
+        "stalled_voter": 3,
+        "timeline_near_window": [
+          [
+            -1.0,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.998,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.997,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.995,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.993,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.992,
+            1.3,
+            3,
+            1
+          ],
+          [
+            -0.991,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.989,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.987,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.986,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.984,
+            1.9,
+            3,
+            1
+          ],
+          [
+            -0.983,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.981,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.98,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.978,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.976,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.975,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.973,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.972,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.971,
+            1.4,
+            3,
+            1
+          ],
+          [
+            -0.969,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.968,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.966,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.964,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.963,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.961,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.96,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.958,
+            1.3,
+            3,
+            1
+          ],
+          [
+            -0.957,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.955,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.954,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.952,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.951,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.949,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.947,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.946,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.944,
+            1.7,
+            3,
+            1
+          ],
+          [
+            -0.943,
+            1.6,
+            3,
+            1
+          ],
+          [
+            -0.941,
+            1.5,
+            3,
+            1
+          ],
+          [
+            -0.939,
+            1.5,
+            3,
+            1
+          ]
+        ],
+        "wal_stalls": null,
+        "writes_acked_during_stall": 623,
+        "writes_in_required_window": 1,
+        "writes_in_stall_window": 624
+      },
+      "name": "leader-stall",
+      "passed": true,
+      "seconds": 8.034
+    },
+    {
+      "metrics": {
+        "follower": {
+          "acked_writes": 2868,
+          "baseline_p50_ms": 1.57,
+          "baseline_p95_ms": 1.92,
+          "baseline_writes": 809,
+          "catchup_seconds": 0.008,
+          "election_seconds": null,
+          "failed_attempts": 0,
+          "failed_attempts_near_window": [],
+          "failed_attempts_so_far": 0,
+          "first_majority_ack_seconds": null,
+          "leader_after": 1,
+          "leader_before": 1,
+          "leadership_moved": false,
+          "linearizable_probes": 320,
+          "max_ms": 64.54,
+          "p50_ms": 1.45,
+          "p95_budget_ms": 250.0,
+          "p95_ms": 1.98,
+          "p95_required_window_ms": 1.98,
+          "probe_writes_acked_during_stall": 0,
+          "required_window_seconds": 2.0,
+          "resume_lateness_seconds": 0.0,
+          "scheduled_stall_seconds": 2.0,
+          "stall_seconds": 2.0,
+          "stalled_role": "follower",
+          "stalled_voter": 2,
+          "timeline_near_window": [
+            [
+              -1.0,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.998,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.997,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.995,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.994,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.992,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.991,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.989,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.988,
+              1.9,
+              1,
+              1
+            ],
+            [
+              -0.986,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.984,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.983,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.981,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.98,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.978,
+              1.9,
+              1,
+              1
+            ],
+            [
+              -0.976,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.975,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.973,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.972,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.97,
+              11.1,
+              1,
+              1
+            ],
+            [
+              -0.959,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.957,
+              1.9,
+              1,
+              1
+            ],
+            [
+              -0.956,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.954,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.952,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.951,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.949,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.948,
+              1.8,
+              1,
+              1
+            ],
+            [
+              -0.946,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.945,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.943,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.941,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.94,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.939,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.937,
+              1.8,
+              1,
+              1
+            ],
+            [
+              -0.935,
+              1.8,
+              1,
+              1
+            ],
+            [
+              -0.933,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.932,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.93,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.929,
+              1.6,
+              1,
+              1
+            ]
+          ],
+          "wal_stalls": 1,
+          "writes_acked_during_stall": 1167,
+          "writes_in_required_window": 1168,
+          "writes_in_stall_window": 1168
+        },
+        "leader": {
+          "acked_writes": 2989,
+          "baseline_p50_ms": 1.54,
+          "baseline_p95_ms": 1.87,
+          "baseline_writes": 844,
+          "catchup_seconds": 0.007,
+          "election_seconds": null,
+          "failed_attempts": 0,
+          "failed_attempts_near_window": [],
+          "failed_attempts_so_far": 0,
+          "first_majority_ack_seconds": null,
+          "leader_after": 1,
+          "leader_before": 1,
+          "leadership_moved": false,
+          "linearizable_probes": 417,
+          "max_ms": 9.24,
+          "p50_ms": 1.4,
+          "p95_budget_ms": 250.0,
+          "p95_ms": 1.81,
+          "p95_required_window_ms": 1.81,
+          "probe_writes_acked_during_stall": 0,
+          "required_window_seconds": 2.0,
+          "resume_lateness_seconds": 0.0,
+          "scheduled_stall_seconds": 2.0,
+          "stall_seconds": 2.0,
+          "stalled_role": "leader",
+          "stalled_voter": 1,
+          "timeline_near_window": [
+            [
+              -0.999,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.997,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.996,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.994,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.993,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.991,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.989,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.988,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.986,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.985,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.983,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.981,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.98,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.978,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.977,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.975,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.974,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.973,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.971,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.97,
+              1.3,
+              1,
+              1
+            ],
+            [
+              -0.968,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.967,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.965,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.964,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.962,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.96,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.959,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.957,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.956,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.954,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.952,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.951,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.949,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.948,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.946,
+              1.6,
+              1,
+              1
+            ],
+            [
+              -0.945,
+              1.7,
+              1,
+              1
+            ],
+            [
+              -0.943,
+              1.5,
+              1,
+              1
+            ],
+            [
+              -0.942,
+              1.3,
+              1,
+              1
+            ],
+            [
+              -0.94,
+              1.4,
+              1,
+              1
+            ],
+            [
+              -0.939,
+              1.7,
+              1,
+              1
+            ]
+          ],
+          "wal_stalls": 1,
+          "writes_acked_during_stall": 1337,
+          "writes_in_required_window": 1338,
+          "writes_in_stall_window": 1338
+        }
+      },
+      "name": "disk-stall",
+      "passed": true,
+      "seconds": 10.078
+    },
+    {
+      "metrics": {
+        "acked_writes": 4120,
+        "election_seconds": 4.004,
+        "failed_attempts": 2,
+        "heal_converge_seconds": 0.01,
+        "isolated_leader": 1,
+        "linearizable_probes": 356,
+        "majority_leader": 3,
+        "majority_writes_during_partition": 2379,
+        "minority_linearizable_read_statuses": [
+          503,
+          503
+        ],
+        "stale_write_statuses": [
+          504,
+          504,
+          503
+        ]
+      },
+      "name": "partition",
+      "passed": true,
+      "seconds": 9.028
+    },
+    {
+      "metrics": {
+        "fenced_write_statuses": [
+          200,
+          200,
+          200,
+          200,
+          200,
+          200
+        ],
+        "min_takeover_gap_seconds": {
+          "kube-controller-manager": 4.473,
+          "kube-scheduler": 4.512
+        },
+        "overlapping_active_leases": 0,
+        "partitioned_holder_unacked_writes": 3,
+        "phases": [
+          "steady",
+          "raft-leader-kill",
+          "raft-leader-stall",
+          "raft-leader-partition",
+          "holder-stall/kube-scheduler",
+          "holder-stall/kube-controller-manager",
+          "holder-partition"
+        ],
+        "stale_fenced_write_statuses": [
+          409,
+          409,
+          409
+        ],
+        "stale_renew_statuses": [
+          409,
+          409,
+          409
+        ],
+        "takeovers": {
+          "kube-controller-manager": 2,
+          "kube-scheduler": 1
+        }
+      },
+      "name": "lease-fencing",
+      "passed": true,
+      "seconds": 30.533
+    }
+  ],
+  "server_evidence": {
+    "ca_der_bytes": 416,
+    "ca_der_ok": true,
+    "ok": true,
+    "status_schema_ok": {
+      "1": true,
+      "2": true,
+      "3": true
+    }
+  },
+  "settings": {
+    "diagnostic": false,
+    "failover_sla_seconds": 5.0,
+    "keep_work_dir": false,
+    "lease_duration_seconds": 4,
+    "lease_renew_deadline_seconds": 3.0,
+    "lease_retry_period_seconds": 0.5,
+    "partition_seconds": 2.0,
+    "raft_tick_ms": 100,
+    "scenario_list": [
+      "leader-kill",
+      "process-stall",
+      "leader-stall",
+      "disk-stall",
+      "partition",
+      "lease-fencing"
+    ],
+    "scenarios": "leader-kill,process-stall,leader-stall,disk-stall,partition,lease-fencing",
+    "settle_seconds": 1.5,
+    "stale_writes": 3,
+    "stall_p95_ms": 250.0,
+    "stall_seconds": 2.0,
+    "strict_leader_disk_stall": false,
+    "warmup_seconds": 1.5,
+    "write_timeout_ms": 2000
+  },
+  "started_unix": 1797965828.079347,
+  "summary": {
+    "acked_writes_total": 17039,
+    "dual_leader_terms": {},
+    "final_converge_seconds": 0.049,
+    "final_revisions": {
+      "1": 1000000017106,
+      "2": 1000000017106,
+      "3": 1000000017106
+    },
+    "leader_samples": 584,
+    "lost_acked_writes": 0,
+    "status_samples": 1867,
+    "terms_with_a_leader": 7,
+    "uncertain_unacked_writes": 0
+  },
+  "teardown_clean": true,
+  "verdict": "gate-pass",
+  "voters": [
+    1,
+    2,
+    3
+  ],
+  "work_dir": "/tmp/rk-ha-chaos-ib3kg24y",
+  "work_dir_removed": true
+}
