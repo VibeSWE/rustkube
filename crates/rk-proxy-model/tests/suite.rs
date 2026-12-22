@@ -3699,3 +3699,30 @@ fn apply_dirty_services_mismatched_key_and_hairpin_retention() {
         assert!(st.hairpin_v4.contains(&Ipv4Addr::new(10, 0, 6, 1)));
     }
 }
+
+#[test]
+fn localhost_node_port_addr_follows_the_switch_and_the_address_list() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let node = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+    // (enabled, nodePortAddresses, expected v4, expected v6)
+    let cases = [
+        (false, vec![], None, None),
+        (false, vec![v4, v6], None, None),
+        (true, vec![], Some(v4), Some(v6)),
+        (true, vec![v4], Some(v4), None),
+        (true, vec![node, v6], None, Some(v6)),
+        (true, vec![node], None, None),
+    ];
+    for (enabled, addresses, want_v4, want_v6) in cases {
+        let cfg = ProxyConfig {
+            localhost_node_ports: enabled,
+            node_port_addresses: addresses.clone(),
+            ..Default::default()
+        };
+        let got = |family| cfg.localhost_node_port_addr(family);
+        let case = format!("enabled={enabled} addresses={addresses:?}");
+        assert_eq!(got(IpFamily::V4), want_v4, "{case}");
+        assert_eq!(got(IpFamily::V6), want_v6, "{case}");
+    }
+}
