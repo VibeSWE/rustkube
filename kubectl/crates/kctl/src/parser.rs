@@ -5499,6 +5499,30 @@ mod tests {
     }
 
     #[test]
+    fn delete_passes_positional_arguments_through_unmodified() {
+        for positionals in [
+            &["pod/a,pod/b"][..],
+            &["pod/a", "svc/b"],
+            &["pod", "a", "pod/b"],
+            &["pod/a", "b"],
+            &["pod,pod", "a"],
+            &[" pod ", "a"],
+            &["pod", ""],
+        ] {
+            let mut line = vec!["delete", "--wait=false"];
+            line.extend_from_slice(positionals);
+            let Command::Invoke(invocation) = parse_full("kubectl", &line).expect("delete parse")
+            else {
+                panic!("expected invocation");
+            };
+            let InvocationKind::Delete { args, .. } = invocation.kind() else {
+                panic!("expected delete");
+            };
+            assert_eq!([&args.resources[..], &args.names].concat(), positionals);
+        }
+    }
+
+    #[test]
     fn populates_record_command_only_when_record_enabled() {
         let apply = parse_full(
             "kubectl",
