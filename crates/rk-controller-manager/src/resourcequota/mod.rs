@@ -41,7 +41,7 @@ use rk_api_core::{
     ConfigMap, PersistentVolumeClaim, Pod, ReplicationController, ResourceQuota,
     ResourceQuotaStatus, Secret, Service,
 };
-use rk_api_resource::ResourceClaim;
+use rk_api_resource::{DeviceClass, ResourceClaim};
 use rk_client_api::{
     CollectionRef, GroupVersionResource, ListOptions, NamespaceScope, RequestContext,
     ResourceObject, RkClient,
@@ -53,8 +53,9 @@ use rk_controller_runtime::{
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use self::evaluator::{
-    ResourceList, claim_matches_scope, claim_matching_resources, claim_usage, count,
-    counted_resource, mask, pod_matches_scope, pod_matching_resources, pod_usage,
+    ExtendedResources, ResourceList, add, claim_matches_scope, claim_matching_resources,
+    claim_usage, count, counted_resource, is_extended_resource_quota, mask, pod_matches_scope,
+    pod_matching_resources, pod_usage, resource_claim_extended_usage,
     resource_claim_matching_resources, resource_claim_usage, scope_selectors,
     service_matching_resources, service_usage, usage_stats,
 };
@@ -118,6 +119,11 @@ pub trait UsageSource: Send + Sync {
         &self,
         namespace: &str,
     ) -> impl Future<Output = Result<Vec<Arc<Kube<ResourceClaim>>>, String>> + Send;
+
+    /// Every DRA `DeviceClass`: which class backs which extended resource.
+    fn device_classes(
+        &self,
+    ) -> impl Future<Output = Result<Vec<Arc<Kube<DeviceClass>>>, String>> + Send;
 
     /// Number of `resource.group` objects in `namespace`; `Ok(None)` when
     /// the resource is not a known namespaced resource (upstream: no
@@ -208,22 +214,17 @@ pub async fn calculate_usage<U: UsageSource>(
             Err(e) => errors.push(list_error(&e)),
         }
     }
-    let names = resource_claim_matching_resources(&hard_names);
-    if !names.is_empty() {
-        match source.resource_claims(namespace).await {
-            Ok(items) => {
-                usage.extend(usage_stats(
-                    &names,
-                    &[],
-                    items.iter().map(|c| &c.0),
-                    no_scope,
-                    resource_claim_usage,
-                ));
-                matched.extend(names);
-            }
-            Err(e) => errors.push(list_error(&e)),
-        }
-    }
+    resource_claim_quota_usage(
+        source,
+        namespace,
+        &hard_names,
+        &scopes,
+        now_unix,
+        &mut usage,
+        &mut matched,
+        &mut errors,
+    )
+    .await;
     // Object counts: one evaluator per `(group, resource)`, charging the
     // `count/…` name and its legacy alias alike.
     let mut counted: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
@@ -246,6 +247,73 @@ pub async fn calculate_usage<U: UsageSource>(
         }
     }
     (mask(&usage, &matched), errors)
+}
+
+/// Adds what the `ResourceClaim`s of `namespace` charge to `usage`.
+///
+/// The names of extended resources are shared with the pod evaluator, which
+/// ran before: a claim adds what its pod does not charge. When they cannot be
+/// computed they leave `matched` again, so the quota keeps its last value
+/// instead of the pods' share alone.
+#[allow(clippy::too_many_arguments)]
+async fn resource_claim_quota_usage<U: UsageSource>(
+    source: &U,
+    namespace: &str,
+    hard_names: &[String],
+    scopes: &[rk_api_core::ScopedResourceSelectorRequirement],
+    now_unix: i64,
+    usage: &mut ResourceList,
+    matched: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) {
+    let mut unknown = |e: &str, names: &[String], matched: &mut Vec<String>| {
+        errors.push(list_error(e));
+        matched.retain(|m| !names.contains(m));
+    };
+    let extended_names: Vec<String> = hard_names
+        .iter()
+        .filter(|n| is_extended_resource_quota(n))
+        .cloned()
+        .collect();
+    let extended = if extended_names.is_empty() {
+        ExtendedResources::default()
+    } else {
+        match source.device_classes().await {
+            Ok(classes) => ExtendedResources::new(classes.iter().map(|c| &c.0)),
+            Err(e) => {
+                unknown(&e, &extended_names, matched);
+                ExtendedResources::default()
+            }
+        }
+    };
+    let names = resource_claim_matching_resources(hard_names, &extended);
+    if names.is_empty() {
+        return;
+    }
+    let claims = match source.resource_claims(namespace).await {
+        Ok(claims) => claims,
+        Err(e) => return unknown(&e, &names, matched),
+    };
+    // Only extended resource usage depends on the pods. A claim charges the
+    // implicit name of its class even when `names` does not have it (the pod
+    // evaluator matched it), so every extended name of the quota counts here.
+    let pods = if extended_names.is_empty() {
+        Vec::new()
+    } else {
+        match source.pods(namespace).await {
+            Ok(pods) => pods,
+            Err(e) => return unknown(&e, &names, matched),
+        }
+    };
+    let (claims, pods): (Vec<_>, Vec<_>) = (
+        claims.iter().map(|c| &c.0).collect(),
+        pods.iter().map(|p| &p.0).collect(),
+    );
+    let charged = usage_stats(&names, scopes, claims.iter().copied(), no_scope, |claim| {
+        resource_claim_extended_usage(claim, &extended, &pods, &claims, now_unix)
+    });
+    *usage = add(usage, &charged);
+    matched.extend(names);
 }
 
 /// Outcome of [`sync_resource_quota`].
@@ -290,12 +358,20 @@ pub async fn sync_resource_quota<U: UsageSource>(
     QuotaSync { update, errors }
 }
 
+/// Whether a `ResourceClaim` may charge one of `names`, whatever device
+/// classes exist.
+fn tracks_resource_claims(names: &[String]) -> bool {
+    names.iter().any(|n| is_extended_resource_quota(n))
+        || !resource_claim_matching_resources(names, &ExtendedResources::default()).is_empty()
+}
+
 /// Whether `names` include an object count or resource the controller
 /// has no cache for (see [`UNCACHED_RESYNC_PERIOD`]).
 fn tracks_uncached(names: &ResourceList, has_resource_claims_cache: bool) -> bool {
     if !has_resource_claims_cache {
         let hard_names: Vec<String> = names.keys().cloned().collect();
-        if !resource_claim_matching_resources(&hard_names).is_empty() {
+        if !resource_claim_matching_resources(&hard_names, &ExtendedResources::default()).is_empty()
+        {
             return true;
         }
     }
@@ -320,6 +396,8 @@ pub struct QuotaInformers {
     /// DRA `ResourceClaim`s (present only when `resource.k8s.io/v1` is served;
     /// otherwise DRA quotas fall back to live `LIST` on [`UNCACHED_RESYNC_PERIOD`]).
     pub resource_claims: Option<SharedIndexInformer<Kube<ResourceClaim>>>,
+    /// DRA `DeviceClass`es (present like `resource_claims`).
+    pub device_classes: Option<SharedIndexInformer<Kube<DeviceClass>>>,
     /// ConfigMaps (shared).
     pub config_maps: SharedIndexInformer<Kube<ConfigMap>>,
     /// Secrets (shared).
@@ -410,6 +488,7 @@ struct CachedSource<C> {
     services: CachedInformer<Kube<Service>>,
     claims: CachedInformer<Kube<PersistentVolumeClaim>>,
     resource_claims: Option<CachedInformer<Kube<ResourceClaim>>>,
+    device_classes: Option<CachedInformer<Kube<DeviceClass>>>,
     config_maps: CachedInformer<Kube<ConfigMap>>,
     secrets: CachedInformer<Kube<Secret>>,
     replication_controllers: CachedInformer<Kube<ReplicationController>>,
@@ -487,6 +566,37 @@ impl<C: RkClient + Clone + 'static> UsageSource for SyncSource<'_, C> {
             self.min_rv,
         )
         .await
+    }
+
+    async fn device_classes(&self) -> Result<Vec<Arc<Kube<DeviceClass>>>, String> {
+        // No admission charge depends on a class, so the cache needs no
+        // `min_rv` fence: a class it has not seen yet requeues the quotas.
+        if let Some(cached) = &self.cached.device_classes {
+            if cached.informer.has_synced() {
+                return Ok(cached.lister.list_all());
+            }
+        }
+        // An API server without `resource.k8s.io/v1` has no classes.
+        let served = self
+            .cached
+            .registry
+            .lookup_kind("resource.k8s.io/v1", "DeviceClass")
+            .is_some();
+        if !served {
+            return Ok(Vec::new());
+        }
+        let list = self
+            .cached
+            .client
+            .list_typed::<Kube<DeviceClass>>(
+                &self.cached.request,
+                NamespaceScope::Cluster,
+                &ListOptions::default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        ensure_list_fresh(list.resource_version(), self.min_rv)?;
+        Ok(list.items.into_iter().map(Arc::new).collect())
     }
 
     async fn count(
@@ -575,8 +685,12 @@ fn replenish(
     namespace: &str,
     tracks: impl Fn(&[String]) -> bool,
 ) -> Vec<ObjectKey> {
+    quotas_tracking(&quotas.list_namespace(namespace), tracks)
+}
+
+/// The keys of `quotas` whose `status.hard` names a resource `tracks` accepts.
+fn quotas_tracking(quotas: &[Arc<QuotaObj>], tracks: impl Fn(&[String]) -> bool) -> Vec<ObjectKey> {
     quotas
-        .list_namespace(namespace)
         .iter()
         .filter(|q| {
             let names: Vec<String> = q
@@ -621,6 +735,7 @@ where
             services: CachedInformer::new(&inf.services),
             claims: CachedInformer::new(&inf.claims),
             resource_claims: inf.resource_claims.as_ref().map(CachedInformer::new),
+            device_classes: inf.device_classes.as_ref().map(CachedInformer::new),
             config_maps: CachedInformer::new(&inf.config_maps),
             secrets: CachedInformer::new(&inf.secrets),
             replication_controllers: CachedInformer::new(&inf.replication_controllers),
@@ -689,6 +804,9 @@ where
                 InformerEvent::Modified { old, new } => {
                     let now = clock.now_wall_micro().unix_seconds();
                     pod_usage(&old.0, now) != pod_usage(&new.0, now)
+                        // Moves the exemption of its extended resource claim.
+                        || old.0.status.extended_resource_claim_status
+                            != new.0.status.extended_resource_claim_status
                         || evaluator::is_terminating(&old.0) != evaluator::is_terminating(&new.0)
                         || evaluator::is_best_effort(&old.0) != evaluator::is_best_effort(&new.0)
                 }
@@ -740,29 +858,10 @@ where
         );
 
         if let Some(resource_claims) = &inf.resource_claims {
-            let q = quotas.clone();
-            // Do not gate startup on `resource.k8s.io/v1` sync: an embedder or
-            // cluster with narrowed RBAC on `resourceclaims` must still
-            // reconcile core quotas, while DRA quotas fall back to live LIST
-            // (preserving authorization errors for DRA quotas themselves).
-            ctrl.watch_informer_many_best_effort(
-                resource_claims,
-                move |ev: &InformerEvent<Kube<ResourceClaim>>| {
-                    let changed = match ev {
-                        InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
-                        InformerEvent::Modified { old, new } => {
-                            resource_claim_usage(&old.0) != resource_claim_usage(&new.0)
-                        }
-                        InformerEvent::Resync(_) => false,
-                    };
-                    if !changed {
-                        return Vec::new();
-                    }
-                    replenish(&q, &ev.object().metadata.namespace, |names| {
-                        !resource_claim_matching_resources(names).is_empty()
-                    })
-                },
-            );
+            watch_resource_claims(&ctrl, resource_claims, &quotas);
+        }
+        if let Some(device_classes) = &inf.device_classes {
+            watch_device_classes(&ctrl, device_classes, &quotas);
         }
 
         watch_counted(&ctrl, &inf.config_maps, &quotas, "configmaps");
@@ -857,6 +956,62 @@ fn watch_counted<T, R>(
             })
         }
         InformerEvent::Modified { .. } | InformerEvent::Resync(_) => Vec::new(),
+    });
+}
+
+/// Replenishes the quotas that charge for `ResourceClaim`s.
+///
+/// Does not gate startup on `resource.k8s.io/v1` sync: an embedder or cluster
+/// with narrowed RBAC on `resourceclaims` must still reconcile core quotas,
+/// while DRA quotas fall back to live LIST (preserving authorization errors
+/// for DRA quotas themselves).
+fn watch_resource_claims<R: Reconciler<ObjectKey> + 'static>(
+    ctrl: &Controller<ObjectKey, R>,
+    informer: &SharedIndexInformer<Kube<ResourceClaim>>,
+    quotas: &Lister<QuotaObj>,
+) {
+    let quotas = quotas.clone();
+    ctrl.watch_informer_many_best_effort(
+        informer,
+        move |ev: &InformerEvent<Kube<ResourceClaim>>| {
+            let changed = match ev {
+                InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
+                InformerEvent::Modified { old, new } => {
+                    resource_claim_usage(&old.0) != resource_claim_usage(&new.0)
+                }
+                InformerEvent::Resync(_) => false,
+            };
+            if !changed {
+                return Vec::new();
+            }
+            let namespace = &ev.object().metadata.namespace;
+            replenish(&quotas, namespace, tracks_resource_claims)
+        },
+    );
+}
+
+/// Replenishes the quotas on extended resources in every namespace when a
+/// class starts or stops backing one: claims of that class move into or out
+/// of those quotas.
+fn watch_device_classes<R: Reconciler<ObjectKey> + 'static>(
+    ctrl: &Controller<ObjectKey, R>,
+    informer: &SharedIndexInformer<Kube<DeviceClass>>,
+    quotas: &Lister<QuotaObj>,
+) {
+    let quotas = quotas.clone();
+    let backed = |c: &Kube<DeviceClass>| c.0.spec.extended_resource_name.clone();
+    ctrl.watch_informer_many_best_effort(informer, move |ev: &InformerEvent<Kube<DeviceClass>>| {
+        let changed = match ev {
+            InformerEvent::Added(c) | InformerEvent::Deleted(c) => backed(c).is_some(),
+            InformerEvent::Modified { old, new } => backed(old) != backed(new),
+            InformerEvent::Resync(_) => false,
+        };
+        if !changed {
+            return Vec::new();
+        }
+        quotas_tracking(&quotas.list_all(), |names| {
+            names.iter().any(|n| is_extended_resource_quota(n))
+        })
     });
 }
 

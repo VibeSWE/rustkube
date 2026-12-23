@@ -26,7 +26,9 @@ use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
 use rk_api_networking::{IPAddress, ServiceCIDR};
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_rbac::ClusterRole;
-use rk_api_resource::{DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
+use rk_api_resource::{
+    DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice,
+};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
 use rk_client_api::{
@@ -340,6 +342,15 @@ api_kind!(
     "storage.k8s.io/v1",
     "VolumeAttributesClass",
     "volumeattributesclasses",
+    false
+);
+api_kind!(
+    DeviceClass,
+    "resource.k8s.io",
+    "v1",
+    "resource.k8s.io/v1",
+    "DeviceClass",
+    "deviceclasses",
     false
 );
 api_kind!(

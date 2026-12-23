@@ -64,7 +64,7 @@ use rk_api_core::{
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_rbac::ClusterRole;
-use rk_api_resource::ResourceClaim;
+use rk_api_resource::{DeviceClass, ResourceClaim};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
 use rk_authn::ServiceAccountTokenAuthenticator;
@@ -961,6 +961,7 @@ struct WorkloadInformers {
     hpas: Option<SharedIndexInformer<HpaObj>>,
     quotas: Option<SharedIndexInformer<Kube<ResourceQuota>>>,
     resource_claims: Option<SharedIndexInformer<Kube<ResourceClaim>>>,
+    device_classes: Option<SharedIndexInformer<Kube<DeviceClass>>>,
     pdbs: Option<SharedIndexInformer<Kube<PodDisruptionBudget>>>,
     rcs: Option<SharedIndexInformer<Kube<ReplicationController>>>,
     endpoints: Option<SharedIndexInformer<Kube<Endpoints>>>,
@@ -1010,14 +1011,15 @@ impl WorkloadInformers {
                 .transpose()?,
             quotas: opt(quota).map(|()| gc_informer(f, cfg)).transpose()?,
             resource_claims: opt(quota && has_resource_claims)
-                .map(|()| {
-                    f.informer_with(
-                        InformerConfig::default()
-                            .with_request_context(cfg.request_for(ControllerName::ResourceQuota))
-                            .with_strip_managed_fields(true),
-                    )
-                })
+                .map(|()| quota_informer(f, cfg))
                 .transpose()?,
+            device_classes: opt(quota
+                && cfg
+                    .registry
+                    .lookup_kind("resource.k8s.io/v1", "DeviceClass")
+                    .is_some())
+            .map(|()| quota_informer(f, cfg))
+            .transpose()?,
             pdbs: opt(pdb).map(|()| gc_informer(f, cfg)).transpose()?,
             rcs: opt(pdb || quota || rc)
                 .map(|()| gc_informer(f, cfg))
@@ -1128,6 +1130,22 @@ where
     } else {
         f.informer()
     }
+}
+
+/// A cache the quota controller alone reads, listed as that controller.
+fn quota_informer<T, C>(
+    f: &SharedInformerFactory<C>,
+    cfg: &ControllerManagerConfig,
+) -> Result<SharedIndexInformer<Kube<T>>, rk_informer::InformerError>
+where
+    T: ApiKind,
+    C: RkClient + Clone + 'static,
+{
+    f.informer_with(
+        InformerConfig::default()
+            .with_request_context(cfg.request_for(ControllerName::ResourceQuota))
+            .with_strip_managed_fields(true),
+    )
 }
 
 fn gc_informer_with_transform<T, C>(
@@ -1920,6 +1938,7 @@ where
                 services: inf.svcs.clone(),
                 claims: w.pvcs.clone().ok_or_else(missing)?,
                 resource_claims: w.resource_claims.clone(),
+                device_classes: w.device_classes.clone(),
                 config_maps: inf.cms.clone(),
                 secrets: inf.secrets.clone(),
                 replication_controllers: w.rcs.clone().ok_or_else(missing)?,
