@@ -10,6 +10,35 @@
 //!   never silently falls back to `--fake-runtime`.
 
 use std::path::PathBuf;
+use std::time::Duration;
+
+use rk_kubelet::node_shutdown::{NodeShutdownConfig, parse_grace};
+
+use crate::control::{Request, drain_budget};
+
+/// Default data directory when `--data-dir` is omitted.
+pub(crate) const DEFAULT_DATA_DIR: &str = "rustkube-agent-data";
+
+/// Top-level CLI dispatch: either run the node agent or send a local control
+/// command (`drain` / `rejoin` / `status`) to an already-running agent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Command {
+    /// Run the worker node agent.
+    Run(Box<AgentArgs>),
+    /// Send a local control request over `<data-dir>/agent.sock`.
+    Control(ControlArgs),
+}
+
+/// Parsed arguments for `rustkube-agent drain|rejoin|status`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ControlArgs {
+    /// Request to send to the running agent.
+    pub(crate) request: Request,
+    /// Agent data directory holding `agent.sock`.
+    pub(crate) data_dir: PathBuf,
+    /// Exit 0 quietly when no agent is running.
+    pub(crate) if_running: bool,
+}
 
 /// Validated runtime mode selected by CLI flags.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -87,6 +116,12 @@ pub(crate) struct AgentArgs {
     pub(crate) runtime: RuntimeMode,
     /// Register Node + renew initial Lease once, then exit cleanly.
     pub(crate) oneshot_register: bool,
+    /// Graceful node shutdown / sleep drain budget (`0` disables sleep/shutdown auto-drain).
+    pub(crate) node_shutdown: NodeShutdownConfig,
+    /// Automatically drain on host sleep / lid close and rejoin on wake (default ON).
+    pub(crate) drain_on_sleep: bool,
+    /// Drain pods (self-cordon + terminate while staying Ready) on SIGINT / SIGTERM before exit.
+    pub(crate) drain_on_exit: bool,
 }
 
 /// Usage text printed for `--help`.
@@ -95,6 +130,9 @@ rustkube-agent — thin portable RustKube worker node agent (Linux / macOS / Win
 
 USAGE:
   rustkube-agent --node-name <NAME> (--kubeconfig <PATH> | --server <URL> <AUTH>) <RUNTIME> [OPTIONS]
+  rustkube-agent drain  [--grace <DUR>] [--critical <DUR>] [--data-dir <PATH>] [--if-running]
+  rustkube-agent rejoin [--data-dir <PATH>] [--if-running]
+  rustkube-agent status [--data-dir <PATH>] [--if-running]
 
 AUTH (with --server):
   --ca-cert <PATH>           PEM CA bundle for verifying the API server
@@ -123,8 +161,17 @@ OPTIONS:
   --data-dir <PATH>          Kubelet state root directory (default: ./rustkube-agent-data)
   --label <K=V>              Extra node label (repeatable)
   --taint <K=V:EFFECT>       Node taint (NoSchedule | PreferNoSchedule | NoExecute)
+  --shutdown-grace-period <DUR>  Drain budget on host sleep/shutdown or --drain-on-exit (default: 20s on macOS, 30s elsewhere; 0 = off)
+  --shutdown-grace-period-critical-pods <DUR>  Critical-pod share of --shutdown-grace-period (default: 1/3)
+  --no-drain-on-sleep        Keep pods running across host sleep / lid close (default: drain on sleep, rejoin on wake)
+  --drain-on-exit            Drain the node (self-cordon + terminate pods while staying Ready) on Ctrl-C / SIGTERM before exiting
   --oneshot-register         Register Node and initial Lease once, then exit
   -h, --help                 Show this help message
+
+CONTROL COMMANDS (talk to running agent over <data-dir>/agent.sock):
+  drain [--grace <DUR>] [--critical <DUR>]  Leave cluster quickly while staying connected (cordon + terminate pods; stays Ready)
+  rejoin                     End a drain, reopen admission, and lift this agent's cordon
+  status                     Show current leave mode and live Node cordon status
 ";
 
 #[derive(Default)]
@@ -155,6 +202,78 @@ struct RawArgs {
     native_allow_network: bool,
     fake_runtime: bool,
     oneshot_register: bool,
+    shutdown_grace_period: Option<Duration>,
+    shutdown_grace_period_critical: Option<Duration>,
+    no_drain_on_sleep: bool,
+    drain_on_exit: bool,
+}
+
+/// Parses CLI arguments into either a run command or a local control command.
+/// Returns `Ok(None)` when `-h` / `--help` is requested.
+///
+/// # Errors
+/// Returns a human-readable validation error (always failing closed).
+pub(crate) fn parse_command<I, S>(iter: I) -> Result<Option<Command>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut it = iter.into_iter().map(Into::into).peekable();
+    match it.peek().map(String::as_str) {
+        Some("drain" | "rejoin" | "status") => {
+            let sub = it.next().unwrap_or_default();
+            parse_control_args(&sub, it).map(|opt| opt.map(Command::Control))
+        }
+        _ => parse_args(it).map(|opt| opt.map(|a| Command::Run(Box::new(a)))),
+    }
+}
+
+fn parse_control_args(
+    sub: &str,
+    mut it: impl Iterator<Item = String>,
+) -> Result<Option<ControlArgs>, String> {
+    let mut grace: Option<Duration> = None;
+    let mut critical: Option<Duration> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut if_running = false;
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--data-dir" => data_dir = Some(PathBuf::from(next_val(&mut it, "--data-dir")?)),
+            "--if-running" => if_running = true,
+            "--grace" if sub == "drain" => {
+                let raw = next_val(&mut it, "--grace")?;
+                grace = Some(parse_grace(&raw).map_err(|e| format!("--grace {raw:?}: {e}"))?);
+            }
+            "--critical" if sub == "drain" => {
+                let raw = next_val(&mut it, "--critical")?;
+                critical = Some(parse_grace(&raw).map_err(|e| format!("--critical {raw:?}: {e}"))?);
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument {other:?} for `{sub}` (try --help)"
+                ));
+            }
+        }
+    }
+    let request = match sub {
+        "drain" => match (grace, critical) {
+            (None, None) => Request::Drain(None),
+            (None, Some(_)) => return Err("--critical requires --grace".to_owned()),
+            (Some(total), crit) => {
+                let crit = crit.unwrap_or_else(|| Duration::from_secs(total.as_secs() / 3));
+                Request::Drain(Some(drain_budget(total, crit)?))
+            }
+        },
+        "rejoin" => Request::Rejoin,
+        "status" => Request::Status,
+        other => return Err(format!("unknown subcommand {other:?}")),
+    };
+    Ok(Some(ControlArgs {
+        request,
+        data_dir: data_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
+        if_running,
+    }))
 }
 
 /// Parses and validates CLI arguments. Returns `Ok(None)` when `--help` is requested.
@@ -314,7 +433,7 @@ where
             "--native-allow-network" => raw.native_allow_network = true,
             "--fake-runtime" => raw.fake_runtime = true,
             "--oneshot-register" => raw.oneshot_register = true,
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            other => parse_leave_flag(other, &mut it, &mut raw)?,
         }
     }
     validate_raw(
@@ -324,6 +443,39 @@ where
         target_os,
     )
     .map(Some)
+}
+
+fn parse_leave_flag(
+    flag: &str,
+    it: &mut impl Iterator<Item = String>,
+    raw: &mut RawArgs,
+) -> Result<(), String> {
+    match flag {
+        "--shutdown-grace-period" => {
+            let val = next_val(it, "--shutdown-grace-period")?;
+            raw.shutdown_grace_period = Some(
+                parse_grace(&val).map_err(|e| format!("--shutdown-grace-period {val:?}: {e}"))?,
+            );
+            Ok(())
+        }
+        "--shutdown-grace-period-critical-pods" => {
+            let val = next_val(it, "--shutdown-grace-period-critical-pods")?;
+            raw.shutdown_grace_period_critical = Some(
+                parse_grace(&val)
+                    .map_err(|e| format!("--shutdown-grace-period-critical-pods {val:?}: {e}"))?,
+            );
+            Ok(())
+        }
+        "--no-drain-on-sleep" => {
+            raw.no_drain_on_sleep = true;
+            Ok(())
+        }
+        "--drain-on-exit" => {
+            raw.drain_on_exit = true;
+            Ok(())
+        }
+        other => Err(format!("unknown argument {other:?} (try --help)")),
+    }
 }
 
 fn next_val(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
@@ -625,6 +777,17 @@ fn validate_raw(
         );
     }
     let node_ips = validate_node_ips(&raw.node_ips, raw.fake_runtime)?;
+    // On macOS, IOKit forces sleep after 30 s; default to 20 s total so drain
+    // + cordon write finish well inside the IOKit ceiling.
+    let default_period = if target_os == "macos" {
+        Some(Duration::from_secs(20))
+    } else {
+        None
+    };
+    let period = raw.shutdown_grace_period.or(default_period);
+    let node_shutdown =
+        NodeShutdownConfig::from_flags(period, raw.shutdown_grace_period_critical, None)
+            .map_err(|e| format!("invalid --shutdown-grace-period* flags: {e}"))?;
 
     Ok(AgentArgs {
         node_name,
@@ -636,11 +799,14 @@ fn validate_raw(
         node_memory_mib: raw.node_memory_mib,
         data_dir: raw
             .data_dir
-            .unwrap_or_else(|| PathBuf::from("rustkube-agent-data")),
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
         labels: raw.labels,
         taints: raw.taints,
         runtime,
         oneshot_register: raw.oneshot_register,
+        node_shutdown,
+        drain_on_sleep: !raw.no_drain_on_sleep,
+        drain_on_exit: raw.drain_on_exit,
     })
 }
 
@@ -1129,5 +1295,129 @@ mod tests {
             parse_args_with_cri_feature(["--kubeconfig", "/tmp/kc", "--fake-runtime"], false)
                 .unwrap_err();
         assert!(err2.contains("--node-name"), "{err2}");
+    }
+
+    #[test]
+    fn parses_leave_and_sleep_drain_flags_with_macos_default_grace() {
+        let mac = parse_args_with_features_and_os(
+            [
+                "--node-name",
+                "mbp-1",
+                "--kubeconfig",
+                "/tmp/kc",
+                "--fake-runtime",
+            ],
+            false,
+            false,
+            "macos",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mac.node_shutdown.grace_period, Duration::from_secs(20));
+        assert_eq!(
+            mac.node_shutdown.grace_period_critical_pods,
+            Duration::from_secs(6)
+        );
+        assert!(mac.drain_on_sleep);
+        assert!(!mac.drain_on_exit);
+
+        let custom = parse_args_with_features_and_os(
+            [
+                "--node-name",
+                "mbp-1",
+                "--kubeconfig",
+                "/tmp/kc",
+                "--fake-runtime",
+                "--shutdown-grace-period",
+                "12s",
+                "--shutdown-grace-period-critical-pods",
+                "4s",
+                "--no-drain-on-sleep",
+                "--drain-on-exit",
+            ],
+            false,
+            false,
+            "macos",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.node_shutdown.grace_period, Duration::from_secs(12));
+        assert_eq!(
+            custom.node_shutdown.grace_period_critical_pods,
+            Duration::from_secs(4)
+        );
+        assert!(!custom.drain_on_sleep);
+        assert!(custom.drain_on_exit);
+
+        // Critical > total fails closed.
+        assert!(
+            parse_args_with_features_and_os(
+                [
+                    "--node-name",
+                    "mbp-1",
+                    "--kubeconfig",
+                    "/tmp/kc",
+                    "--fake-runtime",
+                    "--shutdown-grace-period",
+                    "5s",
+                    "--shutdown-grace-period-critical-pods",
+                    "10s",
+                ],
+                false,
+                false,
+                "macos",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_control_subcommands_drain_rejoin_status() {
+        let d = parse_command([
+            "drain",
+            "--grace",
+            "15s",
+            "--data-dir",
+            "/tmp/rk",
+            "--if-running",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            d,
+            Command::Control(ControlArgs {
+                request: Request::Drain(Some(NodeShutdownConfig::new(
+                    Duration::from_secs(15),
+                    Duration::from_secs(5),
+                ))),
+                data_dir: PathBuf::from("/tmp/rk"),
+                if_running: true,
+            })
+        );
+
+        let r = parse_command(["rejoin"]).unwrap().unwrap();
+        assert_eq!(
+            r,
+            Command::Control(ControlArgs {
+                request: Request::Rejoin,
+                data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+                if_running: false,
+            })
+        );
+
+        let s = parse_command(["status", "--if-running"]).unwrap().unwrap();
+        assert_eq!(
+            s,
+            Command::Control(ControlArgs {
+                request: Request::Status,
+                data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+                if_running: true,
+            })
+        );
+
+        assert!(parse_command(["drain", "--critical", "5s"]).is_err());
+        assert!(parse_command(["drain", "--grace", "0s"]).is_err());
+        assert!(parse_command(["rejoin", "--grace", "5s"]).is_err());
+        assert_eq!(parse_command(["drain", "--help"]).unwrap(), None);
     }
 }

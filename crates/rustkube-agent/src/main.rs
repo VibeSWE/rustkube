@@ -5,8 +5,13 @@
 //! With opt-in `--features cri`, connects to an external CRI v1 runtime over
 //! a local Unix socket (Linux/macOS) or local Windows named pipe
 //! (`npipe:////./pipe/containerd-containerd` with anti-impersonation SQOS).
+//!
+//! Supports quick cluster leave/rejoin via `<data-dir>/agent.sock`
+//! (`rustkube-agent drain|rejoin|status`), `--drain-on-exit` (drain on
+//! `Ctrl-C` / `SIGTERM`), and automatic drain-on-sleep / rejoin-on-wake via
+//! macOS IOKit (`IORegisterForSystemPower`) on Darwin or `systemd-logind` on
+//! Linux.
 
-#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 #![cfg_attr(
@@ -19,13 +24,20 @@
 )]
 
 mod cli;
+mod control;
+mod macos_power;
 #[cfg(feature = "macos-native-runner")]
 mod native_macos;
 
 use std::io::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 
+#[cfg(unix)]
+use rk_client_api::{GetOptions, NamespaceScope, RkClient};
 use rk_client_api::{Identity, RequestContext, USER_AGENT_KUBELET};
 use rk_client_remote::{
     DEFAULT_CERT_RELOAD_INTERVAL, DEFAULT_TOKEN_RELOAD_INTERVAL, RemoteClient, RemoteClientConfig,
@@ -34,10 +46,22 @@ use rk_kubelet::clock::SystemClock;
 use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::lease::LeaseController;
-use rk_kubelet::node::{NODE_OS, NodeHealth, register_node};
+#[cfg(any(feature = "cri", feature = "macos-native-runner"))]
+use rk_kubelet::node::NODE_OS;
+use rk_kubelet::node::{NodeHealth, register_node};
+#[cfg(unix)]
+use rk_kubelet::node_drain::{CordonState, DRAINED_ANNOTATION, DrainReport, RejoinReport};
+#[cfg(unix)]
+use rk_kubelet::node_shutdown::LeaveMode;
+use rk_kubelet::node_shutdown::{NodeShutdownConfig, NodeShutdownHandle, NodeShutdownPhase};
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 
-use crate::cli::{AgentArgs, AuthConfig, RuntimeMode, USAGE, parse_args};
+use crate::cli::{AgentArgs, AuthConfig, Command, ControlArgs, RuntimeMode, USAGE, parse_command};
+#[cfg(unix)]
+use crate::control::{BoxFuture, LeaveOps};
+use crate::control::{
+    ClientError, DEFAULT_DRAIN_GRACE, Response, SOCKET_FILE, drain_budget, drain_summary,
+};
 
 struct FakeAgentEnv;
 
@@ -76,6 +100,81 @@ impl KubeletEnv for NativeMacOsAgentEnv {
     type Network = native_macos::NativeMacOsNetwork;
 }
 
+/// Bound on the live Node read performed by `rustkube-agent status`.
+#[cfg(unix)]
+const STATUS_NODE_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(unix)]
+struct AgentLeaveOps<E: KubeletEnv<Client = RemoteClient>> {
+    kubelet: Arc<Kubelet<E>>,
+    client: Arc<RemoteClient>,
+    node_name: String,
+}
+
+#[cfg(unix)]
+impl<E: KubeletEnv<Client = RemoteClient>> LeaveOps for AgentLeaveOps<E> {
+    fn drain(&self, budget: NodeShutdownConfig) -> BoxFuture<'_, Result<DrainReport, String>> {
+        Box::pin(async move { self.kubelet.drain(&budget).await.map_err(|e| e.to_string()) })
+    }
+
+    fn rejoin(&self) -> BoxFuture<'_, Result<RejoinReport, String>> {
+        Box::pin(async move { self.kubelet.rejoin().await.map_err(|e| e.to_string()) })
+    }
+
+    fn status(&self) -> BoxFuture<'_, String> {
+        Box::pin(async move {
+            let mode = match self.kubelet.leave_mode() {
+                None => "none",
+                Some(LeaveMode::Drain) => "drain",
+                Some(LeaveMode::Shutdown) => "shutdown",
+            };
+            let intent = match self.kubelet.cordon_state() {
+                None => "none".to_owned(),
+                Some((drained, state)) => format!(
+                    "{} {}",
+                    if drained { "cordon" } else { "uncordon" },
+                    match state {
+                        CordonState::Done => "done",
+                        CordonState::Foreign => "left alone (foreign cordon)",
+                        CordonState::Pending => "pending",
+                    }
+                ),
+            };
+            let ctx = match Identity::node(&self.node_name) {
+                Ok(id) => RequestContext::new(id).with_user_agent(USER_AGENT_KUBELET),
+                Err(e) => return format!("node {}: mode={mode} {intent}; {e}", self.node_name),
+            };
+            let opts = GetOptions::default();
+            let read = self.client.get_typed::<rk_kubelet::api::NodeObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                &self.node_name,
+                &opts,
+            );
+            let live = match tokio::time::timeout(STATUS_NODE_READ_TIMEOUT, read).await {
+                Ok(Ok(n)) => {
+                    let ours =
+                        n.0.metadata
+                            .annotations
+                            .as_ref()
+                            .is_some_and(|a| a.contains_key(DRAINED_ANNOTATION));
+                    match (n.0.spec.unschedulable, ours) {
+                        (false, _) => "schedulable".to_owned(),
+                        (true, true) => "cordoned by an agent drain".to_owned(),
+                        (true, false) => "cordoned (not by this agent)".to_owned(),
+                    }
+                }
+                Ok(Err(e)) => format!("unknown ({e})"),
+                Err(_) => "unknown (API unreachable)".to_owned(),
+            };
+            format!(
+                "node {}: mode={mode}; last cordon intent: {intent}; node is {live}",
+                self.node_name
+            )
+        })
+    }
+}
+
 fn log_stderr(msg: &str) {
     let mut err = std::io::stderr().lock();
     let _ignored = writeln!(err, "{msg}").is_ok();
@@ -84,6 +183,19 @@ fn log_stderr(msg: &str) {
 fn write_stdout(msg: &str) {
     let mut out = std::io::stdout().lock();
     let _ignored = write!(out, "{msg}").is_ok();
+}
+
+fn ensure_private_data_dir(path: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| format!("create --data-dir {}: {e}", path.display()))
 }
 
 fn build_remote_client(auth: &AuthConfig) -> Result<RemoteClient, String> {
@@ -141,6 +253,7 @@ fn build_kubelet_config(args: &AgentArgs) -> Result<KubeletConfig, String> {
     }
     cfg.root_dir = data_dir.join("kubelet");
     cfg.log_root = data_dir.join("logs");
+    cfg.node_shutdown.clone_from(&args.node_shutdown);
     for (k, v) in &args.labels {
         cfg.labels.insert(k.clone(), v.clone());
     }
@@ -152,6 +265,180 @@ fn build_kubelet_config(args: &AgentArgs) -> Result<KubeletConfig, String> {
         });
     }
     Ok(cfg)
+}
+
+fn default_drain_budget(cfg: &NodeShutdownConfig) -> NodeShutdownConfig {
+    if cfg.enabled() {
+        cfg.clone()
+    } else {
+        drain_budget(DEFAULT_DRAIN_GRACE, DEFAULT_DRAIN_GRACE / 3)
+            .unwrap_or_else(|_| NodeShutdownConfig::rustkube_default())
+    }
+}
+
+async fn log_node_shutdown(mut handle: NodeShutdownHandle) {
+    let mut last = None;
+    loop {
+        let phase = handle.phase();
+        if last.as_ref() != Some(&phase) {
+            match &phase {
+                NodeShutdownPhase::Starting => {}
+                NodeShutdownPhase::Armed(detail) => {
+                    log_stderr(&format!(
+                        "rustkube-agent: host sleep/shutdown drain armed ({detail})"
+                    ));
+                }
+                NodeShutdownPhase::Unavailable(why) => {
+                    log_stderr(&format!(
+                        "rustkube-agent: host sleep/shutdown drain unavailable ({why})"
+                    ));
+                }
+                NodeShutdownPhase::ShuttingDown => {
+                    log_stderr("rustkube-agent: host shutdown announced, draining pods...");
+                }
+                NodeShutdownPhase::Drained => {
+                    log_stderr("rustkube-agent: host shutdown drain complete");
+                }
+            }
+            last = Some(phase);
+        }
+        if handle.changed().await.is_none() {
+            break;
+        }
+    }
+}
+
+fn arm_host_power_source<E: KubeletEnv>(
+    kubelet: &Kubelet<E>,
+    args: &AgentArgs,
+) -> Option<NodeShutdownHandle> {
+    if !args.node_shutdown.enabled() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !args.drain_on_sleep {
+            return None;
+        }
+        let source = Box::new(macos_power::MacOsPowerSource::new());
+        kubelet.start_node_shutdown(source, true)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut opts = rk_kubelet::logind::LogindOptions::for_budget(args.node_shutdown.total());
+        if args.drain_on_sleep {
+            opts.sleep = true;
+            "Terminating pods before the node shuts down or sleeps".clone_into(&mut opts.why);
+        }
+        let source = Box::new(rk_kubelet::logind::LogindShutdownSource::new(opts));
+        kubelet.start_node_shutdown(source, true)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = kubelet;
+        None
+    }
+}
+
+async fn run_kubelet_lifecycle<E: KubeletEnv<Client = RemoteClient>>(
+    args: &AgentArgs,
+    client: Arc<RemoteClient>,
+    deps: Deps<E>,
+    kubelet_cfg: KubeletConfig,
+    runtime_label: &str,
+) -> Result<(), String> {
+    let data_dir = std::path::absolute(&args.data_dir)
+        .map_err(|e| format!("resolve --data-dir {}: {e}", args.data_dir.display()))?;
+    ensure_private_data_dir(&data_dir)?;
+
+    #[cfg(unix)]
+    let (ctl_lock, ctl_server) = {
+        let sock_path = data_dir.join(SOCKET_FILE);
+        let lock = Arc::new(control::ControlServer::acquire_lock(&sock_path)?);
+        let srv = control::ControlServer::bind_with_lock(Arc::clone(&lock), &sock_path)?;
+        (lock, srv)
+    };
+
+    let effective_os = kubelet_cfg.effective_node_os();
+    let drain_default = default_drain_budget(&args.node_shutdown);
+    let kubelet =
+        Arc::new(Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init kubelet: {e}"))?);
+    Box::pin(kubelet.start())
+        .await
+        .map_err(|e| format!("start kubelet: {e}"))?;
+
+    let power_log_task =
+        arm_host_power_source(&kubelet, args).map(|handle| tokio::spawn(log_node_shutdown(handle)));
+
+    #[cfg(unix)]
+    let (ctl_path_display, ctl_task) = {
+        let sock_display = ctl_server.path().display().to_string();
+        let ops = Arc::new(AgentLeaveOps {
+            kubelet: Arc::clone(&kubelet),
+            client: Arc::clone(&client),
+            node_name: args.node_name.clone(),
+        });
+        let task = tokio::spawn(ctl_server.serve(ops, drain_default.clone()));
+        (sock_display, task)
+    };
+    #[cfg(not(unix))]
+    let _ = &client;
+
+    #[cfg(unix)]
+    log_stderr(&format!(
+        "rustkube-agent: node {} ready (os={effective_os}, arch={}, runtime={runtime_label}, control={ctl_path_display}, drain_on_sleep={}, drain_on_exit={}, grace={}s)",
+        args.node_name,
+        rk_kubelet::config::host_arch(),
+        args.drain_on_sleep && args.node_shutdown.enabled(),
+        args.drain_on_exit,
+        drain_default.total().as_secs(),
+    ));
+    #[cfg(not(unix))]
+    log_stderr(&format!(
+        "rustkube-agent: node {} ready (os={effective_os}, arch={}, runtime={runtime_label}, drain_on_exit={}, grace={}s)",
+        args.node_name,
+        rk_kubelet::config::host_arch(),
+        args.drain_on_exit,
+        drain_default.total().as_secs(),
+    ));
+
+    wait_shutdown_signal().await;
+
+    if args.drain_on_exit {
+        log_stderr(&format!(
+            "rustkube-agent: shutdown signal received; draining node {} (budget {}s)...",
+            args.node_name,
+            drain_default.total().as_secs(),
+        ));
+        match Box::pin(kubelet.drain(&drain_default)).await {
+            Ok(report) => {
+                log_stderr(&format!(
+                    "rustkube-agent: exit drain complete: {}",
+                    drain_summary(&report)
+                ));
+            }
+            Err(e) => {
+                log_stderr(&format!("rustkube-agent: exit drain failed: {e}"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        ctl_task.abort();
+        drop(ctl_task.await);
+    }
+    if let Some(task) = power_log_task {
+        task.abort();
+        drop(task.await);
+    }
+
+    Box::pin(kubelet.shutdown()).await;
+
+    #[cfg(unix)]
+    drop(ctl_lock);
+
+    Ok(())
 }
 
 async fn run_oneshot_register(
@@ -196,27 +483,13 @@ async fn run_oneshot_register(
 }
 
 #[cfg(feature = "cri")]
-fn ensure_private_data_dir(path: &std::path::Path) -> Result<(), String> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
-        .map_err(|e| format!("create --data-dir {}: {e}", path.display()))
-}
-
-#[cfg(feature = "cri")]
 fn format_vm_cri_connect_err(endpoint: &str, vm_linux_cri: bool, err: &str) -> String {
     if !vm_linux_cri {
         return format!("connect CRI {endpoint:?}: {err}");
     }
     let hint = std::env::var_os("HOME").map_or_else(String::new, |home| {
         let candidates =
-            rustkube_cri_client::vm_bridge::known_macos_vm_cri_sockets(std::path::Path::new(&home))
+            rustkube_cri_client::vm_bridge::known_macos_vm_cri_sockets(Path::new(&home))
                 .into_iter()
                 .map(|(name, p)| format!("{name}={}", p.display()))
                 .collect::<Vec<_>>()
@@ -229,7 +502,7 @@ fn format_vm_cri_connect_err(endpoint: &str, vm_linux_cri: bool, err: &str) -> S
 #[cfg(feature = "cri")]
 fn prepare_vm_mount_translator(
     spec: &str,
-    data_dir: &std::path::Path,
+    data_dir: &Path,
     kubelet_cfg: &mut KubeletConfig,
 ) -> Result<rustkube_cri_client::VmMountTranslator, String> {
     let parsed_tr = rustkube_cri_client::VmMountTranslator::parse(spec)
@@ -274,7 +547,7 @@ async fn run_cri_agent(
     mut kubelet_cfg: KubeletConfig,
     clock: rk_kubelet::SharedClock,
     endpoint: &str,
-    staging_root: Option<&std::path::Path>,
+    staging_root: Option<&Path>,
     allow_windows_host_process: bool,
     vm_shared_dir: Option<&str>,
     vm_linux_cri: bool,
@@ -368,26 +641,21 @@ async fn run_cri_agent(
             .map_err(|e| format!("open checkpoints: {e}"))?,
     ));
     let deps = Deps::<CriAgentEnv> {
-        client,
+        client: Arc::clone(&client),
         runtime,
         images,
         volumes,
         network,
         clock,
     };
-    let effective_os = kubelet_cfg.effective_node_os();
-    let kubelet = Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init CRI kubelet: {e}"))?;
-    Box::pin(kubelet.start())
-        .await
-        .map_err(|e| format!("start CRI kubelet: {e}"))?;
-    log_stderr(&format!(
-        "rustkube-agent: node {} ready (os={effective_os}, arch={}, runtime={runtime_label})",
-        args.node_name,
-        rk_kubelet::config::host_arch()
-    ));
-    wait_shutdown_signal().await;
-    Box::pin(kubelet.shutdown()).await;
-    Ok(())
+    Box::pin(run_kubelet_lifecycle(
+        args,
+        client,
+        deps,
+        kubelet_cfg,
+        &runtime_label,
+    ))
+    .await
 }
 
 async fn wait_shutdown_signal() {
@@ -414,7 +682,7 @@ async fn wait_shutdown_signal() {
 #[cfg(feature = "macos-native-runner")]
 fn prepare_native_macos_dirs(
     raw_allowlist: &[std::path::PathBuf],
-    data_dir: &std::path::Path,
+    data_dir: &Path,
     kubelet_cfg: &mut KubeletConfig,
 ) -> Result<Vec<std::path::PathBuf>, String> {
     #[cfg(unix)]
@@ -547,28 +815,22 @@ async fn run_native_macos_agent(
         rk_kubelet::checkpoint::CheckpointDir::open(&kubelet_cfg.root_dir.join("checkpoints"))
             .map_err(|e| format!("open checkpoints: {e}"))?,
     ));
-    let effective_os = kubelet_cfg.effective_node_os();
     let deps = Deps::<NativeMacOsAgentEnv> {
-        client,
+        client: Arc::clone(&client),
         runtime,
         images,
         volumes,
         network,
         clock,
     };
-    let kubelet =
-        Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init native macOS kubelet: {e}"))?;
-    Box::pin(kubelet.start())
-        .await
-        .map_err(|e| format!("start native macOS kubelet: {e}"))?;
-    log_stderr(&format!(
-        "rustkube-agent: node {} ready (os={effective_os}, arch={}, runtime=seatbelt-native)",
-        args.node_name,
-        rk_kubelet::config::host_arch()
-    ));
-    wait_shutdown_signal().await;
-    Box::pin(kubelet.shutdown()).await;
-    Ok(())
+    Box::pin(run_kubelet_lifecycle(
+        args,
+        client,
+        deps,
+        kubelet_cfg,
+        "seatbelt-native",
+    ))
+    .await
 }
 
 async fn run_agent(args: AgentArgs) -> Result<(), String> {
@@ -615,26 +877,21 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
                 .await;
             }
             let deps = Deps::<FakeAgentEnv> {
-                client,
+                client: Arc::clone(&client),
                 runtime: Arc::new(FakeRuntime::default()),
                 images: Arc::new(FakeImages::default()),
                 volumes: Arc::new(FakeVolumes::default()),
                 network: Arc::new(FakeNetwork::default()),
                 clock,
             };
-            let kubelet =
-                Kubelet::new(deps, kubelet_cfg).map_err(|e| format!("init kubelet: {e}"))?;
-            Box::pin(kubelet.start())
-                .await
-                .map_err(|e| format!("start kubelet: {e}"))?;
-            log_stderr(&format!(
-                "rustkube-agent: node {} ready (os={NODE_OS}, arch={}, runtime=fake)",
-                args.node_name,
-                rk_kubelet::config::host_arch()
-            ));
-            wait_shutdown_signal().await;
-            Box::pin(kubelet.shutdown()).await;
-            Ok(())
+            Box::pin(run_kubelet_lifecycle(
+                &args,
+                client,
+                deps,
+                kubelet_cfg,
+                "fake",
+            ))
+            .await
         }
         RuntimeMode::Cri {
             endpoint,
@@ -666,7 +923,6 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
                     allow_windows_host_process,
                     vm_shared_dir,
                     vm_linux_cri,
-                    kubelet_cfg,
                 );
                 Err("CRI runtime requires building rustkube-agent with `--features cri`".to_owned())
             }
@@ -674,10 +930,46 @@ async fn run_agent(args: AgentArgs) -> Result<(), String> {
     }
 }
 
+fn run_control(args: &ControlArgs) -> ExitCode {
+    let data_dir = match std::path::absolute(&args.data_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            log_stderr(&format!(
+                "error: resolve --data-dir {}: {e}",
+                args.data_dir.display()
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+    let sock = data_dir.join(SOCKET_FILE);
+    match control::request(&sock, &args.request) {
+        Ok(Response::Ok(text)) => {
+            write_stdout(&format!("{text}\n"));
+            ExitCode::SUCCESS
+        }
+        Ok(Response::Err(text)) => {
+            log_stderr(&format!("error: {text}"));
+            ExitCode::FAILURE
+        }
+        Err(ClientError::NotRunning) if args.if_running => ExitCode::SUCCESS,
+        Err(ClientError::NotRunning) => {
+            log_stderr(&format!(
+                "error: no running rustkube-agent at {}",
+                sock.display()
+            ));
+            ExitCode::FAILURE
+        }
+        Err(ClientError::Io(msg)) => {
+            log_stderr(&format!("error: {msg}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(Some(a)) => a,
+    let cmd = match parse_command(std::env::args().skip(1)) {
+        Ok(Some(c)) => c,
         Ok(None) => {
             write_stdout(USAGE);
             return ExitCode::SUCCESS;
@@ -687,9 +979,14 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(msg) = Box::pin(run_agent(args)).await {
-        log_stderr(&format!("error: {msg}"));
-        return ExitCode::FAILURE;
+    match cmd {
+        Command::Control(c) => run_control(&c),
+        Command::Run(args) => {
+            if let Err(msg) = Box::pin(run_agent(*args)).await {
+                log_stderr(&format!("error: {msg}"));
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
     }
-    ExitCode::SUCCESS
 }

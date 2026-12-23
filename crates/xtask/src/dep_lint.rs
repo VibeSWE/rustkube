@@ -387,6 +387,11 @@ pub const UNSAFE_CODE_SRC_ALLOWLIST: &[(&str, &str, &str)] = &[
         "Linux container-runtime spike syscalls",
     ),
     (
+        "rustkube-agent",
+        "src/macos_power.rs",
+        "macOS IOKit IORegisterForSystemPower/IOAllowPowerChange FFI",
+    ),
+    (
         "rustkube-rt",
         "src/sys.rs",
         "Linux container/namespace syscalls",

@@ -185,3 +185,38 @@ fn default_build_refuses_native_macos_runner() {
         "{stderr}"
     );
 }
+
+#[test]
+fn help_lists_leave_subcommands_and_control_if_running_exits_zero() {
+    let help = run_agent(&["--help"]);
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("rustkube-agent drain"), "{stdout}");
+    assert!(stdout.contains("rustkube-agent rejoin"), "{stdout}");
+    assert!(stdout.contains("rustkube-agent status"), "{stdout}");
+    assert!(stdout.contains("--drain-on-exit"), "{stdout}");
+    assert!(stdout.contains("--no-drain-on-sleep"), "{stdout}");
+
+    let missing_dir =
+        std::env::temp_dir().join(format!("rk-agent-no-such-dir-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&missing_dir));
+    let missing_str = missing_dir.to_string_lossy().into_owned();
+
+    // Without --if-running, status against a non-running dir fails.
+    let fail = run_agent(&["status", "--data-dir", &missing_str]);
+    assert!(!fail.status.success());
+
+    // With --if-running, drain/rejoin/status exit 0 cleanly when no agent is up.
+    for sub in ["drain", "rejoin", "status"] {
+        let ok = run_agent(&[sub, "--data-dir", &missing_str, "--if-running"]);
+        assert!(
+            ok.status.success(),
+            "expected `{sub} --if-running` exit 0, stderr={}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    // Zero drain grace fails closed.
+    let zero = run_agent(&["drain", "--grace", "0s"]);
+    assert!(!zero.status.success());
+}
