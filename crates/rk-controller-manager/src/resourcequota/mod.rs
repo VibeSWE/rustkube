@@ -685,14 +685,11 @@ fn replenish(
     namespace: &str,
     tracks: impl Fn(&[String]) -> bool,
 ) -> Vec<ObjectKey> {
-    quotas_tracking(quotas.list_namespace(namespace), tracks)
+    quotas_tracking(&quotas.list_namespace(namespace), tracks)
 }
 
 /// The keys of `quotas` whose `status.hard` names a resource `tracks` accepts.
-fn quotas_tracking(
-    quotas: Vec<Arc<QuotaObj>>,
-    tracks: impl Fn(&[String]) -> bool,
-) -> Vec<ObjectKey> {
+fn quotas_tracking(quotas: &[Arc<QuotaObj>], tracks: impl Fn(&[String]) -> bool) -> Vec<ObjectKey> {
     quotas
         .iter()
         .filter(|q| {
@@ -861,53 +858,10 @@ where
         );
 
         if let Some(resource_claims) = &inf.resource_claims {
-            let q = quotas.clone();
-            // Do not gate startup on `resource.k8s.io/v1` sync: an embedder or
-            // cluster with narrowed RBAC on `resourceclaims` must still
-            // reconcile core quotas, while DRA quotas fall back to live LIST
-            // (preserving authorization errors for DRA quotas themselves).
-            ctrl.watch_informer_many_best_effort(
-                resource_claims,
-                move |ev: &InformerEvent<Kube<ResourceClaim>>| {
-                    let changed = match ev {
-                        InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
-                        InformerEvent::Modified { old, new } => {
-                            resource_claim_usage(&old.0) != resource_claim_usage(&new.0)
-                        }
-                        InformerEvent::Resync(_) => false,
-                    };
-                    if !changed {
-                        return Vec::new();
-                    }
-                    replenish(&q, &ev.object().metadata.namespace, |names| {
-                        tracks_resource_claims(names)
-                    })
-                },
-            );
+            watch_resource_claims(&ctrl, resource_claims, &quotas);
         }
         if let Some(device_classes) = &inf.device_classes {
-            let q = quotas.clone();
-            // A class that starts or stops backing an extended resource moves
-            // claims into or out of that resource's quotas in every namespace.
-            ctrl.watch_informer_many_best_effort(
-                device_classes,
-                move |ev: &InformerEvent<Kube<DeviceClass>>| {
-                    let resource = |c: &Kube<DeviceClass>| c.0.spec.extended_resource_name.clone();
-                    let changed = match ev {
-                        InformerEvent::Added(c) | InformerEvent::Deleted(c) => {
-                            resource(c).is_some()
-                        }
-                        InformerEvent::Modified { old, new } => resource(old) != resource(new),
-                        InformerEvent::Resync(_) => false,
-                    };
-                    if !changed {
-                        return Vec::new();
-                    }
-                    quotas_tracking(q.list_all(), |names| {
-                        names.iter().any(|n| is_extended_resource_quota(n))
-                    })
-                },
-            );
+            watch_device_classes(&ctrl, device_classes, &quotas);
         }
 
         watch_counted(&ctrl, &inf.config_maps, &quotas, "configmaps");
@@ -1002,6 +956,62 @@ fn watch_counted<T, R>(
             })
         }
         InformerEvent::Modified { .. } | InformerEvent::Resync(_) => Vec::new(),
+    });
+}
+
+/// Replenishes the quotas that charge for `ResourceClaim`s.
+///
+/// Does not gate startup on `resource.k8s.io/v1` sync: an embedder or cluster
+/// with narrowed RBAC on `resourceclaims` must still reconcile core quotas,
+/// while DRA quotas fall back to live LIST (preserving authorization errors
+/// for DRA quotas themselves).
+fn watch_resource_claims<R: Reconciler<ObjectKey> + 'static>(
+    ctrl: &Controller<ObjectKey, R>,
+    informer: &SharedIndexInformer<Kube<ResourceClaim>>,
+    quotas: &Lister<QuotaObj>,
+) {
+    let quotas = quotas.clone();
+    ctrl.watch_informer_many_best_effort(
+        informer,
+        move |ev: &InformerEvent<Kube<ResourceClaim>>| {
+            let changed = match ev {
+                InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
+                InformerEvent::Modified { old, new } => {
+                    resource_claim_usage(&old.0) != resource_claim_usage(&new.0)
+                }
+                InformerEvent::Resync(_) => false,
+            };
+            if !changed {
+                return Vec::new();
+            }
+            let namespace = &ev.object().metadata.namespace;
+            replenish(&quotas, namespace, tracks_resource_claims)
+        },
+    );
+}
+
+/// Replenishes the quotas on extended resources in every namespace when a
+/// class starts or stops backing one: claims of that class move into or out
+/// of those quotas.
+fn watch_device_classes<R: Reconciler<ObjectKey> + 'static>(
+    ctrl: &Controller<ObjectKey, R>,
+    informer: &SharedIndexInformer<Kube<DeviceClass>>,
+    quotas: &Lister<QuotaObj>,
+) {
+    let quotas = quotas.clone();
+    let backed = |c: &Kube<DeviceClass>| c.0.spec.extended_resource_name.clone();
+    ctrl.watch_informer_many_best_effort(informer, move |ev: &InformerEvent<Kube<DeviceClass>>| {
+        let changed = match ev {
+            InformerEvent::Added(c) | InformerEvent::Deleted(c) => backed(c).is_some(),
+            InformerEvent::Modified { old, new } => backed(old) != backed(new),
+            InformerEvent::Resync(_) => false,
+        };
+        if !changed {
+            return Vec::new();
+        }
+        quotas_tracking(&quotas.list_all(), |names| {
+            names.iter().any(|n| is_extended_resource_quota(n))
+        })
     });
 }
 
