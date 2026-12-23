@@ -8724,6 +8724,139 @@ async fn delete_rejects_arguments_that_conflict_with_flags() {
     );
 }
 
+/// Expected errors are what upstream kubectl v1.37.3 prints for the same objects and flags.
+#[tokio::test]
+async fn delete_refuses_objects_outside_the_requested_namespace() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("delete-mismatch");
+    let manifest = |objects: &[(&str, &str, &str)], namespace: Option<&str>, all: bool| {
+        let docs: Vec<String> = objects
+            .iter()
+            .map(|(kind, own, name)| {
+                format!(
+                    "apiVersion: v1\nkind: {kind}\nmetadata: {{name: {name}, namespace: \"{own}\", labels: {{app: {name}}}}}\n"
+                )
+            })
+            .collect();
+        let count = fs::read_dir(tmp.path()).unwrap().count();
+        let path = tmp.path().join(format!("{count}.yaml"));
+        fs::write(&path, docs.join("---\n")).unwrap();
+        DeleteArgs {
+            filename: Some(path),
+            namespace: namespace.map(str::to_owned),
+            all_namespaces: all,
+            wait: false,
+            ..DeleteArgs::default()
+        }
+    };
+    let seed = |namespace: &str, name: &str| {
+        let pod = format!(
+            r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"{name}","namespace":"{namespace}"}}}}"#
+        );
+        env.server
+            .seed_object("", "v1", "pods", Some(namespace), name, &pod);
+    };
+    let mismatch = |own: &str, required: &str| {
+        format!(
+            "the namespace from the provided object \"{own}\" does not match the namespace \"{required}\". You must pass '--namespace={own}' to perform this operation."
+        )
+    };
+    let empty = "an empty namespace may not be set when a resource name is provided".to_owned();
+    // The object that must survive: same name, in the namespace given with `-n`.
+    seed("other", "a");
+    seed("default", "a");
+    let pod = ("Pod", "ok", "a");
+    let bare = ("Pod", "", "a");
+    for (args, message) in [
+        (
+            manifest(&[pod], Some("other"), false),
+            mismatch("ok", "other"),
+        ),
+        (
+            manifest(&[("Pod", "a/b", "a")], Some("other"), false),
+            mismatch("a/b", "other"),
+        ),
+        // Every object is checked first, so the matching one is not deleted either.
+        (
+            manifest(&[("Pod", "other", "a"), pod], Some("other"), false),
+            mismatch("ok", "other"),
+        ),
+        (manifest(&[pod], Some("ok"), true), mismatch("ok", "")),
+        (manifest(&[bare], None, true), empty.clone()),
+        (manifest(&[bare], Some("other"), true), empty),
+        (
+            DeleteArgs {
+                all: true,
+                all_namespaces: true,
+                namespace: Some("default".to_owned()),
+                ..delete_positionals(&["pod"])
+            },
+            mismatch("default", ""),
+        ),
+    ] {
+        let (result, deleted) = delete_and_log(&env, &args).await;
+        assert_eq!(deleted, Vec::<String>::new(), "{args:?}");
+        let error = result.expect_err("namespace mismatch must fail");
+        assert_eq!(error.to_string(), message, "{args:?}");
+        assert_eq!(error.exit_code(), 1);
+    }
+
+    // YAML reads an unquoted number as a number; it must not fall back to another namespace.
+    let number = tmp.path().join("number.yaml");
+    fs::write(
+        &number,
+        "apiVersion: v1\nkind: Pod\nmetadata: {name: a, namespace: 12}\n",
+    )
+    .unwrap();
+    for namespace in [None, Some("other".to_owned())] {
+        let args = DeleteArgs {
+            filename: Some(number.clone()),
+            namespace,
+            wait: false,
+            ..DeleteArgs::default()
+        };
+        let (result, deleted) = delete_and_log(&env, &args).await;
+        assert_eq!(deleted, Vec::<String>::new(), "{args:?}");
+        let error = result.expect_err("numeric namespace must fail");
+        assert!(error.to_string().contains("is not a string"), "{error}");
+    }
+
+    for (args, path) in [
+        (
+            manifest(&[pod], Some("ok"), false),
+            "/api/v1/namespaces/ok/pods/a",
+        ),
+        (
+            manifest(&[pod], None, false),
+            "/api/v1/namespaces/ok/pods/a",
+        ),
+        (manifest(&[pod], None, true), "/api/v1/namespaces/ok/pods/a"),
+        (
+            manifest(&[bare], Some("other"), false),
+            "/api/v1/namespaces/other/pods/a",
+        ),
+        // An object the selector leaves out is not checked.
+        (
+            DeleteArgs {
+                selector: Some("app=a".to_owned()),
+                ..manifest(&[pod, ("Pod", "third", "b")], Some("ok"), false)
+            },
+            "/api/v1/namespaces/ok/pods/a",
+        ),
+        (
+            manifest(&[("Node", "ok", "web")], Some("other"), true),
+            "/api/v1/nodes/web",
+        ),
+    ] {
+        seed("ok", "a");
+        let node = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"web"}}"#;
+        env.server.seed_object("", "v1", "nodes", None, "web", node);
+        let (result, deleted) = delete_and_log(&env, &args).await;
+        result.expect("delete");
+        assert_eq!(deleted, [path], "{args:?}");
+    }
+}
+
 /// Expected errors are what upstream kubectl v1.37.3 prints for the same namespace or name.
 #[tokio::test]
 async fn delete_rejects_unusable_path_segments_before_any_request() {

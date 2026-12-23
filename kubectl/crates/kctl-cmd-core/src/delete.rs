@@ -199,8 +199,14 @@ pub async fn run_delete_with_reader(
     let (targets, mut source_errors) = collect_delete_targets(ctx, client, args).await?;
     // Whatever the source, one unusable target stops the command before the first delete.
     for target in &targets {
-        if let Some(namespace) = target.namespace.as_deref() {
-            validate_namespace(namespace)?;
+        match target.namespace.as_deref() {
+            Some(namespace) => validate_namespace(namespace)?,
+            None if target.resource.is_namespaced() => {
+                return Err(CmdError::plain(
+                    "an empty namespace may not be set when a resource name is provided",
+                ));
+            }
+            None => {}
         }
         validate_name(&target.name)?;
     }
@@ -437,6 +443,48 @@ fn request_namespace(
         .then(|| ctx.effective_namespace(args.namespace.as_deref()))
 }
 
+/// Refuses a `metadata.namespace` that is not a string, such as an unquoted number.
+///
+/// Reading it as absent would delete the object of the same name in another namespace.
+fn require_string_namespace(doc: &DynDoc) -> Result<(), CmdError> {
+    let namespace = doc
+        .get_field(doc.root(), "metadata")
+        .and_then(|metadata| doc.get_field(metadata, "namespace"));
+    match namespace {
+        Some(value) if doc.as_str(value).is_none() && !doc.is_null(value) => Err(err_cold(
+            CmdErrorKind::Decode,
+            format!(
+                "namespace of {} {:?} is not a string",
+                doc_kind(doc).unwrap_or_default(),
+                doc_name(doc).unwrap_or_default()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses an object whose own namespace is not the one given with `-n`.
+///
+/// Like upstream, `-A` turns the namespace given with `-n` into an empty one, which matches no
+/// namespaced object. Without `-n`, every object keeps its own namespace.
+fn require_object_namespace(
+    args: &DeleteArgs,
+    resource: &ApiResource,
+    doc: &DynDoc,
+) -> Result<(), CmdError> {
+    let Some(explicit) = args.namespace.as_deref().filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let required = if args.all_namespaces { "" } else { explicit };
+    match doc_namespace(doc) {
+        Some(own) if resource.is_namespaced() && own != required => Err(CmdError::plain(format!(
+            "the namespace from the provided object {own:?} does not match the namespace \
+                 {required:?}. You must pass '--namespace={own}' to perform this operation."
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Parses the selector that filters manifest objects; a blank one filters nothing.
 fn parse_manifest_selector(raw: Option<&str>) -> Result<Vec<LabelRequirement>, CmdError> {
     let raw = raw.unwrap_or_default();
@@ -506,6 +554,7 @@ async fn collect_manifest_targets(
             errors.push(err_cold(CmdErrorKind::Plain, "Object 'Kind' is missing"));
             continue;
         }
+        require_string_namespace(&doc)?;
         let resource = match resolve_doc_resource_async(ctx, &doc).await {
             Ok(resource) => resource,
             Err(error) => {
@@ -530,13 +579,20 @@ async fn collect_manifest_targets(
                 continue;
             }
         };
-        let namespace = namespace_for(
-            &resource,
-            args.namespace.as_deref(),
-            false,
-            ctx.default_namespace(),
-            doc_namespace(&doc),
-        );
+        // One mismatch stops the command: the other objects are not deleted either.
+        require_object_namespace(args, &resource, &doc)?;
+        let namespace = if args.all_namespaces && resource.is_namespaced() {
+            // `-A` leaves no default for an object that does not name its namespace.
+            doc_namespace(&doc).map(str::to_owned)
+        } else {
+            namespace_for(
+                &resource,
+                args.namespace.as_deref(),
+                false,
+                ctx.default_namespace(),
+                doc_namespace(&doc),
+            )
+        };
         targets.push(DeleteTarget {
             resource,
             namespace,
@@ -572,6 +628,7 @@ async fn collect_selected_targets(
             let Some(name) = doc_name(&doc) else {
                 continue;
             };
+            require_object_namespace(args, resource, &doc)?;
             let item_ns = if resource.is_namespaced() {
                 doc_namespace(&doc).or(namespace.as_deref())
             } else {
