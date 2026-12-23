@@ -368,3 +368,53 @@ async fn a_rejoin_ends_an_in_flight_sleep_drain() {
     ready(&h, "after").await;
     h.kubelet.shutdown().await;
 }
+
+/// Resuming from host sleep forces an immediate `Node.status` heartbeat so a
+/// node marked `Ready=Unknown` (`NodeStatusUnknown`) by the cluster while
+/// suspended flips back to `Ready=True` promptly instead of waiting out the
+/// 5-minute `nodeStatusReportFrequency` (which also freezes during macOS sleep).
+#[tokio::test(start_paused = true)]
+async fn resume_from_sleep_forces_immediate_node_status_heartbeat() {
+    let mut c = config();
+    c.node_shutdown = budget();
+    c.node_status_update_frequency = Duration::from_secs(10);
+    c.node_status_report_frequency = Duration::from_secs(300);
+    let h = Harness::start_with(c).await;
+    let (source, _shutdown_tx) = ChannelShutdownSource::pair();
+    let (source, sleep_tx) = source.with_sleep();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), false)
+        .expect("enabled");
+    wait_until("armed", Duration::from_secs(60), || handle.lock().is_held()).await;
+
+    sleep_tx.send(true).await.expect("sleep");
+    wait_until("lock released", Duration::from_secs(60), || {
+        !handle.lock().is_held()
+    })
+    .await;
+
+    // Simulate the cluster's node-lifecycle controller marking the suspended
+    // node `Ready=Unknown` while heartbeats were paused during sleep.
+    let mut node = h.api.get::<v1::Node>("", NODE).expect("node");
+    for cond in &mut node.status.conditions {
+        if cond.type_ == "Ready" {
+            cond.status = "Unknown".to_owned();
+            cond.reason = "NodeStatusUnknown".to_owned();
+            cond.message = "Kubelet stopped posting node status.".to_owned();
+        }
+    }
+    h.api
+        .force_update_status(&node)
+        .expect("mark Ready=Unknown");
+    assert_eq!(node_ready(&h).map(|(s, _)| s).as_deref(), Some("Unknown"));
+
+    sleep_tx.send(false).await.expect("resume");
+    wait_until(
+        "Ready=True refreshed immediately on wake",
+        Duration::from_secs(2),
+        || node_ready(&h).map(|(s, _)| s).as_deref() == Some("True"),
+    )
+    .await;
+    h.kubelet.shutdown().await;
+}

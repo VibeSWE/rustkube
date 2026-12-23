@@ -2250,7 +2250,7 @@ async fn node_status_loop<E: KubeletEnv>(
     let mut holds = crate::node::PodNetworkHolds::default();
     let mut unsynced_warned: Option<(tokio::time::Instant, String)> = None;
     loop {
-        if node_deleted.swap(false, Ordering::AcqRel) {
+        if node_deleted.swap(false, Ordering::AcqRel) || sh.node_shutdown.take_status_refresh() {
             reporter.invalidate();
         }
         // Snapshot network readiness epoch before `check_health` to catch concurrent gate flips.
@@ -2333,6 +2333,7 @@ async fn node_status_loop<E: KubeletEnv>(
             () = health.changed() => {}
             () = sh.deps.network.wait_ready_changed(net_ready_epoch) => {}
             () = sh.volumes_changed.notified() => {}
+            () = sh.node_shutdown.status_refresh_notified() => {}
             () = node_deleted_notify.notified() => {}
             _ = stop.changed() => return,
         }

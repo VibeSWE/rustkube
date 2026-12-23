@@ -349,6 +349,7 @@ pub(crate) async fn rejoin<E: KubeletEnv>(sh: &Arc<Shared<E>>) -> Result<RejoinR
         ));
     };
     let cordon = bounded_cordon(sh).await;
+    sh.node_shutdown.request_status_refresh();
     node_event(sh, EVENT_REJOIN, "Node rejoined: admitting pods again").await;
     Ok(RejoinReport {
         was_draining,

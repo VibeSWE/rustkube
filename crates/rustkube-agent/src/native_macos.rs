@@ -299,6 +299,7 @@ pub(crate) fn generate_seatbelt_profile(
            (sysctl-name \"kern.hostname\"))\n\
          (allow mach-lookup (global-name \"com.apple.system.logger\"))\n\
          (allow file-read-metadata (literal \"/\"))\n\
+         (allow file-read-data (literal \"/\"))\n\
          (allow file-read-metadata (subpath \"/System\"))\n\
          (allow file-read-metadata (subpath \"/usr\"))\n\
          (allow file-read* (subpath \"/usr/lib\"))\n\
@@ -405,16 +406,18 @@ pub(crate) fn validate_native_sandbox_config(cfg: &SandboxConfig) -> Result<()> 
     Ok(())
 }
 
-/// Returns `true` ONLY for the two kubelet-generated read-only `/etc/hosts` and
-/// `/etc/resolv.conf` pod mounts (`pods/<uid>/etc-hosts` and
-/// `pods/<uid>/etc-resolv.conf`), which cannot be bind-mounted without a mount
-/// namespace and are skipped rather than widening the allowed volume root.
+/// Returns `true` ONLY for the two kubelet-generated `/etc/hosts` and
+/// `/etc/resolv.conf` pod mounts (`pods/<uid>/etc-hosts`, which kubelet mounts
+/// read-write per Kubernetes semantics, and read-only `pods/<uid>/etc-resolv.conf`),
+/// which cannot be bind-mounted without a mount namespace and are skipped rather
+/// than widening the allowed volume root.
 pub(crate) fn is_kubelet_etc_mount(m: &rk_kubelet::runtime::Mount, pod_dir: &Path) -> bool {
-    if !m.kubelet_managed || m.is_host_path || !m.read_only || !m.sub_path.is_empty() {
+    if !m.kubelet_managed || m.is_host_path || !m.sub_path.is_empty() {
         return false;
     }
     (m.container_path == "/etc/hosts" && m.host_path == pod_dir.join("etc-hosts"))
-        || (m.container_path == "/etc/resolv.conf"
+        || (m.read_only
+            && m.container_path == "/etc/resolv.conf"
             && m.host_path == pod_dir.join("etc-resolv.conf"))
 }
 
@@ -1405,7 +1408,7 @@ mod tests {
                     root: None,
                     sub_path: String::new(),
                     container_path: "/etc/hosts".to_owned(),
-                    read_only: true,
+                    read_only: false,
                     non_recursive_read_only: false,
                     kubelet_managed: true,
                     atomic_writer: false,

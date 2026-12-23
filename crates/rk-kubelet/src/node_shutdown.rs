@@ -560,10 +560,32 @@ pub(crate) struct ShutdownGate {
     drain_gen: AtomicU64,
     /// Woken by every [`Self::end_drain`].
     rejoined: tokio::sync::Notify,
+    /// Set when the cached `NodeStatusReporter` snapshot must be invalidated
+    /// (e.g. on resume from host sleep or explicit rejoin).
+    status_refresh: AtomicBool,
+    /// Wakes `node_status_loop` promptly when [`Self::status_refresh`] is set.
+    status_notify: tokio::sync::Notify,
     kills: Mutex<HashMap<String, (Duration, LeaveMode)>>,
 }
 
 impl ShutdownGate {
+    /// Requests an immediate forced `Node.status` heartbeat (bypassing
+    /// `nodeStatusReportFrequency`), waking `node_status_loop`.
+    pub(crate) fn request_status_refresh(&self) {
+        self.status_refresh.store(true, Ordering::Release);
+        self.status_notify.notify_one();
+    }
+
+    /// Consumes a pending forced-refresh request, if any.
+    pub(crate) fn take_status_refresh(&self) -> bool {
+        self.status_refresh.swap(false, Ordering::AcqRel)
+    }
+
+    /// Resolves when [`Self::request_status_refresh`] is called.
+    pub(crate) fn status_refresh_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.status_notify.notified()
+    }
+
     /// New pods are rejected.
     pub(crate) fn is_active(&self) -> bool {
         self.mode().is_some()
@@ -846,6 +868,12 @@ impl<E: KubeletEnv> Manager<E> {
         if !kept {
             let _rejoined = crate::node_drain::rejoin(&self.sh).await;
         }
+        // Always force a fresh `Node.status` heartbeat on resume: while the
+        // host was suspended, the cluster's node-lifecycle controller may have
+        // marked `Ready=Unknown`, and monotonic `Instant` pauses during sleep
+        // on macOS so `nodeStatusReportFrequency` would otherwise hold off for
+        // up to 5 awake minutes.
+        self.sh.node_shutdown.request_status_refresh();
         self.rearm().await;
     }
 
