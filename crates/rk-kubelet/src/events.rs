@@ -98,6 +98,8 @@ pub mod reason {
     pub const NETWORK_POLICY_NOT_ENFORCED: &str = "NetworkPolicyNotEnforced";
     /// Sandbox / network setup error.
     pub const FAILED_CREATE_SANDBOX: &str = "FailedCreatePodSandBox";
+    /// A `ResourceClaim` of the pod could not be prepared.
+    pub const FAILED_PREPARE_DYNAMIC_RESOURCES: &str = "FailedPrepareDynamicResources";
     /// `postStart` hook failed.
     pub const FAILED_POST_START_HOOK: &str = "FailedPostStartHook";
     /// `preStop` hook failed.

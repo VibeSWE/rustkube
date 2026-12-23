@@ -712,7 +712,9 @@ impl DeviceManager {
                     .limits
                     .iter()
                     .flatten()
-                    .filter(|(name, _)| self.is_device_resource(st, name))
+                    .filter(|(name, _)| {
+                        self.is_device_resource(st, name) && !is_dra_backed(pod, &c.name, name)
+                    })
                     .filter_map(|(name, q)| Some((name.clone(), devices_in(q)?)))
                     .filter(|(_, n)| *n > 0)
                     .collect(),
@@ -1056,12 +1058,31 @@ impl DeviceAdmission<'_> {
     }
 }
 
+/// Upstream `isDRAExtendedResource`: the scheduler satisfied `container`'s
+/// request for `resource` with a `ResourceClaim`
+/// (`status.extendedResourceClaimStatus`), so the DRA manager provides the
+/// devices and no device plugin is asked for them.
+fn is_dra_backed(pod: &v1::Pod, container: &str, resource: &str) -> bool {
+    pod.status
+        .extended_resource_claim_status
+        .as_deref()
+        .and_then(|s| s.request_mappings.as_deref())
+        .is_some_and(|maps| {
+            maps.iter()
+                .any(|m| m.container_name == container && m.resource_name == resource)
+        })
+}
+
+/// The extended resources of `pod` a device plugin has to provide.
 fn extended_limits(pod: &v1::Pod) -> impl Iterator<Item = (&String, &rk_api_meta::Quantity)> {
     pod.spec
         .init_containers
         .iter()
         .chain(pod.spec.containers.iter().flatten())
-        .flat_map(|c| c.resources.limits.iter().flatten())
+        .flat_map(|c| {
+            let limits = c.resources.limits.iter().flatten();
+            limits.filter(|(name, _)| !is_dra_backed(pod, &c.name, name))
+        })
         .filter(|(name, _)| is_extended_resource_name(name))
 }
 

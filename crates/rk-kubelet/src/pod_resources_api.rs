@@ -395,6 +395,13 @@ pub(crate) fn spawn_node_daemons<E: KubeletEnv>(
 ) {
     if let Some(dra) = &sh.dra {
         tasks.push(dra.spawn_for_kubelet(sh));
+        let workers = Arc::clone(sh);
+        let wake = move |uids: &[String]| {
+            for waker in uids.iter().filter_map(|u| workers.registry.waker(u)) {
+                waker.notify_one();
+            }
+        };
+        tasks.push(dra.spawn_health_monitor(Arc::new(wake), sh.shutdown.clone()));
     }
     if let Some(h) = spawn_for_kubelet(sh) {
         tasks.push(h);

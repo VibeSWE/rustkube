@@ -25,6 +25,7 @@
 //!   `*`) gets no `NodePrepareResources` / `NodeUnprepareResources` call.
 
 mod checkpoint;
+mod health;
 mod slices;
 #[cfg(test)]
 mod tests;
@@ -120,6 +121,10 @@ struct PreparedClaim {
 }
 
 impl PreparedClaim {
+    fn is_named(&self, namespace: &str, name: &str) -> bool {
+        self.namespace == namespace && self.name == name
+    }
+
     /// `true` when every driver needing `NodePrepareResources` returned devices.
     fn complete(&self) -> bool {
         self.drivers
@@ -151,6 +156,31 @@ impl DraState {
     fn references(&self, pod_uid: &str) -> bool {
         self.claims.values().any(|c| c.pods.contains(pod_uid))
     }
+
+    /// Upstream `prepareResources`: a claim that was deleted and re-created
+    /// under the same name waits until its predecessor is unprepared.
+    fn check_predecessor(&self, target: &ClaimTarget<'_>) -> Result<()> {
+        match self
+            .claims
+            .values()
+            .find(|c| c.is_named(target.namespace, target.name) && c.uid != target.uid)
+        {
+            Some(old) => Err(predecessor_error(target.name, &old.uid)),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn predecessor_error(name: &str, old_uid: &str) -> Error {
+    err(
+        ErrorKind::Runtime,
+        format!(
+            "old ResourceClaim with same name {name} and different UID {old_uid} still exists \
+             (previous pod force-deleted?!)"
+        ),
+    )
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -176,6 +206,8 @@ pub struct DraManager {
     /// Orders checkpoint writes so a later snapshot is never overwritten.
     persist_lock: Arc<AsyncMutex<()>>,
     load_error: Option<String>,
+    /// Device health reported by the drivers.
+    health: Arc<Mutex<health::HealthCache>>,
 }
 
 impl core::fmt::Debug for DraManager {
@@ -210,6 +242,7 @@ impl DraManager {
             store: Arc::new(CheckpointDir::in_memory()),
             persist_lock: Arc::new(AsyncMutex::new(())),
             load_error: None,
+            health: Arc::default(),
         }
     }
 
@@ -422,6 +455,11 @@ impl DraManager {
                     format!("ResourceClaim {ns}/{k8s_claim_name} has empty UID"),
                 ));
             }
+            lock(&self.state).check_predecessor(&ClaimTarget {
+                namespace: ns,
+                name: &k8s_claim_name,
+                uid: &claim.metadata.uid,
+            })?;
             let drivers = driver_states(&claim, ns, &k8s_claim_name)?;
             for (driver, ds) in &drivers {
                 let needs_rpc =
@@ -461,6 +499,47 @@ impl DraManager {
         Ok(())
     }
 
+    /// Why `pod` cannot be prepared while an older pod's claims are still
+    /// being cleaned up: one of its claims was re-created under the name of a
+    /// claim this node still holds. The API is only read when a claim of that
+    /// name is held by other pods.
+    pub(crate) async fn predecessor_conflict<C: RkClient>(
+        &self,
+        client: &C,
+        ctx: &RequestContext,
+        pod: &v1::Pod,
+    ) -> Option<Error> {
+        let ns = pod.metadata.namespace.as_str();
+        for (_, name) in resolve_pod_claim_names(pod).ok()? {
+            let held = lock(&self.state)
+                .claims
+                .values()
+                .any(|c| c.is_named(ns, &name) && !c.pods.contains(&pod.metadata.uid));
+            if !held {
+                continue;
+            }
+            let claim = client
+                .get_typed::<ResourceClaimObj>(
+                    ctx,
+                    NamespaceScope::Namespaced(ns.to_owned()),
+                    &name,
+                    &GetOptions::default(),
+                )
+                .await;
+            // Not created yet, or unreadable now: checked again later.
+            let Ok(claim) = claim else { continue };
+            let target = ClaimTarget {
+                namespace: ns,
+                name: &name,
+                uid: &claim.0.metadata.uid,
+            };
+            if let Err(e) = lock(&self.state).check_predecessor(&target) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
     /// Every slot of `refs` maps to a `Prepared` claim of that name which
     /// already records `pod_uid`.
     fn pod_prepared(&self, pod_uid: &str, refs: &[(String, String)]) -> bool {
@@ -497,6 +576,7 @@ impl DraManager {
     ) -> Result<()> {
         let (todo, changed) = {
             let mut st = lock(&self.state);
+            st.check_predecessor(target)?;
             let mut changed = false;
             let entry = st.claims.entry(target.uid.to_owned()).or_insert_with(|| {
                 changed = true;

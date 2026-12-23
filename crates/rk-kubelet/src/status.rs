@@ -124,6 +124,9 @@ pub struct ContainerView {
     pub decided_failed: bool,
     /// Effective Linux container user (`containerStatuses[].user`, KEP-3619).
     pub user: Option<v1::ContainerUser>,
+    /// Health of the container's DRA devices
+    /// (`containerStatuses[].allocatedResourcesStatus`, KEP-4680).
+    pub resource_health: Vec<v1::ResourceStatus>,
 }
 
 /// Inputs to [`compute_pod_status`].
@@ -937,6 +940,7 @@ fn container_status_inner(
     let regular_init = is_init && !v.sidecar;
     let mut st = v1::ContainerStatus {
         allocated_resources: v.allocated.clone(),
+        allocated_resources_status: v.resource_health.clone(),
         name: v.name.clone(),
         image: v.started_image.clone().unwrap_or_else(|| v.image.clone()),
         image_id: v.image_id.clone(),
@@ -1691,12 +1695,14 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         volume_mounts,
         decided_failed,
         user,
+        resource_health,
     } = a;
     *sidecar == b.sidecar
         && *supports_recursive_read_only == b.supports_recursive_read_only
         && *volume_mounts == b.volume_mounts
         && *decided_failed == b.decided_failed
         && *user == b.user
+        && *resource_health == b.resource_health
         && *started == b.started
         && *ready == b.ready
         && *restart_pending == b.restart_pending
