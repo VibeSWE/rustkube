@@ -1611,6 +1611,7 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
         all_namespaces: globals.all_namespaces,
         ..DeleteArgs::default()
     };
+    let mut ignore_not_found: Option<bool> = None;
     let mut positionals: Vec<&str> = Vec::new();
     let mut idx = 0usize;
     while let Some(&arg) = rest.get(idx) {
@@ -1652,7 +1653,7 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             continue;
         }
         if let Some(inline) = match_long(arg, "--ignore-not-found") {
-            args.ignore_not_found = take_bool(&mut idx, inline, "--ignore-not-found")?;
+            ignore_not_found = Some(take_bool(&mut idx, inline, "--ignore-not-found")?);
             continue;
         }
         if let Some(inline) = match_long(arg, "--grace-period") {
@@ -1735,6 +1736,12 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
     let (resources, names) = split_positionals(&positionals);
     args.resources = resources;
     args.names = names;
+    // Like upstream, objects chosen by a selector may already be gone.
+    args.ignore_not_found = ignore_not_found.unwrap_or_else(|| {
+        args.selector
+            .as_deref()
+            .is_some_and(|selector| !selector.trim().is_empty())
+    });
     Ok(InvocationKind::Delete {
         flags: globals,
         args,
@@ -5576,6 +5583,27 @@ mod tests {
             Ok(Command::Invoke(invocation)) => invocation,
             Ok(other) => panic!("expected invocation, got {other:?}"),
             Err(error) => panic!("parse failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn delete_ignores_missing_objects_by_default_with_a_selector() {
+        for (flags, expected) in [
+            (&["-f", "a.yaml"][..], false),
+            (&["-f", "a.yaml", "-l", " "], false),
+            (&["-f", "a.yaml", "-l", "app=web"], true),
+            (&["-l", "app=web", "--ignore-not-found=false"], false),
+            (&["--ignore-not-found"], true),
+        ] {
+            let line = [&["delete"], flags].concat();
+            let Command::Invoke(invocation) = parse_full("kubectl", &line).expect("delete parse")
+            else {
+                panic!("expected invocation");
+            };
+            let InvocationKind::Delete { args, .. } = invocation.kind() else {
+                panic!("expected delete");
+            };
+            assert_eq!(args.ignore_not_found, expected, "{flags:?}");
         }
     }
 

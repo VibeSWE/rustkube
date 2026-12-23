@@ -1,5 +1,6 @@
 //! `kctl delete` command for named resources, selectors, `--all`, and manifest sources.
 
+use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -16,6 +17,7 @@ use crate::manifest::{
     namespace_for, qualified_singular_name, require_doc_name, resolve_doc_resource_async,
     singular_name, write_status_line,
 };
+use crate::mutate::{LabelRequirement, labels_match_selector, parse_label_selector};
 use crate::output::{OutputFormat, render_doc_output};
 use crate::resource_args::{ResourceArgs, parse_resource_args, validate_name};
 
@@ -39,7 +41,7 @@ pub struct DeleteArgs {
     pub kustomize: Option<PathBuf>,
     /// Optional `--load-restrictor` value for `-k`.
     pub load_restrictor: Option<String>,
-    /// Label selector expression.
+    /// Label selector expression; also filters the objects read from `filename` and `kustomize`.
     pub selector: Option<String>,
     /// Delete every resource matching the selector (or all objects of the type).
     pub all: bool,
@@ -195,13 +197,14 @@ pub async fn run_delete_with_reader(
     };
     let delete_options = build_delete_options(args, output_format.as_ref())?;
     let (targets, mut source_errors) = collect_delete_targets(ctx, client, args).await?;
-    if args.interactive {
-        if targets.is_empty() && source_errors.is_empty() {
-            return write_status_line(out, "No resources found");
-        }
-        if !targets.is_empty() && !confirm_delete(&targets, out, input)? {
-            return write_status_line(out, "deletion is cancelled");
-        }
+    if targets.is_empty()
+        && source_errors.is_empty()
+        && (args.interactive || args.selector.is_some())
+    {
+        return write_status_line(out, "No resources found");
+    }
+    if args.interactive && !targets.is_empty() && !confirm_delete(&targets, out, input)? {
+        return write_status_line(out, "deletion is cancelled");
     }
     match execute_delete_targets(
         ctx,
@@ -428,10 +431,56 @@ fn request_namespace(
         .then(|| ctx.effective_namespace(args.namespace.as_deref()))
 }
 
+/// Parses the selector that filters manifest objects; a blank one filters nothing.
+fn parse_manifest_selector(raw: Option<&str>) -> Result<Vec<LabelRequirement>, CmdError> {
+    let raw = raw.unwrap_or_default();
+    let requirements = parse_label_selector(raw)?;
+    if requirements.iter().all(LabelRequirement::is_valid) {
+        Ok(requirements)
+    } else {
+        Err(CmdError::plain(format!(
+            "the provided selector {raw:?} is not valid"
+        )))
+    }
+}
+
+/// Reads an object's labels for matching a selector.
+///
+/// A label that is not a string is an error: skipping it would make `!=` and `!key` match, and
+/// so delete, an object that upstream refuses to decode.
+fn selector_labels(doc: &DynDoc) -> Result<BTreeMap<String, String>, CmdError> {
+    let entries = doc
+        .get_field(doc.root(), "metadata")
+        .and_then(|metadata| doc.get_field(metadata, "labels"))
+        .and_then(|labels| doc.object(labels))
+        .unwrap_or_default();
+    let mut labels = BTreeMap::new();
+    for entry in entries {
+        let key = doc.entry_key(entry);
+        let value = match doc.as_str(entry.val) {
+            Some(value) => value,
+            None if doc.is_null(entry.val) => "",
+            None => {
+                return Err(err_cold(
+                    CmdErrorKind::Decode,
+                    format!(
+                        "label {key:?} of {} {:?} is not a string",
+                        doc_kind(doc).unwrap_or_default(),
+                        doc_name(doc).unwrap_or_default()
+                    ),
+                ));
+            }
+        };
+        labels.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(labels)
+}
+
 async fn collect_manifest_targets(
     ctx: &CommandContext,
     args: &DeleteArgs,
 ) -> Result<(Vec<DeleteTarget>, Vec<CmdError>), CmdError> {
+    let selector = parse_manifest_selector(args.selector.as_deref())?;
     let docs = match collect_all_source_docs_async(
         args.filename.as_deref(),
         &args.extra_filenames,
@@ -458,6 +507,16 @@ async fn collect_manifest_targets(
                 continue;
             }
         };
+        if !selector.is_empty() {
+            match selector_labels(&doc) {
+                Ok(labels) if labels_match_selector(&labels, &selector) => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            }
+        }
         let name = match require_doc_name(&doc) {
             Ok(name) => name,
             Err(error) => {

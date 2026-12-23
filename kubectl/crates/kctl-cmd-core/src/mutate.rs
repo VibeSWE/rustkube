@@ -408,6 +408,46 @@ pub(crate) struct LabelRequirement {
     op: LabelSelectorOp,
 }
 
+impl LabelRequirement {
+    /// Whether the key and values could name a real label. The parser alone is laxer, so it
+    /// accepts terms such as `app!=-web`, which every object would match.
+    pub(crate) fn is_valid(&self) -> bool {
+        let values = match &self.op {
+            LabelSelectorOp::Exists | LabelSelectorOp::NotExists => &[],
+            LabelSelectorOp::Equal(value) | LabelSelectorOp::NotEqual(value) => {
+                std::slice::from_ref(value)
+            }
+            LabelSelectorOp::In(values) | LabelSelectorOp::NotIn(values) => values.as_slice(),
+        };
+        let (prefix, name) = match self.key.split_once('/') {
+            Some((prefix, name)) => (Some(prefix), name),
+            None => (None, self.key.as_str()),
+        };
+        let is_name = |text: &str| {
+            text.len() <= 63
+                && is_label_value(text)
+                && text.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && text.ends_with(|ch: char| ch.is_ascii_alphanumeric())
+        };
+        let is_domain = |text: &str| {
+            text.len() <= 253
+                && text.split('.').all(|part| {
+                    !part.is_empty()
+                        && !part.starts_with('-')
+                        && !part.ends_with('-')
+                        && part
+                            .chars()
+                            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+                })
+        };
+        is_name(name)
+            && prefix.is_none_or(is_domain)
+            && values
+                .iter()
+                .all(|value| value.is_empty() || is_name(value))
+    }
+}
+
 fn malformed_selector(term: &str) -> CmdError {
     err_cold(
         CmdErrorKind::Usage,
@@ -637,10 +677,16 @@ pub(crate) fn manifest_matches_selector(doc: &DynDoc, requirements: &[LabelRequi
     if requirements.is_empty() {
         return true;
     }
-    let labels = doc_label_map(doc);
+    labels_match_selector(&doc_label_map(doc), requirements)
+}
+
+pub(crate) fn labels_match_selector(
+    labels: &BTreeMap<String, String>,
+    requirements: &[LabelRequirement],
+) -> bool {
     requirements
         .iter()
-        .all(|requirement| label_requirement_matches(&labels, requirement))
+        .all(|requirement| label_requirement_matches(labels, requirement))
 }
 
 fn insert_configmap_bytes(
