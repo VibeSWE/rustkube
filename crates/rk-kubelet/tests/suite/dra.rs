@@ -408,7 +408,7 @@ async fn recreated_pod_reports_the_claim_its_predecessor_still_holds() {
     let env = DraEnv::start().await;
     let old = env.create_claim_and_pod();
     env.wait_running().await;
-    assert_eq!(env.prepared(), [old.clone()]);
+    assert_eq!(env.prepared(), std::slice::from_ref(&old));
 
     env.fail_unprepare.store(true, Ordering::SeqCst);
     let api = &env.h.api;
@@ -426,7 +426,11 @@ async fn recreated_pod_reports_the_claim_its_predecessor_still_holds() {
         env.h.has_event("FailedPrepareDynamicResources", &why)
     })
     .await;
-    assert_eq!(env.prepared(), [old.clone()], "the new claim has to wait");
+    assert_eq!(
+        env.prepared(),
+        std::slice::from_ref(&old),
+        "the new claim has to wait"
+    );
 
     env.fail_unprepare.store(false, Ordering::SeqCst);
     env.wait_running().await;
