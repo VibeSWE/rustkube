@@ -193,6 +193,49 @@ class CompareTest(unittest.TestCase):
             with open(os.path.join(out, "rk-pass.txt")) as f:
                 self.assertEqual([x for x in f.read().splitlines() if not x.startswith("#")], ["[sig-a] one"])
 
+    def test_component_constraint_suffix_is_not_part_of_the_name(self):
+        n = "[sig-node] [DRA] x [KubeletMinVersion:1.34] [FeatureGate:DynamicResourceAllocation]"
+        self.assertEqual(compare.spec_name(f"[It] {n} [kubelet: [>=1.34]]"), n)
+        self.assertEqual(compare.spec_name(f"[It] {n} [etcd: [>=3.5, <4]] [kubelet: [>=1.34]]"), n)
+        self.assertEqual(compare.spec_name(f"[It] {n}"), n)
+        self.assertIsNone(compare.spec_name("[SynchronizedBeforeSuite]"))
+
+    def test_no_listed_name_looks_like_a_constraint_suffix(self):
+        # Stripping must never shorten a real spec name.
+        for n in plan.read_list(LIST):
+            self.assertEqual(compare.spec_name("[It] " + n), n)
+
+    def run_one(self, planned, rk, up):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "plan.json"), "w") as f:
+                json.dump({"tier": "features", "shards": [{"id": "s00", "names": planned}]}, f)
+            junit(os.path.join(d, "rk", "s00", "junit_01.xml"), rk)
+            junit(os.path.join(d, "up", "s00", "junit_01.xml"), up)
+            out = os.path.join(d, "out")
+            rc = compare.main(["--plan", os.path.join(d, "plan.json"), "--rk", os.path.join(d, "rk"),
+                               "--up", os.path.join(d, "up"), "--out", out])
+            with open(os.path.join(out, "counts.json")) as f:
+                counts = json.load(f)
+            with open(os.path.join(out, "summary.txt")) as f:
+                return rc, counts, f.read()
+
+    def test_gap_behind_a_constraint_suffix_is_counted(self):
+        n, ran = "[sig-node] [DRA] x [KubeletMinVersion:1.34]", "[sig-node] [DRA] x [KubeletMinVersion:1.34] [kubelet: [>=1.34]]"
+        rc, c, _ = self.run_one([n], [(ran.replace(">", "&gt;"), "fail")], [(ran.replace(">", "&gt;"), "pass")])
+        self.assertEqual((rc, c["buckets"], c["unmatched"]), (0, {"gap": 1}, 0))
+
+    def test_unmatched_names_fail_the_report(self):
+        rc, c, s = self.run_one(["[sig-a] x"], [("[sig-a] x renamed", "fail"), ("[sig-a] other", "skip")],
+                                [("[sig-a] x renamed", "pass")])
+        self.assertEqual((rc, c["buckets"], c["unmatched"]), (1, {"up-missing": 1}, 1))
+        self.assertIn("**1 specs ran under a name that is not in the plan", s)
+        self.assertIn("- [sig-a] x renamed", s)
+
+    def test_failure_without_an_upstream_result_is_listed(self):
+        _, c, s = self.run_one(["[sig-a] x", "[sig-a] y"], [("[sig-a] x", "fail"), ("[sig-a] y", "pass")], [("[sig-a] y", "pass")])
+        self.assertEqual(c["buckets"], {"up-missing": 1, "both-pass": 1})
+        self.assertIn("RustKube failures without an upstream result (1;", s)
+
     def test_without_upstream(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "plan.json"), "w") as f:

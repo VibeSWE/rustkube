@@ -369,10 +369,12 @@ jobs:
           mkdir -p rk up
           for d in dl/e2e-node-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
           for d in dl/e2e-node-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
+          rc=0  # a regression or an unmatched spec name fails the job, after the report is shown
           python3 -I tools/e2e-extended/compare.py --plan dl/e2e-node-plan/plan.json --rk rk --up up \
             --title "Node e2e [NodeConformance]: RustKube vs upstream v1.37.4" \
-            --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report
+            --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report || rc=$?
           cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: Upload report
         if: always()
