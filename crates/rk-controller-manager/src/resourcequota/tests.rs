@@ -115,6 +115,7 @@ struct Fake {
     services: Option<Vec<Service>>,
     claims: Option<Vec<PersistentVolumeClaim>>,
     resource_claims: Option<Vec<rk_api_resource::ResourceClaim>>,
+    device_classes: Option<Vec<rk_api_resource::DeviceClass>>,
     counts: BTreeMap<(&'static str, &'static str), i64>,
 }
 
@@ -142,6 +143,10 @@ impl UsageSource for Fake {
         _ns: &str,
     ) -> Result<Vec<Arc<Kube<rk_api_resource::ResourceClaim>>>, String> {
         wrap(self.resource_claims.as_ref())
+    }
+
+    async fn device_classes(&self) -> Result<Vec<Arc<Kube<rk_api_resource::DeviceClass>>>, String> {
+        wrap(self.device_classes.as_ref())
     }
 
     async fn count(&self, group: &str, resource: &str, _ns: &str) -> Result<Option<i64>, String> {
@@ -523,10 +528,210 @@ async fn resource_claim_object_count_and_device_class_usage() {
             &hard
                 .iter()
                 .map(|(n, _)| (*n).to_owned())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            &evaluator::ExtendedResources::default(),
         )
         .contains(&"count/resourceclaims.resource.k8s.io".to_owned())
     );
+}
+
+const GPU_QUOTA: [&str; 4] = [
+    "count/resourceclaims.resource.k8s.io",
+    "gpu.deviceclass.resource.k8s.io/devices",
+    "requests.deviceclass.resource.kubernetes.io/gpu",
+    "requests.example.com/gpu",
+];
+
+fn gpu_class() -> rk_api_resource::DeviceClass {
+    let mut class = rk_api_resource::DeviceClass::default();
+    class.metadata.name = "gpu".to_owned();
+    class.spec.extended_resource_name = Some("example.com/gpu".to_owned());
+    class
+}
+
+/// A claim for `n` devices of class `gpu`, created at `created` seconds.
+fn gpu_claim(name: &str, n: i64, created: i64) -> rk_api_resource::ResourceClaim {
+    use rk_api_resource::{DeviceRequest, ExactDeviceRequest};
+    let mut claim = rk_api_resource::ResourceClaim::default();
+    claim.metadata.name = name.to_owned();
+    claim.metadata.namespace = "testing".to_owned();
+    claim.metadata.creation_timestamp = Time::from_unix_seconds(created);
+    claim.spec.devices.requests = Some(vec![DeviceRequest {
+        name: "r".to_owned(),
+        exactly: Some(Box::new(ExactDeviceRequest {
+            device_class_name: "gpu".to_owned(),
+            allocation_mode: "ExactCount".to_owned(),
+            count: n,
+            ..ExactDeviceRequest::default()
+        })),
+        ..DeviceRequest::default()
+    }]);
+    claim
+}
+
+/// [`gpu_claim`] as the scheduler generates it for `pod`'s extended resources.
+fn generated_claim(name: &str, n: i64, created: i64, pod: &Pod) -> rk_api_resource::ResourceClaim {
+    let mut claim = gpu_claim(name, n, created);
+    claim.metadata.annotations = Some(BTreeMap::from([(
+        "resource.kubernetes.io/extended-resource-claim".to_owned(),
+        "true".to_owned(),
+    )]));
+    claim.metadata.owner_references = vec![rk_api_meta::OwnerReference {
+        api_version: "v1".to_owned(),
+        kind: "Pod".to_owned(),
+        name: pod.metadata.name.clone(),
+        uid: pod.metadata.uid.clone(),
+        controller: Some(true),
+        ..Default::default()
+    }];
+    claim
+}
+
+/// Upstream e2e "must run a pod with extended resource with resource quota":
+/// every container asks for one device under both names of the class; the
+/// init containers reuse devices, so the pod charges 2 of each name while its
+/// generated claim holds 4 devices.
+fn gpu_pod() -> Pod {
+    let mut p = pod("tester-1", "Running", "", "", "");
+    p.metadata.uid = "pod-uid".to_owned();
+    let requests = list(&[
+        ("example.com/gpu", "1"),
+        ("deviceclass.resource.kubernetes.io/gpu", "1"),
+    ]);
+    let ctr = |name: &str, restart: Option<&str>| Container {
+        name: name.to_owned(),
+        restart_policy: restart.map(str::to_owned),
+        resources: ResourceRequirements {
+            requests: Some(requests.clone()),
+            limits: Some(requests.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    p.spec.containers = Some(vec![ctr("main", None)]);
+    p.spec.init_containers = vec![
+        ctr("init", None),
+        ctr("sidecar", Some("Always")),
+        ctr("init-1", None),
+    ];
+    p
+}
+
+async fn gpu_usage(source: &Fake) -> (Vec<String>, Vec<String>) {
+    let hard: Vec<_> = GPU_QUOTA.iter().map(|n| (*n, "10")).collect();
+    let out = sync_resource_quota(source, &quota(&hard), NOW).await;
+    let used = out.update.unwrap().status.used.unwrap_or_default();
+    (
+        GPU_QUOTA
+            .iter()
+            .map(|n| used.get(*n).map_or("-".to_owned(), ToString::to_string))
+            .collect(),
+        out.errors,
+    )
+}
+
+fn gpu_source(pods: Vec<Pod>, claims: Vec<rk_api_resource::ResourceClaim>) -> Fake {
+    Fake {
+        pods: Some(pods),
+        resource_claims: Some(claims),
+        device_classes: Some(vec![gpu_class()]),
+        ..Fake::default()
+    }
+}
+
+/// Upstream `claimEvaluator.addExtendedResourceQuota`: devices held through
+/// claims count against the `requests.` quota of the extended resource their
+/// class backs, once.
+#[tokio::test]
+async fn claims_charge_the_extended_resource_of_their_class() {
+    let p = gpu_pod();
+    let generated = generated_claim("tester-1-extended-resources-x", 4, 1, &p);
+    let external = gpu_claim("external-claim", 1, 1);
+
+    // The upstream e2e: 4 devices of the pod plus 1 of the external claim.
+    let source = gpu_source(vec![p.clone()], vec![generated.clone(), external.clone()]);
+    assert_eq!(gpu_usage(&source).await.0, ["2", "5", "5", "5"]);
+
+    // Without a class backing it, the resource is only what pods request.
+    let mut source = gpu_source(vec![p.clone()], vec![generated.clone(), external]);
+    source.device_classes = Some(Vec::new());
+    assert_eq!(gpu_usage(&source).await.0, ["2", "5", "2", "2"]);
+
+    // The pod is gone (or terminal): the claim still holds all 4 devices.
+    let source = gpu_source(Vec::new(), vec![generated.clone()]);
+    assert_eq!(gpu_usage(&source).await.0, ["1", "4", "4", "4"]);
+    let mut done = p.clone();
+    done.status.phase = "Succeeded".to_owned();
+    let source = gpu_source(vec![done], vec![generated]);
+    assert_eq!(gpu_usage(&source).await.0, ["1", "4", "4", "4"]);
+}
+
+/// Upstream `getVerifiedPodUsage`: anyone may annotate a claim and point it at
+/// a pod, so only the claim the pod vouches for is exempt from the pod's part.
+#[tokio::test]
+async fn only_the_pods_own_claim_is_exempt() {
+    let mut p = gpu_pod();
+    let own = generated_claim("own", 4, 5, &p);
+    let later = generated_claim("later", 4, 6, &p);
+    // The pod names no claim yet: its oldest one is exempt, ties by name.
+    let source = gpu_source(vec![p.clone()], vec![later.clone(), own.clone()]);
+    assert_eq!(gpu_usage(&source).await.0, ["2", "8", "8", "8"]);
+    let mut tie = later.clone();
+    tie.metadata.creation_timestamp = own.metadata.creation_timestamp;
+    let source = gpu_source(vec![p.clone()], vec![tie, own.clone()]);
+    assert_eq!(gpu_usage(&source).await.0, ["2", "8", "8", "8"]);
+
+    // The pod names a claim: any other one is charged in full.
+    p.status.extended_resource_claim_status =
+        Some(Box::new(rk_api_core::PodExtendedResourceClaimStatus {
+            resource_claim_name: "own".to_owned(),
+            ..Default::default()
+        }));
+    let source = gpu_source(vec![p.clone()], vec![later.clone()]);
+    assert_eq!(gpu_usage(&source).await.0, ["1", "4", "6", "6"]);
+
+    // Another pod UID, a non-controller owner or no annotation: no exemption.
+    let mut uid = own.clone();
+    uid.metadata.owner_references[0].uid = "other".to_owned();
+    let mut owner = own.clone();
+    owner.metadata.owner_references[0].controller = None;
+    let mut plain = own.clone();
+    plain.metadata.annotations = None;
+    for claim in [uid, owner, plain] {
+        let source = gpu_source(vec![p.clone()], vec![claim]);
+        assert_eq!(gpu_usage(&source).await.0, ["1", "4", "6", "6"]);
+    }
+}
+
+/// A failed list never publishes the pods' share of an extended resource as
+/// the whole usage: the last value stays and the sync is retried.
+#[tokio::test]
+async fn unknown_claims_keep_the_last_extended_usage() {
+    let hard: Vec<_> = GPU_QUOTA.iter().map(|n| (*n, "10")).collect();
+    let mut stored = quota(&hard);
+    stored.status.hard = stored.spec.hard.clone();
+    stored.status.used = Some(list(&GPU_QUOTA.map(|n| (n, "5"))));
+    let p = gpu_pod();
+    for (claims, classes) in [(None, Some(vec![gpu_class()])), (Some(Vec::new()), None)] {
+        let source = Fake {
+            pods: Some(vec![p.clone()]),
+            resource_claims: claims,
+            device_classes: classes,
+            ..Fake::default()
+        };
+        let out = sync_resource_quota(&source, &stored, NOW).await;
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        let used = out
+            .update
+            .map_or(stored.status.used.clone(), |u| u.status.used)
+            .unwrap();
+        for name in [
+            "requests.example.com/gpu",
+            "requests.deviceclass.resource.kubernetes.io/gpu",
+        ] {
+            assert_eq!(used.get(name), Some(&q("5")), "{name}");
+        }
+    }
 }
 
 fn service(type_: &str, ports: &[(i32, i32)], allocate: Option<bool>) -> Service {

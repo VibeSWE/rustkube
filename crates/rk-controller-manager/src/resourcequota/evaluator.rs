@@ -12,7 +12,7 @@ use rk_api_core::{
     ScopedResourceSelectorRequirement, Service, WeightedPodAffinityTerm,
 };
 use rk_api_meta::wellknown::{Format, Quantity};
-use rk_api_resource::ResourceClaim;
+use rk_api_resource::{DeviceClass, ResourceClaim};
 
 /// `v1.ResourceList`.
 pub type ResourceList = BTreeMap<String, Quantity>;
@@ -36,6 +36,9 @@ const RESOURCE_CLAIM_DEVICE_SUFFIX: &str = ".deviceclass.resource.k8s.io/devices
 const COUNT_RESOURCE_CLAIMS: &str = "count/resourceclaims.resource.k8s.io";
 /// Upstream `resourceapi.AllocationResultsMaxSize` (worst-case count for `All`).
 const ALLOCATION_RESULTS_MAX_SIZE: i64 = 32;
+/// Upstream `resourceapi.ExtendedResourceClaimAnnotation`: `"true"` on the
+/// claim the scheduler generates for a pod's extended resources.
+const EXTENDED_RESOURCE_CLAIM_ANNOTATION: &str = "resource.kubernetes.io/extended-resource-claim";
 const BETA_STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
 
 /// `podResources`.
@@ -566,11 +569,56 @@ pub fn pod_matches_scope(
 // ResourceClaims (DRA quota evaluator: `pkg/quota/v1/evaluator/core/resource_claims.go`)
 // ---------------------------------------------------------------------------
 
-/// `claimEvaluator.MatchingResources`: the ResourceClaim object count
-/// (`count/resourceclaims.resource.k8s.io`) and the per-device-class quota
-/// names (`<class>.deviceclass.resource.k8s.io/devices`).
+/// `extendedresourcecache.ExtendedResourceCache`: which device class backs
+/// which extended resource, over the cached [`DeviceClass`]es.
+#[derive(Clone, Debug, Default)]
+pub struct ExtendedResources {
+    /// Class name -> its `spec.extendedResourceName` (classes with one).
+    by_class: BTreeMap<String, String>,
+}
+
+impl ExtendedResources {
+    /// Indexes `classes`.
+    pub fn new<'a>(classes: impl IntoIterator<Item = &'a DeviceClass>) -> Self {
+        Self {
+            by_class: classes
+                .into_iter()
+                .filter_map(|c| {
+                    let name = c.spec.extended_resource_name.as_ref()?;
+                    (!name.is_empty()).then(|| (c.metadata.name.clone(), name.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    /// `GetExtendedResource`.
+    fn of_class(&self, class: &str) -> Option<&str> {
+        self.by_class.get(class).map(String::as_str)
+    }
+
+    /// `GetDeviceClass(resource) != nil` for an explicit name.
+    fn backs(&self, resource: &str) -> bool {
+        self.by_class.values().any(|name| name == resource)
+    }
+}
+
+/// Whether quota `name` limits an extended resource (`requests.<resource>`):
+/// what a pod requests of it, and, when a device class backs the resource,
+/// what `ResourceClaim`s request of that class.
 #[must_use]
-pub fn resource_claim_matching_resources(input: &[String]) -> Vec<String> {
+pub fn is_extended_resource_quota(name: &str) -> bool {
+    is_extended_resource_name_for_quota(name)
+}
+
+/// `claimEvaluator.MatchingResources`: the ResourceClaim object count
+/// (`count/resourceclaims.resource.k8s.io`), the per-device-class quota
+/// names (`<class>.deviceclass.resource.k8s.io/devices`) and, for a class
+/// with an extended resource name, both `requests.` names of that resource.
+#[must_use]
+pub fn resource_claim_matching_resources(
+    input: &[String],
+    extended: &ExtendedResources,
+) -> Vec<String> {
     input
         .iter()
         .filter(|name| {
@@ -578,6 +626,14 @@ pub fn resource_claim_matching_resources(input: &[String]) -> Vec<String> {
                 || name
                     .strip_suffix(RESOURCE_CLAIM_DEVICE_SUFFIX)
                     .is_some_and(|class| !class.is_empty())
+                || name.strip_prefix(REQUESTS_PREFIX).is_some_and(|resource| {
+                    match resource.strip_prefix(DEVICE_CLASS_PREFIX) {
+                        Some(class) => extended.of_class(class).is_some(),
+                        None => {
+                            is_extended_resource_name_for_quota(name) && extended.backs(resource)
+                        }
+                    }
+                })
         })
         .cloned()
         .collect()
@@ -633,6 +689,105 @@ pub fn resource_claim_usage(claim: &ResourceClaim) -> ResourceList {
                 format!("{}{RESOURCE_CLAIM_DEVICE_SUFFIX}", exact.device_class_name),
                 n,
             );
+        }
+    }
+    result
+}
+
+/// The pod `claim` was generated for: the controller owner (`v1` `Pod`) of a
+/// claim annotated as an extended resource claim.
+fn extended_claim_owner(claim: &ResourceClaim) -> Option<&rk_api_meta::OwnerReference> {
+    let annotated = claim
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(EXTENDED_RESOURCE_CLAIM_ANNOTATION))
+        .is_some_and(|v| v == "true");
+    if !annotated {
+        return None;
+    }
+    claim
+        .metadata
+        .owner_references
+        .iter()
+        .find(|o| o.controller == Some(true))
+        .filter(|o| o.kind == "Pod" && o.api_version == "v1")
+}
+
+/// `getVerifiedPodUsage`: what the pod owning extended resource claim
+/// `claim` already charges, so the claim is not charged for it again. `None`
+/// when no stored pod vouches for the claim: anyone may write the annotation
+/// and an owner reference, and only one claim per pod may be exempted.
+fn verified_pod_usage(
+    claim: &ResourceClaim,
+    pods: &[&Pod],
+    claims: &[&ResourceClaim],
+    now_unix: i64,
+) -> Option<ResourceList> {
+    let owner = extended_claim_owner(claim)?;
+    let pod = pods
+        .iter()
+        .find(|p| p.metadata.name == owner.name && p.metadata.uid == owner.uid)?;
+    match pod.status.extended_resource_claim_status.as_deref() {
+        Some(status) if status.resource_claim_name != claim.metadata.name => return None,
+        Some(_) => {}
+        // The pod does not name its claim yet: only its oldest one counts.
+        None => {
+            fn age(c: &ResourceClaim) -> (i64, &str) {
+                (
+                    c.metadata.creation_timestamp.unix_seconds(),
+                    c.metadata.name.as_str(),
+                )
+            }
+            if claims.iter().any(|c| {
+                extended_claim_owner(c).is_some_and(|o| o.uid == owner.uid) && age(c) < age(claim)
+            }) {
+                return None;
+            }
+        }
+    }
+    Some(pod_usage(pod, now_unix))
+}
+
+/// `claimEvaluator.Usage` with `DRAExtendedResource`: [`resource_claim_usage`]
+/// plus, for every requested class, the `requests.` quota names of the class
+/// and of its extended resource, less what the owning pod already charges.
+#[must_use]
+pub fn resource_claim_extended_usage(
+    claim: &ResourceClaim,
+    extended: &ExtendedResources,
+    pods: &[&Pod],
+    claims: &[&ResourceClaim],
+    now_unix: i64,
+) -> ResourceList {
+    let mut result = resource_claim_usage(claim);
+    let mut requests = ResourceList::new();
+    for (name, devices) in &result {
+        let Some(class) = name
+            .strip_suffix(RESOURCE_CLAIM_DEVICE_SUFFIX)
+            .filter(|class| !class.is_empty())
+        else {
+            continue;
+        };
+        requests.insert(
+            format!("{REQUESTS_PREFIX}{DEVICE_CLASS_PREFIX}{class}"),
+            devices.clone(),
+        );
+        if let Some(resource) = extended.of_class(class) {
+            requests.insert(format!("{REQUESTS_PREFIX}{resource}"), devices.clone());
+        }
+    }
+    if requests.is_empty() {
+        return result;
+    }
+    let charged = verified_pod_usage(claim, pods, claims, now_unix).unwrap_or_default();
+    for (name, devices) in requests {
+        let rest = match charged.get(&name) {
+            Some(by_pod) => devices.checked_sub(by_pod).unwrap_or(devices),
+            None => devices,
+        };
+        if rest > count(0) {
+            result.insert(name, rest);
         }
     }
     result
