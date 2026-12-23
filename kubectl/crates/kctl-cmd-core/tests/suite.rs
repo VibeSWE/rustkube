@@ -8215,6 +8215,10 @@ async fn global_flags_user_and_cluster_forward_to_resolved_context() {
     let client = ctx.client().expect("connected client");
     assert_eq!(client.base_url(), url_b);
     assert_eq!(ctx.default_namespace(), "ns-a");
+    assert_eq!(
+        client.resolved_config().user_name.as_deref(),
+        Some("user-b")
+    );
     assert!(server_a.request_log().is_empty());
     let log = server_b.request_header_log();
     assert!(
@@ -8224,11 +8228,60 @@ async fn global_flags_user_and_cluster_forward_to_resolved_context() {
     assert!(
         log.iter().all(
             |(_method, _target, authorization, _accept_encoding, _accept)| {
-                authorization.as_deref() == Some("Bearer token-b")
+                authorization.is_none()
             },
         ),
-        "expected overridden user token on every request: {log:?}"
+        "a token must not be sent over plain HTTP: {log:?}"
     );
+}
+
+/// Upstream kubectl v1.37.3 logs in only over TLS, wherever the credentials come from.
+#[tokio::test]
+async fn credentials_are_not_sent_over_plain_http() {
+    let (server, base_url) = MockServer::start().await;
+    let tmp = TempDir::new("plain-http-credentials");
+    let ran = tmp.path().join("plugin-ran");
+    fs::write(tmp.path().join("token"), "file-token").unwrap();
+    let users = [
+        "{token: secret}".to_owned(),
+        "{tokenFile: token}".to_owned(),
+        "{username: admin, password: secret}".to_owned(),
+        format!(
+            "{{exec: {{apiVersion: client.authentication.k8s.io/v1, interactiveMode: Never, command: touch, args: [\"{}\"]}}}}",
+            ran.display()
+        ),
+    ];
+    for (index, user) in users.iter().enumerate() {
+        for token in [None, Some("flag-token".to_owned())] {
+            let kubeconfig = tmp.path().join("kubeconfig");
+            fs::write(
+                &kubeconfig,
+                format!(
+                    "apiVersion: v1\nkind: Config\ncurrent-context: c\nclusters:\n- {{name: c, cluster: {{server: \"{base_url}\"}}}}\ncontexts:\n- {{name: c, context: {{cluster: c, user: u}}}}\nusers:\n- name: u\n  user: {user}\n"
+                ),
+            )
+            .unwrap();
+            let flags = GlobalFlags {
+                kubeconfig: Some(kubeconfig),
+                cache_dir: Some(
+                    tmp.path()
+                        .join(format!("cache-{index}-{}", token.is_some())),
+                ),
+                token,
+                ..GlobalFlags::default()
+            };
+            let ctx = CommandContext::connect(&flags).await.expect("connect");
+            run_delete(&ctx, &delete_positionals(&["pod", "a"]), &mut Vec::new())
+                .await
+                .expect_err("no such pod");
+            let log = server.request_header_log();
+            assert!(log.iter().any(|(method, ..)| method == "DELETE"));
+            for (method, target, authorization, ..) in log {
+                assert_eq!(authorization, None, "{method} {target} {user}");
+            }
+        }
+    }
+    assert!(!ran.exists(), "the exec plugin must not run");
 }
 
 #[tokio::test]

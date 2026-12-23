@@ -787,6 +787,27 @@ fn apply_impersonation_overrides(user: &mut UserConfig, overrides: &Overrides) {
     }
 }
 
+/// Reports whether requests to `server` go over TLS.
+///
+/// A server URL without a scheme is not usable, so it does not count as secure.
+fn is_transport_tls(server: &str) -> bool {
+    server
+        .trim()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+/// Drops every way of logging in, but keeps impersonation, which is not a secret.
+fn clear_login(user: &mut UserConfig) {
+    *user = UserConfig {
+        impersonate: user.impersonate.take(),
+        impersonate_uid: user.impersonate_uid.take(),
+        impersonate_groups: std::mem::take(&mut user.impersonate_groups),
+        impersonate_user_extra: std::mem::take(&mut user.impersonate_user_extra),
+        ..UserConfig::default()
+    };
+}
+
 #[allow(clippy::too_many_lines)]
 fn resolve_context_inner(
     config: &KubeConfig,
@@ -959,6 +980,11 @@ fn resolve_context_inner(
             certificate_authority_path.as_deref(),
         )?,
     };
+    // Like upstream, only log in over TLS: a token, password or client certificate must not be
+    // readable on the network, and an exec plugin has nothing to run for.
+    if !is_transport_tls(server) {
+        clear_login(&mut user);
+    }
     let client_certificate_path = user
         .client_certificate
         .as_deref()
@@ -1065,6 +1091,9 @@ fn resolve_context_inner(
 }
 
 /// Resolves a kubeconfig context and overrides into a transport-ready client configuration.
+///
+/// When the server is not reached over TLS, the result carries no credentials and no exec plugin,
+/// only impersonation, as in upstream's `DirectClientConfig.ClientConfig`.
 ///
 /// Exec credential plugins are not executed here; use [`resolve_context_with_auth`] for that.
 ///
