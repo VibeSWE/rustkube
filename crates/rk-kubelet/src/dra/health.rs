@@ -263,6 +263,7 @@ impl DraManager {
                     };
                     let watch = Watch {
                         plugin: Arc::clone(&plugin),
+                        // PERF-ALLOW(spawn-in-loop): one long-lived task per registered driver.
                         task: tokio::spawn(follower.run(version)),
                     };
                     watches.insert(plugin.registration_socket.clone(), watch);
