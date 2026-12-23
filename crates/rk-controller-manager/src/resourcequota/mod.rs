@@ -294,14 +294,16 @@ async fn resource_claim_quota_usage<U: UsageSource>(
         Ok(claims) => claims,
         Err(e) => return unknown(&e, &names, matched),
     };
-    // Only extended resource usage depends on the pods.
-    let pods = if names.iter().any(|n| is_extended_resource_quota(n)) {
+    // Only extended resource usage depends on the pods. A claim charges the
+    // implicit name of its class even when `names` does not have it (the pod
+    // evaluator matched it), so every extended name of the quota counts here.
+    let pods = if extended_names.is_empty() {
+        Vec::new()
+    } else {
         match source.pods(namespace).await {
             Ok(pods) => pods,
             Err(e) => return unknown(&e, &names, matched),
         }
-    } else {
-        Vec::new()
     };
     let (claims, pods): (Vec<_>, Vec<_>) = (
         claims.iter().map(|c| &c.0).collect(),

@@ -652,10 +652,11 @@ async fn claims_charge_the_extended_resource_of_their_class() {
     let source = gpu_source(vec![p.clone()], vec![generated.clone(), external.clone()]);
     assert_eq!(gpu_usage(&source).await.0, ["2", "5", "5", "5"]);
 
-    // Without a class backing it, the resource is only what pods request.
+    // Without a class backing it, the explicit resource is only what pods
+    // request; the name derived from the class itself always applies.
     let mut source = gpu_source(vec![p.clone()], vec![generated.clone(), external]);
     source.device_classes = Some(Vec::new());
-    assert_eq!(gpu_usage(&source).await.0, ["2", "5", "2", "2"]);
+    assert_eq!(gpu_usage(&source).await.0, ["2", "5", "5", "2"]);
 
     // The pod is gone (or terminal): the claim still holds all 4 devices.
     let source = gpu_source(Vec::new(), vec![generated.clone()]);
