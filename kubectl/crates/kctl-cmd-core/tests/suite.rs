@@ -8539,6 +8539,191 @@ async fn delete_rejects_all_with_selector() {
     );
 }
 
+/// `delete` with these positional arguments, split as the command line parser splits them.
+fn delete_positionals(positionals: &[&str]) -> DeleteArgs {
+    let all_pairs = positionals.iter().all(|arg| arg.contains('/'));
+    let types = if all_pairs { positionals.len() } else { 1 };
+    let (resources, names) = positionals.split_at(types);
+    DeleteArgs {
+        resources: resources.iter().map(|&arg| arg.to_owned()).collect(),
+        names: names.iter().map(|&arg| arg.to_owned()).collect(),
+        wait: false,
+        ..DeleteArgs::default()
+    }
+}
+
+/// Runs `delete` with pods `a` and `b` and service `a` present, and returns the DELETE paths sent.
+async fn delete_and_log(env: &TestEnv, args: &DeleteArgs) -> (Result<(), CmdError>, Vec<String>) {
+    for (resource, kind, name) in [
+        ("pods", "Pod", "a"),
+        ("pods", "Pod", "b"),
+        ("services", "Service", "a"),
+    ] {
+        let json = format!(
+            r#"{{"apiVersion":"v1","kind":"{kind}","metadata":{{"name":"{name}","namespace":"default"}}}}"#
+        );
+        env.server
+            .seed_object("", "v1", resource, Some("default"), name, &json);
+    }
+    env.server.clear_log();
+    let result = run_delete(&env.ctx, args, &mut Vec::new()).await;
+    let deleted = env
+        .server
+        .request_log()
+        .into_iter()
+        .filter(|(method, _)| method == "DELETE")
+        .map(|(_, target)| target.split('?').next().unwrap_or_default().to_owned())
+        .collect();
+    (result, deleted)
+}
+
+const TOO_MANY_SLASHES: &str = "arguments in resource/name form may not have more than one slash";
+const NOT_ONE_PAIR: &str = "arguments in resource/name form must have a single resource and name";
+const MIXED_FORMS: &str = "there is no need to specify a resource type as a separate argument when passing arguments in resource/name form (e.g. 'kubectl get resource/<resource_name>' instead of 'kubectl get resource resource/<resource_name>'";
+const NAME_WITH_SELECTOR: &str = "name cannot be provided when a selector is specified";
+const PAIR_WITH_SELECTOR: &str =
+    "selectors and the all flag cannot be used when passing resource/name arguments";
+const NAME_ACROSS_NAMESPACES: &str = "a resource cannot be retrieved by name across all namespaces";
+
+/// Expected errors are what upstream kubectl v1.37.3 prints for the same command.
+#[tokio::test]
+async fn delete_rejects_malformed_arguments_before_any_request() {
+    let env = setup_env().await;
+    let cases: &[(&[&str], &str)] = &[
+        (&["pod/a,pod/b"], TOO_MANY_SLASHES),
+        (&["pod/a/b"], TOO_MANY_SLASHES),
+        (&["pod/a", "pod/a/b"], TOO_MANY_SLASHES),
+        (&["pod,svc", "a/b"], TOO_MANY_SLASHES),
+        (&["pod", "a", "pod/b"], MIXED_FORMS),
+        (&["pod/a", "b"], MIXED_FORMS),
+        (&["pod/"], NOT_ONE_PAIR),
+        (&["/a"], NOT_ONE_PAIR),
+        (&["pod,svc/a"], NOT_ONE_PAIR),
+        (&["pod,", "a"], NOT_ONE_PAIR),
+        (
+            &[" pod ", "a"],
+            "the server doesn't have a resource type \" pod \"",
+        ),
+        (
+            &["pod, svc", "a"],
+            "the server doesn't have a resource type \" svc\"",
+        ),
+        (&["", "a"], "the server doesn't have a resource type \"\""),
+        (&["all", "a"], "you must specify only one resource"),
+        // An empty name would otherwise address, and delete, the whole collection.
+        (&["pod", ""], "resource name may not be empty"),
+        (&["pod", "a", ""], "resource name may not be empty"),
+        (
+            &["pod", ".."],
+            "invalid resource name \"..\": [may not be '..']",
+        ),
+        (
+            &["pod", "a%b"],
+            "invalid resource name \"a%b\": [may not contain '%']",
+        ),
+    ];
+    for (positionals, message) in cases {
+        let (result, deleted) = delete_and_log(&env, &delete_positionals(positionals)).await;
+        assert_eq!(deleted, Vec::<String>::new(), "{positionals:?}");
+        let error = result.expect_err("malformed arguments must fail");
+        assert_eq!(error.to_string(), *message, "{positionals:?}");
+        assert_eq!(error.exit_code(), 1, "{positionals:?}");
+    }
+    // Unknown types, including categories used as a type or spelled in another case.
+    for positionals in [&["all/a"][..], &["ALL", "a"], &["pod/a", "bogus/b"]] {
+        let (result, deleted) = delete_and_log(&env, &delete_positionals(positionals)).await;
+        assert_eq!(deleted, Vec::<String>::new(), "{positionals:?}");
+        let error = result.expect_err("unknown type must fail").to_string();
+        assert!(
+            error.contains("the server doesn't have a resource type"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delete_sends_one_request_per_named_object() {
+    let env = setup_env().await;
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["pod/a"], &["pods/a"]),
+        (&["pod", "a", "b"], &["pods/a", "pods/b"]),
+        (&["pod/a", "svc/a"], &["pods/a", "services/a"]),
+        (&["pod,pod", "a"], &["pods/a"]),
+        (&["pod,svc", "a"], &["pods/a", "services/a"]),
+    ];
+    for (positionals, objects) in cases {
+        let (result, deleted) = delete_and_log(&env, &delete_positionals(positionals)).await;
+        result.expect("delete");
+        let expected: Vec<String> = objects
+            .iter()
+            .map(|object| format!("/api/v1/namespaces/default/{object}"))
+            .collect();
+        assert_eq!(deleted, expected, "{positionals:?}");
+    }
+}
+
+#[tokio::test]
+async fn delete_rejects_arguments_that_conflict_with_flags() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("delete-args");
+    let manifest = tmp.path().join("pod.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: b\n",
+    )
+    .unwrap();
+    type SetFlag<'a> = &'a dyn Fn(&mut DeleteArgs);
+    let all: SetFlag<'_> = &|args| args.all = true;
+    let selector: SetFlag<'_> = &|args| args.selector = Some("app=web".to_owned());
+    let blank_selector: SetFlag<'_> = &|args| args.selector = Some(" ".to_owned());
+    let all_namespaces: SetFlag<'_> = &|args| args.all_namespaces = true;
+    let filename: SetFlag<'_> = &|args| args.filename = Some(manifest.clone());
+    let cases: &[(&[&str], SetFlag<'_>, &str)] = &[
+        (&["pod", "a"], all, NAME_WITH_SELECTOR),
+        (&["pod", "a"], selector, NAME_WITH_SELECTOR),
+        (&["pod/a"], all, PAIR_WITH_SELECTOR),
+        (&["pod/a"], selector, PAIR_WITH_SELECTOR),
+        (
+            &["pod"],
+            blank_selector,
+            "usage error: resource(s) were provided, but no name, --all, or -l selector was specified",
+        ),
+        (&["pod", "a"], all_namespaces, NAME_ACROSS_NAMESPACES),
+        (&["pod/a"], all_namespaces, NAME_ACROSS_NAMESPACES),
+        (
+            &["pod", "a"],
+            filename,
+            "when paths, URLs, or stdin is provided as input, you may not specify resource arguments as well",
+        ),
+        (
+            &["pod/a"],
+            filename,
+            "resource/name arguments cannot be provided when a path is specified",
+        ),
+    ];
+    for (positionals, set_flag, message) in cases {
+        let mut args = delete_positionals(positionals);
+        set_flag(&mut args);
+        let (result, deleted) = delete_and_log(&env, &args).await;
+        assert_eq!(deleted, Vec::<String>::new(), "{positionals:?}: {message}");
+        let error = result.expect_err("conflicting arguments must fail");
+        assert_eq!(error.to_string(), *message, "{positionals:?}");
+    }
+
+    // Repeated types are listed, and their objects deleted, once.
+    let mut args = delete_positionals(&["pod,po"]);
+    args.all = true;
+    let (result, deleted) = delete_and_log(&env, &args).await;
+    result.expect("delete --all");
+    assert_eq!(
+        deleted,
+        [
+            "/api/v1/namespaces/default/pods/a",
+            "/api/v1/namespaces/default/pods/b"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn get_crd_output_name_uses_lowercase_kind_with_group() {
     let env = setup_env().await;

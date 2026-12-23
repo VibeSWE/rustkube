@@ -17,14 +17,17 @@ use crate::manifest::{
     singular_name, write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
+use crate::resource_args::{ResourceArgs, parse_resource_args, validate_name};
 
 /// Arguments for the `delete` command.
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct DeleteArgs {
-    /// Resource type tokens (comma-separated, `resource/name` syntax supported).
+    /// Leading positional arguments: resource types (comma-separated) or `resource/name` pairs.
+    ///
+    /// `resources` followed by `names` is the command line's positional arguments, unmodified.
     pub resources: Vec<String>,
-    /// Object names to delete for the requested resource(s).
+    /// Remaining positional arguments: object names for the requested resource(s).
     pub names: Vec<String>,
     /// Manifest file, directory, or `-` for stdin.
     pub filename: Option<PathBuf>,
@@ -253,69 +256,176 @@ fn build_delete_options(
     Ok(delete_options)
 }
 
+/// Resolves every argument to the objects to delete; nothing is deleted until all of them are valid.
 async fn collect_delete_targets(
     ctx: &CommandContext,
     client: &KubeClient,
     args: &DeleteArgs,
 ) -> Result<(Vec<DeleteTarget>, Vec<CmdError>), CmdError> {
+    let positionals: Vec<&str> = args
+        .resources
+        .iter()
+        .chain(&args.names)
+        .map(String::as_str)
+        .collect();
+    let parsed = parse_resource_args(&positionals)?;
     if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
+        if !positionals.is_empty() {
+            return Err(CmdError::plain(match parsed {
+                ResourceArgs::Pairs(_) => {
+                    "resource/name arguments cannot be provided when a path is specified"
+                }
+                ResourceArgs::Types { .. } => {
+                    "when paths, URLs, or stdin is provided as input, you may not specify \
+                     resource arguments as well"
+                }
+            }));
+        }
         return collect_manifest_targets(ctx, args).await;
     }
-    if args.resources.is_empty() {
-        return Err(err_cold(
-            CmdErrorKind::Usage,
-            "you must specify the type of resource to delete",
-        ));
-    }
-    let mut targets = Vec::new();
-    let any_names = !args.names.is_empty();
-    for raw in &args.resources {
-        for part in raw.split(',') {
-            let token = part.trim();
-            if token.is_empty() {
-                continue;
+    // Like upstream, a blank selector is no selector: it must not select everything.
+    let selector = args
+        .selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let selecting = args.all || selector.is_some();
+    let targets = match parsed {
+        ResourceArgs::Pairs(_) if selecting => {
+            return Err(CmdError::plain(
+                "selectors and the all flag cannot be used when passing resource/name arguments",
+            ));
+        }
+        ResourceArgs::Pairs(pairs) => collect_pair_targets(ctx, args, pairs).await?,
+        ResourceArgs::Types { types, .. } if types.is_empty() => {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "you must specify the type of resource to delete",
+            ));
+        }
+        ResourceArgs::Types { names, .. } if selecting && !names.is_empty() => {
+            return Err(CmdError::plain(
+                "name cannot be provided when a selector is specified",
+            ));
+        }
+        ResourceArgs::Types { types, names } => {
+            let resources = resolve_types(ctx, &types).await?;
+            if selecting {
+                collect_selected_targets(ctx, client, args, selector, &resources).await?
+            } else if names.is_empty() {
+                return Err(err_cold(
+                    CmdErrorKind::Usage,
+                    "resource(s) were provided, but no name, --all, or -l selector was specified",
+                ));
+            } else {
+                let [resource] = resources.as_slice() else {
+                    return Err(CmdError::plain("you must specify only one resource"));
+                };
+                names
+                    .into_iter()
+                    .map(|name| named_target(ctx, args, resource, name))
+                    .collect::<Result<_, _>>()?
             }
-            let (resource_token, inline_name) = match token.split_once('/') {
-                Some((resource, name)) if !resource.is_empty() && !name.is_empty() => {
-                    (resource, Some(name.to_owned()))
-                }
-                _ => (token, None),
-            };
-            match ctx.resolve_resource(resource_token).await {
-                Ok(resource) => {
-                    collect_resource_targets(
-                        ctx,
-                        client,
-                        &resource,
-                        inline_name,
-                        any_names,
-                        args,
-                        &mut targets,
-                    )
-                    .await?;
-                }
-                Err(resolve_err) => {
-                    let expanded = ctx.mapper().expand_category(resource_token);
-                    if expanded.is_empty() {
-                        return Err(resolve_err);
-                    }
-                    for resource in expanded {
-                        collect_resource_targets(
-                            ctx,
-                            client,
-                            &resource.clone(),
-                            inline_name.clone(),
-                            any_names,
-                            args,
-                            &mut targets,
-                        )
-                        .await?;
+        }
+    };
+    Ok((targets, Vec::new()))
+}
+
+/// Resolves one type token exactly as written; the mapper alone would ignore padding.
+async fn resolve_type(ctx: &CommandContext, token: &str) -> Result<ApiResource, CmdError> {
+    if token.is_empty() || token.trim() != token {
+        return Err(CmdError::plain(format!(
+            "the server doesn't have a resource type {token:?}"
+        )));
+    }
+    ctx.resolve_resource(token).await
+}
+
+/// Resolves type tokens, expanding categories such as `all`, to distinct resources.
+async fn resolve_types(
+    ctx: &CommandContext,
+    tokens: &[String],
+) -> Result<Vec<ApiResource>, CmdError> {
+    let expand = |token: &String| -> Vec<ApiResource> {
+        // The mapper ignores case in category names; upstream does not.
+        ctx.mapper()
+            .expand_category(token)
+            .into_iter()
+            .filter(|resource| resource.categories.contains(token))
+            .cloned()
+            .collect()
+    };
+    let mut out: Vec<ApiResource> = Vec::new();
+    for token in tokens {
+        let mut resolved = expand(token);
+        if resolved.is_empty() {
+            match resolve_type(ctx, token).await {
+                Ok(resource) => resolved.push(resource),
+                Err(error) => {
+                    // The failed lookup may have refreshed discovery.
+                    resolved = expand(token);
+                    if resolved.is_empty() {
+                        return Err(error);
                     }
                 }
             }
         }
+        for resource in resolved {
+            if !out.iter().any(|seen| seen.gvr() == resource.gvr()) {
+                out.push(resource);
+            }
+        }
     }
-    Ok((targets, Vec::new()))
+    Ok(out)
+}
+
+async fn collect_pair_targets(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+    pairs: Vec<(String, String)>,
+) -> Result<Vec<DeleteTarget>, CmdError> {
+    let mut resolved: Vec<(String, ApiResource)> = Vec::new();
+    let mut targets = Vec::with_capacity(pairs.len());
+    for (token, name) in pairs {
+        let known = resolved.iter().find(|(seen, _)| *seen == token);
+        let resource = if let Some((_, resource)) = known {
+            resource.clone()
+        } else {
+            let resource = resolve_type(ctx, &token).await?;
+            resolved.push((token, resource.clone()));
+            resource
+        };
+        targets.push(named_target(ctx, args, &resource, name)?);
+    }
+    Ok(targets)
+}
+
+fn named_target(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+    resource: &ApiResource,
+    name: String,
+) -> Result<DeleteTarget, CmdError> {
+    validate_name(&name)?;
+    if resource.is_namespaced() && args.all_namespaces {
+        return Err(CmdError::plain(
+            "a resource cannot be retrieved by name across all namespaces",
+        ));
+    }
+    Ok(DeleteTarget {
+        resource: resource.clone(),
+        namespace: request_namespace(ctx, args, resource),
+        name,
+    })
+}
+
+fn request_namespace(
+    ctx: &CommandContext,
+    args: &DeleteArgs,
+    resource: &ApiResource,
+) -> Option<String> {
+    (resource.is_namespaced() && !args.all_namespaces)
+        .then(|| ctx.effective_namespace(args.namespace.as_deref()))
 }
 
 async fn collect_manifest_targets(
@@ -371,72 +481,40 @@ async fn collect_manifest_targets(
     Ok((targets, errors))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn collect_resource_targets(
+async fn collect_selected_targets(
     ctx: &CommandContext,
     client: &KubeClient,
-    resource: &ApiResource,
-    inline_name: Option<String>,
-    any_names: bool,
     args: &DeleteArgs,
-    targets: &mut Vec<DeleteTarget>,
-) -> Result<(), CmdError> {
-    let namespace = if resource.is_namespaced() {
-        if args.all_namespaces {
-            None
-        } else {
-            Some(ctx.effective_namespace(args.namespace.as_deref()))
-        }
-    } else {
-        None
-    };
-    if let Some(name) = inline_name {
-        targets.push(DeleteTarget {
-            resource: resource.clone(),
-            namespace,
-            name,
-        });
-        return Ok(());
-    }
-    if any_names {
-        for name in &args.names {
-            targets.push(DeleteTarget {
-                resource: resource.clone(),
-                namespace: namespace.clone(),
-                name: name.clone(),
-            });
-        }
-        return Ok(());
-    }
-    if args.selector.is_none() && !args.all {
-        return Err(err_cold(
-            CmdErrorKind::Usage,
-            "resource(s) were provided, but no name, --all, or -l selector was specified",
-        ));
-    }
+    selector: Option<&str>,
+    resources: &[ApiResource],
+) -> Result<Vec<DeleteTarget>, CmdError> {
     let list_options = ListOptions {
-        label_selector: args.selector.clone(),
+        label_selector: selector.map(str::to_owned),
         ..ListOptions::default()
     };
-    let docs = client
-        .list_all_pages(&resource.gvr(), namespace.as_deref(), &list_options)
-        .await?;
-    for doc in docs {
-        let Some(name) = doc_name(&doc) else {
-            continue;
-        };
-        let item_ns = if resource.is_namespaced() {
-            doc_namespace(&doc).or(namespace.as_deref())
-        } else {
-            None
-        };
-        targets.push(DeleteTarget {
-            resource: resource.clone(),
-            namespace: item_ns.map(str::to_owned),
-            name: name.to_owned(),
-        });
+    let mut targets = Vec::new();
+    for resource in resources {
+        let namespace = request_namespace(ctx, args, resource);
+        let docs = client
+            .list_all_pages(&resource.gvr(), namespace.as_deref(), &list_options)
+            .await?;
+        for doc in docs {
+            let Some(name) = doc_name(&doc) else {
+                continue;
+            };
+            let item_ns = if resource.is_namespaced() {
+                doc_namespace(&doc).or(namespace.as_deref())
+            } else {
+                None
+            };
+            targets.push(DeleteTarget {
+                resource: resource.clone(),
+                namespace: item_ns.map(str::to_owned),
+                name: name.to_owned(),
+            });
+        }
     }
-    Ok(())
+    Ok(targets)
 }
 
 fn confirm_delete(

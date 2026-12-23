@@ -19,6 +19,7 @@ pub mod meta_ops;
 pub mod mutate;
 pub mod output;
 pub mod patch;
+mod resource_args;
 mod value;
 pub mod wait;
 
