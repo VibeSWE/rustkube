@@ -8848,6 +8848,94 @@ async fn delete_interactive_prompts_and_respects_answer() {
     assert!(env.server.stored_json("configmaps", "cm-two").is_none());
 }
 
+/// Expected results are what upstream kubectl v1.37.3 does with the same manifest and selector.
+#[tokio::test]
+async fn delete_filename_with_selector_deletes_only_matching_objects() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("delete-selector");
+    let pod = |name: &str, labels: &str| {
+        format!(
+            "apiVersion: v1\nkind: Pod\nmetadata: {{name: {name}, namespace: default, labels: {labels}}}\n"
+        )
+    };
+    let pods = [
+        pod("a", "{app: web, tier: front}"),
+        pod("b", "{app: db}"),
+        pod("c", "{}"),
+    ]
+    .join("---\n");
+    let write = |name: &str, text: &str| {
+        let path = tmp.path().join(name);
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let stream = write("pods.yaml", &pods);
+    write("kustomization.yaml", "resources: [pods.yaml]\n");
+    let list = write(
+        "list.yaml",
+        "{apiVersion: v1, kind: List, items: [{apiVersion: v1, kind: Pod, metadata: {name: a, labels: {app: web}}}, {apiVersion: v1, kind: Pod, metadata: {name: b, labels: {app: db}}}]}",
+    );
+    let number = write("number.yaml", &pod("a", "{app: 1}"));
+    let null = write("null.yaml", &pod("a", "{app: null}"));
+    let from_file = |path: &Path, selector: &str| DeleteArgs {
+        filename: Some(path.to_owned()),
+        selector: Some(selector.to_owned()),
+        wait: false,
+        ..DeleteArgs::default()
+    };
+    let from_kustomize = |selector: &str| DeleteArgs {
+        filename: None,
+        kustomize: Some(tmp.path().to_owned()),
+        ..from_file(&stream, selector)
+    };
+    // `None` means the command must fail; nothing may be deleted then.
+    let cases: Vec<(DeleteArgs, Option<&[&str]>)> = vec![
+        (from_file(&stream, "app=web"), Some(&["a"])),
+        (from_file(&stream, " app==web,tier=front "), Some(&["a"])),
+        (from_file(&stream, "app!=web"), Some(&["b", "c"])),
+        (from_file(&stream, "app in (web, db)"), Some(&["a", "b"])),
+        (from_file(&stream, "app notin (web)"), Some(&["b", "c"])),
+        (from_file(&stream, "app"), Some(&["a", "b"])),
+        (from_file(&stream, "!app"), Some(&["c"])),
+        (from_file(&stream, "app=none"), Some(&[])),
+        (from_file(&stream, " "), Some(&["a", "b", "c"])),
+        (from_file(&list, "app=web"), Some(&["a"])),
+        (from_kustomize("app=web"), Some(&["a"])),
+        (from_file(&null, "!app"), Some(&[])),
+        (from_file(&number, "app!=web"), None),
+        (from_file(&stream, "=web"), None),
+        (from_file(&stream, "app!=-web"), None),
+        (from_file(&stream, "!-app"), None),
+        (from_file(&stream, "a/b/c!=web"), None),
+    ];
+    for (args, expected) in cases {
+        let selector = args.selector.clone().unwrap();
+        for name in ["a", "b", "c"] {
+            let json = pod_json(name, "web", "Running", "", 0, true);
+            env.server
+                .seed_object("", "v1", "pods", Some("default"), name, &json);
+        }
+        env.server.clear_log();
+        let mut out = Vec::new();
+        let result = run_delete(&env.ctx, &args, &mut out).await;
+        let deleted: Vec<String> = env
+            .server
+            .request_log()
+            .into_iter()
+            .filter(|(method, _)| method == "DELETE")
+            .map(|(_, target)| {
+                let path = target.split('?').next().unwrap_or_default();
+                path.replace("/api/v1/namespaces/default/pods/", "")
+            })
+            .collect();
+        assert_eq!(deleted, expected.unwrap_or_default(), "{selector}");
+        assert_eq!(result.is_ok(), expected.is_some(), "{selector}: {result:?}");
+        if expected.is_some_and(<[&str]>::is_empty) {
+            assert_eq!(text_of(&out), "No resources found\n", "{selector}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn apply_server_side_upgrades_and_updates_csa_last_applied_annotation() {
     let env = setup_env().await;
