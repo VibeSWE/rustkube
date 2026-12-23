@@ -1284,6 +1284,108 @@ fn token_override_skips_exec_plugin_and_clears_exec() {
     assert!(!marker.exists(), "exec plugin must not be invoked");
 }
 
+/// Upstream `DirectClientConfig.ClientConfig` reads the user's login only when the server is
+/// reached over TLS, and impersonation always.
+#[test]
+fn credentials_are_resolved_only_for_a_tls_server() {
+    let tmp = TempDir::new("tls-only-login");
+    let marker = tmp.path().join("exec-ran");
+    let script = write_script(
+        tmp.path(),
+        "plugin.sh",
+        &format!(
+            "#!/bin/sh\nprintf ran > '{}'\nprintf '{{\"apiVersion\":\"{EXEC_API_VERSION_V1}\",\"kind\":\"ExecCredential\",\"status\":{{\"token\":\"t\"}}}}'\n",
+            marker.display()
+        ),
+    );
+    let token_file = tmp.path().join("token");
+    fs::write(&token_file, "file-token").unwrap();
+    let secret = || Some(SecretBytes::new(b"pem".to_vec()));
+    let logins = [
+        UserConfig {
+            token: Some(SecretString::new("t")),
+            ..UserConfig::default()
+        },
+        UserConfig {
+            token_file: Some(token_file.to_string_lossy().into_owned()),
+            ..UserConfig::default()
+        },
+        UserConfig {
+            username: Some("admin".to_owned()),
+            password: Some(SecretString::new("p")),
+            ..UserConfig::default()
+        },
+        UserConfig {
+            client_certificate_data: secret(),
+            client_key_data: secret(),
+            ..UserConfig::default()
+        },
+        UserConfig {
+            exec: Some(ExecConfig {
+                api_version: EXEC_API_VERSION_V1.to_owned(),
+                command: script.to_string_lossy().into_owned(),
+                interactive_mode: Some("Never".to_owned()),
+                ..ExecConfig::default()
+            }),
+            ..UserConfig::default()
+        },
+    ];
+    let flags = Overrides {
+        token: Some(SecretString::new("flag")),
+        username: Some("flag".to_owned()),
+        password: Some("flag".to_owned()),
+        client_certificate: Some(token_file.to_string_lossy().into_owned()),
+        client_key: Some(token_file.to_string_lossy().into_owned()),
+        ..Overrides::default()
+    };
+    for (server, tls) in [
+        ("http://127.0.0.1:1", false),
+        ("HTTP://127.0.0.1:1", false),
+        (" http://127.0.0.1:1", false),
+        ("https.example:1", false),
+        ("https://127.0.0.1:1", true),
+        ("HTTPS://127.0.0.1:1", true),
+    ] {
+        for login in &logins {
+            for overrides in [&Overrides::default(), &flags] {
+                let mut config = KubeConfig::default();
+                config.users.insert(
+                    "u".to_owned(),
+                    UserConfig {
+                        impersonate: Some("someone".to_owned()),
+                        impersonate_uid: Some("7".to_owned()),
+                        impersonate_groups: vec!["g".to_owned()],
+                        impersonate_user_extra: vec![("k".to_owned(), "v".to_owned())],
+                        ..login.clone()
+                    },
+                );
+                let overrides = Overrides {
+                    server: Some(server.to_owned()),
+                    user: Some("u".to_owned()),
+                    ..overrides.clone()
+                };
+                let resolved =
+                    resolve_context_with_auth(&config, &overrides, &mut ExecAuth::new()).unwrap();
+                let has_login = resolved.token.is_some()
+                    || resolved.username.is_some()
+                    || resolved.password.is_some()
+                    || resolved.client_certificate_data.is_some()
+                    || resolved.client_certificate_path.is_some()
+                    || resolved.client_key_data.is_some()
+                    || resolved.client_key_path.is_some()
+                    || resolved.exec.is_some()
+                    || resolved.exec_credential.is_some();
+                assert_eq!(has_login, tls, "{server} {login:?}");
+                assert_eq!(resolved.impersonate.as_deref(), Some("someone"));
+                assert_eq!(resolved.impersonate_uid.as_deref(), Some("7"));
+                assert_eq!(resolved.impersonate_groups, ["g"]);
+                assert_eq!(resolved.impersonate_user_extra.len(), 1);
+            }
+        }
+        assert_eq!(marker.exists(), tls, "exec plugin and {server}");
+    }
+}
+
 #[test]
 fn static_kubeconfig_credentials_take_precedence_over_exec() {
     let tmp = TempDir::new("static-over-exec");
