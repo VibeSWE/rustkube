@@ -8724,6 +8724,146 @@ async fn delete_rejects_arguments_that_conflict_with_flags() {
     );
 }
 
+/// Expected errors are what upstream kubectl v1.37.3 prints for the same namespace or name.
+#[tokio::test]
+async fn delete_rejects_unusable_path_segments_before_any_request() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("delete-segments");
+    let manifest = |file: &str, objects: &[(&str, &str, &str)]| {
+        let path = tmp.path().join(file);
+        let docs: Vec<String> = objects
+            .iter()
+            .map(|(kind, namespace, name)| {
+                format!(
+                    "apiVersion: v1\nkind: {kind}\nmetadata: {{name: \"{name}\", namespace: \"{namespace}\"}}\n"
+                )
+            })
+            .collect();
+        fs::write(&path, docs.join("---\n")).unwrap();
+        DeleteArgs {
+            filename: Some(path),
+            wait: false,
+            ..DeleteArgs::default()
+        }
+    };
+    let in_namespace = |mut args: DeleteArgs, namespace: &str| {
+        args.namespace = Some(namespace.to_owned());
+        args
+    };
+    let all = |types: &str| DeleteArgs {
+        all: true,
+        ..delete_positionals(&[types])
+    };
+    let slash = "invalid namespace \"a/b\": [may not contain '/']";
+    let mut cases = vec![
+        (
+            in_namespace(delete_positionals(&["pod", "a"]), "a/b"),
+            slash,
+        ),
+        (in_namespace(delete_positionals(&["pod/a"]), "a/b"), slash),
+        // Every target is checked first, so the valid node is not deleted either.
+        (
+            in_namespace(delete_positionals(&["node/web", "svc/a"]), "a/b"),
+            slash,
+        ),
+        (in_namespace(all("pod"), "a/b"), slash),
+        (in_namespace(all("node,pod"), "a/b"), slash),
+        (
+            in_namespace(
+                DeleteArgs {
+                    selector: Some("app=web".to_owned()),
+                    ..delete_positionals(&["pod"])
+                },
+                "a/b",
+            ),
+            slash,
+        ),
+        (
+            in_namespace(manifest("flag.yaml", &[("Pod", "", "a")]), "a/b"),
+            slash,
+        ),
+        (
+            manifest(
+                "mixed.yaml",
+                &[("Pod", "default", "a"), ("Pod", "a/b", "b")],
+            ),
+            slash,
+        ),
+    ];
+    for (namespace, message) in [
+        (".", "invalid namespace \".\": [may not be '.']"),
+        ("..", "invalid namespace \"..\": [may not be '..']"),
+        ("a%b", "invalid namespace \"a%b\": [may not contain '%']"),
+        (
+            "a/b%c",
+            "invalid namespace \"a/b%c\": [may not contain '/' may not contain '%']",
+        ),
+    ] {
+        cases.push((
+            in_namespace(delete_positionals(&["pod", "a"]), namespace),
+            message,
+        ));
+        let file = format!("bad-{}.yaml", cases.len());
+        cases.push((manifest(&file, &[("Pod", namespace, "a")]), message));
+    }
+    cases.push((
+        manifest(
+            "dots.yaml",
+            &[("Pod", "default", "a"), ("Pod", "default", "..")],
+        ),
+        "invalid resource name \"..\": [may not be '..']",
+    ));
+    cases.push((
+        manifest("slash.yaml", &[("Pod", "default", "a/b")]),
+        "invalid resource name \"a/b\": [may not contain '/']",
+    ));
+    for (args, message) in &cases {
+        let (result, deleted) = delete_and_log(&env, args).await;
+        assert_eq!(deleted, Vec::<String>::new(), "{args:?}");
+        let listed = env
+            .server
+            .request_log()
+            .into_iter()
+            .find(|(_, target)| target.contains("/namespaces/"));
+        assert_eq!(listed, None, "{args:?}");
+        let error = result.expect_err("unusable path segment must fail");
+        assert_eq!(error.to_string(), *message, "{args:?}");
+        assert_eq!(error.exit_code(), 1);
+    }
+
+    // A namespace taken from the kubeconfig context is checked too.
+    let kubeconfig = tmp.path().join("kubeconfig");
+    let text = fs::read_to_string(env._tmp.path().join("kubeconfig")).unwrap();
+    fs::write(
+        &kubeconfig,
+        text.replace("namespace: default", "namespace: a/b"),
+    )
+    .unwrap();
+    let flags = GlobalFlags {
+        kubeconfig: Some(kubeconfig),
+        cache_dir: Some(tmp.path().join("cache")),
+        ..GlobalFlags::default()
+    };
+    let ctx = CommandContext::connect(&flags).await.expect("connect");
+    let error = run_delete(&ctx, &delete_positionals(&["pod", "a"]), &mut Vec::new())
+        .await
+        .expect_err("bad default namespace");
+    assert_eq!(error.to_string(), slash);
+
+    // The namespace is not part of a cluster-scoped object's path, so it does not matter there.
+    for args in [
+        in_namespace(delete_positionals(&["node", "web"]), "a/b"),
+        in_namespace(all("node"), "a/b"),
+        manifest("node.yaml", &[("Node", "a/b", "web")]),
+    ] {
+        let node = r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"web"}}"#;
+        env.server.seed_object("", "v1", "nodes", None, "web", node);
+        let (result, deleted) = delete_and_log(&env, &args).await;
+        result.expect("cluster-scoped delete");
+        assert_eq!(deleted, ["/api/v1/nodes/web"], "{args:?}");
+    }
+}
+
 #[tokio::test]
 async fn get_crd_output_name_uses_lowercase_kind_with_group() {
     let env = setup_env().await;

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::error::{ClientError, ClientErrorKind, err_cold};
+
 /// Group/Version/Resource identity used to build Kubernetes REST paths.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub struct Gvr {
@@ -215,6 +217,8 @@ pub fn group_resource_path(group: &str, version: &str, resource: &str) -> String
 /// * Core resources use `/api/{version}`; named groups use `/apis/{group}/{version}`.
 /// * A non-empty namespace adds `/namespaces/{namespace}`.
 /// * A non-empty name adds `/{name}`; a non-empty subresource adds `/{subresource}`.
+///
+/// An empty name gives the collection path. Use [`item_path`] when one object is meant.
 #[must_use]
 pub fn resource_path(
     gvr: &Gvr,
@@ -256,20 +260,38 @@ pub fn collection_path(gvr: &Gvr, namespace: Option<&str>) -> String {
 }
 
 /// Builds the item path for a GVR, optional namespace, and object name.
-#[must_use]
-pub fn item_path(gvr: &Gvr, namespace: Option<&str>, name: &str) -> String {
-    resource_path(gvr, namespace, Some(name), None)
+///
+/// # Errors
+/// Returns [`ClientErrorKind::InvalidUrl`] for an empty name, which would address the whole
+/// collection.
+pub fn item_path(gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<String, ClientError> {
+    require_name(name)?;
+    Ok(resource_path(gvr, namespace, Some(name), None))
+}
+
+fn require_name(name: &str) -> Result<(), ClientError> {
+    if name.is_empty() {
+        return Err(err_cold(
+            ClientErrorKind::InvalidUrl,
+            "resource name may not be empty",
+        ));
+    }
+    Ok(())
 }
 
 /// Builds the item path for a GVR, optional namespace, object name, and subresource.
-#[must_use]
+///
+/// # Errors
+/// Returns [`ClientErrorKind::InvalidUrl`] for an empty name, which would turn the subresource
+/// into an object name.
 pub fn subresource_path(
     gvr: &Gvr,
     namespace: Option<&str>,
     name: &str,
     subresource: &str,
-) -> String {
-    resource_path(gvr, namespace, Some(name), Some(subresource))
+) -> Result<String, ClientError> {
+    require_name(name)?;
+    Ok(resource_path(gvr, namespace, Some(name), Some(subresource)))
 }
 
 /// Appends a query parameter to a path if the provided value is non-empty.

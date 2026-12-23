@@ -912,7 +912,7 @@ impl KubeClient {
         name: &str,
         opts: &DeleteOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::item_path(gvr, ns, name);
+        let path = url::item_path(gvr, ns, name)?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         if let Some(grace) = opts.grace_period_seconds {
