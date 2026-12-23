@@ -653,3 +653,34 @@ async fn rc16_plugin_reclaims_declared_name_without_releasing_mixed_holder() {
     assert!(m.allocate_pod(&next).await.is_err());
     assert_eq!(f.allocs.load(Ordering::SeqCst), 0);
 }
+
+/// Upstream e2e "process extended resources after device plugin uninstall":
+/// the plugin is gone but its resource name is still known, and the scheduler
+/// satisfied the request with a `ResourceClaim` instead.
+#[tokio::test]
+async fn a_dra_backed_resource_never_asks_the_device_plugin() {
+    let f = Fake::with(&["g0"]);
+    let m = mgr(&f, &Arc::new(CheckpointDir::in_memory()));
+    m.sync_registered().unwrap();
+    f.resources.lock().unwrap().clear();
+    let mut p = pod("p", vec![], vec![ctr("dra", "1")]);
+    p.status.extended_resource_claim_status = Some(Box::new(v1::PodExtendedResourceClaimStatus {
+        resource_claim_name: "claim".to_owned(),
+        request_mappings: Some(vec![v1::ContainerExtendedResourceRequest {
+            container_name: "dra".to_owned(),
+            resource_name: GPU.to_owned(),
+            request_name: "container-0-request-0".to_owned(),
+        }]),
+    }));
+    m.allocate_pod(&p).await.unwrap();
+    assert!(m.unknown_requests(&p).is_empty());
+    let c = &p.spec.containers.as_ref().unwrap()[0];
+    let opts = m.run_options(&p, c).await.unwrap();
+    assert_eq!(opts, DeviceRunOptions::default());
+    assert_eq!(f.allocs.load(Ordering::SeqCst), 0);
+    // The mapping covers one container only: any other still needs the plugin.
+    p.metadata.uid = "q".to_owned();
+    p.spec.containers.as_mut().unwrap().push(ctr("plain", "1"));
+    let msg = rejection(m.allocate_pod(&p).await);
+    assert!(msg.contains("Requested: 1, Available: 0"), "{msg}");
+}

@@ -13,7 +13,7 @@ use rk_client_api::{RequestContext, RkClient};
 use crate::checkpoint::CheckpointDir;
 use crate::config::KubeletConfig;
 use crate::devices::DeviceRunOptions;
-use crate::error::{ErrorKind, Result, err};
+use crate::error::{Error, ErrorKind, Result, err};
 
 /// Placeholder DRA plugin registry on non-Linux hosts (always empty).
 #[derive(Clone, Debug, Default)]
@@ -54,6 +54,25 @@ impl DraManager {
             ));
         }
         Ok(())
+    }
+
+    /// No claim is ever prepared here, so none holds a successor back.
+    pub(crate) async fn predecessor_conflict<C: RkClient + ?Sized>(
+        &self,
+        _client: &C,
+        _ctx: &RequestContext,
+        _pod: &v1::Pod,
+    ) -> Option<Error> {
+        None
+    }
+
+    /// DRA device health (none on non-Linux hosts).
+    pub(crate) fn resource_health(
+        &self,
+        _pod: &v1::Pod,
+        _container: &v1::Container,
+    ) -> Vec<v1::ResourceStatus> {
+        Vec::new()
     }
 
     /// Unprepares DRA claims for `uid` (no-op on non-Linux hosts).

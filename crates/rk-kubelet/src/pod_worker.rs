@@ -49,6 +49,7 @@ use crate::container_journal::{Entry, Kind, Observed, Phase};
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::devices::DeviceRunOptions;
 use crate::dns::{read_host_etc_hosts, render_pod_hosts};
+mod claims;
 mod restart_all;
 
 use crate::downward::{PodRuntimeFacts, expand};
@@ -1914,12 +1915,8 @@ impl<E: KubeletEnv> Worker<E> {
 
     #[allow(clippy::cognitive_complexity)]
     async fn run(&mut self) {
-        if self.sh.registry.is_gated(&self.uid) {
-            let reg = &self.sh.registry;
-            tokio::select! {
-                () = reg.wait_ungated(&self.uid) => {}
-                _ = self.shutdown.changed() => return,
-            }
+        if !self.wait_for_predecessor().await {
+            return;
         }
         if self.shutting_down() || !self.wait_not_reaping().await {
             return;
@@ -4297,9 +4294,7 @@ impl<E: KubeletEnv> Worker<E> {
         if !self.setup_volumes().await? {
             return Ok(false);
         }
-        if let Some(dra) = &self.sh.dra {
-            Box::pin(dra.prepare_pod(&*self.sh.deps.client, &self.sh.ctx, &self.pod)).await?;
-        }
+        self.prepare_claims().await?;
         let observed = self.observe_sandbox().await?;
         let isolation_mismatch = userns_required
             && observed
@@ -8919,7 +8914,13 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let supports_recursive_read_only = self.supports_recursive_read_only();
         let volume_mounts = crate::status::volume_mount_statuses(c, supports_recursive_read_only);
+        // Upstream reports device health for app containers only.
+        let resource_health = match &self.sh.dra {
+            Some(dra) if app => dra.resource_health(&self.pod, c),
+            _ => Vec::new(),
+        };
         ContainerView {
+            resource_health,
             current_message,
             previous_message,
             current_carried,

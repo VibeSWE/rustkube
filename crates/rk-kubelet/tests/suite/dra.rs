@@ -2,6 +2,7 @@
 //! spec resolution -> container env/device/mount injection -> pod deletion
 //! `NodeUnprepareResources` -> delayed `ResourceSlice` cleanup on deregister.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,8 +13,13 @@ use rk_api_resource::{
     AllocationResult, DeviceAllocationResult, DeviceRequestAllocationResult, ResourceClaim,
     ResourceClaimSpec, ResourceClaimStatus, ResourcePool, ResourceSlice, ResourceSliceSpec,
 };
+use rk_csi_node::dra_health::{
+    DeviceHealth, DeviceIdentifier, DraHealthVersion, HEALTH_HEALTHY, HEALTH_UNHEALTHY,
+    NodeWatchResourcesResponse,
+};
 use rk_csi_node::mock::{GrpcHandler, serve_uds};
 use rk_csi_node::proto::Message;
+use rk_csi_node::server::MessageStream;
 use rk_csi_node::{
     Code, DraApiVersion, DraDevice, DraPluginClient, DraPluginRegistry,
     NodePrepareResourceResponse, NodePrepareResourcesRequest, NodePrepareResourcesResponse,
@@ -21,10 +27,16 @@ use rk_csi_node::{
     RegisteredDraPlugin, Status,
 };
 
-use crate::harness::{Harness, NODE, NS, config, container, wait_until};
+use tokio::sync::watch;
+
+use crate::harness::{Harness, NODE, NS, config, container, status_of, wait_until};
 
 struct TestDraServer {
     cdi_id: String,
+    /// Fails every `NodeUnprepareResources` while set.
+    fail_unprepare: Arc<AtomicBool>,
+    /// Health report streamed to the kubelet, and again on every change.
+    health: watch::Sender<NodeWatchResourcesResponse>,
     prepared: Arc<Mutex<Vec<String>>>,
     unprepared: Arc<Mutex<Vec<String>>>,
 }
@@ -56,6 +68,9 @@ impl GrpcHandler for TestDraServer {
         if path == rk_csi_node::dra::DRA_V1_UNPREPARE {
             let req = NodeUnprepareResourcesRequest::decode(body.as_ref())
                 .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
+            if self.fail_unprepare.load(Ordering::SeqCst) {
+                return Err(Status::new(Code::Internal, "injected unprepare failure"));
+            }
             let mut resp = NodeUnprepareResourcesResponse::default();
             for c in req.claims {
                 self.unprepared.lock().expect("lock").push(c.uid.clone());
@@ -70,6 +85,24 @@ impl GrpcHandler for TestDraServer {
         }
         Err(Status::new(Code::Unimplemented, path.to_owned()))
     }
+
+    fn is_streaming(&self, method: &str) -> bool {
+        method == DraHealthVersion::V1.watch_method()
+    }
+
+    async fn call_streaming(&self, _: &str, _: Bytes) -> Result<MessageStream, Status> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut health = self.health.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let report = health.borrow_and_update().encode_to_vec();
+                if tx.send(Ok(report)).await.is_err() || health.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(rx)
+    }
 }
 
 fn reg_plugin(
@@ -83,7 +116,10 @@ fn reg_plugin(
         endpoint: sock,
         registration_socket: reg_sock,
         api_version: DraApiVersion::V1,
-        supported_versions: vec![rk_csi_node::dra::DRA_V1_SERVICE.to_owned()],
+        supported_versions: vec![
+            rk_csi_node::dra::DRA_V1_SERVICE.to_owned(),
+            rk_csi_node::dra_health::DRA_HEALTH_V1_SERVICE.to_owned(),
+        ],
     }
 }
 
@@ -122,6 +158,8 @@ async fn dra_claim_prepares_resolves_cdi_and_unprepares_on_pod_delete() {
         &sock,
         Arc::new(TestDraServer {
             cdi_id: "test.example.com/gpu=gpu0".to_owned(),
+            fail_unprepare: Arc::default(),
+            health: watch::Sender::default(),
             prepared: Arc::clone(&prepared),
             unprepared: Arc::clone(&unprepared),
         }),
@@ -247,6 +285,208 @@ async fn dra_claim_prepares_resolves_cdi_and_unprepares_on_pod_delete() {
     .await;
 
     h.kubelet.shutdown().await;
+}
+
+/// A kubelet with one registered DRA driver serving device `gpu0`.
+struct DraEnv {
+    h: Harness,
+    registry: DraPluginRegistry,
+    prepared: Arc<Mutex<Vec<String>>>,
+    fail_unprepare: Arc<AtomicBool>,
+    health: watch::Sender<NodeWatchResourcesResponse>,
+    _server: rk_csi_node::server::GrpcServerHandle,
+    _tmp: tempfile::TempDir,
+}
+
+const DRIVER: &str = "test.example.com";
+
+impl DraEnv {
+    async fn start() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cdi_dir = tmp.path().join("cdi");
+        std::fs::create_dir_all(&cdi_dir).expect("cdi dir");
+        std::fs::write(
+            cdi_dir.join("gpu.json"),
+            r#"{"cdiVersion": "0.6.0", "kind": "test.example.com/gpu",
+                "devices": [{"name": "gpu0", "containerEdits": {"env": ["GPU_ID=gpu0"]}}]}"#,
+        )
+        .expect("write cdi spec");
+        let sock = tmp.path().join("dra.sock");
+        let prepared = Arc::new(Mutex::new(Vec::new()));
+        let fail_unprepare = Arc::new(AtomicBool::new(false));
+        let health = watch::Sender::default();
+        let server = serve_uds(
+            &sock,
+            Arc::new(TestDraServer {
+                cdi_id: "test.example.com/gpu=gpu0".to_owned(),
+                fail_unprepare: Arc::clone(&fail_unprepare),
+                health: health.clone(),
+                prepared: Arc::clone(&prepared),
+                unprepared: Arc::default(),
+            }),
+        )
+        .expect("serve dra");
+        let registry = DraPluginRegistry::new();
+        registry.register(reg_plugin(DRIVER, tmp.path().join("reg.sock"), sock));
+        let mut cfg = config();
+        cfg.dra_plugins = Some(registry.clone());
+        cfg.cdi_spec_dirs = Some(vec![cdi_dir]);
+        Self {
+            h: Harness::start_with(cfg).await,
+            registry,
+            prepared,
+            fail_unprepare,
+            health,
+            _server: server,
+            _tmp: tmp,
+        }
+    }
+
+    /// Creates claim `gpu` and pod `user`, whose container `app` uses it.
+    /// Returns the claim's UID.
+    fn create_claim_and_pod(&self) -> String {
+        let claim = ResourceClaim {
+            metadata: ObjectMeta {
+                name: "gpu".to_owned(),
+                namespace: NS.to_owned(),
+                ..ObjectMeta::default()
+            },
+            status: ResourceClaimStatus {
+                allocation: Some(Box::new(AllocationResult {
+                    devices: DeviceAllocationResult {
+                        results: vec![DeviceRequestAllocationResult {
+                            request: "req-gpu".to_owned(),
+                            driver: DRIVER.to_owned(),
+                            pool: NODE.to_owned(),
+                            device: "gpu0".to_owned(),
+                            ..DeviceRequestAllocationResult::default()
+                        }],
+                        ..DeviceAllocationResult::default()
+                    },
+                    ..AllocationResult::default()
+                })),
+                ..ResourceClaimStatus::default()
+            },
+            ..ResourceClaim::default()
+        };
+        let uid = self.h.api.create(&claim).expect("claim").metadata.uid;
+        let mut app = container("app");
+        app.resources.claims = Some(vec![v1::ResourceClaim {
+            name: "slot".to_owned(),
+            request: String::new(),
+        }]);
+        let mut pod = crate::harness::pod("user", vec![app]);
+        pod.spec.resource_claims = vec![v1::PodResourceClaim {
+            name: "slot".to_owned(),
+            resource_claim_name: Some("gpu".to_owned()),
+            resource_claim_template_name: None,
+        }];
+        self.h.create_pod(&pod);
+        uid
+    }
+
+    async fn wait_running(&self) {
+        wait_until("pod running", Duration::from_secs(40), || {
+            self.h
+                .pod("user")
+                .is_some_and(|p| p.status.phase == "Running")
+        })
+        .await;
+    }
+
+    fn prepared(&self) -> Vec<String> {
+        self.prepared.lock().expect("lock").clone()
+    }
+}
+
+/// Upstream e2e "blocks new pod after force-delete": claim and pod are
+/// force-deleted and re-created under the same names while the driver cannot
+/// unprepare the old claim. The new pod says what it waits for, and starts
+/// with the new claim once the old one is unprepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recreated_pod_reports_the_claim_its_predecessor_still_holds() {
+    let env = DraEnv::start().await;
+    let old = env.create_claim_and_pod();
+    env.wait_running().await;
+    assert_eq!(env.prepared(), std::slice::from_ref(&old));
+
+    env.fail_unprepare.store(true, Ordering::SeqCst);
+    let api = &env.h.api;
+    api.delete::<v1::Pod>(NS, "user", Some(0)).expect("pod");
+    api.delete::<ResourceClaim>(NS, "gpu", Some(0))
+        .expect("claim");
+    let new = env.create_claim_and_pod();
+    assert_ne!(old, new);
+
+    let why = format!(
+        "Failed to prepare dynamic resources: old ResourceClaim with same name gpu and \
+         different UID {old} still exists"
+    );
+    wait_until("conflict reported", Duration::from_secs(30), || {
+        env.h.has_event("FailedPrepareDynamicResources", &why)
+    })
+    .await;
+    assert_eq!(
+        env.prepared(),
+        std::slice::from_ref(&old),
+        "the new claim has to wait"
+    );
+
+    env.fail_unprepare.store(false, Ordering::SeqCst);
+    env.wait_running().await;
+    assert_eq!(env.prepared(), [old, new]);
+    env.h.kubelet.shutdown().await;
+}
+
+/// Upstream e2e "should report device health with custom messages".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_health_reports_reach_the_container_status() {
+    let env = DraEnv::start().await;
+    env.create_claim_and_pod();
+    env.wait_running().await;
+
+    let reported = |health: &str, message: Option<&str>| {
+        vec![v1::ResourceStatus {
+            name: "claim:slot".to_owned(),
+            resources: vec![v1::ResourceHealth {
+                resource_id: "test.example.com/gpu=gpu0".to_owned(),
+                health: health.to_owned(),
+                message: message.map(str::to_owned),
+            }],
+        }]
+    };
+    let status = || {
+        let pod = env.h.pod("user").expect("pod");
+        let app = status_of(&pod, "app").expect("status");
+        app.allocated_resources_status.clone()
+    };
+    assert_eq!(status(), reported("Unknown", None));
+
+    for (health, name, message) in [
+        (HEALTH_HEALTHY, "Healthy", "temperature: 45\u{b0}C"),
+        (HEALTH_UNHEALTHY, "Unhealthy", "ECC error count exceeded"),
+        (HEALTH_UNHEALTHY, "Unhealthy", "memory corruption detected"),
+    ] {
+        env.health.send_replace(NodeWatchResourcesResponse {
+            devices: vec![DeviceHealth {
+                device: Some(DeviceIdentifier {
+                    pool_name: NODE.to_owned(),
+                    device_name: "gpu0".to_owned(),
+                }),
+                health,
+                message: message.to_owned(),
+                ..DeviceHealth::default()
+            }],
+        });
+        let want = reported(name, Some(message));
+        wait_until(message, Duration::from_secs(5), || status() == want).await;
+    }
+
+    // Nobody vouches for the device once its driver is gone.
+    assert!(env.registry.deregister(DRIVER, None));
+    let want = reported("Unknown", None);
+    wait_until("driver gone", Duration::from_secs(5), || status() == want).await;
+    env.h.kubelet.shutdown().await;
 }
 
 fn slice(name: &str, driver: &str, node: &str) -> ResourceSlice {

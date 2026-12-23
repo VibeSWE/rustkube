@@ -84,6 +84,7 @@ impl DeviceManager {
                     devices_in(q).unwrap_or(1) > 0
                         && !entries.contains_key(*r)
                         && self.is_device_resource(&st, r)
+                        && !super::is_dra_backed(pod, &container.name, r)
                 })
                 .map(|(r, _)| r.clone())
                 .collect();

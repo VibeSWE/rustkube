@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 
-use crate::grpc::UdsChannel;
+use crate::dra_health::{DraHealthVersion, NodeWatchResourcesRequest, NodeWatchResourcesResponse};
+use crate::grpc::{Streaming, UdsChannel};
 use crate::proto::{DecodeError, Decoder, Message, WireType, encode_varint};
 use crate::proto_message;
 use crate::status::Status;
@@ -314,6 +315,23 @@ impl DraPluginClient {
             .unary(self.version.unprepare_method(), &req, self.timeout)
             .await
     }
+
+    /// Opens `DRAResourceHealth.NodeWatchResources`. Waits for as long as the
+    /// driver takes to answer: gRPC servers send the response headers with the
+    /// first report, which may only come when a device changes.
+    ///
+    /// # Errors
+    /// gRPC status on transport or server failure; `UNIMPLEMENTED` when the
+    /// driver does not report health.
+    pub async fn node_watch_resources(
+        &self,
+        version: DraHealthVersion,
+    ) -> Result<Streaming<NodeWatchResourcesResponse>, Status> {
+        let req = NodeWatchResourcesRequest::default();
+        self.channel
+            .server_streaming(version.watch_method(), &req, Duration::MAX)
+            .await
+    }
 }
 
 /// One registered DRA plugin instance discovered via `plugins_registry`.
@@ -482,6 +500,16 @@ impl DraPluginRegistry {
             }
         }
         out
+    }
+
+    /// Every registered plugin instance.
+    #[must_use]
+    pub fn plugins(&self) -> Vec<Arc<RegisteredDraPlugin>> {
+        let map = self
+            .drivers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values().flatten().cloned().collect()
     }
 
     /// Returns true if at least one plugin is registered for `driver`.
