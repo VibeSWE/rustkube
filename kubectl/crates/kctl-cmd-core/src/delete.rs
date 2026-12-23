@@ -19,7 +19,7 @@ use crate::manifest::{
 };
 use crate::mutate::{LabelRequirement, labels_match_selector, parse_label_selector};
 use crate::output::{OutputFormat, render_doc_output};
-use crate::resource_args::{ResourceArgs, parse_resource_args, validate_name};
+use crate::resource_args::{ResourceArgs, parse_resource_args, validate_name, validate_namespace};
 
 /// Arguments for the `delete` command.
 #[derive(Clone, Debug)]
@@ -197,6 +197,13 @@ pub async fn run_delete_with_reader(
     };
     let delete_options = build_delete_options(args, output_format.as_ref())?;
     let (targets, mut source_errors) = collect_delete_targets(ctx, client, args).await?;
+    // Whatever the source, one unusable target stops the command before the first delete.
+    for target in &targets {
+        if let Some(namespace) = target.namespace.as_deref() {
+            validate_namespace(namespace)?;
+        }
+        validate_name(&target.name)?;
+    }
     if targets.is_empty()
         && source_errors.is_empty()
         && (args.interactive || args.selector.is_some())
@@ -409,7 +416,6 @@ fn named_target(
     resource: &ApiResource,
     name: String,
 ) -> Result<DeleteTarget, CmdError> {
-    validate_name(&name)?;
     if resource.is_namespaced() && args.all_namespaces {
         return Err(CmdError::plain(
             "a resource cannot be retrieved by name across all namespaces",
@@ -551,6 +557,11 @@ async fn collect_selected_targets(
         label_selector: selector.map(str::to_owned),
         ..ListOptions::default()
     };
+    for resource in resources {
+        if let Some(namespace) = request_namespace(ctx, args, resource) {
+            validate_namespace(&namespace)?;
+        }
+    }
     let mut targets = Vec::new();
     for resource in resources {
         let namespace = request_namespace(ctx, args, resource);

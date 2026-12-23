@@ -85,6 +85,19 @@ pub(crate) fn parse_resource_args(args: &[&str]) -> Result<ResourceArgs, CmdErro
     })
 }
 
+/// Why `value` cannot be one URL path segment, in client-go's words (`IsValidPathSegmentName`).
+fn path_segment_problem(value: &str) -> Option<String> {
+    if matches!(value, "." | "..") {
+        return Some(format!("may not be '{value}'"));
+    }
+    let problems: Vec<String> = ['/', '%']
+        .into_iter()
+        .filter(|&ch| value.contains(ch))
+        .map(|ch| format!("may not contain '{ch}'"))
+        .collect();
+    (!problems.is_empty()).then(|| problems.join(" "))
+}
+
 /// Rejects names that cannot be one URL path segment, as client-go does.
 ///
 /// An empty name matters most: it would address the whole collection.
@@ -92,15 +105,28 @@ pub(crate) fn parse_resource_args(args: &[&str]) -> Result<ResourceArgs, CmdErro
 /// # Errors
 /// Returns client-go's message for an empty name, `.`, `..`, or a name containing `/` or `%`.
 pub(crate) fn validate_name(name: &str) -> Result<(), CmdError> {
-    let reason = match name {
-        "" => return Err(CmdError::plain("resource name may not be empty")),
-        "." => "may not be '.'",
-        ".." => "may not be '..'",
-        _ if name.contains('/') => "may not contain '/'",
-        _ if name.contains('%') => "may not contain '%'",
-        _ => return Ok(()),
-    };
-    Err(CmdError::plain(format!(
-        "invalid resource name {name:?}: [{reason}]"
-    )))
+    if name.is_empty() {
+        return Err(CmdError::plain("resource name may not be empty"));
+    }
+    match path_segment_problem(name) {
+        Some(problem) => Err(CmdError::plain(format!(
+            "invalid resource name {name:?}: [{problem}]"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Rejects namespaces that cannot be one URL path segment, as client-go does.
+///
+/// Only for namespaced resources: the namespace is not part of a cluster-scoped object's path.
+///
+/// # Errors
+/// Returns client-go's message for `.`, `..`, or a namespace containing `/` or `%`.
+pub(crate) fn validate_namespace(namespace: &str) -> Result<(), CmdError> {
+    match path_segment_problem(namespace) {
+        Some(problem) => Err(CmdError::plain(format!(
+            "invalid namespace {namespace:?}: [{problem}]"
+        ))),
+        None => Ok(()),
+    }
 }

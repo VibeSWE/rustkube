@@ -281,6 +281,23 @@ fn url_and_query_construction_is_rfc3986_exact() {
         resource_path(&named, None, None, None),
         "/apis/example.com/v1alpha1/widgets"
     );
+    assert_eq!(
+        kctl_client::item_path(&core, Some("demo"), "p1").expect("item path"),
+        "/api/v1/namespaces/demo/pods/p1"
+    );
+    assert_eq!(
+        kctl_client::subresource_path(&core, None, "p1", "status").expect("subresource path"),
+        "/api/v1/pods/p1/status"
+    );
+    // An empty name must never fall back to the collection.
+    for path in [
+        kctl_client::item_path(&core, Some("demo"), ""),
+        kctl_client::subresource_path(&core, Some("demo"), "", "status"),
+    ] {
+        let error = path.expect_err("empty name");
+        assert_eq!(error.kind(), ClientErrorKind::InvalidUrl);
+        assert_eq!(error.detail(), "resource name may not be empty");
+    }
     assert_eq!(kctl_client::api_root(), "/api");
     assert_eq!(kctl_client::apis_root(), "/apis");
     assert_eq!(kctl_client::openapi_v3_path(), "/openapi/v3");
