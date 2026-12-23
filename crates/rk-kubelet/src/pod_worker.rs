@@ -8958,7 +8958,13 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let supports_recursive_read_only = self.supports_recursive_read_only();
         let volume_mounts = crate::status::volume_mount_statuses(c, supports_recursive_read_only);
+        // Upstream reports device health for app containers only.
+        let resource_health = match &self.sh.dra {
+            Some(dra) if app => dra.resource_health(&self.pod, c),
+            _ => Vec::new(),
+        };
         ContainerView {
+            resource_health,
             current_message,
             previous_message,
             current_carried,
@@ -9418,10 +9424,7 @@ impl<E: KubeletEnv> Worker<E> {
             input.init.push(v);
         }
         for c in app_containers(&pod) {
-            let mut v = self.view(c, groups, terminating).await;
-            if let Some(dra) = &self.sh.dra {
-                v.resource_health = dra.resource_health(&pod, c);
-            }
+            let v = self.view(c, groups, terminating).await;
             input.app.push(v);
         }
         for ec in &pod.spec.ephemeral_containers {
