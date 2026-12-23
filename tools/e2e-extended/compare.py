@@ -5,7 +5,8 @@ Inputs are the per-shard artifacts of .github/workflows/e2e-extended.yml: every 
 --rk / --up that contains a junit_01.xml (searched recursively) contributes results. Only specs in the
 plan (plan.json from plan.py) are counted; ginkgo's suite-level pseudo testcases are ignored.
 
-Per spec, each side is pass | fail | skip | missing (no result: the shard died or timed out).
+Per spec, each side is pass | fail | skip | missing (no result: the shard died or timed out). Every
+shard's JUnit also lists the specs of all other shards as skipped; those entries are not results.
 Buckets:
   gap            upstream pass, RustKube fail            <- the signal
   gap-skip       upstream pass, RustKube skip            (RustKube lacks a prerequisite the spec probes)
@@ -63,7 +64,23 @@ def tc_state(tc):
     return "pass"
 
 
-def load_side(root, wanted):
+def shard_owners(plan):
+    """{spec: id of the shard that runs it}."""
+    return {n: s["id"] for s in plan["shards"] for n in s["names"]}
+
+
+def shard_of(path, root, owners):
+    """The shard id among the directories between `root` and a JUnit file, or None."""
+    ids = set(owners.values())
+    return next((p for p in os.path.relpath(path, root).split(os.sep)[:-1] if p in ids), None)
+
+
+def not_selected(state, shard, owner):
+    """A skip reported by another shard than the spec's own only says that shard did not select it."""
+    return state == "skip" and shard is not None and shard != owner
+
+
+def load_side(root, owners):
     """{spec: state} for planned specs. A spec seen several times keeps its worst result."""
     rank = {"fail": 3, "pass": 2, "skip": 1}
     out = {}
@@ -73,11 +90,14 @@ def load_side(root, wanted):
         except ET.ParseError as e:
             print(f"warning: {path}: {e}", file=sys.stderr)
             continue
+        shard = shard_of(path, root, owners)
         for tc in tree.getroot().iter("testcase"):
             n = spec_name(tc.get("name") or "")
-            if n is None or n not in wanted:
+            if n is None or n not in owners:
                 continue
             s = tc_state(tc)
+            if not_selected(s, shard, owners[n]):
+                continue
             if n not in out or rank[s] > rank[out[n]]:
                 out[n] = s
     return out
@@ -188,11 +208,11 @@ def main(argv=None):
     with open(a.plan, encoding="utf-8") as f:
         plan = json.load(f)
     planned = [n for s in plan["shards"] for n in s["names"]]
-    wanted = set(planned)
-    rk = load_side(a.rk, wanted)
+    owners = shard_owners(plan)
+    rk = load_side(a.rk, owners)
     have_up = bool(a.up and os.path.isdir(a.up) and junit_files(a.up))
-    up = load_side(a.up, wanted) if have_up else {}
-    stray = sorted(set(unmatched(a.rk, wanted)) | set(unmatched(a.up, wanted)))
+    up = load_side(a.up, owners) if have_up else {}
+    stray = sorted(set(unmatched(a.rk, owners)) | set(unmatched(a.up, owners)))
     baseline = None
     if a.baseline and os.path.exists(a.baseline):
         with open(a.baseline, encoding="utf-8") as f:

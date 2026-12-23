@@ -44,7 +44,7 @@ def mapper(baseline_driver, driver):
     return lambda n: n.replace(a, b, 1)
 
 
-def load_side(root, wanted, rename=lambda n: n):
+def load_side(root, owners, rename=lambda n: n):
     """{spec: state} (worst result wins) and {spec: first failure line} for planned specs."""
     rank = {"fail": 3, "pass": 2, "skip": 1}
     states, reasons = {}, {}
@@ -54,12 +54,15 @@ def load_side(root, wanted, rename=lambda n: n):
         except ET.ParseError as e:
             print(f"warning: {path}: {e}", file=sys.stderr)
             continue
+        shard = ext.shard_of(path, root, owners)
         for tc in tree.getroot().iter("testcase"):
             n = ext.spec_name(tc.get("name") or "")
             n = rename(n) if n is not None else None
-            if n is None or n not in wanted:
+            if n is None or n not in owners:
                 continue
             s = ext.tc_state(tc)
+            if ext.not_selected(s, shard, owners[n]):
+                continue
             if n not in states or rank[s] > rank[states[n]]:
                 states[n] = s
             if s == "fail":
@@ -90,13 +93,13 @@ def main(argv=None):
     with open(a.plan, encoding="utf-8") as f:
         plan = json.load(f)
     planned = [n for s in plan["shards"] for n in s["names"]]
-    wanted = set(planned)
+    owners = ext.shard_owners(plan)
     suites = plan.get("suites", {})
-    rk, reasons = load_side(a.rk, wanted)
+    rk, reasons = load_side(a.rk, owners)
     have_up = bool(a.up and os.path.isdir(a.up) and ext.junit_files(a.up))
-    up = load_side(a.up, wanted, mapper(a.baseline_driver, plan.get("driver", "")))[0] if have_up else {}
+    up = load_side(a.up, owners, mapper(a.baseline_driver, plan.get("driver", "")))[0] if have_up else {}
     rename = mapper(a.baseline_driver, plan.get("driver", ""))
-    stray = sorted(set(ext.unmatched(a.rk, wanted)) | set(ext.unmatched(a.up, wanted, rename)))
+    stray = sorted(set(ext.unmatched(a.rk, owners)) | set(ext.unmatched(a.up, owners, rename)))
     rows, counts, regressions = ext.compare(planned, rk, up)
     os.makedirs(a.out, exist_ok=True)
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note}

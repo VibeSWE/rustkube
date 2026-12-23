@@ -231,6 +231,17 @@ class CompareTest(unittest.TestCase):
         self.assertIn("**1 specs ran under a name that is not in the plan", s)
         self.assertIn("- [sig-a] x renamed", s)
 
+    def test_a_dead_shard_is_missing_not_skipped(self):
+        # Every shard lists the specs of the others as skipped. s00 died upstream: only s01 has a JUnit.
+        a, b, c = "[sig-a] a", "[sig-a] b", "[sig-b] c"
+        plan_ = {"shards": [{"id": "s00", "names": [a]}, {"id": "s01", "names": [b, c]}]}
+        with tempfile.TemporaryDirectory() as d:
+            junit(os.path.join(d, "s01", "full", "junit_01.xml"), [(a, "skip"), (b, "skip"), (c, "pass")])
+            up = compare.load_side(d, compare.shard_owners(plan_))
+            self.assertEqual(up, {b: "skip", c: "pass"})
+            rows, _, _ = compare.compare([a, b, c], {a: "fail", b: "skip", c: "pass"}, up)
+            self.assertEqual([r[3] for r in rows], ["up-missing", "both-skip", "both-pass"])
+
     def test_failure_without_an_upstream_result_is_listed(self):
         _, c, s = self.run_one(["[sig-a] x", "[sig-a] y"], [("[sig-a] x", "fail"), ("[sig-a] y", "pass")], [("[sig-a] y", "pass")])
         self.assertEqual(c["buckets"], {"up-missing": 1, "both-pass": 1})
