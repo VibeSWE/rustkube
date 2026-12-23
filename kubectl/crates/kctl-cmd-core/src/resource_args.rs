@@ -3,6 +3,9 @@
 //! Mirrors `Builder.ResourceTypeOrNameArgs` in cli-runtime's `pkg/resource/builder.go`: nothing is
 //! trimmed or skipped, so a command upstream refuses is refused here before any request is sent.
 
+use kctl_discovery::ApiResource;
+
+use crate::context::CommandContext;
 use crate::error::CmdError;
 
 /// Positional arguments of a command that takes `TYPE[,TYPE] [NAME...]` or `TYPE/NAME...`.
@@ -85,48 +88,53 @@ pub(crate) fn parse_resource_args(args: &[&str]) -> Result<ResourceArgs, CmdErro
     })
 }
 
-/// Why `value` cannot be one URL path segment, in client-go's words (`IsValidPathSegmentName`).
-fn path_segment_problem(value: &str) -> Option<String> {
-    if matches!(value, "." | "..") {
-        return Some(format!("may not be '{value}'"));
+/// Resolves one type token exactly as written; the mapper alone would ignore padding.
+pub(crate) async fn resolve_type(
+    ctx: &CommandContext,
+    token: &str,
+) -> Result<ApiResource, CmdError> {
+    if token.is_empty() || token.trim() != token {
+        return Err(CmdError::plain(format!(
+            "the server doesn't have a resource type {token:?}"
+        )));
     }
-    let problems: Vec<String> = ['/', '%']
-        .into_iter()
-        .filter(|&ch| value.contains(ch))
-        .map(|ch| format!("may not contain '{ch}'"))
-        .collect();
-    (!problems.is_empty()).then(|| problems.join(" "))
+    ctx.resolve_resource(token).await
 }
 
-/// Rejects names that cannot be one URL path segment, as client-go does.
-///
-/// An empty name matters most: it would address the whole collection.
-///
-/// # Errors
-/// Returns client-go's message for an empty name, `.`, `..`, or a name containing `/` or `%`.
-pub(crate) fn validate_name(name: &str) -> Result<(), CmdError> {
-    if name.is_empty() {
-        return Err(CmdError::plain("resource name may not be empty"));
+/// Resolves type tokens, expanding categories such as `all`, to distinct resources.
+pub(crate) async fn resolve_types(
+    ctx: &CommandContext,
+    tokens: &[String],
+) -> Result<Vec<ApiResource>, CmdError> {
+    let expand = |token: &String| -> Vec<ApiResource> {
+        // The mapper ignores case in category names; upstream does not.
+        ctx.mapper()
+            .expand_category(token)
+            .into_iter()
+            .filter(|resource| resource.categories.contains(token))
+            .cloned()
+            .collect()
+    };
+    let mut out: Vec<ApiResource> = Vec::new();
+    for token in tokens {
+        let mut resolved = expand(token);
+        if resolved.is_empty() {
+            match resolve_type(ctx, token).await {
+                Ok(resource) => resolved.push(resource),
+                Err(error) => {
+                    // The failed lookup may have refreshed discovery.
+                    resolved = expand(token);
+                    if resolved.is_empty() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        for resource in resolved {
+            if !out.iter().any(|seen| seen.gvr() == resource.gvr()) {
+                out.push(resource);
+            }
+        }
     }
-    match path_segment_problem(name) {
-        Some(problem) => Err(CmdError::plain(format!(
-            "invalid resource name {name:?}: [{problem}]"
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Rejects namespaces that cannot be one URL path segment, as client-go does.
-///
-/// Only for namespaced resources: the namespace is not part of a cluster-scoped object's path.
-///
-/// # Errors
-/// Returns client-go's message for `.`, `..`, or a namespace containing `/` or `%`.
-pub(crate) fn validate_namespace(namespace: &str) -> Result<(), CmdError> {
-    match path_segment_problem(namespace) {
-        Some(problem) => Err(CmdError::plain(format!(
-            "invalid namespace {namespace:?}: [{problem}]"
-        ))),
-        None => Ok(()),
-    }
+    Ok(out)
 }

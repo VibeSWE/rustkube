@@ -216,6 +216,10 @@ impl From<ClientError> for CmdError {
             kctl_client::ClientErrorKind::NotFound => CmdErrorKind::NotFound,
             kctl_client::ClientErrorKind::Conflict => CmdErrorKind::Conflict,
             kctl_client::ClientErrorKind::Timeout => CmdErrorKind::Timeout,
+            // The detail is upstream's whole message.
+            kctl_client::ClientErrorKind::InvalidPathSegment => {
+                return err_cold(CmdErrorKind::Plain, error.detail());
+            }
             _ if error.status_code().is_some() => CmdErrorKind::Api,
             _ => CmdErrorKind::Other,
         };

@@ -15,6 +15,8 @@ pub enum ClientErrorKind {
     InvalidConfig,
     /// Malformed URL or path.
     InvalidUrl,
+    /// A namespace or object name that cannot be one segment of a request path.
+    InvalidPathSegment,
     /// TLS setup or handshake failure.
     Tls,
     /// TCP or proxy connection failure.
@@ -76,6 +78,7 @@ impl ClientErrorKind {
         match self {
             Self::InvalidConfig => "invalid client configuration",
             Self::InvalidUrl => "invalid URL",
+            Self::InvalidPathSegment => "invalid path segment",
             Self::Tls => "TLS error",
             Self::Connect => "connection error",
             Self::UnsupportedProxy => "unsupported proxy",

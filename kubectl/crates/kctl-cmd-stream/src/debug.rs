@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use http::Method;
-use kctl_client::{CreateOptions, DeleteOptions, Gvr, percent_encode_path_segment};
+use kctl_client::{CreateOptions, DeleteOptions, Gvr, item_path};
 use kctl_cmd_core::{CmdError, CommandContext};
 use kctl_dyndoc::{DocBuilder, DynDoc, DynNode, NodeId, ParseLimits, parse_json};
 use kctl_stream::ResizeEvent;
@@ -381,11 +381,7 @@ async fn debug_pod_ephemeral(
         let target_patch = string_field_doc("targetContainerName", target)?;
         container = merge_docs(&container, &target_patch)?;
     }
-    let pod_path = format!(
-        "/api/v1/namespaces/{}/pods/{}",
-        percent_encode_path_segment(&namespace),
-        percent_encode_path_segment(pod)
-    );
+    let pod_path = item_path(&Gvr::core("pods"), Some(&namespace), pod)?;
     let source_pod = match client.raw_get(&pod_path, MIME_JSON, None).await {
         Ok(resp) => resp.json_doc().ok(),
         Err(error) => return Err(CmdError::from(error)),

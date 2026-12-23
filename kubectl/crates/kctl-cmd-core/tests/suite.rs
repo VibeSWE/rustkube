@@ -8777,6 +8777,211 @@ async fn delete_rejects_arguments_that_conflict_with_flags() {
     );
 }
 
+/// Runs `get` on the given positional arguments with pods `a`, `b` and service `a` present.
+async fn get_and_log(env: &TestEnv, args: &GetArgs) -> (Result<(), CmdError>, String, Vec<String>) {
+    for (resource, kind, name) in [
+        ("pods", "Pod", "a"),
+        ("pods", "Pod", "b"),
+        ("services", "Service", "a"),
+    ] {
+        let json = format!(
+            r#"{{"apiVersion":"v1","kind":"{kind}","metadata":{{"name":"{name}","namespace":"default"}}}}"#
+        );
+        env.server
+            .seed_object("", "v1", resource, Some("default"), name, &json);
+    }
+    env.server.clear_log();
+    let mut out = Vec::new();
+    let result = run_get(&env.ctx, args, &mut out).await;
+    let requested = env
+        .server
+        .request_log()
+        .into_iter()
+        .map(|(_, target)| target.split('?').next().unwrap_or_default().to_owned())
+        .filter(|path| !matches!(path.as_str(), "/api" | "/apis" | "/api/v1"))
+        .filter(|path| !path.starts_with("/apis/"))
+        .collect();
+    (result, text_of(&out), requested)
+}
+
+fn get_positionals(args: &[&str]) -> GetArgs {
+    let (first, rest) = args.split_first().expect("a type");
+    GetArgs {
+        resources: vec![(*first).to_owned()],
+        names: rest.iter().map(|arg| (*arg).to_owned()).collect(),
+        ..GetArgs::default()
+    }
+}
+
+/// Expected errors are what upstream kubectl v1.37.3 prints for the same arguments.
+#[tokio::test]
+async fn get_refuses_arguments_upstream_refuses_before_any_request() {
+    let env = setup_env().await;
+    let mixed = "there is no need to specify a resource type as a separate argument when passing arguments in resource/name form (e.g. 'kubectl get resource/<resource_name>' instead of 'kubectl get resource resource/<resource_name>'";
+    let selecting = |args: &[&str]| GetArgs {
+        selector: Some("app=a".to_owned()),
+        ..get_positionals(args)
+    };
+    let in_namespace = |args: &[&str], namespace: &str| GetArgs {
+        namespace: Some(namespace.to_owned()),
+        ..get_positionals(args)
+    };
+    for (args, message) in [
+        (get_positionals(&["pod", "a/b"]), mixed),
+        (get_positionals(&["pod", "a", "svc/a"]), mixed),
+        (get_positionals(&["pod/a/b"]), TOO_MANY_SLASHES),
+        (get_positionals(&["pod/a,pod/b"]), TOO_MANY_SLASHES),
+        (get_positionals(&["pod/"]), NOT_ONE_PAIR),
+        (get_positionals(&["/a"]), NOT_ONE_PAIR),
+        (
+            get_positionals(&["pod", ""]),
+            "resource name may not be empty",
+        ),
+        (
+            get_positionals(&["pod", ".."]),
+            "invalid resource name \"..\": [may not be '..']",
+        ),
+        (
+            get_positionals(&["pod/a%b"]),
+            "invalid resource name \"a%b\": [may not contain '%']",
+        ),
+        (
+            in_namespace(&["pods"], ".."),
+            "invalid namespace \"..\": [may not be '..']",
+        ),
+        (
+            in_namespace(&["pod", "a"], "a/b"),
+            "invalid namespace \"a/b\": [may not contain '/']",
+        ),
+        (
+            selecting(&["pod", "a"]),
+            "name cannot be provided when a selector is specified",
+        ),
+        (
+            selecting(&["pod/a"]),
+            "selectors and the all flag cannot be used when passing resource/name arguments",
+        ),
+    ] {
+        let (result, out, requested) = get_and_log(&env, &args).await;
+        assert_eq!(requested, Vec::<String>::new(), "{args:?}");
+        assert_eq!(out, "", "{args:?}");
+        let error = result.expect_err("upstream refuses this");
+        assert_eq!(error.to_string(), message, "{args:?}");
+        assert_eq!(error.exit_code(), 1);
+    }
+}
+
+/// Upstream v1.37.3 prints everything it could get, then every error, and exits 1.
+#[tokio::test]
+async fn get_prints_what_it_got_before_reporting_errors() {
+    let env = setup_env().await;
+    let missing = "Error from server (NotFound): pods \"missing\" not found";
+
+    let (result, out, requested) =
+        get_and_log(&env, &get_positionals(&["pod", "missing", "a", ".."])).await;
+    let error = result.expect_err("two of three failed");
+    assert_eq!(
+        error.to_string(),
+        format!("{missing}\ninvalid resource name \"..\": [may not be '..']")
+    );
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(out.contains("\na "), "{out}");
+    assert_eq!(
+        requested,
+        [
+            "/api/v1/namespaces/default/pods/missing",
+            "/api/v1/namespaces/default/pods/a"
+        ]
+    );
+
+    // Several objects were asked for, so JSON output stays a list.
+    let mut json = get_positionals(&["pod", "missing", "a"]);
+    json.output.format = OutputFormat::Json;
+    let (result, out, _) = get_and_log(&env, &json).await;
+    assert_eq!(result.expect_err("missing").to_string(), missing);
+    let doc = parse_json(out.as_bytes(), ParseLimits::default()).expect("JSON");
+    let items = doc.get_field(doc.root(), "items").expect("a list");
+    assert_eq!(doc.array(items).map(<[_]>::len), Some(1));
+
+    // One object was asked for: nothing but the error.
+    let mut json = get_positionals(&["pod", "missing"]);
+    json.output.format = OutputFormat::Json;
+    let (result, out, _) = get_and_log(&env, &json).await;
+    assert_eq!(result.expect_err("missing").to_string(), missing);
+    assert_eq!(out, "");
+
+    // One file counts as one object for JSON output, and as its contents for a table.
+    let tmp = TempDir::new("get-partial");
+    let path = tmp.path().join("pods.yaml");
+    let pod = |name: &str| format!("apiVersion: v1\nkind: Pod\nmetadata: {{name: {name}}}\n");
+    fs::write(&path, [pod("missing"), pod("a")].join("---\n")).unwrap();
+    let mut file = GetArgs {
+        filename: Some(path),
+        ..GetArgs::default()
+    };
+    let (result, out, _) = get_and_log(&env, &file).await;
+    assert_eq!(result.expect_err("missing").to_string(), missing);
+    assert!(out.contains("\na "), "{out}");
+    for format in [OutputFormat::Json, OutputFormat::Name] {
+        file.output.format = format;
+        let (result, out, _) = get_and_log(&env, &file).await;
+        assert_eq!(result.expect_err("missing").to_string(), missing);
+        assert_eq!(out, "");
+    }
+
+    // A directory counts by its files: one is one item, two are several.
+    file.filename = Some(tmp.path().to_path_buf());
+    let (result, out, _) = get_and_log(&env, &file).await;
+    assert_eq!(result.expect_err("missing").to_string(), missing);
+    assert_eq!(out, "");
+    fs::write(tmp.path().join("b.yaml"), pod("b")).unwrap();
+    let (result, out, _) = get_and_log(&env, &file).await;
+    assert_eq!(result.expect_err("missing").to_string(), missing);
+    assert_eq!(out, "pod/b\npod/a\n");
+
+    // Adjacent objects of one kind share a table without a kind prefix.
+    let (result, out, _) = get_and_log(&env, &get_positionals(&["pod/a", "pod/b"])).await;
+    result.expect("both exist");
+    assert_eq!(out.lines().count(), 3, "{out}");
+    assert!(!out.contains("pod/"), "{out}");
+
+    // A kind that cannot be listed does not hide the others.
+    env.server.set_raw_list_response("pods", "not json");
+    let (result, out, _) = get_and_log(&env, &get_positionals(&["pods,services"])).await;
+    result.expect_err("pods cannot be listed");
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(out.contains("\na "), "{out}");
+}
+
+/// The path check is in the client, so it covers commands that do not check for themselves.
+#[tokio::test]
+async fn other_commands_do_not_request_unusable_names() {
+    let env = setup_env().await;
+    let error = run_patch(
+        &env.ctx,
+        &PatchArgs {
+            resource: "pod".to_owned(),
+            name: "a%b".to_owned(),
+            patch: Some("{}".to_owned()),
+            ..PatchArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("patch");
+    assert_eq!(
+        error.to_string(),
+        "invalid resource name \"a%b\": [may not contain '%']"
+    );
+    assert!(
+        !env.server
+            .request_log()
+            .iter()
+            .any(|(_, target)| target.contains("/namespaces/"))
+    );
+}
+
 /// Expected errors are what upstream kubectl v1.37.3 prints for the same objects and flags.
 #[tokio::test]
 async fn delete_refuses_objects_outside_the_requested_namespace() {

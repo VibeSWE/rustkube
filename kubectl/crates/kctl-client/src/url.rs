@@ -211,21 +211,76 @@ pub fn group_resource_path(group: &str, version: &str, resource: &str) -> String
     )
 }
 
+/// Why `value` cannot be one URL path segment, in client-go's words (`IsValidPathSegmentName`).
+fn path_segment_problem(value: &str) -> Option<String> {
+    if matches!(value, "." | "..") {
+        return Some(format!("may not be '{value}'"));
+    }
+    let problems: Vec<String> = ['/', '%']
+        .into_iter()
+        .filter(|&ch| value.contains(ch))
+        .map(|ch| format!("may not contain '{ch}'"))
+        .collect();
+    (!problems.is_empty()).then(|| problems.join(" "))
+}
+
+/// Rejects object names that cannot be one URL path segment, as client-go does.
+///
+/// An empty name matters most: it would address the whole collection.
+///
+/// # Errors
+/// Returns [`ClientErrorKind::InvalidPathSegment`] with client-go's message for an empty name,
+/// `.`, `..`, or a name containing `/` or `%`.
+pub fn check_name(name: &str) -> Result<(), ClientError> {
+    if name.is_empty() {
+        return Err(err_cold(
+            ClientErrorKind::InvalidPathSegment,
+            "resource name may not be empty",
+        ));
+    }
+    match path_segment_problem(name) {
+        Some(problem) => Err(err_cold(
+            ClientErrorKind::InvalidPathSegment,
+            format!("invalid resource name {name:?}: [{problem}]"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Rejects namespaces that cannot be one URL path segment, as client-go does.
+///
+/// Only for namespaced resources: the namespace is not part of a cluster-scoped object's path.
+///
+/// # Errors
+/// Returns [`ClientErrorKind::InvalidPathSegment`] with client-go's message for `.`, `..`, or a
+/// namespace containing `/` or `%`.
+pub fn check_namespace(namespace: &str) -> Result<(), ClientError> {
+    match path_segment_problem(namespace) {
+        Some(problem) => Err(err_cold(
+            ClientErrorKind::InvalidPathSegment,
+            format!("invalid namespace {namespace:?}: [{problem}]"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Builds a Kubernetes REST path for a GVR, optional namespace, optional object name, and
 /// optional subresource.
 ///
 /// * Core resources use `/api/{version}`; named groups use `/apis/{group}/{version}`.
 /// * A non-empty namespace adds `/namespaces/{namespace}`.
-/// * A non-empty name adds `/{name}`; a non-empty subresource adds `/{subresource}`.
+/// * A name adds `/{name}`; a non-empty subresource adds `/{subresource}`.
 ///
-/// An empty name gives the collection path. Use [`item_path`] when one object is meant.
-#[must_use]
+/// # Errors
+/// Returns [`ClientErrorKind::InvalidPathSegment`] for a name that [`check_name`] rejects or a
+/// namespace that [`check_namespace`] rejects: a server or proxy could read either as the path of
+/// something else.
 pub fn resource_path(
     gvr: &Gvr,
     namespace: Option<&str>,
     name: Option<&str>,
     subresource: Option<&str>,
-) -> String {
+) -> Result<String, ClientError> {
     let mut path = String::new();
     if gvr.group.is_empty() {
         path.push_str("/api/");
@@ -237,12 +292,14 @@ pub fn resource_path(
     path.push_str(&encode_component(&gvr.version));
     path.push('/');
     if let Some(ns) = namespace.filter(|value| !value.is_empty()) {
+        check_namespace(ns)?;
         path.push_str("namespaces/");
         path.push_str(&encode_component(ns));
         path.push('/');
     }
     path.push_str(&encode_component(&gvr.resource));
-    if let Some(item) = name.filter(|value| !value.is_empty()) {
+    if let Some(item) = name {
+        check_name(item)?;
         path.push('/');
         path.push_str(&encode_component(item));
     }
@@ -250,48 +307,36 @@ pub fn resource_path(
         path.push('/');
         path.push_str(&encode_component(sub));
     }
-    path
+    Ok(path)
 }
 
 /// Builds the collection path for a GVR and optional namespace.
-#[must_use]
-pub fn collection_path(gvr: &Gvr, namespace: Option<&str>) -> String {
+///
+/// # Errors
+/// Returns [`ClientErrorKind::InvalidPathSegment`] as [`resource_path`] does.
+pub fn collection_path(gvr: &Gvr, namespace: Option<&str>) -> Result<String, ClientError> {
     resource_path(gvr, namespace, None, None)
 }
 
 /// Builds the item path for a GVR, optional namespace, and object name.
 ///
 /// # Errors
-/// Returns [`ClientErrorKind::InvalidUrl`] for an empty name, which would address the whole
-/// collection.
+/// Returns [`ClientErrorKind::InvalidPathSegment`] as [`resource_path`] does.
 pub fn item_path(gvr: &Gvr, namespace: Option<&str>, name: &str) -> Result<String, ClientError> {
-    require_name(name)?;
-    Ok(resource_path(gvr, namespace, Some(name), None))
-}
-
-fn require_name(name: &str) -> Result<(), ClientError> {
-    if name.is_empty() {
-        return Err(err_cold(
-            ClientErrorKind::InvalidUrl,
-            "resource name may not be empty",
-        ));
-    }
-    Ok(())
+    resource_path(gvr, namespace, Some(name), None)
 }
 
 /// Builds the item path for a GVR, optional namespace, object name, and subresource.
 ///
 /// # Errors
-/// Returns [`ClientErrorKind::InvalidUrl`] for an empty name, which would turn the subresource
-/// into an object name.
+/// Returns [`ClientErrorKind::InvalidPathSegment`] as [`resource_path`] does.
 pub fn subresource_path(
     gvr: &Gvr,
     namespace: Option<&str>,
     name: &str,
     subresource: &str,
 ) -> Result<String, ClientError> {
-    require_name(name)?;
-    Ok(resource_path(gvr, namespace, Some(name), Some(subresource)))
+    resource_path(gvr, namespace, Some(name), Some(subresource))
 }
 
 /// Appends a query parameter to a path if the provided value is non-empty.

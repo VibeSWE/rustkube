@@ -653,7 +653,7 @@ impl KubeClient {
         name: &str,
         opts: &GetOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref());
+        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref())?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         if opts.pretty {
             pairs.push(("pretty", "true".to_owned()));
@@ -687,7 +687,7 @@ impl KubeClient {
         opts: &ListOptions,
     ) -> Result<RawResponse, ClientError> {
         let accept = self.select_accept(opts.accept.as_deref(), opts.as_table);
-        let spec = self.list_spec(gvr, ns, opts, Some(accept));
+        let spec = self.list_spec(gvr, ns, opts, Some(accept))?;
         self.send_spec(&spec).await
     }
 
@@ -697,8 +697,8 @@ impl KubeClient {
         ns: Option<&str>,
         opts: &ListOptions,
         accept: Option<String>,
-    ) -> RequestSpec {
-        let path = url::collection_path(gvr, ns);
+    ) -> Result<RequestSpec, ClientError> {
+        let path = url::collection_path(gvr, ns)?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "labelSelector", opts.label_selector.as_deref());
         url::push_query_param(&mut pairs, "fieldSelector", opts.field_selector.as_deref());
@@ -735,7 +735,7 @@ impl KubeClient {
         push_extra(&mut pairs, &opts.extra_query);
         pairs.sort_by(|left, right| left.0.cmp(right.0));
         let path_and_query = url::join_path_query(&path, &url::encode_query(&pairs));
-        RequestSpec {
+        Ok(RequestSpec {
             method: Method::GET,
             path_and_query,
             body: None,
@@ -744,7 +744,7 @@ impl KubeClient {
             if_none_match: None,
             allow_gzip: true,
             allow_406_fallback: true,
-        }
+        })
     }
 
     /// Lists every page and returns all items as decoded [`DynDoc`] values.
@@ -763,7 +763,7 @@ impl KubeClient {
         let mut current = opts.clone();
         let mut items = Vec::new();
         for _page in 0..100_000usize {
-            let spec = self.list_spec(gvr, ns, &current, Some(MIME_JSON.to_owned()));
+            let spec = self.list_spec(gvr, ns, &current, Some(MIME_JSON.to_owned()))?;
             let response = self.send_spec(&spec).await?;
             let (page_items, next) = decode_list_page(&response)?;
             items.extend(page_items);
@@ -788,7 +788,7 @@ impl KubeClient {
         body: &[u8],
         opts: &CreateOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::collection_path(gvr, ns);
+        let path = url::collection_path(gvr, ns)?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         url::push_query_param(&mut pairs, "fieldManager", opts.field_manager.as_deref());
@@ -830,7 +830,7 @@ impl KubeClient {
         body: &[u8],
         opts: &UpdateOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref());
+        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref())?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         url::push_query_param(&mut pairs, "fieldManager", opts.field_manager.as_deref());
@@ -872,7 +872,7 @@ impl KubeClient {
         body: &[u8],
         opts: &PatchOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref());
+        let path = url::resource_path(gvr, ns, Some(name), opts.subresource.as_deref())?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
         url::push_query_param(&mut pairs, "fieldManager", opts.field_manager.as_deref());
@@ -955,7 +955,7 @@ impl KubeClient {
         ns: Option<&str>,
         opts: &DeleteCollectionOptions,
     ) -> Result<RawResponse, ClientError> {
-        let path = url::collection_path(gvr, ns);
+        let path = url::collection_path(gvr, ns)?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         url::push_query_param(&mut pairs, "labelSelector", opts.label_selector.as_deref());
         url::push_query_param(&mut pairs, "fieldSelector", opts.field_selector.as_deref());
@@ -1014,7 +1014,7 @@ impl KubeClient {
         ns: Option<&str>,
         opts: &WatchOptions,
     ) -> Result<WatchStream, ClientError> {
-        let path = url::collection_path(gvr, ns);
+        let path = url::collection_path(gvr, ns)?;
         let mut pairs: Vec<(&str, String)> = Vec::new();
         pairs.push(("watch", "true".to_owned()));
         url::push_query_param(&mut pairs, "labelSelector", opts.label_selector.as_deref());

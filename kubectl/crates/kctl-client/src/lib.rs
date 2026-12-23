@@ -39,9 +39,10 @@ pub use kctl_kubeconfig::{ResolvedClientConfig, SecretBytes, SecretString};
 pub use kctl_wire::{Status, WatchEventType, WireFormat};
 pub use tls::{HttpsConnector, Transport};
 pub use url::{
-    Gvr, api_root, apis_root, collection_path, core_resource_path, core_version_path, encode_query,
-    group_resource_path, group_version_path, healthz_path, item_path, join_path_query, livez_path,
-    openapi_v3_api_path, openapi_v3_path, percent_encode_path_segment,
-    percent_encode_query_component, readyz_path, resource_path, subresource_path, version_path,
+    Gvr, api_root, apis_root, check_name, check_namespace, collection_path, core_resource_path,
+    core_version_path, encode_query, group_resource_path, group_version_path, healthz_path,
+    item_path, join_path_query, livez_path, openapi_v3_api_path, openapi_v3_path,
+    percent_encode_path_segment, percent_encode_query_component, readyz_path, resource_path,
+    subresource_path, version_path,
 };
 pub use watch::{WatchEvent, WatchOptions, WatchStream};

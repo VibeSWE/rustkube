@@ -4,8 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kctl_client::{
-    Gvr, KubeClient, WatchOptions, WatchStream, encode_query, join_path_query,
-    percent_encode_path_segment,
+    Gvr, KubeClient, WatchOptions, WatchStream, encode_query, join_path_query, subresource_path,
 };
 use kctl_cmd_core::manifest::{collect_all_source_docs, doc_kind, doc_name, doc_namespace};
 use kctl_cmd_core::{CmdError, CommandContext};
@@ -160,6 +159,20 @@ where
     run_session(client, &request, stdin, stdout, stderr, resize).await
 }
 
+/// Returns the pod named by a bare name or by `TYPE/NAME`, such as `pod/web` or `deploy/web`.
+async fn resolve_pod_target(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    namespace: Option<&str>,
+    target: &str,
+) -> Result<String, CmdError> {
+    if target.contains('/') {
+        resolve_single_pod(ctx, client, &ctx.effective_namespace(namespace), target).await
+    } else {
+        Ok(target.to_owned())
+    }
+}
+
 async fn resolve_exec_target(
     ctx: &CommandContext,
     client: &KubeClient,
@@ -167,7 +180,8 @@ async fn resolve_exec_target(
 ) -> Result<(String, Option<String>), CmdError> {
     let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
     if !has_sources {
-        return Ok((args.pod.clone(), args.namespace.clone()));
+        let pod = resolve_pod_target(ctx, client, args.namespace.as_deref(), &args.pod).await?;
+        return Ok((pod, args.namespace.clone()));
     }
     let docs = collect_all_source_docs(
         args.filename.as_deref(),
@@ -280,9 +294,10 @@ where
     E: AsyncWrite + Unpin,
 {
     let client = ctx.require_client()?;
+    let pod = resolve_pod_target(ctx, client, args.namespace.as_deref(), &args.pod).await?;
     let request = build_request(
         ctx,
-        &args.pod,
+        &pod,
         args.namespace.as_deref(),
         args.container.as_deref(),
         "attach",
@@ -297,7 +312,7 @@ where
         wait_for_container_running(
             ctx,
             &effective_namespace,
-            &args.pod,
+            &pod,
             args.container.as_deref(),
             false,
             Duration::from_secs(secs),
@@ -327,11 +342,7 @@ fn build_request(
         return Err(cmd_error("exec requires a command to run"));
     }
     let ns = ctx.effective_namespace(namespace);
-    let path = format!(
-        "/api/v1/namespaces/{}/pods/{}/{subresource}",
-        percent_encode_path_segment(&ns),
-        percent_encode_path_segment(pod)
-    );
+    let path = subresource_path(&Gvr::core("pods"), Some(&ns), pod, subresource)?;
     let mut pairs: Vec<(&str, String)> = Vec::new();
     if let Some(container) = container.filter(|value| !value.is_empty()) {
         pairs.push(("container", container.to_owned()));

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use http::Method;
-use kctl_client::{KubeClient, encode_query, join_path_query, percent_encode_path_segment};
+use kctl_client::{Gvr, KubeClient, encode_query, join_path_query, subresource_path};
 use kctl_cmd_core::{CmdError, CommandContext};
 use kctl_dyndoc::DynDoc;
 use tokio::sync::{Semaphore, mpsc};
@@ -216,7 +216,7 @@ async fn pod_container_names(
     namespace: &str,
     pod: &str,
 ) -> Result<Vec<String>, CmdError> {
-    let doc = get_json(client, &kctl_client::Gvr::core("pods"), namespace, pod).await?;
+    let doc = get_json(client, &Gvr::core("pods"), namespace, pod).await?;
     let mut names = Vec::new();
     collect_container_names(&doc, &mut names);
     Ok(names)
@@ -252,11 +252,7 @@ async fn fetch_log_stream(
     since_seconds: Option<u64>,
     sender: &mpsc::Sender<LogEvent>,
 ) -> Result<(), CmdError> {
-    let path = format!(
-        "/api/v1/namespaces/{}/pods/{}/log",
-        percent_encode_path_segment(namespace),
-        percent_encode_path_segment(pod)
-    );
+    let path = subresource_path(&Gvr::core("pods"), Some(namespace), pod, "log")?;
     let mut pairs: Vec<(&str, String)> = Vec::new();
     if !container.is_empty() {
         pairs.push(("container", container.to_owned()));

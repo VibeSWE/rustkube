@@ -267,18 +267,21 @@ fn gzip_bytes(input: &[u8]) -> Bytes {
 #[test]
 fn url_and_query_construction_is_rfc3986_exact() {
     let core = Gvr::core("pods");
-    assert_eq!(resource_path(&core, None, None, None), "/api/v1/pods");
     assert_eq!(
-        resource_path(&core, Some("team a"), Some("pod/1"), Some("status")),
-        "/api/v1/namespaces/team%20a/pods/pod%2F1/status"
+        resource_path(&core, None, None, None).expect("path"),
+        "/api/v1/pods"
+    );
+    assert_eq!(
+        resource_path(&core, Some("team a"), Some("pod:1"), Some("status")).expect("path"),
+        "/api/v1/namespaces/team%20a/pods/pod%3A1/status"
     );
     let named = Gvr::new("example.com", "v1alpha1", "widgets");
     assert_eq!(
-        resource_path(&named, Some("demo"), Some("w1"), None),
+        resource_path(&named, Some("demo"), Some("w1"), None).expect("path"),
         "/apis/example.com/v1alpha1/namespaces/demo/widgets/w1"
     );
     assert_eq!(
-        resource_path(&named, None, None, None),
+        resource_path(&named, None, None, None).expect("path"),
         "/apis/example.com/v1alpha1/widgets"
     );
     assert_eq!(
@@ -289,15 +292,43 @@ fn url_and_query_construction_is_rfc3986_exact() {
         kctl_client::subresource_path(&core, None, "p1", "status").expect("subresource path"),
         "/api/v1/pods/p1/status"
     );
-    // An empty name must never fall back to the collection.
-    for path in [
-        kctl_client::item_path(&core, Some("demo"), ""),
-        kctl_client::subresource_path(&core, Some("demo"), "", "status"),
+    // A name or namespace must stay one path segment. An empty name would address the collection.
+    for (namespace, name, detail) in [
+        ("demo", "", "resource name may not be empty"),
+        ("demo", ".", "invalid resource name \".\": [may not be '.']"),
+        (
+            "demo",
+            "..",
+            "invalid resource name \"..\": [may not be '..']",
+        ),
+        (
+            "demo",
+            "a/b",
+            "invalid resource name \"a/b\": [may not contain '/']",
+        ),
+        (
+            "demo",
+            "a/b%",
+            "invalid resource name \"a/b%\": [may not contain '/' may not contain '%']",
+        ),
+        ("..", "p1", "invalid namespace \"..\": [may not be '..']"),
+        (
+            "a%b",
+            "p1",
+            "invalid namespace \"a%b\": [may not contain '%']",
+        ),
     ] {
-        let error = path.expect_err("empty name");
-        assert_eq!(error.kind(), ClientErrorKind::InvalidUrl);
-        assert_eq!(error.detail(), "resource name may not be empty");
+        for path in [
+            resource_path(&core, Some(namespace), Some(name), None),
+            kctl_client::item_path(&core, Some(namespace), name),
+            kctl_client::subresource_path(&core, Some(namespace), name, "status"),
+        ] {
+            let error = path.expect_err("not one path segment");
+            assert_eq!(error.kind(), ClientErrorKind::InvalidPathSegment);
+            assert_eq!(error.detail(), detail);
+        }
     }
+    kctl_client::collection_path(&core, Some("..")).expect_err("bad namespace");
     assert_eq!(kctl_client::api_root(), "/api");
     assert_eq!(kctl_client::apis_root(), "/apis");
     assert_eq!(kctl_client::openapi_v3_path(), "/openapi/v3");

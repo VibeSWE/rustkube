@@ -334,6 +334,28 @@ pub async fn collect_all_source_docs_async(
     Ok(docs)
 }
 
+/// Whether the sources come to exactly one file, which upstream treats as a single item however
+/// many objects it holds. A directory counts by the files in it, and stdin is never one file.
+pub(crate) fn is_one_source_file(
+    filename: Option<&Path>,
+    extra: &[PathBuf],
+    recursive: bool,
+    kustomize: Option<&Path>,
+) -> bool {
+    let path = match (filename, extra, kustomize) {
+        (None, [], Some(_)) => return true,
+        (Some(path), [], None) => path,
+        (None, [path], None) => path.as_path(),
+        _ => return false,
+    };
+    if path.as_os_str() == "-" {
+        return false;
+    }
+    let mut files = Vec::new();
+    !path.is_dir()
+        || (collect_manifest_files(path, recursive, &mut files).is_ok() && files.len() == 1)
+}
+
 fn collect_manifest_files(
     dir: &Path,
     recursive: bool,
