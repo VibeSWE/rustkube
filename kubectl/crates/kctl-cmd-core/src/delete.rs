@@ -5,7 +5,9 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use kctl_client::{DeleteOptions, GetOptions, KubeClient, ListOptions};
+use kctl_client::{
+    DeleteOptions, GetOptions, KubeClient, ListOptions, check_name, check_namespace,
+};
 use kctl_discovery::ApiResource;
 use kctl_dyndoc::DynDoc;
 use kctl_wire::MIME_JSON;
@@ -19,7 +21,7 @@ use crate::manifest::{
 };
 use crate::mutate::{LabelRequirement, labels_match_selector, parse_label_selector};
 use crate::output::{OutputFormat, render_doc_output};
-use crate::resource_args::{ResourceArgs, parse_resource_args, validate_name, validate_namespace};
+use crate::resource_args::{ResourceArgs, parse_resource_args, resolve_type, resolve_types};
 
 /// Arguments for the `delete` command.
 #[derive(Clone, Debug)]
@@ -200,7 +202,7 @@ pub async fn run_delete_with_reader(
     // Whatever the source, one unusable target stops the command before the first delete.
     for target in &targets {
         match target.namespace.as_deref() {
-            Some(namespace) => validate_namespace(namespace)?,
+            Some(namespace) => check_namespace(namespace)?,
             None if target.resource.is_namespaced() => {
                 return Err(CmdError::plain(
                     "an empty namespace may not be set when a resource name is provided",
@@ -208,7 +210,7 @@ pub async fn run_delete_with_reader(
             }
             None => {}
         }
-        validate_name(&target.name)?;
+        check_name(&target.name)?;
     }
     if targets.is_empty()
         && source_errors.is_empty()
@@ -345,54 +347,6 @@ async fn collect_delete_targets(
         }
     };
     Ok((targets, Vec::new()))
-}
-
-/// Resolves one type token exactly as written; the mapper alone would ignore padding.
-async fn resolve_type(ctx: &CommandContext, token: &str) -> Result<ApiResource, CmdError> {
-    if token.is_empty() || token.trim() != token {
-        return Err(CmdError::plain(format!(
-            "the server doesn't have a resource type {token:?}"
-        )));
-    }
-    ctx.resolve_resource(token).await
-}
-
-/// Resolves type tokens, expanding categories such as `all`, to distinct resources.
-async fn resolve_types(
-    ctx: &CommandContext,
-    tokens: &[String],
-) -> Result<Vec<ApiResource>, CmdError> {
-    let expand = |token: &String| -> Vec<ApiResource> {
-        // The mapper ignores case in category names; upstream does not.
-        ctx.mapper()
-            .expand_category(token)
-            .into_iter()
-            .filter(|resource| resource.categories.contains(token))
-            .cloned()
-            .collect()
-    };
-    let mut out: Vec<ApiResource> = Vec::new();
-    for token in tokens {
-        let mut resolved = expand(token);
-        if resolved.is_empty() {
-            match resolve_type(ctx, token).await {
-                Ok(resource) => resolved.push(resource),
-                Err(error) => {
-                    // The failed lookup may have refreshed discovery.
-                    resolved = expand(token);
-                    if resolved.is_empty() {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        for resource in resolved {
-            if !out.iter().any(|seen| seen.gvr() == resource.gvr()) {
-                out.push(resource);
-            }
-        }
-    }
-    Ok(out)
 }
 
 async fn collect_pair_targets(
@@ -615,7 +569,7 @@ async fn collect_selected_targets(
     };
     for resource in resources {
         if let Some(namespace) = request_namespace(ctx, args, resource) {
-            validate_namespace(&namespace)?;
+            check_namespace(&namespace)?;
         }
     }
     let mut targets = Vec::new();

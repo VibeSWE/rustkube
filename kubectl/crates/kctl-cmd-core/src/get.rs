@@ -12,11 +12,12 @@ use kctl_wire::{MIME_JSON, Table};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    collect_all_source_docs_async, doc_kind, doc_name, doc_namespace, namespace_for,
-    qualified_singular_name, require_doc_name, resolve_doc_resource_async, singular_name,
-    split_list_items, write_status_line,
+    collect_all_source_docs_async, doc_kind, doc_name, doc_namespace, is_one_source_file,
+    namespace_for, qualified_singular_name, require_doc_name, resolve_doc_resource_async,
+    singular_name, split_list_items, write_status_line,
 };
 use crate::output::{OutputFormat, OutputOptions, compile_jsonpath, render_output_list};
+use crate::resource_args::{ResourceArgs, parse_resource_args, resolve_type, resolve_types};
 
 /// Arguments for the `get` command.
 #[derive(Clone, Debug)]
@@ -95,63 +96,120 @@ impl Default for GetArgs {
     }
 }
 
-struct ResourceRequest {
-    resource: ApiResource,
-    names: Vec<String>,
+/// One object to fetch by name.
+struct Target {
+    name: String,
+    namespace: Option<String>,
 }
 
+/// Objects of one resource: the given ones, or the whole collection when there are none.
+struct ResourceRequest {
+    resource: ApiResource,
+    /// Namespace of the collection; `None` for cluster-scoped resources and `-A`.
+    namespace: Option<String>,
+    targets: Vec<Target>,
+}
+
+fn same_resource(left: &ApiResource, right: &ApiResource) -> bool {
+    left.group == right.group && left.version == right.version && left.resource == right.resource
+}
+
+fn has_selector(selector: Option<&str>) -> bool {
+    selector.is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Resolves the positional arguments; no object is requested before all of them are valid.
 async fn parse_requests(
     ctx: &CommandContext,
     args: &GetArgs,
 ) -> Result<Vec<ResourceRequest>, CmdError> {
-    let mut requests = Vec::new();
-    for raw in &args.resources {
-        for part in raw.split(',') {
-            let token = part.trim();
-            if token.is_empty() {
-                continue;
+    let positionals: Vec<&str> = args
+        .resources
+        .iter()
+        .chain(&args.names)
+        .map(String::as_str)
+        .collect();
+    let parsed = parse_resource_args(&positionals)?;
+    let selecting =
+        has_selector(args.selector.as_deref()) || has_selector(args.field_selector.as_deref());
+    let namespace = |resource: &ApiResource| {
+        (resource.is_namespaced() && !args.all_namespaces)
+            .then(|| ctx.effective_namespace(args.namespace.as_deref()))
+    };
+    let mut requests: Vec<ResourceRequest> = Vec::new();
+    let mut add = |resource: ApiResource, name: Option<String>| -> Result<(), CmdError> {
+        let namespace = namespace(&resource);
+        let targets = match name {
+            Some(_) if resource.is_namespaced() && args.all_namespaces => {
+                return Err(CmdError::plain(
+                    "a resource cannot be retrieved by name across all namespaces",
+                ));
             }
-            let (resource_token, inline_name) = match token.split_once('/') {
-                Some((resource, name)) if !resource.is_empty() && !name.is_empty() => {
-                    (resource, Some(name.to_owned()))
+            Some(name) => vec![Target {
+                name,
+                namespace: namespace.clone(),
+            }],
+            None => Vec::new(),
+        };
+        match requests.last_mut() {
+            Some(last) if !targets.is_empty() && same_resource(&last.resource, &resource) => {
+                last.targets.extend(targets);
+            }
+            _ => requests.push(ResourceRequest {
+                resource,
+                namespace,
+                targets,
+            }),
+        }
+        Ok(())
+    };
+    match parsed {
+        ResourceArgs::Pairs(_) if selecting => {
+            return Err(CmdError::plain(
+                "selectors and the all flag cannot be used when passing resource/name arguments",
+            ));
+        }
+        ResourceArgs::Pairs(pairs) => {
+            let mut resolved: Vec<(String, ApiResource)> = Vec::new();
+            for (token, _) in &pairs {
+                if !resolved.iter().any(|(seen, _)| seen == token) {
+                    resolved.push((token.clone(), resolve_type(ctx, token).await?));
                 }
-                _ => (token, None),
-            };
-            match ctx.resolve_resource(resource_token).await {
-                Ok(resource) => {
-                    let names = resolve_names(inline_name, &args.names);
-                    requests.push(ResourceRequest { resource, names });
+            }
+            for (token, name) in pairs {
+                if let Some((_, resource)) = resolved.iter().find(|(seen, _)| *seen == token) {
+                    add(resource.clone(), Some(name))?;
                 }
-                Err(resolve_err) => {
-                    let expanded = ctx.mapper().expand_category(resource_token);
-                    if expanded.is_empty() {
-                        return Err(resolve_err);
-                    }
-                    for resource in expanded {
-                        let names = resolve_names(inline_name.clone(), &args.names);
-                        requests.push(ResourceRequest {
-                            resource: resource.clone(),
-                            names,
-                        });
-                    }
+            }
+        }
+        ResourceArgs::Types { types, .. } if types.is_empty() => {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                "you must specify the type of resource to get",
+            ));
+        }
+        ResourceArgs::Types { names, .. } if selecting && !names.is_empty() => {
+            return Err(CmdError::plain(
+                "name cannot be provided when a selector is specified",
+            ));
+        }
+        ResourceArgs::Types { types, names } => {
+            let resources = resolve_types(ctx, &types).await?;
+            if names.is_empty() {
+                for resource in resources {
+                    add(resource, None)?;
+                }
+            } else {
+                let [resource] = resources.as_slice() else {
+                    return Err(CmdError::plain("you must specify only one resource"));
+                };
+                for name in names {
+                    add(resource.clone(), Some(name))?;
                 }
             }
         }
     }
-    if requests.is_empty() {
-        return Err(err_cold(
-            CmdErrorKind::Usage,
-            "you must specify the type of resource to get",
-        ));
-    }
     Ok(requests)
-}
-
-fn resolve_names(inline: Option<String>, explicit: &[String]) -> Vec<String> {
-    match inline {
-        Some(name) => vec![name],
-        None => explicit.to_vec(),
-    }
 }
 
 fn normalized_chunk_size(chunk_size: Option<u32>) -> Option<u32> {
@@ -399,25 +457,236 @@ fn emit_no_resources_found(namespace: Option<&str>) {
     }
 }
 
-enum OutputSink<'a, W: std::io::Write> {
-    Direct(&'a mut W),
-    Buffered(Vec<u8>),
+/// Objects received for one resource, in the form the server sent them.
+struct Fetched {
+    resource: ApiResource,
+    docs: Vec<DynDoc>,
+    table: Option<Table>,
 }
 
-impl<W: std::io::Write> std::io::Write for OutputSink<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Direct(writer) => writer.write(buf),
-            Self::Buffered(buffer) => buffer.write(buf),
+impl Fetched {
+    fn new(resource: ApiResource) -> Self {
+        Self {
+            resource,
+            docs: Vec::new(),
+            table: None,
         }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Direct(writer) => writer.flush(),
-            Self::Buffered(_) => Ok(()),
+    fn add_table(&mut self, table: Table) {
+        match &mut self.table {
+            Some(existing) => existing.rows.extend(table.rows),
+            None => self.table = Some(table),
         }
     }
+
+    fn is_empty(&self) -> bool {
+        table_result_is_empty(&self.docs, self.table.as_ref())
+    }
+
+    /// Fetches one object by name. Returns `false` when it does not exist and that is ignored.
+    async fn fetch_object(
+        &mut self,
+        client: &KubeClient,
+        args: &GetArgs,
+        target: &Target,
+        as_table: bool,
+    ) -> Result<bool, CmdError> {
+        let opts = GetOptions {
+            subresource: args.subresource.clone(),
+            as_table,
+            accept: (!as_table).then(|| MIME_JSON.to_owned()),
+            ..GetOptions::default()
+        };
+        let response = match client
+            .get(
+                &self.resource.gvr(),
+                target.namespace.as_deref(),
+                &target.name,
+                &opts,
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(error)
+                if args.ignore_not_found
+                    && error.kind() == kctl_client::ClientErrorKind::NotFound =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(CmdError::from(error)),
+        };
+        let doc = response.json_doc()?;
+        if as_table && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
+            self.add_table(Table::from_doc(&doc)?);
+        } else {
+            self.docs.push(doc);
+        }
+        Ok(true)
+    }
+
+    async fn fetch_collection(
+        &mut self,
+        client: &KubeClient,
+        args: &GetArgs,
+        namespace: Option<&str>,
+        output: &OutputOptions,
+    ) -> Result<(), CmdError> {
+        let gvr = self.resource.gvr();
+        if output.is_table() && args.server_print {
+            return fetch_table_list(
+                client,
+                &gvr,
+                namespace,
+                args,
+                &mut self.table,
+                &mut self.docs,
+            )
+            .await;
+        }
+        let opts = ListOptions {
+            label_selector: args.selector.clone(),
+            field_selector: args.field_selector.clone(),
+            chunk_size: normalized_chunk_size(args.chunk_size),
+            ..ListOptions::default()
+        };
+        self.docs = client.list_all_pages(&gvr, namespace, &opts).await?;
+        inject_item_metadata_if_needed(
+            &mut self.docs,
+            &self.resource.api_version(),
+            &self.resource.kind,
+            &output.format,
+        )
+    }
+}
+
+/// Fetches everything that was asked for, prints what the server returned, then reports what
+/// failed.
+///
+/// `errors` holds failures from before the first request.
+async fn get_and_print(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &GetArgs,
+    requests: Vec<ResourceRequest>,
+    mut errors: Vec<CmdError>,
+    output: &OutputOptions,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    // Upstream's "single item implied": one name, or one file however many objects it holds.
+    let one_item = if args.filename.is_some()
+        || !args.extra_filenames.is_empty()
+        || args.kustomize.is_some()
+    {
+        is_one_source_file(
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            args.kustomize.as_deref(),
+        )
+    } else {
+        matches!(requests.as_slice(), [request] if request.targets.len() == 1)
+    };
+    let as_table = output.is_table() && args.subresource.is_none() && args.server_print;
+    let mut fetched: Vec<Fetched> = Vec::new();
+    for request in requests {
+        let mut group = Fetched::new(request.resource);
+        let mut received = false;
+        if request.targets.is_empty() {
+            match group
+                .fetch_collection(client, args, request.namespace.as_deref(), output)
+                .await
+            {
+                Ok(()) => received = true,
+                Err(error) => errors.push(error),
+            }
+        }
+        for target in &request.targets {
+            match group.fetch_object(client, args, target, as_table).await {
+                Ok(found) => received |= found,
+                Err(error) => errors.push(error),
+            }
+        }
+        if !received {
+            continue;
+        }
+        match fetched.last_mut() {
+            Some(last) if same_resource(&last.resource, &group.resource) => {
+                last.docs.append(&mut group.docs);
+                if let Some(table) = group.table {
+                    last.add_table(table);
+                }
+            }
+            _ => fetched.push(group),
+        }
+    }
+    let printed = if one_item && !errors.is_empty() && !output.is_table() {
+        Ok(())
+    } else if is_structured_output(&output.format) {
+        if fetched.is_empty() && args.ignore_not_found {
+            Ok(())
+        } else {
+            let docs: Vec<DynDoc> = fetched.into_iter().flat_map(|group| group.docs).collect();
+            let as_list = !one_item || docs.len() != 1;
+            render_output_list(&docs, None, "", false, as_list, output, out)
+        }
+    } else {
+        let quiet = args.ignore_not_found || !errors.is_empty();
+        print_groups(ctx, args, &fetched, quiet, output, out)
+    };
+    if let Err(error) = printed {
+        errors.push(error);
+    }
+    CmdError::aggregate(errors).map_or(Ok(()), Err)
+}
+
+/// Prints one table, or one run of names, per resource.
+fn print_groups(
+    ctx: &CommandContext,
+    args: &GetArgs,
+    groups: &[Fetched],
+    quiet: bool,
+    output: &OutputOptions,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let several_kinds = groups.iter().any(|group| {
+        groups
+            .first()
+            .is_some_and(|first| !same_resource(&first.resource, &group.resource))
+    });
+    let mut printed = false;
+    for group in groups.iter().filter(|group| !group.is_empty()) {
+        let name_resource = qualified_singular_name(&group.resource);
+        let mut group_output = output.clone();
+        if several_kinds {
+            group_output.show_kind = true;
+            group_output.kind_prefix = Some(name_resource.clone());
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        if printed && output.is_table() && !output.no_headers {
+            buffer.push(b'\n');
+        }
+        render_output_list(
+            &group.docs,
+            group.table.as_ref(),
+            &name_resource,
+            args.all_namespaces && group.resource.is_namespaced(),
+            false,
+            &group_output,
+            &mut buffer,
+        )?;
+        out.write_all(&buffer).map_err(|error| {
+            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+        })?;
+        printed = true;
+    }
+    if !printed && !quiet && output.is_table() {
+        let namespaced =
+            !args.all_namespaces && groups.iter().all(|group| group.resource.is_namespaced());
+        let namespace = namespaced.then(|| ctx.effective_namespace(args.namespace.as_deref()));
+        emit_no_resources_found(namespace.as_deref());
+    }
+    Ok(())
 }
 
 /// Executes `get` against the connected API server and writes rendered output to `out`.
@@ -451,17 +720,7 @@ pub async fn run_get(
         return run_get_from_sources(ctx, client, args, out).await;
     }
     let requests = parse_requests(ctx, args).await?;
-    if args.all_namespaces
-        && requests
-            .iter()
-            .any(|request| request.resource.is_namespaced() && !request.names.is_empty())
-    {
-        return Err(err_cold(
-            CmdErrorKind::Usage,
-            "a resource cannot be retrieved by name across all namespaces",
-        ));
-    }
-    if args.subresource.is_some() && requests.iter().any(|request| request.names.is_empty()) {
+    if args.subresource.is_some() && requests.iter().any(|request| request.targets.is_empty()) {
         return Err(err_cold(
             CmdErrorKind::Usage,
             "subresource can not be used with list requests",
@@ -471,92 +730,24 @@ pub async fn run_get(
     if args.sort_by.is_some() {
         output.sort_by = args.sort_by.clone();
     }
-    let multiple = requests.len() > 1;
-    let show_all_namespaces = args.all_namespaces
-        && requests
-            .iter()
-            .any(|request| request.resource.is_namespaced());
-    if multiple && !args.watch && !args.watch_only && is_structured_output(&output.format) {
-        let mut docs: Vec<DynDoc> = Vec::new();
-        for request in requests {
-            let resource = &request.resource;
-            let gvr = resource.gvr();
-            let namespace = if resource.is_namespaced() {
-                if args.all_namespaces {
-                    None
-                } else {
-                    Some(ctx.effective_namespace(args.namespace.as_deref()))
-                }
-            } else {
-                None
-            };
-            if request.names.is_empty() {
-                let opts = ListOptions {
-                    label_selector: args.selector.clone(),
-                    field_selector: args.field_selector.clone(),
-                    chunk_size: normalized_chunk_size(args.chunk_size),
-                    ..ListOptions::default()
-                };
-                let mut listed = client
-                    .list_all_pages(&gvr, namespace.as_deref(), &opts)
-                    .await?;
-                inject_item_metadata_if_needed(
-                    &mut listed,
-                    &resource.api_version(),
-                    &resource.kind,
-                    &output.format,
-                )?;
-                docs.append(&mut listed);
-            } else {
-                for name in &request.names {
-                    let opts = GetOptions {
-                        subresource: args.subresource.clone(),
-                        as_table: false,
-                        accept: Some(MIME_JSON.to_owned()),
-                        ..GetOptions::default()
-                    };
-                    let response = match client.get(&gvr, namespace.as_deref(), name, &opts).await {
-                        Ok(response) => response,
-                        Err(error)
-                            if args.ignore_not_found
-                                && error.kind() == kctl_client::ClientErrorKind::NotFound =>
-                        {
-                            continue;
-                        }
-                        Err(error) => return Err(CmdError::from(error)),
-                    };
-                    docs.push(response.json_doc()?);
-                }
-            }
-        }
-        return render_output_list(&docs, None, "", show_all_namespaces, true, &output, out);
+    let watching = args.watch || args.watch_only;
+    let one_collection = matches!(requests.as_slice(), [request] if request.targets.is_empty());
+    if !watching && !one_collection {
+        return get_and_print(ctx, client, args, requests, Vec::new(), &output, out).await;
     }
-    let mut printed_table = false;
+    // A watch, or a single collection, which is printed while it is being received.
+    let multiple = requests.len() > 1;
     for request in requests {
         let resource = &request.resource;
         let name_resource = qualified_singular_name(resource);
         let gvr = resource.gvr();
-        let namespace = if resource.is_namespaced() {
-            if args.all_namespaces {
-                None
-            } else {
-                Some(ctx.effective_namespace(args.namespace.as_deref()))
-            }
-        } else {
-            None
-        };
+        let namespace = request.namespace;
         let show_namespace = args.all_namespaces && resource.is_namespaced();
         let mut request_output = output.clone();
         if multiple {
             request_output.show_kind = true;
             request_output.kind_prefix = Some(name_resource.clone());
         }
-        let buffer_table = multiple && request_output.is_table() && !args.watch && !args.watch_only;
-        let mut sink = if buffer_table {
-            OutputSink::Buffered(Vec::new())
-        } else {
-            OutputSink::Direct(out)
-        };
         if args.watch_only {
             watch_resource(
                 client,
@@ -567,14 +758,14 @@ pub async fn run_get(
                 &request_output,
                 ctx.request_timeout_secs(),
                 ctx.verbosity(),
-                &mut sink,
+                out,
             )
             .await?;
             continue;
         }
         let mut docs: Vec<DynDoc> = Vec::new();
         let mut table: Option<Table> = None;
-        if request.names.is_empty() {
+        if request.targets.is_empty() {
             if request_output.is_table() && request_output.sort_by.is_none() && args.server_print {
                 let rendered = try_render_table_fast(
                     client,
@@ -585,7 +776,7 @@ pub async fn run_get(
                     &request_output,
                     &mut table,
                     &mut docs,
-                    &mut sink,
+                    out,
                 )
                 .await?;
                 if !rendered {
@@ -601,7 +792,7 @@ pub async fn run_get(
                             show_namespace,
                             true,
                             &request_output,
-                            &mut sink,
+                            out,
                         )?;
                     }
                 }
@@ -616,7 +807,7 @@ pub async fn run_get(
                         expr,
                         &request_output.format,
                         &mut docs,
-                        &mut sink,
+                        out,
                     )
                     .await?;
                     if !rendered {
@@ -627,7 +818,7 @@ pub async fn run_get(
                             show_namespace,
                             true,
                             &request_output,
-                            &mut sink,
+                            out,
                         )?;
                     }
                 } else {
@@ -653,7 +844,7 @@ pub async fn run_get(
                         show_namespace,
                         true,
                         &request_output,
-                        &mut sink,
+                        out,
                     )?;
                 }
             } else if request_output.is_table() && args.server_print {
@@ -678,7 +869,7 @@ pub async fn run_get(
                         show_namespace,
                         true,
                         &request_output,
-                        &mut sink,
+                        out,
                     )?;
                 }
             } else {
@@ -710,56 +901,30 @@ pub async fn run_get(
                         show_namespace,
                         true,
                         &request_output,
-                        &mut sink,
+                        out,
                     )?;
                 }
             }
         } else {
             let table_request =
                 request_output.is_table() && args.subresource.is_none() && args.server_print;
-            for name in &request.names {
-                let opts = GetOptions {
-                    subresource: args.subresource.clone(),
-                    as_table: table_request,
-                    accept: if table_request {
-                        None
-                    } else {
-                        Some(MIME_JSON.to_owned())
-                    },
-                    ..GetOptions::default()
-                };
-                let response = match client.get(&gvr, namespace.as_deref(), name, &opts).await {
-                    Ok(response) => response,
-                    Err(error)
-                        if args.ignore_not_found
-                            && error.kind() == kctl_client::ClientErrorKind::NotFound =>
-                    {
-                        continue;
-                    }
-                    Err(error) => return Err(CmdError::from(error)),
-                };
-                let doc = response.json_doc()?;
-                if table_request && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
-                    let decoded = Table::from_doc(&doc)?;
-                    match &mut table {
-                        Some(existing) => existing.rows.extend(decoded.rows),
-                        None => table = Some(decoded),
-                    }
-                } else {
-                    docs.push(doc);
-                }
+            let mut fetched = Fetched::new(resource.clone());
+            for target in &request.targets {
+                fetched
+                    .fetch_object(client, args, target, table_request)
+                    .await?;
             }
             render_output_list(
-                &docs,
-                table.as_ref(),
+                &fetched.docs,
+                fetched.table.as_ref(),
                 &name_resource,
                 show_namespace,
                 false,
                 &request_output,
-                &mut sink,
+                out,
             )?;
         }
-        if args.watch || args.watch_only {
+        if args.watch {
             watch_resource(
                 client,
                 resource,
@@ -769,38 +934,12 @@ pub async fn run_get(
                 &request_output,
                 ctx.request_timeout_secs(),
                 ctx.verbosity(),
-                &mut sink,
+                out,
             )
             .await?;
         }
-        match sink {
-            OutputSink::Direct(_) => {}
-            OutputSink::Buffered(buffer) => {
-                if !buffer.is_empty() {
-                    if printed_table {
-                        out.write_all(b"\n").map_err(|error| {
-                            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
-                        })?;
-                    }
-                    out.write_all(&buffer).map_err(|error| {
-                        err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
-                    })?;
-                    printed_table = true;
-                }
-            }
-        }
     }
     Ok(())
-}
-
-struct SourceTarget {
-    name: String,
-    namespace: Option<String>,
-}
-
-struct SourceGroup {
-    resource: ApiResource,
-    targets: Vec<SourceTarget>,
 }
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -827,7 +966,7 @@ async fn run_get_from_sources(
             ),
         ));
     }
-    let mut groups: Vec<SourceGroup> = Vec::new();
+    let mut groups: Vec<ResourceRequest> = Vec::new();
     let mut source_errors: Vec<CmdError> = Vec::new();
     for doc in &docs {
         if doc_kind(doc).map(str::trim).is_none_or(str::is_empty) {
@@ -855,16 +994,16 @@ async fn run_get_from_sources(
             ctx.default_namespace(),
             doc_namespace(doc),
         );
-        let target = SourceTarget { name, namespace };
-        if let Some(group) = groups.iter_mut().find(|group| {
-            group.resource.group == resource.group
-                && group.resource.version == resource.version
-                && group.resource.resource == resource.resource
-        }) {
+        let target = Target { name, namespace };
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| same_resource(&group.resource, &resource))
+        {
             group.targets.push(target);
         } else {
-            groups.push(SourceGroup {
+            groups.push(ResourceRequest {
                 resource,
+                namespace: None,
                 targets: vec![target],
             });
         }
@@ -873,125 +1012,46 @@ async fn run_get_from_sources(
     if args.sort_by.is_some() {
         output.sort_by = args.sort_by.clone();
     }
-    let multiple = groups.len() > 1;
-    let mut printed_table = false;
+    if !args.watch && !args.watch_only {
+        return get_and_print(ctx, client, args, groups, source_errors, &output, out).await;
+    }
+    // At most one object: more were refused above.
     for group in groups {
         let gvr = group.resource.gvr();
-        let mut request_output = output.clone();
-        if multiple {
-            request_output.show_kind = true;
-            request_output.kind_prefix = Some(qualified_singular_name(&group.resource));
-        }
-        let buffer_table = multiple && request_output.is_table();
-        let mut sink = if buffer_table {
-            OutputSink::Buffered(Vec::new())
-        } else {
-            OutputSink::Direct(out)
-        };
-        if args.watch_only {
-            if let Some(target) = group.targets.first() {
-                watch_resource(
-                    client,
-                    &group.resource,
-                    &gvr,
-                    target.namespace.as_deref(),
-                    args,
-                    &request_output,
-                    ctx.request_timeout_secs(),
-                    ctx.verbosity(),
-                    &mut sink,
-                )
-                .await?;
-            }
+        let Some(target) = group.targets.first() else {
             continue;
-        }
-        let table_request =
-            request_output.is_table() && args.subresource.is_none() && args.server_print;
-        let mut docs: Vec<DynDoc> = Vec::new();
-        let mut table: Option<Table> = None;
-        for target in &group.targets {
-            let opts = GetOptions {
-                subresource: args.subresource.clone(),
-                as_table: table_request,
-                accept: if table_request {
-                    None
-                } else {
-                    Some(MIME_JSON.to_owned())
-                },
-                ..GetOptions::default()
-            };
-            let response = match client
-                .get(&gvr, target.namespace.as_deref(), &target.name, &opts)
-                .await
-            {
-                Ok(response) => response,
-                Err(error)
-                    if args.ignore_not_found
-                        && error.kind() == kctl_client::ClientErrorKind::NotFound =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(CmdError::from(error)),
-            };
-            let doc = response.json_doc()?;
-            if table_request && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
-                let decoded = Table::from_doc(&doc)?;
-                match &mut table {
-                    Some(existing) => existing.rows.extend(decoded.rows),
-                    None => table = Some(decoded),
-                }
-            } else {
-                docs.push(doc);
-            }
-        }
-        let name_resource = qualified_singular_name(&group.resource);
-        let show_namespace = args.all_namespaces && group.resource.is_namespaced();
-        render_output_list(
-            &docs,
-            table.as_ref(),
-            &name_resource,
-            show_namespace,
-            false,
-            &request_output,
-            &mut sink,
-        )?;
-        if args.watch {
-            if let Some(target) = group.targets.first() {
-                watch_resource(
-                    client,
-                    &group.resource,
-                    &gvr,
-                    target.namespace.as_deref(),
-                    args,
-                    &request_output,
-                    ctx.request_timeout_secs(),
-                    ctx.verbosity(),
-                    &mut sink,
-                )
+        };
+        if !args.watch_only {
+            let table_request =
+                output.is_table() && args.subresource.is_none() && args.server_print;
+            let mut fetched = Fetched::new(group.resource.clone());
+            fetched
+                .fetch_object(client, args, target, table_request)
                 .await?;
-            }
+            render_output_list(
+                &fetched.docs,
+                fetched.table.as_ref(),
+                &qualified_singular_name(&group.resource),
+                args.all_namespaces && group.resource.is_namespaced(),
+                false,
+                &output,
+                out,
+            )?;
         }
-        match sink {
-            OutputSink::Direct(_) => {}
-            OutputSink::Buffered(buffer) => {
-                if !buffer.is_empty() {
-                    if printed_table {
-                        out.write_all(b"\n").map_err(|error| {
-                            err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
-                        })?;
-                    }
-                    out.write_all(&buffer).map_err(|error| {
-                        err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
-                    })?;
-                    printed_table = true;
-                }
-            }
-        }
+        watch_resource(
+            client,
+            &group.resource,
+            &gvr,
+            target.namespace.as_deref(),
+            args,
+            &output,
+            ctx.request_timeout_secs(),
+            ctx.verbosity(),
+            out,
+        )
+        .await?;
     }
-    if let Some(error) = CmdError::aggregate(source_errors) {
-        return Err(error);
-    }
-    Ok(())
+    CmdError::aggregate(source_errors).map_or(Ok(()), Err)
 }
 
 #[allow(clippy::too_many_arguments)]

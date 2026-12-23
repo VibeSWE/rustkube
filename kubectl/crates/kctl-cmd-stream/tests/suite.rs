@@ -1467,6 +1467,91 @@ async fn exec_resize_frame_round_trip() {
     drop(stdin_writer.write_all(b"unused").await);
 }
 
+/// `TYPE/NAME` names the pod; it is not itself the pod's name.
+#[tokio::test]
+async fn exec_and_attach_accept_a_type_and_name() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let exec = ExecArgs {
+        pod: "pod/exit42".to_owned(),
+        command: vec!["cat".to_owned()],
+        stdout: true,
+        ..ExecArgs::default()
+    };
+    let empty = || MemoryReader::new(Vec::new());
+    let (mut out, mut err) = (MemoryWriter::new(), MemoryWriter::new());
+    run_exec(&ctx, &exec, empty(), &mut out, &mut err)
+        .await
+        .expect("exec");
+    let attach = AttachArgs {
+        pod: "pods/attach".to_owned(),
+        stdout: true,
+        ..AttachArgs::default()
+    };
+    run_attach(&ctx, &attach, empty(), &mut out, &mut err)
+        .await
+        .expect("attach");
+    let requests = server.state().requests.clone();
+    for path in [
+        "/api/v1/namespaces/default/pods/exit42/exec?",
+        "/api/v1/namespaces/default/pods/attach/attach?",
+    ] {
+        assert!(
+            requests.iter().any(|(_, target)| target.starts_with(path)),
+            "{path}: {requests:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unusable_pod_names_and_namespaces_are_never_requested() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let name = "invalid resource name \"a%b\": [may not contain '%']";
+    let space = "invalid namespace \"..\": [may not be '..']";
+    for (pod, namespace, message) in [("a%b", None, name), ("a", Some("..".to_owned()), space)] {
+        let (mut out, mut err) = (MemoryWriter::new(), MemoryWriter::new());
+        let exec = ExecArgs {
+            pod: pod.to_owned(),
+            namespace: namespace.clone(),
+            command: vec!["cat".to_owned()],
+            ..ExecArgs::default()
+        };
+        let error = run_exec(
+            &ctx,
+            &exec,
+            MemoryReader::new(Vec::new()),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect_err("exec");
+        assert_eq!(error.to_string(), message);
+        let forward = PortForwardArgs {
+            target: pod.to_owned(),
+            namespace: namespace.clone(),
+            ports: vec![":80".to_owned()],
+            ..PortForwardArgs::default()
+        };
+        let (_stop, stopped) = oneshot::channel::<()>();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_port_forward(&ctx, &forward, &mut Vec::new(), Some(stopped)),
+        )
+        .await
+        .expect("must fail before listening")
+        .expect_err("port-forward");
+        assert_eq!(error.to_string(), message);
+    }
+    let requests = server.state().requests.clone();
+    assert!(
+        !requests
+            .iter()
+            .any(|(_, target)| target.contains("/namespaces/")),
+        "{requests:?}"
+    );
+}
+
 #[tokio::test]
 async fn attach_channel_demux() {
     let (_server, url) = MockServer::start().await;

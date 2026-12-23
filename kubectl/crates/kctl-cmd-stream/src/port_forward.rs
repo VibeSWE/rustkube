@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use kctl_client::{KubeClient, percent_encode_path_segment};
+use kctl_client::{Gvr, KubeClient, subresource_path};
 use kctl_cmd_core::{CmdError, CommandContext};
 use kctl_dyndoc::ScratchBuf;
 use kctl_stream::{ChannelId, PORT_FORWARD_SUBPROTOCOLS, SUBPROTOCOL_V4};
@@ -111,6 +111,8 @@ pub async fn run_port_forward(
     }
     let namespace = ctx.effective_namespace(args.namespace.as_deref());
     let pod = resolve_single_pod(ctx, client, &namespace, &args.target).await?;
+    // The path is only built for the first connection; refuse a bad one before listening.
+    pod_port_forward_path(&namespace, &pod)?;
     let bind_host = {
         let trimmed = args.address.trim();
         if trimmed.is_empty() {
@@ -239,6 +241,11 @@ async fn accept_loop(
     }
 }
 
+fn pod_port_forward_path(namespace: &str, pod: &str) -> Result<String, CmdError> {
+    subresource_path(&Gvr::core("pods"), Some(namespace), pod, "portforward")
+        .map_err(CmdError::from)
+}
+
 async fn proxy_connection(
     mut stream: TcpStream,
     client: KubeClient,
@@ -248,11 +255,8 @@ async fn proxy_connection(
     permit: OwnedSemaphorePermit,
 ) -> Result<(), CmdError> {
     let _permit = permit;
-    let path_and_query = format!(
-        "/api/v1/namespaces/{}/pods/{}/portforward?ports={remote_port}",
-        percent_encode_path_segment(&namespace),
-        percent_encode_path_segment(&pod)
-    );
+    let path = pod_port_forward_path(&namespace, &pod)?;
+    let path_and_query = format!("{path}?ports={remote_port}");
     let mut websocket =
         match try_upgrade_websocket(&client, &path_and_query, PORT_FORWARD_WS_PROTOCOLS).await {
             Ok(websocket) => ChannelStream::WebSocket(websocket),
