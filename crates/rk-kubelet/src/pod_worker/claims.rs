@@ -52,7 +52,7 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     async fn record_prepare_failure(&self, e: &crate::error::Error) {
-        let msg = format!("Failed to prepare dynamic resources: {e}");
+        let msg = format!("Failed to prepare dynamic resources: {}", e.detail());
         self.record(
             "",
             EventType::Warning,
