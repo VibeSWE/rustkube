@@ -231,6 +231,9 @@ pub(crate) const NOT_READY_RETRY_MAX: Duration = Duration::from_secs(1);
 pub(crate) const NOT_READY_FAST_ATTEMPTS: u32 = 20;
 /// Re-sync delay after a failed pod sync once the fast retries are spent.
 const SYNC_ERROR_RESYNC: Duration = Duration::from_secs(2);
+/// How often a pod waiting for its same-name predecessor checks (and reports)
+/// whether a `ResourceClaim` of that predecessor is what holds it back.
+const PREDECESSOR_CHECK: Duration = Duration::from_secs(10);
 
 const _: () = assert!(NOT_READY_RETRY_INITIAL.as_millis() > 0);
 const _: () = assert!(NOT_READY_RETRY_MAX.as_secs() < defaults::POD_RESYNC.as_secs());
@@ -1912,14 +1915,45 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Waits until every older pod of the same name finished its cleanup
+    /// (`false`: the kubelet shuts down). When what holds the pod back is a
+    /// claim the older pod still has prepared, that is reported as upstream
+    /// does: its cleanup can wait on a DRA driver for a long time.
+    async fn wait_for_predecessor(&mut self) -> bool {
+        let sh = Arc::clone(&self.sh);
+        while sh.registry.is_gated(&self.uid) {
+            if let Some(dra) = &sh.dra {
+                if let Some(e) =
+                    Box::pin(dra.predecessor_conflict(&*sh.deps.client, &sh.ctx, &self.api_pod))
+                        .await
+                {
+                    self.record_prepare_failure(&e).await;
+                }
+            }
+            tokio::select! {
+                () = sh.registry.wait_ungated(&self.uid) => {}
+                () = tokio::time::sleep(PREDECESSOR_CHECK) => {}
+                _ = self.shutdown.changed() => return false,
+            }
+        }
+        true
+    }
+
+    async fn record_prepare_failure(&self, e: &crate::error::Error) {
+        let msg = format!("Failed to prepare dynamic resources: {e}");
+        self.record(
+            "",
+            EventType::Warning,
+            reason::FAILED_PREPARE_DYNAMIC_RESOURCES,
+            &msg,
+        )
+        .await;
+    }
+
     #[allow(clippy::cognitive_complexity)]
     async fn run(&mut self) {
-        if self.sh.registry.is_gated(&self.uid) {
-            let reg = &self.sh.registry;
-            tokio::select! {
-                () = reg.wait_ungated(&self.uid) => {}
-                _ = self.shutdown.changed() => return,
-            }
+        if !self.wait_for_predecessor().await {
+            return;
         }
         if self.shutting_down() || !self.wait_not_reaping().await {
             return;
@@ -4298,7 +4332,12 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(false);
         }
         if let Some(dra) = &self.sh.dra {
-            Box::pin(dra.prepare_pod(&*self.sh.deps.client, &self.sh.ctx, &self.pod)).await?;
+            let prepared =
+                Box::pin(dra.prepare_pod(&*self.sh.deps.client, &self.sh.ctx, &self.pod)).await;
+            if let Err(e) = prepared {
+                self.record_prepare_failure(&e).await;
+                return Err(e);
+            }
         }
         let observed = self.observe_sandbox().await?;
         let isolation_mismatch = userns_required
@@ -8919,7 +8958,13 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let supports_recursive_read_only = self.supports_recursive_read_only();
         let volume_mounts = crate::status::volume_mount_statuses(c, supports_recursive_read_only);
+        // Upstream reports device health for app containers only.
+        let resource_health = match &self.sh.dra {
+            Some(dra) if app => dra.resource_health(&self.pod, c),
+            _ => Vec::new(),
+        };
         ContainerView {
+            resource_health,
             current_message,
             previous_message,
             current_carried,

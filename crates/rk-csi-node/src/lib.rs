@@ -39,6 +39,7 @@
 pub mod client;
 pub mod csi;
 pub mod dra;
+pub mod dra_health;
 pub mod grpc;
 mod h2_authority;
 pub mod mock;
