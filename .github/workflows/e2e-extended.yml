@@ -346,9 +346,11 @@ jobs:
           # A checked-in pass list (one spec per line), once there is one, turns drops into regressions.
           extra=(); base=conformance/extended-e2e-pass.txt
           if [ -s "$base" ]; then extra=(--baseline "$base"); fi
+          rc=0  # a regression or an unmatched spec name fails the job, after the report is shown
           python3 -I tools/e2e-extended/compare.py --plan dl/e2e-ext-plan/plan.json --rk rk --up up \
-            --note "$NOTE" --out report "${extra[@]}"
+            --note "$NOTE" --out report "${extra[@]}" || rc=$?
           cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: Upload report
         if: always()

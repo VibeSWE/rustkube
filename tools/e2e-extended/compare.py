@@ -5,7 +5,8 @@ Inputs are the per-shard artifacts of .github/workflows/e2e-extended.yml: every 
 --rk / --up that contains a junit_01.xml (searched recursively) contributes results. Only specs in the
 plan (plan.json from plan.py) are counted; ginkgo's suite-level pseudo testcases are ignored.
 
-Per spec, each side is pass | fail | skip | missing (no result: the shard died or timed out).
+Per spec, each side is pass | fail | skip | missing (no result: the shard died or timed out). Every
+shard's JUnit also lists the specs of all other shards as skipped; those entries are not results.
 Buckets:
   gap            upstream pass, RustKube fail            <- the signal
   gap-skip       upstream pass, RustKube skip            (RustKube lacks a prerequisite the spec probes)
@@ -13,6 +14,8 @@ Buckets:
   both-pass / both-fail (venue) / both-skip / rk-only-pass / rk-fail-up-skip / up-missing / other
 Writes <out>/summary.txt (Markdown-formatted text for $GITHUB_STEP_SUMMARY), <out>/results.tsv,
 <out>/counts.json and <out>/rk-pass.txt (a candidate --baseline for later ratchets).
+A spec that ran (pass or fail) under a name the plan does not have is reported as unmatched: its result
+is in no bucket, so it can hide a gap. The report is written, then the exit code is 1.
 With --baseline <file> (spec names RustKube passed before), every baseline spec that no longer passes
 is a regression; --fail-on-regression then exits 1.
 """
@@ -30,12 +33,15 @@ SUMMARY_LIST_CAP = 250
 DEFAULT_TITLE = "Extended e2e: RustKube vs upstream v1.37.4"
 DEFAULT_UP_LABEL = "Upstream (kind)"
 _SIG = re.compile(r"^\[(sig-[a-z-]+)\]")
+# Ginkgo's JUnit reporter appends a spec's component version constraints (WithKubeletMinVersion("1.34") ->
+# " [kubelet: [>=1.34]]") after its text; e2e.test --list-tests does not print them.
+_COMPONENT_CONSTRAINTS = re.compile(r"(?: \[[A-Za-z0-9_.-]+: \[[^\[\]]*\]\])+$")
 
 
 def spec_name(tc_name):
     """JUnit testcase name ('[It] <full text>') -> e2e.test --list-tests name."""
     if tc_name.startswith("[It] "):
-        return tc_name[len("[It] "):]
+        return _COMPONENT_CONSTRAINTS.sub("", tc_name[len("[It] "):])
     return None
 
 
@@ -58,7 +64,23 @@ def tc_state(tc):
     return "pass"
 
 
-def load_side(root, wanted):
+def shard_owners(plan):
+    """{spec: id of the shard that runs it}."""
+    return {n: s["id"] for s in plan["shards"] for n in s["names"]}
+
+
+def shard_of(path, root, owners):
+    """The shard id among the directories between `root` and a JUnit file, or None."""
+    ids = set(owners.values())
+    return next((p for p in os.path.relpath(path, root).split(os.sep)[:-1] if p in ids), None)
+
+
+def not_selected(state, shard, owner):
+    """A skip reported by another shard than the spec's own only says that shard did not select it."""
+    return state == "skip" and shard is not None and shard != owner
+
+
+def load_side(root, owners):
     """{spec: state} for planned specs. A spec seen several times keeps its worst result."""
     rank = {"fail": 3, "pass": 2, "skip": 1}
     out = {}
@@ -68,14 +90,33 @@ def load_side(root, wanted):
         except ET.ParseError as e:
             print(f"warning: {path}: {e}", file=sys.stderr)
             continue
+        shard = shard_of(path, root, owners)
         for tc in tree.getroot().iter("testcase"):
             n = spec_name(tc.get("name") or "")
-            if n is None or n not in wanted:
+            if n is None or n not in owners:
                 continue
             s = tc_state(tc)
+            if not_selected(s, shard, owners[n]):
+                continue
             if n not in out or rank[s] > rank[out[n]]:
                 out[n] = s
     return out
+
+
+def unmatched(root, wanted, rename=lambda n: n):
+    """Names of the specs under `root` that ran (pass or fail) but are not in the plan. Both sides are
+    focused on exactly the planned specs, so any entry means a name mismatch, not an extra spec."""
+    out = set()
+    for path in junit_files(root) if root and os.path.isdir(root) else []:
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError:
+            continue  # load_side warned
+        for tc in tree.getroot().iter("testcase"):
+            n = spec_name(tc.get("name") or "")
+            if n is not None and rename(n) not in wanted and tc_state(tc) != "skip":
+                out.add(n)
+    return sorted(out)
 
 
 def bucket(rk, up):
@@ -109,7 +150,7 @@ def sig_of(name):
     return m.group(1) if m else "other"
 
 
-def render(rows, counts, regressions, meta, have_up, baseline_given):
+def render(rows, counts, regressions, meta, have_up, baseline_given, stray=()):
     L = [f"## {meta.get('title') or DEFAULT_TITLE} ({meta.get('tier', '?')} tier)", ""]
     if meta.get("note"):
         L += [meta["note"], ""]
@@ -124,6 +165,8 @@ def render(rows, counts, regressions, meta, have_up, baseline_given):
         L.append("- Upstream baseline: not run (gaps below are RustKube failures without a diff)")
     if baseline_given:
         L.append(f"- Regressions vs baseline: **{len(regressions)}**")
+    if stray:
+        L.append(f"- **{len(stray)} specs ran under a name that is not in the plan: the buckets below do not count them**")
     L += ["", "| Bucket | Specs |", "|---|---:|"]
     for b in GAP_BUCKETS + ("both-pass", "both-fail", "rk-fail-up-skip", "rk-only-pass", "both-skip",
                             "up-missing", "other"):
@@ -137,6 +180,13 @@ def render(rows, counts, regressions, meta, have_up, baseline_given):
         L += ["", f"### Gaps ({len(gaps)}; first {min(len(gaps), SUMMARY_LIST_CAP)}, full list in results.tsv)", ""]
         for n, u, r, b in sorted(gaps, key=lambda x: (sig_of(x[0]), x[0]))[:SUMMARY_LIST_CAP]:
             L.append(f"- `{b}` (rk {r}, upstream {u}): {n}")
+    no_ref = [n for n, u, r, _ in rows if have_up and u == "missing" and r == "fail"]
+    if no_ref:
+        L += ["", f"### RustKube failures without an upstream result ({len(no_ref)}; not counted as gaps)", ""]
+        L += [f"- {n}" for n in sorted(no_ref)[:SUMMARY_LIST_CAP]]
+    if stray:
+        L += ["", f"### Specs that ran but are not in the plan ({len(stray)})", ""]
+        L += [f"- {n}" for n in stray[:SUMMARY_LIST_CAP]]
     if regressions:
         L += ["", f"### Regressions vs baseline ({len(regressions)})", ""]
         L += [f"- {n}" for n in regressions[:SUMMARY_LIST_CAP]]
@@ -158,10 +208,11 @@ def main(argv=None):
     with open(a.plan, encoding="utf-8") as f:
         plan = json.load(f)
     planned = [n for s in plan["shards"] for n in s["names"]]
-    wanted = set(planned)
-    rk = load_side(a.rk, wanted)
+    owners = shard_owners(plan)
+    rk = load_side(a.rk, owners)
     have_up = bool(a.up and os.path.isdir(a.up) and junit_files(a.up))
-    up = load_side(a.up, wanted) if have_up else {}
+    up = load_side(a.up, owners) if have_up else {}
+    stray = sorted(set(unmatched(a.rk, owners)) | set(unmatched(a.up, owners)))
     baseline = None
     if a.baseline and os.path.exists(a.baseline):
         with open(a.baseline, encoding="utf-8") as f:
@@ -171,7 +222,7 @@ def main(argv=None):
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note,
             "title": a.title, "up_label": a.up_label}
     with open(os.path.join(a.out, "summary.txt"), "w", encoding="utf-8") as f:
-        f.write(render(rows, counts, regressions, meta, have_up, baseline is not None))
+        f.write(render(rows, counts, regressions, meta, have_up, baseline is not None, stray))
     with open(os.path.join(a.out, "results.tsv"), "w", encoding="utf-8") as f:
         f.write("bucket\tupstream\trustkube\tsig\tspec\n")
         for n, u, r, b in sorted(rows, key=lambda x: (x[3], x[0])):
@@ -182,10 +233,13 @@ def main(argv=None):
         f.write("".join(n + "\n" for n in planned if rk.get(n) == "pass"))
     with open(os.path.join(a.out, "counts.json"), "w", encoding="utf-8") as f:
         json.dump({"buckets": dict(counts), "regressions": len(regressions), "planned": len(planned),
-                   "upstream_run": have_up}, f, indent=1)
+                   "unmatched": len(stray), "upstream_run": have_up}, f, indent=1)
         f.write("\n")
     print(f"planned={len(planned)} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items()))
-          + f" regressions={len(regressions)}")
+          + f" regressions={len(regressions)} unmatched={len(stray)}")
+    if stray:
+        print(f"::error::{len(stray)} specs ran under a name the plan lacks, first: {stray[0]}")
+        return 1
     return 1 if (a.fail_on_regression and regressions) else 0
 
 

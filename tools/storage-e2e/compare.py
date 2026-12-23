@@ -44,7 +44,7 @@ def mapper(baseline_driver, driver):
     return lambda n: n.replace(a, b, 1)
 
 
-def load_side(root, wanted, rename=lambda n: n):
+def load_side(root, owners, rename=lambda n: n):
     """{spec: state} (worst result wins) and {spec: first failure line} for planned specs."""
     rank = {"fail": 3, "pass": 2, "skip": 1}
     states, reasons = {}, {}
@@ -54,12 +54,15 @@ def load_side(root, wanted, rename=lambda n: n):
         except ET.ParseError as e:
             print(f"warning: {path}: {e}", file=sys.stderr)
             continue
+        shard = ext.shard_of(path, root, owners)
         for tc in tree.getroot().iter("testcase"):
             n = ext.spec_name(tc.get("name") or "")
             n = rename(n) if n is not None else None
-            if n is None or n not in wanted:
+            if n is None or n not in owners:
                 continue
             s = ext.tc_state(tc)
+            if ext.not_selected(s, shard, owners[n]):
+                continue
             if n not in states or rank[s] > rank[states[n]]:
                 states[n] = s
             if s == "fail":
@@ -90,15 +93,17 @@ def main(argv=None):
     with open(a.plan, encoding="utf-8") as f:
         plan = json.load(f)
     planned = [n for s in plan["shards"] for n in s["names"]]
-    wanted = set(planned)
+    owners = ext.shard_owners(plan)
     suites = plan.get("suites", {})
-    rk, reasons = load_side(a.rk, wanted)
+    rk, reasons = load_side(a.rk, owners)
     have_up = bool(a.up and os.path.isdir(a.up) and ext.junit_files(a.up))
-    up = load_side(a.up, wanted, mapper(a.baseline_driver, plan.get("driver", "")))[0] if have_up else {}
+    up = load_side(a.up, owners, mapper(a.baseline_driver, plan.get("driver", "")))[0] if have_up else {}
+    rename = mapper(a.baseline_driver, plan.get("driver", ""))
+    stray = sorted(set(ext.unmatched(a.rk, owners)) | set(ext.unmatched(a.up, owners, rename)))
     rows, counts, regressions = ext.compare(planned, rk, up)
     os.makedirs(a.out, exist_ok=True)
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note}
-    text = ext.render(rows, counts, regressions, meta, have_up, False)
+    text = ext.render(rows, counts, regressions, meta, have_up, False, stray)
     text = text.replace("## Extended e2e: RustKube vs upstream v1.37.4",
                         f"## Storage e2e ({plan.get('driver')} external suite + in-tree subset): "
                         "RustKube vs upstream v1.37.4", 1)
@@ -122,10 +127,14 @@ def main(argv=None):
     with open(os.path.join(a.out, "rk-pass.txt"), "w", encoding="utf-8") as f:
         f.write("".join(n + "\n" for n in planned if rk.get(n) == "pass"))
     with open(os.path.join(a.out, "counts.json"), "w", encoding="utf-8") as f:
-        json.dump({"buckets": dict(counts), "planned": len(planned), "upstream_run": have_up,
+        json.dump({"buckets": dict(counts), "planned": len(planned), "unmatched": len(stray), "upstream_run": have_up,
                    "by_suite": {f"{s}/{b}": c for (s, b), c in sorted(by_suite.items())}}, f, indent=1)
         f.write("\n")
-    print(f"planned={len(planned)} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    print(f"planned={len(planned)} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+          + f" unmatched={len(stray)}")
+    if stray:
+        print(f"::error::{len(stray)} specs ran under a name the plan lacks, first: {stray[0]}")
+        return 1
     return 0
 
 

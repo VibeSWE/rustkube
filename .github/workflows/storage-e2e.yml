@@ -447,12 +447,14 @@ jobs:
           mkdir -p rk up report
           for d in dl/storage-e2e-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
           for d in dl/storage-e2e-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
+          rc=0  # an unmatched spec name fails the job, after the report is shown
           python3 -I tools/storage-e2e/compare.py --plan dl/plan/plan.json --rk rk --up up \
-            --baseline-driver hostpath.csi.k8s.io --note "$NOTE" --out report
+            --baseline-driver hostpath.csi.k8s.io --note "$NOTE" --out report || rc=$?
           for d in dl/storage-e2e-csi-sanity-*/csi-sanity-*; do
             if [ -d "$d" ]; then cp -r "$d" report/; cat "$d/summary.txt" >> report/summary.txt 2>/dev/null || true; fi
           done
           cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: Upload report
         if: always()
