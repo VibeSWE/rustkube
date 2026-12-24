@@ -601,13 +601,13 @@ def!(CLUSTERTRUSTBUNDLES, ClusterTrustBundles, "certificates.k8s.io", "v1",
     "clustertrustbundles", "clustertrustbundle", "ClusterTrustBundle",
     "ClusterTrustBundleList", ns = false,
     prefix = "/registry/clustertrustbundles/", sub = 0,
-    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [],
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = [],
     fields = ["spec.signerName"]);
 def!(PODCERTIFICATEREQUESTS, PodCertificateRequests, "certificates.k8s.io", "v1",
     "podcertificaterequests", "podcertificaterequest", "PodCertificateRequest",
     "PodCertificateRequestList", ns = true,
     prefix = "/registry/podcertificaterequests/", sub = SUB_STATUS,
-    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [],
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = [],
     fields = ["spec.signerName", "spec.nodeName"]);
 
 // ---- batch/v1 ----------------------------------------------------------------

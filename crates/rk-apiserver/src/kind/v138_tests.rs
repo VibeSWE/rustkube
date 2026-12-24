@@ -62,3 +62,94 @@ fn delegation_annotations_are_immutable_through_status() {
     };
     assert_eq!(bodies(&job(&new).validate_status_update(&job(&old))), want);
 }
+
+fn csr(conditions: &[&str]) -> CertificateSigningRequest {
+    let mut csr = CertificateSigningRequest {
+        metadata: meta(&[]),
+        ..CertificateSigningRequest::default()
+    };
+    csr.metadata.namespace.clear();
+    csr.status.conditions = conditions
+        .iter()
+        .map(
+            |t| rk_api_certificates::certificates_v1::CertificateSigningRequestCondition {
+                type_: (*t).to_owned(),
+                status: "True".to_owned(),
+                ..Default::default()
+            },
+        )
+        .collect();
+    csr
+}
+
+/// `TestValidateCertificateSigningRequestUpdate` /
+/// `TestDeclarativeValidateUpdate`: `Approved` and `Denied` exclude each
+/// other by the declarative `zeroOrOneOfMember` rule, ratcheted on update.
+#[test]
+fn csr_approved_and_denied_are_zero_or_one_of() {
+    let both = csr(&[CSR_APPROVED, CSR_DENIED]);
+    let want = [
+        r#"status.conditions: Invalid value: "{conditions[{\"type\": \"Approved\"}], conditions[{\"type\": \"Denied\"}]}": must specify at most one of: `conditions[{"type": "Approved"}]`, `conditions[{"type": "Denied"}]`"#,
+    ];
+    assert_eq!(bodies(&validate_csr_decision(&both, None)), want);
+    assert_eq!(
+        bodies(&validate_csr_decision(&both, Some(&csr(&[CSR_APPROVED])))),
+        want
+    );
+    // Stored objects that already hold both stay updatable.
+    assert!(validate_csr_decision(&both, Some(&both)).is_empty());
+    for one in [&[][..], &[CSR_APPROVED], &[CSR_DENIED], &[CSR_FAILED]] {
+        assert!(validate_csr_decision(&csr(one), None).is_empty());
+    }
+    // The approval endpoint reports it once, without the handwritten error.
+    assert_eq!(
+        bodies(&validate_csr_update(
+            &both,
+            &csr(&[CSR_APPROVED]),
+            true,
+            false
+        )),
+        want
+    );
+}
+
+/// `ValidateCertificateSigningRequestUpdate` (v1.38) checks the metadata and
+/// that `spec` / `status` did not change: a stored request that today's rules
+/// reject (no request, no signer, both decisions) stays updatable.
+#[test]
+fn csr_main_update_only_changes_metadata() {
+    let old = csr(&[CSR_APPROVED, CSR_DENIED]);
+    assert!(!validate_csr(&old).is_empty());
+    let mut new = old.clone();
+    new.metadata.labels = Some([("a".to_owned(), "b".to_owned())].into_iter().collect());
+    assert!(new.validate_update(&old).is_empty());
+
+    let mut new = old.clone();
+    new.spec.signer_name = "example.com/other".to_owned();
+    new.status.conditions.clear();
+    assert_eq!(
+        bodies(&new.validate_update(&old)),
+        [
+            "spec: Invalid value: null: field is immutable",
+            "status: Invalid value: null: field is immutable"
+        ]
+    );
+}
+
+/// `clustertrustbundle` and `podcertificaterequest` strategies (v1.38) set
+/// `metadata.generation`; the bundle's `signerName` is declared immutable.
+#[test]
+fn certificate_kinds_track_generation() {
+    assert!(crate::registry::CLUSTERTRUSTBUNDLES.tracks_generation);
+    assert!(crate::registry::PODCERTIFICATEREQUESTS.tracks_generation);
+
+    let old = ClusterTrustBundle::default();
+    let mut new = old.clone();
+    assert!(new.spec_eq(&old));
+    new.spec.signer_name = "example.com/signer".to_owned();
+    assert!(!new.spec_eq(&old));
+    assert!(
+        bodies(&new.validate_update(&old))
+            .contains(&"spec.signerName: Invalid value: null: field is immutable".to_owned())
+    );
+}

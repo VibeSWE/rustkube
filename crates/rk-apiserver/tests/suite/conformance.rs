@@ -5429,6 +5429,11 @@ fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
     )
     .expect("generate ca");
     let cert_pem = ca.cert_pem();
+    let other_ca = rk_authn::ClusterCa::generate(
+        &rk_authn::CaBootstrapConfig::default(),
+        &rk_authn::SystemClock,
+    )
+    .expect("generate the second ca");
 
     // Discovery exposes both clustertrustbundles and podcertificaterequests on certificates.k8s.io/v1.
     let (c, disc) = req(&a, Method::Get, "/apis/certificates.k8s.io/v1", Value::Null);
@@ -5471,6 +5476,21 @@ fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
     let (c, created) = req(&a, Method::Post, ctbs, signer_ctb);
     assert_eq!(c, 201, "{created}");
     assert_eq!(created["metadata"]["name"], "example.com:signer:bundle-1");
+
+    // v1.38 `clustertrustbundle` strategy: generation starts at 1 and a spec
+    // change bumps it; a metadata change does not.
+    assert_eq!(created["metadata"]["generation"], 1, "{created}");
+    let one = format!("{ctbs}/example.com:signer:bundle-1");
+    let mut relabel = created.clone();
+    relabel["metadata"]["labels"]["env"] = json!("test");
+    let (c, relabelled) = req(&a, Method::Put, &one, relabel);
+    assert_eq!(c, 200, "{relabelled}");
+    assert_eq!(relabelled["metadata"]["generation"], 1, "{relabelled}");
+    let mut two_certs = relabelled;
+    two_certs["spec"]["trustBundle"] = json!(format!("{cert_pem}{}", other_ca.cert_pem()));
+    let (c, created) = req(&a, Method::Put, &one, two_certs);
+    assert_eq!(c, 200, "{created}");
+    assert_eq!(created["metadata"]["generation"], 2, "{created}");
 
     // Signer prefix mismatch is rejected.
     let wrong_prefix = json!({

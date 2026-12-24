@@ -24,8 +24,8 @@ use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_dns1123_subdomain,
     is_qualified_name, is_valid_label_value, name_is_dns_subdomain, validate_annotations,
-    validate_dns1123_label, validate_dns1123_subdomain, validate_label_name, validate_labels,
-    validate_object_meta, validate_object_meta_update,
+    validate_declared_immutable, validate_dns1123_label, validate_dns1123_subdomain,
+    validate_label_name, validate_labels, validate_object_meta, validate_object_meta_update,
 };
 use rk_api_meta::{ListMeta, ObjectMeta, Quantity, Table, TypeMeta};
 use rk_wire::{TableOptions, WireError};
@@ -2901,14 +2901,12 @@ fn populate_csr_condition_timestamps(
     }
 }
 
-/// Upstream `validateConditions` (`pkg/apis/certificates/validation/validation.go:228-278`):
-/// status checks shared by create, main update, `/status` and `/approval`.
+/// Upstream `validateConditions` (`pkg/apis/certificates/validation/validation.go`):
+/// status checks shared by create, `/status` and `/approval`.
 fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
     let mut errs = ErrorList::default();
     let path = FieldPath::new("status").child("conditions");
     let mut seen: Vec<&str> = Vec::new();
-    let mut has_approved = false;
-    let mut has_denied = false;
     for (i, c) in csr.status.conditions.iter().enumerate() {
         let p = path.index(i);
         if c.type_.is_empty() {
@@ -2932,29 +2930,6 @@ fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
                 &["False", "True", "Unknown"],
             ));
         }
-        match c.type_.as_str() {
-            CSR_APPROVED => {
-                has_approved = true;
-                if has_denied {
-                    errs.push(FieldError::invalid(
-                        &path,
-                        c.type_.as_str(),
-                        "Approved and Denied conditions are mutually exclusive",
-                    ));
-                }
-            }
-            CSR_DENIED => {
-                has_denied = true;
-                if has_approved {
-                    errs.push(FieldError::invalid(
-                        &path,
-                        c.type_.as_str(),
-                        "Approved and Denied conditions are mutually exclusive",
-                    ));
-                }
-            }
-            _ => {}
-        }
         if seen.contains(&c.type_.as_str()) {
             errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
         } else {
@@ -2962,6 +2937,31 @@ fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
         }
     }
     errs
+}
+
+/// The declarative `zeroOrOneOf` union of
+/// `CertificateSigningRequestStatus.conditions` (v1.38; the handwritten check
+/// is gone): `Approved` and `Denied` exclude each other. An update that keeps
+/// the stored membership is not checked again.
+fn validate_csr_decision(
+    csr: &CertificateSigningRequest,
+    old: Option<&CertificateSigningRequest>,
+) -> ErrorList {
+    const APPROVED: &str = "conditions[{\"type\": \"Approved\"}]";
+    const DENIED: &str = "conditions[{\"type\": \"Denied\"}]";
+    let decision = |csr: &CertificateSigningRequest| {
+        [CSR_APPROVED, CSR_DENIED].map(|t| csr_conditions_of(csr, t).next().is_some())
+    };
+    let new = decision(csr);
+    if new != [true, true] || old.is_some_and(|o| decision(o) == new) {
+        return ErrorList::new();
+    }
+    FieldError::invalid(
+        &FieldPath::new("status").child("conditions"),
+        format!("{{{APPROVED}, {DENIED}}}"),
+        format!("must specify at most one of: `{APPROVED}`, `{DENIED}`"),
+    )
+    .into()
 }
 
 /// Upstream `ValidateCertificateSigningRequestCreate`.
@@ -3017,6 +3017,7 @@ fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
         }
     }
     errs.append(validate_csr_conditions(csr));
+    errs.append(validate_csr_decision(csr, None));
     errs
 }
 
@@ -3083,6 +3084,7 @@ fn validate_csr_update(
         }
     }
     errs.append(meta_errs);
+    errs.append(validate_csr_decision(new, Some(old)));
     errs
 }
 
@@ -3117,8 +3119,20 @@ api_kind!(CertificateSigningRequest, rk_api_certificates::CertificateSigningRequ
         validate_csr(self)
     }
 
+    /// `ValidateCertificateSigningRequestUpdate` (v1.38): the main endpoint
+    /// keeps the stored `spec` and `status`
+    /// ([`Self::prepare_for_update`]), so only the metadata can change and a
+    /// stored request that today's rules reject stays updatable.
     fn validate_update(&self, old: &Self) -> ErrorList {
-        validate_csr_update(self, old, false, false)
+        let mut errs =
+            validate_object_meta_update(&self.metadata, &old.metadata, &FieldPath::new("metadata"));
+        errs.append(validate_declared_immutable(&self.spec, &old.spec, &FieldPath::new("spec")));
+        errs.append(validate_declared_immutable(
+            &self.status,
+            &old.status,
+            &FieldPath::new("status"),
+        ));
+        errs
     }
 
     /// `csrStrategy.PrepareForCreate`
@@ -3407,12 +3421,11 @@ fn validate_cluster_trust_bundle_update(
     let mut errs =
         validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
     let spec = FieldPath::new("spec");
-    if new.spec.signer_name != old.spec.signer_name {
-        errs.push(FieldError::immutable(
-            &spec.child("signerName"),
-            &new.spec.signer_name,
-        ));
-    }
+    errs.append(validate_declared_immutable(
+        &new.spec.signer_name,
+        &old.spec.signer_name,
+        &spec.child("signerName"),
+    ));
     errs.append(validate_trust_bundle_pem(
         &new.spec.trust_bundle,
         &spec.child("trustBundle"),
@@ -3423,6 +3436,10 @@ fn validate_cluster_trust_bundle_update(
 
 api_kind!(ClusterTrustBundle, rk_api_certificates::ClusterTrustBundleList, CLUSTERTRUSTBUNDLES {
     validators!(validate_cluster_trust_bundle, validate_cluster_trust_bundle_update);
+    // `clustertrustbundle` strategy (v1.38): spec changes bump
+    // `metadata.generation`. `podcertificaterequests` have an immutable spec,
+    // so theirs stays `1`.
+    spec_eq!();
 
     /// Upstream `ClusterTrustBundleAttest` admission
     /// (`plugin/pkg/admission/certificates/ctbattest`): publishing trust
