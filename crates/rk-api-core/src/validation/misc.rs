@@ -13,7 +13,7 @@ use rk_api_meta::validation::{
     validate_object_meta, validate_object_meta_update, validate_qualified_name,
 };
 
-use super::pod::{
+use super::resources::{
     is_huge_page, is_native_resource, validate_container_resource_name, validate_resource_name,
 };
 use super::{MAX_SECRET_SIZE, validate_non_special_ip, validate_protocol};

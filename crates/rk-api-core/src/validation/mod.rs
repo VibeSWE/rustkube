@@ -39,6 +39,7 @@ mod pod;
 mod pod_subresource;
 mod pv;
 mod rc;
+mod resources;
 mod service;
 mod template_security;
 
@@ -56,15 +57,14 @@ pub use self::options::PodValidationOptions;
 pub use self::persistent_volume::validate_inline_persistent_volume_spec;
 pub use self::pod::{
     APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
-    ValidVolumes, is_valid_sysctl_name, validate_container_ports, validate_container_resource_name,
-    validate_containers, validate_env, validate_env_from, validate_host_users,
-    validate_node_selector, validate_pod, validate_pod_ephemeral_containers_update,
-    validate_pod_host_name, validate_pod_spec, validate_pod_spec_with_options,
-    validate_pod_specific_annotation_updates, validate_pod_specific_annotations,
-    validate_pod_specific_annotations_with_options, validate_pod_template,
-    validate_pod_template_spec, validate_pod_template_spec_with_options,
+    ValidVolumes, is_valid_sysctl_name, validate_container_ports, validate_containers,
+    validate_env, validate_env_from, validate_host_users, validate_node_selector, validate_pod,
+    validate_pod_ephemeral_containers_update, validate_pod_host_name, validate_pod_spec,
+    validate_pod_spec_with_options, validate_pod_specific_annotation_updates,
+    validate_pod_specific_annotations, validate_pod_specific_annotations_with_options,
+    validate_pod_template, validate_pod_template_spec, validate_pod_template_spec_with_options,
     validate_pod_template_update, validate_pod_update, validate_resize_policy,
-    validate_resource_requirements, validate_volume_devices, validate_volumes,
+    validate_volume_devices, validate_volumes,
 };
 pub use self::pod_subresource::{
     RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, compute_pod_qos,
@@ -73,6 +73,7 @@ pub use self::pod_subresource::{
 };
 pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
 pub use self::rc::{validate_replication_controller, validate_replication_controller_update};
+pub use self::resources::{validate_container_resource_name, validate_resource_requirements};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
     validate_load_balancer_status, validate_service, validate_service_cluster_ips_related_fields,

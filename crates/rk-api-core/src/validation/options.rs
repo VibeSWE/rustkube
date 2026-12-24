@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::{FieldPath, is_valid_label_value, validate_label_selector};
 
-use super::pod::{
-    POD_DELETION_COST, is_huge_page, is_huge_page_value_divisible, validate_match_label_keys,
-};
+use super::pod::{POD_DELETION_COST, validate_match_label_keys};
+use super::resources::{is_huge_page, is_huge_page_value_divisible};
 use crate::core_v1::{Pod, PodSpec, PodTemplateSpec, ResourceRequirements, SecurityContext};
 
 /// The subset of upstream `PodValidationOptions` whose answer differs
