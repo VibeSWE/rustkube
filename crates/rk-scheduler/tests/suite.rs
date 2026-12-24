@@ -2117,7 +2117,7 @@ fn core_in_place_resize_charges_max_of_spec_allocated_and_actual() {
         input.containers[0].status_requests,
         vec![("memory".to_owned(), (2i128 << 30) * 1000)]
     );
-    assert_eq!(input.status_pod_requests, vec![("cpu".to_owned(), 3000)]);
+    assert_eq!(input.status_pod_allocated, vec![("cpu".to_owned(), 3000)]);
 }
 
 /// P1-6: exact i128 quantities (`9Pi != 10Pi`), negatives rejected at the
