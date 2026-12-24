@@ -4,7 +4,8 @@ use core::pin::Pin;
 use std::sync::Arc;
 
 use rustkube_cri_client::proto::{
-    ListContainersResponse, ListImagesResponse, ListPodSandboxResponse, PodSandbox,
+    ListContainersResponse, ListImagesResponse, ListPodSandboxResponse, PodSandbox, image_service,
+    runtime_service,
 };
 use rustkube_cri_client::{CriClient, CriTimeouts};
 use tokio_stream::Stream;
@@ -91,8 +92,24 @@ impl<Req: Send + 'static, Resp: Chunks + Send + 'static> ServerStreamingService<
     }
 }
 
+/// The streaming list RPCs; the mock has no other method.
+pub(super) async fn route(
+    mock: Arc<Mock>,
+    path: &str,
+    req: http::Request<BoxBody>,
+) -> http::Response<BoxBody> {
+    match path {
+        runtime_service::STREAM_POD_SANDBOXES => {
+            serve(mock, path, Mock::list_pod_sandbox, req).await
+        }
+        runtime_service::STREAM_CONTAINERS => serve(mock, path, Mock::list_containers, req).await,
+        image_service::STREAM_IMAGES => serve(mock, path, Mock::list_images, req).await,
+        _ => Status::unimplemented(format!("unknown method {path}")).into_http(),
+    }
+}
+
 /// Serves the streaming form of the list `f`, if the mock has it.
-pub(super) async fn serve<Req, Resp>(
+async fn serve<Req, Resp>(
     mock: Arc<Mock>,
     path: &str,
     f: fn(&Mock, Req) -> Result<Resp, Status>,

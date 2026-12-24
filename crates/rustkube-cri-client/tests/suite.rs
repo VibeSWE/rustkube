@@ -848,15 +848,6 @@ async fn route(mock: Arc<Mock>, req: http::Request<BoxBody>) -> http::Response<B
         runtime_service::LIST_POD_SANDBOX => {
             unary(mock, &path, Call::Sync(Mock::list_pod_sandbox), req).await
         }
-        runtime_service::STREAM_POD_SANDBOXES => {
-            list_streaming::serve(mock, &path, Mock::list_pod_sandbox, req).await
-        }
-        runtime_service::STREAM_CONTAINERS => {
-            list_streaming::serve(mock, &path, Mock::list_containers, req).await
-        }
-        image_service::STREAM_IMAGES => {
-            list_streaming::serve(mock, &path, Mock::list_images, req).await
-        }
         runtime_service::CREATE_CONTAINER => {
             unary(mock, &path, Call::Sync(Mock::create_container), req).await
         }
@@ -893,7 +884,7 @@ async fn route(mock: Arc<Mock>, req: http::Request<BoxBody>) -> http::Response<B
         image_service::REMOVE_IMAGE => {
             unary(mock, &path, Call::Sync(Mock::remove_image), req).await
         }
-        _ => Status::unimplemented(format!("unknown method {path}")).into_http(),
+        _ => list_streaming::route(mock, &path, req).await,
     }
 }
 
