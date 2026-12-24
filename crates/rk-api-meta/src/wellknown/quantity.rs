@@ -263,7 +263,7 @@ fn push_decimal_suffix(out: &mut String, exponent: i32, format: Format) {
     };
     if format == Format::DecimalExponent || si.is_empty() {
         out.push('e');
-        drop(write!(out, "{exponent}"));
+        let _ = write!(out, "{exponent}").ok();
     } else {
         out.push_str(si);
     }
@@ -302,7 +302,7 @@ const SHORT_TEXT: usize = 8;
 /// quantities per container on every request.
 fn push_integer(out: &mut String, v: u128) {
     // Writing to a `String` cannot fail.
-    drop(write!(out, "{v}"));
+    let _ = write!(out, "{v}").ok();
 }
 
 /// `binSuffixes.constructBytes(2, exponent*10)`: `None` past `Ei`.
