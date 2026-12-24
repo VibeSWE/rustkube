@@ -9,7 +9,8 @@ use rk_api_meta::validation::{
 };
 
 use crate::core_v1::{PodTemplateSpec, ReplicationController, ReplicationControllerSpec};
-use crate::validation::pod::{PodValidationOptions, validate_pod_template_spec_with_options};
+use crate::validation::options::PodValidationOptions;
+use crate::validation::pod::validate_pod_template_spec_with_options;
 
 fn metadata_path() -> FieldPath {
     FieldPath::new("metadata")
