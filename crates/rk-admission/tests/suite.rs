@@ -9,8 +9,8 @@
 //! webhook configuration validation and the AdmissionReview codec), and
 //! [`psa_quota`]: `PodSecurity` fixtures per upstream check and the
 //! `ResourceQuota` evaluator, [`state_needs`]: soundness of the declared
-//! per-phase prefetch needs, and [`core_v138`]: what v1.38 changed in the
-//! plugins for core objects.
+//! per-phase prefetch needs, and [`core_v138`] and [`quota_v138`]: what
+//! v1.38 changed in the plugins for core objects.
 
 #![allow(
     clippy::unwrap_used,
@@ -27,6 +27,8 @@ mod core_v138;
 mod policy;
 #[path = "suite/psa_quota.rs"]
 mod psa_quota;
+#[path = "suite/quota_v138.rs"]
+mod quota_v138;
 #[path = "suite/security_mutants.rs"]
 mod security_mutants;
 #[path = "suite/state_needs.rs"]

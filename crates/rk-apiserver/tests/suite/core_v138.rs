@@ -3,16 +3,17 @@
 
 use std::collections::BTreeMap;
 
+use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
 use rk_api_core::{
     Container, ExtraNodeAllocatableResource, Node, Pod, ResourceQuota, ResourceRequirements,
 };
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::ErrorList;
-use rk_apiserver::ApiPipeline;
 use rk_apiserver::kind::quota_validation;
 use rk_apiserver::pod_resize_admission::{
     validate_pod_resize_against_node, validate_requests_within_allocatable,
 };
+use rk_apiserver::{ApiPipeline, PipelineConfig};
 use rk_mvcc_cacher::MvccCacher;
 use rk_wire::Method;
 use serde_json::{Value, json};
@@ -392,4 +393,83 @@ fn pod_resize_admission_counts_all_requests() {
     let mut pod = one(&[("cpu", "1")]);
     pod.spec.resources = Some(Box::new(reqs(&[("cpu", "100m")], &[])));
     check(&pod, &[("cpu", "200m")], "");
+}
+
+/// A server that checks quotas, with the Pod `p` requesting 100m CPU and a
+/// quota `q` on `hard`.
+fn quota_api(hard: &Value) -> (ApiPipeline<MvccCacher>, Value) {
+    let plugins = AdmissionConfig::none().with_plugin(BuiltinPlugin::ResourceQuota, true);
+    let a = api().with_config(PipelineConfig {
+        elide_noop_updates: true,
+        admission: Some(AdmissionChain::with_config(plugins)),
+    });
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {
+        "containers": [{"name": "c", "image": "busybox",
+            "resources": {"requests": {"cpu": "100m"}}}]}});
+    let (code, stored) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{stored}");
+    let quota = json!({"apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "q"},
+                       "spec": {"hard": hard}});
+    let (code, body) = req(&a, Method::Post, QUOTAS, &quota);
+    assert_eq!(code, 201, "{body}");
+    (a, stored)
+}
+
+const QUOTAS: &str = "/api/v1/namespaces/default/resourcequotas";
+
+fn used_cpu(a: &ApiPipeline<MvccCacher>) -> Value {
+    let (code, quota) = req(a, Method::Get, &format!("{QUOTAS}/q"), &Value::Null);
+    assert_eq!(code, 200, "{quota}");
+    quota["status"]["used"]["requests.cpu"].clone()
+}
+
+/// `TestAdmitPodStatusExtraNodeAllocatableResources`: a status update that
+/// changes what DRA drivers add is checked, any other only records usage.
+#[test]
+fn quota_checks_extra_node_allocatable_resources() {
+    let (a, mut pod) = quota_api(&json!({"requests.cpu": "2"}));
+    let target = format!("{PODS}/p/status");
+    let extra = |cpu: &str| {
+        let list = json!({"cpu": cpu});
+        json!([{"requests": list, "limits": list}, {"containerName": "c", "limits": list}])
+    };
+    pod["status"]["extraNodeAllocatableResources"] = extra("3");
+    let (code, refused) = req(&a, Method::Put, &target, &pod);
+    assert_eq!(code, 403, "{refused}");
+    assert_eq!(
+        refused["message"],
+        "pods \"p\" is forbidden: exceeded quota: q, requested: requests.cpu=3, used: requests.cpu=100m, limited: requests.cpu=2"
+    );
+    assert_eq!(used_cpu(&a), "100m");
+
+    pod["status"]["extraNodeAllocatableResources"] = extra("1");
+    let (code, mut pod) = req(&a, Method::Put, &target, &pod);
+    assert_eq!(code, 200, "{pod}");
+    assert_eq!(used_cpu(&a), "1100m");
+
+    // The kubelet reports more than the quota allows, with the same extras.
+    pod["status"]["containerStatuses"] = json!([{"name": "c", "image": "busybox", "imageID": "",
+        "ready": true, "restartCount": 0, "allocatedResources": {"cpu": "4"}}]);
+    let (code, reported) = req(&a, Method::Put, &target, &pod);
+    assert_eq!(code, 200, "{reported}");
+    assert_eq!(used_cpu(&a), "5");
+}
+
+/// `podEvaluator.Handles`: a resize has to name every resource that the quota
+/// requires, also when the Pod is older than the quota. Another update of
+/// that Pod does not.
+#[test]
+fn quota_constraints_apply_to_a_resize() {
+    let (a, mut pod) = quota_api(&json!({"requests.cpu": "2", "requests.memory": "1Gi"}));
+    pod["metadata"]["labels"] = json!({"a": "b"});
+    let (code, mut pod) = req(&a, Method::Put, &format!("{PODS}/p"), &pod);
+    assert_eq!(code, 200, "{pod}");
+    pod["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "200m"}});
+    let (code, refused) = req(&a, Method::Put, &format!("{PODS}/p/resize"), &pod);
+    assert_eq!(code, 403, "{refused}");
+    assert_eq!(
+        refused["message"],
+        "pods \"p\" is forbidden: failed quota: q: must specify requests.memory for: c"
+    );
+    assert_eq!(used_cpu(&a), "100m");
 }
