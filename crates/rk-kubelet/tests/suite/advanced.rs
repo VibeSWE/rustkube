@@ -1347,6 +1347,18 @@ async fn started_pods_and_their_errors_are_counted() {
     .await;
     ready(&h, "bogus").await;
 
+    // The runtime may report a refused start as exited at once.
+    let before = pods();
+    let refused = errors("container", "RunContainerError");
+    h.rt.fail_starts("app", 0);
+    h.rt.roll_back_starts("app", 1);
+    h.create_pod(&userns_pod("exited"));
+    wait_until("exited container error", Duration::from_secs(30), || {
+        grew(before, [1, 0, 1, 1]) && errors("container", "RunContainerError") > refused
+    })
+    .await;
+    ready(&h, "exited").await;
+
     let before = pods();
     h.rt.fail_sandbox_creates(1);
     h.create_pod(&userns_pod("no-sandbox"));

@@ -8065,6 +8065,8 @@ impl<E: KubeletEnv> Worker<E> {
                 // observe_start already made this exit durable.
                 self.st.unconfirmed_starts.remove(&cfg.id);
                 self.clear_start_error(&c.name);
+                // [`Self::start`] counts the errors that leave it waiting.
+                self.count_start_error(c, waiting);
                 return None;
             }
             StartSeen::Running | StartSeen::Inconclusive => {}
