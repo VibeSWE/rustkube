@@ -1,6 +1,6 @@
-//! Differential replay against real Go `k8s.io/apimachinery@v0.37.3`.
+//! Differential replay against real Go `k8s.io/apimachinery@v0.38.0`.
 //!
-//! `testdata/wellknown-v0.37.3.tsv` is produced by `oracle/main.go` (a fixed
+//! `testdata/wellknown-v0.38.0.tsv` is produced by `oracle/main.go` (a fixed
 //! seed, byte-for-byte deterministic; `go run . > ../testdata/...` from the
 //! `oracle` directory regenerates it). Every line pins what upstream's
 //! `metav1.Time`, `metav1.MicroTime`, `metav1.Duration`,
@@ -47,7 +47,7 @@ use rk_api_meta::{
     RawExtension, Status, StatusCause, Time, TypeMeta, is_valid_json,
 };
 
-const GOLDEN: &str = include_str!("../testdata/wellknown-v0.37.3.tsv");
+const GOLDEN: &str = include_str!("../testdata/wellknown-v0.38.0.tsv");
 
 /// Failures are collected (up to a cap) so one run reports many mismatches.
 #[derive(Default)]
@@ -176,9 +176,7 @@ fn quantity(r: &mut Report, n: usize, f: &[&str]) {
     expect_eq(r, n, "qty", "IsZero", q.is_zero(), f[4] == "1");
     expect_bytes(r, n, "qty", "json", &json_of(|o| q.write_json(o)), f[5]);
     expect_bytes(r, n, "qty", "proto", &json_of(|o| q.write_proto(o)), f[6]);
-    if f[11] == "0" {
-        r.note("qty: upstream String() does not reparse to its value (magnitude tracked)");
-    }
+    expect_eq(r, n, "qty", "String() round trip", f[11] != "0", true);
     for (got, exact, go, what) in [
         (q.as_milli_i64(), f[7], f[8], "MilliValue"),
         (q.as_bytes_i64(), f[9], f[10], "Value"),
@@ -647,7 +645,7 @@ fn noprint_line(r: &mut Report, n: usize, f: &[&str]) {
 }
 
 #[test]
-fn wellknown_codecs_match_apimachinery_v0_37_3() {
+fn wellknown_codecs_match_apimachinery_v0_38_0() {
     let mut r = Report::default();
     for (i, line) in GOLDEN.lines().enumerate() {
         let n = i + 1;
@@ -706,7 +704,7 @@ fn wellknown_codecs_match_apimachinery_v0_37_3() {
         }
     }
     let total: usize = r.lines.values().sum();
-    println!("go differential (apimachinery v0.37.3): {total} cases");
+    println!("go differential (apimachinery v0.38.0): {total} cases");
     for (k, c) in &r.lines {
         println!("  {k:<12} {c}");
     }
@@ -716,7 +714,7 @@ fn wellknown_codecs_match_apimachinery_v0_37_3() {
     assert!(total > 10_000, "golden corpus unexpectedly small: {total}");
     assert!(
         r.failures.is_empty(),
-        "{} mismatches vs Go v0.37.3:\n{}",
+        "{} mismatches vs Go v0.38.0:\n{}",
         r.failures.len(),
         r.failures.join("\n")
     );

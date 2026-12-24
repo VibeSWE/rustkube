@@ -2251,23 +2251,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn set_pod_node_skips_stateless_pods_and_tracks_pvc_and_inline_csi() {
-        let mut b = VolumeBinder::new();
-        let node = CSINode {
-            metadata: meta("n1"),
+    /// A `CSINode` allowing `count` volumes of [`DRIVER`].
+    fn csi_node_with_limit(name: &str, count: i32) -> CSINode {
+        CSINode {
+            metadata: meta(name),
             spec: CSINodeSpec {
                 drivers: Some(vec![CSINodeDriver {
                     name: DRIVER.to_owned(),
-                    node_id: "n1".to_owned(),
-                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(2) })),
+                    node_id: name.to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(count) })),
                     ..CSINodeDriver::default()
                 }]),
                 ..CSINodeSpec::default()
             },
             ..CSINode::default()
-        };
-        b.set_csi_node("n1", Some(Arc::new(node)));
+        }
+    }
+
+    #[test]
+    fn set_pod_node_skips_stateless_pods_and_tracks_pvc_and_inline_csi() {
+        let mut b = VolumeBinder::new();
+        b.set_csi_node("n1", Some(Arc::new(csi_node_with_limit("n1", 2))));
 
         // Stateless pods must not populate `node_pods` or `pod_nodes`.
         for i in 0..1000 {

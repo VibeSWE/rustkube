@@ -17,7 +17,7 @@ use super::pb;
 ///   received);
 /// * `StrVal` is a Go `string`, i.e. arbitrary bytes: protobuf-carried
 ///   non-UTF-8 strings relay byte for byte (JSON encoding then replaces each
-///   bad byte with `\ufffd`, like `json.Marshal`);
+///   bad byte with U+FFFD, like `json.Marshal`);
 /// * an unknown `Type` (e.g. `2`) decodes and re-encodes on protobuf and fails
 ///   only in [`IntOrString::write_json`] ("impossible IntOrString.Type").
 ///
@@ -407,7 +407,7 @@ mod tests {
         let mut again = Vec::new();
         v.write_proto(&mut again);
         assert_eq!(again, body);
-        assert_eq!(js(&v), br#""a\ufffdb""#);
+        assert_eq!(js(&v), "\"a\u{fffd}b\"".as_bytes());
 
         let odd = [0x08, 0x02, 0x10, 0x05, 0x1a, 0x01, b'x'];
         let mut w = IntOrString::default();

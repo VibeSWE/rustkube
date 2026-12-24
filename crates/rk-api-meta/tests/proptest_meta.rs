@@ -67,30 +67,16 @@ fn check_quantity_canonical_roundtrip(s: &str) -> Result<(), TestCaseError> {
     if let Ok(q) = Quantity::parse(s) {
         let again = Quantity::parse(q.as_str()).expect("canonical output parses");
         prop_assert_eq!(again.as_str(), q.as_str());
-        if q.display_is_exact() {
-            prop_assert_eq!(&again, &q);
-        } else {
-            // Upstream Go `k8s.io/apimachinery` v0.37.3 `CanonicalizeBytes`
-            // silently drops `DecimalSI` suffixes past `E` (exponent >= 21,
-            // e.g. `"1000E"` displays as `"1"` while remaining `10^21`), so
-            // `String()` is idempotent on text while re-parsing loses the
-            // dropped exponent.
-            prop_assert_eq!(q.format(), Format::DecimalSI);
-            prop_assert_ne!(&again, &q);
-        }
+        prop_assert_eq!(&again, &q);
         // JSON and protobuf both carry the canonical string.
         let mut back = Quantity::default();
         back.read_json(&json(&q)).expect("json back");
         prop_assert_eq!(back.as_str(), q.as_str());
-        if q.display_is_exact() {
-            prop_assert_eq!(&back, &q);
-        }
+        prop_assert_eq!(&back, &q);
         let mut back = Quantity::default();
         back.read_proto(&proto(&q)).expect("proto back");
         prop_assert_eq!(back.as_str(), q.as_str());
-        if q.display_is_exact() {
-            prop_assert_eq!(&back, &q);
-        }
+        prop_assert_eq!(&back, &q);
     }
     Ok(())
 }
