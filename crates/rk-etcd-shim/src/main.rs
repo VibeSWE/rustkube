@@ -1056,6 +1056,12 @@ fn open_raft_ha_store(
     ha.node.heartbeat_ticks = heartbeat_ticks;
     ha.node.election_ticks = election_ticks;
     ha.node.snapshot_chunk_bytes = 64 * 1024;
+    // Use Design-C in-place mark slots (1 pwrite + fdatasync, 0 directory fsyncs)
+    // instead of a 4-step tmp-file/rename/dir-fsync sidecar republish per Raft batch.
+    ha.mark_slots_from_start = true;
+    // Forward follower fast-path writes natively over the multiplexed mTLS Raft
+    // peer stream instead of an extra gRPC/HTTP2/protobuf hop through `peer_client`.
+    ha.forward_writes = true;
     ha.node.seed = topo.cluster_id
         ^ topo.self_node_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ u64::from(std::process::id()).wrapping_mul(0x517c_c1b7_2722_0a95);
@@ -1136,9 +1142,23 @@ async fn serve_ha_until_signal(
     let (backend_state, handle) =
         EtcdShim::new(store, shim_cfg).serve_on_with_cluster(listener, Arc::clone(&cluster))?;
 
-    // Wait briefly for cluster leadership so upstream `e2e.EtcdProcessCluster` only
-    // observes `"ready to serve client requests"` once the replica joined quorum.
-    let _ = cluster.resolve_leader_node(Duration::from_secs(15)).await;
+    // Wait briefly for cluster leadership and one linearizable `read_index` barrier so
+    // upstream `e2e.EtcdProcessCluster` only observes `"ready to serve client requests"`
+    // once the leader has committed `term_start` and quorum contact is live.
+    if cluster
+        .resolve_leader_node(Duration::from_secs(15))
+        .await
+        .is_some()
+    {
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < ready_deadline {
+            if cluster.store().read_index().await.is_ok() {
+                break;
+            }
+            // PERF-ALLOW(fast-polling-timer): one-shot startup readiness retry until term_start commits
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 
     if !quiet {
         eprintln!(
