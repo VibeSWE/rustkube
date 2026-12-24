@@ -527,7 +527,8 @@ impl AdmissionChain {
         }
 
         if self.config.is_enabled(BuiltinPlugin::ServiceAccount) {
-            service_account::validate(attrs, obj, state, self.config.limit_secret_references)?;
+            let limit = self.config.limit_secret_references;
+            service_account::validate(attrs, obj, old_obj, state, limit)?;
         }
 
         if self.config.is_enabled(BuiltinPlugin::PodSecurity) {

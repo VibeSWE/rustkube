@@ -1,17 +1,23 @@
 //! What Kubernetes v1.38 changed in the admission plugins for core objects,
 //! with upstream's case names where it has a test.
 
+use std::collections::BTreeMap;
+
 use rk_admission::plugins::limit_ranger::{
     LIMIT_RANGER_ANNOTATION, LIMIT_RANGER_AUDIT_ANNOTATION, LIMIT_TYPE_CONTAINER, LIMIT_TYPE_POD,
     LIMIT_TYPE_PVC,
 };
 use rk_admission::{
     AdmissionAttributes, AdmissionChain, AdmissionConfig, AdmissionError, AdmissionObject,
-    AdmissionOperation, AdmissionOutcome, BuiltinPlugin, FakeClusterState,
+    AdmissionOperation, AdmissionOutcome, BuiltinPlugin, FakeClusterState, RuntimeClassInfo,
+    ServiceAccountInfo,
 };
 use rk_api_core::{
-    Container, LimitRange, LimitRangeItem, LimitRangeSpec, PersistentVolumeClaim,
-    PersistentVolumeClaimSpec, Pod, ResourceRequirements, VolumeResourceRequirements,
+    CSIVolumeSource, Container, EnvVar, EnvVarSource, EphemeralContainer, EphemeralContainerCommon,
+    LimitRange, LimitRangeItem, LimitRangeSpec, LocalObjectReference, PersistentVolumeClaim,
+    PersistentVolumeClaimSpec, Pod, ProjectedVolumeSource, ResourceRequirements, SecretKeySelector,
+    SecretProjection, SecretVolumeSource, Volume, VolumeProjection, VolumeResourceRequirements,
+    VolumeSource,
 };
 use rk_api_meta::ObjectMeta;
 use rk_client_api::{GroupVersionResource, Identity, Subresource};
@@ -612,5 +618,260 @@ fn limit_ranger_validate_persistent_volume_claim_update() {
             .want
             .map(|w| format!("persistentvolumeclaims \"a\" is forbidden: {w}"));
         assert_eq!(got, want, "{}", case.name);
+    }
+}
+
+fn secret_volume(name: &str) -> Volume {
+    let secret = SecretVolumeSource {
+        secret_name: name.to_owned(),
+        ..SecretVolumeSource::default()
+    };
+    Volume {
+        name: name.to_owned(),
+        volume_source: VolumeSource {
+            secret: Some(Box::new(secret)),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+fn projected_secret_volume(name: &str) -> Volume {
+    let secret = SecretProjection {
+        local_object_reference: LocalObjectReference {
+            name: name.to_owned(),
+        },
+        ..SecretProjection::default()
+    };
+    let projected = ProjectedVolumeSource {
+        sources: Some(vec![VolumeProjection {
+            secret: Some(Box::new(secret)),
+            ..VolumeProjection::default()
+        }]),
+        ..ProjectedVolumeSource::default()
+    };
+    Volume {
+        name: name.to_owned(),
+        volume_source: VolumeSource {
+            projected: Some(Box::new(projected)),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+fn csi_secret_volume(name: &str) -> Volume {
+    let csi = CSIVolumeSource {
+        driver: "example.com/driver".to_owned(),
+        node_publish_secret_ref: Some(Box::new(LocalObjectReference {
+            name: name.to_owned(),
+        })),
+        ..CSIVolumeSource::default()
+    };
+    Volume {
+        name: "csi".to_owned(),
+        volume_source: VolumeSource {
+            csi: Some(Box::new(csi)),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+fn secret_env(name: &str) -> Vec<EnvVar> {
+    let key = SecretKeySelector {
+        local_object_reference: LocalObjectReference {
+            name: name.to_owned(),
+        },
+        ..SecretKeySelector::default()
+    };
+    vec![EnvVar {
+        name: "env".to_owned(),
+        value_from: Some(Box::new(EnvVarSource {
+            secret_key_ref: Some(Box::new(key)),
+            ..EnvVarSource::default()
+        })),
+        ..EnvVar::default()
+    }]
+}
+
+/// `TestEnforceMountableSecrets`: every Secret that a volume or container
+/// names counts, not only Secret volumes and environment variables, and an
+/// update is only checked for the names it adds.
+#[test]
+fn service_account_enforces_mountable_secrets() {
+    let mut state = FakeClusterState::with_defaults();
+    let account = ServiceAccountInfo::new("uid")
+        .with_secrets(["allowed"])
+        .with_image_pull_secrets(["pull"])
+        .with_enforce_mountable_secrets(true);
+    state.add_service_account("default", "default", account);
+    let with_volumes = |volumes: Vec<Volume>| {
+        let mut pod = make_pod("default", "pod", vec![simple_container("c", "img:1")]);
+        pod.spec.service_account_name = "default".to_owned();
+        pod.spec.automount_service_account_token = Some(false);
+        pod.spec.volumes = volumes;
+        pod
+    };
+    let with_ephemeral = |mut pod: Pod, secret: &str| {
+        pod.spec.ephemeral_containers.push(EphemeralContainer {
+            ephemeral_container_common: EphemeralContainerCommon {
+                name: "debug".to_owned(),
+                env: secret_env(secret),
+                ..EphemeralContainerCommon::default()
+            },
+            ..EphemeralContainer::default()
+        });
+        pod
+    };
+    let check = |name: &str, pod: Pod, old: Option<Pod>, denied: &str| {
+        let ephemeral = Subresource::EphemeralContainers;
+        let plugin = BuiltinPlugin::ServiceAccount;
+        let (outcome, _) = admit_pod(plugin, &state, pod, old, ephemeral);
+        let got = outcome.err().map(|e| e.to_status().message);
+        let want = (!denied.is_empty()).then(|| {
+            format!("pods \"pod\" is forbidden: pod references secrets [{denied}] which are not allowed because service account default does not reference them")
+        });
+        assert_eq!(got, want, "{name}");
+    };
+    check(
+        "projected secret allowed",
+        with_volumes(vec![projected_secret_volume("allowed")]),
+        None,
+        "",
+    );
+    check(
+        "projected secret rejected",
+        with_volumes(vec![projected_secret_volume("denied")]),
+        None,
+        "\"denied\"",
+    );
+    check(
+        "csi nodePublishSecretRef rejected",
+        with_volumes(vec![csi_secret_volume("denied")]),
+        None,
+        "\"denied\"",
+    );
+    let mut several = with_volumes(vec![
+        secret_volume("zzz"),
+        projected_secret_volume("mmm"),
+        secret_volume("allowed"),
+    ]);
+    several.spec.containers.as_mut().unwrap()[0].env = secret_env("aaa");
+    check(
+        "multiple disallowed secrets listed sorted",
+        several,
+        None,
+        "\"aaa\" \"mmm\" \"zzz\"",
+    );
+    let pull = |mut pod: Pod| {
+        pod.spec.image_pull_secrets = vec![LocalObjectReference {
+            name: "pull".to_owned(),
+        }];
+        pod
+    };
+    check(
+        "pull secret allowed by imagePullSecrets only",
+        pull(with_volumes(vec![])),
+        None,
+        "",
+    );
+    check(
+        "pull secret also mounted as a volume rejected",
+        pull(with_volumes(vec![secret_volume("pull")])),
+        None,
+        "\"pull\"",
+    );
+    let stored = |name: &str| with_volumes(vec![secret_volume(name)]);
+    check(
+        "ephemeral container adding a disallowed secret rejected",
+        with_ephemeral(stored("allowed"), "denied"),
+        Some(stored("allowed")),
+        "\"denied\"",
+    );
+    check(
+        "ephemeral container update allowed when old pod already referenced a disallowed secret",
+        with_ephemeral(stored("legacy"), "legacy"),
+        Some(stored("legacy")),
+        "",
+    );
+    check(
+        "ephemeral container update only reports newly referenced secrets",
+        with_ephemeral(stored("legacy"), "denied"),
+        Some(stored("legacy")),
+        "\"denied\"",
+    );
+}
+
+/// `TestValidateOverhead` and the "Empty RuntimeClassName" case of
+/// `TestValidate`.
+#[test]
+fn runtime_class_ignores_empty_names_and_overheads() {
+    const MISMATCH: &str =
+        "pod rejected: Pod's Overhead doesn't match RuntimeClass's defined Overhead";
+    const NO_CLASS: &str =
+        "pod rejected: Pod Overhead set without corresponding RuntimeClass defined Overhead";
+    let fixed = &[("cpu", "10"), ("memory", "10G")];
+    let mut state = FakeClusterState::with_defaults();
+    state.add_runtime_class(RuntimeClassInfo::new("plain", "bar"));
+    let empty = RuntimeClassInfo::new("empty", "bar").with_overhead(Some(BTreeMap::new()));
+    state.add_runtime_class(empty);
+    let foo = RuntimeClassInfo::new("foo", "bar").with_overhead(Some(res_map(fixed)));
+    state.add_runtime_class(foo);
+    let chain = AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::RuntimeClass));
+    let attrs = pod_attrs(false, Subresource::Status);
+    for (name, class, overhead, want) in [
+        ("Empty RuntimeClassName", Some(""), None, None),
+        (
+            "Empty RuntimeClassName, Overhead set in pod",
+            Some(""),
+            Some(&fixed[..]),
+            Some(NO_CLASS),
+        ),
+        (
+            "No Overhead in RuntimeClass, Overhead set in pod",
+            Some("plain"),
+            Some(&fixed[..]),
+            Some(NO_CLASS),
+        ),
+        (
+            "Empty Overhead in RuntimeClass, Overhead set in pod",
+            Some("empty"),
+            Some(&fixed[..]),
+            Some(NO_CLASS),
+        ),
+        (
+            "No RuntimeClass, Overhead set in pod",
+            None,
+            Some(&fixed[..]),
+            Some(NO_CLASS),
+        ),
+        (
+            "No RuntimeClass, empty Overhead set in pod",
+            None,
+            Some(&[][..]),
+            None,
+        ),
+        ("No RuntimeClass, Overhead is nil in pod", None, None, None),
+        (
+            "RuntimeClass is set, empty Overhead is in pod",
+            Some("foo"),
+            Some(&[][..]),
+            Some(MISMATCH),
+        ),
+        (
+            "RuntimeClass is set, Overhead is nil in pod",
+            Some("foo"),
+            None,
+            Some(MISMATCH),
+        ),
+        ("Matching Overheads", Some("foo"), Some(&fixed[..]), None),
+    ] {
+        let mut pod = pod(vec![ResourceRequirements::default()]);
+        pod.spec.runtime_class_name = class.map(str::to_owned);
+        pod.spec.overhead = overhead.map(res_map);
+        let got = chain
+            .admit_validate(&attrs, &AdmissionObject::pod(pod), None, &state)
+            .err()
+            .map(|e| e.to_status().message);
+        let want = want.map(|w| format!("pods \"pod\" is forbidden: {w}"));
+        assert_eq!(got, want, "{name}");
     }
 }

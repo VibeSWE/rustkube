@@ -4866,7 +4866,8 @@ fn service_account_mutate_resolves_the_service_account_once() {
     assert!(err.is_forbidden());
     assert!(
         err.to_status().message.contains(
-            "volume with secret.secretName=\"s1\" is not allowed because service account default does not reference that secret"
+            // v1.38 `checkMountableSecrets`.
+            "pod references secrets [\"s1\"] which are not allowed because service account default does not reference them"
         ),
         "{:?}",
         err.to_status()

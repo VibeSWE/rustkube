@@ -18,25 +18,28 @@
 //!     `token` with `expirationSeconds = 3607`, `kube-root-ca.crt` ConfigMap,
 //!     `namespace` downwardAPI, `defaultMode = 0644` / `420`) and mounts it
 //!     read-only at `/var/run/secrets/kubernetes.io/serviceaccount`.
-//!   - Enforces mountable secrets (`sa.secrets` / `sa.image_pull_secrets`) when
+//!   - Enforces mountable secrets (`sa.secrets` for every Secret named by a
+//!     container or volume, `sa.image_pull_secrets`) when
 //!     `limit_secret_references` or `kubernetes.io/enforce-mountable-secrets: "true"`
 //!     is enabled.
 //! * On `pods/ephemeralcontainers` `Update`: verifies `serviceAccountName` exists and
-//!   enforces mountable secrets for ephemeral containers when enabled.
+//!   enforces mountable secrets for newly referenced Secrets when enabled.
 //! * Strictly idempotent: re-running on an already-mutated pod produces zero changes.
+
+use std::collections::BTreeSet;
 
 use rk_api_core::{
     ConfigMapProjection, DownwardAPIProjection, DownwardAPIVolumeFile, KeyToPath,
     LocalObjectReference, ObjectFieldSelector, Pod, PodSpec, ProjectedVolumeSource,
     ServiceAccountTokenProjection, Volume, VolumeMount, VolumeProjection, VolumeSource,
 };
-use rk_api_meta::GroupResource;
+use rk_api_meta::{GroupResource, strconv_quote};
 
 use crate::chain::{AdmissionPhase, StateNeeds};
 use crate::error::AdmissionError;
 use crate::lookup::{ClusterStateLookup, ServiceAccountInfo};
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
-use crate::plugins::{is_mirror_pod, pod_references_any_secret};
+use crate::plugins::{is_mirror_pod, pod_references_any_secret, pod_secret_names};
 
 /// Canonical upstream plugin name.
 pub const PLUGIN_NAME: &str = "ServiceAccount";
@@ -108,7 +111,7 @@ pub fn mutate(
     let is_mirror = obj.as_pod().is_some_and(is_mirror_pod);
     if is_mirror {
         // Mirror pods MUST NOT be mutated; validate immediately (upstream admission.go:151).
-        return validate(attrs, obj, state, limit_secret_references);
+        return validate(attrs, obj, None, state, limit_secret_references);
     }
 
     let Some(pod) = obj.as_pod_mut() else {
@@ -174,6 +177,7 @@ pub fn mutate(
 pub fn validate(
     attrs: &AdmissionAttributes,
     obj: &AdmissionObject,
+    old_obj: Option<&AdmissionObject>,
     state: &dyn ClusterStateLookup,
     limit_secret_references: bool,
 ) -> Result<(), AdmissionError> {
@@ -192,6 +196,7 @@ pub fn validate(
     {
         return validate_ephemeral_containers(
             pod,
+            old_obj.and_then(AdmissionObject::as_pod),
             namespace,
             pod_name,
             state,
@@ -266,8 +271,10 @@ fn validate_mirror_pod(pod: &Pod, pod_name: &str) -> Result<(), AdmissionError> 
     Ok(())
 }
 
+/// `limitUpdateSecretReferences`: the Secrets that the update references anew.
 fn validate_ephemeral_containers(
     pod: &Pod,
+    old: Option<&Pod>,
     namespace: &str,
     pod_name: &str,
     state: &dyn ClusterStateLookup,
@@ -288,49 +295,43 @@ fn validate_ephemeral_containers(
         return Ok(());
     }
 
-    for ec in &pod.spec.ephemeral_containers {
-        let c = &ec.ephemeral_container_common;
-        for env in &c.env {
-            if let Some(sr) = env
-                .value_from
-                .as_deref()
-                .and_then(|vf| vf.secret_key_ref.as_deref())
-            {
-                let secret_name = sr.local_object_reference.name.as_str();
-                if !sa.secrets.iter().any(|s| s == secret_name) {
-                    let msg = format!(
-                        "ephemeral container {} with envVar {} referencing secret.secretName=\"{secret_name}\" is not allowed because service account {sa_name} does not reference that secret",
-                        c.name, env.name
-                    );
-                    return Err(AdmissionError::forbidden(
-                        PLUGIN_NAME,
-                        GroupResource::new("", "pods"),
-                        pod_name,
-                        &msg,
-                    ));
-                }
-            }
-        }
-        for ef in &c.env_from {
-            if let Some(sr) = ef.secret_ref.as_deref() {
-                let secret_name = sr.local_object_reference.name.as_str();
-                if !sa.secrets.iter().any(|s| s == secret_name) {
-                    let msg = format!(
-                        "ephemeral container {} with envFrom referencing secret.secretName=\"{secret_name}\" is not allowed because service account {sa_name} does not reference that secret",
-                        c.name
-                    );
-                    return Err(AdmissionError::forbidden(
-                        PLUGIN_NAME,
-                        GroupResource::new("", "pods"),
-                        pod_name,
-                        &msg,
-                    ));
-                }
-            }
-        }
-    }
+    check_mountable_secrets(pod, old, sa_name, &sa, pod_name)
+}
 
-    Ok(())
+/// `checkMountableSecrets`: rejects the Secrets that `pod` references and
+/// `sa.secrets` does not list. The ones `old` already references (none on
+/// create) stay allowed, so a Pod from before the enforcement can be updated.
+/// `imagePullSecrets` have their own list, `sa.image_pull_secrets`.
+fn check_mountable_secrets(
+    pod: &Pod,
+    old: Option<&Pod>,
+    sa_name: &str,
+    sa: &ServiceAccountInfo,
+    pod_name: &str,
+) -> Result<(), AdmissionError> {
+    let mut disallowed: BTreeSet<&str> = pod_secret_names(pod)
+        .filter(|name| !sa.secrets.iter().any(|s| s == name))
+        .collect();
+    if disallowed.is_empty() {
+        return Ok(());
+    }
+    for name in old.into_iter().flat_map(pod_secret_names) {
+        disallowed.remove(name);
+    }
+    if disallowed.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = disallowed.into_iter().map(strconv_quote).collect();
+    let msg = format!(
+        "pod references secrets [{}] which are not allowed because service account {sa_name} does not reference them",
+        names.join(" ")
+    );
+    Err(AdmissionError::forbidden(
+        PLUGIN_NAME,
+        GroupResource::new("", "pods"),
+        pod_name,
+        &msg,
+    ))
 }
 
 fn enforce_pod_secret_references(
@@ -339,78 +340,7 @@ fn enforce_pod_secret_references(
     sa: &ServiceAccountInfo,
     pod_name: &str,
 ) -> Result<(), AdmissionError> {
-    let has_mountable = |name: &str| sa.secrets.iter().any(|s| s == name);
-
-    for volume in &pod.spec.volumes {
-        if let Some(secret_src) = volume.volume_source.secret.as_deref() {
-            let secret_name = secret_src.secret_name.as_str();
-            if !has_mountable(secret_name) {
-                let msg = format!(
-                    "volume with secret.secretName=\"{secret_name}\" is not allowed because service account {sa_name} does not reference that secret"
-                );
-                return Err(AdmissionError::forbidden(
-                    PLUGIN_NAME,
-                    GroupResource::new("", "pods"),
-                    pod_name,
-                    &msg,
-                ));
-            }
-        }
-    }
-
-    for (label, container) in pod
-        .spec
-        .init_containers
-        .iter()
-        .map(|c| ("init container", c))
-        .chain(
-            pod.spec
-                .containers
-                .iter()
-                .flatten()
-                .map(|c| ("container", c)),
-        )
-    {
-        for env in &container.env {
-            if let Some(sr) = env
-                .value_from
-                .as_deref()
-                .and_then(|vf| vf.secret_key_ref.as_deref())
-            {
-                let secret_name = sr.local_object_reference.name.as_str();
-                if !has_mountable(secret_name) {
-                    let msg = format!(
-                        "{label} {} with envVar {} referencing secret.secretName=\"{secret_name}\" is not allowed because service account {sa_name} does not reference that secret",
-                        container.name, env.name
-                    );
-                    return Err(AdmissionError::forbidden(
-                        PLUGIN_NAME,
-                        GroupResource::new("", "pods"),
-                        pod_name,
-                        &msg,
-                    ));
-                }
-            }
-        }
-        for ef in &container.env_from {
-            if let Some(sr) = ef.secret_ref.as_deref() {
-                let secret_name = sr.local_object_reference.name.as_str();
-                if !has_mountable(secret_name) {
-                    let msg = format!(
-                        "{label} {} with envFrom referencing secret.secretName=\"{secret_name}\" is not allowed because service account {sa_name} does not reference that secret",
-                        container.name
-                    );
-                    return Err(AdmissionError::forbidden(
-                        PLUGIN_NAME,
-                        GroupResource::new("", "pods"),
-                        pod_name,
-                        &msg,
-                    ));
-                }
-            }
-        }
-    }
-
+    check_mountable_secrets(pod, None, sa_name, sa, pod_name)?;
     for (idx, pull_ref) in pod.spec.image_pull_secrets.iter().enumerate() {
         if !sa.image_pull_secrets.iter().any(|s| s == &pull_ref.name) {
             let msg = format!(
