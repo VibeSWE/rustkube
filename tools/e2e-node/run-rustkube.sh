@@ -66,6 +66,10 @@ if [ ! -e /var/lib/kubelet/pod-resources ]; then
   ln -s "$POD_RESOURCES_SRC" /var/lib/kubelet/pod-resources
 fi
 
+# The suite's own API server runs without it (upstream test/e2e_node/services/apiserver.go), so no
+# spec expects a kube-api-access-* volume in its pods; the Summary API spec fails on one.
+API_ARGS=(--disable-admission-plugins=ServiceAccount)
+
 SRV=""
 # Upstream's default CRI endpoint: the suite dials it to watch container removal.
 CRI_SOCKET=/run/containerd/containerd.sock
@@ -98,10 +102,10 @@ if [ "$USE_SYSTEMD" = 1 ]; then
   }
   trap cleanup EXIT
 
-  "$RK" server --disable-agent --bootstrap-token-file "$TOKEN_FILE" > "$OUT/server.stdout" 2> "$OUT/server.log" &
+  "$RK" server --disable-agent --bootstrap-token-file "$TOKEN_FILE" "${API_ARGS[@]}" > "$OUT/server.stdout" 2> "$OUT/server.log" &
   SRV=$!
 else
-  SERVER_ARGS=(server --kubelet-port 10250 --healthz-port 10248 --read-only-port 10255 --log-root /var/log/pods --pod-manifest-path "$MANIFEST_DIR")
+  SERVER_ARGS=(server --kubelet-port 10250 --healthz-port 10248 --read-only-port 10255 --log-root /var/log/pods --pod-manifest-path "$MANIFEST_DIR" "${API_ARGS[@]}")
   "$RK" "${SERVER_ARGS[@]}" > "$OUT/server.stdout" 2> "$OUT/server.log" &
   SRV=$!
   cleanup() {

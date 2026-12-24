@@ -78,7 +78,9 @@ for _ in $(seq 1 120); do [ -S /run/containerd/containerd.sock ] && break; sleep
 say "$(head -2 "$OUT/versions.txt" | tr '\n' ' '); running ginkgo (procs=$PROCS, timeout ${NODE_E2E_TIMEOUT_MIN}m)"
 
 rc=0
+# Without --runtime-cgroups the kubelet reports no `runtime` system container (Summary API spec).
 run_suite "$OUT" "$PROCS" --start-services=true \
+  --kubelet-flags="--runtime-cgroups=/system.slice/rk-node-e2e-containerd.service" \
   --container-runtime-endpoint=unix:///run/containerd/containerd.sock || rc=$?
 systemctl stop rk-node-e2e-containerd 2>/dev/null || true
 [ -s "$OUT/junit_01.xml" ] || { echo "no junit_01.xml (ginkgo exit $rc)"; exit 4; }
