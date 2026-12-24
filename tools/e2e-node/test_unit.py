@@ -132,6 +132,18 @@ class ListTest(unittest.TestCase):
         # Specs that write over CRI while the kubelet is down stay out.
         self.assertFalse(any({"cri", "kubelet-restart"} <= set(needs_by_name[x]) for x in p2_names))
 
+    def test_ordered_containers_stay_in_one_shard(self):
+        d = plan.build_plan(plan.read_list(LIST), "default", 3)
+        shards = {}
+        for sh in d["shards"]:
+            for n in sh["names"]:
+                shards.setdefault(plan.shard_unit(n), set()).add(sh["id"])
+        self.assertEqual({u: s for u, s in shards.items() if len(s) > 1}, {})
+        lifecycle = [u for u in shards if u.startswith("[sig-node] Containers Lifecycle when ")]
+        self.assertGreater(len(lifecycle), 15)
+        counts = [sh["count"] for sh in d["shards"]]
+        self.assertLessEqual(max(counts) - min(counts), 1)
+
     def test_host_variants(self):
         # An AppArmor host registers the "with AppArmor" specs, not the "without" ones: the host's
         # dry-run (host_registered) decides, and the other variant is recorded as excluded.

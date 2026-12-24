@@ -144,6 +144,30 @@ def focus_regex(names):
     return r"(?:^|\s)(?:" + "|".join(re.sub(" +", " +", ext.go_escape(n)) for n in names) + r")$"
 
 
+# test/e2e_node/container_lifecycle_test.go: ginkgo.Ordered containers whose first spec runs the pod and
+# whose later specs read what it logged. A later spec alone in another shard finds an empty log and fails,
+# on upstream too, and ginkgo then skips the rest of the container.
+_ORDERED = re.compile(r"^(\[sig-node\] Containers Lifecycle when .*?) should ")
+
+
+def shard_unit(name):
+    """What `name` must share a shard with: its ordered container, else only itself."""
+    m = _ORDERED.match(name)
+    return m.group(1) if m else name
+
+
+def split(names, shards):
+    """Deals the sorted names round robin, so one Describe's specs spread over every shard; an ordered
+    container goes whole to the shard with the fewest specs."""
+    units = {}
+    for n in sorted(names):
+        units.setdefault(shard_unit(n), []).append(n)
+    parts = [[] for _ in range(shards)]
+    for unit in sorted(units.values(), key=lambda u: -len(u)):
+        min(parts, key=len).extend(unit)
+    return [sorted(p) for p in parts]
+
+
 def build_plan(rows, tier, shards, limit=0, registered=None):
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}")
@@ -159,8 +183,7 @@ def build_plan(rows, tier, shards, limit=0, registered=None):
         tiers = {n: classify(n, needs, registered) for n, needs in rows}
         picked = ext.thin(sorted(n for n, t in tiers.items() if t is not None and (tier == "all" or t == tier)),
                           limit)
-    # Round-robin over the sorted names: one Describe's specs spread over every shard.
-    parts = [sorted(picked[i::shards]) for i in range(shards)]
+    parts = split(picked, shards)
     plan = {"schema_version": 1, "suite": "e2e_node", "tier": tier, "limit": limit,
             "source_spec_count": len(rows), "selected": len(picked), "shards": []}
     for i, p in enumerate(x for x in parts if x):
