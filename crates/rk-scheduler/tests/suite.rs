@@ -10757,6 +10757,7 @@ mod preemption_dra_integration {
         use std::collections::VecDeque;
         use std::sync::Mutex;
 
+        mod k138_dra;
         mod k138_resize;
 
         type Api = rk_apiserver::LoopbackClient<rk_mvcc_cacher::MvccCacher>;
