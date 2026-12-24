@@ -2413,7 +2413,7 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
     };
     assert_object_roundtrip(&wl, "scheduling.k8s.io", "v1alpha3", "Workload");
 
-    // 13. batch/v1 (including cross-group reference into scheduling/v1alpha3)
+    // 13. batch/v1 (including cross-group reference into scheduling/v1)
     let job = rk_api_batch::Job {
         type_meta: rk_api_batch::Job::type_meta(),
         metadata: corpus_meta("pi", Some("default")),
@@ -2423,9 +2423,9 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
             backoff_limit: Some(6),
             scheduling: Some(Box::new(rk_api_batch::JobSchedulingConfiguration {
                 scheduling_policy: Some(Box::new(
-                    rk_api_scheduling::scheduling_v1alpha3::WorkloadPodGroupSchedulingPolicy {
+                    rk_api_scheduling::scheduling_v1::WorkloadPodGroupSchedulingPolicy {
                         gang: Some(Box::new(
-                            rk_api_scheduling::scheduling_v1alpha3::WorkloadPodGroupGangSchedulingPolicy {
+                            rk_api_scheduling::scheduling_v1::WorkloadPodGroupGangSchedulingPolicy {
                                 min_count: Some(2),
                             },
                         )),
@@ -2648,19 +2648,6 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
         &claim_v1beta2,
         "resource.k8s.io",
         "v1beta2",
-        "ResourceClaim",
-    );
-
-    let claim_v1beta1 = rk_api_resource::resource_v1beta1::ResourceClaim {
-        type_meta: rk_api_resource::resource_v1beta1::ResourceClaim::type_meta(),
-        metadata: corpus_meta("gpu-claim-b1", Some("default")),
-        spec: rk_api_resource::resource_v1beta1::ResourceClaimSpec::default(),
-        status: rk_api_resource::resource_v1beta1::ResourceClaimStatus::default(),
-    };
-    assert_object_roundtrip(
-        &claim_v1beta1,
-        "resource.k8s.io",
-        "v1beta1",
         "ResourceClaim",
     );
 
@@ -3333,12 +3320,6 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
             &rk_api_resource::resource_v1beta2::NAMES,
         ),
         (
-            rk_api_resource::resource_v1beta1::GROUP,
-            rk_api_resource::resource_v1beta1::VERSION,
-            &rk_api_resource::resource_v1beta1::KINDS,
-            &rk_api_resource::resource_v1beta1::NAMES,
-        ),
-        (
             rk_api_resource::resource_v1alpha3::GROUP,
             rk_api_resource::resource_v1alpha3::VERSION,
             &rk_api_resource::resource_v1alpha3::KINDS,
@@ -3395,7 +3376,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
 
     // Exact 36/36 group-versions from pinned Kubernetes v1.37.3
     // `api/discovery/apis.json` (+ core `v1`).
-    let k8s_v137_all_gvs: BTreeSet<String> = [
+    let k8s_v138_all_gvs: BTreeSet<String> = [
         "admissionregistration.k8s.io/v1",
         "admissionregistration.k8s.io/v1alpha1",
         "admissionregistration.k8s.io/v1beta1",
@@ -3423,7 +3404,6 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
         "rbac.authorization.k8s.io/v1",
         "resource.k8s.io/v1",
         "resource.k8s.io/v1alpha3",
-        "resource.k8s.io/v1beta1",
         "resource.k8s.io/v1beta2",
         "scheduling.k8s.io/v1",
         "scheduling.k8s.io/v1alpha3",
@@ -3437,12 +3417,12 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     .map(ToOwned::to_owned)
     .collect();
     assert_eq!(
-        gvs, k8s_v137_all_gvs,
-        "generated group-versions must match all 36/36 pinned Kubernetes v1.37.3 discovery GVs"
+        gvs, k8s_v138_all_gvs,
+        "generated group-versions must match all 35/35 pinned Kubernetes v1.38.0 discovery GVs"
     );
     assert_eq!(total_kinds, 100, "expected all 100 served built-in kinds");
 
-    // Build the full 36-GV discovery catalog with upstream version priority
+    // Build the full 35-GV discovery catalog with upstream version priority
     // ordering (highest GA > beta > alpha) and verify every multi-version group.
     let mut by_group: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for &(group, version, _, _) in tables {
@@ -3549,7 +3529,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
         "generated default discovery APIGroupList must match K3s v1.37.3 golden verbatim"
     );
 
-    // Round-trip the full 36-GV `APIGroupList` (all 23 named groups).
+    // Round-trip the full 35-GV `APIGroupList` (all 23 named groups).
     let full_groups: Vec<rk_api_meta::APIGroup> = by_group
         .into_iter()
         .map(|(name, versions)| {

@@ -590,9 +590,9 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
     stored_job.spec.parallelism = Some(4);
     stored_job.spec.scheduling = Some(Box::new(rk_api_batch::JobSchedulingConfiguration {
         scheduling_policy: Some(Box::new(
-            rk_api_scheduling::generated::scheduling_v1alpha3::WorkloadPodGroupSchedulingPolicy {
+            rk_api_scheduling::generated::scheduling_v1::WorkloadPodGroupSchedulingPolicy {
                 gang: Some(Box::new(
-                    rk_api_scheduling::generated::scheduling_v1alpha3::WorkloadPodGroupGangSchedulingPolicy {
+                    rk_api_scheduling::generated::scheduling_v1::WorkloadPodGroupGangSchedulingPolicy {
                         min_count: Some(2),
                     },
                 )),

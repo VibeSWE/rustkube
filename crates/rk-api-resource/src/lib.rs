@@ -1,6 +1,6 @@
-//! # `rk-api-resource` — Tier 0 `resource.k8s.io/v1, resource.k8s.io/v1beta2, resource.k8s.io/v1beta1` types
+//! # `rk-api-resource` — Tier 0 `resource.k8s.io/v1, resource.k8s.io/v1beta2, resource.k8s.io/v1alpha3` types
 //!
-//! * [`generated`]: the checked-in `cargo xtask apigen` output for `resource.k8s.io/v1, resource.k8s.io/v1beta2, resource.k8s.io/v1beta1`
+//! * [`generated`]: the checked-in `cargo xtask apigen` output for `resource.k8s.io/v1, resource.k8s.io/v1beta2, resource.k8s.io/v1alpha3`
 //!   (151 messages, API group `resource.k8s.io`) with its relocation-free
 //!   descriptor tables (`rk_api_meta::schema`).
 //! * Every primary-version generated type is re-exported at the crate root; each
@@ -32,21 +32,21 @@ pub mod generated;
 pub use generated::resource_v1;
 pub use generated::resource_v1::{
     AllocatedDeviceStatus, AllocationResult, CELDeviceSelector, CapacityRequestPolicy,
-    CapacityRequestPolicyRange, CapacityRequirements, Counter, CounterSet, Device,
-    DeviceAllocationConfiguration, DeviceAllocationResult, DeviceAttribute, DeviceCapacity,
-    DeviceClaim, DeviceClaimConfiguration, DeviceClass, DeviceClassConfiguration, DeviceClassList,
-    DeviceClassSpec, DeviceConfiguration, DeviceConstraint, DeviceCounterConsumption,
-    DeviceDerivedAttribute, DeviceRequest, DeviceRequestAllocationResult, DeviceSelector,
-    DeviceSubRequest, DeviceTaint, DeviceTaintRule, DeviceTaintRuleList, DeviceTaintRuleSpec,
-    DeviceTaintRuleStatus, DeviceTaintSelector, DeviceToleration, ExactDeviceRequest,
-    NetworkDeviceData, NodeAllocatableMapping, NodeAllocatableOverhead, NodeAllocatableResource,
+    CapacityRequestPolicyRange, CapacityRequirements, Counter, CounterRequirement, CounterSet,
+    CounterSetConsumption, CounterValueFrom, Device, DeviceAllocationConfiguration,
+    DeviceAllocationResult, DeviceAttribute, DeviceCapacity, DeviceClaim, DeviceClaimConfiguration,
+    DeviceClass, DeviceClassConfiguration, DeviceClassList, DeviceClassSpec, DeviceConfiguration,
+    DeviceConstraint, DeviceCounterConsumption, DeviceDerivedAttribute, DeviceRequest,
+    DeviceRequestAllocationResult, DeviceSelector, DeviceSubRequest, DeviceTaint, DeviceTaintRule,
+    DeviceTaintRuleList, DeviceTaintRuleSpec, DeviceTaintRuleStatus, DeviceTaintSelector,
+    DeviceToleration, ExactDeviceRequest, ExtendedResourceRequest, NetworkDeviceData,
+    NodeAllocatableMapping, NodeAllocatableOverhead, NodeAllocatableResource,
     OpaqueDeviceConfiguration, ResourceClaim, ResourceClaimConsumerReference, ResourceClaimList,
     ResourceClaimSpec, ResourceClaimStatus, ResourceClaimTemplate, ResourceClaimTemplateList,
     ResourceClaimTemplateSpec, ResourcePool, ResourceSlice, ResourceSliceList, ResourceSliceSpec,
 };
 pub use generated::resource_v1::{GROUP, VERSION};
 pub use generated::resource_v1alpha3;
-pub use generated::resource_v1beta1;
 pub use generated::resource_v1beta2;
 
 /// `apiVersion` of every primary kind in this crate (`resource.k8s.io/v1`).
@@ -82,23 +82,6 @@ mod kinds_v1beta2 {
     }
 }
 
-mod kinds_v1beta1 {
-    #[cfg(test)]
-    use crate::resource_v1beta1;
-    use crate::resource_v1beta1::{
-        DeviceClass, DeviceClassList, ResourceClaim, ResourceClaimList, ResourceClaimTemplate,
-        ResourceClaimTemplateList, ResourceSlice, ResourceSliceList,
-    };
-
-    rk_api_meta::impl_kinds! {
-        api_version: "resource.k8s.io/v1beta1";
-        table: resource_v1beta1;
-    DeviceClass => "deviceclasses", cluster, list DeviceClassList;
-    ResourceClaim => "resourceclaims", namespaced, list ResourceClaimList;
-    ResourceClaimTemplate => "resourceclaimtemplates", namespaced, list ResourceClaimTemplateList;
-    ResourceSlice => "resourceslices", cluster, list ResourceSliceList;
-    }
-}
 mod kinds_v1alpha3 {
     #[cfg(test)]
     use crate::resource_v1alpha3;

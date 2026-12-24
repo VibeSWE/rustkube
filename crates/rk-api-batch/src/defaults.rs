@@ -174,6 +174,7 @@ mod tests {
                     type_: "DisruptionTarget".to_owned(),
                     status: String::new(),
                 }],
+                ..PodFailurePolicyRule::default()
             }]),
         }));
         apply_defaults_job(&mut job);

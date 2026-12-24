@@ -887,6 +887,7 @@ mod tests {
                     driver: Some("gpu.example.com".to_owned()),
                     pool: Some("n1".to_owned()),
                     device: device.map(str::to_owned),
+                    ..DeviceTaintSelector::default()
                 })),
                 taint: taint(effect, 100),
             },

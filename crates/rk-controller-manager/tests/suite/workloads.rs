@@ -1218,6 +1218,7 @@ fn exit_rule(action: &str, codes: &[i32]) -> PodFailurePolicyRule {
             values: Some(codes.to_vec()),
         })),
         on_pod_conditions: Vec::new(),
+        ..PodFailurePolicyRule::default()
     }
 }
 

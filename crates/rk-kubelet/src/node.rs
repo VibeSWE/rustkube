@@ -913,9 +913,7 @@ pub struct NodeStatusReporter {
 /// F-292 (upstream `setters.go` `RuntimeHandlers` from CRI
 /// `RuntimeStatus.runtime_handlers`): one `node.status.runtimeHandlers`
 /// entry per handler `rt` serves, with `features.recursiveReadOnlyMounts`
-/// and `features.userNamespaces` exactly as the kubelet enforces them
-/// ([`PodRuntime::supports_recursive_read_only_for_handler`],
-/// [`PodRuntime::supports_user_namespaces_for_handler`]).
+/// and `features.userNamespaces` exactly as the kubelet enforces them.
 #[must_use]
 pub fn runtime_handlers<R: PodRuntime>(rt: &R) -> Vec<v1::NodeRuntimeHandler> {
     rt.runtime_handler_names()
@@ -926,6 +924,7 @@ pub fn runtime_handlers<R: PodRuntime>(rt: &R) -> Vec<v1::NodeRuntimeHandler> {
                     rt.supports_recursive_read_only_for_handler(&name),
                 ),
                 user_namespaces: Some(rt.supports_user_namespaces_for_handler(&name)),
+                ..v1::NodeRuntimeHandlerFeatures::default()
             })),
             name,
         })

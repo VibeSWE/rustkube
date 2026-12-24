@@ -36,7 +36,13 @@ pub mod generated;
 
 pub use generated::scheduling_v1;
 pub use generated::scheduling_v1::{GROUP, VERSION};
-pub use generated::scheduling_v1::{PriorityClass, PriorityClassList};
+pub use generated::scheduling_v1::{
+    PriorityClass, PriorityClassList, WorkloadPodGroupAllDisruptionMode,
+    WorkloadPodGroupBasicSchedulingPolicy, WorkloadPodGroupDisruptionMode,
+    WorkloadPodGroupGangSchedulingPolicy, WorkloadPodGroupResourceClaim,
+    WorkloadPodGroupSchedulingConstraints, WorkloadPodGroupSchedulingPolicy,
+    WorkloadPodGroupSingleDisruptionMode, WorkloadTopologyConstraint,
+};
 pub use generated::scheduling_v1alpha3;
 pub use generated::scheduling_v1beta1;
 
@@ -52,11 +58,14 @@ rk_api_meta::impl_kinds! {
 mod kinds_v1beta1 {
     #[cfg(test)]
     use crate::scheduling_v1beta1;
-    use crate::scheduling_v1beta1::{PodGroup, PodGroupList, Workload, WorkloadList};
+    use crate::scheduling_v1beta1::{
+        CompositePodGroup, CompositePodGroupList, PodGroup, PodGroupList, Workload, WorkloadList,
+    };
 
     rk_api_meta::impl_kinds! {
         api_version: "scheduling.k8s.io/v1beta1";
         table: scheduling_v1beta1;
+        CompositePodGroup => "compositepodgroups", namespaced, list CompositePodGroupList;
         PodGroup => "podgroups", namespaced, list PodGroupList;
         Workload => "workloads", namespaced, list WorkloadList;
     }

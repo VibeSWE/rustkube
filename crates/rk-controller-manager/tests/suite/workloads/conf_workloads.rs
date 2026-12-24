@@ -103,6 +103,7 @@ async fn conf_job_ignores_evictions_matching_disruption_target() {
                 type_: "DisruptionTarget".to_owned(),
                 status: "True".to_owned(),
             }],
+            ..PodFailurePolicyRule::default()
         }]),
     }));
     server.create_now(j);
@@ -176,6 +177,7 @@ async fn conf_job_fails_early_on_exit_code_rule() {
                 values: Some(vec![1]),
             })),
             on_pod_conditions: Vec::new(),
+            ..PodFailurePolicyRule::default()
         }]),
     }));
     server.create_now(j);

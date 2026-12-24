@@ -58,6 +58,7 @@ pub fn ephemeral_as_container(c: &EphemeralContainerCommon) -> Container {
         stdin: c.stdin,
         stdin_once: c.stdin_once,
         tty: c.tty,
+        host_cgroup_namespace: c.host_cgroup_namespace,
     }
 }
 

@@ -5128,7 +5128,6 @@ mod tests {
         ),
         ("resource.k8s.io", "v1", DRA_RESOURCES),
         ("resource.k8s.io", "v1beta2", DRA_RESOURCES),
-        ("resource.k8s.io", "v1beta1", DRA_RESOURCES),
     ];
 
     const DRA_RESOURCES: &[&str] = &[

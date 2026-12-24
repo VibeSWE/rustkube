@@ -1984,6 +1984,7 @@ mod tests {
                         allocatable: Some(Box::new(VolumeNodeResources { count: Some(1000) })),
                         ..CSINodeDriver::default()
                     }]),
+                    ..CSINodeSpec::default()
                 },
                 ..CSINode::default()
             };
@@ -2074,6 +2075,7 @@ mod tests {
                         })
                         .collect(),
                 ),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }
@@ -2261,6 +2263,7 @@ mod tests {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(2) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         };

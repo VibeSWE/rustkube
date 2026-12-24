@@ -754,19 +754,6 @@ fn admit_pod_status(
             &msg,
         ));
     }
-    if old_pod.status.node_allocatable_resource_claim_statuses
-        != new_pod.status.node_allocatable_resource_claim_statuses
-    {
-        let msg = format!(
-            "node \"{caller_node}\" cannot update node allocatable resource claim statuses"
-        );
-        return Err(AdmissionError::forbidden(
-            PLUGIN_NAME,
-            GroupResource::new("", "pods"),
-            pod_name,
-            &msg,
-        ));
-    }
 
     Ok(())
 }

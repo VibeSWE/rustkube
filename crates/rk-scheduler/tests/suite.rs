@@ -55,6 +55,24 @@ use tokio::sync::{Semaphore, mpsc};
 // Object builders
 // ============================================================================
 
+/// The counters a device consumes, one plain value per shared counter.
+fn counter_requirements(
+    counters: Option<BTreeMap<String, rk_api_resource::Counter>>,
+) -> Option<BTreeMap<String, rk_api_resource::CounterRequirement>> {
+    counters.map(|counters| {
+        counters
+            .into_iter()
+            .map(|(name, counter)| {
+                let requirement = rk_api_resource::CounterRequirement {
+                    value: Some(counter.value),
+                    ..Default::default()
+                };
+                (name, requirement)
+            })
+            .collect()
+    })
+}
+
 fn q(s: &str) -> Quantity {
     Quantity::parse(s).unwrap()
 }
@@ -4280,6 +4298,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -4360,6 +4379,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -4540,6 +4560,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -5012,6 +5033,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -6290,6 +6312,7 @@ mod preemption_dra_integration {
                     driver: Some("gpu.example.com".to_owned()),
                     pool: Some(pool.to_owned()),
                     device: device.map(str::to_owned),
+                    ..DeviceTaintSelector::default()
                 })),
                 taint: DeviceTaint {
                     key: "example.com/broken".to_owned(),
@@ -7763,6 +7786,7 @@ mod preemption_dra_integration {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -10131,7 +10155,10 @@ mod preemption_dra_integration {
         let mem_40gi = || {
             Some(std::collections::BTreeMap::from([(
                 "mem".to_owned(),
-                Counter { value: qty("40Gi") },
+                Counter {
+                    value: qty("40Gi"),
+                    ..Counter::default()
+                },
             )]))
         };
         let partition = |name: &str| {
@@ -10141,7 +10168,7 @@ mod preemption_dra_integration {
             };
             d.consumes_counters.push(DeviceCounterConsumption {
                 counter_set: "cs0".to_owned(),
-                counters: mem_40gi(),
+                counters: crate::counter_requirements(mem_40gi()),
                 ..DeviceCounterConsumption::default()
             });
             d
@@ -14131,6 +14158,7 @@ mod preemption_dra_integration {
                     name.to_owned(),
                     Counter {
                         value: qty(&format!("{gi}Gi")),
+                        ..Counter::default()
                     },
                 )]))
             }
@@ -14143,7 +14171,7 @@ mod preemption_dra_integration {
                 };
                 d.consumes_counters.push(DeviceCounterConsumption {
                     counter_set: "board".to_owned(),
-                    counters: counter_gi("memory", gi),
+                    counters: crate::counter_requirements(counter_gi("memory", gi)),
                     ..DeviceCounterConsumption::default()
                 });
                 d
@@ -15521,6 +15549,7 @@ mod preemption_dra_integration {
                         "mem".to_owned(),
                         Counter {
                             value: Quantity::parse("1e30").unwrap(),
+                            ..Counter::default()
                         },
                     )])),
                 }];
@@ -15537,11 +15566,13 @@ mod preemption_dra_integration {
                             counter_set: "board".to_owned(),
                             counters: Some(BTreeMap::from([(
                                 "mem".to_owned(),
-                                Counter {
-                                    value: Quantity::parse("2e30").unwrap(),
+                                rk_api_resource::CounterRequirement {
+                                    value: Some(Quantity::parse("2e30").unwrap()),
+                                    ..rk_api_resource::CounterRequirement::default()
                                 },
                             )])),
                             compatibility_groups: Vec::new(),
+                            ..DeviceCounterConsumption::default()
                         }],
                         ..Device::default()
                     }],
@@ -15589,6 +15620,7 @@ mod preemption_dra_integration {
                         "mem".to_owned(),
                         Counter {
                             value: Quantity::parse("10").unwrap(),
+                            ..Counter::default()
                         },
                     )])),
                 }];
@@ -15605,11 +15637,13 @@ mod preemption_dra_integration {
                             counter_set: "board".to_owned(),
                             counters: Some(BTreeMap::from([(
                                 "mem".to_owned(),
-                                Counter {
-                                    value: Quantity::parse("10").unwrap(),
+                                rk_api_resource::CounterRequirement {
+                                    value: Some(Quantity::parse("10").unwrap()),
+                                    ..rk_api_resource::CounterRequirement::default()
                                 },
                             )])),
                             compatibility_groups: Vec::new(),
+                            ..DeviceCounterConsumption::default()
                         }],
                         ..Device::default()
                     }],

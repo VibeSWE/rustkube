@@ -12,7 +12,7 @@
 //!   differs from the worker's (a recreated same-name pod is never touched by
 //!   its terminating predecessor). Fields a node may not change under
 //!   `NodeRestriction` (`resourceClaimStatuses`, `extendedResourceClaimStatus`,
-//!   `nodeAllocatableResourceClaimStatuses`) always come from the live object.
+//!   `extraNodeAllocatableResources`) always come from the live object.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1532,10 +1532,7 @@ fn compute_pod_status_tracked(
         nominated_node_name: pod.status.nominated_node_name.clone(),
         resource_claim_statuses: pod.status.resource_claim_statuses.clone(),
         extended_resource_claim_status: pod.status.extended_resource_claim_status.clone(),
-        node_allocatable_resource_claim_statuses: pod
-            .status
-            .node_allocatable_resource_claim_statuses
-            .clone(),
+        extra_node_allocatable_resources: pod.status.extra_node_allocatable_resources.clone(),
         allocated_resources: input.allocated_resources.clone(),
         resources: input.resources.clone(),
         ..v1::PodStatus::default()
@@ -1802,8 +1799,8 @@ fn status_differs_where(
         || a.extended_resource_claim_status != b.extended_resource_claim_status
         || a.allocated_resources != b.allocated_resources
         || a.resources != b.resources
-        || a.node_allocatable_resource_claim_statuses != b.node_allocatable_resource_claim_statuses
-        || a.volume_health != b.volume_health
+        || a.extra_node_allocatable_resources != b.extra_node_allocatable_resources
+        || a.volume_statuses != b.volume_statuses
         || {
             let mut xs = a.conditions.iter().filter(|c| keep(c));
             let mut ys = b.conditions.iter().filter(|c| keep(c));
@@ -1979,8 +1976,8 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
         .clone_from(&local.resource_claim_statuses);
     a.extended_resource_claim_status
         .clone_from(&local.extended_resource_claim_status);
-    a.node_allocatable_resource_claim_statuses
-        .clone_from(&local.node_allocatable_resource_claim_statuses);
+    a.extra_node_allocatable_resources
+        .clone_from(&local.extra_node_allocatable_resources);
     !status_differs(&a, local)
 }
 
@@ -3401,9 +3398,9 @@ fn merge_pod_status(
         .clone_from(&base.resource_claim_statuses);
     next.extended_resource_claim_status
         .clone_from(&base.extended_resource_claim_status);
-    next.node_allocatable_resource_claim_statuses
-        .clone_from(&base.node_allocatable_resource_claim_statuses);
-    next.volume_health.clone_from(&base.volume_health);
+    next.extra_node_allocatable_resources
+        .clone_from(&base.extra_node_allocatable_resources);
+    next.volume_statuses.clone_from(&base.volume_statuses);
     next
 }
 
@@ -4601,10 +4598,9 @@ mod tests {
             }]),
             resource_claim_name: "dra-pod-extended-resources-xyz".to_owned(),
         }));
-        let node_alloc_statuses = vec![v1::NodeAllocatableResourceClaimStatus {
-            resource_claim_name: "dra-pod-alloc-1".to_owned(),
-            containers: vec!["c".to_owned()],
-            ..v1::NodeAllocatableResourceClaimStatus::default()
+        let node_alloc_statuses = vec![v1::ExtraNodeAllocatableResource {
+            container_name: "c".to_owned(),
+            ..v1::ExtraNodeAllocatableResource::default()
         }];
 
         // Simulate control plane (ResourceClaimController / scheduler) writing
@@ -4612,7 +4608,7 @@ mod tests {
         let mut live_pod = created.clone();
         live_pod.status.resource_claim_statuses = claim_statuses.clone();
         live_pod.status.extended_resource_claim_status = ext_status.clone();
-        live_pod.status.node_allocatable_resource_claim_statuses = node_alloc_statuses.clone();
+        live_pod.status.extra_node_allocatable_resources = node_alloc_statuses.clone();
         live_pod.status.nominated_node_name = "node-1".to_owned();
         api.update_status(
             &ctx,
@@ -4661,7 +4657,7 @@ mod tests {
         assert_eq!(stored.status.resource_claim_statuses, claim_statuses);
         assert_eq!(stored.status.extended_resource_claim_status, ext_status);
         assert_eq!(
-            stored.status.node_allocatable_resource_claim_statuses,
+            stored.status.extra_node_allocatable_resources,
             node_alloc_statuses
         );
         assert_eq!(stored.status.nominated_node_name, "node-1");

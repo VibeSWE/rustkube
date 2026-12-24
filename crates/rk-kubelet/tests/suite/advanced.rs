@@ -3326,6 +3326,7 @@ async fn ephemeral_container_propagates_seccomp_and_fails_unsupported_profile() 
         seccomp_profile: Some(Box::new(v1::SeccompProfile {
             type_: "RuntimeDefault".to_owned(),
             localhost_profile: None,
+            ..v1::SeccompProfile::default()
         })),
         ..v1::PodSecurityContext::default()
     }));
@@ -3373,6 +3374,7 @@ async fn ephemeral_container_propagates_seccomp_and_fails_unsupported_profile() 
                     seccomp_profile: Some(Box::new(v1::SeccompProfile {
                         type_: "Localhost".to_owned(),
                         localhost_profile: Some("profiles/audit.json".to_owned()),
+                        ..v1::SeccompProfile::default()
                     })),
                     ..v1::SecurityContext::default()
                 })),

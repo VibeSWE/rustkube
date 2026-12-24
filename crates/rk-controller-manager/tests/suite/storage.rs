@@ -823,6 +823,7 @@ async fn attach_detach_force_detach_limits_and_restart_rebuild() {
                 allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                 ..CSINodeDriver::default()
             }]),
+            ..rk_api_storage::CSINodeSpec::default()
         },
         ..CSINode::default()
     });

@@ -809,6 +809,7 @@ fn security_context_rules() {
                 seccomp_profile: Some(Box::new(SeccompProfile {
                     type_: "Localhost".into(),
                     localhost_profile: None,
+                    ..SeccompProfile::default()
                 })),
                 ..SecurityContext::default()
             }));
@@ -4040,7 +4041,7 @@ fn r3_p2_a_explicitly_empty_forbidden_lists_on_ephemeral_containers() {
 #[test]
 fn r3_p2_b_drop_disabled_pod_spec_fields_drops_bind_mount_options() {
     use rk_api_core::core_v1::{EphemeralContainer, EphemeralContainerCommon, VolumeMount};
-    use rk_api_core::defaults::drop_disabled_pod_spec_fields;
+    use rk_api_core::template::drop_disabled_pod_spec_fields;
 
     let old = fixtures::pod();
     let mut spec = old.spec.clone();
@@ -4267,7 +4268,7 @@ fn r3_p2_e_host_aliases_ipv4_mapped_leading_zeros_error_detail() {
 fn pod_template_drops_disabled_fields() {
     use std::collections::BTreeMap;
 
-    use rk_api_core::validation::drop_disabled_pod_template_fields;
+    use rk_api_core::template::drop_disabled_template_fields;
     use rk_api_core::{EmptyDirVolumeSource, Lifecycle, PodSchedulingGroup};
 
     let mut anns = BTreeMap::new();
@@ -4306,7 +4307,7 @@ fn pod_template_drops_disabled_fields() {
 
     // Create drops all disabled fields and legacy init-container annotations.
     let mut created = tpl.clone();
-    drop_disabled_pod_template_fields(&mut created, None);
+    drop_disabled_template_fields(&mut created, None);
     assert_eq!(
         created
             .spec
@@ -4349,7 +4350,7 @@ fn pod_template_drops_disabled_fields() {
 
     // Update preserves emptyDir.mode if old already had it in use.
     let mut updated = tpl.clone();
-    drop_disabled_pod_template_fields(&mut updated, Some(&tpl));
+    drop_disabled_template_fields(&mut updated, Some(&tpl));
     assert_eq!(
         updated
             .spec

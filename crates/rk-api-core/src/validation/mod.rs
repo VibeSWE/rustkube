@@ -31,7 +31,6 @@
     )
 )]
 
-mod drop_disabled;
 mod misc;
 mod persistent_volume;
 mod pod;
@@ -43,7 +42,6 @@ mod template_security;
 
 pub use rk_api_meta::validation::*;
 
-pub use self::drop_disabled::{drop_disabled_pod_spec_fields, drop_disabled_pod_template_fields};
 pub use self::misc::{
     validate_binding, validate_config_map, validate_config_map_update, validate_endpoints,
     validate_endpoints_update, validate_limit_range, validate_limit_range_update,

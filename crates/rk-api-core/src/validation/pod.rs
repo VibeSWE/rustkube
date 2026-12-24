@@ -2451,6 +2451,7 @@ fn ephemeral_common_as_container(ec: &EphemeralContainerCommon) -> Container {
         stdin: ec.stdin,
         stdin_once: ec.stdin_once,
         tty: ec.tty,
+        host_cgroup_namespace: ec.host_cgroup_namespace,
     }
 }
 

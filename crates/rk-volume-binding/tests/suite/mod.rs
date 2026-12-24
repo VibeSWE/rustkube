@@ -872,6 +872,7 @@ fn csi_node(name: &str, driver: &str, count: i32) -> CSINode {
                 allocatable: Some(Box::new(VolumeNodeResources { count: Some(count) })),
                 ..CSINodeDriver::default()
             }]),
+            ..CSINodeSpec::default()
         },
         ..CSINode::default()
     }

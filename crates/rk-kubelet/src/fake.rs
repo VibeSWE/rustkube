@@ -948,11 +948,11 @@ fn apply_pod_status_collections(
     if keys.contains("extendedResourceClaimStatus") {
         cur.extended_resource_claim_status = p.extended_resource_claim_status;
     }
-    if keys.contains("nodeAllocatableResourceClaimStatuses") {
-        cur.node_allocatable_resource_claim_statuses = p.node_allocatable_resource_claim_statuses;
+    if keys.contains("extraNodeAllocatableResources") {
+        cur.extra_node_allocatable_resources = p.extra_node_allocatable_resources;
     }
-    if keys.contains("volumeHealth") {
-        cur.volume_health = p.volume_health;
+    if keys.contains("volumeStatuses") {
+        cur.volume_statuses = p.volume_statuses;
     }
     if keys.contains("conditions") {
         if patch_type == PatchType::StrategicMergePatch {

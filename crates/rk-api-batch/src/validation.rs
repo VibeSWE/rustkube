@@ -202,12 +202,26 @@ fn uncounted_value(u: &UncountedTerminatedPods) -> BadValue {
 // Strategy helpers (`pkg/registry/batch/job/strategy.go`, `pkg/api/job`).
 // ---------------------------------------------------------------------------
 
-/// `job.DropDisabledFields` with `WorkloadWithJob` off (`spec.scheduling` is
-/// cleared unless the stored object already uses it) plus
+/// `job.DropDisabledFields` with `WorkloadWithJob` and `PodFailurePolicyName`
+/// off (`spec.scheduling` and `podFailurePolicy.rules[*].name` are cleared
+/// unless the stored object already uses them) plus
 /// `pod.DropDisabledTemplateFields` on `spec.template`.
 pub fn drop_disabled_fields(spec: &mut JobSpec, old: Option<&JobSpec>) {
     if old.is_none_or(|o| o.scheduling.is_none()) {
         spec.scheduling = None;
+    }
+    let rule_names_in_use = old
+        .and_then(|o| o.pod_failure_policy.as_deref())
+        .is_some_and(|p| p.rules.iter().flatten().any(|r| r.name.is_some()));
+    if !rule_names_in_use {
+        for rule in spec
+            .pod_failure_policy
+            .as_deref_mut()
+            .into_iter()
+            .flat_map(|p| p.rules.iter_mut().flatten())
+        {
+            rule.name = None;
+        }
     }
     rk_api_core::template::drop_disabled_template_fields(
         &mut spec.template,
@@ -2075,6 +2089,7 @@ mod tests {
                     values: Some(vec![3, 0, 3]),
                 })),
                 on_pod_conditions: Vec::new(),
+                ..PodFailurePolicyRule::default()
             }]),
         }));
         j.spec.pod_replacement_policy = Some("Failed".to_owned());
@@ -2232,7 +2247,7 @@ mod tests {
     #[test]
     fn clearing_stored_job_scheduling_is_rejected_regardless_of_feature_gate() {
         use crate::batch_v1::JobSchedulingConfiguration;
-        use rk_api_scheduling::scheduling_v1alpha3::{
+        use rk_api_scheduling::scheduling_v1::{
             WorkloadPodGroupGangSchedulingPolicy, WorkloadPodGroupSchedulingPolicy,
         };
 
