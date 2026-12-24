@@ -103,6 +103,22 @@ pub fn add_gate(cfg: &AgentConfig, plan: Option<&NetworkPlan>) -> Option<CniAddG
     (plan.is_some_and(|p| p.default_network) && cfg.pod_network.is_some()).then(CniAddGate::closed)
 }
 
+/// Build the agent's [`rk_cni::CniRuntime`] with built-in pure-Rust CNI fallback enabled.
+#[must_use]
+pub(super) fn cni_runtime(
+    data_dir: &std::path::Path,
+    conf_dir: PathBuf,
+    bin_dirs: Vec<PathBuf>,
+) -> rk_cni::CniRuntime {
+    rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
+        conf_dir,
+        bin_dirs,
+        state_dir: data_dir.join("cni"),
+        ..rk_cni::CniRuntimeConfig::default()
+    })
+    .with_builtin_plugins(true)
+}
+
 /// Starts [`node_network::run`] for a plan with the default network
 /// (`add_gate` from [`add_gate`]; `None`: nothing runs).
 pub(super) fn spawn(
@@ -209,8 +225,10 @@ mod tests {
         fake.runtime = AgentRuntime::Fake;
         assert_eq!(plan(&fake), None);
 
-        let missing = cfg(tmp.path().join("m").as_path(), &["ptp"]);
-        assert!(!plan(&missing).unwrap().default_network);
+        // Built-in pure-Rust CNI (`ptp` + `host-local`) satisfies the default pod
+        // network even when external Go plugin binaries are absent on disk.
+        let missing = cfg(tmp.path().join("m").as_path(), &[]);
+        assert!(plan(&missing).unwrap().default_network);
 
         std::fs::create_dir_all(tmp.path().join("etc-net.d")).unwrap();
         std::fs::write(tmp.path().join("etc-net.d/10-flannel.conflist"), "{}").unwrap();

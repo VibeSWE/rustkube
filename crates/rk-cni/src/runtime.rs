@@ -142,6 +142,16 @@ impl CniRuntime {
         }
     }
 
+    /// Enable or disable pure-Rust in-process fallback for built-in CNI plugins
+    /// (`ptp` + `host-local`, `loopback`, and no-op `portmap` when no
+    /// `portMappings` are declared). External binaries in `bin_dirs` always
+    /// take precedence when present.
+    #[must_use]
+    pub fn with_builtin_plugins(mut self, enabled: bool) -> Self {
+        self.executor = self.executor.with_builtin_plugins(enabled);
+        self
+    }
+
     /// Access the active runtime configuration.
     pub fn config(&self) -> &CniRuntimeConfig {
         &self.cfg

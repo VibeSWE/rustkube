@@ -112,7 +112,6 @@ use rk_client_api::{
 use rk_client_remote::{
     CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, RemoteClient, RemoteClientConfig,
 };
-use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::csr::CsrObj;
 use rk_controller_manager::resource::Kube;
 use rk_informer::{InformerConfig, SharedInformerFactory, ShutdownController, ShutdownSignal};
@@ -3011,12 +3010,11 @@ impl AgentKubelet {
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
                 );
-                let mut network = CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
+                let mut network = CniNetwork::new(default_network::cni_runtime(
+                    &cfg.data_dir,
                     conf_dir,
                     bin_dirs,
-                    state_dir: cfg.data_dir.join("cni"),
-                    ..CniRuntimeConfig::default()
-                }));
+                ));
                 // F-158: no CNI ADD before the default network's first
                 // ownership pass ([`default_network::add_gate`]).
                 let add_gate = default_network::add_gate(cfg, net);

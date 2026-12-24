@@ -68,6 +68,7 @@ pub(crate) struct PluginExecutor {
     bin_dirs: Vec<PathBuf>,
     timeout: Duration,
     max_output_bytes: usize,
+    builtin_plugins: bool,
     version_cache: Mutex<HashMap<PathBuf, (SystemTime, VersionInfo)>>,
 }
 
@@ -78,8 +79,15 @@ impl PluginExecutor {
             bin_dirs,
             timeout,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            builtin_plugins: false,
             version_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Enable or disable pure-Rust in-process built-in plugin fallback.
+    pub(crate) const fn with_builtin_plugins(mut self, enabled: bool) -> Self {
+        self.builtin_plugins = enabled;
+        self
     }
 
     /// Resolve a CNI plugin binary dynamically at invocation time so late-installed
@@ -122,7 +130,17 @@ impl PluginExecutor {
     /// The plugin is missing, failed (other than [`UNKNOWN_VERSION_COMMAND`])
     /// or printed no valid `VERSION` object.
     pub(crate) fn query_version(&self, plugin_type: &str) -> Result<VersionInfo, CniError> {
-        let bin_path = self.find_plugin(plugin_type)?;
+        let bin_path = match self.find_plugin(plugin_type) {
+            Ok(p) => p,
+            Err(err)
+                if self.builtin_plugins
+                    && matches!(err.kind(), CniErrorKind::PluginNotFound { .. })
+                    && crate::builtin::supports_builtin(plugin_type) =>
+            {
+                return Ok(crate::builtin::builtin_version_info());
+            }
+            Err(err) => return Err(err),
+        };
         let mtime = fs::metadata(&bin_path)
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -171,8 +189,17 @@ impl PluginExecutor {
         stdin_bytes: &[u8],
     ) -> Result<ExecOutput, CniError> {
         validate_exec_env(env)?;
-        let bin_path = self.find_plugin(plugin_type)?;
-        self.exec_path(plugin_type, &bin_path, env, stdin_bytes)
+        match self.find_plugin(plugin_type) {
+            Ok(bin_path) => self.exec_path(plugin_type, &bin_path, env, stdin_bytes),
+            Err(err)
+                if self.builtin_plugins
+                    && matches!(err.kind(), CniErrorKind::PluginNotFound { .. })
+                    && crate::builtin::supports_builtin(plugin_type) =>
+            {
+                crate::builtin::exec_builtin(plugin_type, env, stdin_bytes, &self.bin_dirs)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn exec_path(

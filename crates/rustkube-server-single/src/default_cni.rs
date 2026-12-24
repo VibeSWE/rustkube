@@ -383,13 +383,9 @@ pub fn plan_dirs(
     if bin_dirs == [PathBuf::from(DEFAULT_CNI_BIN_DIR)] {
         bin_dirs.extend(DISTRO_BIN_DIRS.iter().map(PathBuf::from));
     }
-    let missing: Vec<&'static str> = REQUIRED_PLUGINS
-        .into_iter()
-        .filter(|p| !bin_dirs.iter().any(|d| d.join(p).is_file()))
-        .collect();
-    if !missing.is_empty() {
-        return Plan::MissingPlugins(missing);
-    }
+    // External binaries in `bin_dirs` take precedence when installed; when absent,
+    // `rk-cni`'s built-in pure-Rust `ptp` + `host-local` plugins satisfy the default
+    // pod network with zero external Go binaries required.
     bin_dirs.retain(|d| d.is_dir());
     Plan::Write(CniSettings {
         conf_dir: self::conf_dir(data_dir),
@@ -811,10 +807,11 @@ mod tests {
     }
 
     #[test]
-    fn plan_respects_opt_outs_existing_configs_and_missing_plugins() {
+    fn plan_respects_opt_outs_existing_configs_and_builtin_cni() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let cfg = cfg_with(tmp.path(), &["ptp", "portmap"]);
-        assert_eq!(plan(&cfg), Plan::MissingPlugins(vec!["host-local"]));
+        // Zero external Go binaries on disk: built-in pure-Rust CNI still satisfies default config.
+        let cfg = cfg_with(tmp.path(), &[]);
+        assert!(matches!(plan(&cfg), Plan::Write(_)));
 
         let cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
         assert!(matches!(plan(&cfg), Plan::Write(_)));
