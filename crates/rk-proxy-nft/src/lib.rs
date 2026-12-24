@@ -36,6 +36,7 @@ pub mod error;
 pub mod fwmark;
 pub mod ownership;
 pub mod transaction;
+mod udp_committed;
 pub mod wire;
 
 pub use applier::{
