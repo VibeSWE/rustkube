@@ -613,6 +613,19 @@ pub struct PodInfo {
     pub spread_system_defaulted: bool,
 }
 
+/// The requests a deferred resize still has on its node.
+fn allocated_requests(
+    interner: &mut Interner,
+    pod: &PodInput,
+) -> Result<Option<Box<ResourceVec>>, Error> {
+    if pod.resize != PodResize::Deferred {
+        return Ok(None);
+    }
+    let allocated = pod_requests_milli(interner, &with_allocated_requests(pod), false);
+    let (requests, _) = to_resource_vec(interner, &allocated)?;
+    Ok(Some(Box::new(requests)))
+}
+
 impl PodInfo {
     /// `metadata.name` (the part of [`Self::key`] after `namespace/`).
     #[must_use]
@@ -628,12 +641,7 @@ impl PodInfo {
         let labels = Labels::compile(interner, &pod.labels);
         let exact = pod_requests_milli(interner, pod, false);
         let (requests, _) = to_resource_vec(interner, &exact)?;
-        let allocated_requests = if pod.resize == PodResize::Deferred {
-            let allocated = pod_requests_milli(interner, &with_allocated_requests(pod), false);
-            Some(Box::new(to_resource_vec(interner, &allocated)?.0))
-        } else {
-            None
-        };
+        let allocated_requests = allocated_requests(interner, pod)?;
         let non_zero = pod_requests_milli(interner, pod, true);
         let non_zero_cpu = checked_amount(
             list_get(&non_zero, Sym::CPU).unwrap_or(0),

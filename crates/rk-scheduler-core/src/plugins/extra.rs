@@ -28,7 +28,7 @@ impl Usage<'_> {
             return true;
         }
         let add = |sum: i128, p: &PodInfo| sum.saturating_add(amount(&p.requests));
-        let removed = self.removed.iter().fold(0, |sum, p| add(sum, *p));
+        let removed = self.removed.iter().fold(0, |sum, p| add(sum, p));
         let nominated = self.nom.map_or(0, |n| n.iter().fold(0, add));
         let demand = amount(&self.pod.requests).saturating_add(more);
         let used = amount(&self.slot.requested)
@@ -74,7 +74,7 @@ pub(super) fn extra_fits(
                 diag.record(reason);
             }
         }
-        for s in extra.scalars.iter().filter(|s| !scalar(*s)) {
+        for s in extra.scalars.iter().filter(|s| !scalar(s)) {
             diag.record_scalar(s.0);
         }
         diag.mark_failed(Plugin::DynamicResources);

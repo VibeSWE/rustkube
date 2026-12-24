@@ -2389,6 +2389,38 @@ impl DraState {
         self.materialize(snap, node_id, prefilter, &sol)
     }
 
+    /// Adds the capacity `res` consumes on device `inv` to what the plan
+    /// consumed so far; `false` when the device does not have that much left.
+    fn charge_plan_capacity(
+        &self,
+        inv: u32,
+        res: &DraAllocatedDevice,
+        usage: &DraUsage,
+        consumed: &mut BTreeMap<(u32, u32), i128>,
+    ) -> bool {
+        let Some((d, dev)) = self.inventory.device(inv) else {
+            return false;
+        };
+        !res.capacity_overflow
+            && res.consumed_capacity.iter().all(|(name, amount)| {
+                let Some(ci) = capacity_index(&d.key.driver, dev, name) else {
+                    return false;
+                };
+                let Some(cap) = dev.capacity.get(ci as usize).filter(|c| !c.overflow) else {
+                    return false;
+                };
+                let total = consumed.entry((inv, ci)).or_insert(0);
+                let Some(next) = total.checked_add(*amount) else {
+                    return false;
+                };
+                *total = next;
+                usage
+                    .consumed(inv, ci)
+                    .and_then(|used| used.checked_add(next))
+                    .is_some_and(|used| used <= cap.value)
+            })
+    }
+
     /// Atomically reserves `plan` in memory under `(owner_uid, attempt)`.
     ///
     /// # Errors
@@ -2467,35 +2499,8 @@ impl DraState {
                     return Err(err_device_in_use(&res.key()));
                 }
                 plan_shared.insert(inv);
-                let Some((d, dev)) = self.inventory.device(inv) else {
+                if !self.charge_plan_capacity(inv, res, &usage, &mut plan_consumed) {
                     return Err(err_device_in_use(&res.key()));
-                };
-                if res.capacity_overflow {
-                    return Err(err_device_in_use(&res.key()));
-                }
-                for (name, amt) in &res.consumed_capacity {
-                    let Some(ci) = capacity_index(&d.key.driver, dev, name) else {
-                        return Err(err_device_in_use(&res.key()));
-                    };
-                    let Some(cap) = dev.capacity.get(ci as usize) else {
-                        return Err(err_device_in_use(&res.key()));
-                    };
-                    if cap.overflow {
-                        return Err(err_device_in_use(&res.key()));
-                    }
-                    let total = plan_consumed.entry((inv, ci)).or_insert(0);
-                    let Some(next_total) = total.checked_add(*amt) else {
-                        return Err(err_device_in_use(&res.key()));
-                    };
-                    *total = next_total;
-                    let Some(used_total) =
-                        usage.consumed(inv, ci).and_then(|u| u.checked_add(*total))
-                    else {
-                        return Err(err_device_in_use(&res.key()));
-                    };
-                    if used_total > cap.value {
-                        return Err(err_device_in_use(&res.key()));
-                    }
                 }
             }
         }
@@ -3130,10 +3135,10 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
         let Some((d, dev)) = state.inventory.device(inv) else {
             return false;
         };
-        let admin = match self.sub_request(slot, sub) {
-            Some(r) => r.admin_access,
-            None => return false,
+        let Some(request) = self.sub_request(slot, sub) else {
+            return false;
         };
+        let admin = request.admin_access;
         let allow_multiple = dev.allow_multiple_allocations;
         if d.skip_node_ops && !self.optional_node_ops {
             return false;
@@ -3176,17 +3181,10 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
                     return false;
                 }
                 let ci = u32::try_from(ci).unwrap_or(u32::MAX);
-                let want = {
-                    let Some(sub_req) = self.sub_request(slot, sub) else {
-                        self.s.consumed.truncate(consumed_start);
-                        return false;
-                    };
-                    let requested = requested_amount(sub_req, &d.key.driver, cap);
-                    let Ok(Some(w)) = consumed_amount(requested, cap) else {
-                        self.s.consumed.truncate(consumed_start);
-                        return false;
-                    };
-                    w
+                let requested = requested_amount(request, &d.key.driver, cap);
+                let Ok(Some(want)) = consumed_amount(requested, cap) else {
+                    self.s.consumed.truncate(consumed_start);
+                    return false;
                 };
                 let Some(local) = self
                     .s
