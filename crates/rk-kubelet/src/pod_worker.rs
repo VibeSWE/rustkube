@@ -50,10 +50,13 @@ use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::devices::DeviceRunOptions;
 use crate::dns::{read_host_etc_hosts, render_pod_hosts};
 mod claims;
+mod kill_batch;
 mod resize;
 mod restart_all;
 
 pub(crate) use resize::install_resize_callbacks;
+
+use kill_batch::SingleKill;
 
 use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
@@ -5164,55 +5167,34 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// F-303: stops an adopted ephemeral container that is not (provably)
-    /// confined by its requested `Localhost` profile. Ephemeral containers
-    /// are one-shot, so it is never replaced ([`Self::sync_ephemeral`]
-    /// skips an exited incarnation).
-    async fn stop_unconfined_ephemeral(
-        &self,
-        pod: &v1::Pod,
-        cur: &ContainerInfo,
-        why: &str,
-    ) -> bool {
-        let msg = format!(
-            "Container {} is not confined by its requested AppArmor profile ({why}), \
-             will not be restarted",
-            cur.name
-        );
-        self.sh.probes.stop(&cur.id);
-        let host = self.probe_host();
-        kill_container(
-            &self.sh,
-            pod,
-            cur,
-            &msg,
-            &host,
-            Kill {
-                stop: Stop::graceful(pod_grace(pod), false),
-                ordering: None,
-                marks: Some(&self.st.kill_marks),
-                mark_unready: true,
-            },
-        )
-        .await
-    }
-
     /// Kills running containers that must be recreated: a failed liveness /
-    /// startup probe, or a spec (image) change. `true` if any was killed.
+    /// startup probe, or a spec (image) change; all of them at the same time
+    /// ([`Self::kill_together`]). `true` if any was killed.
     async fn kill_for_restart(&mut self, groups: &HashMap<String, Incarnations>) -> bool {
         let pod = Arc::clone(&self.pod);
-        let mut killed = false;
+        let mut kills = Vec::new();
         for inc in groups.values() {
             let Some(cur) = inc.current.as_ref().filter(|c| c.is_running()) else {
                 continue;
             };
             let Some((spec, _)) = find_spec(&pod, &cur.name) else {
-                // F340-R3-12: the decision is kept until the stop is confirmed.
-                if let Some(why) = self.st.confinement_failed.get(&cur.id).cloned() {
-                    if self.stop_unconfined_ephemeral(&pod, cur, &why).await {
-                        self.st.confinement_failed.remove(&cur.id);
-                    }
-                    killed = true;
+                // F-303: an adopted ephemeral container that is not (provably)
+                // confined by its requested `Localhost` profile. Ephemeral
+                // containers are one-shot, so it is never replaced
+                // ([`Self::sync_ephemeral`] skips an exited incarnation).
+                if let Some(why) = self.st.confinement_failed.get(&cur.id) {
+                    self.sh.probes.stop(&cur.id);
+                    kills.push(SingleKill {
+                        info: cur.clone(),
+                        message: format!(
+                            "Container {} is not confined by its requested AppArmor profile \
+                             ({why}), will not be restarted",
+                            cur.name
+                        ),
+                        grace: pod_grace(&pod),
+                        hooks: false,
+                        mark_unready: true,
+                    });
                 }
                 continue;
             };
@@ -5222,7 +5204,7 @@ impl<E: KubeletEnv> Worker<E> {
                 .get(&cur.id)
                 .is_some_and(|img| *img != spec.image);
             let unconfined = self.st.confinement_failed.get(&cur.id).cloned();
-            let (grace, msg, forced) = if let Some(why) = unconfined {
+            let (grace, message, forced) = if let Some(why) = unconfined {
                 // F-303: replaced through a confined create whatever the
                 // restart policy (an old runtime refuses that create).
                 self.st.spec_changed.insert(cur.id.clone());
@@ -5270,25 +5252,18 @@ impl<E: KubeletEnv> Worker<E> {
             // readiness keeps probing (and updating status) during `preStop`
             // until `kill_container` confirms `stop_container` and calls `stop`.
             self.sh.probes.stop_liveness_and_startup_for_id(&cur.id);
-            let host = self.probe_host();
-            let stopped = kill_container(
-                &self.sh,
-                &pod,
-                cur,
-                &msg,
-                &host,
-                Kill {
-                    stop: Stop::graceful(grace, true),
-                    ordering: None,
-                    marks: Some(&self.st.kill_marks),
-                    mark_unready: false,
-                },
-            )
-            .await;
-            if stopped {
-                self.st.confinement_failed.remove(&cur.id);
-            }
-            killed = true;
+            kills.push(SingleKill {
+                info: cur.clone(),
+                message,
+                grace,
+                hooks: true,
+                mark_unready: false,
+            });
+        }
+        let killed = !kills.is_empty();
+        // F340-R3-12: the decision is kept until the stop is confirmed.
+        for id in self.kill_together(&pod, kills).await {
+            self.st.confinement_failed.remove(&id);
         }
         killed
     }

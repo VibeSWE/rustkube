@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use rk_api_core::core_v1 as v1;
 
-use super::{Incarnations, Kill, Stop, Worker, app_containers, kill_container, resize_message};
+use super::kill_batch::SingleKill;
+use super::{Incarnations, Worker, app_containers, resize_message};
 use crate::allocation::{ContainerAlloc, REASON_INFEASIBLE, ResizeDecision};
 use crate::api::{PodObj, to_time};
 use crate::context::{KubeletEnv, Shared};
@@ -470,10 +471,12 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Applies the containers' new limits. The ones whose `resizePolicy`
+    /// demands a restart are stopped first, together.
     async fn actuate_resize_containers(
         &mut self,
         rt: &Arc<E::Runtime>,
-        pod: &PodObj,
+        pod: &Arc<PodObj>,
         ctrs: &[(
             v1::Container,
             ContainerInfo,
@@ -482,48 +485,51 @@ impl<E: KubeletEnv> Worker<E> {
             Option<ContainerAlloc>,
         )],
     ) -> (bool, Option<String>) {
-        let host = self.probe_host();
-        let (mut killed, mut error): (bool, Option<String>) = (false, None);
-        for (c, cur, desired, eff_desired, eff_actuated) in ctrs {
-            let restart = |res: &str| {
-                c.resize_policy
-                    .iter()
-                    .any(|p| p.resource_name == res && p.restart_policy == "RestartContainer")
-            };
-            let needs_restart = eff_actuated.as_ref().is_some_and(|act| {
-                (!eff_desired.same_cpu(act) && restart("cpu"))
-                    || (!eff_desired.same_memory(act) && restart("memory"))
-            });
-            if needs_restart {
-                let uid = self.uid.clone();
-                let cname = c.name.clone();
-                let old_id = cur.id.clone();
-                if let Err(e) = self
-                    .sh
-                    .blocking(move |sh| sh.alloc.record_resize_restart(&uid, &cname, &old_id))
-                    .await
-                {
-                    error = Some(e.detail().to_owned());
-                    continue;
-                }
-                self.st.spec_changed.insert(cur.id.clone());
-                // F340-R3-5: the replacement is in the journal before the
-                // stop; until it is, nothing is stopped (retried next sync).
-                if !self.persist_replacement(cur, true).await {
-                    continue;
-                }
-                self.sh.probes.stop(&cur.id);
-                let msg = format!("Container {} resize requires restart", c.name);
-                let how = Kill {
-                    stop: Stop::graceful(pod_grace(pod), true),
-                    ordering: None,
-                    marks: Some(&self.st.kill_marks),
-                    mark_unready: true,
-                };
-                let _stopped = kill_container(&self.sh, pod, cur, &msg, &host, how).await;
-                killed = true;
+        let mut error: Option<String> = None;
+        let (restarts, updates): (Vec<_>, Vec<_>) =
+            ctrs.iter()
+                .partition(|(c, _, _, eff_desired, eff_actuated)| {
+                    let restart = |res: &str| {
+                        c.resize_policy.iter().any(|p| {
+                            p.resource_name == res && p.restart_policy == "RestartContainer"
+                        })
+                    };
+                    eff_actuated.as_ref().is_some_and(|act| {
+                        (!eff_desired.same_cpu(act) && restart("cpu"))
+                            || (!eff_desired.same_memory(act) && restart("memory"))
+                    })
+                });
+        let mut kills = Vec::new();
+        for (c, cur, ..) in restarts {
+            let uid = self.uid.clone();
+            let cname = c.name.clone();
+            let old_id = cur.id.clone();
+            if let Err(e) = self
+                .sh
+                .blocking(move |sh| sh.alloc.record_resize_restart(&uid, &cname, &old_id))
+                .await
+            {
+                error = Some(e.detail().to_owned());
                 continue;
             }
+            self.st.spec_changed.insert(cur.id.clone());
+            // F340-R3-5: the replacement is in the journal before the
+            // stop; until it is, nothing is stopped (retried next sync).
+            if !self.persist_replacement(cur, true).await {
+                continue;
+            }
+            self.sh.probes.stop(&cur.id);
+            kills.push(SingleKill {
+                info: cur.clone(),
+                message: format!("Container {} resize requires restart", c.name),
+                grace: pod_grace(pod),
+                hooks: true,
+                mark_unready: true,
+            });
+        }
+        let killed = !kills.is_empty();
+        self.kill_together(pod, kills).await;
+        for (c, cur, desired, eff_desired, _) in updates {
             let limits = match container_resource_limits(c, pod.spec.resources.as_deref()) {
                 Ok(l) => l,
                 Err(e) => {

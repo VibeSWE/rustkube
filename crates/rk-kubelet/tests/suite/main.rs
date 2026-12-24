@@ -15,6 +15,7 @@ mod apparmor_adopt;
 mod async_responsiveness;
 mod harness;
 mod kill_grace;
+mod kill_together;
 
 mod advanced;
 mod burst_start;
