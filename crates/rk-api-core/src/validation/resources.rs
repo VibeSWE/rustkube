@@ -333,6 +333,28 @@ pub(super) fn validate_resource_requirements_with(
     errs
 }
 
+/// `validateOverhead`: `spec.overhead` follows the rules for container limits.
+pub(super) fn validate_overhead(
+    spec: &PodSpec,
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
+    if spec.overhead.is_none() {
+        return ErrorList::new();
+    }
+    let overhead = ResourceRequirements {
+        limits: spec.overhead.clone(),
+        ..ResourceRequirements::default()
+    };
+    validate_resource_requirements_with(
+        &overhead,
+        validate_container_resource_name,
+        &BTreeSet::new(),
+        opts,
+        &path.child("overhead"),
+    )
+}
+
 /// `ValidateContainerResourceRequirements`: valid container resource names
 /// and values, `requests <= limits` (by [`Quantity`] value), request ==
 /// limit for non-overcommittable (extended / huge-page) resources, and huge

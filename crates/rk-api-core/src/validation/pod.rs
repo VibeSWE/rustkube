@@ -23,7 +23,8 @@ use super::options::{
 };
 use super::pod_subresource::validate_added_container_name;
 use super::resources::{
-    validate_container_resource_name, validate_pod_resources, validate_resource_requirements_with,
+    validate_container_resource_name, validate_overhead, validate_pod_resources,
+    validate_resource_requirements_with,
 };
 use super::{EMPTY_DIR_MODE_ERROR_MSG, FILE_MODE_ERROR_MSG, validate_protocol};
 use crate::core_v1::{
@@ -3027,6 +3028,15 @@ fn validate_pod_spec_scalars(spec: &PodSpec, path: &FieldPath) -> ErrorList {
             name_is_dns_subdomain(n, false),
         ));
     }
+    // `ValidateRuntimeClassName`: v1.38 admission treats an empty name as
+    // unset, which leaves the rejection to this rule.
+    if let Some(n) = spec.runtime_class_name.as_deref() {
+        errs.append(invalid_each(
+            &path.child("runtimeClassName"),
+            n,
+            name_is_dns_subdomain(n, false),
+        ));
+    }
     if let Some(p) = spec.preemption_policy.as_deref() {
         let pp = path.child("preemptionPolicy");
         match p {
@@ -3746,24 +3756,32 @@ pub fn validate_pod_spec_with_options(
     errs.append(validate_pod_host_name(spec, path));
     errs.append(validate_pod_network(spec, path));
     errs.append(validate_pod_spec_scalars(spec, path));
+    errs.append(validate_overhead(spec, opts, path));
     if !spec.host_aliases.is_empty() {
         errs.append(validate_host_aliases(
             &spec.host_aliases,
             &path.child("hostAliases"),
         ));
     }
-    if let Some(os) = spec.os.as_deref() {
-        let os_errs = validate_os(os, &path.child("os"));
-        if !os_errs.is_empty() {
-            errs.append(os_errs);
-        } else if os.name == "linux" {
-            errs.append(validate_linux(spec, path));
-        } else if os.name == "windows" {
-            errs.append(validate_windows(spec, path));
-        }
-    }
+    errs.append(validate_pod_os(spec, path));
     errs.append(validate_file_key_ref_volumes(spec, path));
     errs
+}
+
+/// `spec.os` and the fields that the named OS does not support.
+fn validate_pod_os(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let Some(os) = spec.os.as_deref() else {
+        return ErrorList::new();
+    };
+    let errs = validate_os(os, &path.child("os"));
+    if !errs.is_empty() {
+        return errs;
+    }
+    match os.name.as_str() {
+        "linux" => validate_linux(spec, path),
+        "windows" => validate_windows(spec, path),
+        _ => errs,
+    }
 }
 
 /// `ValidatePodSpecificAnnotations`: a mirror-pod annotation requires

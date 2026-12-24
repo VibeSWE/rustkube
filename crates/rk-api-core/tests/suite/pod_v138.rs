@@ -11,8 +11,8 @@ use rk_api_core::core_v1::{
     VolumeSource,
 };
 use rk_api_core::validation::{ErrorList, validate_pod, validate_pod_update, validate_probe};
-use rk_api_meta::IntOrString;
 use rk_api_meta::validation::FieldPath;
+use rk_api_meta::{IntOrString, Quantity};
 
 /// `field: body` of every error.
 fn msgs(errs: &ErrorList) -> Vec<String> {
@@ -457,6 +457,50 @@ fn pod_update_message_lists_every_updatable_field() {
         &validate_pod_update(&new, &old),
         &[
             "spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),`spec.schedulingGates` (only deletions of existing scheduling gates),`spec.nodeSelector` (only additions, and only while the pod has scheduling gates),`spec.affinity.nodeAffinity` (only while the pod has scheduling gates)",
+        ],
+    );
+}
+
+/// `ValidateRuntimeClassName`: the empty name that v1.38 admission ignores is
+/// refused here.
+#[test]
+fn runtime_class_name_is_a_subdomain() {
+    for name in ["", "Not_Valid"] {
+        let errs = validate_pod(&pod_with(|p| {
+            p.spec.runtime_class_name = Some(name.to_owned());
+        }));
+        let got = msgs(&errs);
+        let want = format!(
+            "spec.runtimeClassName: Invalid value: \"{name}\": a lowercase RFC 1123 subdomain must consist of"
+        );
+        assert!(matches!(&got[..], [m] if m.starts_with(&want)), "{got:?}");
+    }
+    let valid = pod_with(|p| p.spec.runtime_class_name = Some("gvisor.example".to_owned()));
+    assert_msgs("valid", &validate_pod(&valid), &[]);
+}
+
+/// `validateOverhead`: the rules for container limits.
+#[test]
+fn overhead_follows_the_rules_for_limits() {
+    let errs = |name: &str, value: &str| {
+        validate_pod(&pod_with(|p| {
+            let quantity = Quantity::parse(value).unwrap();
+            p.spec.overhead = Some([(name.to_owned(), quantity)].into());
+        }))
+    };
+    assert_msgs("valid", &errs("cpu", "250m"), &[]);
+    assert_msgs(
+        "negative",
+        &errs("cpu", "-100m"),
+        &[
+            "spec.overhead.limits[cpu]: Invalid value: \"-100m\": must be greater than or equal to 0",
+        ],
+    );
+    assert_msgs(
+        "not a container resource",
+        &errs("pods", "1"),
+        &[
+            "spec.overhead.limits[pods]: Invalid value: \"pods\": must be a standard resource for containers",
         ],
     );
 }
