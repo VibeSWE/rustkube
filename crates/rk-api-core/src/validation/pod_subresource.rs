@@ -15,7 +15,8 @@ use std::collections::BTreeMap;
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath, validate_object_meta_update};
 
-use super::pod::{MIRROR_POD_ANNOTATION_KEY, PodValidationOptions, validate_pod_metadata_and_spec};
+use super::options::PodValidationOptions;
+use super::pod::{MIRROR_POD_ANNOTATION_KEY, validate_pod_metadata_and_spec};
 use crate::core_v1::{Container, EphemeralContainerCommon, Pod, PodSpec, ResourceRequirements};
 
 /// `v1.NotRequired` (`resizePolicy[].restartPolicy`).

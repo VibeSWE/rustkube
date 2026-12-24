@@ -371,6 +371,20 @@ pub fn is_env_var_name(value: &str) -> Vec<String> {
     errs
 }
 
+/// `validation.IsHTTPHeaderName`: a non-empty run of alphanumerics and `-`.
+#[must_use]
+pub fn is_http_header_name(value: &str) -> Vec<String> {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    if !value.is_empty() && value.bytes().all(ok) {
+        return Vec::new();
+    }
+    vec![regex_error(
+        "a valid HTTP header must consist of alphanumeric characters or '-'",
+        "[-A-Za-z0-9]+",
+        &["X-Header-Name"],
+    )]
+}
+
 /// `validation.IsValidPortNum`.
 #[must_use]
 pub fn is_valid_port_num(port: i64) -> Vec<String> {
