@@ -4315,7 +4315,8 @@ fn pod_template_drops_disabled_fields() {
             .first()
             .and_then(|v| v.volume_source.empty_dir.as_deref())
             .and_then(|e| e.mode),
-        None
+        Some(0o755),
+        "EmptyDirVolumeMode is on by default since v1.38"
     );
     let c0 = created
         .spec
@@ -4328,7 +4329,13 @@ fn pod_template_drops_disabled_fields() {
             .first()
             .is_some_and(|m| m.bind_mount_options.is_empty())
     );
-    assert!(c0.lifecycle.is_none());
+    assert_eq!(
+        c0.lifecycle
+            .as_deref()
+            .and_then(|l| l.stop_signal.as_deref()),
+        Some("SIGTERM"),
+        "ContainerStopSignals is on by default since v1.38"
+    );
     assert!(created.spec.scheduling_group.is_none());
     assert_eq!(
         created
@@ -4348,18 +4355,10 @@ fn pod_template_drops_disabled_fields() {
         Some("yes")
     );
 
-    // Update preserves emptyDir.mode if old already had it in use.
+    // Update keeps a gated-off field that the stored template already uses.
     let mut updated = tpl.clone();
     drop_disabled_template_fields(&mut updated, Some(&tpl));
-    assert_eq!(
-        updated
-            .spec
-            .volumes
-            .first()
-            .and_then(|v| v.volume_source.empty_dir.as_deref())
-            .and_then(|e| e.mode),
-        Some(0o755)
-    );
+    assert_eq!(updated.spec, tpl.spec);
 }
 
 #[test]

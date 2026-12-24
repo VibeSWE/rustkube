@@ -15572,7 +15572,6 @@ mod preemption_dra_integration {
                                 },
                             )])),
                             compatibility_groups: Vec::new(),
-                            ..DeviceCounterConsumption::default()
                         }],
                         ..Device::default()
                     }],
@@ -15643,7 +15642,6 @@ mod preemption_dra_integration {
                                 },
                             )])),
                             compatibility_groups: Vec::new(),
-                            ..DeviceCounterConsumption::default()
                         }],
                         ..Device::default()
                     }],
