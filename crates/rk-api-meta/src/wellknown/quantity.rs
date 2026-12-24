@@ -346,7 +346,7 @@ fn canonical_i64(value: i64, scale: i32, format: Format) -> String {
     }
     let mut amount = value.unsigned_abs();
     let mut e = i64::from(scale);
-    while amount % 10 == 0 {
+    while amount.is_multiple_of(10) {
         amount /= 10;
         e += 1;
     }
@@ -1077,18 +1077,18 @@ impl Quantity {
     #[must_use]
     pub fn new(value: i64, format: Format) -> Self {
         // Every `i64 × 10^-3` value has a canonical form.
-        Self::from_num(Num::from_i128(i128::from(value), 0), format).unwrap_or_default()
+        Self::from_num(&Num::from_i128(i128::from(value), 0), format).unwrap_or_default()
     }
 
     /// `resource.NewMilliQuantity(milli, format)`.
     #[must_use]
     pub fn new_milli(milli: i64, format: Format) -> Self {
-        Self::from_num(Num::from_i128(i128::from(milli), -3), format).unwrap_or_default()
+        Self::from_num(&Num::from_i128(i128::from(milli), -3), format).unwrap_or_default()
     }
 
-    fn from_num(n: Num, format: Format) -> Option<Self> {
+    fn from_num(n: &Num, format: Format) -> Option<Self> {
         Some(Self {
-            repr: canonical_num(&n, format)?.into_boxed_str(),
+            repr: canonical_num(n, format)?.into_boxed_str(),
             format,
         })
     }
@@ -1171,10 +1171,10 @@ impl Quantity {
                 a.checked_add(b)
             };
             if let Some(r) = r {
-                return Self::from_num(Num::from_i128(r, -9), format);
+                return Self::from_num(&Num::from_i128(r, -9), format);
             }
         }
-        Self::from_num(self.num().add(&other.num(), negate)?, format)
+        Self::from_num(&self.num().add(&other.num(), negate)?, format)
     }
 
     /// `q.Add(y)` as a new value. Operands more than 29 orders of magnitude
