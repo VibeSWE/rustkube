@@ -5504,7 +5504,7 @@ where
         state_dir: config.data_dir.join("cni"),
         ..CniRuntimeConfig::default()
     };
-    let mut network = CniNetwork::new(CniRuntime::new(cni_cfg));
+    let mut network = CniNetwork::new(CniRuntime::new(cni_cfg).with_builtin_plugins(true));
     if let Some(gate) = add_gate {
         network = network.with_add_gate(gate.clone());
     }

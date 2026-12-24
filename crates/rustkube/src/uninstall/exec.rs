@@ -334,7 +334,8 @@ fn cni_del(a: &CniAttachment) -> Result<(), String> {
         state_dir: a.state_dir.clone(),
         netns_dir: cni_dir.join("netns"),
         ..rk_cni::CniRuntimeConfig::default()
-    });
+    })
+    .with_builtin_plugins(true);
     let att = rk_cni::Attachment {
         container_id: entry.container_id.clone(),
         netns: entry.netns.clone(),

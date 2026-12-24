@@ -48,6 +48,7 @@ pub mod overlay;
 pub mod runtime;
 pub mod types;
 
+mod builtin;
 mod exec;
 mod lock;
 mod netlink;

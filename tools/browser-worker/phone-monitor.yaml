@@ -1,0 +1,381 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: phone-monitor-app
+  namespace: default
+  labels:
+    app: phone-monitor
+data:
+  handler.sh: |
+    #!/bin/sh
+    # Minimal POSIX HTTP/1.1 handler executed per connection by BusyBox `nc -lk -p 30080 -e`
+    # Serves live compute metrics directly from this mobile unkernel.wasm node.
+    IFS= read -r req_line || exit 0
+    req_line=$(printf '%s' "$req_line" | tr -d '\r')
+    raw_path=$(printf '%s' "$req_line" | awk '{print $2}')
+    path=${raw_path%%\?*}
+
+    while IFS= read -r hdr; do
+      hdr=$(printf '%s' "$hdr" | tr -d '\r')
+      [ -z "$hdr" ] && break
+    done
+
+    NODE_NAME="${NODE_NAME:-$(hostname)}"
+    POD_NAME="${POD_NAME:-phone-monitor}"
+    NODE_IP="${NODE_IP:-$(ip -4 addr show tailscale0 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -n1)}"
+    [ -z "$NODE_IP" ] && NODE_IP="127.0.0.1"
+    SERVED_BY="${POD_NAME}@${NODE_NAME} (${NODE_IP})"
+
+    send_resp() {
+      status="$1"
+      ctype="$2"
+      body="$3"
+      len=$(printf '%s' "$body" | wc -c | tr -d ' ')
+      printf 'HTTP/1.1 %s\r\n' "$status"
+      printf 'Content-Type: %s\r\n' "$ctype"
+      printf 'Content-Length: %s\r\n' "$len"
+      printf 'Cache-Control: no-store\r\n'
+      printf 'X-Served-By: %s\r\n' "$SERVED_BY"
+      printf 'Connection: close\r\n\r\n'
+      printf '%s' "$body"
+    }
+
+    if [ "$path" = "/healthz" ]; then
+      send_resp "200 OK" "text/plain; charset=utf-8" "ok
+    "
+      exit 0
+    fi
+
+    if [ "$path" = "/metrics.json" ]; then
+      read -r _ u1 n1 s1 i1 w1 q1 sq1 st1 _ < /proc/stat
+      sleep 0.15 2>/dev/null || sleep 1
+      read -r _ u2 n2 s2 i2 w2 q2 sq2 st2 _ < /proc/stat
+      cpu_pct=$(awk -v u1="$u1" -v n1="$n1" -v s1="$s1" -v i1="$i1" -v w1="$w1" -v q1="$q1" -v sq1="$sq1" -v st1="$st1" \
+                    -v u2="$u2" -v n2="$n2" -v s2="$s2" -v i2="$i2" -v w2="$w2" -v q2="$q2" -v sq2="$sq2" -v st2="$st2" '
+        BEGIN {
+          t1 = u1+n1+s1+i1+w1+q1+sq1+st1;
+          t2 = u2+n2+s2+i2+w2+q2+sq2+st2;
+          idle1 = i1+w1; idle2 = i2+w2;
+          dt = t2 - t1; di = idle2 - idle1;
+          if (dt <= 0) { printf "0.0"; } else { printf "%.1f", (dt - di) * 100.0 / dt; }
+        }')
+
+      mem_info=$(awk '
+        /^MemTotal:/     { tot=$2 }
+        /^MemAvailable:/ { avail=$2 }
+        /^MemFree:/      { free=$2 }
+        /^Buffers:/      { buf=$2 }
+        /^Cached:/       { cached=$2 }
+        END {
+          if (avail == 0) avail = free + buf + cached;
+          used = tot - avail;
+          if (used < 0) used = 0;
+          pct = (tot > 0) ? (used * 100.0 / tot) : 0;
+          printf "%d %d %d %d %.1f", tot, used, avail, buf+cached, pct;
+        }' /proc/meminfo)
+      set -- $mem_info
+      mem_total_kb="${1:-0}"
+      mem_used_kb="${2:-0}"
+      mem_avail_kb="${3:-0}"
+      mem_cache_kb="${4:-0}"
+      mem_pct="${5:-0.0}"
+
+      read -r load1 load5 load15 procs _ < /proc/loadavg
+      read -r uptime_s _ < /proc/uptime
+      cpus=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+      kernel=$(uname -sr)
+      arch=$(uname -m)
+      ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      net_ts=$(awk '/tailscale0:/ { sub(/^.*tailscale0:[ ]*/, ""); print $1, $9 }' /proc/net/dev 2>/dev/null)
+      ts_rx=$(printf '%s' "$net_ts" | awk '{print $1+0}')
+      ts_tx=$(printf '%s' "$net_ts" | awk '{print $2+0}')
+
+      json=$(printf '{"online":true,"served_by":"%s","node_name":"%s","pod_name":"%s","node_ip":"%s","kernel":"%s","arch":"%s","cpus":%s,"cpu_pct":%s,"load1":"%s","load5":"%s","load15":"%s","procs":"%s","mem_total_kb":%s,"mem_used_kb":%s,"mem_avail_kb":%s,"mem_cache_kb":%s,"mem_pct":%s,"uptime_sec":%s,"ts_rx_bytes":%s,"ts_tx_bytes":%s,"timestamp_utc":"%s"}' \
+        "$SERVED_BY" "$NODE_NAME" "$POD_NAME" "$NODE_IP" "$kernel" "$arch" "$cpus" "$cpu_pct" \
+        "$load1" "$load5" "$load15" "$procs" \
+        "$mem_total_kb" "$mem_used_kb" "$mem_avail_kb" "$mem_cache_kb" "$mem_pct" \
+        "${uptime_s:-0}" "${ts_rx:-0}" "${ts_tx:-0}" "$ts")
+
+      send_resp "200 OK" "application/json; charset=utf-8" "$json"
+      exit 0
+    fi
+
+    if [ "$path" = "/" ] || [ "$path" = "/index.html" ]; then
+      html=$(cat /cfg/index.html)
+      send_resp "200 OK" "text/html; charset=utf-8" "$html"
+      exit 0
+    fi
+
+    send_resp "404 Not Found" "text/plain; charset=utf-8" "Not Found
+    "
+  index.html: |
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+      <title>Mobile Node Compute Monitor</title>
+      <style>
+        :root {
+          --bg: #070b12;
+          --card: #101723;
+          --border: #1e2a3d;
+          --text: #e6edf3;
+          --muted: #8b949e;
+          --green: #22c55e;
+          --blue: #38bdf8;
+          --red: #ef4444;
+        }
+        * { box-sizing: border-box; }
+        body {
+          margin: 0; padding: 18px 16px 40px;
+          background: var(--bg); color: var(--text);
+          font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+          max-width: 760px; margin-inline: auto; line-height: 1.45;
+        }
+        .hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
+        h1 { margin: 0; font-size: 1.35rem; }
+        .sub { margin: 2px 0 0; color: var(--muted); font-size: 0.85rem; }
+        .badge {
+          display: inline-flex; align-items: center; gap: 7px;
+          padding: 6px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 650;
+          border: 1px solid #14532d; background: #052e16; color: #86efac;
+        }
+        .badge.offline { border-color: #7f1d1d; background: #450a0a; color: #fca5a5; }
+        .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+        .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; margin-bottom: 12px; }
+        .origin { background: linear-gradient(135deg, #0b1c2c, #0f172a); border-color: #1e3a5f; font-size: 0.86rem; }
+        .origin code { color: var(--blue); font-weight: 600; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+        .metric-top { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
+        .metric-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 650; }
+        .metric-val { font-size: 1.7rem; font-weight: 750; font-variant-numeric: tabular-nums; }
+        .bar-bg { height: 10px; border-radius: 999px; background: #1a2436; overflow: hidden; margin-bottom: 8px; }
+        .bar-fill { height: 100%; border-radius: 999px; transition: width 0.35s ease; }
+        .bar-cpu { background: linear-gradient(90deg, #38bdf8, #818cf8); }
+        .bar-mem { background: linear-gradient(90deg, #22c55e, #38bdf8); }
+        .meta { font-size: 0.8rem; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+        .spark { width: 100%; height: 48px; display: block; margin-top: 8px; }
+        .kv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+        .kv { background: #0a0f18; border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; }
+        .kv-k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+        .kv-v { font-size: 0.92rem; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; word-break: break-word; }
+        .offline-banner { display: none; background: #2c0b0e; border: 1px solid #7f1d1d; color: #fecaca; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; font-size: 0.88rem; }
+        .foot { text-align: center; color: var(--muted); font-size: 0.76rem; margin-top: 12px; }
+      </style>
+    </head>
+    <body>
+      <div class="hdr">
+        <div>
+          <h1>Mobile Compute Monitor</h1>
+          <p class="sub">Served exclusively from an ephemeral mobile <code>unkernel.wasm</code> Kubernetes worker</p>
+        </div>
+        <span id="liveBadge" class="badge"><span class="dot"></span>LIVE ON DEVICE</span>
+      </div>
+      <div id="offlineBanner" class="offline-banner">
+        <strong>Device Disconnected!</strong> RustKube no longer has a Ready endpoint for <code>phone-monitor</code>. Watching for reconnect...
+      </div>
+      <div class="card origin">
+        Served directly by pod <code id="oPod">-</code> on node <code id="oNode">-</code> (<code id="oIp">-</code>) &bull;
+        RTT <strong id="oRtt">-</strong> ms &bull;
+        Updated <span id="oTs">-</span>
+      </div>
+      <div class="grid">
+        <div class="card">
+          <div class="metric-top">
+            <span class="metric-label">CPU Utilization</span>
+            <span class="metric-val" id="cpuVal">--%</span>
+          </div>
+          <div class="bar-bg"><div id="cpuBar" class="bar-fill bar-cpu" style="width:0%"></div></div>
+          <div class="meta"><span id="cpuCores">- vCPUs</span><span id="cpuLoad">Load: -</span></div>
+          <svg id="cpuSpark" class="spark" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
+        </div>
+        <div class="card">
+          <div class="metric-top">
+            <span class="metric-label">Memory Utilization</span>
+            <span class="metric-val" id="memVal">--%</span>
+          </div>
+          <div class="bar-bg"><div id="memBar" class="bar-fill bar-mem" style="width:0%"></div></div>
+          <div class="meta"><span id="memDetail">- / - MiB</span><span id="memCache">Cache: -</span></div>
+          <svg id="memSpark" class="spark" viewBox="0 0 240 48" preserveAspectRatio="none"></svg>
+        </div>
+      </div>
+      <div class="card">
+        <div class="kv-grid">
+          <div class="kv"><div class="kv-k">Kernel</div><div class="kv-v" id="kKernel">-</div></div>
+          <div class="kv"><div class="kv-k">Architecture</div><div class="kv-v" id="kArch">-</div></div>
+          <div class="kv"><div class="kv-k">VM Uptime</div><div class="kv-v" id="kUptime">-</div></div>
+          <div class="kv"><div class="kv-k">Runnable / Procs</div><div class="kv-v" id="kProcs">-</div></div>
+          <div class="kv"><div class="kv-k">Tailscale RX</div><div class="kv-v" id="kRx">-</div></div>
+          <div class="kv"><div class="kv-k">Tailscale TX</div><div class="kv-v" id="kTx">-</div></div>
+        </div>
+      </div>
+      <div class="foot">Pinned via <code>nodeSelector: rustkube.io/platform=unkernel-browser</code> &bull; Zero host fallback</div>
+      <script>
+        const cpuHist = [], memHist = [], MAX_PTS = 30;
+        function fmtBytes(b) {
+          if (b < 1024) return b + " B";
+          if (b < 1048576) return (b / 1024).toFixed(1) + " KiB";
+          return (b / 1048576).toFixed(2) + " MiB";
+        }
+        function fmtUptime(s) {
+          s = Math.floor(Number(s) || 0);
+          const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+          return (h > 0 ? h + "h " : "") + m + "m " + sec + "s";
+        }
+        function drawSpark(svgId, arr, color) {
+          const svg = document.getElementById(svgId);
+          if (arr.length < 2) return;
+          const pts = arr.map((v, i) => ((i / (MAX_PTS - 1)) * 240).toFixed(1) + "," + (46 - (Math.max(0, Math.min(100, v)) / 100) * 42).toFixed(1)).join(" ");
+          svg.innerHTML = '<polyline fill="none" stroke="' + color + '" stroke-width="2" stroke-linejoin="round" points="' + pts + '" />';
+        }
+        async function poll() {
+          const t0 = performance.now();
+          try {
+            const res = await fetch("metrics.json", { cache: "no-store" });
+            const rtt = Math.round(performance.now() - t0);
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const d = await res.json();
+            if (!d.online) throw new Error("Device offline");
+            document.getElementById("offlineBanner").style.display = "none";
+            const badge = document.getElementById("liveBadge");
+            badge.className = "badge";
+            badge.innerHTML = '<span class="dot"></span>LIVE ON ' + d.node_name.toUpperCase();
+            document.getElementById("oPod").textContent = d.pod_name;
+            document.getElementById("oNode").textContent = d.node_name;
+            document.getElementById("oIp").textContent = d.node_ip;
+            document.getElementById("oRtt").textContent = String(rtt);
+            document.getElementById("oTs").textContent = d.timestamp_utc;
+            const cpu = Number(d.cpu_pct) || 0, mem = Number(d.mem_pct) || 0;
+            document.getElementById("cpuVal").textContent = cpu.toFixed(1) + "%";
+            document.getElementById("cpuBar").style.width = Math.min(100, cpu) + "%";
+            document.getElementById("cpuCores").textContent = d.cpus + " vCPUs";
+            document.getElementById("cpuLoad").textContent = "Load: " + d.load1 + " / " + d.load5 + " / " + d.load15;
+            document.getElementById("memVal").textContent = mem.toFixed(1) + "%";
+            document.getElementById("memBar").style.width = Math.min(100, mem) + "%";
+            document.getElementById("memDetail").textContent = (d.mem_used_kb / 1024).toFixed(0) + " / " + (d.mem_total_kb / 1024).toFixed(0) + " MiB";
+            document.getElementById("memCache").textContent = "Cache: " + (d.mem_cache_kb / 1024).toFixed(0) + " MiB";
+            document.getElementById("kKernel").textContent = d.kernel;
+            document.getElementById("kArch").textContent = d.arch;
+            document.getElementById("kUptime").textContent = fmtUptime(d.uptime_sec);
+            document.getElementById("kProcs").textContent = d.procs;
+            document.getElementById("kRx").textContent = fmtBytes(d.ts_rx_bytes);
+            document.getElementById("kTx").textContent = fmtBytes(d.ts_tx_bytes);
+            cpuHist.push(cpu); if (cpuHist.length > MAX_PTS) cpuHist.shift();
+            memHist.push(mem); if (memHist.length > MAX_PTS) memHist.shift();
+            drawSpark("cpuSpark", cpuHist, "#38bdf8");
+            drawSpark("memSpark", memHist, "#22c55e");
+          } catch (e) {
+            document.getElementById("offlineBanner").style.display = "block";
+            const badge = document.getElementById("liveBadge");
+            badge.className = "badge offline";
+            badge.innerHTML = '<span class="dot"></span>DEVICE OFFLINE';
+          }
+        }
+        poll();
+        setInterval(poll, 2000);
+      </script>
+    </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: phone-monitor
+  namespace: default
+  labels:
+    app: phone-monitor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: phone-monitor
+  template:
+    metadata:
+      labels:
+        app: phone-monitor
+    spec:
+      hostNetwork: true
+      terminationGracePeriodSeconds: 2
+      nodeSelector:
+        rustkube.io/platform: unkernel-browser
+      tolerations:
+        - key: ephemeral
+          operator: Equal
+          value: mobile
+          effect: NoSchedule
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 10
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 10
+      containers:
+        - name: monitor
+          image: docker.io/library/alpine:3.24
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - cp /cfg/handler.sh /tmp/handler.sh && chmod +x /tmp/handler.sh && exec nc -lk -p 30080 -e /tmp/handler.sh
+          ports:
+            - name: http
+              containerPort: 30080
+              hostPort: 30080
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 30080
+            initialDelaySeconds: 1
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 30080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: app-cfg
+              mountPath: /cfg
+              readOnly: true
+      volumes:
+        - name: app-cfg
+          configMap:
+            name: phone-monitor-app
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: phone-monitor
+  namespace: default
+  labels:
+    app: phone-monitor
+spec:
+  selector:
+    app: phone-monitor
+  ports:
+    - name: http
+      port: 30080
+      targetPort: 30080

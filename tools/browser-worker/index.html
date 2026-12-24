@@ -1,0 +1,1141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>RustKube Browser Compute Node</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --card: #131924;
+      --border: #232d3f;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    html, body { overscroll-behavior-y: contain; }
+    body {
+      margin: 0;
+      padding: 16px;
+      padding-bottom: 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+      max-width: 760px;
+      margin-inline: auto;
+      line-height: 1.45;
+    }
+    h1 { font-size: 1.35rem; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+    .sub { color: var(--muted); font-size: 0.88rem; margin: 0 0 14px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .between { justify-content: space-between; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 0.76rem; font-weight: 600;
+      background: #1b2434; border: 1px solid var(--border); color: var(--muted);
+    }
+    .pill.ok { color: #86efac; border-color: #14532d; background: #052e16; }
+    .pill.warn { color: #fde68a; border-color: #78350f; background: #451a03; }
+    .pill.err { color: #fca5a5; border-color: #7f1d1d; background: #450a0a; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+    .controls3 { display: grid; grid-template-columns: 1.3fr 0.8fr 0.9fr; gap: 8px; margin-bottom: 10px; }
+    @media (max-width: 520px) { .controls3 { grid-template-columns: 1fr; } }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--muted); }
+    select, input[type="text"] {
+      background: #0d121b; color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px; font-size: 0.92rem;
+    }
+    button {
+      appearance: none; border: none; border-radius: 12px; padding: 11px 16px;
+      font-size: 0.95rem; font-weight: 650; cursor: pointer; color: #fff;
+      background: var(--accent); transition: opacity 0.15s;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: #233047; color: var(--text); }
+    button.danger { background: #dc2626; }
+    button.green { background: #16a34a; }
+    .btn-full { width: 100%; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .stat { background: #0d121b; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .stat-k { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-v { font-size: 1.02rem; font-weight: 650; margin-top: 2px; word-break: break-all; }
+    pre {
+      background: #070a0f; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; font-size: 0.74rem; overflow-x: auto; max-height: 260px;
+      overflow-y: auto; white-space: pre-wrap; word-break: break-word; margin: 8px 0 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: #cbd5e1;
+    }
+    .pod-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 8px 10px; border-radius: 10px; background: #0d121b; border: 1px solid var(--border);
+      margin-top: 8px; font-size: 0.84rem;
+    }
+    .small-btn { padding: 6px 10px; font-size: 0.78rem; border-radius: 8px; }
+    .bar-bg { height: 10px; border-radius: 999px; background: #1a2436; overflow: hidden; margin: 8px 0; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.25s ease; }
+    details summary { cursor: pointer; color: var(--muted); font-size: 0.84rem; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="row between" style="margin-bottom:4px;">
+    <h1>RustKube Browser Node</h1>
+    <span id="authPill" class="pill"><span class="dot"></span>Auth: checking...</span>
+  </div>
+  <p class="sub">Turn phones, tablets, or laptops into ephemeral <code>aarch64</code> Kubernetes workers via <code>unkernel.wasm</code> + per-session X.509 certs + local OCI cache.</p>
+
+  <div class="card">
+    <div class="row between" style="margin-bottom: 10px;">
+      <span id="phasePill" class="pill"><span class="dot"></span>Idle</span>
+      <div class="row">
+        <span id="isoPill" class="pill">COI: ?</span>
+        <span id="opfsPill" class="pill">OPFS: ?</span>
+        <span id="cachePill" class="pill">OCI Cache: ?</span>
+        <span id="wakePill" class="pill">WakeLock: off</span>
+      </div>
+    </div>
+
+    <div id="guestPinBox" style="display:none;margin-bottom:10px;padding:10px;border-radius:10px;background:#1e160a;border:1px solid #78350f;">
+      <label style="color:#fde68a;">
+        Guest Invite PIN required (ask cluster owner)
+        <input id="pinInput" type="text" placeholder="Enter 6-char PIN" style="margin-top:4px;text-transform:uppercase;" />
+      </label>
+    </div>
+
+    <div id="ownerPinBar" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:#0d121b;border:1px solid var(--border);font-size:0.8rem;" class="row between">
+      <span>Guest Invite PIN: <code id="ownerPinVal" style="color:#38bdf8;font-weight:700;font-size:0.88rem;">------</code></span>
+      <button id="rotatePinBtn" type="button" class="secondary small-btn">Rotate PIN</button>
+    </div>
+
+    <div style="margin-bottom: 10px;">
+      <label style="margin-bottom: 6px;">
+        Persistent Node Identity (reused across refreshes &amp; OPFS cache)
+        <div class="row" style="flex-wrap: nowrap;">
+          <input id="nodeNameInput" type="text" placeholder="ios-myphone" style="flex:1;min-width:0;" />
+          <button id="regenIdBtn" type="button" class="secondary small-btn" style="padding:10px 12px;white-space:nowrap;">New ID</button>
+        </div>
+      </label>
+      <label style="flex-direction:row;align-items:center;gap:8px;margin-top:6px;cursor:pointer;color:var(--text);font-size:0.82rem;">
+        <input id="autoRejoinChk" type="checkbox" checked style="width:16px;height:16px;accent-color:var(--accent);" />
+        Auto-rejoin with this identity if I accidentally refresh
+      </label>
+    </div>
+
+    <div class="controls">
+      <label>
+        vCPUs (SMP requires ≥ 2)
+        <select id="cpuSel">
+          <option value="2" selected>2 vCPUs (Recommended)</option>
+          <option value="3">3 vCPUs</option>
+          <option value="4">4 vCPUs (Desktop)</option>
+        </select>
+      </label>
+      <label>
+        VM RAM (Wasm32)
+        <select id="memSel">
+          <option value="512">512 MiB (iPhone safe)</option>
+          <option value="768">768 MiB (Android / Desktop)</option>
+          <option value="1024">1024 MiB (Desktop)</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row">
+      <button id="startBtn" class="btn-full">Join Cluster as Ephemeral Worker</button>
+      <button id="stopBtn" class="danger btn-full" style="display:none;">Drain &amp; Disconnect Worker</button>
+    </div>
+  </div>
+
+  <div class="card" id="nodeCard" style="display:none;">
+    <div class="grid2">
+      <div class="stat"><div class="stat-k">Node Name</div><div class="stat-v" id="stNode">-</div></div>
+      <div class="stat"><div class="stat-k">Tailscale IP</div><div class="stat-v" id="stIp">-</div></div>
+      <div class="stat"><div class="stat-k">K8s Status</div><div class="stat-v" id="stK8s">Joining...</div></div>
+      <div class="stat"><div class="stat-k">Pod CIDR / RAM</div><div class="stat-v" id="stCidr">-</div></div>
+    </div>
+
+    <div class="row" style="margin-top: 12px;">
+      <button id="demoPodBtn" class="green btn-full" disabled>Run Test Pod on This Device</button>
+      <a href="/monitor/" target="_blank" rel="noopener" style="width:100%;text-align:center;text-decoration:none;background:#1e3a5f;color:#e6edf3;padding:11px 16px;border-radius:12px;font-weight:650;font-size:0.94rem;border:1px solid #2b4c7e;">Open Device-Only Compute Monitor (/monitor/)</a>
+    </div>
+    <div id="podsBox"></div>
+    <pre id="podLogsPre" style="display:none;"></pre>
+  </div>
+
+  <div class="card" id="burstCard">
+    <div class="row between" style="margin-bottom: 10px;">
+      <strong style="font-size:0.95rem;">Multi-Device Burst Compute Pool</strong>
+      <span id="burstPill" class="pill"><span class="dot"></span>Idle</span>
+    </div>
+    <div class="controls3">
+      <label>
+        Parallel Workload (aarch64)
+        <select id="wlSel">
+          <option value="pi">Monte-Carlo π Estimation</option>
+          <option value="primes">Parallel Prime Sieve</option>
+          <option value="sha256">SHA-256 Hash Chain</option>
+        </select>
+      </label>
+      <label>
+        Chunks
+        <select id="chunksSel">
+          <option value="12">12 chunks</option>
+          <option value="24" selected>24 chunks</option>
+          <option value="48">48 chunks</option>
+        </select>
+      </label>
+      <label>
+        Chunk Size
+        <select id="sizeSel">
+          <option value="fast" selected>Fast</option>
+          <option value="medium">Medium</option>
+          <option value="heavy">Heavy</option>
+        </select>
+      </label>
+    </div>
+    <button id="launchBatchBtn" class="green btn-full">Launch Fault-Tolerant Parallel Batch</button>
+
+    <div id="burstProgressBox" style="display:none;margin-top:12px;">
+      <div class="row between" style="font-size:0.84rem;">
+        <strong id="burstSummary">-</strong>
+        <span id="burstMeta" style="color:var(--muted);">-</span>
+      </div>
+      <div class="bar-bg"><div id="burstBar" class="bar-fill" style="width:0%"></div></div>
+      <div id="burstStatsLine" style="color:var(--muted);font-size:0.78rem;margin-bottom:8px;">-</div>
+      <div id="burstBoard"></div>
+    </div>
+  </div>
+
+  <div class="card" id="sessionsCard">
+    <div class="row between" style="margin-bottom: 10px;">
+      <strong style="font-size:0.95rem;">Active Cluster Sessions</strong>
+      <div class="row">
+        <span id="monPill" class="pill"><span class="dot"></span>Monitor: checking...</span>
+        <a id="monLink" href="/monitor/" target="_blank" rel="noopener" style="text-decoration:none;background:#1e3a5f;color:#e6edf3;padding:4px 10px;border-radius:999px;font-size:0.78rem;font-weight:650;border:1px solid #2b4c7e;">Open Monitor</a>
+      </div>
+    </div>
+    <div id="sessionsBox" style="color:var(--muted);font-size:0.85rem;">Loading cluster sessions...</div>
+    <pre id="sessionLogsPre" style="display:none;"></pre>
+  </div>
+
+  <div class="card" id="repairCard">
+    <div class="row between" style="margin-bottom: 8px;">
+      <strong style="font-size:0.95rem;">Auto-Repair Controller</strong>
+      <div class="row">
+        <span id="repairPill" class="pill ok"><span class="dot"></span>Auto-Repair: ON</span>
+        <button id="toggleRepairBtn" type="button" class="secondary small-btn">Pause</button>
+        <button id="repairNowBtn" type="button" class="secondary small-btn">Repair Now</button>
+      </div>
+    </div>
+    <div id="repairStats" style="color:var(--muted);font-size:0.78rem;margin-bottom:6px;">Evicts ghost pods after 15s NotReady (5s on refresh) &bull; Reaps abandoned nodes after 3m</div>
+    <details>
+      <summary>Auto-Repair &amp; Failover Event Log</summary>
+      <pre id="repairLogPre">Watching cluster...</pre>
+    </details>
+  </div>
+
+  <div class="card">
+    <details open>
+      <summary>Live Worker Log</summary>
+      <pre id="logPre">Ready. Tap "Join Cluster as Ephemeral Worker" to boot Linux 7.3.8+ (aarch64/Wasm).</pre>
+    </details>
+  </div>
+
+  <script type="module">
+    import { createKernel } from "/unk/web.mjs";
+
+    const ua = navigator.userAgent || "";
+    const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    const isAndroid = /Android/i.test(ua);
+    const deviceType = isIOS ? "ios" : isAndroid ? "android" : "browser";
+
+    const memSel = document.getElementById("memSel");
+    const cpuSel = document.getElementById("cpuSel");
+    const nodeNameInput = document.getElementById("nodeNameInput");
+    const regenIdBtn = document.getElementById("regenIdBtn");
+    const autoRejoinChk = document.getElementById("autoRejoinChk");
+    const authPill = document.getElementById("authPill");
+    const guestPinBox = document.getElementById("guestPinBox");
+    const pinInput = document.getElementById("pinInput");
+    const ownerPinBar = document.getElementById("ownerPinBar");
+    const ownerPinVal = document.getElementById("ownerPinVal");
+    const rotatePinBtn = document.getElementById("rotatePinBtn");
+    const cachePill = document.getElementById("cachePill");
+    memSel.value = isIOS ? "512" : isAndroid ? "768" : "768";
+    cpuSel.value = "2";
+
+    const ID_STORAGE_KEY = "rk_browser_node_name";
+    const AUTO_REJOIN_KEY = "rk_browser_auto_rejoin";
+    const PIN_STORAGE_KEY = "rk_guest_join_pin";
+    const RESUME_SESSION_KEY = "rk_should_resume";
+
+    function currentPin() {
+      return (pinInput.value || localStorage.getItem(PIN_STORAGE_KEY) || "").trim().toUpperCase();
+    }
+
+    function authHeaders(extra = {}) {
+      const h = { ...extra };
+      const pin = currentPin();
+      if (pin) h["X-Join-Pin"] = pin;
+      return h;
+    }
+
+    function randomNodeName() {
+      return `${deviceType}-${Math.random().toString(36).slice(2, 6)}`;
+    }
+
+    function sanitizeNodeName(raw) {
+      let s = String(raw || "").toLowerCase().replace(/[^a-z0-9-]/g, "").replace(/^-+|-+$/g, "");
+      if (!/^(ios|android|browser)-/.test(s)) {
+        s = `${deviceType}-${s || Math.random().toString(36).slice(2, 6)}`;
+      }
+      return s.slice(0, 24);
+    }
+
+    function loadPersistentNodeName() {
+      let saved = "";
+      try { saved = localStorage.getItem(ID_STORAGE_KEY) || ""; } catch {}
+      if (!/^(ios|android|browser)-[a-z0-9-]{2,20}$/.test(saved)) {
+        saved = randomNodeName();
+        try { localStorage.setItem(ID_STORAGE_KEY, saved); } catch {}
+      }
+      nodeNameInput.value = saved;
+      return saved;
+    }
+
+    loadPersistentNodeName();
+    try {
+      const ar = localStorage.getItem(AUTO_REJOIN_KEY);
+      autoRejoinChk.checked = ar === null ? true : ar === "1";
+      const sp = localStorage.getItem(PIN_STORAGE_KEY);
+      if (sp) pinInput.value = sp;
+    } catch {}
+
+    nodeNameInput.addEventListener("change", () => {
+      const clean = sanitizeNodeName(nodeNameInput.value);
+      nodeNameInput.value = clean;
+      try { localStorage.setItem(ID_STORAGE_KEY, clean); } catch {}
+    });
+    regenIdBtn.onclick = () => {
+      const fresh = randomNodeName();
+      nodeNameInput.value = fresh;
+      try { localStorage.setItem(ID_STORAGE_KEY, fresh); } catch {}
+    };
+    autoRejoinChk.addEventListener("change", () => {
+      try { localStorage.setItem(AUTO_REJOIN_KEY, autoRejoinChk.checked ? "1" : "0"); } catch {}
+    });
+    pinInput.addEventListener("change", () => {
+      try { localStorage.setItem(PIN_STORAGE_KEY, pinInput.value.trim().toUpperCase()); } catch {}
+      checkWhoAmI();
+    });
+
+    const phasePill = document.getElementById("phasePill");
+    const isoPill = document.getElementById("isoPill");
+    const opfsPill = document.getElementById("opfsPill");
+    const wakePill = document.getElementById("wakePill");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const demoPodBtn = document.getElementById("demoPodBtn");
+    const nodeCard = document.getElementById("nodeCard");
+    const podsBox = document.getElementById("podsBox");
+    const podLogsPre = document.getElementById("podLogsPre");
+    const sessionsBox = document.getElementById("sessionsBox");
+    const sessionLogsPre = document.getElementById("sessionLogsPre");
+    const monPill = document.getElementById("monPill");
+    const repairPill = document.getElementById("repairPill");
+    const toggleRepairBtn = document.getElementById("toggleRepairBtn");
+    const repairNowBtn = document.getElementById("repairNowBtn");
+    const repairStats = document.getElementById("repairStats");
+    const repairLogPre = document.getElementById("repairLogPre");
+    const burstPill = document.getElementById("burstPill");
+    const launchBatchBtn = document.getElementById("launchBatchBtn");
+    const burstProgressBox = document.getElementById("burstProgressBox");
+    const burstSummary = document.getElementById("burstSummary");
+    const burstMeta = document.getElementById("burstMeta");
+    const burstBar = document.getElementById("burstBar");
+    const burstStatsLine = document.getElementById("burstStatsLine");
+    const burstBoard = document.getElementById("burstBoard");
+    const logPre = document.getElementById("logPre");
+    let repairEnabledState = true;
+
+    const hasCOI = window.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined";
+    isoPill.textContent = hasCOI ? "SMP: Ready" : "SMP: Blocked";
+    isoPill.className = "pill " + (hasCOI ? "ok" : "err");
+
+    const hasOPFS = !!(navigator.storage && navigator.storage.getDirectory);
+    opfsPill.textContent = hasOPFS ? "Disk: OPFS" : "Disk: IDB";
+    opfsPill.className = "pill " + (hasOPFS ? "ok" : "warn");
+
+    let vm = null;
+    let activeNodeName = null;
+    let wakeLock = null;
+    let keepAwakeCtx = null;
+    let keepAwakeTimer = null;
+    let keepAwakeVideo = null;
+    let tailscaleIp = null;
+
+    function log(msg) {
+      const ts = new Date().toISOString().slice(11, 19);
+      logPre.textContent += `\n[${ts}] ${msg}`;
+      logPre.scrollTop = logPre.scrollHeight;
+    }
+
+    function setPhase(text, cls = "") {
+      phasePill.innerHTML = `<span class="dot"></span>${text}`;
+      phasePill.className = "pill " + cls;
+    }
+
+    async function checkWhoAmI() {
+      try {
+        const res = await fetch("/api/whoami", { headers: authHeaders(), cache: "no-store" });
+        const d = await res.json();
+        cachePill.textContent = d.hasOciCache ? "OCI Cache: Ready" : "OCI Cache: WAN";
+        cachePill.className = "pill " + (d.hasOciCache ? "ok" : "warn");
+        if (d.authorized) {
+          authPill.innerHTML = `<span class="dot"></span>${d.user}`;
+          authPill.className = "pill ok";
+          guestPinBox.style.display = "none";
+          if (d.isOwner && d.guestPin) {
+            ownerPinBar.style.display = "flex";
+            ownerPinVal.textContent = d.guestPin;
+          }
+        } else {
+          authPill.innerHTML = `<span class="dot"></span>PIN Required`;
+          authPill.className = "pill warn";
+          guestPinBox.style.display = "block";
+          ownerPinBar.style.display = "none";
+        }
+      } catch {}
+    }
+    checkWhoAmI();
+
+    rotatePinBtn.onclick = async () => {
+      rotatePinBtn.disabled = true;
+      const res = await fetch("/api/pin", { method: "POST", headers: authHeaders() }).catch(() => null);
+      if (res && res.ok) {
+        const d = await res.json();
+        ownerPinVal.textContent = d.guestPin;
+      }
+      rotatePinBtn.disabled = false;
+    };
+
+    async function acquireWakeLock() {
+      let method = [];
+      try {
+        if ("wakeLock" in navigator) {
+          wakeLock = await navigator.wakeLock.request("screen");
+          method.push("WakeLock");
+          wakeLock.addEventListener("release", () => {
+            if (!activeNodeName) {
+              wakePill.textContent = "WakeLock: off";
+              wakePill.className = "pill";
+            }
+          });
+        }
+      } catch {}
+      try {
+        if (!keepAwakeCtx && (window.AudioContext || window.webkitAudioContext)) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          keepAwakeCtx = new AC();
+          const buf = keepAwakeCtx.createBuffer(1, 1, 22050);
+          const ping = () => {
+            if (!keepAwakeCtx || keepAwakeCtx.state === "closed") return;
+            try {
+              if (keepAwakeCtx.state === "suspended") keepAwakeCtx.resume().catch(() => {});
+              const src = keepAwakeCtx.createBufferSource();
+              src.buffer = buf;
+              src.connect(keepAwakeCtx.destination);
+              src.start(0);
+            } catch {}
+          };
+          ping();
+          keepAwakeTimer = setInterval(ping, 15000);
+          method.push("Audio");
+        }
+      } catch {}
+      try {
+        if (!keepAwakeVideo && HTMLCanvasElement.prototype.captureStream) {
+          const c = document.createElement("canvas");
+          c.width = 2; c.height = 2;
+          const ctx = c.getContext("2d");
+          ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 2, 2);
+          const v = document.createElement("video");
+          v.muted = true; v.playsInline = true; v.setAttribute("playsinline", "");
+          v.style.cssText = "position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none;bottom:0;right:0;";
+          v.srcObject = c.captureStream(1);
+          document.body.appendChild(v);
+          await v.play().catch(() => {});
+          keepAwakeVideo = v;
+          method.push("Video");
+        }
+      } catch {}
+      if (method.length > 0) {
+        wakePill.textContent = `Awake: ${method.join("+")}`;
+        wakePill.className = "pill ok";
+      }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && activeNodeName) acquireWakeLock();
+    });
+
+    function releaseWakeLock() {
+      try { wakeLock?.release(); } catch {}
+      wakeLock = null;
+      if (keepAwakeTimer) { clearInterval(keepAwakeTimer); keepAwakeTimer = null; }
+      try { keepAwakeCtx?.close(); } catch {}
+      keepAwakeCtx = null;
+      try {
+        if (keepAwakeVideo) {
+          keepAwakeVideo.pause();
+          keepAwakeVideo.srcObject?.getTracks?.().forEach((t) => t.stop());
+          keepAwakeVideo.remove();
+          keepAwakeVideo = null;
+        }
+      } catch {}
+      wakePill.textContent = "WakeLock: off";
+      wakePill.className = "pill";
+    }
+
+    function fmtAge(iso) {
+      if (!iso) return "";
+      const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+      if (sec < 60) return `${sec}s ago`;
+      if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s ago`;
+      return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m ago`;
+    }
+
+    async function fetchPodLogsInto(preEl, podName) {
+      preEl.style.display = "block";
+      preEl.textContent = `Fetching logs for ${podName} over Tailscale DERP...`;
+      const lr = await fetch(`/api/pod-logs?pod=${encodeURIComponent(podName)}`);
+      const ld = await lr.json();
+      preEl.textContent = ld.ok ? (ld.stdout || "(no output yet)") : `Error: ${ld.stderr || ld.error}`;
+    }
+
+    function renderBurst(burst) {
+      const job = burst?.activeJob;
+      if (!job) {
+        burstPill.innerHTML = `<span class="dot"></span>Idle`;
+        burstPill.className = "pill";
+        return;
+      }
+      burstProgressBox.style.display = "block";
+      const isDone = job.done >= job.total;
+      burstPill.innerHTML = `<span class="dot"></span>${isDone ? "Completed" : `Running ${job.done}/${job.total}`}`;
+      burstPill.className = "pill " + (isDone ? "ok" : "warn");
+      burstSummary.textContent = job.summaryText;
+      burstMeta.textContent = `${job.id} • ${job.pct}%`;
+      burstBar.style.width = `${job.pct}%`;
+      burstStatsLine.textContent =
+        `${job.done}/${job.total} chunks (${job.running} active, ${job.queued} queued) • ${job.chunksPerSec} chunks/s • ${job.elapsedSec}s • Failover retries: ${job.retriedCount}`;
+
+      burstBoard.innerHTML = "";
+      for (const row of job.leaderboard || []) {
+        const div = document.createElement("div");
+        div.className = "pod-row";
+        div.style.marginTop = "6px";
+        div.innerHTML = `
+          <div>
+            <strong>${row.node}</strong> <span style="color:var(--muted);font-size:0.75rem;">(${row.arch})</span>
+            <div style="color:var(--muted);font-size:0.74rem;">${row.completed} done • ${row.running} active • avg ${row.avgMs} ms/chunk</div>
+          </div>
+          <span class="pill ok">${Math.round((row.completed / Math.max(1, job.total)) * 100)}%</span>
+        `;
+        burstBoard.appendChild(div);
+      }
+    }
+
+    function renderAllSessions(data) {
+      const mon = data.monitor || {};
+      if (mon.ready && mon.endpointIp) {
+        monPill.innerHTML = `<span class="dot"></span>Monitor: LIVE (${mon.nodeName || mon.endpointIp})`;
+        monPill.className = "pill ok";
+      } else {
+        monPill.innerHTML = `<span class="dot"></span>Monitor: ${mon.podPhase || "Waiting"}`;
+        monPill.className = "pill warn";
+      }
+
+      const ar = data.autoRepair;
+      if (ar) {
+        repairEnabledState = !!ar.enabled;
+        repairPill.innerHTML = `<span class="dot"></span>Auto-Repair: ${ar.enabled ? "ON" : "PAUSED"}`;
+        repairPill.className = "pill " + (ar.enabled ? "ok" : "warn");
+        toggleRepairBtn.textContent = ar.enabled ? "Pause" : "Resume";
+        repairStats.textContent =
+          `Reaped: ${ar.reapedNodes} nodes • Evicted: ${ar.evictedPods} ghost pods • Uncordoned: ${ar.uncordonedNodes} • Cleaned: ${ar.cleanedCsrs} CSRs`;
+        repairLogPre.textContent =
+          (ar.log || []).map((e) => `[${e.ts}] [${e.kind}] ${e.msg}`).join("\n") || "No repair events yet.";
+      }
+
+      renderBurst(data.burst);
+
+      const nodes = data.nodes || [];
+      const allPods = data.pods || [];
+      sessionsBox.innerHTML = "";
+      if (nodes.length === 0) {
+        sessionsBox.innerHTML = `<div style="color:var(--muted);font-size:0.84rem;">No active worker sessions in the cluster right now.</div>`;
+        return;
+      }
+
+      for (const n of nodes) {
+        const isMine = activeNodeName && n.name === activeNodeName;
+        const nodePods = allPods.filter((p) => p.node === n.name);
+        const wrap = document.createElement("div");
+        wrap.style.cssText = "background:#0d121b;border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin-bottom:8px;";
+        const top = document.createElement("div");
+        top.className = "row between";
+        const reapBadge =
+          !n.ready && n.reapInSec !== null && n.reapInSec !== undefined
+            ? `<span class="pill warn" style="margin-left:6px;padding:2px 7px;font-size:0.7rem;">Reap in ${n.reapInSec}s</span>`
+            : "";
+        const cordonBadge = n.unschedulable
+          ? `<span class="pill warn" style="margin-left:6px;padding:2px 7px;font-size:0.7rem;">Cordoned</span>`
+          : "";
+        top.innerHTML = `
+          <div>
+            <strong style="font-size:0.95rem;">${n.name}</strong>
+            ${isMine ? '<span class="pill ok" style="margin-left:6px;padding:2px 7px;font-size:0.7rem;">THIS TAB</span>' : ""}
+            <span class="pill ${n.ready ? "ok" : "err"}" style="margin-left:6px;padding:2px 8px;font-size:0.72rem;"><span class="dot"></span>${n.ready ? "Ready" : "NotReady"}</span>
+            ${cordonBadge}${reapBadge}
+            <div style="color:var(--muted);font-size:0.76rem;margin-top:3px;">
+              ${n.ip || "no IP"} &bull; ${n.device || "browser"} &bull; ${n.cpu || "?"} vCPU / ${n.memory || "?"} &bull; ${fmtAge(n.age)}
+            </div>
+          </div>
+        `;
+        const actions = document.createElement("div");
+        actions.className = "row";
+        if (n.ready && !isMine) {
+          const runBtn = document.createElement("button");
+          runBtn.className = "green small-btn";
+          runBtn.textContent = "Run Pod";
+          runBtn.onclick = async () => {
+            runBtn.disabled = true;
+            await fetch("/api/demo-pod", {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ nodeName: n.name }),
+            }).catch(() => {});
+            pollClusterStatus();
+            runBtn.disabled = false;
+          };
+          actions.appendChild(runBtn);
+        }
+        if (!isMine) {
+          const rmBtn = document.createElement("button");
+          rmBtn.className = "danger small-btn";
+          rmBtn.textContent = "Remove";
+          rmBtn.onclick = async () => {
+            rmBtn.disabled = true;
+            await fetch("/api/leave", {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ nodeName: n.name }),
+            }).catch(() => {});
+            pollClusterStatus();
+          };
+          actions.appendChild(rmBtn);
+        }
+        top.appendChild(actions);
+        wrap.appendChild(top);
+
+        for (const pod of nodePods) {
+          const pr = document.createElement("div");
+          pr.className = "pod-row";
+          pr.style.marginTop = "6px";
+          pr.innerHTML = `
+            <div>
+              <strong>${pod.name}</strong>
+              <div style="color:var(--muted);font-size:0.74rem">${pod.phase}${pod.ready ? " (Ready)" : ""} ${pod.ip ? "• " + pod.ip : ""}</div>
+            </div>
+            <button class="secondary small-btn">Logs</button>
+          `;
+          pr.querySelector("button").onclick = () => fetchPodLogsInto(sessionLogsPre, pod.name);
+          wrap.appendChild(pr);
+        }
+        sessionsBox.appendChild(wrap);
+      }
+
+      const pendingPods = allPods.filter((p) => !p.node);
+      if (pendingPods.length > 0) {
+        const pdiv = document.createElement("div");
+        pdiv.style.cssText = "color:#fde68a;font-size:0.8rem;margin-top:6px;";
+        pdiv.textContent = `Pending pods waiting for a Ready mobile node: ${pendingPods.map((p) => p.name).join(", ")}`;
+        sessionsBox.appendChild(pdiv);
+      }
+    }
+
+    async function pollClusterStatus() {
+      try {
+        const q = activeNodeName ? `?node=${encodeURIComponent(activeNodeName)}` : "";
+        const res = await fetch(`/api/status${q}`, { cache: "no-store" });
+        const data = await res.json();
+        renderAllSessions(data);
+        if (!activeNodeName) return;
+        const me = data.myNode;
+        if (me) {
+          document.getElementById("stK8s").textContent = me.ready ? "Ready" : "NotReady";
+          document.getElementById("stCidr").textContent = `${me.podCidr || "-"} / ${me.memory || "-"}`;
+          if (me.ready) {
+            setPhase("Node Ready", "ok");
+            demoPodBtn.disabled = false;
+          }
+        }
+        podsBox.innerHTML = "";
+        for (const pod of data.myPods || []) {
+          const div = document.createElement("div");
+          div.className = "pod-row";
+          div.innerHTML = `
+            <div>
+              <strong>${pod.name}</strong>
+              <div style="color:var(--muted);font-size:0.76rem">${pod.phase} ${pod.ip ? "• " + pod.ip : ""}</div>
+            </div>
+            <button class="secondary small-btn">Fetch Logs</button>
+          `;
+          div.querySelector("button").onclick = () => fetchPodLogsInto(podLogsPre, pod.name);
+          podsBox.appendChild(div);
+        }
+      } catch {}
+    }
+
+    pollClusterStatus();
+    setInterval(pollClusterStatus, 2000);
+
+    async function leaveCluster(mode = "leave", useBeacon = false) {
+      if (!activeNodeName) return;
+      const name = activeNodeName;
+      activeNodeName = null;
+      const endpoint = mode === "disconnect" ? "/api/disconnect" : "/api/leave";
+      const payload = JSON.stringify({ nodeName: name, pin: currentPin() || undefined });
+      if (useBeacon && navigator.sendBeacon) {
+        navigator.sendBeacon(endpoint, new Blob([payload], { type: "application/json" }));
+      } else {
+        await fetch(endpoint, {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: payload,
+        }).catch(() => {});
+      }
+    }
+
+    window.addEventListener("beforeunload", (e) => {
+      if (activeNodeName) { e.preventDefault(); e.returnValue = ""; }
+    });
+    window.addEventListener("pagehide", () => {
+      if (activeNodeName) leaveCluster("disconnect", true);
+    });
+
+    toggleRepairBtn.onclick = async () => {
+      toggleRepairBtn.disabled = true;
+      await fetch("/api/repair", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ enabled: !repairEnabledState }),
+      }).catch(() => {});
+      await pollClusterStatus();
+      toggleRepairBtn.disabled = false;
+    };
+
+    repairNowBtn.onclick = async () => {
+      repairNowBtn.disabled = true;
+      repairNowBtn.textContent = "Repairing...";
+      await fetch("/api/repair", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: "{}",
+      }).catch(() => {});
+      await pollClusterStatus();
+      repairNowBtn.textContent = "Repair Now";
+      repairNowBtn.disabled = false;
+    };
+
+    launchBatchBtn.onclick = async () => {
+      launchBatchBtn.disabled = true;
+      launchBatchBtn.textContent = "Launching Batch...";
+      try {
+        const res = await fetch("/api/jobs", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            workload: document.getElementById("wlSel").value,
+            chunks: Number(document.getElementById("chunksSel").value),
+            size: document.getElementById("sizeSel").value,
+          }),
+        });
+        const d = await res.json();
+        if (!res.ok) {
+          log(`Batch launch failed: ${d.error || res.status}`);
+        } else {
+          log(`Launched ${d.job.id} (${d.job.workload}, ${d.job.total} chunks) across all connected devices!`);
+          pollClusterStatus();
+        }
+      } finally {
+        launchBatchBtn.disabled = false;
+        launchBatchBtn.textContent = "Launch Fault-Tolerant Parallel Batch";
+      }
+    };
+
+    async function startWorker(isAutoResume = false) {
+      startBtn.disabled = true;
+      nodeNameInput.disabled = true;
+      regenIdBtn.disabled = true;
+      logPre.textContent = "";
+      podLogsPre.style.display = "none";
+      podsBox.innerHTML = "";
+      tailscaleIp = null;
+
+      const desiredNodeName = sanitizeNodeName(nodeNameInput.value);
+      nodeNameInput.value = desiredNodeName;
+      try { localStorage.setItem(ID_STORAGE_KEY, desiredNodeName); } catch {}
+      try { sessionStorage.setItem(RESUME_SESSION_KEY, "1"); } catch {}
+
+      await acquireWakeLock();
+      setPhase(isAutoResume ? "Auto-rejoining..." : "Minting X.509 node cert...", "warn");
+      log(`${isAutoResume ? "Auto-resuming after refresh as" : "Joining as"} ${desiredNodeName} (${deviceType}, COI=${hasCOI}, OPFS=${hasOPFS})`);
+
+      let ticket;
+      try {
+        const res = await fetch("/api/join", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ device: deviceType, nodeName: desiredNodeName }),
+        });
+        ticket = await res.json();
+        if (!res.ok) throw new Error(ticket.error || `HTTP ${res.status}`);
+      } catch (e) {
+        setPhase("Join failed", "err");
+        log(`Error: ${e.message || e}`);
+        startBtn.disabled = false;
+        nodeNameInput.disabled = false;
+        regenIdBtn.disabled = false;
+        releaseWakeLock();
+        return;
+      }
+
+      activeNodeName = ticket.nodeName;
+      log(`Minted ${ticket.certExpiresInSec}s node-scoped X.509 cert (no bootstrap token sent)`);
+      if (ticket.rejoined) log(`Reclaiming persistent cluster node identity: ${activeNodeName}`);
+      nodeCard.style.display = "block";
+      document.getElementById("stNode").textContent = activeNodeName;
+      document.getElementById("stIp").textContent = "Connecting...";
+      document.getElementById("stK8s").textContent = "Booting VM...";
+      document.getElementById("stCidr").textContent = "-";
+      demoPodBtn.disabled = true;
+      stopBtn.style.display = "block";
+      startBtn.style.display = "none";
+
+      const cpus = Number(cpuSel.value);
+      const memoryMiB = Number(memSel.value);
+      const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+      const wispUrl = `${wsProto}//${location.host}/wisp`;
+
+      setPhase("Booting Linux 7.3.8+...", "warn");
+      log(`Booting unkernel SMP (${cpus} vCPUs, ${memoryMiB} MiB RAM, ${hasOPFS ? "OPFS" : "IDB"} disk)...`);
+
+      const bootWithDisk = async (diskName) => {
+        const disks = [
+          {
+            kind: "data",
+            template: "bundled",
+            backend: hasOPFS ? "opfs" : "idb",
+            name: diskName,
+            size: 512 * 1024 * 1024,
+          },
+        ];
+        if (ticket.hasToolsSqfs) {
+          disks.push({
+            kind: "http",
+            url: `${location.origin}/guest-assets/rk-tools.sqfs`,
+            readOnly: true,
+            ignoreValidator: true,
+          });
+        }
+        return createKernel({
+          worker: true,
+          cpus,
+          memoryMiB,
+          memoryFallbackMiB: [memoryMiB, 384, 256],
+          distro: "/distro/alpine.erofs",
+          disks,
+          net: {
+            kind: "net",
+            backend: {
+              kind: "wisp",
+              servers: [wispUrl],
+              routes: {
+                "assets.rk.local": `${location.origin}/guest-assets`,
+                "gateway.rk.local": `${location.origin}/gw`,
+              },
+            },
+            tailscale: {
+              authKey: ticket.tailscaleAuthKey,
+              hostname: activeNodeName,
+              ephemeral: true,
+              tags: ["tag:unkernel-worker"],
+            },
+          },
+          onTailscale(ev) {
+            if (ev.type === "status") {
+              const st = ev.status;
+              const v4 = (st.addresses || []).find((a) => !a.includes(":"));
+              if (v4 && v4 !== tailscaleIp) {
+                tailscaleIp = v4;
+                document.getElementById("stIp").textContent = v4;
+                log(`Tailscale connected: ${v4} (${st.state})`);
+              }
+            }
+          },
+          onBootProgress(p) {
+            if (p && p.stage) setPhase(`Boot: ${p.stage}`, "warn");
+          },
+        });
+      };
+
+      try {
+        try {
+          vm = await bootWithDisk("rk-browser-worker-v1");
+        } catch (firstErr) {
+          if (String(firstErr?.name || firstErr).includes("DiskInUse")) {
+            log("Primary disk in use by another tab; opening per-tab disk...");
+            vm = await bootWithDisk(`rk-browser-worker-${activeNodeName}`);
+          } else {
+            throw firstErr;
+          }
+        }
+      } catch (e) {
+        setPhase("VM Boot Failed", "err");
+        log(`createKernel failed: ${e.message || e}`);
+        await stopWorker();
+        return;
+      }
+
+      log(`Kernel booted! Allocated ${vm.memoryMiB} MiB RAM, CPUs=${vm.stats().cpus}`);
+      setPhase("Staging RustKube...", "warn");
+
+      const setupScript = `
+set -eu
+mkdir -p /data/bin /opt/rk /data/rk-agent/logs /data/rk-agent/kubelet/pods
+rm -rf /run/rustkube && mkdir -m 0700 /run/rustkube
+
+RK_BIN="/data/bin/rustkube"
+if ${ticket.hasToolsSqfs ? "true" : "false"}; then
+  for dev in /dev/wdc /dev/wdb /dev/wdd; do
+    [ -b "$dev" ] || continue
+    if mount -t squashfs -o ro "$dev" /opt/rk 2>/dev/null && [ -x /opt/rk/rustkube ]; then
+      RK_BIN="/opt/rk/rustkube"
+      echo "MOUNTED demand-paged SquashFS /opt/rk/rustkube (zero gunzip, zero Go CNI!)"
+      break
+    fi
+  done
+fi
+
+if [ "$RK_BIN" = "/data/bin/rustkube" ] && [ ! -x /data/bin/rustkube ]; then
+  echo "DOWNLOADING rustkube.gz (cached in OPFS for future visits)..."
+  wget -qO /tmp/rustkube.gz http://assets.rk.local/rustkube.gz
+  gunzip -c /tmp/rustkube.gz > /data/bin/rustkube
+  chmod +x /data/bin/rustkube
+  rm -f /tmp/rustkube.gz
+fi
+
+if [ ! -f /data/rk-agent/images/kubelet-pull-records ]; then
+  if [ -f /opt/rk/alpine-oci-cache.tgz ]; then
+    echo "STAGING local alpine:3.24 OCI cache from SquashFS..."
+    mkdir -p /data/rk-agent/images && chmod 700 /data/rk-agent/images
+    tar -xzf /opt/rk/alpine-oci-cache.tgz -C /data/rk-agent/images
+    chmod 700 /data/rk-agent/images /data/rk-agent/images/blobs /data/rk-agent/images/layers /data/rk-agent/images/manifests /data/rk-agent/images/blob_diff_links /data/rk-agent/images/pins /data/rk-agent/images/tmp 2>/dev/null || true
+    echo "OCI_CACHE_READY=yes"
+  elif ${ticket.hasOciCache ? "true" : "false"}; then
+    echo "STAGING local alpine:3.24 OCI cache (<1s cold pod start)..."
+    mkdir -p /data/rk-agent/images && chmod 700 /data/rk-agent/images
+    wget -qO /tmp/oci.tgz http://assets.rk.local/alpine-oci-cache.tgz
+    tar -xzf /tmp/oci.tgz -C /data/rk-agent/images
+    chmod 700 /data/rk-agent/images /data/rk-agent/images/blobs /data/rk-agent/images/layers /data/rk-agent/images/manifests /data/rk-agent/images/blob_diff_links /data/rk-agent/images/pins /data/rk-agent/images/tmp 2>/dev/null || true
+    rm -f /tmp/oci.tgz
+    echo "OCI_CACHE_READY=yes"
+  fi
+else
+  echo "CACHED /data/rk-agent/images (alpine:3.24) already in OPFS!"
+fi
+
+cat <<'CAEOF' > /data/rk-agent/ca.crt
+${ticket.caCert.trim()}
+CAEOF
+cat <<'KCEOF' > /data/rk-agent/node.kubeconfig
+${ticket.nodeKubeconfig.trim()}
+KCEOF
+chmod 600 /data/rk-agent/node.kubeconfig
+rm -f /data/rk-agent/bootstrap.token
+printf '%s\\n' '${activeNodeName}' > /data/rk-agent/.node_name
+
+ip link set lo up || true
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+# Start cgroups + anchored rustkube-rt IN PARALLEL while waiting for Tailscale IP!
+mkdir -p /sys/fs/cgroup/rustkube
+echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+echo "+cpu +memory +pids" > /sys/fs/cgroup/rustkube/cgroup.subtree_control 2>/dev/null || true
+
+nohup "$RK_BIN" __anchor --socket rustkube-agent-rt -- \\
+  "$RK_BIN" __rt \\
+    --anchor rustkube-agent-rt \\
+    --run-dir /run/rustkube \\
+    --launch "$RK_BIN" \\
+    --log-root /data/rk-agent/logs \\
+    --volume-root /data/rk-agent/kubelet/pods \\
+    --cgroup-parent /sys/fs/cgroup/rustkube \\
+    </dev/null >/data/rk-agent/rt.log 2>&1 &
+
+TS_IP=""
+for i in $(seq 1 120); do
+  TS_IP=$(ip -4 addr show tailscale0 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n1 || true)
+  [ -n "$TS_IP" ] && break
+  sleep 0.25
+done
+echo "GUEST_TS_IP=$TS_IP"
+[ -n "$TS_IP" ]
+
+for i in $(seq 1 30); do
+  OUT=$(wget --no-check-certificate -T 3 -qO- ${ticket.serverUrl}/readyz 2>&1 || true)
+  [ "$OUT" = "ok" ] && { echo "CP_REACHABLE=ok (attempt $i)"; break; }
+  sleep 0.5
+done
+
+for i in $(seq 1 40); do
+  [ -S /run/rustkube/rt.sock ] && break
+  sleep 0.15
+done
+echo "RT_READY=$(test -S /run/rustkube/rt.sock && echo yes || echo no)"
+
+# Pure-Rust worker: --memory-profile low, --no-local-csi, zero Go CNI plugins!
+nohup "$RK_BIN" agent \\
+  --kubeconfig /data/rk-agent/node.kubeconfig \\
+  --client-ca-file /data/rk-agent/ca.crt \\
+  --kubelet-port 0 \\
+  --node-name ${activeNodeName} \\
+  --node-ip "$TS_IP" \\
+  --data-dir /data/rk-agent \\
+  --log-root /data/rk-agent/logs \\
+  --runtime-socket /run/rustkube/rt.sock \\
+  --cgroup-parent /sys/fs/cgroup/rustkube \\
+  --memory-profile low \\
+  --no-local-csi \\
+  --register-with-taints ${ticket.taint} \\
+  --node-labels rustkube.io/platform=unkernel-browser,rustkube.io/device=${deviceType} \\
+  --pod-network-backend vxlan \\
+  --network-policy native \\
+  --enable-proxy \\
+  </dev/null >/data/rk-agent/agent.log 2>&1 &
+
+sleep 1
+echo "AGENT_LAUNCHED"
+tail -n 6 /data/rk-agent/agent.log 2>/dev/null || true
+`;
+
+      try {
+        const proc = await vm.spawn("sh", ["-c", setupScript], { pty: false, user: "root" });
+        const dec = new TextDecoder();
+        const pipeStream = async (stream, prefix) => {
+          if (!stream) return;
+          const reader = stream.getReader();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const text = dec.decode(value, { stream: true }).trimEnd();
+            if (text) {
+              for (const line of text.split(/\r?\n/)) {
+                if (line.trim()) log(`${prefix}${line}`);
+                if (line.startsWith("GUEST_TS_IP=")) {
+                  const ip = line.slice("GUEST_TS_IP=".length).trim();
+                  if (ip) document.getElementById("stIp").textContent = ip;
+                }
+                if (line.includes("DOWNLOADING") || line.includes("STAGING")) setPhase("Staging Assets...", "warn");
+                if (line.includes("CP_REACHABLE=ok")) setPhase("Joining Cluster...", "warn");
+              }
+            }
+          }
+        };
+        await Promise.all([
+          pipeStream(proc.stdout, ""),
+          pipeStream(proc.stderr, "[err] "),
+          proc.exited,
+        ]);
+        log("Bootstrap finished; polling cluster status...");
+        pollClusterStatus();
+      } catch (e) {
+        setPhase("Agent Setup Failed", "err");
+        log(`Setup error: ${e.message || e}`);
+      }
+    }
+
+    async function stopWorker() {
+      try { sessionStorage.removeItem(RESUME_SESSION_KEY); } catch {}
+      stopBtn.disabled = true;
+      setPhase("Draining & stopping...", "warn");
+      log("Leaving cluster and stopping VM...");
+      await leaveCluster("leave", false);
+      if (vm) {
+        try { await vm.stop(); } catch {}
+        vm = null;
+      }
+      releaseWakeLock();
+      setPhase("Disconnected");
+      stopBtn.style.display = "none";
+      stopBtn.disabled = false;
+      startBtn.style.display = "block";
+      startBtn.disabled = false;
+      nodeNameInput.disabled = false;
+      regenIdBtn.disabled = false;
+      demoPodBtn.disabled = true;
+      document.getElementById("stK8s").textContent = "Disconnected";
+      log("Stopped cleanly.");
+      pollClusterStatus();
+    }
+
+    startBtn.onclick = () => startWorker(false);
+    stopBtn.onclick = stopWorker;
+
+    demoPodBtn.onclick = async () => {
+      if (!activeNodeName) return;
+      demoPodBtn.disabled = true;
+      demoPodBtn.textContent = "Scheduling Pod...";
+      try {
+        const res = await fetch("/api/demo-pod", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ nodeName: activeNodeName }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          log(`Scheduled test pod ${data.podName} on ${activeNodeName}!`);
+          pollClusterStatus();
+        } else {
+          log(`Pod create failed: ${data.stderr || data.error}`);
+        }
+      } finally {
+        demoPodBtn.disabled = false;
+        demoPodBtn.textContent = "Run Test Pod on This Device";
+      }
+    };
+
+    try {
+      if (sessionStorage.getItem(RESUME_SESSION_KEY) === "1" && autoRejoinChk.checked) {
+        setTimeout(() => {
+          if (!activeNodeName && !startBtn.disabled) startWorker(true);
+        }, 400);
+      }
+    } catch {}
+  </script>
+</body>
+</html>
