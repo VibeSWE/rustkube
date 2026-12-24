@@ -1,5 +1,5 @@
 //! Port of upstream `pkg/controller/podautoscaler/replica_calculator.go`
-//! (Kubernetes v1.37.3): from metric samples and the target's pods to a
+//! (Kubernetes v1.38.0): from metric samples and the target's pods to a
 //! replica proposal, including the handling of unready, missing and ignored
 //! pods and the scale-up / scale-down tolerances.
 
@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_autoscaling::autoscaling_v2::CrossVersionObjectReference;
-use rk_api_core::Pod;
+use rk_api_core::{Container, ExtraNodeAllocatableResource, Pod};
 use rk_api_meta::LabelSelector as MetaLabelSelector;
+use rk_api_meta::wellknown::Quantity;
 use rk_meta_soa::LabelSelector as Selector;
 
 use super::metrics::{
@@ -62,9 +63,9 @@ pub struct ReplicaCalculator<M> {
 const NO_PODS: &str = "no pods returned by selector while calculating replica count";
 const NO_POD_METRICS: &str = "did not receive metrics for targeted pods (pods might be unready)";
 
-// Go float -> int32 conversions of in-range values truncate; `ceil` first.
+/// `ceilToInt32`: rounds up; a float cast saturates at the `i32` range.
 #[allow(clippy::cast_possible_truncation)]
-fn ceil_i32(v: f64) -> i32 {
+pub(super) fn ceil_i32(v: f64) -> i32 {
     v.ceil() as i32
 }
 
@@ -107,7 +108,10 @@ fn group_pods(
     for pod in pods {
         let pod = &pod.0;
         let name = &pod.metadata.name;
-        if pod.metadata.deletion_timestamp.is_some() || pod.status.phase == "Failed" {
+        // Terminating and terminal (`IsPodTerminal`) pods.
+        if pod.metadata.deletion_timestamp.is_some()
+            || matches!(pod.status.phase.as_str(), "Failed" | "Succeeded")
+        {
             g.ignored.insert(name.clone());
             continue;
         }
@@ -153,127 +157,91 @@ fn group_pods(
     g
 }
 
-/// Upstream `resourcehelpers.IsSupportedPodLevelResource`.
-fn is_supported_pod_level_resource(name: &str) -> bool {
-    name == "cpu" || name == "memory" || name.starts_with("hugepages-")
+type Quantities = BTreeMap<String, Quantity>;
+
+fn milli_of(list: Option<&Quantities>, resource: &str) -> Option<i64> {
+    list?
+        .get(resource)
+        .map(|q| q.as_milli_i64().unwrap_or(i64::MAX))
 }
 
-/// Upstream `resourcehelpers.IsPodLevelRequestsSet`.
-fn is_pod_level_requests_set(pod: &Pod) -> bool {
+/// The regular and restartable init containers, in `ContainerIter` order.
+fn metered_containers(pod: &Pod) -> impl Iterator<Item = &Container> {
     pod.spec
-        .resources
-        .as_deref()
-        .and_then(|r| r.requests.as_ref())
-        .is_some_and(|reqs| reqs.keys().any(|k| is_supported_pod_level_resource(k)))
-}
-
-fn add_resource_map(
-    dst: &mut BTreeMap<String, i64>,
-    src: &BTreeMap<String, rk_api_meta::wellknown::Quantity>,
-) {
-    for (k, q) in src {
-        let v = q.as_milli_i64().unwrap_or(i64::MAX);
-        dst.entry(k.clone())
-            .and_modify(|e| *e = e.saturating_add(v))
-            .or_insert(v);
-    }
-}
-
-fn add_milli_map(dst: &mut BTreeMap<String, i64>, src: &BTreeMap<String, i64>) {
-    for (k, &v) in src {
-        dst.entry(k.clone())
-            .and_modify(|e| *e = e.saturating_add(v))
-            .or_insert(v);
-    }
-}
-
-fn max_milli_map(dst: &mut BTreeMap<String, i64>, src: &BTreeMap<String, i64>) {
-    for (k, &v) in src {
-        dst.entry(k.clone())
-            .and_modify(|e| *e = (*e).max(v))
-            .or_insert(v);
-    }
-}
-
-/// Upstream `resourcehelpers.AggregateContainerRequests` + `PodRequests`
-/// (`staging/src/k8s.io/component-helpers/resource/helpers.go:152`):
-/// aggregates container + sidecar/init requests, overlays every specified
-/// supported pod-level resource, then adds `pod.spec.overhead`.
-fn effective_pod_requests(pod: &Pod) -> BTreeMap<String, i64> {
-    let mut result = BTreeMap::new();
-    for c in pod.spec.containers.iter().flatten() {
-        if let Some(reqs) = &c.resources.requests {
-            add_resource_map(&mut result, reqs);
-        }
-    }
-    let mut restartable_init = BTreeMap::new();
-    let mut init_max = BTreeMap::new();
-    for c in &pod.spec.init_containers {
-        let mut c_reqs = BTreeMap::new();
-        if let Some(reqs) = &c.resources.requests {
-            add_resource_map(&mut c_reqs, reqs);
-        }
-        if c.restart_policy.as_deref() == Some("Always") {
-            add_milli_map(&mut result, &c_reqs);
-            add_milli_map(&mut restartable_init, &c_reqs);
-            max_milli_map(&mut init_max, &restartable_init);
-        } else {
-            add_milli_map(&mut c_reqs, &restartable_init);
-            max_milli_map(&mut init_max, &c_reqs);
-        }
-    }
-    max_milli_map(&mut result, &init_max);
-
-    if let Some(pod_reqs) = pod
-        .spec
-        .resources
-        .as_deref()
-        .and_then(|r| r.requests.as_ref())
-    {
-        for (k, q) in pod_reqs {
-            if is_supported_pod_level_resource(k) {
-                result.insert(k.clone(), q.as_milli_i64().unwrap_or(i64::MAX));
-            }
-        }
-    }
-    if let Some(overhead) = &pod.spec.overhead {
-        add_resource_map(&mut result, overhead);
-    }
-    result
-}
-
-/// `calculatePodRequestsFromContainers` / `calculatePodLevelRequests`.
-fn pod_request(pod: &Pod, container: &str, resource: &str) -> Result<i64, String> {
-    // `PodLevelResources` (beta, on): for whole-pod metrics when any supported
-    // pod-level request is set, compute effective whole-pod requests matching
-    // upstream `resourcehelpers.PodRequests`.
-    if container.is_empty() && is_pod_level_requests_set(pod) {
-        let effective = effective_pod_requests(pod);
-        return effective.get(resource).copied().ok_or_else(|| {
-            format!(
-                "missing pod-level request for {resource} in Pod {}",
-                pod.metadata.name
-            )
-        });
-    }
-    let sidecars = pod
-        .spec
         .init_containers
         .iter()
-        .filter(|c| c.restart_policy.as_deref() == Some("Always"));
-    let mut request = 0i64;
-    for c in pod.spec.containers.iter().flatten().chain(sidecars) {
-        if container.is_empty() || container == c.name {
-            let Some(q) = c.resources.requests.as_ref().and_then(|r| r.get(resource)) else {
-                return Err(format!(
-                    "missing request for {resource} in container {} of Pod {}",
-                    c.name, pod.metadata.name
-                ));
-            };
-            request = request.saturating_add(q.as_milli_i64().unwrap_or(i64::MAX));
-        }
-        if container == c.name {
+        .filter(|c| c.restart_policy.as_deref() == Some("Always"))
+        .chain(pod.spec.containers.iter().flatten())
+}
+
+/// `getExtraNodeAllocatableResources`: the entry of one container, or of the
+/// whole pod for an empty name.
+fn extra_entry<'a>(pod: &'a Pod, container: &str) -> Option<&'a ExtraNodeAllocatableResource> {
+    pod.status
+        .extra_node_allocatable_resources
+        .iter()
+        .find(|e| e.container_name == container)
+}
+
+/// `extraNodeAllocatableRequest`: what the metered containers can access of
+/// the pod's extra node allocatable resources (DRA allocations), counted
+/// once. The pod-scoped part counts only up to what they can access.
+fn extra_node_allocatable_request(pod: &Pod, resource: &str) -> i64 {
+    let (mut container_only, mut accessible_pod_scoped) = (0i64, 0i64);
+    for c in metered_containers(pod) {
+        let Some(entry) = extra_entry(pod, &c.name) else {
+            continue;
+        };
+        let request = milli_of(entry.requests.as_ref(), resource).unwrap_or(0);
+        let limit = milli_of(entry.limits.as_ref(), resource).unwrap_or(0);
+        container_only = container_only.saturating_add(request);
+        accessible_pod_scoped =
+            accessible_pod_scoped.saturating_add(limit.saturating_sub(request).max(0));
+    }
+    let pod_total = extra_entry(pod, "")
+        .and_then(|e| milli_of(e.requests.as_ref(), resource))
+        .unwrap_or(0);
+    let pod_scoped = pod_total.saturating_sub(container_only).max(0);
+    container_only.saturating_add(pod_scoped.min(accessible_pod_scoped))
+}
+
+/// `calculateRequests` for one pod.
+fn pod_request(pod: &Pod, container: &str, resource: &str) -> Result<i64, String> {
+    if container.is_empty() {
+        // `podLevelRequest` (`PodLevelResources`): a pod-level request for
+        // this resource is the pod's request. A container named in the HPA
+        // takes precedence.
+        let pod_level = pod.spec.resources.as_deref();
+        if let Some(request) = pod_level.and_then(|r| milli_of(r.requests.as_ref(), resource)) {
             return Ok(request);
+        }
+    }
+    // `calculatePodRequestsFromContainers`.
+    let mut request = 0i64;
+    for c in metered_containers(pod) {
+        let named = container == c.name;
+        if !container.is_empty() && !named {
+            continue;
+        }
+        let spec = milli_of(c.resources.requests.as_ref(), resource);
+        // An extra node allocatable resource stands in for a missing spec
+        // request. The limits, because the requests leave out the pod-scoped
+        // part the container can access.
+        let extra = if named || spec.is_none() {
+            extra_entry(pod, &c.name).and_then(|e| milli_of(e.limits.as_ref(), resource))
+        } else {
+            None
+        };
+        if spec.is_none() && extra.is_none() {
+            return Err(format!(
+                "missing request for {resource} in container {} of Pod {}",
+                c.name, pod.metadata.name
+            ));
+        }
+        request = request.saturating_add(spec.unwrap_or(0));
+        if named {
+            // Container names are unique inside the pod.
+            return Ok(request.saturating_add(extra.unwrap_or(0)));
         }
     }
     if !container.is_empty() {
@@ -282,10 +250,11 @@ fn pod_request(pod: &Pod, container: &str, resource: &str) -> Result<i64, String
             pod.metadata.name
         ));
     }
-    Ok(request)
+    // The pod's extra resources are added once, not per container.
+    Ok(request.saturating_add(extra_node_allocatable_request(pod, resource)))
 }
 
-fn calculate_requests(
+pub(super) fn calculate_requests(
     pods: &[Arc<Kube<Pod>>],
     container: &str,
     resource: &str,
@@ -298,6 +267,36 @@ fn calculate_requests(
             ))
         })
         .collect()
+}
+
+/// `getPerPodReplicas`: the current count when the usage is within
+/// tolerance, else the total usage over the per-pod target. With no replicas
+/// the ratio is undefined, so the tolerance does not apply.
+fn per_pod_replicas(
+    total_usage: i64,
+    target_per_pod: i64,
+    status_replicas: i32,
+    tolerances: Tolerances,
+) -> i32 {
+    if status_replicas != 0 {
+        let usage_ratio = f(total_usage) / (f(target_per_pod) * f64::from(status_replicas));
+        if tolerances.is_within(usage_ratio) {
+            return status_replicas;
+        }
+    }
+    ceil_i32(f(total_usage) / f(target_per_pod))
+}
+
+/// `getPerPodUsage`: 0 when there are no replicas to divide by.
+#[allow(clippy::cast_possible_truncation)]
+fn per_pod_usage(usage: i64, status_replicas: i32) -> i64 {
+    if f(usage) >= f(i64::MAX) {
+        return i64::MAX;
+    }
+    if status_replicas == 0 {
+        return 0;
+    }
+    (f(usage) / f64::from(status_replicas)).ceil() as i64
 }
 
 fn remove_metrics_for_pods(metrics: &mut PodMetricsInfo, pods: &BTreeSet<String>) {
@@ -619,12 +618,7 @@ impl<M: MetricsClient> ReplicaCalculator<M> {
         let ready = self
             .ready_pods_count(namespace, selector)
             .map_err(|e| format!("unable to calculate ready pods: {e}"))?;
-        let replicas = usage_ratio * count(ready);
-        Ok(if replicas > f64::from(i32::MAX) {
-            i32::MAX
-        } else {
-            ceil_i32(replicas)
-        })
+        Ok(ceil_i32(usage_ratio * count(ready)))
     }
 
     /// `getReadyPodsCount`.
@@ -657,15 +651,10 @@ impl<M: MetricsClient> ReplicaCalculator<M> {
         let usage = self
             .object_metric(metric_name, namespace, object, metric_selector)
             .await?;
-        let mut replicas = status_replicas;
-        let usage_ratio = f(usage) / (f(target_average_usage) * f64::from(replicas));
-        if !tolerances.is_within(usage_ratio) {
-            // Update the number of replicas only outside the tolerance.
-            replicas = ceil_i32(f(usage) / f(target_average_usage));
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        let per_pod = (f(usage) / f64::from(status_replicas)).ceil() as i64;
-        Ok((replicas, per_pod))
+        Ok((
+            per_pod_replicas(usage, target_average_usage, status_replicas, tolerances),
+            per_pod_usage(usage, status_replicas),
+        ))
     }
 
     async fn external_metric(
@@ -748,22 +737,9 @@ impl<M: MetricsClient> ReplicaCalculator<M> {
                 break;
             }
         }
-        let mut replicas = status_replicas;
-        let usage_ratio = f(usage) / (f(target_usage_per_pod) * f64::from(replicas));
-        if !tolerances.is_within(usage_ratio) {
-            let result = (f(usage) / f(target_usage_per_pod)).ceil();
-            replicas = if result > f64::from(i32::MAX) {
-                i32::MAX
-            } else {
-                ceil_i32(result)
-            };
-        }
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        let per_pod = if f(usage) >= i64::MAX as f64 {
-            i64::MAX
-        } else {
-            (f(usage) / f64::from(status_replicas)).ceil() as i64
-        };
-        Ok((replicas, per_pod))
+        Ok((
+            per_pod_replicas(usage, target_usage_per_pod, status_replicas, tolerances),
+            per_pod_usage(usage, status_replicas),
+        ))
     }
 }

@@ -69,7 +69,7 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_meta_soa::LabelSelector as Selector;
 
 use self::metrics::{MetricsClient, Nanos, go_label_selector, label_selector_as_selector};
-use self::replica_calculator::{DEFAULT_TOLERANCE, ReplicaCalculator, Tolerances};
+use self::replica_calculator::{DEFAULT_TOLERANCE, ReplicaCalculator, Tolerances, ceil_i32};
 use crate::patch::status_diff_patch_bytes;
 use crate::registry::ResourceRegistry;
 use crate::resource::Kube;
@@ -348,7 +348,6 @@ fn select_policy(rules: &HPAScalingRules) -> &str {
 }
 
 /// `calculateScaleUpLimitWithScalingRules`.
-#[allow(clippy::cast_possible_truncation)]
 fn scale_up_limit_with_rules(
     current_replicas: i32,
     up: &[ScaleEvent],
@@ -371,7 +370,7 @@ fn scale_up_limit_with_rules(
             "Pods" => period_start.saturating_add(policy.value),
             "Percent" => {
                 // The proposal is rounded up.
-                (f64::from(period_start) * (1.0 + f64::from(policy.value) / 100.0)).ceil() as i32
+                ceil_i32(f64::from(period_start) * (1.0 + f64::from(policy.value) / 100.0))
             }
             _ => 0,
         };
@@ -796,11 +795,7 @@ impl<M: MetricsClient> Horizontal<M> {
                         st.current.average_value = decimal(usage);
                         (
                             replicas,
-                            format!(
-                                "external metric {}({})",
-                                o.metric.name,
-                                go_label_selector(o.metric.selector.as_deref())
-                            ),
+                            format!("{} metric {}", o.described_object.kind, o.metric.name),
                         )
                     }
                     _ => {
