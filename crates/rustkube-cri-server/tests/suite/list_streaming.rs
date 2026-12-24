@@ -1,4 +1,6 @@
 //! `CRIListStreaming` (KEP-5825): the streaming form of the list RPCs.
+#![allow(clippy::expect_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
