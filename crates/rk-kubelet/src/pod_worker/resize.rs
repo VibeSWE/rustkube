@@ -14,6 +14,7 @@ use crate::error::ErrorKind;
 use crate::events::EventType;
 use crate::lifecycle::{container_resource_limits, pod_grace, pod_resource_limits};
 use crate::runtime::{ContainerInfo, PodRuntime};
+use crate::volumes::VolumeManager as _;
 
 const PENDING: &str = "PodResizePending";
 const IN_PROGRESS: &str = "PodResizeInProgress";
