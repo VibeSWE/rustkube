@@ -95,9 +95,8 @@ pub(crate) enum Phase<O> {
     /// `storage.go:174-237`, CRD `customresourcedefinition/etcd.go:119-159`).
     Terminate,
     /// `Store.updateForGracefulDeletionAndFinalizers`
-    /// (`store.go:1116-1199`); `initial` is the first read after the initial
-    /// `rest.BeforeDelete` (`in`, returned on `errAlreadyDeleting`).
-    Update { initial: O },
+    /// (`store.go:1116-1199`).
+    Update,
     /// `Storage.Delete`: `last` is the object a zero-period graceful update
     /// wrote (`ignoreNotFound`), `rv` the `resourceVersion` precondition
     /// replacing the client's (`""` after `errDeleteNow`, the written
@@ -112,10 +111,10 @@ pub(crate) enum Phase<O> {
 
 /// A step's failure on a suggested state, kept until the refresh decides.
 #[derive(Debug)]
-enum Stashed {
+enum Stashed<O> {
     Err(ApiError),
     DeleteNow,
-    AlreadyDeleting,
+    AlreadyDeleting(O),
 }
 
 /// What a round does with the object just read.
@@ -125,8 +124,9 @@ pub(crate) enum Begin<O> {
     Run,
     /// A refreshed failure stands.
     Fail(ApiError),
-    /// `errAlreadyDeleting` stands: reply with the first read
-    /// (`finalizeDelete(in)`, `store.go:1191-1193`).
+    /// `errAlreadyDeleting` stands: reply with the object found terminating
+    /// (`lastExisting`; the first read before v1.38, whose `resourceVersion`
+    /// could be older, v1.38 `store.go:1201-1204,1261-1267`).
     AlreadyDeleting(O),
 }
 
@@ -147,7 +147,7 @@ pub(crate) struct DeleteFlow<O, R> {
     /// `origStateIsCurrent` of the running storage operation.
     current: bool,
     /// A failure on a suggested state, at that state's revision.
-    stash: Option<(Revision, Stashed)>,
+    stash: Option<(Revision, Stashed<O>)>,
     /// The read a no-op's confirmation made, for the next round.
     read: Option<Option<R>>,
     /// The client gave a `resourceVersion` precondition.
@@ -197,10 +197,7 @@ impl<O: Clone, R> DeleteFlow<O, R> {
         }
         match stashed {
             Stashed::Err(e) => Begin::Fail(e),
-            Stashed::AlreadyDeleting => match &self.phase {
-                Phase::Update { initial } => Begin::AlreadyDeleting(initial.clone()),
-                _ => Begin::Run,
-            },
+            Stashed::AlreadyDeleting(found) => Begin::AlreadyDeleting(found),
             Stashed::DeleteNow => {
                 // `Storage.Delete` starts from the cache's copy, this same
                 // revision.
@@ -247,17 +244,14 @@ impl<O: Clone, R> DeleteFlow<O, R> {
         Next::Retry
     }
 
-    /// The update ended in `errAlreadyDeleting` on the state read at `rev`.
-    /// `Done(in)`: reply with the first read.
-    pub(crate) fn already_deleting(&mut self, rev: Revision) -> Next<O> {
+    /// The update ended in `errAlreadyDeleting` on `found`, the state read
+    /// at `rev`. `Done(found)`: reply with it.
+    pub(crate) fn already_deleting(&mut self, rev: Revision, found: O) -> Next<O> {
         if !self.current {
-            self.refresh(rev, Stashed::AlreadyDeleting);
+            self.refresh(rev, Stashed::AlreadyDeleting(found));
             return Next::Retry;
         }
-        match &self.phase {
-            Phase::Update { initial } => Next::Done(initial.clone()),
-            _ => Next::Retry,
-        }
+        Next::Done(found)
     }
 
     /// The update's result equals the stored bytes, so nothing is written
@@ -291,8 +285,8 @@ impl<O: Clone, R> DeleteFlow<O, R> {
 
     /// The removal found finalizers on the object read: back to the update
     /// on that object, which is current (RustKube's one deviation).
-    pub(crate) fn back_to_update(&mut self, initial: O) {
-        self.phase = Phase::Update { initial };
+    pub(crate) fn back_to_update(&mut self) {
+        self.phase = Phase::Update;
         self.current = true;
     }
 
@@ -305,7 +299,7 @@ impl<O: Clone, R> DeleteFlow<O, R> {
         }
     }
 
-    fn refresh(&mut self, rev: Revision, stashed: Stashed) {
+    fn refresh(&mut self, rev: Revision, stashed: Stashed<O>) {
         self.stash = Some((rev, stashed));
         self.current = true;
     }
@@ -374,7 +368,7 @@ mod tests {
         // Two relabels: v1 during the update on v0, v2 during the update on
         // v1. The second errDeleteNow is on a current state: removal.
         let mut f = Flow::new(false, false);
-        f.enter(Phase::Update { initial: 0 });
+        f.enter(Phase::Update);
         assert_eq!(f.delete_now(rev(1)), Next::Retry);
         assert!(matches!(f.begin(rev(2)), Begin::Run), "moved: update again");
         assert!(removing(&f).is_none());
@@ -387,7 +381,7 @@ mod tests {
     #[test]
     fn unchanged_delete_now_removes_on_the_same_read_with_empty_rv() {
         let mut f = Flow::new(true, false);
-        f.enter(Phase::Update { initial: 0 });
+        f.enter(Phase::Update);
         assert_eq!(f.delete_now(rev(1)), Next::Retry);
         assert!(matches!(f.begin(rev(1)), Begin::Run));
         assert_eq!(removing(&f), Some(&Some(String::new())));
@@ -402,12 +396,12 @@ mod tests {
         // `dryrun.go:49-59,74-107`: one read, the preconditions and the
         // callback; nothing is refreshed.
         let mut f = Flow::<u8>::new(true, true);
-        f.enter(Phase::Update { initial: 0 });
+        f.enter(Phase::Update);
         assert_eq!(f.delete_now(rev(1)), Next::Done(()), "unfilled at once");
         let mut f = Flow::<u8>::new(false, true);
-        f.enter(Phase::Update { initial: 7 });
+        f.enter(Phase::Update);
         assert!(f.failed(rev(1), denied()).is_err(), "admission stands");
-        assert_eq!(f.already_deleting(rev(1)), Next::Done(7));
+        assert_eq!(f.already_deleting(rev(1), 7), Next::Done(7));
         f.enter(Phase::Remove {
             last: None,
             rv: None,
@@ -421,18 +415,18 @@ mod tests {
     #[test]
     fn an_unchanged_update_on_a_suggested_state_reads_storage_once() {
         let mut f = Flow::<u8>::new(true, false);
-        f.enter(Phase::Update { initial: 0 });
+        f.enter(Phase::Update);
         assert!(f.confirm_unchanged(), "suggested: read storage");
         assert!(!f.confirm_unchanged(), "now current: no read");
         f.restart_on(Some(9));
         assert_eq!(f.take_read(), Some(Some(9)), "the next round's read");
         assert!(f.take_read().is_none(), "taken once");
         assert!(f.failed(rev(2), denied()).is_err(), "current");
-        f.enter(Phase::Update { initial: 0 });
+        f.enter(Phase::Update);
         f.restart_on(None);
         assert_eq!(f.take_read(), Some(None), "gone");
         let mut f = Flow::<u8>::new(false, false);
-        f.enter(Phase::Update { initial: 0 });
+        f.enter(Phase::Update);
         f.write_conflict();
         assert!(!f.confirm_unchanged(), "after a lost write: no read");
     }
@@ -452,14 +446,16 @@ mod tests {
     }
 
     #[test]
-    fn already_deleting_returns_the_first_read_once_current() {
+    fn already_deleting_returns_the_object_found_terminating() {
         let mut f = Flow::new(false, false);
-        f.enter(Phase::Update { initial: 7 });
-        assert_eq!(f.already_deleting(rev(1)), Next::Retry);
+        f.enter(Phase::Update);
+        assert_eq!(f.already_deleting(rev(1), 7), Next::Retry);
         assert!(matches!(f.begin(rev(1)), Begin::AlreadyDeleting(7)));
+        // Moved meanwhile: the newer object, not the first one found.
         let mut f = Flow::new(false, false);
-        f.enter(Phase::Update { initial: 7 });
-        f.write_conflict();
-        assert_eq!(f.already_deleting(rev(2)), Next::Done(7));
+        f.enter(Phase::Update);
+        assert_eq!(f.already_deleting(rev(1), 7), Next::Retry);
+        assert!(matches!(f.begin(rev(2)), Begin::Run));
+        assert_eq!(f.already_deleting(rev(2), 8), Next::Done(8));
     }
 }

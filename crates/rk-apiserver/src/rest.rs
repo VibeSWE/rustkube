@@ -660,10 +660,16 @@ pub(crate) fn status_reply(
     Ok(r)
 }
 
-/// `Status{status: Success}` returned by `pods/binding` / `pods/eviction`.
-pub(crate) fn created_status() -> Status {
+/// `Status{status: Success}` returned by `pods/binding` / `pods/eviction`,
+/// at the revision of the Pod write (`pkg/registry/core/pod/storage/storage.go:214-219`,
+/// `eviction.go:321-326`).
+pub(crate) fn created_status(resource_version: String) -> Status {
     Status {
         type_meta: TypeMeta::new("v1", "Status"),
+        metadata: ListMeta {
+            resource_version,
+            ..ListMeta::default()
+        },
         status: "Success".to_owned(),
         code: 201,
         ..Status::default()
@@ -1514,15 +1520,21 @@ pub(crate) fn observed_dry_run(
     info.query.dry_run()
 }
 
-fn deleted_status_erased(def: &ResourceDef, obj: &dyn DynApiObj) -> Status {
-    let m = obj.meta();
+/// `Store.finalizeDelete` of a kind without `ReturnDeletedObject`: the
+/// deleted object's identity and, since v1.38, the revision of its removal
+/// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1531-1554`).
+pub(crate) fn deleted_status(group: &str, resource: &str, m: &rk_api_meta::ObjectMeta) -> Status {
     Status {
         type_meta: TypeMeta::new("v1", "Status"),
+        metadata: ListMeta {
+            resource_version: m.resource_version.clone(),
+            ..ListMeta::default()
+        },
         status: "Success".to_owned(),
         details: Some(Box::new(StatusDetails {
             name: m.name.clone(),
-            group: def.group.to_owned(),
-            kind: def.resource.to_owned(),
+            group: group.to_owned(),
+            kind: resource.to_owned(),
             uid: m.uid.clone(),
             ..StatusDetails::default()
         })),
@@ -4276,17 +4288,16 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("CreateOptions", c.q().field_manager)?;
         let w = c.write_opts();
-        let warnings = if c.info.subresource == "binding" {
+        let (rv, warnings) = if c.info.subresource == "binding" {
             let (b, warnings) = decode_body::<Binding>(c.req, c.q())?;
-            self.bind(ns, c.name(), &b, &w).await?;
-            warnings
+            (self.bind(ns, c.name(), &b, &w).await?, warnings)
         } else {
             let (e, warnings) = decode_body::<Eviction>(c.req, c.q())?;
-            Box::pin(self.evict(ns, c.name(), &e, &w)).await?;
-            warnings
+            let rv = Box::pin(self.evict(ns, c.name(), &e, &w)).await?;
+            (rv, warnings)
         };
         with_warnings(
-            status_reply(n, c.pretty(n), 201, &created_status()),
+            status_reply(n, c.pretty(n), 201, &created_status(rv)),
             warnings,
         )
     }
@@ -4568,9 +4579,12 @@ where
             .delete_with_erased(ops, ns, c.name(), &opts, &w, true)
             .await?
         {
-            DeleteOutcome::Deleted(o) if !ops.def.return_deleted => {
-                status_reply(n, c.pretty(n), 200, &deleted_status_erased(ops.def, &*o))
-            }
+            DeleteOutcome::Deleted(o) if !ops.def.return_deleted => status_reply(
+                n,
+                c.pretty(n),
+                200,
+                &deleted_status(ops.def.group, ops.def.resource, o.meta()),
+            ),
             DeleteOutcome::Deleted(o) | DeleteOutcome::Unfilled(o) => {
                 self.object_reply_erased(ops, c, n, 200, &*o, Vec::new())
             }

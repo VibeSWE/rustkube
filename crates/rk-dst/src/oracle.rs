@@ -2089,6 +2089,14 @@ fn normalize_run_inner(
                 Role::Status => {
                     if let Some(o) = v.as_object_mut() {
                         o.remove("message");
+                        // The recordings are upstream v1.37's; since v1.38 a
+                        // DELETE, binding or eviction reports the revision
+                        // it wrote (`generic/registry/store.go:1552`).
+                        if o.get("status").and_then(Value::as_str) == Some("Success") {
+                            if let Some(m) = o.get_mut("metadata").and_then(Value::as_object_mut) {
+                                m.remove("resourceVersion");
+                            }
+                        }
                         if let Some(d) = o.get_mut("details").and_then(Value::as_object_mut) {
                             d.remove("uid");
                         }

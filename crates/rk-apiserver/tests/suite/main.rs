@@ -181,6 +181,7 @@ mod smp_restore_errors;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;
+mod status_rv;
 mod storage_version_migrations;
 #[path = "../../src/test_cert.rs"]
 mod test_cert;

@@ -2736,6 +2736,9 @@ where
             && ometa.deletion_timestamp.is_some()
             && ometa.deletion_grace_period_seconds.is_none_or(|g| g == 0);
         if delete_now {
+            // The removal's own revision (`deleteWithoutFinalizers`,
+            // `generic/registry/store.go:723-753`).
+            let mut at = entry.mod_rev;
             if !w.dry_run {
                 let mut deleted = false;
                 for _ in 0..ALLOC_ATTEMPTS {
@@ -2774,8 +2777,9 @@ where
                         .await?;
                     drop(charge);
                     match res {
-                        PutOutcome::Committed(_) => {
+                        PutOutcome::Committed(put) => {
                             deleted = true;
+                            at = put.rev;
                             break;
                         }
                         // No namespace fence on an update: unreachable.
@@ -2793,7 +2797,7 @@ where
                     return Err(alloc_exhausted());
                 }
             }
-            set_rv(&mut obj, &rv_string(entry.mod_rev));
+            set_rv(&mut obj, &rv_string(at));
             return Ok(Some(obj));
         }
         if w.dry_run {
@@ -3625,7 +3629,7 @@ where
             match flow.begin(entry.mod_rev) {
                 Begin::Run => {}
                 Begin::Fail(e) => return Err(e),
-                Begin::AlreadyDeleting(first) => return Ok(DeleteOutcome::Pending(first)),
+                Begin::AlreadyDeleting(found) => return Ok(DeleteOutcome::Pending(found)),
             }
             if let Some(out) = Box::pin(self.cr_delete_round(d, &entry, obj, &mut flow)).await? {
                 return Ok(out);
@@ -3661,9 +3665,7 @@ where
                     recount: false,
                 }
             } else {
-                Phase::Update {
-                    initial: obj.clone(),
-                }
+                Phase::Update
             });
         } else {
             let p = d.opts.preconditions.as_deref();
@@ -3674,7 +3676,7 @@ where
                 return Ok(None);
             }
         }
-        if matches!(flow.phase, Phase::Update { .. }) {
+        if matches!(flow.phase, Phase::Update) {
             self.cr_delete_update(d, entry, obj, meta, flow).await
         } else {
             self.cr_delete_remove(d, entry, obj, &meta, flow).await
@@ -3811,7 +3813,7 @@ where
             crate::kind::GarbageCollectionPolicy::DeleteDependents,
         );
         if !probe.finalizers.is_empty() {
-            flow.back_to_update(obj);
+            flow.back_to_update();
             return Ok(None);
         }
         if let Err(e) = self.cr_admit_delete(d.r, d.name, &obj, meta, d.w).await {
@@ -3896,18 +3898,7 @@ where
                 // group and plural resource (`store.go:1458-1483`).
                 let m = stored_meta(&obj)?;
                 let gr = r.gr();
-                let status = rk_api_meta::Status {
-                    type_meta: TypeMeta::new("v1", "Status"),
-                    status: "Success".to_owned(),
-                    details: Some(Box::new(rk_api_meta::StatusDetails {
-                        name: m.name,
-                        group: gr.group.to_owned(),
-                        kind: gr.resource.to_owned(),
-                        uid: m.uid,
-                        ..rk_api_meta::StatusDetails::default()
-                    })),
-                    ..rk_api_meta::Status::default()
-                };
+                let status = crate::rest::deleted_status(gr.group, gr.resource, &m);
                 return crate::rest::status_reply(n, c.pretty(n), 200, &status);
             }
             // A dry-run `errDeleteNow` returns the empty object itself, not
