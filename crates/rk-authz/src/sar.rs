@@ -747,16 +747,18 @@ fn field_error(errs: &mut Vec<FieldError>, field: &str, detail: &str) {
     });
 }
 
-/// Upstream union check of `ValidateSubjectAccessReviewSpec` /
-/// `ValidateSelfSubjectAccessReviewSpec` (`spec`).
+/// The declarative union of `SubjectAccessReviewSpec` /
+/// `SelfSubjectAccessReviewSpec` (`+k8s:beta(since: "1.38")=+k8s:unionMember`):
+/// exactly one of the two attribute kinds is set (`spec`).
 fn validate_attributes(has_resource: bool, has_non_resource: bool, errs: &mut Vec<FieldError>) {
-    if has_resource == has_non_resource {
-        field_error(
-            errs,
-            "spec",
-            "exactly one of nonResourceAttributes or resourceAttributes must be specified",
-        );
-    }
+    let detail = match (has_resource, has_non_resource) {
+        (true, false) | (false, true) => return,
+        (false, false) => "must specify one of: `resourceAttributes`, `nonResourceAttributes`",
+        (true, true) => {
+            "must specify exactly one of: `resourceAttributes`, `nonResourceAttributes`"
+        }
+    };
+    field_error(errs, "spec", detail);
 }
 
 /// Upstream `validateResourceAttributes` (selector validation).

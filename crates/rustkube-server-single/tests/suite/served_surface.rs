@@ -806,7 +806,7 @@ async fn served_surface_matches_upstream_for_done_nodes() {
         status["message"]
             .as_str()
             .unwrap()
-            .contains(r#"provisioner: Invalid value: "example.com/two": field is immutable"#),
+            .contains(r#"provisioner: Invalid value: null: field is immutable"#),
         "{status}"
     );
 

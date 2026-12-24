@@ -134,6 +134,12 @@ fn ingress_and_ingress_class_validation() {
         ..IngressClass::default()
     };
     assert!(validate_ingress_class(&ic_missing).contains(T::Required, "spec.controller"));
+    // Declarative `+k8s:required` (v1.38): one `Required` without detail.
+    let bodies: Vec<_> = validate_ingress_class(&ic_missing)
+        .iter()
+        .map(|e| format!("{}: {}", e.field, e.body()))
+        .collect();
+    assert_eq!(bodies, ["spec.controller: Required value"]);
     let ic_ok = IngressClass {
         metadata: test_meta("ic1", ""),
         spec: IngressClassSpec {

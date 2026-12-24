@@ -200,13 +200,12 @@ fn binding_rules() {
     moved.role_ref.name = "edit".into();
     let errs = validate_cluster_role_binding_update(&moved, &user);
     assert_only(&errs, T::Immutable, "roleRef");
-    // `ValidateImmutableField`: upstream's `field is immutable` message with
-    // the `json.Marshal`ed internal `rbac.RoleRef`.
+    // `roleRef` is `+k8s:beta(since: "1.38")=+k8s:immutable`
+    // (`staging/src/k8s.io/api/rbac/v1/types.go`): `validate.Immutable`
+    // replaces the handwritten error and reports `null`.
     assert_eq!(
         errs.as_slice().first().map(FieldError::body).as_deref(),
-        Some(
-            r#"Invalid value: {"APIGroup":"rbac.authorization.k8s.io","Kind":"ClusterRole","Name":"edit"}: field is immutable"#
-        )
+        Some("Invalid value: null: field is immutable")
     );
     let mut rb = RoleBinding {
         metadata: ObjectMeta {

@@ -881,10 +881,14 @@ fn validate_ingress_class_parameters_reference(
 fn validate_ingress_class_spec(spec: &IngressClassSpec, fld_path: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
     let ctrl_path = fld_path.child("controller");
-    if spec.controller.len() > MAX_LEN_INGRESS_CLASS_CONTROLLER {
-        errs.push(FieldError::too_long(&ctrl_path, 250));
+    if spec.controller.is_empty() {
+        errs.push(FieldError::required(&ctrl_path, ""));
+    } else {
+        if spec.controller.len() > MAX_LEN_INGRESS_CLASS_CONTROLLER {
+            errs.push(FieldError::too_long(&ctrl_path, 250));
+        }
+        errs.append(is_domain_prefixed_path(&ctrl_path, &spec.controller));
     }
-    errs.append(is_domain_prefixed_path(&ctrl_path, &spec.controller));
     errs.append(validate_ingress_class_parameters_reference(
         spec.parameters.as_deref(),
         &fld_path.child("parameters"),

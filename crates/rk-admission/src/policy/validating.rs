@@ -233,7 +233,7 @@ impl ValidationActions {
     /// An empty list, a duplicate, an unknown action or `Deny` + `Warn`.
     pub fn parse(actions: &[String]) -> Result<Self, String> {
         if actions.is_empty() {
-            return Err("spec.validationActions: Required value: at least one validation action is required".to_owned());
+            return Err("spec.validationActions: Required value".to_owned());
         }
         let mut out = Self::default();
         for a in actions {
