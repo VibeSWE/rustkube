@@ -1,4 +1,5 @@
 [profile.default]
+fail-fast = false
 test-threads = "num-cpus"
 slow-timeout = { period = "30s", terminate-after = 4 }
 status-level = "pass"
