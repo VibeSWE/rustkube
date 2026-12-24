@@ -270,8 +270,13 @@ fn quantity_proto(r: &mut Report, n: usize, f: &[&str]) {
 }
 
 fn quantity_arith(r: &mut Report, n: usize, f: &[&str]) {
-    let a = Quantity::parse_bytes(&hex(f[1])).expect("golden operand a");
-    let b = Quantity::parse_bytes(&hex(f[2])).expect("golden operand b");
+    // The oracle adds operands read back from their canonical text, as every
+    // stored or received quantity is.
+    let read_back = |raw: &str| {
+        let q = Quantity::parse_bytes(&hex(raw)).expect("golden operand");
+        Quantity::parse(q.as_str()).expect("canonical text")
+    };
+    let (a, b) = (read_back(f[1]), read_back(f[2]));
     for (res, s, fmt, what) in [
         (a.checked_add(&b), f[3], f[4], "Add"),
         (a.checked_sub(&b), f[5], f[6], "Sub"),
