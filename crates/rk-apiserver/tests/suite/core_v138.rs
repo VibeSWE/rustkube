@@ -66,9 +66,9 @@ const FRACTIONAL: &str = "18446744073709551616m";
 
 fn quota(hard: List<'_>, label: &str) -> ResourceQuota {
     let mut q = ResourceQuota::default();
-    q.metadata.name = "abc".to_owned();
-    q.metadata.namespace = "foo".to_owned();
-    q.metadata.resource_version = "1".to_owned();
+    "abc".clone_into(&mut q.metadata.name);
+    "foo".clone_into(&mut q.metadata.namespace);
+    "1".clone_into(&mut q.metadata.resource_version);
     q.metadata.labels = Some(BTreeMap::from([("l".to_owned(), label.to_owned())]));
     q.spec.hard = list(hard);
     q
@@ -348,9 +348,9 @@ fn reqs(requests: List<'_>, limits: List<'_>) -> ResourceRequirements {
 /// A Pod of `generation` on a node, with one container per item.
 fn bound_pod(generation: i64, containers: &[(&str, ResourceRequirements)]) -> Pod {
     let mut pod = Pod::default();
-    pod.metadata.name = "test-pod".to_owned();
+    "test-pod".clone_into(&mut pod.metadata.name);
     pod.metadata.generation = generation;
-    pod.spec.node_name = "node".to_owned();
+    "node".clone_into(&mut pod.spec.node_name);
     let containers = containers.iter().map(|(name, resources)| Container {
         name: (*name).to_owned(),
         resources: resources.clone(),

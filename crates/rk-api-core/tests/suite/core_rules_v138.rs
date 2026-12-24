@@ -14,8 +14,8 @@ fn msgs(errs: &ErrorList) -> Vec<String> {
 
 fn node(pod_cidrs: &[&str], conditions: &[&str]) -> Node {
     let mut n = Node::default();
-    n.metadata.name = "n1".to_owned();
-    n.metadata.resource_version = "1".to_owned();
+    "n1".clone_into(&mut n.metadata.name);
+    "1".clone_into(&mut n.metadata.resource_version);
     n.spec.pod_cidrs = pod_cidrs.iter().map(|c| (*c).to_owned()).collect();
     n.spec.pod_preemption_policy = Some(Box::new(NodePodPreemptionPolicy {
         disable_resize_preemption: conditions.iter().map(|c| (*c).to_owned()).collect(),
