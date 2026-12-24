@@ -1090,7 +1090,7 @@ pub async fn run_probe<R: PodRuntime>(
         // Probes only: a lifecycle `httpGet` hook is always HTTP/1.1.
         if h2c::requested(h) {
             return match build_http_url(h, c, default_host) {
-                Ok(url) => run_h2c(url, &h.http_headers, timeout).await,
+                Ok(url) => Box::pin(run_h2c(url, &h.http_headers, timeout)).await,
                 Err(msg) => HandlerOutcome::fail(msg),
             };
         }
@@ -1288,7 +1288,7 @@ impl ResolvedHandler {
                 .await
             }
             Self::Tcp { host, port } => run_tcp_resolved(host, *port, timeout).await,
-            Self::H2c { url, headers } => run_h2c(url.clone(), headers, timeout).await,
+            Self::H2c { url, headers } => Box::pin(run_h2c(url.clone(), headers, timeout)).await,
             Self::Grpc {
                 endpoint,
                 request_body,
@@ -1959,7 +1959,7 @@ mod tests {
         );
         assert_eq!(grpc_health_status(&[0, 0, 0]), None);
         assert_eq!(grpc_health_status(&[0, 0, 0, 0, 1, 0x0d]), None);
-        assert_eq!(serving_status_name(2), "NOT_SERVING");
+        assert_eq!(grpc::serving_status_name(2), "NOT_SERVING");
     }
 
     #[tokio::test]

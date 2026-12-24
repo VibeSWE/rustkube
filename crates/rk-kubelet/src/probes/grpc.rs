@@ -25,7 +25,7 @@ pub(super) fn uses_tls(a: &v1::GRPCAction) -> bool {
 }
 
 /// `grpc.health.v1.HealthCheckResponse.ServingStatus` names.
-fn serving_status_name(v: u64) -> &'static str {
+pub(super) fn serving_status_name(v: u64) -> &'static str {
     match v {
         1 => "SERVING",
         2 => "NOT_SERVING",
