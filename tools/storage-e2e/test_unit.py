@@ -131,8 +131,8 @@ class TestdriverTest(unittest.TestCase):
         self.assertFalse(caps["capacity"])
         self.assertIn("storage_capacity: Some(false)", csidriver)
         self.assertIn('volume_lifecycle_modes: vec!["Persistent".to_owned()]', csidriver)  # no InlineVolumes
-        self.assertNotIn("fs_group_policy", csidriver)  # fsGroup: false
-        self.assertFalse(caps["fsGroup"])
+        self.assertTrue(caps["fsGroup"])
+        self.assertIn('fs_group_policy: Some("File".to_owned())', csidriver)
         # the bootstrapped class the testdriver copies: WaitForFirstConsumer + expansion allowed.
         self.assertEqual(self.rk["class"]["FromExistingClassName"], "local-csi")
         self.assertIn('pub const STORAGE_CLASS_LOCAL_CSI: &str = "local-csi";', prov)

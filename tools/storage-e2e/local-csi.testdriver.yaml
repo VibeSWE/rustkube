@@ -12,8 +12,7 @@
 #   topology                                        NodeGetInfo accessible_topology on TopologyKeys below
 #   readWriteOncePod                                SINGLE_NODE_MULTI_WRITER (SINGLE_NODE_SINGLE_WRITER)
 #   block: false              capability_error refuses raw block volumes
-#   fsGroup: false            CSIDriver leaves fsGroupPolicy at the API default (ReadWriteOnceWithFSType)
-#                             and provisioned PVs carry no fsType, so fsGroup ownership never applies
+#   fsGroup: true             CSIDriver fsGroupPolicy: File, so the kubelet applies fsGroup ownership
 #   snapshotDataSource: false the provisioner does not resolve VolumeSnapshot references
 #   pvcDataSource: true       same-namespace filesystem PVC clones on the source node (CLONE_VOLUME)
 #   capacity: false           CSIDriver storageCapacity: false (no CSIStorageCapacity objects)
@@ -43,7 +42,7 @@ DriverInfo:
     topology: true
     readWriteOncePod: true
     block: false
-    fsGroup: false
+    fsGroup: true
     snapshotDataSource: false
     pvcDataSource: true
     capacity: false
