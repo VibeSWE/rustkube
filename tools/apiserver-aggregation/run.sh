@@ -2,7 +2,7 @@
 # Release gate for build-graph node `rk-apiserver-aggregation` (shipped-server
 # Definition of Done): builds the shipped `rustkube-server-single` (gate profile by
 # default, tools/lib/build-rk.sh) and
-# drives it with real upstream `kubectl v1.37.3` (pinned + sha256-verified via
+# drives it with real upstream `kubectl v1.37.4` (pinned + sha256-verified via
 # tools/kubectl-skew-harness): `apiregistration.k8s.io/v1` discovery, the
 # `kube-system/extension-apiserver-authentication` ConfigMap, and a local HTTPS
 # extension API server registered through Service + Endpoints + APIService
@@ -22,7 +22,7 @@
 #   RK_AGG_SERVER_BIN=<path>   prebuilt rustkube-server-single (skips cargo)
 #   RK_BUILD_PROFILE=gate|release  Self-build profile (tools/lib/build-rk.sh; default gate ->
 #                             target/gate/; release only for qualifying/measured runs)
-#   KUBECTL=<path>             kubectl to use (default: pinned v1.37.3)
+#   KUBECTL=<path>             kubectl to use (default: pinned v1.37.4)
 #   SKEW_HARNESS_CACHE=<dir>   pinned binary cache directory
 #
 # Usage:

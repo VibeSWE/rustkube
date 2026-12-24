@@ -1440,9 +1440,7 @@ fn is_significant_volume_update(new: &Volume, old: &Volume) -> bool {
         }
         v
     };
-    new.volume_source.empty_dir.is_none()
-        || old.volume_source.empty_dir.is_none()
-        || without_size_limit(new) != without_size_limit(old)
+    without_size_limit(new) != without_size_limit(old)
 }
 
 fn label_errors_invalid(

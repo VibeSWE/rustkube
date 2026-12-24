@@ -5,7 +5,7 @@
 //! `encoding/json.Marshal`.
 //!
 //! Accepted (as upstream): unsigned/negative integers that fit `int64`, byte
-//! strings (decoded to Go `string`, so invalid UTF-8 becomes `\ufffd`; tags
+//! strings (decoded to Go `string`, so invalid UTF-8 becomes U+FFFD; tags
 //! 21/22/23 apply base64url/base64/base16 to every byte string in the item
 //! they enclose, including inside nested arrays and maps, with an inner tag
 //! 21–23 overriding it for its own subtree — RFC 8949 §3.4.5.2), UTF-8 text
@@ -526,7 +526,7 @@ mod tests {
         let m = [
             0xbf, 0x7f, 0x61, b'k', 0x61, b'1', 0xff, 0x42, 0xff, b'a', 0xff,
         ];
-        assert_eq!(j(&m, Top::Map).unwrap(), r#"{"k1":"\ufffda"}"#);
+        assert_eq!(j(&m, Top::Map).unwrap(), "{\"k1\":\"\u{fffd}a\"}");
         // Tag 22 (base64) around a byte string, an unknown tag around an int.
         assert_eq!(
             j(&[0x82, 0xd6, 0x42, 0x01, 0x02, 0xd8, 0x20, 0x05], Top::Any).unwrap(),

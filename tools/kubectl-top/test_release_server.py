@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release-binary stage of the Phase-2 gate `test-kubectl-top` (build-graph
 nodes `rk-metrics-api` and `test-kubectl-top`, shipped-server definition of
-done): real unmodified pinned `kubectl` binaries (v1.36 / v1.37.3 / v1.38)
+done): real unmodified pinned `kubectl` binaries (v1.36 / v1.37.4 / v1.38)
 against the SHIPPED `rustkube-server-single server --single-node
 --spawn-runtime` release binary with its REAL runtime.
 

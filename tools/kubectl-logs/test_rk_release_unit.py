@@ -723,7 +723,7 @@ class LibVerdictTests(unittest.TestCase):
 
     def test_summary_line_parses_with_core_green_regex(self) -> None:
         cg = rk.load_module("rk_core_green_runner", rk.TOOLS / "kubectl-core-green" / "run_core_green.py")
-        line = rk.summary_line("test-kubectl-logs", {rk.PASS: 5, rk.FAIL: 1, rk.NOT_VERIFIED: 2}, 12.34, ["1.37=v1.37.3"], rk.MODE_FAKE, rk.VERDICT_FAIL)
+        line = rk.summary_line("test-kubectl-logs", {rk.PASS: 5, rk.FAIL: 1, rk.NOT_VERIFIED: 2}, 12.34, ["1.37=v1.37.4"], rk.MODE_FAKE, rk.VERDICT_FAIL)
         m = cg.SUMMARY_LINE_RE.match(line)
         self.assertIsNotNone(m, line)
         self.assertEqual((m.group("passed"), m.group("failed")), ("5", "1"))
@@ -759,7 +759,7 @@ class LibTransportTests(unittest.TestCase):
         self.assertEqual(sorted(rk.SPDY_OPT_OUT_REMOVED), ["1.38"])
         self.assertTrue(rk.spdy_leg_available("1.36") and rk.spdy_leg_available("1.37"))
         self.assertFalse(rk.spdy_leg_available("1.38"))
-        # What the pinned v1.38.0-beta.0 printed on the SPDY leg (WebSocket first, then fallback).
+        # What the pinned v1.38.0 printed on the SPDY leg (WebSocket first, then fallback).
         seen = rk.transport_evidence(tl.KLOG_WS + tl.KLOG_FALLBACK + tl.KLOG_SPDY)
         self.assertEqual(rk.spdy_opt_out_errors("1.38", "remotecommand", seen), [])
         self.assertTrue(rk.spdy_opt_out_errors("1.38", "remotecommand", rk.transport_evidence(tl.KLOG_SPDY)))
@@ -767,7 +767,7 @@ class LibTransportTests(unittest.TestCase):
         self.assertTrue(rk.spdy_opt_out_errors("1.38", "portforward", rk.transport_evidence(tl.KLOG_SPDY_PF)))
 
     def test_real_kubectl_v8_formats(self) -> None:
-        """Lines exactly as the pinned kubectl v1.36.7 / v1.38.0-beta.0 printed them (-v=8)."""
+        """Lines exactly as the pinned kubectl v1.36.8 / v1.38.0 printed them (-v=8)."""
         ws_then_fallback = (
             'I1205 23:26:52.411554  397086 round_trippers.go:527] "Request" verb="GET" url="https://127.0.0.1:43977/api/v1/namespaces/v8/pods/p/exec?command=echo" headers=<\n'
             "\tSec-Websocket-Protocol: v5.channel.k8s.io\n >\n"
@@ -980,7 +980,7 @@ class LibTransportTests(unittest.TestCase):
 
     def test_spdy_fallback_flags_only_on_streaming_verbs(self) -> None:
         k38 = rk.Kubectl(pathlib.Path("/k"), "1.38", "v1.38.0", pathlib.Path("/kc"), pathlib.Path("/h"))
-        k37 = rk.Kubectl(pathlib.Path("/k"), "1.37", "v1.37.3", pathlib.Path("/kc"), pathlib.Path("/h"))
+        k37 = rk.Kubectl(pathlib.Path("/k"), "1.37", "v1.37.4", pathlib.Path("/kc"), pathlib.Path("/h"))
         as_ = f"--as={rk.SPDY_FALLBACK_USER}"
         for verb in sorted(rk.STREAM_VERBS):
             self.assertEqual(k38.argv([verb, "x"], "spdy"), ["/k", as_, verb, "x"], verb)
@@ -1004,7 +1004,7 @@ class LibTransportTests(unittest.TestCase):
         self.assertEqual(binding["roleRef"]["name"], role["metadata"]["name"])
 
     def test_env(self) -> None:
-        k = rk.Kubectl(pathlib.Path("/k"), "1.37", "v1.37.3", pathlib.Path("/kc"), pathlib.Path("/h"))
+        k = rk.Kubectl(pathlib.Path("/k"), "1.37", "v1.37.4", pathlib.Path("/kc"), pathlib.Path("/h"))
         self.assertEqual(k.env("spdy")["KUBECTL_REMOTE_COMMAND_WEBSOCKETS"], "false")
         self.assertEqual(k.env("spdy")["KUBECTL_PORT_FORWARD_WEBSOCKETS"], "false")
         self.assertEqual(k.env("websocket")["KUBECTL_REMOTE_COMMAND_WEBSOCKETS"], "true")
@@ -1227,7 +1227,7 @@ class LibServerLifecycleTests(TmpCase):
         kbin = tl.write_script(self.tmp / "kubectl", tl.FAKE_READY_KUBECTL)
         home = self.tmp / "home"
         home.mkdir()
-        return rk.Kubectl(kbin, "1.37", "v1.37.3", self.tmp / "run" / "data" / "admin.kubeconfig", home)
+        return rk.Kubectl(kbin, "1.37", "v1.37.4", self.tmp / "run" / "data" / "admin.kubeconfig", home)
 
     def server(self, behavior: str) -> rk.ReleaseServer:
         bins = tl.fake_bin_dir(self.tmp / "bin")

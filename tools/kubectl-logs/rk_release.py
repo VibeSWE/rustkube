@@ -160,7 +160,7 @@ TRANSPORTS: dict[str, dict[str, str]] = {
 
 # kubectl minors whose client-go no longer honors KUBECTL_REMOTE_COMMAND_WEBSOCKETS=false /
 # KUBECTL_PORT_FORWARD_WEBSOCKETS=false: WebSocket is locked on and SPDY is only a fallback
-# after a failed WebSocket upgrade. Observed with the pinned v1.38.0-beta.0 against the
+# after a failed WebSocket upgrade. Observed with the pinned v1.38.0 against the
 # release server on 2026-12-05 (`-v=8` on the SPDY leg: GET + `Sec-Websocket-Protocol`,
 # then `RemoteCommand fallback`). `spdy_opt_out_errors` re-verifies this on every run, so
 # a stale entry fails the gate.

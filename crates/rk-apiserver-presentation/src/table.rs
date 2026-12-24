@@ -53,19 +53,23 @@ const CSR_COLUMNS: &[Column] = &[
     col(
         "SignerName",
         "string",
-        "Requested signer for the request. It is a qualified name in the form: `scope-hostname.io/name`.",
+        "signerName is the requested signer for the request. It is a qualified name in the form: `scope-hostname.io/name`. If empty, it will be defaulted:\n 1. If it's a kubelet client certificate, it is assigned\n    \"kubernetes.io/kube-apiserver-client-kubelet\".\n 2. If it's a kubelet serving certificate, it is assigned\n    \"kubernetes.io/kubelet-serving\".\n 3. Otherwise, it is assigned \"kubernetes.io/legacy-unknown\".\nDistribution of trust for signers happens out of band. You can select on this field using `spec.signerName`.",
     ),
     col(
         "Requestor",
         "string",
-        "Information about the requesting user.",
+        "request is Base64-encoded PKCS#10 CSR data",
     ),
     col(
         "RequestedDuration",
         "string",
-        "expirationSeconds is the requested duration of validity of the issued certificate.",
+        "expirationSeconds is the requested duration of validity of the issued certificate. The certificate signer may issue a certificate with a different validity duration so a client must check the delta between the notBefore and and notAfter fields in the issued certificate to determine the actual duration.\n\nThe v1.22+ in-tree implementations of the well-known Kubernetes signers will honor this field as long as the requested duration is not greater than the maximum duration they will honor per the --cluster-signing-duration CLI flag to the Kubernetes controller manager.\n\nCertificate signers may not honor this field for various reasons:\n\n  1. Old signer that is unaware of the field (such as the in-tree\n     implementations prior to v1.22)\n  2. Signer whose configured maximum is shorter than the requested duration\n  3. Signer whose configured minimum is longer than the requested duration\n\nThe minimum valid value for expirationSeconds is 600, i.e. 10 minutes.",
     ),
-    col("Condition", "string", "Conditions applied to the request."),
+    col(
+        "Condition",
+        "string",
+        "Conditions applied to the request, such as approval or denial.",
+    ),
 ];
 
 fn extract_csr_status(csr: &CertificateSigningRequest) -> String {
@@ -139,12 +143,12 @@ const SCALE_COLUMNS: &[Column] = &[
     col(
         "Desired",
         "integer",
-        "desired number of instances for the scaled object.",
+        "replicas is the desired number of instances for the scaled object.",
     ),
     col(
         "Available",
         "integer",
-        "actual number of observed instances of the scaled object.",
+        "replicas is the actual number of observed instances of the scaled object.",
     ),
     AGE,
 ];
@@ -395,7 +399,7 @@ const IP_ADDRESS_COLUMNS: &[Column] = &[
     col(
         "ParentRef",
         "string",
-        "ParentRef references the resource that an IPAddress is attached to. An IPAddress must reference a parent object.",
+        "parentRef references the resource that an IPAddress is attached to. An IPAddress must reference a parent object.",
     ),
 ];
 
@@ -947,7 +951,7 @@ const IMAGES: Column = wide(
 const JOB_SELECTOR: Column = wide(
     "Selector",
     "string",
-    "A label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+    "selector is a label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
 );
 
 const JOB_COLUMNS: &[Column] = &[
@@ -970,17 +974,17 @@ const CRON_JOB_COLUMNS: &[Column] = &[
     col(
         "Schedule",
         "string",
-        "The schedule in Cron format, see https://en.wikipedia.org/wiki/Cron.",
+        "schedule is the schedule in Cron format, see https://en.wikipedia.org/wiki/Cron.",
     ),
     col(
         "Timezone",
         "string",
-        "The time zone name for the given schedule, see https://en.wikipedia.org/wiki/List_of_tz_database_time_zones. If not specified, this will default to the time zone of the kube-controller-manager process. The set of valid time zone names and the time zone offset is loaded from the system-wide time zone database by the API server during CronJob validation and the controller manager during execution. If no system-wide time zone database can be found a bundled version of the database is used instead. If the time zone name becomes invalid during the lifetime of a CronJob or due to a change in host configuration, the controller will stop creating new new Jobs and will create a system event with the reason UnknownTimeZone. More information can be found in https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#time-zones",
+        "timeZone is the time zone name for the given schedule, see https://en.wikipedia.org/wiki/List_of_tz_database_time_zones. If not specified, this will default to the time zone of the kube-controller-manager process. The set of valid time zone names and the time zone offset is loaded from the system-wide time zone database by the API server during CronJob validation and the controller manager during execution. If no system-wide time zone database can be found a bundled version of the database is used instead. If the time zone name becomes invalid during the lifetime of a CronJob or due to a change in host configuration, the controller will stop creating new new Jobs and will create a system event with the reason UnknownTimeZone. More information can be found in https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#time-zones",
     ),
     col(
         "Suspend",
         "boolean",
-        "This flag tells the controller to suspend subsequent executions, it does not apply to already started executions.  Defaults to false.",
+        "suspend is a flag that tells the controller to suspend subsequent executions, it does not apply to already started executions.  Defaults to false.",
     ),
     col(
         "Active",
@@ -1098,7 +1102,7 @@ const PRIORITY_CLASS_COLUMNS: &[Column] = &[
     col(
         "Value",
         "integer",
-        "value represents the integer value of this priority class. This is the actual priority that pods receive when they have the name of this class in their spec.",
+        "value represents the integer value of this priority class. This is the actual priority that pods receive when they have the name of this class in their pod spec.",
     ),
     col(
         "Global-Default",
@@ -1137,23 +1141,23 @@ const FLOW_SCHEMA_COLUMNS: &[Column] = &[
     col(
         "PriorityLevel",
         "string",
-        "`name` is the name of the priority level configuration being referenced Required.",
+        "name is the name of the priority level configuration being referenced Required.",
     ),
     col(
         "MatchingPrecedence",
         "string",
-        "`matchingPrecedence` is used to choose among the FlowSchemas that match a given request. The chosen FlowSchema is among those with the numerically lowest (which we take to be logically highest) MatchingPrecedence.  Each MatchingPrecedence value must be ranged in [1,10000]. Note that if the precedence is not specified, it will be set to 1000 as default.",
+        "matchingPrecedence is used to choose among the FlowSchemas that match a given request. The chosen FlowSchema is among those with the numerically lowest (which we take to be logically highest) MatchingPrecedence.  Each MatchingPrecedence value must be ranged in [1,10000]. Note that if the precedence is not specified, it will be set to 1000 as default.",
     ),
     col(
         "DistinguisherMethod",
         "string",
-        "`distinguisherMethod` defines how to compute the flow distinguisher for requests that match this schema. `nil` specifies that the distinguisher is disabled and thus will always be the empty string.",
+        "distinguisherMethod defines how to compute the flow distinguisher for requests that match this schema. `nil` specifies that the distinguisher is disabled and thus will always be the empty string.",
     ),
     AGE,
     col(
         "MissingPL",
         "string",
-        "indicates if the priority level is missing",
+        "references a broken or non-existent PriorityLevelConfiguration",
     ),
 ];
 
@@ -1191,27 +1195,27 @@ const PRIORITY_LEVEL_COLUMNS: &[Column] = &[
     col(
         "Type",
         "string",
-        "`type` indicates whether this priority level is subject to limitation on request execution.  A value of `\"Exempt\"` means that requests of this priority level are not subject to a limit (and thus are never queued) and do not detract from the capacity made available to other priority levels.  A value of `\"Limited\"` means that (a) requests of this priority level _are_ subject to limits and (b) some of the server's limited capacity is made available exclusively to this priority level. Required.",
+        "type indicates whether this priority level is subject to limitation on request execution.  A value of `\"Exempt\"` means that requests of this priority level are not subject to a limit (and thus are never queued) and do not detract from the capacity made available to other priority levels.  A value of `\"Limited\"` means that (a) requests of this priority level _are_ subject to limits and (b) some of the server's limited capacity is made available exclusively to this priority level. Required.",
     ),
     col(
         "NominalConcurrencyShares",
         "string",
-        "`nominalConcurrencyShares` (NCS) contributes to the computation of the NominalConcurrencyLimit (NominalCL) of this level.",
+        "nominalConcurrencyShares (NCS) contributes to the computation of the NominalConcurrencyLimit (NominalCL) of this level. This is the number of execution seats available at this priority level. This is used both for requests dispatched from this priority level as well as requests dispatched from other priority levels borrowing seats from this level. The server's concurrency limit (ServerCL) is divided among the Limited priority levels in proportion to their NCS values:\n\nNominalCL(i)  = ceil( ServerCL * NCS(i) / sum_ncs ) sum_ncs = sum[priority level k] NCS(k)\n\nBigger numbers mean a larger nominal concurrency limit, at the expense of every other priority level.\n\nIf not specified, this field defaults to a value of 30.\n\nSetting this field to zero supports the construction of a \"jail\" for this priority level that is used to hold some request(s)",
     ),
     col(
         "Queues",
         "string",
-        "`queues` is the number of queues for this priority level. The queues exist independently at each apiserver. The value must be positive.  Setting it to 1 effectively precludes shufflesharding and thus makes the distinguisher method of associated flow schemas irrelevant.  This field has a default value of 64.",
+        "queues is the number of queues for this priority level. The queues exist independently at each apiserver. The value must be positive.  Setting it to 1 effectively precludes shufflesharding and thus makes the distinguisher method of associated flow schemas irrelevant.  This field has a default value of 64.",
     ),
     col(
         "HandSize",
         "string",
-        "`handSize` is a small positive number that configures the shuffle sharding of requests into queues.  When enqueuing a request at this priority level the request's flow identifier (a string pair) is hashed and the hash value is used to shuffle the list of queues and deal a hand of the size specified here.",
+        "handSize is a small positive number that configures the shuffle sharding of requests into queues.  When enqueuing a request at this priority level the request's flow identifier (a string pair) is hashed and the hash value is used to shuffle the list of queues and deal a hand of the size specified here.  The request is put into one of the shortest queues in that hand. `handSize` must be no larger than `queues`, and should be significantly smaller (so that a few heavy flows do not saturate most of the queues).  See the user-facing documentation for more extensive guidance on setting this field.  This field has a default value of 8.",
     ),
     col(
         "QueueLengthLimit",
         "string",
-        "`queueLengthLimit` is the maximum number of requests allowed to be waiting in a given queue of this priority level at a time; excess requests are rejected.  This value must be positive.  If not specified, it will be defaulted to 50.",
+        "queueLengthLimit is the maximum number of requests allowed to be waiting in a given queue of this priority level at a time; excess requests are rejected.  This value must be positive.  If not specified, it will be defaulted to 50.",
     ),
     AGE,
 ];
@@ -1257,7 +1261,7 @@ const CLUSTER_TRUST_BUNDLE_COLUMNS: &[Column] = &[
     col(
         "SignerName",
         "string",
-        "signerName indicates the associated signer, if any.",
+        "signerName indicates the associated signer, if any.\n\nIn order to create or update a ClusterTrustBundle that sets signerName, you must have the following cluster-scoped permission: group=certificates.k8s.io resource=signers resourceName=<the signer name> verb=attest.\n\nIf signerName is not empty, then the ClusterTrustBundle object must be named with the signer name as a prefix (translating slashes to colons). For example, for the signer name `example.com/foo`, valid ClusterTrustBundle object names include `example.com:foo:abc` and `example.com:foo:v1`.\n\nIf signerName is empty, then the ClusterTrustBundle object's name must not have such a prefix.\n\nList/watch requests for ClusterTrustBundles can filter on this field using a `spec.signerName=NAME` field selector.",
     ),
     AGE,
 ];
@@ -1288,9 +1292,21 @@ pub fn cluster_trust_bundle(
 
 const POD_CERTIFICATE_REQUEST_COLUMNS: &[Column] = &[
     NAME,
-    col("SignerName", "string", "Requested signer name."),
-    col("PodName", "string", "Pod name requesting the certificate."),
-    col("NodeName", "string", "Node name running the pod."),
+    col(
+        "SignerName",
+        "string",
+        "signerName indicates the requested signer.\n\nAll signer names beginning with `kubernetes.io` are reserved for use by the Kubernetes project.  There is currently one well-known signer documented by the Kubernetes project, `kubernetes.io/kube-apiserver-client-pod`, which will issue client certificates understood by kube-apiserver.  It is currently unimplemented.",
+    ),
+    col(
+        "PodName",
+        "string",
+        "podName is the name of the pod into which the certificate will be mounted.",
+    ),
+    col(
+        "NodeName",
+        "string",
+        "nodeName is the name of the node the pod is assigned to.",
+    ),
     AGE,
 ];
 
@@ -1695,22 +1711,22 @@ const DEVICE_TAINT_RULE_COLUMNS: &[Column] = &[
     col(
         "Key",
         "string",
-        "The taint key to be applied to a device. Must be a label name.",
+        "key is the taint key to be applied to a device. Must be a label name.",
     ),
     col(
         "Value",
         "string",
-        "The taint value corresponding to the taint key. Must be a label value.",
+        "value is the taint value corresponding to the taint key. Must be a label value.",
     ),
     col(
         "Effect",
         "string",
-        "The effect of the taint on claims that do not tolerate the taint and through such claims on the pods using them.\n\nValid effects are None, NoSchedule and NoExecute. PreferNoSchedule as used for nodes is not valid here. More effects may get added in the future. Consumers must treat unknown effects like None.",
+        "effect is the effect of the taint on claims that do not tolerate the taint and through such claims on the pods using them.\n\nValid effects are None, NoSchedule and NoExecute. PreferNoSchedule as used for nodes is not valid here. More effects may get added in the future. Consumers must treat unknown effects like None.",
     ),
     col(
         "TimeAdded",
         "string",
-        "TimeAdded represents the time at which the taint was added or (only in a DeviceTaintRule) the effect was modified. Added automatically during create or update if not set.\n\nIn addition, in a DeviceTaintRule a value provided during an update gets replaced with the current time if the provided value is the same as the old one and the new effect is different. Changing the key and/or value while keeping the effect unchanged is possible and does not update the time stamp because the eviction which uses it is either already started (NoExecute) or not started yet (NoEffect, NoSchedule).",
+        "timeAdded represents the time at which the taint was added or (only in a DeviceTaintRule) the effect was modified. Added automatically during create or update if not set.\n\nIn addition, in a DeviceTaintRule a value provided during an update gets replaced with the current time if the provided value is the same as the old one and the new effect is different. Changing the key and/or value while keeping the effect unchanged is possible and does not update the time stamp because the eviction which uses it is either already started (NoExecute) or not started yet (NoEffect, NoSchedule).",
     ),
     AGE,
 ];
