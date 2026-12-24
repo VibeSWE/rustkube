@@ -109,6 +109,21 @@ pub mod names {
         "kubelet_runtime_operations_errors_total";
     /// Cumulative number of container terminations (`container_type`, `exit_code`, `reason`).
     pub const KUBELET_TERMINATED_CONTAINERS_TOTAL: &str = "kubelet_terminated_containers_total";
+    /// Cumulative number of pod starts attempted.
+    pub const KUBELET_STARTED_PODS_TOTAL: &str = "kubelet_started_pods_total";
+    /// Cumulative number of pod starts that failed.
+    pub const KUBELET_STARTED_PODS_ERRORS_TOTAL: &str = "kubelet_started_pods_errors_total";
+    /// Cumulative number of starts attempted of pods with a user namespace.
+    pub const KUBELET_STARTED_USER_NAMESPACED_PODS_TOTAL: &str =
+        "kubelet_started_user_namespaced_pods_total";
+    /// Cumulative number of starts that failed of pods with a user namespace.
+    pub const KUBELET_STARTED_USER_NAMESPACED_PODS_ERRORS_TOTAL: &str =
+        "kubelet_started_user_namespaced_pods_errors_total";
+    /// Cumulative number of container starts attempted (`container_type`).
+    pub const KUBELET_STARTED_CONTAINERS_TOTAL: &str = "kubelet_started_containers_total";
+    /// Cumulative number of container starts that failed (`container_type`, `code`).
+    pub const KUBELET_STARTED_CONTAINERS_ERRORS_TOTAL: &str =
+        "kubelet_started_containers_errors_total";
     /// Cumulative number of requests to the kubelet podresources endpoint.
     pub const KUBELET_POD_RESOURCES_ENDPOINT_REQUESTS_TOTAL: &str =
         "kubelet_pod_resources_endpoint_requests_total";
@@ -2327,6 +2342,8 @@ impl WorkqueueMetrics {
     }
 }
 
+mod kubelet_started;
+
 /// Canonical kubelet Prometheus metrics (`kubelet_*`).
 #[derive(Debug)]
 pub struct KubeletMetrics {
@@ -2344,6 +2361,18 @@ pub struct KubeletMetrics {
     pub runtime_operations_errors_total: LabeledTable<Counter, 1>,
     /// `kubelet_terminated_containers_total{container_type, exit_code, reason}`.
     pub terminated_containers_total: LabeledTable<Counter, 3>,
+    /// `kubelet_started_pods_total`.
+    pub started_pods_total: Counter,
+    /// `kubelet_started_pods_errors_total`.
+    pub started_pods_errors_total: Counter,
+    /// `kubelet_started_user_namespaced_pods_total`.
+    pub started_user_namespaced_pods_total: Counter,
+    /// `kubelet_started_user_namespaced_pods_errors_total`.
+    pub started_user_namespaced_pods_errors_total: Counter,
+    /// `kubelet_started_containers_total{container_type}`.
+    pub started_containers_total: LabeledTable<Counter, 1>,
+    /// `kubelet_started_containers_errors_total{container_type, code}`.
+    pub started_containers_errors_total: LabeledTable<Counter, 2>,
     /// `kubelet_pod_resources_endpoint_requests_total{server_api_version}`.
     pub pod_resources_endpoint_requests_total: PodResourcesCounter,
     /// `kubelet_pod_resources_endpoint_requests_list{server_api_version}`.
@@ -2387,6 +2416,12 @@ impl KubeletMetrics {
                 ["container_type", "exit_code", "reason"],
                 256,
             ),
+            started_pods_total: Counter::new(),
+            started_pods_errors_total: Counter::new(),
+            started_user_namespaced_pods_total: Counter::new(),
+            started_user_namespaced_pods_errors_total: Counter::new(),
+            started_containers_total: LabeledTable::new(["container_type"], 8),
+            started_containers_errors_total: LabeledTable::new(["container_type", "code"], 64),
             pod_resources_endpoint_requests_total: EnumCounterTable::new(),
             pod_resources_endpoint_requests_list: EnumCounterTable::new(),
             pod_resources_endpoint_requests_get_allocatable: EnumCounterTable::new(),
@@ -2445,7 +2480,7 @@ impl KubeletMetrics {
     }
 
     /// Resets resettable kubelet counters, histograms, and labeled gauges.
-    /// Scalar `running_pods` is left untouched (upstream non-vec `metrics.Gauge`
+    /// Scalar `running_pods` (and `started_*pods*`) is left untouched (upstream non-vec `metrics.Gauge`
     /// is not a `ResettableCollector`).
     pub fn reset(&self) {
         self.pleg_relist_duration_seconds.reset();
@@ -2455,6 +2490,9 @@ impl KubeletMetrics {
         self.runtime_operations_errors_total
             .reset_with(Counter::reset);
         self.terminated_containers_total.reset_with(Counter::reset);
+        self.started_containers_total.reset_with(Counter::reset);
+        self.started_containers_errors_total
+            .reset_with(Counter::reset);
         self.pod_resources_endpoint_requests_total.reset();
         self.pod_resources_endpoint_requests_list.reset();
         self.pod_resources_endpoint_requests_get_allocatable.reset();
@@ -2468,6 +2506,8 @@ impl KubeletMetrics {
         self.runtime_operations_total.dropped_count()
             + self.runtime_operations_errors_total.dropped_count()
             + self.terminated_containers_total.dropped_count()
+            + self.started_containers_total.dropped_count()
+            + self.started_containers_errors_total.dropped_count()
     }
 
     /// Encodes the kubelet metrics family into `w`.
@@ -2571,6 +2611,7 @@ impl KubeletMetrics {
             }
         }
 
+        self.encode_started(w)?;
         self.encode_pod_resources(w)
     }
 

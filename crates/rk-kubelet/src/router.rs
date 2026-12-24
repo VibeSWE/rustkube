@@ -49,8 +49,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
-    ContainerConfig, ContainerInfo, ExecResult, LeakedRootfsInventory, PodRuntime, RuntimeEvent,
-    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
+    ContainerConfig, ContainerInfo, ExecResult, LeakedRootfsInventory, PodMemoryUsage, PodRuntime,
+    RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
 };
 
 /// Which backend owns a pod / container.
@@ -1247,6 +1247,15 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                     ErrorKind::NotFound,
                     format!("no runtime owns a sandbox of pod {pod_uid}"),
                 )),
+            }
+        }
+    }
+
+    async fn pod_memory_usage(&self, pod_uid: &str, ids: &[String]) -> Option<PodMemoryUsage> {
+        match self.owner_of_pod(pod_uid).await.ok()?? {
+            Backend::Default => Box::pin(self.default.pod_memory_usage(pod_uid, ids)).await,
+            Backend::Alternate(i) => {
+                Box::pin(self.alt(i).ok()?.pod_memory_usage(pod_uid, ids)).await
             }
         }
     }

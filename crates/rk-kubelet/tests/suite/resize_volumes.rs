@@ -164,6 +164,103 @@ async fn a_volume_that_cannot_shrink_is_an_error_of_that_generation() {
     h.kubelet.shutdown().await;
 }
 
+/// Upstream `validateMemoryResizeAction`: a memory limit that is not above
+/// what is in use is refused before anything changes, the memory-backed
+/// volume the lower limit also caps included, and tried again.
+#[tokio::test(start_paused = true)]
+async fn a_memory_limit_below_the_usage_changes_nothing() {
+    let h = start(Some("40Mi"), "100Mi").await;
+    h.rt.set_memory_usage(Some((64 * MI, &[("c1", 60 * MI)])));
+    let shrink = |to: &'static str| {
+        update(&h, "web", |s| {
+            let cs = s.containers.iter_mut().flatten();
+            cs.for_each(|c| *c = with_memory(c.clone(), to));
+        });
+    };
+    shrink("20Mi");
+    wait_until("error", Duration::from_secs(30), || {
+        cond(&h, "PodResizeInProgress").is_some_and(|c| c.reason == "Error")
+    })
+    .await;
+    let message = cond(&h, "PodResizeInProgress").unwrap().message;
+    let (limit, used) = (20 * MI, 60 * MI);
+    assert!(message.starts_with("cannot decrease memory limits: "));
+    assert!(
+        message.contains(&format!(
+            "attempting to set container \"c1\" memory limit ({limit}) below current usage ({used})"
+        )),
+        "{message}"
+    );
+    assert!(sized(&h, "cache", 40), "{:?}", h.vols.resizes());
+    assert!(h.ops_matching("update c1#0").is_empty());
+
+    // As much as is in use is too little too; one byte more is not.
+    shrink("60Mi");
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let message = cond(&h, "PodResizeInProgress").unwrap().message;
+    assert!(message.contains(&format!("({used}) below current usage ({used})")));
+    h.rt.set_memory_usage(Some((60 * MI - 1, &[("c1", 60 * MI - 1)])));
+    wait_until("completed", Duration::from_secs(120), || {
+        cond(&h, "PodResizeInProgress").is_none() && !h.ops_matching("update c1#0").is_empty()
+    })
+    .await;
+
+    // A higher limit is not checked.
+    h.rt.set_memory_usage(Some((400 * MI, &[("c1", 400 * MI)])));
+    let before = h.ops_matching("update c1#0").len();
+    shrink("80Mi");
+    wait_until("grown", Duration::from_secs(120), || {
+        cond(&h, "PodResizeInProgress").is_none() && h.ops_matching("update c1#0").len() > before
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// The same for the pod-level limit; one that is only raised, or whose usage
+/// the runtime cannot tell, is left to the runtime.
+#[tokio::test(start_paused = true)]
+async fn a_pod_memory_limit_below_the_usage_changes_nothing() {
+    let h = Harness::start().await;
+    let resources = |limit: &str| {
+        let c = with_memory(container("any"), limit);
+        Some(Box::new(c.resources))
+    };
+    let mut p = pod("web", vec![with_memory(container("c1"), "50Mi")]);
+    p.spec.resources = resources("200Mi");
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    let limit = || h.rt.pod_resources(&uid).map(|r| r.memory_max);
+    assert_eq!(limit(), Some(200 * MI));
+
+    h.rt.set_memory_usage(Some((150 * MI, &[("c1", 10 * MI)])));
+    update(&h, "web", |s| s.resources = resources("100Mi"));
+    wait_until("error", Duration::from_secs(30), || {
+        cond(&h, "PodResizeInProgress").is_some_and(|c| c.reason == "Error")
+    })
+    .await;
+    assert_eq!(
+        cond(&h, "PodResizeInProgress").unwrap().message,
+        format!(
+            "cannot decrease memory limits: attempting to set pod memory limit ({}) below current \
+             usage ({})",
+            100 * MI,
+            150 * MI
+        )
+    );
+    assert_eq!(limit(), Some(200 * MI));
+
+    h.rt.set_memory_usage(None);
+    wait_until("set", Duration::from_secs(120), || {
+        cond(&h, "PodResizeInProgress").is_none() && limit() == Some(100 * MI)
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
 /// A restarted kubelet reports the resize it finds pending without a second
 /// event, still knows the allocated volume limit, and drops the pending
 /// resize of a pod that is being deleted.

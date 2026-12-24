@@ -81,8 +81,9 @@ use std::time::{Duration, Instant};
 use rk_kubelet::runtime::{
     APPARMOR_RESTART_HINT, AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo,
     ContainerRunState, DEFAULT_RUN_DIR, DeviceMapping, ExecResult, LeakedRootfsInventory,
-    LocalhostAppArmorSupport, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
-    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
+    LocalhostAppArmorSupport, Mount, PodMemoryUsage, PodRuntime, PrivateDir, ResourceLimits,
+    RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
+    parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -100,6 +101,7 @@ pub mod composefs;
 mod home_env;
 #[cfg(test)]
 mod legacy_log_symlink_tests;
+mod pod_memory;
 #[cfg(test)]
 mod rro_tests;
 mod stops;
@@ -4766,6 +4768,12 @@ impl PodRuntime for RtPodRuntime {
             .map_err(|e| rt_err("update pod resources", &e))
         })
         .await
+    }
+
+    async fn pod_memory_usage(&self, pod: &str, ids: &[String]) -> Option<PodMemoryUsage> {
+        let (uid, ids) = (pod_uid(pod).ok()?, ids.to_vec());
+        let usage = self.blocking(move |i| Ok(i.pod_memory_usage(&uid, &ids)));
+        usage.await.ok()?
     }
 
     async fn list_containers(&self, pod: Option<&str>) -> Result<Vec<ContainerInfo>> {

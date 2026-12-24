@@ -14,11 +14,16 @@
 //!   (`userns_state`) **before** it is handed out, and a restarted kubelet
 //!   re-reads it, so a pod's files are never re-interpreted under another
 //!   range;
+//! * the search for a free slot starts at a slot derived from the pod's UID
+//!   (upstream starts at a random one): every node hands out the same slots,
+//!   so counting from 0 would give the first pod of each node the same host
+//!   IDs, and files on storage they share would have the same owner;
 //! * a range is only reused after its pod was fully torn down
 //!   ([`UserNsManager::release`]) or no longer exists
 //!   ([`UserNsManager::retain`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{DefaultHasher, Hasher as _};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::core_v1 as v1;
@@ -90,6 +95,14 @@ impl UserNsManager {
         })
     }
 
+    /// The slot the search for `uid`'s range starts at.
+    fn first_slot(uid: &str, max_pods: u32) -> u32 {
+        let mut hash = DefaultHasher::new();
+        hash.write(uid.as_bytes());
+        let slot = hash.finish() % u64::from(max_pods.max(1));
+        u32::try_from(slot).unwrap_or(0)
+    }
+
     fn mapping(slot: u32) -> Result<UserNsMapping> {
         let host_start = slot
             .checked_mul(IDS_PER_POD)
@@ -130,7 +143,9 @@ impl UserNsManager {
                 return Self::mapping(*slot);
             }
             let taken: BTreeSet<u32> = used.values().copied().collect();
-            let slot = (0..self.max_pods)
+            let first = Self::first_slot(uid, self.max_pods);
+            let slot = (first..self.max_pods)
+                .chain(0..first)
                 .find(|s| !taken.contains(s))
                 .ok_or_else(|| {
                     err(
@@ -362,17 +377,51 @@ mod tests {
     fn user_ns_manager_allocate() {
         let (m, _) = mgr(110);
         let a = m.get_or_create("one").unwrap();
-        assert_eq!((a.host_start, a.length), (65_536, 65_536));
+        assert_eq!((a.host_start % IDS_PER_POD, a.length), (0, IDS_PER_POD));
+        assert!((FIRST_ID..=110 * IDS_PER_POD).contains(&a.host_start));
         // Idempotent for the same pod.
         assert_eq!(m.get_or_create("one").unwrap(), a);
         let b = m.get_or_create("two").unwrap();
-        assert_eq!(b.host_start, 2 * 65_536);
-        // Released ranges are reused, live ones never.
+        assert_ne!(b.host_start, a.host_start);
         m.release("one").unwrap();
         assert_eq!(m.get("one"), None);
-        assert_eq!(m.get_or_create("three").unwrap(), a);
         assert_eq!(m.get("two"), Some(b));
-        assert_eq!(m.allocated(), 2);
+        assert_eq!(m.allocated(), 1);
+    }
+
+    /// Wherever the search starts it finds every slot: all ranges are handed
+    /// out, none twice, and the only released one is the next one given.
+    #[test]
+    fn every_range_is_handed_out_once() {
+        let (m, _) = mgr(16);
+        let uids: Vec<String> = (0..16).map(|i| format!("pod-{i}")).collect();
+        let starts: BTreeSet<u32> = uids
+            .iter()
+            .map(|uid| m.get_or_create(uid).unwrap().host_start)
+            .collect();
+        let all: BTreeSet<u32> = (1..=16).map(|n| n * IDS_PER_POD).collect();
+        assert_eq!(starts, all);
+        for uid in &uids {
+            let freed = m.get(uid).unwrap();
+            m.release(uid).unwrap();
+            assert_eq!(m.get_or_create("next").unwrap(), freed);
+            m.release("next").unwrap();
+            assert_eq!(m.get_or_create(uid).unwrap(), freed);
+        }
+    }
+
+    /// Nodes do not know each other's ranges: the first pod of each must not
+    /// always get the same one.
+    #[test]
+    fn the_first_pods_of_different_nodes_get_different_ranges() {
+        let starts: BTreeSet<u32> = (0..32)
+            .map(|node| {
+                let (m, _) = mgr(110);
+                let uid = format!("{node:08x}-0000-4000-8000-000000000000");
+                m.get_or_create(&uid).unwrap().host_start
+            })
+            .collect();
+        assert!(starts.len() > 16, "{starts:?}");
     }
 
     /// Upstream `TestMakeUserNsManagerSwitch` / "max pods" exhaustion.
@@ -400,10 +449,11 @@ mod tests {
         let m = UserNsManager::new(110, Arc::clone(&store)).unwrap();
         assert_eq!(m.get("a"), Some(a));
         assert_eq!(m.get("b"), Some(b));
-        assert_eq!(m.get_or_create("c").unwrap().host_start, 3 * 65_536);
+        let c = m.get_or_create("c").unwrap();
+        assert!(c != a && c != b);
         m.retain(&HashSet::from(["b".to_owned(), "c".to_owned()]));
         assert_eq!(m.get("a"), None);
-        assert_eq!(m.get_or_create("d").unwrap(), a);
+        assert_eq!((m.get("b"), m.get("c")), (Some(b), Some(c)));
     }
 
     #[test]

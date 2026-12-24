@@ -20,6 +20,16 @@ use crate::volumes::VolumeManager as _;
 const PENDING: &str = "PodResizePending";
 const IN_PROGRESS: &str = "PodResizeInProgress";
 
+/// A running container whose limits are not the allocated ones: its spec and
+/// incarnation, the allocation, and the effective limits wanted and set last.
+type ResizeTarget = (
+    v1::Container,
+    ContainerInfo,
+    ContainerAlloc,
+    ContainerAlloc,
+    Option<ContainerAlloc>,
+);
+
 #[derive(Default)]
 pub(super) struct ResizeSync {
     pub(super) killed: bool,
@@ -301,10 +311,15 @@ impl<E: KubeletEnv> Worker<E> {
 
         // Upstream order: shrink volumes (frees memory), cgroups, grow volumes.
         // A failure stops the rest until the next sync.
-        let mut error = match volume_error {
-            None => self.actuate_volumes(&pod, true).await,
-            error => error,
-        };
+        let mut error = volume_error;
+        if error.is_none() {
+            let limits = pod_desired.as_ref().filter(|_| pod_needs_actuation);
+            let limits = limits.zip(pod_actuated.as_ref());
+            error = Box::pin(self.memory_in_use(&rt, &pod, &ctrs_to_actuate, limits)).await;
+        }
+        if error.is_none() {
+            error = self.actuate_volumes(&pod, true).await;
+        }
         let (mut desired_pod_lim, mut applied_pod_lim) = (None, None);
         if error.is_none() && pod_needs_actuation {
             (error, desired_pod_lim, applied_pod_lim) = self
@@ -354,6 +369,59 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Upstream `validateMemoryResizeAction`: why nothing is changed yet, a
+    /// memory limit to lower is not above what is in use. `pod_limits` are the
+    /// pod-level ones wanted and set.
+    async fn memory_in_use(
+        &self,
+        rt: &Arc<E::Runtime>,
+        pod: &PodObj,
+        targets: &[ResizeTarget],
+        pod_limits: Option<(&ContainerAlloc, &ContainerAlloc)>,
+    ) -> Option<String> {
+        // Those are stopped first; the rest waits for the next sync.
+        if targets.iter().any(resize_restarts) {
+            return None;
+        }
+        let pod_limit =
+            pod_limits.and_then(|(new, old)| lowered_limit(memory_max(new)?, memory_max(old)?));
+        let lowered: Vec<(&str, &String, u64)> = targets
+            .iter()
+            .filter_map(|(c, cur, _, _, set)| {
+                let new = container_resource_limits(c, pod.spec.resources.as_deref()).ok()?;
+                let limit = lowered_limit(new.memory_max, memory_max(set.as_ref()?)?)?;
+                Some((c.name.as_str(), &cur.id, limit))
+            })
+            .collect();
+        if pod_limit.is_none() && lowered.is_empty() {
+            return None;
+        }
+        let ids: Vec<String> = lowered.iter().map(|(_, id, _)| (*id).clone()).collect();
+        let usage = rt.pod_memory_usage(&self.uid, &ids).await?;
+        let mut errors = Vec::new();
+        if let Some(limit) = pod_limit.filter(|limit| usage.pod >= *limit) {
+            errors.push(format!(
+                "attempting to set pod memory limit ({limit}) below current usage ({})",
+                usage.pod
+            ));
+        }
+        for (name, id, limit) in lowered {
+            let used = usage.containers.iter().find(|(of, _)| of == id);
+            if let Some((_, used)) = used.filter(|(_, used)| *used >= limit) {
+                errors.push(format!(
+                    "attempting to set container {name:?} memory limit ({limit}) below current \
+                     usage ({used})"
+                ));
+            }
+        }
+        let errors = match errors.as_slice() {
+            [] => return None,
+            [one] => one.clone(),
+            several => format!("[{}]", several.join(", ")),
+        };
+        Some(format!("cannot decrease memory limits: {errors}"))
+    }
+
     async fn collect_resize_containers(
         &self,
         pod: &PodObj,
@@ -361,13 +429,7 @@ impl<E: KubeletEnv> Worker<E> {
         supported: bool,
         pod_desired: Option<&ContainerAlloc>,
         pod_actuated: Option<&ContainerAlloc>,
-    ) -> Vec<(
-        v1::Container,
-        ContainerInfo,
-        ContainerAlloc,
-        ContainerAlloc,
-        Option<ContainerAlloc>,
-    )> {
+    ) -> Vec<ResizeTarget> {
         let mut out = Vec::new();
         for c in pod.spec.init_containers.iter().chain(app_containers(pod)) {
             if let Some(old_id) = self.sh.alloc.resize_restart_id(&self.uid, &c.name) {
@@ -483,28 +545,10 @@ impl<E: KubeletEnv> Worker<E> {
         &mut self,
         rt: &Arc<E::Runtime>,
         pod: &Arc<PodObj>,
-        ctrs: &[(
-            v1::Container,
-            ContainerInfo,
-            ContainerAlloc,
-            ContainerAlloc,
-            Option<ContainerAlloc>,
-        )],
+        ctrs: &[ResizeTarget],
     ) -> (bool, Option<String>) {
         let mut error: Option<String> = None;
-        let (restarts, updates): (Vec<_>, Vec<_>) =
-            ctrs.iter()
-                .partition(|(c, _, _, eff_desired, eff_actuated)| {
-                    let restart = |res: &str| {
-                        c.resize_policy.iter().any(|p| {
-                            p.resource_name == res && p.restart_policy == "RestartContainer"
-                        })
-                    };
-                    eff_actuated.as_ref().is_some_and(|act| {
-                        (!eff_desired.same_cpu(act) && restart("cpu"))
-                            || (!eff_desired.same_memory(act) && restart("memory"))
-                    })
-                });
+        let (restarts, updates): (Vec<_>, Vec<_>) = ctrs.iter().partition(|t| resize_restarts(t));
         let mut kills = Vec::new();
         for (c, cur, ..) in restarts {
             let uid = self.uid.clone();
@@ -787,6 +831,29 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
     }
+}
+
+/// Whether a changed resource's `resizePolicy` demands a restart.
+fn resize_restarts((c, _, _, wanted, set): &ResizeTarget) -> bool {
+    let restart = |res: &str| {
+        c.resize_policy
+            .iter()
+            .any(|p| p.resource_name == res && p.restart_policy == "RestartContainer")
+    };
+    set.as_ref().is_some_and(|set| {
+        (!wanted.same_cpu(set) && restart("cpu")) || (!wanted.same_memory(set) && restart("memory"))
+    })
+}
+
+/// The memory limit of `alloc` in bytes, 0 without one.
+fn memory_max(alloc: &ContainerAlloc) -> Option<u64> {
+    let limits = pod_resource_limits(&alloc.requirements()).ok()?;
+    Some(limits.memory_max)
+}
+
+/// `new` when it is stricter than `old`; 0 is no limit.
+fn lowered_limit(new: u64, old: u64) -> Option<u64> {
+    (new > 0 && (old == 0 || new < old)).then_some(new)
 }
 
 fn resize_volume_error(name: &str, e: &crate::error::Error) -> String {

@@ -2232,6 +2232,8 @@ struct RtState {
     runtime_handlers: BTreeMap<String, bool>,
     /// Remaining injected `update_pod_resources` failures.
     fail_pod_updates: u32,
+    /// Memory in use: of the pod, and per container name.
+    memory_usage: Option<(u64, HashMap<String, u64>)>,
     /// Seccomp profile support flags (`RuntimeDefault`, `Localhost`).
     seccomp_runtime_default: bool,
     seccomp_localhost: bool,
@@ -2458,6 +2460,7 @@ impl FakeRuntime {
                     update_barriers: HashMap::new(),
                     runtime_handlers: BTreeMap::new(),
                     fail_pod_updates: 0,
+                    memory_usage: None,
                     seccomp_runtime_default: true,
                     seccomp_localhost: false,
                     rootfs_cache_reclaims: 0,
@@ -4398,6 +4401,14 @@ impl PodRuntime for FakeRuntime {
         core::future::ready(out)
     }
 
+    fn pod_memory_usage(
+        &self,
+        _pod_uid: &str,
+        ids: &[String],
+    ) -> impl Future<Output = Option<crate::runtime::PodMemoryUsage>> + Send {
+        core::future::ready(self.memory_usage_of(ids))
+    }
+
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
         let result = self.remove_container_now(id);
         async move {
@@ -5770,6 +5781,8 @@ impl KubeletEnv for FakeEnv {
     type Network = FakeNetwork;
 }
 
+#[path = "fake_memory.rs"]
+mod memory;
 #[path = "fake_netns.rs"]
 mod netns_pin;
 

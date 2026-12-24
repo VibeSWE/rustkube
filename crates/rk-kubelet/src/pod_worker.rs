@@ -1274,6 +1274,9 @@ struct PodState {
     target_warned: HashSet<String>,
     /// The fail-closed `hostUsers: false` event was recorded.
     userns_warned: bool,
+    /// This sync creates the sandbox of a pod with a user namespace, and
+    /// nothing in it failed yet.
+    userns_starting: bool,
     /// Pod-level `spec.resources` allocation (`None` when unset).
     pod_alloc: Option<ContainerAlloc>,
     /// Container id → last actuated effective allocation (with inherited
@@ -2603,6 +2606,7 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(since) = self.st.sandbox_ready_since {
             Box::pin(self.reconcile_sandbox(since)).await?;
         }
+        self.st.userns_starting = false;
         if self.st.sandbox_ready_since.is_none() && !Box::pin(self.ensure_sandbox()).await? {
             if self.shutting_down() {
                 return Ok(Outcome::Continue);
@@ -4467,8 +4471,16 @@ impl<E: KubeletEnv> Worker<E> {
             // post-create observation too, before any CNI `ADD` or container
             // start; a mismatch is refused (torn down below and retried),
             // never adopted.
+            let metrics = rk_metrics::global().kubelet();
+            metrics.started_pods_total.inc();
+            if cfg.user_ns.is_some() {
+                metrics.started_user_namespaced_pods_total.inc();
+                self.st.userns_starting = true;
+            }
             let created = self.create_and_verify_sandbox(&cfg).await;
             if let Err(e) = created {
+                metrics.started_pods_errors_total.inc();
+                self.count_userns_start_error();
                 let msg = format!("Failed to create pod sandbox: {e}");
                 self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
                     .await;
@@ -4514,6 +4526,7 @@ impl<E: KubeletEnv> Worker<E> {
         if pod.spec.host_network {
             self.st.pod_ips.clone_from(&self.sh.config.internal_ips);
         } else if !Box::pin(self.ensure_network(adopted)).await {
+            self.count_userns_start_error();
             return Ok(false);
         }
         if self.st.etc_hosts_ips.as_ref() != Some(&self.st.pod_ips) {
@@ -7782,10 +7795,16 @@ impl<E: KubeletEnv> Worker<E> {
         self.set_waiting(c, "CreateContainerError", msg);
     }
 
-    /// Pull → create → start → postStart → probes. `Ok(true)` if running.
-    /// The orphan inventory belongs to this sync only. A failed setup
-    /// never leaves removal work cached for a later, different attempt.
-    #[allow(clippy::too_many_lines)]
+    /// Upstream counts a start of a pod with a user namespace that failed
+    /// once, whatever failed in the sync that created its sandbox.
+    fn count_userns_start_error(&mut self) {
+        if core::mem::take(&mut self.st.userns_starting) {
+            let metrics = rk_metrics::global().kubelet();
+            metrics.started_user_namespaced_pods_errors_total.inc();
+        }
+    }
+
+    /// [`Self::start_now`] unless `c` is backing off, counted.
     async fn start(
         &mut self,
         c: &v1::Container,
@@ -7796,6 +7815,50 @@ impl<E: KubeletEnv> Worker<E> {
         if self.aborted() || self.retry_gated(c, init).await {
             return Ok(false);
         }
+        rk_metrics::global()
+            .kubelet()
+            .inc_started_container(self.container_type(c));
+        let started = Box::pin(self.start_now(c, attempt, init, orphans)).await;
+        if matches!(started, Ok(false)) && !self.aborted() {
+            // Why it waits is upstream's error of the start.
+            let why = self.st.waiting.get(&c.name).map(|(why, _)| why.clone());
+            if let Some(why) = why {
+                self.count_start_error(c, &why);
+            }
+        }
+        started
+    }
+
+    fn count_start_error(&mut self, c: &v1::Container, why: &str) {
+        rk_metrics::global()
+            .kubelet()
+            .inc_started_container_error(self.container_type(c), why);
+        self.count_userns_start_error();
+    }
+
+    /// The `container_type` of the container metrics.
+    fn container_type(&self, c: &v1::Container) -> &'static str {
+        let spec = &self.pod.spec;
+        if spec.init_containers.iter().any(|i| i.name == c.name) {
+            "init_container"
+        } else if ephemeral_field_path(&self.pod, &c.name).is_some() {
+            "ephemeral_container"
+        } else {
+            "container"
+        }
+    }
+
+    /// Pull → create → start → postStart → probes. `Ok(true)` if running.
+    /// The orphan inventory belongs to this sync only. A failed setup
+    /// never leaves removal work cached for a later, different attempt.
+    #[allow(clippy::too_many_lines)]
+    async fn start_now(
+        &mut self,
+        c: &v1::Container,
+        attempt: u32,
+        init: bool,
+        orphans: Option<&Incarnations>,
+    ) -> Result<bool> {
         let ephemeral = ephemeral_field_path(&self.pod, &c.name);
         let is_ephemeral = ephemeral.is_some();
         let fp = ephemeral.unwrap_or_else(|| field_path(c, init));
@@ -8156,6 +8219,7 @@ impl<E: KubeletEnv> Worker<E> {
                     HOOK_FAILED_POST_START,
                 )
                 .await;
+                self.count_start_error(c, "PostStartHookError");
                 let grace = pod_grace(&self.pod).max(defaults::MIN_SIDECAR_GRACE);
                 rt.stop_container(id, grace).await?;
                 return Ok(false);
