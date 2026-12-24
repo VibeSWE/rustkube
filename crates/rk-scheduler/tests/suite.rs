@@ -15918,6 +15918,8 @@ mod preemption_dra_integration {
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::time::SystemTime;
 
+            mod k138_status;
+
             /// Helper: creates a pending Pod requesting 1 unit of `example.com/gpu`.
             async fn create_ext_pod(client: &Api, ctx: &RequestContext, name: &str) -> Pod {
                 let mut p = pod("ns", name, "500m", "512Mi");
@@ -16481,9 +16483,16 @@ mod preemption_dra_integration {
                     .unwrap()
                     .0;
                 assert!(p2_after.spec.node_name.is_empty());
-                assert!(
-                    p2_after.status.extended_resource_claim_status.is_none(),
-                    "cleanup must clear stale extendedResourceClaimStatus on unbound pod"
+                // v1.38 `podStatusStrategy.PrepareForUpdate` keeps the field
+                // when a write sets it to `null`; the fence above is what
+                // protects the deleted claim.
+                assert_eq!(
+                    p2_after
+                        .status
+                        .extended_resource_claim_status
+                        .as_deref()
+                        .map(|s| s.resource_claim_name.as_str()),
+                    Some("p2-ext-claim"),
                 );
             }
 
@@ -16736,11 +16745,12 @@ mod preemption_dra_integration {
             /// P1-5:
             /// (a) `pod_ready_for_binding` verifies `pod.status.extendedResourceClaimStatus`
             ///     (claim name AND requestMappings) before adopting a newer Pod RV;
-            /// (b) rollback conditionally clears `pod.status.extendedResourceClaimStatus`
-            ///     ONLY when it still points to this attempt's claim name.
+            /// (b) rollback fences the Pod version even when the status still
+            ///     points to this attempt's claim name, which the v1.38 API server
+            ///     keeps, and leaves another writer's claim name alone.
             #[tokio::test]
-            async fn r7_p1_5_extended_resource_claim_status_verified_and_cleared_on_rollback() {
-                // (a) Clearing/replacing extendedResourceClaimStatus during driver-condition wait
+            async fn r7_p1_5_extended_resource_claim_status_verified_and_fenced_on_rollback() {
+                // (a) Replacing extendedResourceClaimStatus during driver-condition wait
                 // must reject binding!
                 let (client, ctx, n1, dc, sl) = setup_ext_cluster(vec!["Ready".to_owned()]).await;
                 let p1 = create_ext_pod(&client, &ctx, "p1-ext-wait").await;
@@ -16771,10 +16781,11 @@ mod preemption_dra_integration {
                 // Hold at first readiness read of the newly created implicit claim.
                 let claim_name = r5c::next_read(&mut reads).await;
 
-                // Another writer clears pod.status.extendedResourceClaimStatus while driver marks Ready=True!
+                // Another writer replaces pod.status.extendedResourceClaimStatus while driver marks Ready=True!
+                // (`null` no longer clears it: v1.38 `podStatusStrategy.PrepareForUpdate`.)
                 let p1_ref = ObjectRef::namespaced(PodObject::gvr(), "ns", "p1-ext-wait");
-                let clear_body = format!(
-                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":null}}}}"#,
+                let foreign_body = format!(
+                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"foreign-claim"}}}}}}"#,
                     p1.metadata.uid
                 );
                 client
@@ -16782,7 +16793,7 @@ mod preemption_dra_integration {
                         &ctx,
                         &p1_ref,
                         &Subresource::Status,
-                        PatchBody::strategic_merge_patch(clear_body.into_bytes()),
+                        PatchBody::strategic_merge_patch(foreign_body.into_bytes()),
                         &PatchOptions::default(),
                     )
                     .await
@@ -16810,7 +16821,7 @@ mod preemption_dra_integration {
                     .unwrap();
                 assert!(
                     out.is_err(),
-                    "PreBind must reject binding when extendedResourceClaimStatus was cleared: {out:?}"
+                    "PreBind must reject binding when extendedResourceClaimStatus was replaced: {out:?}"
                 );
                 let p1_after = client
                     .get_typed::<PodObject>(
@@ -16824,11 +16835,11 @@ mod preemption_dra_integration {
                     .0;
                 assert!(
                     p1_after.spec.node_name.is_empty(),
-                    "pod must NOT bind with missing extendedResourceClaimStatus"
+                    "pod must NOT bind with a foreign extendedResourceClaimStatus"
                 );
 
-                // (b) Rollback clears extendedResourceClaimStatus when it points to this attempt's claim,
-                // and preserves it when another writer replaced it with a different claim name!
+                // (b) Rollback advances the Pod version while extendedResourceClaimStatus
+                // points to this attempt's claim, so that a delayed patch cannot land.
                 let (client2, ctx2, n2, dc2, sl2) = setup_ext_cluster(Vec::new()).await;
                 let p2 = create_ext_pod(&client2, &ctx2, "p2-ext-rb").await;
                 let mut core2 = SchedulerCore::new(&opts_preempt_dra(), FakeClock::new());
@@ -16866,9 +16877,14 @@ mod preemption_dra_integration {
                     .await
                     .unwrap()
                     .0;
-                assert!(
-                    p2_after.status.extended_resource_claim_status.is_none(),
-                    "rollback must clear this attempt's extendedResourceClaimStatus"
+                assert_ne!(
+                    p2_after.metadata.resource_version, p2_mid.metadata.resource_version,
+                    "rollback must fence the version a delayed patch was built on"
+                );
+                assert_eq!(
+                    p2_after.status.extended_resource_claim_status,
+                    p2_mid.status.extended_resource_claim_status,
+                    "v1.38 podStatusStrategy.PrepareForUpdate keeps a field set to null"
                 );
 
                 // Conditional guard: do NOT clear a foreign claim name!
