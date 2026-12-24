@@ -1053,6 +1053,25 @@ pub fn lookup_opt(
     })
 }
 
+/// Whether `group/version` is built in: upstream installs a go-restful
+/// `WebService` for it, which answers every path below it. Any other
+/// group-version is a CRD's, or nobody's.
+#[must_use]
+pub fn installs_group_version(
+    group: &str,
+    version: &str,
+    crds: bool,
+    aggregation: bool,
+    dynamic_resources: bool,
+) -> bool {
+    let is = |d: &ResourceDef| d.group == group && d.version == version;
+    in_group_version(group, version).next().is_some()
+        || (version == "v1" && matches!(group, "authentication.k8s.io" | "authorization.k8s.io"))
+        || (crds && is(&CUSTOMRESOURCEDEFINITIONS))
+        || (aggregation && is(&APISERVICES))
+        || (dynamic_resources && DRA_DEFS.into_iter().any(is))
+}
+
 /// Every resource served under `group/version`.
 pub fn in_group_version<'a>(
     group: &'a str,

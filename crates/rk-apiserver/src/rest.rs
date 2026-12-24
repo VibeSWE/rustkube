@@ -3180,7 +3180,7 @@ where
             NonResourcePath::Healthz => (Health::Healthz, "/healthz"),
             NonResourcePath::Livez => (Health::Livez, "/livez"),
             NonResourcePath::Readyz => (Health::Readyz, "/readyz"),
-            _ => return Err(ApiError::route_not_found()),
+            _ => return Err(ApiError::page_not_found()),
         };
         if let Some(e) = query_err {
             return Err(ApiError::wire(&e));
@@ -3197,6 +3197,9 @@ where
             state.storage = self.storage_health().await.err();
         }
         let h = discovery::health(kind, sub, query, &state);
+        if h.code == 404 {
+            return Err(ApiError::page_not_found());
+        }
         let mut r = RestResponse {
             code: h.code,
             content_type: "text/plain; charset=utf-8",
@@ -3286,7 +3289,7 @@ where
                 ("apis", g, v) => {
                     message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, g, v)?)
                 }
-                _ => Err(ApiError::route_not_found()),
+                _ => Err(ApiError::page_not_found()),
             }?
         };
         if let RestReply::Response(r) = &mut reply {
@@ -3315,7 +3318,7 @@ where
             ("apis", g, v) => {
                 LegacyDiscoveryKey::ResourceList(g.to_owned(), v.to_owned(), n.format)
             }
-            _ => return Err(ApiError::route_not_found()),
+            _ => return Err(ApiError::page_not_found()),
         };
         let cached = snap
             .caches
@@ -3466,7 +3469,7 @@ where
             if let Some(reply) = self.try_empty_crd_list(info, query_err.as_ref(), req)? {
                 return Ok(reply);
             }
-            return Err(ApiError::route_not_found());
+            return Err(self.unserved_resource(info));
         };
         if !route_ok(def, info, self.token_issuer.is_some()) {
             return Err(ApiError::route_not_found());
@@ -3588,6 +3591,23 @@ where
         out
     }
 
+    /// The `404` of a resource neither built in nor a CRD's.
+    #[cold]
+    #[inline(never)]
+    fn unserved_resource(&self, info: &RequestInfo<'_>) -> ApiError {
+        if registry::installs_group_version(
+            info.api_group,
+            info.api_version,
+            self.crds.is_some(),
+            self.aggregation.is_some(),
+            self.dynamic_resources,
+        ) {
+            ApiError::route_not_found()
+        } else {
+            ApiError::page_not_found()
+        }
+    }
+
     /// A request for a resource no built-in serves: follow persisted CRD
     /// changes (`503` until the first load succeeded), then serve the
     /// custom resource of the current snapshot.
@@ -3607,7 +3627,7 @@ where
                 .resolve(info.api_group, info.api_version, info.resource)
         });
         let Some((crd, ver)) = cr else {
-            return Err(ApiError::route_not_found());
+            return Err(self.unserved_resource(info));
         };
         self.cr_resource(
             info,

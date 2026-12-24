@@ -1218,7 +1218,10 @@ where
         } else {
             info.namespace.is_empty()
         };
-        if !sub_ok || !scope_ok || !info.rest.is_empty() {
+        if !scope_ok {
+            return Err(ApiError::page_not_found());
+        }
+        if !sub_ok || !info.rest.is_empty() {
             return Err(ApiError::route_not_found());
         }
         let verb = info.verb;
