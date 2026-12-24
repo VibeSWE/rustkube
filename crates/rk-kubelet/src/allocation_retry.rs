@@ -6,8 +6,10 @@
 //!
 //! 1. non-increasing resizes first;
 //! 2. higher `spec.priority` first (`None` = 0);
-//! 3. QoS class: `Guaranteed` > `Burstable` > `BestEffort`;
-//! 4. oldest `PodResizePending` transition first, then pod UID.
+//! 3. a pod that may preempt before a `preemptionPolicy: Never` one, so the
+//!    capacity the scheduler freed for it is not taken by its equal;
+//! 4. QoS class: `Guaranteed` > `Burstable` > `BestEffort`;
+//! 5. oldest `PodResizePending` transition first, then pod UID.
 //!
 //! Retries run under the allocation manager lock whenever resources are
 //! released or a shrink is accepted, and a slow safety-net timer bounds any
@@ -15,18 +17,20 @@
 //! owning pod worker so it publishes status and actuates the new resources.
 
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_api_core::core_v1 as v1;
 
 use crate::allocation::{
-    AllocationManager, ContainerAlloc, PodAlloc, REASON_DEFERRED, REASON_INFEASIBLE,
-    ResizeDecision, State, UNSUPPORTED_MESSAGE, pod_alloc_of, pod_level_alloc_of, same_alloc,
-    same_opt_alloc, try_pod_requests, update_pod_from_allocation_with_pod_level,
-    validate_pod_quantities,
+    AllocationManager, ContainerAlloc, PodAlloc, REASON_DEFERRED, REASON_INFEASIBLE, Rejection,
+    ResizeDecision, State, UNSUPPORTED_MESSAGE, VolumeLimits, pod_alloc_of, pod_level_alloc_of,
+    same_alloc, same_opt_alloc, same_volume_limits, try_pod_requests,
+    update_pod_from_allocation_with_pod_level, validate_pod_quantities, volume_limits_of,
 };
 use crate::api::PodObj;
+use crate::error::Result;
 
 /// Slow safety-net retry interval for pending resizes (resource releases,
 /// shrink acceptances and pod termination retry immediately).
@@ -53,6 +57,34 @@ impl QosRank {
     }
 }
 
+/// The allocation a pod's spec asks for.
+#[derive(Clone, Debug)]
+pub(crate) struct Desired {
+    /// Container resources.
+    pub(crate) alloc: PodAlloc,
+    /// Pod-level resources (`spec.resources`).
+    pub(crate) pod: Option<ContainerAlloc>,
+    /// Memory-backed `emptyDir` limits.
+    pub(crate) volumes: VolumeLimits,
+    /// Aggregate `(cpu milli, memory bytes)` requests.
+    pub(crate) requests: (i64, i64),
+    /// `metadata.generation` of the spec.
+    pub(crate) generation: i64,
+}
+
+impl Desired {
+    fn of(pod: &v1::Pod) -> std::result::Result<Self, Rejection> {
+        validate_pod_quantities(pod)?;
+        Ok(Self {
+            alloc: pod_alloc_of(pod),
+            pod: pod_level_alloc_of(pod),
+            volumes: volume_limits_of(pod),
+            requests: try_pod_requests(pod)?,
+            generation: pod.metadata.generation,
+        })
+    }
+}
+
 /// One deferred resize waiting for node capacity.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingResize {
@@ -60,39 +92,34 @@ pub(crate) struct PendingResize {
     pub(crate) uid: String,
     /// `spec.priority`, defaulting to 0.
     pub(crate) priority: i32,
+    /// `spec.preemptionPolicy` is not `Never`.
+    pub(crate) can_preempt: bool,
     /// Pod QoS class.
     pub(crate) qos: QosRank,
     /// Whether the resize decreases or does not increase requested resources.
     pub(crate) is_non_increasing: bool,
     /// Transition time of the `PodResizePending` condition.
     pub(crate) deferred_since: Instant,
-    /// Desired container allocation.
-    pub(crate) desired: PodAlloc,
-    /// Desired pod-level allocation (`spec.resources`).
-    pub(crate) desired_pod: Option<ContainerAlloc>,
-    /// Desired aggregate `(cpu milli, memory bytes)` requests.
-    pub(crate) requests: (i64, i64),
+    /// What the pod asks for.
+    pub(crate) desired: Desired,
 }
 
 impl PendingResize {
     fn new(
         uid: String,
         pod: &Arc<PodObj>,
-        desired: PodAlloc,
-        desired_pod: Option<ContainerAlloc>,
-        requests: (i64, i64),
+        desired: Desired,
         is_non_increasing: bool,
         deferred_since: Instant,
     ) -> Self {
         Self {
             uid,
             priority: pod.spec.priority.unwrap_or(0),
+            can_preempt: pod.spec.preemption_policy.as_deref() != Some("Never"),
             qos: QosRank::of(&pod.0),
             is_non_increasing,
             deferred_since,
             desired,
-            desired_pod,
-            requests,
         }
     }
 
@@ -101,6 +128,7 @@ impl PendingResize {
         b.is_non_increasing
             .cmp(&a.is_non_increasing)
             .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| b.can_preempt.cmp(&a.can_preempt))
             .then_with(|| b.qos.cmp(&a.qos))
             .then_with(|| a.deferred_since.cmp(&b.deferred_since))
             .then_with(|| a.uid.cmp(&b.uid))
@@ -109,9 +137,15 @@ impl PendingResize {
 
 type ResizeWakeCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Callback waking a pod worker after its deferred resize is accepted.
 #[derive(Default)]
-pub(crate) struct ResizeWaker(Mutex<Option<ResizeWakeCallback>>);
+struct ResizeCallbacks {
+    accepted: Option<ResizeWakeCallback>,
+    reevaluated: Option<ResizeWakeCallback>,
+}
+
+/// Callbacks told about the outcome of a central resize retry.
+#[derive(Default)]
+pub(crate) struct ResizeWaker(Mutex<ResizeCallbacks>);
 
 impl core::fmt::Debug for ResizeWaker {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -120,15 +154,22 @@ impl core::fmt::Debug for ResizeWaker {
 }
 
 impl ResizeWaker {
-    fn set(&self, waker: ResizeWakeCallback) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    fn lock(&self) -> MutexGuard<'_, ResizeCallbacks> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn callback(&self) -> Option<ResizeWakeCallback> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    fn accepted(&self, uids: &[String]) {
+        let cb = self.lock().accepted.clone();
+        if let Some(cb) = cb {
+            uids.iter().for_each(|uid| cb(uid));
+        }
+    }
+
+    fn reevaluated(&self, uids: &[String]) {
+        let cb = self.lock().reevaluated.clone();
+        if let Some(cb) = cb {
+            uids.iter().for_each(|uid| cb(uid));
+        }
     }
 }
 
@@ -147,22 +188,60 @@ fn is_non_increasing(
     desired.0 <= cur_cpu && desired.1 <= cur_mem
 }
 
+/// Whether `desired` are the accepted volume limits of `uid` (unknown ones,
+/// from before they were recorded, never count as a change).
+fn volumes_unchanged(st: &State, uid: &str, desired: &VolumeLimits) -> bool {
+    st.volume_limits
+        .get(uid)
+        .is_none_or(|cur| same_volume_limits(cur, desired))
+}
+
+/// Sets or (`None`) removes `uid`'s entry.
+fn put<T>(map: &mut BTreeMap<String, T>, uid: &str, value: Option<T>) {
+    match value {
+        Some(v) => {
+            map.insert(uid.to_owned(), v);
+        }
+        None => {
+            map.remove(uid);
+        }
+    }
+}
+
+/// Queues `uid`'s resize, keeping since when it is deferred.
+fn record_pending(
+    st: &mut State,
+    uid: &str,
+    pod: &Arc<PodObj>,
+    desired: Desired,
+    non_increasing: bool,
+) {
+    let deferred_since = st
+        .pending_resizes
+        .get(uid)
+        .map_or_else(Instant::now, |p| p.deferred_since);
+    st.pending_resizes.insert(
+        uid.to_owned(),
+        PendingResize::new(uid.to_owned(), pod, desired, non_increasing, deferred_since),
+    );
+}
+
 impl AllocationManager {
     /// Installs the callback used to wake pod workers whose centrally retried
     /// resize was just accepted.
     pub(crate) fn set_resize_waker(&self, waker: ResizeWakeCallback) {
-        self.resize_waker.set(waker);
+        self.resize_waker.lock().accepted = Some(waker);
+    }
+
+    /// Installs the callback told about each deferred resize that a central
+    /// retry evaluated again and still found no capacity for (upstream
+    /// `ClearSchedulerEvaluationCompletedCondition`).
+    pub(crate) fn set_resize_reevaluated(&self, cb: ResizeWakeCallback) {
+        self.resize_waker.lock().reevaluated = Some(cb);
     }
 
     fn notify_resized(&self, uids: &[String]) {
-        if uids.is_empty() {
-            return;
-        }
-        if let Some(cb) = self.resize_waker.callback() {
-            for uid in uids {
-                cb(uid);
-            }
-        }
+        self.resize_waker.accepted(uids);
     }
 
     /// Upstream `handlePodResourcesResize`: decides whether the desired
@@ -185,25 +264,28 @@ impl AllocationManager {
         decision
     }
 
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn resize_locked<'a>(
         &'a self,
-        mut st: std::sync::MutexGuard<'a, State>,
+        mut st: MutexGuard<'a, State>,
         pod: &Arc<PodObj>,
         supported: bool,
     ) -> (ResizeDecision, Vec<String>) {
         let uid = pod.metadata.uid.as_str();
-        let desired = pod_alloc_of(pod);
-        let desired_pod = pod_level_alloc_of(pod);
         let Some(cur_alloc) = st.allocated.get(uid).cloned() else {
             st.pending_resizes.remove(uid);
             return (ResizeDecision::Unchanged, Vec::new());
         };
         let cur_pod = st.pod_allocated.get(uid).cloned();
-        if same_alloc(&cur_alloc, &desired)
-            && same_opt_alloc(cur_pod.as_ref(), desired_pod.as_ref())
+        if same_alloc(&cur_alloc, &pod_alloc_of(pod))
+            && same_opt_alloc(cur_pod.as_ref(), pod_level_alloc_of(pod).as_ref())
+            && volumes_unchanged(&st, uid, &volume_limits_of(pod))
         {
             st.pending_resizes.remove(uid);
+            // Unknown after a kubelet restart: nothing newer is pending.
+            if !st.generations.contains_key(uid) {
+                let generation = pod.metadata.generation;
+                st.generations.insert(uid.to_owned(), generation);
+            }
             if st.allocated_dirty {
                 let (_st, res) = self.persist_guard(st, true);
                 if let Err(e) = res {
@@ -212,118 +294,92 @@ impl AllocationManager {
             }
             return (ResizeDecision::Unchanged, Vec::new());
         }
+        let infeasible = |message: String| {
+            let decision = ResizeDecision::Pending {
+                reason: REASON_INFEASIBLE,
+                message,
+            };
+            (decision, Vec::new())
+        };
         if !supported {
             st.pending_resizes.remove(uid);
-            return (
-                ResizeDecision::Pending {
-                    reason: REASON_INFEASIBLE,
-                    message: UNSUPPORTED_MESSAGE.to_owned(),
-                },
-                Vec::new(),
-            );
+            return infeasible(UNSUPPORTED_MESSAGE.to_owned());
         }
-        if let Err(r) = validate_pod_quantities(pod) {
-            st.pending_resizes.remove(uid);
-            return (
-                ResizeDecision::Pending {
-                    reason: REASON_INFEASIBLE,
-                    message: r.message,
-                },
-                Vec::new(),
-            );
-        }
-        let (cpu, mem) = match try_pod_requests(pod) {
-            Ok(v) => v,
+        let desired = match Desired::of(pod) {
+            Ok(d) => d,
             Err(r) => {
                 st.pending_resizes.remove(uid);
-                return (
-                    ResizeDecision::Pending {
-                        reason: REASON_INFEASIBLE,
-                        message: r.message,
-                    },
-                    Vec::new(),
-                );
+                return infeasible(r.message);
             }
         };
+        let non_increasing = is_non_increasing(pod, &cur_alloc, cur_pod.as_ref(), desired.requests);
+        let (cpu, mem) = desired.requests;
         if let Err(r) = self.fits(&st, uid, cpu, mem, false) {
-            Self::record_pending(
-                &mut st,
-                uid,
-                pod,
-                is_non_increasing(pod, &cur_alloc, cur_pod.as_ref(), (cpu, mem)),
-            );
-            return (
-                ResizeDecision::Pending {
-                    reason: REASON_DEFERRED,
-                    message: r.message,
-                },
-                Vec::new(),
-            );
+            record_pending(&mut st, uid, pod, desired, non_increasing);
+            let decision = ResizeDecision::Pending {
+                reason: REASON_DEFERRED,
+                message: r.message,
+            };
+            return (decision, Vec::new());
         }
-        let old_alloc = st.allocated.insert(uid.to_owned(), desired);
-        let old_pod = match desired_pod {
-            Some(pa) => st.pod_allocated.insert(uid.to_owned(), pa),
-            None => st.pod_allocated.remove(uid),
-        };
-        let old_admitted = st.admitted.insert(uid.to_owned(), (cpu, mem));
-        let was_dirty = st.allocated_dirty;
-        let (next_st, res) = self.persist_guard(st, true);
-        st = next_st;
+        let (mut st, res) = self.commit(st, uid, desired.clone());
         if let Err(e) = res {
-            if let Some(old) = old_alloc {
-                st.allocated.insert(uid.to_owned(), old);
-            }
-            match old_pod {
-                Some(old) => {
-                    st.pod_allocated.insert(uid.to_owned(), old);
-                }
-                None => {
-                    st.pod_allocated.remove(uid);
-                }
-            }
-            match old_admitted {
-                Some(old) => {
-                    st.admitted.insert(uid.to_owned(), old);
-                }
-                None => {
-                    st.admitted.remove(uid);
-                }
-            }
-            st.allocated_dirty = was_dirty;
-            Self::record_pending(
-                &mut st,
-                uid,
-                pod,
-                is_non_increasing(pod, &cur_alloc, cur_pod.as_ref(), (cpu, mem)),
-            );
+            record_pending(&mut st, uid, pod, desired, non_increasing);
             return (ResizeDecision::Error(e.to_string()), Vec::new());
         }
         st.pending_resizes.remove(uid);
-        let accepted = self.retry_pending_resizes_locked(st);
+        let accepted = self.retry_pending_resizes_locked(st).0;
         (ResizeDecision::Accepted, accepted)
     }
 
-    fn record_pending(st: &mut State, uid: &str, pod: &Arc<PodObj>, non_increasing: bool) {
-        let now = Instant::now();
-        let deferred_since = st
-            .pending_resizes
-            .get(uid)
-            .map_or(now, |p| p.deferred_since);
-        let desired = pod_alloc_of(pod);
-        let desired_pod = pod_level_alloc_of(pod);
-        let requests = try_pod_requests(pod).unwrap_or((i64::MAX, i64::MAX));
-        st.pending_resizes.insert(
-            uid.to_owned(),
-            PendingResize::new(
-                uid.to_owned(),
-                pod,
-                desired,
-                desired_pod,
-                requests,
-                non_increasing,
-                deferred_since,
-            ),
-        );
+    /// Replaces `uid`'s allocation with `desired`, durably. Nothing changed
+    /// when the checkpoint cannot be written.
+    fn commit<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, State>,
+        uid: &str,
+        desired: Desired,
+    ) -> (MutexGuard<'a, State>, Result<()>) {
+        let Desired {
+            alloc,
+            pod,
+            volumes,
+            requests,
+            generation,
+        } = desired;
+        // The volume limits go first: a crash in between re-evaluates the
+        // resize, whose other half still differs from the spec.
+        let old_volumes = if volumes_unchanged(&st, uid, &volumes) {
+            None
+        } else {
+            let old = st.volume_limits.insert(uid.to_owned(), volumes);
+            let (next, res) = self.persist_volume_limits(st);
+            st = next;
+            if let Err(e) = res {
+                put(&mut st.volume_limits, uid, old);
+                return (st, Err(e));
+            }
+            Some(old)
+        };
+        let old_alloc = st.allocated.insert(uid.to_owned(), alloc);
+        let old_pod = st.pod_allocated.remove(uid);
+        put(&mut st.pod_allocated, uid, pod);
+        let old_admitted = st.admitted.insert(uid.to_owned(), requests);
+        let was_dirty = st.allocated_dirty;
+        let (mut st, res) = self.persist_guard(st, true);
+        if let Err(e) = res {
+            put(&mut st.allocated, uid, old_alloc);
+            put(&mut st.pod_allocated, uid, old_pod);
+            put(&mut st.admitted, uid, old_admitted);
+            st.allocated_dirty = was_dirty;
+            if let Some(old) = old_volumes {
+                put(&mut st.volume_limits, uid, old);
+                st = self.persist_volume_limits(st).0;
+            }
+            return (st, Err(e));
+        }
+        st.generations.insert(uid.to_owned(), generation);
+        (st, Ok(()))
     }
 
     /// Retries every deferred resize in deterministic priority order,
@@ -333,85 +389,53 @@ impl AllocationManager {
     /// workers are woken through the installed [`Self::set_resize_waker`]
     /// callback after the state lock is dropped.
     pub fn retry_pending_resizes(&self) -> usize {
-        let accepted = {
+        let (accepted, rejected) = {
             let _io = self.io_lock();
             let st = self.lock();
             self.retry_pending_resizes_locked(st)
         };
         let n = accepted.len();
         self.notify_resized(&accepted);
+        self.resize_waker.reevaluated(&rejected);
         n
     }
 
+    /// The UIDs whose resize was accepted, and those still short of capacity.
     fn retry_pending_resizes_locked<'a>(
         &'a self,
-        mut st: std::sync::MutexGuard<'a, State>,
-    ) -> Vec<String> {
+        mut st: MutexGuard<'a, State>,
+    ) -> (Vec<String>, Vec<String>) {
+        let (mut accepted, mut rejected) = (Vec::new(), Vec::new());
         if st.pending_resizes.is_empty() {
-            return Vec::new();
+            return (accepted, rejected);
         }
         let mut pending: Vec<PendingResize> = st.pending_resizes.values().cloned().collect();
         pending.sort_by(PendingResize::compare);
-        let mut accepted = Vec::new();
-        for entry in pending {
-            let uid = entry.uid;
-            let Some(cur_alloc) = st.allocated.get(&uid).cloned() else {
-                st.pending_resizes.remove(&uid);
-                continue;
-            };
-            if st.inactive.contains(&uid) {
-                st.pending_resizes.remove(&uid);
-                continue;
-            }
-            let cur_pod = st.pod_allocated.get(&uid).cloned();
-            if same_alloc(&cur_alloc, &entry.desired)
-                && same_opt_alloc(cur_pod.as_ref(), entry.desired_pod.as_ref())
-            {
+        for PendingResize { uid, desired, .. } in pending {
+            let obsolete = st.inactive.contains(&uid)
+                || st.allocated.get(&uid).is_none_or(|cur| {
+                    same_alloc(cur, &desired.alloc)
+                        && same_opt_alloc(st.pod_allocated.get(&uid), desired.pod.as_ref())
+                        && volumes_unchanged(&st, &uid, &desired.volumes)
+                });
+            if obsolete {
                 st.pending_resizes.remove(&uid);
                 continue;
             }
-            if self
-                .fits(&st, &uid, entry.requests.0, entry.requests.1, false)
-                .is_err()
-            {
+            let (cpu, mem) = desired.requests;
+            if self.fits(&st, &uid, cpu, mem, false).is_err() {
+                rejected.push(uid);
                 continue;
             }
-            let old_alloc = st.allocated.insert(uid.clone(), entry.desired);
-            let old_pod = match entry.desired_pod {
-                Some(pa) => st.pod_allocated.insert(uid.clone(), pa),
-                None => st.pod_allocated.remove(&uid),
-            };
-            let old_admitted = st.admitted.insert(uid.clone(), entry.requests);
-            let was_dirty = st.allocated_dirty;
-            let (next_st, res) = self.persist_guard(st, true);
-            st = next_st;
+            let (next, res) = self.commit(st, &uid, desired);
+            st = next;
             if res.is_err() {
-                if let Some(old) = old_alloc {
-                    st.allocated.insert(uid.clone(), old);
-                }
-                match old_pod {
-                    Some(old) => {
-                        st.pod_allocated.insert(uid.clone(), old);
-                    }
-                    None => {
-                        st.pod_allocated.remove(&uid);
-                    }
-                }
-                match old_admitted {
-                    Some(old) => {
-                        st.admitted.insert(uid, old);
-                    }
-                    None => {
-                        st.admitted.remove(&uid);
-                    }
-                }
-                st.allocated_dirty = was_dirty;
                 break;
             }
             st.pending_resizes.remove(&uid);
             accepted.push(uid);
         }
-        accepted
+        (accepted, rejected)
     }
 
     /// Number of deferred resizes currently awaiting capacity.
@@ -438,7 +462,6 @@ mod tests {
     use rk_api_meta::Quantity;
 
     use super::*;
-    use crate::allocation::pod_requests;
     use crate::checkpoint::CheckpointDir;
     use crate::config::NodeResources;
 
@@ -531,18 +554,63 @@ mod tests {
         at: Instant,
     ) -> PendingResize {
         let pod = pod(uid, priority, cs);
-        let desired = pod_alloc_of(&pod);
-        let desired_pod = pod_level_alloc_of(&pod);
-        let requests = pod_requests(&pod);
-        PendingResize::new(
-            uid.to_owned(),
-            &pod,
-            desired,
-            desired_pod,
-            requests,
-            non_increasing,
-            at,
-        )
+        let desired = Desired::of(&pod).unwrap();
+        PendingResize::new(uid.to_owned(), &pod, desired, non_increasing, at)
+    }
+
+    /// Upstream v1.38 `TestSortPendingResizes`: a pod that may preempt goes
+    /// before a non-preempting one of the same priority, whatever its QoS,
+    /// but never before a higher priority.
+    #[test]
+    fn a_preempting_pod_goes_before_its_equal() {
+        let base = Instant::now();
+        let entry = |uid: &str, priority: i32, c: v1::Container, policy: Option<&str>| {
+            let mut p = pod(uid, Some(priority), vec![c]);
+            Arc::make_mut(&mut p).0.spec.preemption_policy = policy.map(str::to_owned);
+            let desired = Desired::of(&p).unwrap();
+            PendingResize::new(uid.to_owned(), &p, desired, false, base)
+        };
+        let small = || burstable("c", "100m", "100Mi", "200m", "200Mi");
+        let mut entries = [
+            entry(
+                "a-never",
+                5,
+                guaranteed("c", "100m", "100Mi"),
+                Some("Never"),
+            ),
+            entry("z-lower", 5, small(), Some("PreemptLowerPriority")),
+            entry("y-unset", 5, small(), None),
+            entry("higher-never", 6, small(), Some("Never")),
+        ];
+        entries.sort_by(PendingResize::compare);
+        let order: Vec<&str> = entries.iter().map(|e| e.uid.as_str()).collect();
+        assert_eq!(order, ["higher-never", "y-unset", "z-lower", "a-never"]);
+    }
+
+    /// Upstream `TestRetryPendingResizes…ClearSchedulerEvaluationCompleted`:
+    /// only a central retry that still finds no room reports the pod.
+    #[test]
+    fn a_retry_without_room_is_reported() {
+        let m = mgr(1000, 10);
+        let small = guaranteed("c", "100m", "100Mi");
+        m.add_pod(&pod("a", None, vec![small.clone()])).unwrap();
+        m.add_pod(&pod("b", None, vec![small])).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&seen);
+        m.set_resize_reevaluated(Arc::new(move |uid: &str| {
+            sink.lock().unwrap().push(uid.to_owned());
+        }));
+        let big = pod("a", None, vec![guaranteed("c", "950m", "100Mi")]);
+        assert!(matches!(
+            m.resize(&big, true),
+            ResizeDecision::Pending { .. }
+        ));
+        assert!(seen.lock().unwrap().is_empty(), "the worker's own attempt");
+        assert_eq!(m.retry_pending_resizes(), 0);
+        assert_eq!(*seen.lock().unwrap(), ["a"]);
+        m.remove_pod("b").unwrap();
+        assert_eq!(m.pending_resize_count(), 0, "accepted once b is gone");
+        assert_eq!(*seen.lock().unwrap(), ["a"]);
     }
 
     #[test]
@@ -674,20 +742,10 @@ mod tests {
             if let Some(entry) = st.pending_resizes.get_mut("pod4") {
                 entry.deferred_since = oldest;
             }
-            let desired = pod_alloc_of(&p5);
-            let desired_pod = pod_level_alloc_of(&p5);
-            let requests = pod_requests(&p5);
+            let desired = Desired::of(&p5).unwrap();
             st.pending_resizes.insert(
                 "pod5".to_owned(),
-                PendingResize::new(
-                    "pod5".to_owned(),
-                    &p5,
-                    desired,
-                    desired_pod,
-                    requests,
-                    true,
-                    Instant::now(),
-                ),
+                PendingResize::new("pod5".to_owned(), &p5, desired, true, Instant::now()),
             );
         }
         assert_eq!(m.pending_resize_count(), 4);
