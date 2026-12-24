@@ -46,7 +46,8 @@ use crate::resource::Kube;
 use crate::util::{
     ClaimDecision, ControllerContext, claim_candidates, classify_claim, client_err, compute_hash,
     controller_ref, ensure_owner_uid_index, is_already_exists, is_conflict, is_not_found,
-    list_namespace_by_owner_uid, new_controller_ref, object_ref, selector_matches, time_add_secs,
+    join_errors, list_namespace_by_owner_uid, new_controller_ref, object_ref, selector_matches,
+    time_add_secs,
 };
 
 type DObj = Kube<Deployment>;
@@ -1189,13 +1190,13 @@ where
     /// Upstream `cleanupUnhealthyReplicas`.
     async fn cleanup_unhealthy(
         &self,
-        mut old: Vec<RsRef>,
+        old: &mut [RsRef],
         d: &DObj,
         max_cleanup: i32,
-    ) -> Result<(Vec<RsRef>, i32), ControllerError> {
+    ) -> Result<i32, ControllerError> {
         old.sort_by(|a, b| by_creation(a, b));
         let mut total = 0;
-        for slot in &mut old {
+        for slot in old {
             if total >= max_cleanup {
                 break;
             }
@@ -1218,25 +1219,25 @@ where
             *slot = updated;
             total += n;
         }
-        Ok((old, total))
+        Ok(total)
     }
 
     /// Upstream `scaleDownOldReplicaSetsForRollingUpdate`.
     async fn scale_down_old_for_rolling(
         &self,
-        mut old: Vec<RsRef>,
+        old: &mut [RsRef],
         new_rs: &RsObj,
         d: &DObj,
-    ) -> Result<(Vec<RsRef>, i32), ControllerError> {
+    ) -> Result<i32, ControllerError> {
         let min_available = d_replicas(d) - max_unavailable(d);
         let available = available_replica_sum(old.iter().map(|r| &r.0).chain(Some(&new_rs.0)));
         if available <= min_available {
-            return Ok((old, 0));
+            return Ok(0);
         }
         old.sort_by(|a, b| by_creation(a, b));
         let budget = available - min_available;
         let mut total = 0;
-        for slot in &mut old {
+        for slot in old {
             if total >= budget {
                 break;
             }
@@ -1249,30 +1250,69 @@ where
             *slot = updated;
             total += n;
         }
-        Ok((old, total))
+        Ok(total)
     }
 
-    /// Upstream `reconcileOldReplicaSets`.
+    /// Upstream `reconcileOldReplicaSets`. ReplicaSets scaled before a failure
+    /// stay updated in `old`, so the caller reports their live status.
     async fn reconcile_old_rss(
         &self,
-        old: Vec<RsRef>,
+        old: &mut [RsRef],
         new_rs: &RsObj,
         d: &DObj,
-    ) -> Result<(bool, Vec<RsRef>), ControllerError> {
+    ) -> Result<bool, ControllerError> {
         let old_pods = spec_replica_sum(old.iter().map(|r| &r.0));
         if old_pods == 0 {
-            return Ok((false, old));
+            return Ok(false);
         }
         let all_pods = old_pods + rs_spec_replicas(new_rs);
         let min_available = d_replicas(d) - max_unavailable(d);
         let new_unavailable = rs_spec_replicas(new_rs) - new_rs.status.available_replicas;
         let max_scaled_down = all_pods - min_available - new_unavailable;
         if max_scaled_down <= 0 {
-            return Ok((false, old));
+            return Ok(false);
         }
-        let (old, cleaned) = self.cleanup_unhealthy(old, d, max_scaled_down).await?;
-        let (old, scaled) = self.scale_down_old_for_rolling(old, new_rs, d).await?;
-        Ok((cleaned + scaled > 0, old))
+        let cleaned = self.cleanup_unhealthy(old, d, max_scaled_down).await?;
+        let scaled = self.scale_down_old_for_rolling(old, new_rs, d).await?;
+        Ok(cleaned + scaled > 0)
+    }
+
+    /// Upstream `reconcileRollingReplicaSets`: at most one of scale up, scale
+    /// down or history cleanup per sync.
+    async fn reconcile_rolling(
+        &self,
+        d: &DObj,
+        old: &mut [RsRef],
+        new_rs: &mut RsRef,
+    ) -> Result<(), ControllerError> {
+        let (scaled_up, updated) = Box::pin(self.reconcile_new_rs(old, new_rs, d)).await?;
+        *new_rs = updated;
+        if scaled_up || Box::pin(self.reconcile_old_rss(old, new_rs, d)).await? {
+            return Ok(());
+        }
+        if deployment_complete(d, &d.status) {
+            Box::pin(self.cleanup(old, d)).await?;
+        }
+        Ok(())
+    }
+
+    /// Upstream `syncRolloutStatusAfter` (v1.38): a failed reconciliation
+    /// still reports the rollout status, so a Deployment whose ReplicaSet
+    /// writes keep failing reaches its progress deadline. The reconcile error
+    /// is returned either way and retries the key.
+    async fn sync_rollout_status_after(
+        &self,
+        reconciled: Result<(), ControllerError>,
+        d: &mut Arc<DObj>,
+        old: &[RsRef],
+        new_rs: Option<&RsObj>,
+    ) -> Result<ReconcileAction, ControllerError> {
+        let status = Box::pin(self.sync_rollout_status(d, old, new_rs)).await;
+        match (reconciled, status) {
+            (Ok(()), status) => status,
+            (Err(err), Ok(_)) => Err(err),
+            (Err(err), Err(status_err)) => Err(join_errors(&err, &status_err)),
+        }
     }
 
     /// Upstream `rolloutRolling`.
@@ -1281,22 +1321,14 @@ where
         d: &mut Arc<DObj>,
         mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
-        let (new_rs, old) = Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
-        let Some(new_rs) = new_rs else {
+        let (new_rs, mut old) =
+            Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
+        let Some(mut new_rs) = new_rs else {
             return Box::pin(self.sync_rollout_status(d, &old, None)).await;
         };
-        let (scaled_up, new_rs) = Box::pin(self.reconcile_new_rs(&old, &new_rs, d)).await?;
-        if scaled_up {
-            return Box::pin(self.sync_rollout_status(d, &old, Some(&*new_rs))).await;
-        }
-        let (scaled_down, old) = Box::pin(self.reconcile_old_rss(old, &new_rs, d)).await?;
-        if scaled_down {
-            return Box::pin(self.sync_rollout_status(d, &old, Some(&*new_rs))).await;
-        }
-        if deployment_complete(d, &d.status) {
-            Box::pin(self.cleanup(&old, d)).await?;
-        }
-        Box::pin(self.sync_rollout_status(d, &old, Some(&*new_rs))).await
+        let reconciled = Box::pin(self.reconcile_rolling(d, &mut old, &mut new_rs)).await;
+        self.sync_rollout_status_after(reconciled, d, &old, Some(&*new_rs))
+            .await
     }
 
     /// Upstream `oldPodsRunning` over `getPodMapForDeployment`: `true` while
@@ -1329,6 +1361,24 @@ where
         })
     }
 
+    /// Upstream `scaleDownOldReplicaSetsForRecreate`.
+    async fn scale_down_old_for_recreate(
+        &self,
+        old: &mut [RsRef],
+        d: &DObj,
+    ) -> Result<bool, ControllerError> {
+        let mut scaled_down = false;
+        for slot in old {
+            if rs_spec_replicas(slot) == 0 {
+                continue;
+            }
+            let (scaled, updated) = Box::pin(self.scale_rs(slot, 0, d)).await?;
+            scaled_down |= scaled;
+            *slot = updated;
+        }
+        Ok(scaled_down)
+    }
+
     /// Upstream `rolloutRecreate`.
     async fn rollout_recreate(
         &self,
@@ -1337,32 +1387,31 @@ where
     ) -> Result<ReconcileAction, ControllerError> {
         let (mut new_rs, mut old) =
             Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, false)).await?;
-        let mut scaled_down = false;
-        for slot in &mut old {
-            if rs_spec_replicas(slot) == 0 {
-                continue;
-            }
-            let (scaled, updated) = Box::pin(self.scale_rs(slot, 0, d)).await?;
-            scaled_down |= scaled;
-            *slot = updated;
-        }
-        if scaled_down {
-            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_deref())).await;
-        }
-        if self.old_pods_running(d, new_rs.as_deref(), &old, &rs_list) {
-            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_deref())).await;
+        let scaled_down = Box::pin(self.scale_down_old_for_recreate(&mut old, d)).await;
+        // Old Pods must be gone before the new ReplicaSet is scaled up.
+        if !matches!(scaled_down, Ok(false))
+            || self.old_pods_running(d, new_rs.as_deref(), &old, &rs_list)
+        {
+            return self
+                .sync_rollout_status_after(scaled_down.map(|_| ()), d, &old, new_rs.as_deref())
+                .await;
         }
         if new_rs.is_none() {
             (new_rs, old) = Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
         }
-        if let Some(rs) = new_rs.as_ref() {
-            let (_, updated) = Box::pin(self.scale_rs(rs, d_replicas(d), d)).await?;
-            new_rs = Some(updated);
+        let mut reconciled = Ok(());
+        if let Some(rs) = new_rs.as_mut() {
+            let scaled = Box::pin(self.scale_rs(rs, d_replicas(d), d)).await;
+            match scaled {
+                Ok((_, updated)) => *rs = updated,
+                Err(err) => reconciled = Err(err),
+            }
         }
-        if deployment_complete(d, &d.status) {
+        if reconciled.is_ok() && deployment_complete(d, &d.status) {
             Box::pin(self.cleanup(&old, d)).await?;
         }
-        Box::pin(self.sync_rollout_status(d, &old, new_rs.as_deref())).await
+        self.sync_rollout_status_after(reconciled, d, &old, new_rs.as_deref())
+            .await
     }
 
     /// Upstream `syncDeployment`.
