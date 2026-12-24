@@ -419,7 +419,10 @@ async fn e2e_deferred_resize_sets_scheduler_evaluation_completed() {
         .pods
         .recorded_calls()
         .into_iter()
-        .filter(|c| !matches!(c.verb, MockVerb::List | MockVerb::Watch | MockVerb::Get))
+        .filter(|c| {
+            use MockVerb::{Get, GetSubresource, List, Watch};
+            !matches!(c.verb, List | Watch | Get | GetSubresource)
+        })
         .map(|c| (c.verb, c.path))
         .collect();
     let path = "/api/v1/namespaces/default/pods/web/status".to_owned();

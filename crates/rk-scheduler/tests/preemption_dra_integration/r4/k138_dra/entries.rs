@@ -421,22 +421,27 @@ fn devices_take_from_the_node_capacity() {
     let want = entries(&[("", total, total), ("app", &[("memory", "10Mi")], total)]);
     assert_eq!(recorded(&req), Some(want.clone()));
 
-    // 7 of 10 cpu are gone.
-    add_pod(&mut c, pod("ns", "big", "4", "1Gi"));
+    // 7 of 10 cpu are gone, first with the assumed pod.
+    let big = pod("ns", "big", "4", "1Gi");
+    add_pod(&mut c, big.clone());
     assert_eq!(refused(&mut c), "Insufficient cpu.");
     assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound));
     let mut running = on_node(p, "n1");
     running.status.extra_node_allocatable_resources = want;
     add_pod(&mut c, running.clone());
     clock.advance(Duration::from_secs(600));
-    add_pod(&mut c, pod("ns", "big2", "4", "1Gi"));
     assert_eq!(refused(&mut c), "Insufficient cpu.");
-    add_pod(&mut c, pod("ns", "small", "3", "1Gi"));
-    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
 
     // All of it comes back with the pod.
-    c.on_pod_event(&deleted(PodObject(bump(running))));
+    c.on_pod_event(&deleted(PodObject(bump(running.clone()))));
     clock.advance(Duration::from_secs(600));
+    assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+
+    // The other 3 cpu are free.
+    c.on_pod_event(&deleted(PodObject(on_node(big, "n1"))));
+    running.metadata.uid = "uid-again".to_owned();
+    add_pod(&mut c, bump(running));
+    add_pod(&mut c, pod("ns", "small", "3", "1Gi"));
     assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
 }
 
