@@ -243,20 +243,21 @@ where
             exact: false,
             options: ClientOptions::write(&info.query),
         };
-        self.bind_with_route(
-            crate::admission::BindingRoute::LegacyBindings,
-            info.namespace,
-            &b.metadata.name,
-            &b,
-            &w,
-        )
-        .await?;
+        let rv = self
+            .bind_with_route(
+                crate::admission::BindingRoute::LegacyBindings,
+                info.namespace,
+                &b.metadata.name,
+                &b,
+                &w,
+            )
+            .await?;
         with_warnings(
             status_reply(
                 n,
                 wants_pretty(n, &info.query, req.user_agent),
                 201,
-                &created_status(),
+                &created_status(rv),
             ),
             warnings,
         )

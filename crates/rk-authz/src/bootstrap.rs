@@ -245,7 +245,7 @@ pub fn node_rules() -> Vec<PolicyRule> {
             &[STORAGE],
             &["csinodes"],
         ),
-        // `CSIVolumeHealth` (csinodes/status) is default-off in v1.37.
+        // `CSIVolumeHealth` (csinodes/status) is default-off in v1.38.
         rule(READ, &[NODE], &["runtimeclasses"]),
         // DynamicResourceAllocation (default-on).
         rule(&["get"], &[RESOURCE], &["resourceclaims"]),
@@ -342,7 +342,7 @@ fn aggregate_to_edit_rules() -> Vec<PolicyRule> {
         rule(WRITE, &[NETWORKING], &["networkpolicies", "ingresses"]),
         rule(READ_WRITE, &[COORDINATION], &["leases"]),
         // DynamicResourceAllocation (default-on); GenericWorkload,
-        // CompositePodGroup and EvictionRequestAPI are default-off in v1.37.
+        // CompositePodGroup and EvictionRequestAPI are default-off in v1.38.
         rule(
             WRITE,
             &[RESOURCE],
@@ -446,7 +446,7 @@ fn aggregate_to_view_rules() -> Vec<PolicyRule> {
             &["networkpolicies", "ingresses", "ingresses/status"],
         ),
         // DynamicResourceAllocation (default-on); GenericWorkload,
-        // CompositePodGroup and EvictionRequestAPI are default-off in v1.37.
+        // CompositePodGroup and EvictionRequestAPI are default-off in v1.38.
         rule(
             READ,
             &[RESOURCE],
@@ -493,7 +493,7 @@ fn scheduler_rules() -> Vec<PolicyRule> {
         // DynamicResourceAllocation (default-on) and its default-on sub-gates
         // DRAExtendedResource, DRADeviceTaintRules,
         // DRAResourceClaimGranularStatusAuthorization. GenericWorkload and
-        // CompositePodGroup are default-off in v1.37.
+        // CompositePodGroup are default-off in v1.38.
         rule(READ, &[RESOURCE], &["deviceclasses"]),
         rule(READ_UPDATE, &[RESOURCE], &["resourceclaims"]),
         rule(READ_UPDATE, &[RESOURCE], &["resourceclaims/status"]),
@@ -535,7 +535,7 @@ fn controller_manager_rules() -> Vec<PolicyRule> {
 }
 
 /// Upstream bootstrap `ClusterRole`s (`ClusterRoles()`), in upstream order,
-/// with the v1.37 default feature-gate state (`testdata/cluster-roles.yaml`).
+/// with the v1.38 default feature-gate state (`testdata/cluster-roles.yaml`).
 #[must_use]
 pub fn cluster_roles() -> Vec<ClusterRole> {
     let mut out = vec![
@@ -569,7 +569,7 @@ pub fn cluster_roles() -> Vec<ClusterRole> {
             &[],
             vec![
                 // `/flagz` (ComponentFlagz) and `/statusz` (ComponentStatusz)
-                // are default-on in v1.37.
+                // are default-on in v1.38.
                 urls(
                     &["get"],
                     &[
@@ -816,9 +816,8 @@ fn system_component_roles() -> Vec<ClusterRole> {
             vec![
                 rule(&["list", "watch"], &[LEGACY], &["services", "endpoints"]),
                 rule(READ, &[LEGACY], &["nodes"]),
-                events_rule(),
-                // MultiCIDRServiceAllocator (default-on).
                 rule(&["list", "watch"], &[NETWORKING], &["servicecidrs"]),
+                events_rule(),
                 rule(&["list", "watch"], &[DISCOVERY], &["endpointslices"]),
             ],
         ),
@@ -1075,7 +1074,7 @@ mod tests {
         }
     }
 
-    /// Object counts of upstream v1.37.3 `bootstrappolicy/testdata/*.yaml`
+    /// Object counts of upstream v1.38.0 `bootstrappolicy/testdata/*.yaml`
     /// (default feature gates), and upstream's sorted-set rule lists.
     #[test]
     fn matches_upstream_golden_shape() {

@@ -94,7 +94,7 @@ pub fn resource_list_of(
 ) -> ApiResult<APIResourceList> {
     let v = snap
         .served_version(group, version)
-        .ok_or_else(ApiError::route_not_found)?;
+        .ok_or_else(ApiError::page_not_found)?;
     let mut resources = Vec::with_capacity(v.resources.len() * 2);
     for r in &v.resources {
         api_resources(r, &mut resources);
@@ -159,7 +159,7 @@ pub fn group_of(snap: &CatalogSnapshot, name: &str) -> ApiResult<APIGroup> {
     let g = snap
         .served_group(name)
         .filter(|g| !g.name.is_empty())
-        .ok_or_else(ApiError::route_not_found)?;
+        .ok_or_else(ApiError::page_not_found)?;
     let mut out = api_group(g);
     out.type_meta = TypeMeta::new("v1", "APIGroup");
     Ok(out)

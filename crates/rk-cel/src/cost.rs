@@ -1420,6 +1420,16 @@ fn type_key_worst_case_size(ty: &CelType) -> u64 {
     }
 }
 
+/// Result of a URL accessor on `url(s)`, `s` being at most `source` bytes (v1.38
+/// `library/cost.go`): no longer than the URL, but for the percent-encoding of
+/// the path, which makes up to three bytes of one.
+fn url_component_size(func: &str, source: u64, res_ty: &CelType) -> NodeSize {
+    let factor = if func == "getEscapedPath" { 3 } else { 1 };
+    let mut out = NodeSize::from_type(res_ty);
+    out.size = out.size.min(source.saturating_mul(factor));
+    out
+}
+
 fn type_iter_worst_case_size(ty: &CelType) -> u64 {
     match unwrap_optional_type(ty) {
         CelType::List(ls) => worst_case_size(&ls.elem),
@@ -3906,8 +3916,23 @@ impl<'a> StaticCostEstimator<'a> {
             "bytes" | "url" if !target.is_present() && arg_ids.len() == 1 => {
                 (1, NodeSize::leaf(arg0_ns.size))
             }
+            "getScheme" | "getHost" | "getHostname" | "getPort" | "getEscapedPath" | "getQuery"
+                if self.is_url_call(target) =>
+            {
+                (1, url_component_size(func, recv_ns.size, res_ty))
+            }
             _ => (1, NodeSize::from_type(res_ty)),
         }
+    }
+
+    /// Whether `id` is `url(...)` itself. Any other URL (a list element, an
+    /// optional) may have the size of its opaque type, which bounds nothing.
+    fn is_url_call(&self, id: ExprId) -> bool {
+        matches!(
+            self.arena.node(id),
+            Some(Expr::Call { target, func, .. })
+                if !target.is_present() && self.arena.str_at(func) == "url"
+        )
     }
 
     fn estimate_size_op(

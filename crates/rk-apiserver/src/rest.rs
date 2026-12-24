@@ -660,10 +660,16 @@ pub(crate) fn status_reply(
     Ok(r)
 }
 
-/// `Status{status: Success}` returned by `pods/binding` / `pods/eviction`.
-pub(crate) fn created_status() -> Status {
+/// `Status{status: Success}` returned by `pods/binding` / `pods/eviction`,
+/// at the revision of the Pod write (`pkg/registry/core/pod/storage/storage.go:214-219`,
+/// `eviction.go:321-326`).
+pub(crate) fn created_status(resource_version: String) -> Status {
     Status {
         type_meta: TypeMeta::new("v1", "Status"),
+        metadata: ListMeta {
+            resource_version,
+            ..ListMeta::default()
+        },
         status: "Success".to_owned(),
         code: 201,
         ..Status::default()
@@ -1220,6 +1226,7 @@ pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
     ListParams {
         label_selector: q.label_selector.to_owned(),
         field_selector: q.field_selector.to_owned(),
+        shard_selector: q.shard_selector.to_owned(),
         resource_version: q.resource_version.to_owned(),
         resource_version_match: q.resource_version_match,
         resource_version_match_raw: q.resource_version_match_raw().to_owned(),
@@ -1513,15 +1520,21 @@ pub(crate) fn observed_dry_run(
     info.query.dry_run()
 }
 
-fn deleted_status_erased(def: &ResourceDef, obj: &dyn DynApiObj) -> Status {
-    let m = obj.meta();
+/// `Store.finalizeDelete` of a kind without `ReturnDeletedObject`: the
+/// deleted object's identity and, since v1.38, the revision of its removal
+/// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1531-1554`).
+pub(crate) fn deleted_status(group: &str, resource: &str, m: &rk_api_meta::ObjectMeta) -> Status {
     Status {
         type_meta: TypeMeta::new("v1", "Status"),
+        metadata: ListMeta {
+            resource_version: m.resource_version.clone(),
+            ..ListMeta::default()
+        },
         status: "Success".to_owned(),
         details: Some(Box::new(StatusDetails {
             name: m.name.clone(),
-            group: def.group.to_owned(),
-            kind: def.resource.to_owned(),
+            group: group.to_owned(),
+            kind: resource.to_owned(),
             uid: m.uid.clone(),
             ..StatusDetails::default()
         })),
@@ -3179,7 +3192,7 @@ where
             NonResourcePath::Healthz => (Health::Healthz, "/healthz"),
             NonResourcePath::Livez => (Health::Livez, "/livez"),
             NonResourcePath::Readyz => (Health::Readyz, "/readyz"),
-            _ => return Err(ApiError::route_not_found()),
+            _ => return Err(ApiError::page_not_found()),
         };
         if let Some(e) = query_err {
             return Err(ApiError::wire(&e));
@@ -3196,6 +3209,9 @@ where
             state.storage = self.storage_health().await.err();
         }
         let h = discovery::health(kind, sub, query, &state);
+        if h.code == 404 {
+            return Err(ApiError::page_not_found());
+        }
         let mut r = RestResponse {
             code: h.code,
             content_type: "text/plain; charset=utf-8",
@@ -3285,7 +3301,7 @@ where
                 ("apis", g, v) => {
                     message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, g, v)?)
                 }
-                _ => Err(ApiError::route_not_found()),
+                _ => Err(ApiError::page_not_found()),
             }?
         };
         if let RestReply::Response(r) = &mut reply {
@@ -3314,7 +3330,7 @@ where
             ("apis", g, v) => {
                 LegacyDiscoveryKey::ResourceList(g.to_owned(), v.to_owned(), n.format)
             }
-            _ => return Err(ApiError::route_not_found()),
+            _ => return Err(ApiError::page_not_found()),
         };
         let cached = snap
             .caches
@@ -3465,7 +3481,7 @@ where
             if let Some(reply) = self.try_empty_crd_list(info, query_err.as_ref(), req)? {
                 return Ok(reply);
             }
-            return Err(ApiError::route_not_found());
+            return Err(self.unserved_resource(info));
         };
         if !route_ok(def, info, self.token_issuer.is_some()) {
             return Err(ApiError::route_not_found());
@@ -3587,6 +3603,23 @@ where
         out
     }
 
+    /// The `404` of a resource neither built in nor a CRD's.
+    #[cold]
+    #[inline(never)]
+    fn unserved_resource(&self, info: &RequestInfo<'_>) -> ApiError {
+        if registry::installs_group_version(
+            info.api_group,
+            info.api_version,
+            self.crds.is_some(),
+            self.aggregation.is_some(),
+            self.dynamic_resources,
+        ) {
+            ApiError::route_not_found()
+        } else {
+            ApiError::page_not_found()
+        }
+    }
+
     /// A request for a resource no built-in serves: follow persisted CRD
     /// changes (`503` until the first load succeeded), then serve the
     /// custom resource of the current snapshot.
@@ -3606,7 +3639,7 @@ where
                 .resolve(info.api_group, info.api_version, info.resource)
         });
         let Some((crd, ver)) = cr else {
-            return Err(ApiError::route_not_found());
+            return Err(self.unserved_resource(info));
         };
         self.cr_resource(
             info,
@@ -4184,6 +4217,7 @@ where
         let p = WatchParams {
             label_selector: q.label_selector.to_owned(),
             field_selector,
+            shard_selector: q.shard_selector.to_owned(),
             resource_version: q.resource_version.to_owned(),
             send_initial_events: q.send_initial_events(),
             allow_bookmarks: q.allow_watch_bookmarks(),
@@ -4254,17 +4288,16 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("CreateOptions", c.q().field_manager)?;
         let w = c.write_opts();
-        let warnings = if c.info.subresource == "binding" {
+        let (rv, warnings) = if c.info.subresource == "binding" {
             let (b, warnings) = decode_body::<Binding>(c.req, c.q())?;
-            self.bind(ns, c.name(), &b, &w).await?;
-            warnings
+            (self.bind(ns, c.name(), &b, &w).await?, warnings)
         } else {
             let (e, warnings) = decode_body::<Eviction>(c.req, c.q())?;
-            Box::pin(self.evict(ns, c.name(), &e, &w)).await?;
-            warnings
+            let rv = Box::pin(self.evict(ns, c.name(), &e, &w)).await?;
+            (rv, warnings)
         };
         with_warnings(
-            status_reply(n, c.pretty(n), 201, &created_status()),
+            status_reply(n, c.pretty(n), 201, &created_status(rv)),
             warnings,
         )
     }
@@ -4546,9 +4579,12 @@ where
             .delete_with_erased(ops, ns, c.name(), &opts, &w, true)
             .await?
         {
-            DeleteOutcome::Deleted(o) if !ops.def.return_deleted => {
-                status_reply(n, c.pretty(n), 200, &deleted_status_erased(ops.def, &*o))
-            }
+            DeleteOutcome::Deleted(o) if !ops.def.return_deleted => status_reply(
+                n,
+                c.pretty(n),
+                200,
+                &deleted_status(ops.def.group, ops.def.resource, o.meta()),
+            ),
             DeleteOutcome::Deleted(o) | DeleteOutcome::Unfilled(o) => {
                 self.object_reply_erased(ops, c, n, 200, &*o, Vec::new())
             }

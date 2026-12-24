@@ -278,6 +278,11 @@ const SEND_INITIAL_EVENTS: Param = p(
     "boolean",
     "`sendInitialEvents=true` may be set together with `watch=true`. In that case, the watch stream will begin with synthetic events to produce the current state of objects in the collection. Once all such events have been sent, a synthetic \"Bookmark\" event will be sent.",
 );
+const SHARD_SELECTOR: Param = p(
+    "shardSelector",
+    "string",
+    "shardSelector restricts the list of returned objects using a CEL-based shard selector expression. The format uses the shardRange() function combined with || (logical OR) to specify one or more hash ranges:\n\n  shardRange(object.metadata.uid, '0x0', '0x8000000000000000')\n  shardRange(object.metadata.uid, '0x0', '0x8000000000000000') || shardRange(object.metadata.uid, '0x8000000000000000', '0x10000000000000000')\n\nField paths use CEL-style object-rooted syntax (e.g. \"object.metadata.uid\"), NOT the fieldSelector format (\"metadata.uid\"). Currently supported paths:\n  - object.metadata.uid\n  - object.metadata.namespace\n\nhexStart and hexEnd are single-quoted CEL string literals with a '0x' prefix, defining the inclusive lower and exclusive upper bounds over the 64-bit FNV-1a hash space. The full range is [0x0, 0x10000000000000000), where the exclusive upper bound equals 2^64.\n\nExamples:\n  2-shard split:\n    shard 0: shardRange(object.metadata.uid, '0x0000000000000000', '0x8000000000000000')\n    shard 1: shardRange(object.metadata.uid, '0x8000000000000000', '0x10000000000000000')\n  4-shard split:\n    shard 0: shardRange(object.metadata.uid, '0x0000000000000000', '0x4000000000000000')\n    shard 1: shardRange(object.metadata.uid, '0x4000000000000000', '0x8000000000000000')\n    shard 2: shardRange(object.metadata.uid, '0x8000000000000000', '0xc000000000000000')\n    shard 3: shardRange(object.metadata.uid, '0xc000000000000000', '0x10000000000000000')\n\nThis is a beta field and is enabled by default via the ShardedListAndWatch feature gate.",
+);
 const TIMEOUT_SECONDS: Param = p(
     "timeoutSeconds",
     "integer",
@@ -334,7 +339,7 @@ const PRETTY: Param = p(
     "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).",
 );
 
-const LIST_PARAMS: [Param; 10] = [
+const LIST_PARAMS: [Param; 11] = [
     ALLOW_WATCH_BOOKMARKS,
     CONTINUE,
     FIELD_SELECTOR,
@@ -343,12 +348,13 @@ const LIST_PARAMS: [Param; 10] = [
     RESOURCE_VERSION,
     RESOURCE_VERSION_MATCH,
     SEND_INITIAL_EVENTS,
+    SHARD_SELECTOR,
     TIMEOUT_SECONDS,
     WATCH,
 ];
 /// List parameters of a resource served without watch
 /// ([`ResourceInfo::json_only`]): [`LIST_PARAMS`] minus `watch`,
-/// `allowWatchBookmarks` and `sendInitialEvents`.
+/// `allowWatchBookmarks`, `sendInitialEvents` and `shardSelector`.
 const LIST_PARAMS_NO_WATCH: [Param; 7] = [
     CONTINUE,
     FIELD_SELECTOR,
@@ -367,7 +373,7 @@ const DELETE_PARAMS: [Param; 5] = [
     ORPHAN_DEPENDENTS,
     PROPAGATION_POLICY,
 ];
-const DELETE_COLLECTION_PARAMS: [Param; 13] = [
+const DELETE_COLLECTION_PARAMS: [Param; 14] = [
     CONTINUE,
     DRY_RUN,
     FIELD_SELECTOR,
@@ -380,6 +386,7 @@ const DELETE_COLLECTION_PARAMS: [Param; 13] = [
     RESOURCE_VERSION,
     RESOURCE_VERSION_MATCH,
     SEND_INITIAL_EVENTS,
+    SHARD_SELECTOR,
     TIMEOUT_SECONDS,
 ];
 
@@ -1184,7 +1191,7 @@ const LOG_PARAMS: [Param; 10] = [
     p(
         "stream",
         "string",
-        "Specify which container log stream to return to the client. Acceptable values are \"All\", \"Stdout\" and \"Stderr\". If not specified, \"All\" is used, and both stdout and stderr are returned interleaved. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\". Its use requires the PodLogsQuerySplitStreams feature gate (disabled).",
+        "stream specifies which container log stream to return to the client. Acceptable values are \"All\", \"Stdout\" and \"Stderr\". If not specified, \"All\" is used, and both stdout and stderr are returned interleaved. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\". Its use requires the PodLogsQuerySplitStreams feature gate (disabled).",
     ),
     p(
         "tailLines",
@@ -1785,5 +1792,24 @@ mod tests {
         let gv = GvCtx::new("rbac.authorization.k8s.io", "v1");
         assert_eq!(gv.tag, "rbacAuthorization_v1");
         assert_eq!(gv.prefix, "RbacAuthorizationV1");
+    }
+
+    /// `api/openapi-spec/swagger.json` at v1.38.0, `get` / `delete` of
+    /// `/api/v1/namespaces/{namespace}/configmaps` (`pretty` is the path's).
+    #[test]
+    fn collection_parameters_are_those_of_v1_38() {
+        let names = |ps: &[Param]| ps.iter().map(|p| p.name).collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            names(&LIST_PARAMS),
+            "allowWatchBookmarks continue fieldSelector labelSelector limit resourceVersion \
+             resourceVersionMatch sendInitialEvents shardSelector timeoutSeconds watch"
+        );
+        assert_eq!(
+            names(&DELETE_COLLECTION_PARAMS),
+            "continue dryRun fieldSelector gracePeriodSeconds \
+             ignoreStoreReadErrorWithClusterBreakingPotential labelSelector limit \
+             orphanDependents propagationPolicy resourceVersion resourceVersionMatch \
+             sendInitialEvents shardSelector timeoutSeconds"
+        );
     }
 }

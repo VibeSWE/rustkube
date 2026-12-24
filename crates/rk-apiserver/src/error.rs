@@ -331,6 +331,18 @@ impl ApiError {
         boxed(s)
     }
 
+    /// The end of upstream's handler delegation chain: nothing serves the
+    /// path. Since v1.38 a `Status` instead of plain text
+    /// (`staging/src/k8s.io/apiserver/pkg/util/notfoundhandler/not_found_handler.go:56-66`).
+    /// An unknown resource of a built-in group-version never gets there:
+    /// go-restful answers it with [`Self::route_not_found`].
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn page_not_found() -> Self {
+        boxed(Status::failure(404, "NotFound", "404 page not found"))
+    }
+
     /// `errors.NewForbidden`.
     #[cold]
     #[inline(never)]

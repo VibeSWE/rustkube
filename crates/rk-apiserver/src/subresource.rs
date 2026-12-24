@@ -709,14 +709,15 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// POST `pods/{name}/binding`.
+    /// POST `pods/{name}/binding`; returns the bound Pod's
+    /// `resourceVersion` (the stored one in a dry run).
     pub async fn bind(
         &self,
         ns: &str,
         name: &str,
         b: &Binding,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<String> {
         self.bind_with_route(BindingRoute::PodSubresource, ns, name, b, w)
             .await
     }
@@ -734,7 +735,7 @@ impl<S: KvStore> ApiPipeline<S> {
         name: &str,
         b: &Binding,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<String> {
         if route == BindingRoute::PodSubresource
             && !b.metadata.name.is_empty()
             && b.metadata.name != name
@@ -789,10 +790,10 @@ impl<S: KvStore> ApiPipeline<S> {
             let (entry, old) = self.fetch_obj::<Pod>(ns, &target_name).await?;
             let mut new = apply_binding_to_pod(&target_name, &key, &b, &old, self.now())?;
             if w.dry_run {
-                return Ok(());
+                return Ok(rv_string(entry.mod_rev));
             }
             let value = encode_stored(&mut new)?;
-            if self
+            if let Some(rev) = self
                 .write::<Pod>(
                     &target_name,
                     &key,
@@ -800,23 +801,23 @@ impl<S: KvStore> ApiPipeline<S> {
                     crate::pipeline::put_value::<Pod>(value),
                 )
                 .await?
-                .is_some()
             {
-                return Ok(());
+                return Ok(rv_string(rev));
             }
         }
         Err(ApiError::conflict_modified(qr::<Pod>(), &target_name))
     }
 
     /// POST `pods/{name}/eviction`: PDB-guarded delete (see the module
-    /// docs for the exact upstream flow).
+    /// docs for the exact upstream flow). Returns the `resourceVersion` of
+    /// the deleted (or now terminating) Pod.
     pub async fn evict(
         &self,
         ns: &str,
         name: &str,
         ev: &Eviction,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<String> {
         // Upstream order (`create.go:182-206`, `eviction.go:130-157`):
         // mutating admission over the Eviction the client sent, under the
         // client's `CreateOptions` and the query `dryRun`; then the storage's
@@ -875,13 +876,13 @@ impl<S: KvStore> ApiPipeline<S> {
             if can_ignore_pdb(&pod) {
                 match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                     Err(e) if e.code() == 409 && !user_rv => continue,
-                    r => return r.map(drop),
+                    r => return r.map(|out| self.evicted_rv(&out)),
                 }
             }
             let Some((entry, pdb)) = self.pod_pdb(ns, &pod).await? else {
                 match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                     Err(e) if e.code() == 409 && !user_rv => continue,
-                    r => return r.map(drop),
+                    r => return r.map(|out| self.evicted_rv(&out)),
                 }
             };
             let pdb_name = pdb.metadata.name.clone();
@@ -922,10 +923,28 @@ impl<S: KvStore> ApiPipeline<S> {
                 // The pod changed after the budget was charged: re-read it
                 // and reconcile (the charge is not repeated).
                 Err(e) if e.code() == 409 && !user_rv => {}
-                r => return r.map(drop),
+                r => return r.map(|out| self.evicted_rv(&out)),
             }
         }
         Err(ApiError::conflict_modified(qr::<Pod>(), name))
+    }
+
+    /// The `resourceVersion` an eviction's `Status` carries: the DELETE's,
+    /// or, for a Pod another client removed meanwhile, the revision it was
+    /// found gone at (`setRVFromNotFound`,
+    /// `staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:703-721`;
+    /// the eviction storage has `ReturnDeletedObject` off).
+    fn evicted_rv(&self, out: &crate::pipeline::DeleteOutcome<Pod>) -> String {
+        match out {
+            crate::pipeline::DeleteOutcome::Deleted(p)
+                if p.metadata.resource_version.is_empty() =>
+            {
+                rv_string(self.store.current_revision())
+            }
+            crate::pipeline::DeleteOutcome::Deleted(p)
+            | crate::pipeline::DeleteOutcome::Pending(p)
+            | crate::pipeline::DeleteOutcome::Unfilled(p) => p.metadata.resource_version.clone(),
+        }
     }
 
     /// Upstream `addConditionAndDeletePod`: unless dry-run, first writes
@@ -1089,6 +1108,24 @@ impl<S: KvStore> ApiPipeline<S> {
 mod tests {
     use super::*;
     use rk_api_meta::Time;
+
+    /// `TestStoreDeleteRaceRV`: a Pod removed by someone else has no
+    /// revision of its own; the eviction reports the one it was gone at.
+    #[test]
+    fn an_eviction_of_a_pod_already_gone_reports_the_store_revision() {
+        use crate::pipeline::DeleteOutcome;
+        let api = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        let at = |rv: &str| {
+            let mut p = Pod::default();
+            rv.clone_into(&mut p.metadata.resource_version);
+            p
+        };
+        let head = rv_string(api.store.current_revision());
+        assert_eq!(api.evicted_rv(&DeleteOutcome::Deleted(at(""))), head);
+        assert_eq!(api.evicted_rv(&DeleteOutcome::Deleted(at("7"))), "7");
+        assert_eq!(api.evicted_rv(&DeleteOutcome::Pending(at("8"))), "8");
+        assert_eq!(api.evicted_rv(&DeleteOutcome::Unfilled(at(""))), "");
+    }
 
     fn leased(status: &str, at: i64) -> Pod {
         let mut p = Pod::default();

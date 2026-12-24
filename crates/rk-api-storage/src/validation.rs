@@ -1,5 +1,5 @@
 //! `storage.k8s.io/v1` validation: ports of
-//! `k8s.io/kubernetes/pkg/apis/storage/validation` (Kubernetes v1.37.3) for
+//! `k8s.io/kubernetes/pkg/apis/storage/validation` (Kubernetes v1.38.0) for
 //! StorageClass, CSIDriver, CSINode, CSIStorageCapacity, VolumeAttachment and
 //! VolumeAttributesClass.
 //!
@@ -273,29 +273,27 @@ pub fn validate_storage_class_update(new: &StorageClass, old: &StorageClass) -> 
         &metadata_path(),
     ));
     let empty = BTreeMap::new();
-    errs.append(validate_immutable_field(
+    errs.append(validate_declared_immutable(
         new.parameters.as_ref().unwrap_or(&empty),
         old.parameters.as_ref().unwrap_or(&empty),
         &FieldPath::new("parameters"),
-        || BadValue::string_map(new.parameters.as_ref()),
     ));
-    errs.append(validate_immutable_field(
-        &new.provisioner,
-        &old.provisioner,
-        &FieldPath::new("provisioner"),
-        || BadValue::from(&new.provisioner),
-    ));
-    errs.append(validate_immutable_field(
+    if !new.provisioner.is_empty() {
+        errs.append(validate_declared_immutable(
+            &new.provisioner,
+            &old.provisioner,
+            &FieldPath::new("provisioner"),
+        ));
+    }
+    errs.append(validate_declared_immutable(
         &new.reclaim_policy,
         &old.reclaim_policy,
         &FieldPath::new("reclaimPolicy"),
-        || BadValue::opt_str(new.reclaim_policy.as_deref()),
     ));
-    errs.append(validate_immutable_field(
+    errs.append(validate_declared_immutable(
         &new.volume_binding_mode,
         &old.volume_binding_mode,
         &FieldPath::new("volumeBindingMode"),
-        || BadValue::opt_str(new.volume_binding_mode.as_deref()),
     ));
     errs
 }
@@ -442,7 +440,7 @@ pub fn validate_volume_attachment_update(
         &new.spec,
         &old.spec,
         &FieldPath::new("spec"),
-        || BadValue::Omitted,
+        || BadValue::Null,
     ));
     errs
 }
@@ -670,7 +668,7 @@ fn validate_csi_driver_spec(spec: &CSIDriverSpec, path: &FieldPath) -> ErrorList
     const FS_GROUP_POLICIES: [&str; 3] = ["File", "None", "ReadWriteOnceWithFSType"];
     let mut errs = ErrorList::new();
     for (name, unset) in [
-        ("attachedRequired", spec.attach_required.is_none()),
+        ("attachRequired", spec.attach_required.is_none()),
         ("podInfoOnMount", spec.pod_info_on_mount.is_none()),
         ("storageCapacity", spec.storage_capacity.is_none()),
     ] {
@@ -741,7 +739,7 @@ pub fn validate_csi_driver(d: &CSIDriver) -> ErrorList {
 }
 
 /// `ValidateCSIDriverUpdate`: `attachRequired` and `volumeLifecycleModes`
-/// are immutable (upstream reports the former as `spec.attachedRequired`).
+/// are immutable.
 #[must_use]
 pub fn validate_csi_driver_update(new: &CSIDriver, old: &CSIDriver) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
@@ -750,18 +748,17 @@ pub fn validate_csi_driver_update(new: &CSIDriver, old: &CSIDriver) -> ErrorList
     errs.append(validate_immutable_field(
         &new.spec.attach_required,
         &old.spec.attach_required,
-        &sp.child("attachedRequired"),
+        &sp.child("attachRequired"),
         || {
             new.spec
                 .attach_required
                 .map_or(BadValue::Null, BadValue::Bool)
         },
     ));
-    errs.append(validate_immutable_field(
+    errs.append(validate_declared_immutable(
         &new.spec.volume_lifecycle_modes,
         &old.spec.volume_lifecycle_modes,
         &sp.child("volumeLifecycleModes"),
-        || BadValue::string_list(Some(new.spec.volume_lifecycle_modes.as_slice())),
     ));
     errs
 }
@@ -797,11 +794,16 @@ pub fn validate_csi_storage_capacity_with_options(
         opts,
         &FieldPath::new("nodeTopology"),
     ));
-    errs.append(invalid_each(
-        &FieldPath::new("storageClassName"),
-        &c.storage_class_name,
-        name_is_dns_subdomain(&c.storage_class_name, false),
-    ));
+    let class_path = FieldPath::new("storageClassName");
+    if c.storage_class_name.is_empty() {
+        errs.push(FieldError::required(&class_path, ""));
+    } else {
+        errs.append(invalid_each(
+            &class_path,
+            &c.storage_class_name,
+            name_is_dns_subdomain(&c.storage_class_name, false),
+        ));
+    }
     if let Some(q) = &c.capacity {
         errs.append(validate_nonnegative_quantity(
             q,
@@ -998,9 +1000,9 @@ mod tests {
         assert_eq!(
             bodies(&validate_storage_class_update(&new, &old)),
             [
-                "parameters: Invalid value: {\"a\":\"b\"}: field is immutable",
-                "provisioner: Invalid value: \"other.io/prov\": field is immutable",
-                "reclaimPolicy: Invalid value: \"Retain\": field is immutable",
+                "parameters: Invalid value: null: field is immutable",
+                "provisioner: Invalid value: null: field is immutable",
+                "reclaimPolicy: Invalid value: null: field is immutable",
             ]
         );
     }
@@ -1035,7 +1037,7 @@ mod tests {
         new.spec.node_name = "node-2".to_owned();
         assert_eq!(
             bodies(&validate_volume_attachment_update(&new, &old)),
-            ["spec: Invalid value: field is immutable"]
+            ["spec: Invalid value: null: field is immutable"]
         );
         let mut status = old.clone();
         status.status.attach_error = Some(Box::new(VolumeError {
@@ -1107,14 +1109,21 @@ mod tests {
                 "spec.tokenRequests[1].audience: Duplicate value: \"a\"",
             ]
         );
+        // v1.38 fixed the path (`spec.attachedRequired` before).
+        let mut unset = d.clone();
+        unset.spec.attach_required = None;
+        assert_eq!(
+            bodies(&validate_csi_driver(&unset)),
+            ["spec.attachRequired: Required value"]
+        );
         let mut new = d.clone();
         new.spec.attach_required = Some(false);
         new.spec.volume_lifecycle_modes = vec!["Ephemeral".to_owned()];
         assert_eq!(
             bodies(&validate_csi_driver_update(&new, &d)),
             [
-                "spec.attachedRequired: Invalid value: false: field is immutable",
-                "spec.volumeLifecycleModes: Invalid value: [\"Ephemeral\"]: field is immutable",
+                "spec.attachRequired: Invalid value: false: field is immutable",
+                "spec.volumeLifecycleModes: Invalid value: null: field is immutable",
             ]
         );
     }
@@ -1162,6 +1171,12 @@ mod tests {
             ["capacity: Invalid value: \"-1Gi\": must be greater than or equal to 0"]
         );
         c.capacity = None;
+        let mut unnamed = c.clone();
+        unnamed.storage_class_name = String::new();
+        assert_eq!(
+            bodies(&validate_csi_storage_capacity(&unnamed)),
+            ["storageClassName: Required value"]
+        );
         let mut new = c.clone();
         new.storage_class_name = "slow".to_owned();
         assert_eq!(

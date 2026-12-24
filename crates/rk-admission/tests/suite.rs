@@ -23,6 +23,8 @@
 mod cert_and_ingress;
 #[path = "suite/core_v138.rs"]
 mod core_v138;
+#[path = "suite/node_audience.rs"]
+mod node_audience;
 #[path = "suite/policy.rs"]
 mod policy;
 #[path = "suite/psa_quota.rs"]

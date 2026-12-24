@@ -802,6 +802,48 @@ async fn served_r2_f13_kubelet_token_request_for_csi_driver_audience() {
         .expect(201)
         .json;
 
+    // An explicit RBAC grant is the escape hatch for an audience no volume of
+    // the Pod references (`request-serviceaccounts-token-audience`).
+    let rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";
+    admin
+        .post(
+            &format!("{rbac}/roles"),
+            &json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": "node-audience"},
+                "rules": [{
+                    "verbs": ["request-serviceaccounts-token-audience"],
+                    "apiGroups": [""],
+                    "resources": ["granted-aud.example.com"],
+                    "resourceNames": ["default"],
+                }],
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            &format!("{rbac}/rolebindings"),
+            &json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {"name": "node-audience"},
+                "roleRef": {
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "kind": "Role",
+                    "name": "node-audience",
+                },
+                "subjects": [{
+                    "kind": "Group",
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "name": "system:nodes",
+                }],
+            }),
+        )
+        .await
+        .expect(201);
+
     let token_url = "/api/v1/namespaces/default/serviceaccounts/default/token";
     for pod in [&inline_pod, &pvc_pod] {
         let req = |aud: &str| {
@@ -830,6 +872,11 @@ async fn served_r2_f13_kubelet_token_request_for_csi_driver_audience() {
             "expected minted token: {}",
             ok_reply.text
         );
+
+        kubelet
+            .post(token_url, &req("granted-aud.example.com"))
+            .await
+            .expect(201);
 
         let denied = kubelet
             .post(token_url, &req("other-aud.example.com"))

@@ -1,5 +1,5 @@
 //! `scheduling.k8s.io/v1` validation: port of
-//! `k8s.io/kubernetes/pkg/apis/scheduling/validation` (Kubernetes v1.37.3)
+//! `k8s.io/kubernetes/pkg/apis/scheduling/validation` (Kubernetes v1.38.0)
 //! for `PriorityClass`.
 
 use crate::defaults::{PREEMPT_LOWER_PRIORITY, PREEMPT_NEVER};
@@ -102,12 +102,13 @@ pub fn validate_priority_class(pc: &PriorityClass) -> ErrorList {
 pub fn validate_priority_class_update(pc: &PriorityClass, old: &PriorityClass) -> ErrorList {
     let mut errs =
         validate_object_meta_update(&pc.metadata, &old.metadata, &FieldPath::new("metadata"));
-    if pc.value != old.value {
-        errs.push(FieldError::forbidden(
-            &FieldPath::new("value"),
-            "may not be changed in an update.",
-        ));
-    }
+    // `Forbidden: may not be changed in an update.` before v1.38.
+    errs.append(validate_immutable_field(
+        &pc.value,
+        &old.value,
+        &FieldPath::new("value"),
+        || BadValue::from(pc.value),
+    ));
     errs.append(validate_immutable_field(
         &pc.preemption_policy,
         &old.preemption_policy,
@@ -149,7 +150,16 @@ mod tests {
         let mut new = old.clone();
         new.value = 2;
         new.preemption_policy = Some(PREEMPT_NEVER.to_owned());
-        let errs = validate_priority_class_update(&new, &old);
-        assert_eq!(errs.len(), 2, "{errs:?}");
+        let errs: Vec<String> = validate_priority_class_update(&new, &old)
+            .iter()
+            .map(|e| format!("{}: {}", e.field, e.body()))
+            .collect();
+        assert_eq!(
+            errs,
+            [
+                "value: Invalid value: 2: field is immutable",
+                "preemptionPolicy: Invalid value: \"Never\": field is immutable",
+            ]
+        );
     }
 }

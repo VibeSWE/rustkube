@@ -1,5 +1,5 @@
 //! `rbac.authorization.k8s.io/v1` validation: ports of
-//! `k8s.io/kubernetes/pkg/apis/rbac/validation` (Kubernetes v1.37.3).
+//! `k8s.io/kubernetes/pkg/apis/rbac/validation` (Kubernetes v1.38.0).
 //!
 //! Names are path-segment names (`ValidateRBACName`); `roleRef` is immutable.
 
@@ -29,10 +29,8 @@ pub fn validate_rbac_name(name: &str, prefix: bool) -> Vec<String> {
 pub fn validate_policy_rule(rule: &PolicyRule, namespaced: bool, path: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
     if rule.verbs.as_ref().is_none_or(Vec::is_empty) {
-        errs.push(FieldError::required(
-            &path.child("verbs"),
-            "verbs must contain at least one value",
-        ));
+        // Declarative `+k8s:required` (no detail) since v1.38.
+        errs.push(FieldError::required(&path.child("verbs"), ""));
     }
     if !rule.non_resource_urls.is_empty() {
         let p = path.child("nonResourceURLs");
@@ -229,19 +227,9 @@ fn validate_binding_body(
     errs
 }
 
-/// `json.Marshal(rbac.RoleRef)` (internal type: Go field names).
-fn role_ref_json(r: &RoleRef) -> BadValue {
-    BadValue::GoSyntax(format!(
-        "{{\"APIGroup\":{},\"Kind\":{},\"Name\":{}}}",
-        json_quote(&r.api_group),
-        json_quote(&r.kind),
-        json_quote(&r.name)
-    ))
-}
-
-/// `ValidateImmutableField(new.RoleRef, old.RoleRef, "roleRef")`.
+/// Declarative `+k8s:immutable` of `roleRef` (beta since v1.38).
 fn validate_role_ref_unchanged(new: &RoleRef, old: &RoleRef) -> ErrorList {
-    validate_immutable_field(new, old, &FieldPath::new("roleRef"), || role_ref_json(new))
+    validate_declared_immutable(new, old, &FieldPath::new("roleRef"))
 }
 
 /// `ValidateRoleBinding`: `roleRef` names a `Role` / `ClusterRole` of the

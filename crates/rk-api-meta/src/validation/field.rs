@@ -119,6 +119,10 @@ pub enum FieldErrorType {
     TooLong,
     /// `ErrorTypeTooMany`: too many items.
     TooMany,
+    /// `ErrorTypeTooFew`: too few items.
+    TooFew,
+    /// `ErrorTypeTooShort`: value shorter than required.
+    TooShort,
     /// `ErrorTypeInternal`: internal error while validating.
     Internal,
     /// `ErrorTypeTypeInvalid`: value of the wrong type.
@@ -145,6 +149,8 @@ impl FieldErrorType {
             Self::Forbidden => "FieldValueForbidden",
             Self::TooLong => "FieldValueTooLong",
             Self::TooMany => "FieldValueTooMany",
+            Self::TooFew => "FieldValueTooFew",
+            Self::TooShort => "FieldValueTooShort",
             Self::Internal => "InternalError",
             Self::TypeInvalid => "FieldValueTypeInvalid",
         }
@@ -162,6 +168,8 @@ impl FieldErrorType {
             Self::Forbidden => "Forbidden",
             Self::TooLong => "Too long",
             Self::TooMany => "Too many",
+            Self::TooFew => "Too few",
+            Self::TooShort => "Too short",
             Self::Internal => "Internal error",
         }
     }
@@ -410,6 +418,7 @@ impl FieldError {
             FieldErrorType::Required
                 | FieldErrorType::Forbidden
                 | FieldErrorType::TooLong
+                | FieldErrorType::TooShort
                 | FieldErrorType::Internal
         ) || self.bad_value == BadValue::Omitted;
         if !omit {

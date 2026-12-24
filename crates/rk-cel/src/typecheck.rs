@@ -9,7 +9,7 @@ use crate::ast::{
 };
 use crate::diag::{
     celgo_assignable, celgo_equivalent, msg_expected_type, msg_no_overload, msg_not_a_range,
-    msg_undeclared, msg_undefined_field, msg_unselectable,
+    msg_undeclared, msg_undeclared_qualified, msg_undefined_field, msg_unselectable,
 };
 use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1, err_msg2};
 use crate::regex_nfa::NfaRegex;
@@ -360,7 +360,7 @@ impl<'a> TypeChecker<'a> {
             return err.message().to_owned();
         };
         match expr {
-            Expr::Ident(idx) => msg_undeclared(self.arena.str_at(idx)),
+            Expr::Ident(idx) => msg_undeclared(self.arena.str_at(idx), self.env),
             Expr::Select { operand, field, .. } => {
                 let target = self.ty(operand);
                 let base = match &target {
@@ -409,7 +409,7 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let func = self.arena.str_at(func);
                 if err.kind() == CelErrorKind::UnknownIdentifier {
-                    return msg_undeclared(func);
+                    return msg_undeclared(func, self.env);
                 }
                 let args: Vec<CelType> = self
                     .arena
@@ -434,6 +434,39 @@ impl<'a> TypeChecker<'a> {
             }
             _ => err.message().to_owned(),
         }
+    }
+
+    /// cel-go `checkUndeclaredIdent` / `checkUndeclaredFunction`, diagnostic
+    /// mode only: the message for the dotted name of `id` (a plain select
+    /// chain on an identifier, followed by the member `func`), when nothing it
+    /// starts with is declared and the environment has that name or one alike.
+    fn undeclared_qualified(&self, id: ExprId, func: Option<&str>) -> Option<String> {
+        self.diag.as_ref()?;
+        let mut parts: Vec<&str> = func.into_iter().collect();
+        let mut at = id;
+        loop {
+            match self.arena.node(at)? {
+                Expr::Select {
+                    operand,
+                    field,
+                    flags: 0,
+                } => {
+                    parts.push(self.arena.str_at(field));
+                    at = operand;
+                }
+                Expr::Ident(idx) => {
+                    let name = self.arena.str_at(idx);
+                    if self.is_local_or_env_var(idx, name) || is_builtin_type_ident(name) {
+                        return None;
+                    }
+                    parts.push(name);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        parts.reverse();
+        msg_undeclared_qualified(&parts.join("."), self.env)
     }
 
     /// cel-go `ValidateHomogeneousAggregateLiterals`: list elements (first
@@ -538,7 +571,14 @@ impl<'a> TypeChecker<'a> {
                 operand,
                 field,
                 flags,
-            } => self.check_select(operand, field, flags)?,
+            } => {
+                if let Some(message) = self.undeclared_qualified(id, None) {
+                    self.record(id, message);
+                    CelType::Dyn
+                } else {
+                    self.check_select(operand, field, flags)?
+                }
+            }
             Expr::Index {
                 operand,
                 index,
@@ -605,7 +645,8 @@ impl<'a> TypeChecker<'a> {
         if is_builtin_type_ident(name) {
             return Ok(CelType::Type);
         }
-        if is_builtin_namespace(name) {
+        // To cel-go a namespace is only the prefix of function names.
+        if is_builtin_namespace(name) && self.diag.is_none() {
             return Ok(CelType::Dyn);
         }
         Err(err_msg1(
@@ -1256,13 +1297,23 @@ impl<'a> TypeChecker<'a> {
                     if self.diag.is_some()
                         && matches!(&r, Err(e) if e.kind() == CelErrorKind::UnknownIdentifier)
                     {
-                        // cel-go: no `ns.func` overload, so `ns` is resolved
-                        // as an identifier (undeclared) and `func` as a
-                        // member function (reported at the call).
-                        self.record(target, msg_undeclared(ns));
+                        // cel-go: no `ns.func` overload, so either that name
+                        // is reported as a whole, or `ns` is resolved as an
+                        // identifier (undeclared) and `func` as a member
+                        // function (reported at the call).
+                        if let Some(message) = self.undeclared_qualified(target, Some(func)) {
+                            self.record(call_id, message);
+                            return Ok(CelType::Dyn);
+                        }
+                        self.record(target, msg_undeclared(ns, self.env));
                     }
                     return r;
                 }
+            }
+            if let Some(message) = self.undeclared_qualified(target, Some(func)) {
+                self.check_arg_types(arg_ids)?;
+                self.record(call_id, message);
+                return Ok(CelType::Dyn);
             }
             let recv_ty = self.check(target)?;
             let arg_types = self.check_arg_types(arg_ids)?;

@@ -1006,6 +1006,8 @@ pub struct ListParams {
     pub label_selector: String,
     /// `fieldSelector`.
     pub field_selector: String,
+    /// `shardSelector`.
+    pub shard_selector: String,
     /// `resourceVersion`.
     pub resource_version: String,
     /// `resourceVersionMatch`.
@@ -4428,6 +4430,9 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Commit<ErasedObj>> {
         let expect = ExpectRev::Exact(entry.mod_rev);
         if should_delete_during_update_erased(&*new, &**old) {
+            // `deleteWithoutFinalizers` (`generic/registry/store.go:723-753`):
+            // the object the request sent, at the revision of its removal.
+            let mut at = entry.mod_rev;
             if !w.dry_run {
                 let side = delete_side_ops_def(ops.def, ns, name, entry_key, &plan.ops);
                 let Some(rev) = self
@@ -4441,8 +4446,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 if !plan.ops.is_empty() {
                     self.record_service_plan_committed(plan, rev);
                 }
+                at = rev;
             }
-            new.meta_mut().resource_version = rv_string(entry.mod_rev);
+            new.meta_mut().resource_version = rv_string(at);
             new.stamp_type_meta();
             return Ok(Commit::Done(new));
         }
@@ -4742,7 +4748,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         || !probe.finalizers.is_empty()
                         || apply_gc_finalizers(&mut probe, r.opts, ops.gc_policy);
                     st.flow.enter(if update {
-                        Phase::Update { initial }
+                        Phase::Update
                     } else {
                         Phase::Remove {
                             last: None,
@@ -4754,7 +4760,7 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         match st.flow.phase {
-            Phase::Update { .. } => self.graceful_update(r, key, entry, obj, st).await,
+            Phase::Update => self.graceful_update(r, key, entry, obj, st).await,
             Phase::Remove { .. } => self.remove_now(r, key, entry.mod_rev, obj, st).await,
             // (`First` was resolved above.)
             Phase::First | Phase::Terminate => {
@@ -4779,7 +4785,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// `GuaranteedUpdate` callback on the current `obj`: admission with the
     /// shared options as `rest.BeforeDelete` left them (`store.go:1127-1129`),
     /// then `rest.BeforeDelete` again on `obj` (a deletion found pending now
-    /// returns the first read, `finalizeDelete(in)`, `store.go:1130-1136,1191-1193`),
+    /// returns that object, v1.38 `store.go:1201-1204,1261-1267`),
     /// the GC finalizers and the deletion-metadata write. Not graceful and
     /// nothing to finalize is `errDeleteNow` (`store.go:1157-1158,1188-1190`);
     /// a zero period written continues as the removal of the written object
@@ -4812,8 +4818,8 @@ impl<S: KvStore> ApiPipeline<S> {
         let stored = (ops.def.id == ResourceId::Pods && !r.w.dry_run).then(|| obj.clone());
         let plan = before_delete_erased(&mut *obj, &mut st.grace, now);
         if plan.pending {
-            return Ok(match st.flow.already_deleting(entry.mod_rev) {
-                Next::Done(first) => Some(pending_outcome(first)),
+            return Ok(match st.flow.already_deleting(entry.mod_rev, obj) {
+                Next::Done(found) => Some(pending_outcome(found)),
                 Next::Retry => None,
             });
         }
@@ -5104,7 +5110,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let mut probe = obj.meta().clone();
         apply_gc_finalizers(&mut probe, r.opts, ops.gc_policy);
         if !probe.finalizers.is_empty() {
-            st.flow.back_to_update(obj.clone());
+            st.flow.back_to_update();
             return Ok(None);
         }
         if r.admit {
@@ -5300,7 +5306,8 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<(ListMeta, ErasedVec)> {
         check_cluster_scope_def(ops.def, ns)?;
         validate_list_params(p)?;
-        let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?;
+        let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?
+            .with_shard(&p.shard_selector)?;
         let prefix = ops.def.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
         let (at, start_from) = self
@@ -5326,8 +5333,13 @@ impl<S: KvStore> ApiPipeline<S> {
             start_from.as_deref(),
         ) {
             ListPushdown::Impossible if at.is_none() && !is_continuation => {
-                let meta =
-                    self.finish_list_meta(Some(self.store.current_revision()), None, None, false);
+                let meta = self.finish_list_meta(
+                    Some(self.store.current_revision()),
+                    None,
+                    None,
+                    &sel,
+                    false,
+                );
                 return Ok((meta, ErasedVec::new(ops)));
             }
             ListPushdown::PointKey(key) => {
@@ -5344,7 +5356,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         &sel,
                     )?;
                 }
-                let meta = self.finish_list_meta(Some(rev), None, None, false);
+                let meta = self.finish_list_meta(Some(rev), None, None, &sel, false);
                 return Ok((meta, items));
             }
             ListPushdown::ScanPrefix(p) => p,
@@ -5380,7 +5392,8 @@ impl<S: KvStore> ApiPipeline<S> {
                             }
                         }
                         if !compacted {
-                            let meta = self.finish_list_meta(Some(pin_rev), None, None, false);
+                            let meta =
+                                self.finish_list_meta(Some(pin_rev), None, None, &sel, false);
                             return Ok((meta, items));
                         }
                     }
@@ -5479,7 +5492,7 @@ impl<S: KvStore> ApiPipeline<S> {
             break 'fresh (pinned, cont, remaining, items);
         };
         let count_remaining = sel.is_everything() && !(legacy_prefix.is_some() && is_continuation);
-        let meta = self.finish_list_meta(pinned, cont, remaining, count_remaining);
+        let meta = self.finish_list_meta(pinned, cont, remaining, &sel, count_remaining);
         Ok((meta, items))
     }
 
@@ -5518,7 +5531,8 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<(ListMeta, Vec<rk_api_meta::ObjectMeta>)> {
         check_cluster_scope_def(ops.def, ns)?;
         validate_list_params(p)?;
-        let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?;
+        let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?
+            .with_shard(&p.shard_selector)?;
         if !ops.metadata_only_proto_decode
             || !sel.fields.is_metadata_only()
             || ops.def.legacy_collection_prefix(ns).is_some()
@@ -5548,8 +5562,13 @@ impl<S: KvStore> ApiPipeline<S> {
             start_from.as_deref(),
         ) {
             ListPushdown::Impossible if at.is_none() && !is_continuation => {
-                let meta =
-                    self.finish_list_meta(Some(self.store.current_revision()), None, None, false);
+                let meta = self.finish_list_meta(
+                    Some(self.store.current_revision()),
+                    None,
+                    None,
+                    &sel,
+                    false,
+                );
                 return Ok((meta, Vec::new()));
             }
             ListPushdown::PointKey(key) => {
@@ -5565,7 +5584,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         items.push(meta);
                     }
                 }
-                let list_meta = self.finish_list_meta(Some(rev), None, None, false);
+                let list_meta = self.finish_list_meta(Some(rev), None, None, &sel, false);
                 return Ok((list_meta, items));
             }
             ListPushdown::ScanPrefix(p) => p,
@@ -5625,7 +5644,7 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             break 'fresh (pinned, cont, remaining, items);
         };
-        let meta = self.finish_list_meta(pinned, cont, remaining, sel.is_everything());
+        let meta = self.finish_list_meta(pinned, cont, remaining, &sel, sel.is_everything());
         Ok((meta, items))
     }
 
@@ -5634,11 +5653,13 @@ impl<S: KvStore> ApiPipeline<S> {
         pinned: Option<Revision>,
         cont: Option<String>,
         remaining: Option<u64>,
+        sel: &Selectors,
         count_remaining: bool,
     ) -> ListMeta {
         let rev = pinned.unwrap_or_else(|| self.store.current_revision());
         let mut meta = ListMeta {
             resource_version: rv_string(rev),
+            shard_info: crate::sharding::list_info(sel.shard.as_ref()),
             ..ListMeta::default()
         };
         if let Some(start) = cont {
@@ -5762,6 +5783,7 @@ impl<S: KvStore> ApiPipeline<S> {
 
         let mut meta = ListMeta {
             resource_version: rv_string(rev),
+            shard_info: crate::sharding::list_info(sel.shard.as_ref()),
             ..ListMeta::default()
         };
         if let Some(start) = cont {
@@ -7285,7 +7307,7 @@ impl NamedDelete {
         match self.flow.begin(rev) {
             Begin::Run => {}
             Begin::Fail(e) => return Err(e),
-            Begin::AlreadyDeleting(first) => return Ok(Round::Done(pending_outcome(first))),
+            Begin::AlreadyDeleting(found) => return Ok(Round::Done(pending_outcome(found))),
         }
         if let Err(e) = self.check(obj, opts, key) {
             self.flow.failed(rev, e)?;

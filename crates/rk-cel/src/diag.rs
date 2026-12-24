@@ -18,6 +18,7 @@ use crate::error::CelError;
 use crate::parser::parse_expr_with_offsets;
 use crate::program::CompileConfig;
 use crate::schema::CelType;
+use crate::suggest::suggestion_suffix;
 use crate::typecheck::{CompileEnv, typecheck_collect};
 
 /// cel-go `common.maxErrorsToReport`.
@@ -276,9 +277,18 @@ pub(crate) fn celgo_equivalent(a: &CelType, b: &CelType) -> bool {
     }
 }
 
-/// `undeclared reference to 'NAME' (in container '')`.
-pub(crate) fn msg_undeclared(name: &str) -> String {
-    format!("undeclared reference to '{name}' (in container '')")
+/// `undeclared reference to 'NAME'`, with cel-go's hint when `env` declares
+/// something alike (` (did you mean 'OTHER'?)`).
+pub(crate) fn msg_undeclared(name: &str, env: &CompileEnv) -> String {
+    let hint = suggestion_suffix(name, env).unwrap_or_default();
+    format!("undeclared reference to '{name}'{hint}")
+}
+
+/// [`msg_undeclared`] for a dotted name, which cel-go reports as a whole only
+/// when its catalog has the name or something alike.
+pub(crate) fn msg_undeclared_qualified(name: &str, env: &CompileEnv) -> Option<String> {
+    let hint = suggestion_suffix(name, env)?;
+    Some(format!("undeclared reference to '{name}'{hint}"))
 }
 
 /// `undefined field 'NAME'`.

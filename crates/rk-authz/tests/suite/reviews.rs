@@ -119,6 +119,12 @@ fn subject_access_review_validation() {
     };
     let fields: Vec<&str> = errs.iter().map(|e| e.field.as_str()).collect();
     assert_eq!(fields, ["spec", "spec.user"]);
+    // The union moved to declarative validation in v1.38
+    // (`+k8s:beta(since: "1.38")=+k8s:unionMember`), with its message text.
+    assert_eq!(
+        errs[0].detail,
+        "must specify one of: `resourceAttributes`, `nonResourceAttributes`"
+    );
     let both = sar(
         "u",
         &[],
@@ -133,7 +139,7 @@ fn subject_access_review_validation() {
     };
     assert_eq!(
         errs[0].detail,
-        "exactly one of nonResourceAttributes or resourceAttributes must be specified"
+        "must specify exactly one of: `resourceAttributes`, `nonResourceAttributes`"
     );
     let mut named = sar(
         "u",

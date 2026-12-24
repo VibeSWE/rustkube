@@ -539,10 +539,9 @@ async fn accept_loop<S>(
     }
 }
 
-/// Maximum HTTP/1.1 request-head buffer and HTTP/2 header-list size (1 MiB
-/// matching upstream Go `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
-/// Prevents spurious `431 Request Header Fields Too Large` on large `kubectl`
-/// queries and headers.
+/// Maximum HTTP/1.1 request-head buffer and HTTP/2 header-list size: Go's
+/// `http.DefaultMaxHeaderBytes` (1 MiB) and 64 KiB of headroom, so that large
+/// `kubectl` queries and headers get no spurious 431.
 const MAX_HTTP_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
 const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 1024 * 1024 + 64 * 1024;
 
@@ -562,7 +561,8 @@ async fn serve_conn<S, I>(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .max_buf_size(MAX_HTTP_HEAD_BYTES);
+        .max_buf_size(MAX_HTTP_HEAD_BYTES)
+        .max_headers(rk_apiserver::server::MAX_HTTP1_HEADER_VALUES);
     let (max_streams, stream_win, conn_win) = shared.scrape.memory_profile.http2_server_limits();
     builder
         .http2()

@@ -336,4 +336,34 @@ mod tests {
         assert!(!is_condition_true(&a, condition::NAMES_ACCEPTED));
         assert!(is_condition_true(&a, condition::ESTABLISHED));
     }
+
+    /// `TestSyncReevaluatesNamesAccepted` of apiextensions-apiserver v1.38.0
+    /// (both cases). `acceptedNames` keeps the last accepted names over a
+    /// conflict, so taking the conflicting name out of the spec makes the two
+    /// equal while `NamesAccepted` is still `False`.
+    #[test]
+    fn removing_a_conflicting_short_name_accepts_the_names_again() {
+        let mut other = crd("bravo.com", "indias", "India");
+        other.status.accepted_names.plural = "indias".to_owned();
+        other.status.accepted_names.short_names = vec!["golf-shortname".to_owned()];
+
+        let mut c = crd("bravo.com", "alfas", "Alfa");
+        c.spec.names.short_names = vec!["golf-shortname".to_owned()];
+        assert!(reconcile_names(&mut c, [&other], Time::default(), &[]));
+        let names = find_condition(&c, condition::NAMES_ACCEPTED).unwrap();
+        assert_eq!(
+            (names.status.as_str(), names.reason.as_str()),
+            ("False", "ShortNamesConflict")
+        );
+        assert!(!is_condition_true(&c, condition::ESTABLISHED));
+
+        c.spec.names.short_names.clear();
+        assert_eq!(c.spec.names, c.status.accepted_names);
+        assert!(reconcile_names(&mut c, [&other], Time::default(), &[]));
+        assert!(is_condition_true(&c, condition::NAMES_ACCEPTED));
+        assert!(is_condition_true(&c, condition::ESTABLISHED));
+
+        // Names already accepted: nothing to write.
+        assert!(!reconcile_names(&mut c, [&other], Time::default(), &[]));
+    }
 }

@@ -22,10 +22,16 @@
     )
 )]
 
+mod delegation;
 mod field;
 mod names;
 mod object;
 
+pub use self::delegation::{
+    DELEGATION_ANNOTATIONS, GROUP_TEMPLATE_NAME_ANNOTATION, IMMUTABLE_JOB_ANNOTATIONS,
+    PARENT_COMPOSITE_POD_GROUP_ANNOTATION, WORKLOAD_NAME_ANNOTATION,
+    validate_delegation_annotations, validate_delegation_annotations_update,
+};
 pub use self::field::{
     BadValue, ErrorList, FieldError, FieldErrorType, FieldPath, json_quote, json_string_list,
     json_string_map,
@@ -46,11 +52,12 @@ pub use self::names::{
 pub use self::object::{
     FIELD_IMMUTABLE_ERROR_MSG, IS_NEGATIVE_ERROR_MSG, IS_NOT_POSITIVE_ERROR_MSG,
     LabelSelectorValidationOptions, invalid_each, label_selector_has_invalid_label_value,
-    validate_annotations, validate_dns1123_label, validate_dns1123_subdomain, validate_finalizers,
-    validate_immutable_field, validate_immutable_field_semantic, validate_label_name,
-    validate_label_selector, validate_label_selector_with_options, validate_labels,
-    validate_nonnegative_field, validate_object_meta, validate_object_meta_update,
-    validate_owner_references, validate_positive_field, validate_qualified_name,
+    validate_annotations, validate_declared_immutable, validate_dns1123_label,
+    validate_dns1123_subdomain, validate_finalizers, validate_immutable_field,
+    validate_immutable_field_semantic, validate_label_name, validate_label_selector,
+    validate_label_selector_with_options, validate_labels, validate_nonnegative_field,
+    validate_object_meta, validate_object_meta_update, validate_owner_references,
+    validate_positive_field, validate_qualified_name,
 };
 pub use self::object::{
     STANDARD_FINALIZERS, is_standard_finalizer_name, validate_generic_object_meta,

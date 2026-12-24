@@ -274,6 +274,8 @@ fn celgo_cost_of_macros_literals_and_library_calls() {
         // `sets.contains` multiplies both list sizes.
         ("sets.contains([1, 2, 3], [1, 2])", 10 + 10 + 6 + 1),
         ("lists.range(5).size() == 5", 5 + 1 + 10 + 1 + 1),
+        // A type is a scalar since cel-go v0.33 (v1.37: no bound at all).
+        ("type(device.driver) == type('a')", (2 + 1) + 1 + 1),
     ];
     let mut failures = Vec::new();
     for (expression, want) in cases {
@@ -387,6 +389,29 @@ fn cel_bind_is_a_macro_only_where_the_environment_enables_it() {
     // `cel` is not a variable.
     let err = compile("cel == 1", &env).unwrap_err();
     assert_eq!(err.kind(), CelErrorKind::UnknownIdentifier, "{err}");
+}
+
+/// v1.38 `library.CostEstimator.EstimateCallCost`: what a URL accessor returns
+/// is no longer than the URL (three times that when percent-encoded), so a
+/// string function applied to it has a bounded cost.
+#[test]
+fn url_components_are_bounded_by_the_url() {
+    let attribute = r#"device.attributes["dra.example.com"].address"#;
+    let plain = max_cost(&format!("{attribute}.matches('ab')"));
+    // Parsing traverses the attribute (64 * 0.1), the accessor costs 1.
+    let url = plain + 7 + 1;
+    for accessor in ["getScheme", "getHost", "getHostname", "getPort"] {
+        assert_eq!(
+            max_cost(&format!("url({attribute}).{accessor}().matches('ab')")),
+            url,
+            "{accessor}"
+        );
+    }
+    // 193 characters instead of 65 to match.
+    assert_eq!(
+        max_cost(&format!("url({attribute}).getEscapedPath().matches('ab')")),
+        url + 13
+    );
 }
 
 #[test]

@@ -13,6 +13,7 @@
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
+//! * [`sharding`] — `shardSelector` LIST / WATCH / DELETECOLLECTION.
 //! * [`prop_api_semantics`] — seeded DST sweeps: writes and dry-run against
 //!   a model, paginated selector lists as one snapshot, concurrent patches.
 //! * [`patch_retry`] — F-297: a PATCH without a resourceVersion precondition
@@ -163,9 +164,11 @@ mod dra_taint_rules;
 mod dra_v138;
 mod evictions_w5b;
 mod flowcontrol;
+mod header_count;
 mod http;
 mod list_delete_p2;
 mod loopback;
+mod not_found;
 mod patch_retry;
 mod pod_certificate;
 mod pod_subresources;
@@ -178,10 +181,12 @@ mod r7;
 mod request_deadline_r10;
 mod semantics;
 mod served_r2;
+mod sharding;
 mod smp_restore_errors;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;
+mod status_rv;
 mod storage_version_migrations;
 #[path = "../../src/test_cert.rs"]
 mod test_cert;

@@ -2207,7 +2207,7 @@ pub(crate) mod tests {
             .with_group("system:masters")
             .with_group("system:authenticated");
         let get = async |id: &Identity| {
-            pipe.handle(&get_json("/api/v1/namespaces/demo/configmaps", id))
+            Box::pin(pipe.handle(&get_json("/api/v1/namespaces/demo/configmaps", id)))
                 .await
                 .into_response()
                 .expect("resp")
@@ -3664,11 +3664,11 @@ pub(crate) mod tests {
             gen_after_revoke,
             "older refresh_rbac_snapshot must not overwrite a newer published revision"
         );
-        let r_revoked = pipe
-            .handle(&get_json("/api/v1/namespaces/demo/configmaps", &sa_id))
-            .await
-            .into_response()
-            .expect("resp");
+        let r_revoked =
+            Box::pin(pipe.handle(&get_json("/api/v1/namespaces/demo/configmaps", &sa_id)))
+                .await
+                .into_response()
+                .expect("resp");
         assert_eq!(
             r_revoked.code, 403,
             "revoked permission must stay denied after stale refresh_rbac_snapshot"
