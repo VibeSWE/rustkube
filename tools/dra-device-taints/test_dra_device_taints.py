@@ -4,7 +4,7 @@
 Drives the shipped release `rustkube-server-single` binary (`server
 --single-node --fake-runtime`: embedded scheduler, in-process
 device-taint-eviction controller, default-on upstream in v1.37) with the
-real, sha256-pinned upstream `kubectl v1.37.3`:
+real, sha256-pinned upstream `kubectl v1.37.4`:
 
   1. Discovery: `kubectl api-resources --api-group=resource.k8s.io` lists the
      cluster-scoped `devicetaintrules` with every verb.

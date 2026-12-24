@@ -2,7 +2,7 @@
 # Release gate for build-graph node `rk-apiserver-node-proxy`: the shipped
 # `rustkube-server-single --fake-runtime` serving pods/{log,exec,
 # attach,portforward,proxy}, nodes/proxy and services/proxy to the real
-# pinned kubectl v1.37.3 (WebSocket and SPDY/3.1), kubelet TLS verified
+# pinned kubectl v1.37.4 (WebSocket and SPDY/3.1), kubelet TLS verified
 # against the cluster CA, RBAC on the exact subresource verb before any
 # upgrade; then the same server with `--spawn-runtime` (real
 # rustkube-anchor + rustkube-rt + rustkube-launch, never the fake runtime) in

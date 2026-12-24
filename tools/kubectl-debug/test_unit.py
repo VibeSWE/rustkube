@@ -89,7 +89,7 @@ class Slots(unittest.TestCase):
         pins = gate.json.loads((gate.SKEW_DIR / "versions.json").read_text())["kubectl"]
         for slot in gate.DEFAULT_SLOTS:
             self.assertIn(slot, pins)
-        self.assertEqual(pins["1.37"]["version"], "v1.37.3")
+        self.assertEqual(pins["1.37"]["version"], "v1.37.4")
 
 
 class Discovery(unittest.TestCase):

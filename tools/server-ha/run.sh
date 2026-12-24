@@ -3,7 +3,7 @@
 # `rustkube-server-single server --ha-cluster --disable-agent` processes with
 # shared `ha-pki` cluster PKI + Raft peer mTLS, `rk-crypto-kms` Secrets
 # encryption at rest, `with_crds()`, Lease-fenced controllers/scheduler,
-# pinned `kubectl v1.37.3` CRUD/CRD/Secret checks, and leader SIGKILL failover (< 5s).
+# pinned `kubectl v1.37.4` CRUD/CRD/Secret checks, and leader SIGKILL failover (< 5s).
 #
 # Usage:
 #   tools/server-ha/run.sh [--bin-dir <dir>] [--report-out <json>] [--self-test]

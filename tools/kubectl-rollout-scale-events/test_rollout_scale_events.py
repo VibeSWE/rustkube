@@ -39,7 +39,7 @@ from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
-GOLDEN_DIR = SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster" / "rollout-scale-events"
+GOLDEN_DIR = SKEW_DIR / "golden" / "k3s-v1.38.0" / "full-cluster" / "rollout-scale-events"
 
 sys.path.insert(0, str(SKEW_DIR))
 from skewharness import install as skew_install  # noqa: E402
@@ -82,7 +82,7 @@ PHASE2_CRD_STEP_IDS = frozenset(
 
 # Independent pinned 40-step built-in Phase-1 expectation for `GROUPS["rollout-scale-events"]`,
 # cross-checked against both `GROUPS["rollout-scale-events"].build()` and the checked-in
-# `k3s-v1.37.3/full-cluster/rollout-scale-events` golden transcripts.
+# `k3s-v1.38.0/full-cluster/rollout-scale-events` golden transcripts.
 EXPECTED_ROLLOUT_SCALE_EVENTS_STEP_IDS = frozenset(
     {
         "mk-deploy",

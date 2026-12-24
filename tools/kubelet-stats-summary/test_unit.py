@@ -277,7 +277,7 @@ class Main(unittest.TestCase):
 
     def test_unknown_kubectl_slot_is_usage_error(self) -> None:
         err = io.StringIO()
-        versions = {"kubectl": {"1.37": {"version": "v1.37.3"}}}
+        versions = {"kubectl": {"1.37": {"version": "v1.37.4"}}}
         with mock.patch.object(g.top, "preflight", return_value=None), \
                 mock.patch.object(g.skew_install, "load_versions", return_value=versions), \
                 redirect_stderr(err):

@@ -31,9 +31,9 @@ import run_core_green as rcg  # noqa: E402
 
 FAKE_VERSIONS = {
     "kubectl": {
-        "1.36": {"version": "v1.36.7"},
-        "1.37": {"version": "v1.37.3"},
-        "1.38": {"version": "v1.38.0-beta.0"},
+        "1.36": {"version": "v1.36.8"},
+        "1.37": {"version": "v1.37.4"},
+        "1.38": {"version": "v1.38.0"},
     }
 }
 
@@ -102,7 +102,7 @@ class TestCoreGreenOffline(unittest.TestCase):
             rcg.parse_slots_arg("1.35", FAKE_VERSIONS)
 
         # P1-4: Missing any of 1.36/1.37/1.38 in versions.json MUST fail closed in default milestone mode.
-        missing_138 = {"kubectl": {"1.36": {"version": "v1.36.7"}, "1.37": {"version": "v1.37.3"}}}
+        missing_138 = {"kubectl": {"1.36": {"version": "v1.36.8"}, "1.37": {"version": "v1.37.4"}}}
         with self.assertRaises(ValueError):
             rcg.parse_slots_arg(None, missing_138)
 
@@ -127,21 +127,21 @@ class TestCoreGreenOffline(unittest.TestCase):
                 "discovery",
                 _per_slot_pass_lines(all_slots, space_style=False)
                 + "==> [test-kubectl-discovery] summary: 36 passed, 0 failed (10.88s) "
-                "[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0]\n",
+                "[1.36=v1.36.8, 1.37=v1.37.4, 1.38=v1.38.0]\n",
                 36,
             ),
             (
                 "apply-client",
                 _per_slot_pass_lines(all_slots, space_style=False)
                 + "==> [test-kubectl-apply-client] summary: 99 passed, 0 failed (20.03s) "
-                "[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0; kustomize=v5.8.3]\n",
+                "[1.36=v1.36.8, 1.37=v1.37.4, 1.38=v1.38.0; kustomize=v5.8.3]\n",
                 99,
             ),
             (
                 "port-forward-proxy",
                 _per_slot_pass_lines(all_slots, space_style=True)
                 + "==> [test-kubectl-port-forward-proxy] summary: 48 passed, 0 failed (13.92s) "
-                "[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0] [upgrades: spdy/3.1, websocket]\n",
+                "[1.36=v1.36.8, 1.37=v1.37.4, 1.38=v1.38.0] [upgrades: spdy/3.1, websocket]\n",
                 48,
             ),
         ]
@@ -161,9 +161,9 @@ class TestCoreGreenOffline(unittest.TestCase):
 
         # P1-5: "1 passed" listing 3 versions with only 1 slot having passes MUST FAIL closed!
         one_slot_only = (
-            "  [PASS] kubectl-1.36 (v1.36.7) create-cm [5ms]\n"
+            "  [PASS] kubectl-1.36 (v1.36.8) create-cm [5ms]\n"
             "==> [test-kubectl-crud] summary: 1 passed, 0 failed (0.50s) "
-            "[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0]\n"
+            "[1.36=v1.36.8, 1.37=v1.37.4, 1.38=v1.38.0]\n"
         )
         _s, errs = rcg.parse_group_summary(crud, one_slot_only, all_slots, FAKE_VERSIONS)
         self.assertTrue(any("1.37" in e and "0 verified passing" in e for e in errs), errs)
@@ -171,11 +171,11 @@ class TestCoreGreenOffline(unittest.TestCase):
 
         # P1-5: Even with aggregate "3 passed", if all 3 are for 1.36 and 0 for 1.37/1.38, MUST FAIL closed!
         three_on_one_slot = (
-            "  [PASS] kubectl-1.36 (v1.36.7) c1 [5ms]\n"
-            "  [PASS] kubectl-1.36 (v1.36.7) c2 [5ms]\n"
-            "  [PASS] kubectl-1.36 (v1.36.7) c3 [5ms]\n"
+            "  [PASS] kubectl-1.36 (v1.36.8) c1 [5ms]\n"
+            "  [PASS] kubectl-1.36 (v1.36.8) c2 [5ms]\n"
+            "  [PASS] kubectl-1.36 (v1.36.8) c3 [5ms]\n"
             "==> [test-kubectl-crud] summary: 3 passed, 0 failed (0.50s) "
-            "[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0]\n"
+            "[1.36=v1.36.8, 1.37=v1.37.4, 1.38=v1.38.0]\n"
         )
         _s, errs = rcg.parse_group_summary(crud, three_on_one_slot, all_slots, FAKE_VERSIONS)
         self.assertTrue(any("1.37" in e and "0 verified passing" in e for e in errs), errs)
@@ -186,20 +186,20 @@ class TestCoreGreenOffline(unittest.TestCase):
         self.assertIsNone(summary)
         self.assertTrue(errs)
         # Zero passed cases
-        zero_line = "==> [test-kubectl-crud] summary: 0 passed, 0 failed (1.0s) [1.36=v1.36.7]"
+        zero_line = "==> [test-kubectl-crud] summary: 0 passed, 0 failed (1.0s) [1.36=v1.36.8]"
         _s, errs = rcg.parse_group_summary(crud, zero_line, ["1.36"], FAKE_VERSIONS)
         self.assertTrue(any("must be > 0" in e for e in errs))
         # Missing slot
         partial_line = (
-            "  [PASS] kubectl-1.36 (v1.36.7) c1 [5ms]\n"
-            "==> [test-kubectl-crud] summary: 10 passed, 0 failed (1.0s) [1.36=v1.36.7]"
+            "  [PASS] kubectl-1.36 (v1.36.8) c1 [5ms]\n"
+            "==> [test-kubectl-crud] summary: 10 passed, 0 failed (1.0s) [1.36=v1.36.8]"
         )
         _s, errs = rcg.parse_group_summary(crud, partial_line, ["1.36", "1.37"], FAKE_VERSIONS)
         self.assertTrue(any("missing required kubectl slot 1.37" in e for e in errs))
         # Non-zero failures
         fail_line = (
-            "  [PASS] kubectl-1.36 (v1.36.7) c1 [5ms]\n"
-            "==> [test-kubectl-crud] summary: 10 passed, 2 failed (1.0s) [1.36=v1.36.7]"
+            "  [PASS] kubectl-1.36 (v1.36.8) c1 [5ms]\n"
+            "==> [test-kubectl-crud] summary: 10 passed, 2 failed (1.0s) [1.36=v1.36.8]"
         )
         _s, errs = rcg.parse_group_summary(crud, fail_line, ["1.36"], FAKE_VERSIONS)
         self.assertTrue(any("2 failed" in e for e in errs))
@@ -598,7 +598,7 @@ class TestCoreGreenOffline(unittest.TestCase):
 
         # Cross-slot transcript (1.37 compared against 1.36 golden) MUST FAIL!
         res_cross = rcg.compare_transcript_against_k3s(
-            "crud", "1.36", exp_136, act_137, expected_version="v1.36.7", profile="control-plane"
+            "crud", "1.36", exp_136, act_137, expected_version="v1.36.8", profile="control-plane"
         )
         self.assertEqual(res_cross.status, "FAIL")
         self.assertTrue(any("client.slot mismatch" in d for d in res_cross.unexpected_diffs), res_cross.unexpected_diffs)
@@ -608,7 +608,7 @@ class TestCoreGreenOffline(unittest.TestCase):
         act_dup["profile"] = "control-plane"
         act_dup["steps"].append(copy.deepcopy(act_dup["steps"][0]))
         res_dup = rcg.compare_transcript_against_k3s(
-            "crud", "1.36", exp_136, act_dup, expected_version="v1.36.7", profile="control-plane"
+            "crud", "1.36", exp_136, act_dup, expected_version="v1.36.8", profile="control-plane"
         )
         self.assertEqual(res_dup.status, "FAIL")
         self.assertTrue(any("duplicate step id" in d for d in res_dup.unexpected_diffs), res_dup.unexpected_diffs)
@@ -753,11 +753,11 @@ class TestCoreGreenOffline(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
                 'if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then echo "missing bin" >&2; exit 2; fi\n'
-                'echo "  [PASS] kubectl-1.36 (v1.36.7) c1 [1ms]"\n'
-                'echo "  [PASS] kubectl-1.37 (v1.37.3) c1 [1ms]"\n'
-                'echo "  [PASS] kubectl-1.38 (v1.38.0-beta.0) c1 [1ms]"\n'
+                'echo "  [PASS] kubectl-1.36 (v1.36.8) c1 [1ms]"\n'
+                'echo "  [PASS] kubectl-1.37 (v1.37.4) c1 [1ms]"\n'
+                'echo "  [PASS] kubectl-1.38 (v1.38.0) c1 [1ms]"\n'
                 'echo "==> [test-kubectl-crud] summary: 42 passed, 0 failed (0.12s) '
-                '[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0]"\n',
+                '[1.36=v1.36.8, 1.37=v1.37.4, 1.38=v1.38.0]"\n',
                 encoding="utf-8",
             )
             fake_runner.chmod(fake_runner.stat().st_mode | stat.S_IXUSR)
@@ -933,11 +933,11 @@ class TestCoreGreenOffline(unittest.TestCase):
                     "#!/usr/bin/env bash\n"
                     "set -euo pipefail\n"
                     "sleep 0.25\n"
-                    'echo "  [PASS] kubectl-1.36 (v1.36.7) c1 [1ms]"\n'
-                    'echo "  [PASS] kubectl-1.37 (v1.37.3) c1 [1ms]"\n'
-                    'echo "  [PASS] kubectl-1.38 (v1.38.0-beta.0) c1 [1ms]"\n'
+                    'echo "  [PASS] kubectl-1.36 (v1.36.8) c1 [1ms]"\n'
+                    'echo "  [PASS] kubectl-1.37 (v1.37.4) c1 [1ms]"\n'
+                    'echo "  [PASS] kubectl-1.38 (v1.38.0) c1 [1ms]"\n'
                     f'echo "==> [{node}] summary: 3 passed, 0 failed (0.25s) '
-                    '[1.36=v1.36.7, 1.37=v1.37.3, 1.38=v1.38.0-beta.0]"\n',
+                    '[1.36=v1.36.8, 1.37=v1.37.4, 1.38=v1.38.0]"\n',
                     encoding="utf-8",
                 )
                 script.chmod(script.stat().st_mode | stat.S_IXUSR)

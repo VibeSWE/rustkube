@@ -698,7 +698,7 @@ const POD_COLUMNS: &[Column] = &[
     wide(
         "Node",
         "string",
-        "NodeName indicates in which node this pod is scheduled. If empty, this pod is a candidate for scheduling by the scheduler defined in schedulerName. Once this field is set, the kubelet for this node becomes responsible for the lifecycle of this pod. This field should not be used to express a desire for the pod to be scheduled on a specific node. https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename",
+        "nodeName indicates in which node this pod is scheduled. If empty, this pod is a candidate for scheduling by the scheduler defined in schedulerName. Once this field is set, the kubelet for this node becomes responsible for the lifecycle of this pod. This field should not be used to express a desire for the pod to be scheduled on a specific node. https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename",
     ),
     wide(
         "Nominated Node",
@@ -708,7 +708,7 @@ const POD_COLUMNS: &[Column] = &[
     wide(
         "Readiness Gates",
         "string",
-        "If specified, all readiness gates will be evaluated for pod readiness. A pod is ready when all its containers are ready AND all conditions specified in the readiness gates have status equal to \"True\" More info: https://git.k8s.io/enhancements/keps/sig-network/580-pod-readiness-gates",
+        "readinessGates if specified, all readiness gates will be evaluated for pod readiness. A pod is ready when all its containers are ready AND all conditions specified in the readiness gates have status equal to \"True\" More info: https://git.k8s.io/enhancements/keps/sig-network/580-pod-readiness-gates",
     ),
 ];
 
@@ -974,13 +974,13 @@ impl Printer for Service {
         col(
             "Port(s)",
             "string",
-            "The list of ports that are exposed by this service. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies",
+            "ports is the list of ports that are exposed by this service. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies",
         ),
         AGE,
         wide(
             "Selector",
             "string",
-            "Route service traffic to pods with label keys and values matching this selector. If empty or not present, the service is assumed to have an external process managing its endpoints, which Kubernetes will not modify. Only applies to types ClusterIP, NodePort, and LoadBalancer. Ignored if type is ExternalName. More info: https://kubernetes.io/docs/concepts/services-networking/service/",
+            "selector routes service traffic to pods with label keys and values matching this selector. If empty or not present, the service is assumed to have an external process managing its endpoints, which Kubernetes will not modify. Only applies to types ClusterIP, NodePort, and LoadBalancer. Ignored if type is ExternalName. More info: https://kubernetes.io/docs/concepts/services-networking/service/",
         ),
     ];
 
@@ -1079,7 +1079,7 @@ impl Printer for Node {
         col("Status", "string", "The status of the node"),
         col("Roles", "string", "The roles of the node"),
         AGE,
-        col("Version", "string", "Kubelet Version reported by the node."),
+        col("Version", "string", "kubeletVersion reported by the node."),
         wide(
             "Internal-IP",
             "string",
@@ -1093,17 +1093,17 @@ impl Printer for Node {
         wide(
             "OS-Image",
             "string",
-            "OS Image reported by the node from /etc/os-release (e.g. Debian GNU/Linux 7 (wheezy)).",
+            "osImage reported by the node from /etc/os-release (e.g. Debian GNU/Linux 7 (wheezy)).",
         ),
         wide(
             "Kernel-Version",
             "string",
-            "Kernel Version reported by the node from 'uname -r' (e.g. 3.16.0-0.bpo.4-amd64).",
+            "kernelVersion is kernel Version reported by the node from 'uname -r' (e.g. 3.16.0-0.bpo.4-amd64).",
         ),
         wide(
             "Container-Runtime",
             "string",
-            "ContainerRuntime Version reported by the node through runtime remote API (e.g. containerd://1.4.2).",
+            "containerRuntimeVersion reported by the node through runtime remote API (e.g. containerd://1.4.2).",
         ),
     ];
 
@@ -1225,12 +1225,12 @@ impl Printer for Deployment {
         col(
             "Up-to-date",
             "string",
-            "Total number of non-terminating pods targeted by this deployment that have the desired template spec.",
+            "updatedReplicas is total number of non-terminating pods targeted by this deployment that have the desired template spec.",
         ),
         col(
             "Available",
             "string",
-            "Total number of available non-terminating pods (ready for at least minReadySeconds) targeted by this deployment.",
+            "availableReplicas is the total number of available non-terminating pods (ready for at least minReadySeconds) targeted by this deployment.",
         ),
         AGE,
         CONTAINERS,
@@ -1238,7 +1238,7 @@ impl Printer for Deployment {
         wide(
             "Selector",
             "string",
-            "Label selector for pods. Existing ReplicaSets whose pods are selected by this will be the ones affected by this deployment. It must match the pod template's labels.",
+            "selector is a label selector for pods. Existing ReplicaSets whose pods are selected by this will be the ones affected by this deployment. It must match the pod template's labels.",
         ),
     ];
 
@@ -1276,17 +1276,17 @@ impl Printer for ReplicaSet {
         col(
             "Desired",
             "integer",
-            "Replicas is the number of desired pods. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset",
+            "replicas is the number of desired pods. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset",
         ),
         col(
             "Current",
             "integer",
-            "Replicas is the most recently observed number of non-terminating pods. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset",
+            "replicas is the most recently observed number of non-terminating pods. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset",
         ),
         col(
             "Ready",
             "integer",
-            "The number of non-terminating pods targeted by this ReplicaSet with a Ready Condition.",
+            "readyReplicas is the number of non-terminating pods targeted by this ReplicaSet with a Ready Condition.",
         ),
         AGE,
         CONTAINERS,
@@ -1294,7 +1294,7 @@ impl Printer for ReplicaSet {
         wide(
             "Selector",
             "string",
-            "Selector is a label query over pods that should match the replica count. Label keys and values that must match in order to be controlled by this replica set. It must match the pod template's labels. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+            "selector is a label query over pods that should match the replica count. Label keys and values that must match in order to be controlled by this replica set. It must match the pod template's labels. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
         ),
     ];
 
@@ -1328,12 +1328,12 @@ impl Printer for DaemonSet {
         col(
             "Desired",
             "integer",
-            "The total number of nodes that should be running the daemon pod (including nodes correctly running the daemon pod). More info: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/",
+            "desiredNumberScheduled is the total number of nodes that should be running the daemon pod (including nodes correctly running the daemon pod). More info: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/",
         ),
         col(
             "Current",
             "integer",
-            "The number of nodes that are running at least 1 daemon pod and are supposed to run the daemon pod. More info: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/",
+            "currentNumberScheduled is the number of nodes that are running at least 1 daemon pod and are supposed to run the daemon pod. More info: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/",
         ),
         col(
             "Ready",
@@ -1343,17 +1343,17 @@ impl Printer for DaemonSet {
         col(
             "Up-to-date",
             "integer",
-            "The total number of nodes that are running updated daemon pod",
+            "updatedNumberScheduled is the total number of nodes that are running updated daemon pod.",
         ),
         col(
             "Available",
             "integer",
-            "The number of nodes that should be running the daemon pod and have one or more of the daemon pod running and available (ready for at least spec.minReadySeconds)",
+            "numberAvailable is the number of nodes that should be running the daemon pod and have one or more of the daemon pod running and available (ready for at least spec.minReadySeconds).",
         ),
         col(
             "Node Selector",
             "string",
-            "NodeSelector is a selector which must be true for the pod to fit on a node. Selector which must match a node's labels for the pod to be scheduled on that node. More info: https://kubernetes.io/docs/concepts/configuration/assign-pod-node/",
+            "nodeSelector is a selector which must be true for the pod to fit on a node. Selector which must match a node's labels for the pod to be scheduled on that node. More info: https://kubernetes.io/docs/concepts/configuration/assign-pod-node/",
         ),
         AGE,
         CONTAINERS,
@@ -1361,7 +1361,7 @@ impl Printer for DaemonSet {
         wide(
             "Selector",
             "string",
-            "A label query over pods that are managed by the daemon set. Must match in order to be controlled. It must match the pod template's labels. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+            "selector is the label query to identify pods that are managed by the daemon set. Must match in order to be controlled. It must match the pod template's labels. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
         ),
     ];
 
@@ -1405,7 +1405,7 @@ impl Printer for ConfigMap {
         col(
             "Data",
             "string",
-            "Data contains the configuration data. Each key must consist of alphanumeric characters, '-', '_' or '.'. Values with non-UTF-8 byte sequences must use the BinaryData field. The keys stored in Data must not overlap with the keys in the BinaryData field, this is enforced during validation process.",
+            "data contains the configuration data. Each key must consist of alphanumeric characters, '-', '_' or '.'. Values with non-UTF-8 byte sequences must use the BinaryData field. The keys stored in Data must not overlap with the keys in the BinaryData field, this is enforced during validation process.",
         ),
         AGE,
     ];
@@ -1429,12 +1429,12 @@ impl Printer for Secret {
         col(
             "Type",
             "string",
-            "Used to facilitate programmatic handling of secret data. More info: https://kubernetes.io/docs/concepts/configuration/secret/#secret-types",
+            "type is used to facilitate programmatic handling of secret data. More info: https://kubernetes.io/docs/concepts/configuration/secret/#secret-types",
         ),
         col(
             "Data",
             "string",
-            "Data contains the secret data. Each key must consist of alphanumeric characters, '-', '_' or '.'. The serialized form of the secret data is a base64 encoded string, representing the arbitrary (possibly non-string) data value here. Described in https://tools.ietf.org/html/rfc4648#section-4",
+            "data contains the secret data. Each key must consist of alphanumeric characters, '-', '_' or '.'. The serialized form of the secret data is a base64 encoded string, representing the arbitrary (possibly non-string) data value here. Described in https://tools.ietf.org/html/rfc4648#section-4",
         ),
         AGE,
     ];
@@ -1468,19 +1468,23 @@ pub const EVENT_COLUMNS: &[Column] = &[
     col(
         "Last Seen",
         "string",
-        "The time at which the most recent occurrence of this event was recorded.",
+        "lastTimestamp is the time at which the most recent occurrence of this event was recorded.",
     ),
     col(
         "Type",
         "string",
-        "Type of this event (Normal, Warning), new types could be added in the future",
+        "type is the type of this event (Normal, Warning), new types could be added in the future",
     ),
     col(
         "Reason",
         "string",
-        "This should be a short, machine understandable string that gives the reason for the transition into the object's current status.",
+        "reason is a short, machine understandable string that gives the reason for the transition into the object's current status.",
     ),
-    col("Object", "string", "The object that this event is about."),
+    col(
+        "Object",
+        "string",
+        "involvedObject is the object that this event is about.",
+    ),
     wide(
         "Subobject",
         "string",
@@ -1489,22 +1493,22 @@ pub const EVENT_COLUMNS: &[Column] = &[
     wide(
         "Source",
         "string",
-        "The component reporting this event. Should be a short machine understandable string.",
+        "source is the component reporting this event. Should be a short machine understandable string.",
     ),
     col(
         "Message",
         "string",
-        "A human-readable description of the status of this operation.",
+        "message is a human-readable description of the status of this operation.",
     ),
     wide(
         "First Seen",
         "string",
-        "The time at which the event was first recorded. (Time of server receipt is in TypeMeta.)",
+        "firstTimestamp is the time at which the event was first recorded. (Time of server receipt is in TypeMeta.)",
     ),
     wide(
         "Count",
         "string",
-        "The number of times this event has occurred.",
+        "count is the number of times this event has occurred.",
     ),
     Column {
         name: "Name",
@@ -2035,7 +2039,7 @@ impl Printer for ReplicationController {
         col(
             "Desired",
             "integer",
-            "Replicas is the number of desired replicas. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller",
+            "replicas is the number of desired replicas. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller",
         ),
         col(
             "Current",
@@ -2053,7 +2057,7 @@ impl Printer for ReplicationController {
         wide(
             "Selector",
             "string",
-            "Selector is a label query over pods that should match the Replicas count. If Selector is empty, it is defaulted to the labels present on the Pod template. Label keys and values that must match in order to be controlled by this replication controller, if empty defaulted to labels on Pod template. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+            "selector is a label query over pods that should match the Replicas count. If Selector is empty, it is defaulted to the labels present on the Pod template. Label keys and values that must match in order to be controlled by this replication controller, if empty defaulted to labels on Pod template. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
         ),
     ];
 
@@ -2148,7 +2152,7 @@ impl Printer for ControllerRevision {
         col(
             "Revision",
             "string",
-            "Revision indicates the revision of the state represented by Data.",
+            "revision indicates the revision of the state represented by Data.",
         ),
         AGE,
     ];
