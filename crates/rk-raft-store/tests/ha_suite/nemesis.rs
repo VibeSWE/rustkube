@@ -84,13 +84,13 @@ impl Plan {
         }
     }
 
-    /// A plain 3- or 5-voter cluster that keeps its whole log: what the formal model covers.
+    /// A plain 3- or 5-voter cluster: what the formal model covers.
     fn traced(rng: &mut DstRng, planted: Option<Planted>) -> Self {
         Plan {
             voters: if rng.gen_bool() { 3 } else { 5 },
             spares: 0,
             reconfigure: false,
-            snapshot_faults: false,
+            snapshot_faults: true,
             forward: false,
             drift: rng.gen_bool(),
             pre_v3: false,
@@ -125,19 +125,20 @@ fn tune_no_pre_vote(cfg: &mut HaConfig) {
     cfg.node.pre_vote = false;
 }
 
-fn keep_log(cfg: &mut HaConfig) {
-    cfg.checkpoint_every_entries = u64::MAX;
-    cfg.checkpoint_every_bytes = u64::MAX;
+/// Traces are short: snapshots have to come often to be needed at all.
+fn snapshot_often(cfg: &mut HaConfig) {
+    cfg.checkpoint_every_entries = 40;
+    cfg.log_retain_entries = 8;
 }
 
 fn tune_traced(cfg: &mut HaConfig) {
     tune(cfg);
-    keep_log(cfg);
+    snapshot_often(cfg);
 }
 
 fn tune_traced_no_pre_vote(cfg: &mut HaConfig) {
     tune_no_pre_vote(cfg);
-    keep_log(cfg);
+    snapshot_often(cfg);
 }
 
 /// How often each fault was injected.

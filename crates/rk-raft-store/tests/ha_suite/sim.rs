@@ -20,7 +20,7 @@ use rk_mvcc_cacher::MvccWatch;
 use rk_raft_store::ha::node::{PersistJob, Role};
 use rk_raft_store::ha::persist::{HARD_STATE_INDEX, PersistFailure, WalWriter, superseded_jobs};
 use rk_raft_store::ha::replica::{ReqId, Response};
-use rk_raft_store::ha::snapshot::SnapshotTask;
+use rk_raft_store::ha::snapshot::{SnapshotTask, decode_snapshot_meta};
 use rk_raft_store::ha::{HaConfig, HaDriver, Message, RaftTransport, Replica, Request};
 use rk_raft_store::{CheckpointStore, MemCheckpointStore, ambiguous_publish};
 use rk_store_api::{WatchCursor, WatchEvent};
@@ -161,6 +161,15 @@ pub struct SimCkpts {
     /// Forwards the design-C hard-state mark slots to `inner` (off by default: every
     /// other test keeps the sidecar-republish path of a store without mark slots).
     pub marks: bool,
+    /// Snapshots that became visible since the last [`Self::take_published`]: their last
+    /// index, and whether they void the WAL (`requires_reset`).
+    pub published: Vec<(u64, bool)>,
+}
+
+impl SimCkpts {
+    fn take_published(&mut self) -> Vec<(u64, bool)> {
+        core::mem::take(&mut self.published)
+    }
 }
 
 impl CheckpointStore for SimCkpts {
@@ -190,6 +199,12 @@ impl CheckpointStore for SimCkpts {
             ));
         }
         self.inner.publish(index, bytes)?;
+        if index != HARD_STATE_INDEX {
+            // A test may also store bytes that are no snapshot.
+            if let Ok((meta, ..)) = decode_snapshot_meta(bytes) {
+                self.published.push((meta.index, meta.requires_reset));
+            }
+        }
         if self.ambiguous_publish && index != HARD_STATE_INDEX {
             return Err(ambiguous_publish(io::Error::other(
                 "injected fsync(dir) EIO",
@@ -573,6 +588,8 @@ impl Cluster {
             }
         }
         n.wal = Some(wal);
+        // Opening only rewrites the header of the snapshot it recovered.
+        n.ckpts.take_published();
         if let Some(a) = self.audit.as_mut() {
             a.started(id, &replica);
         }
@@ -856,8 +873,13 @@ impl Cluster {
             let (_, task) = n.snap_q.take().unwrap();
             d.on_snapshot_done(task.run(&mut n.ckpts));
         }
+        let own = n.ckpts.take_published();
         let ready = d.poll(&mut n.ckpts).ready;
+        let polled = n.ckpts.take_published();
         if let Some(a) = self.audit.as_mut() {
+            for (index, voids_wal) in own.into_iter().chain(polled) {
+                a.published(id, index, voids_wal, d.replica());
+            }
             a.observe(id, d.replica());
             a.cut(id, ready.persist.len());
         }
