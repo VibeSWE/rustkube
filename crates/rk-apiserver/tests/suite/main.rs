@@ -28,6 +28,7 @@
 //!   `DELETE` replies).
 //! * [`conformance`] — regression tests for the upstream-conformance and
 //!   security fixes (authn/authz, admission, lifecycle, strategies).
+//! * [`core_v138`] — `core/v1` strategy behaviour that v1.38 changed.
 //! * [`create_on_update`] — `PUT` on a missing object creates it for every
 //!   upstream `AllowCreateOnUpdate` kind, through the full create path
 //!   (allocation, RBAC escalation / bind, admission as `CREATE`).
@@ -144,6 +145,7 @@ mod common;
 mod compat;
 mod conformance;
 mod controllers_rest_r8;
+mod core_v138;
 mod crd;
 mod crd_r2;
 mod crd_r3;

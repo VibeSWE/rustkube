@@ -73,7 +73,10 @@ pub use self::pod_subresource::{
 };
 pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
 pub use self::rc::{validate_replication_controller, validate_replication_controller_update};
-pub use self::resources::{validate_container_resource_name, validate_resource_requirements};
+pub use self::resources::{
+    validate_container_resource_name, validate_resource_quantity_value,
+    validate_resource_requirements,
+};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
     validate_load_balancer_status, validate_service, validate_service_cluster_ips_related_fields,

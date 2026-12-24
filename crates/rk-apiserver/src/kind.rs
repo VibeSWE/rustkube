@@ -1950,14 +1950,16 @@ api_kind!(ResourceQuota, rk_api_core::ResourceQuotaList, RESOURCEQUOTAS {
 
 /// Upstream `ValidateResourceQuota` / `ValidateResourceQuotaUpdate` /
 /// `ValidateResourceQuotaStatusUpdate` (`pkg/apis/core/validation`,
-/// Kubernetes v1.37.3): resource names valid for quota, non-negative
+/// Kubernetes v1.38.0): resource names valid for quota, non-negative
 /// (and, for counted resources, integral) quantities in `spec.hard`,
 /// `status.hard` and `status.used`, known scopes valid for every hard
 /// resource, scope-selector operators and value counts, no conflicting
-/// scopes, and immutable `spec.scopes`.
+/// scopes, and immutable `spec.scopes`. An update does not check a quantity
+/// again that the stored object already holds under the same name.
 pub mod quota_validation {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use rk_api_core::validation::validate_resource_quantity_value;
     use rk_api_core::{ResourceQuota, ResourceQuotaSpec, ScopedResourceSelectorRequirement};
     use rk_api_meta::Quantity;
     use rk_api_meta::validation::{
@@ -2013,19 +2015,6 @@ pub mod quota_validation {
         "services.loadbalancers",
     ];
 
-    /// `helper.integerResources`.
-    const INTEGER_RESOURCES: &[&str] = &[
-        "pods",
-        "resourcequotas",
-        "services",
-        "replicationcontrollers",
-        "secrets",
-        "configmaps",
-        "persistentvolumeclaims",
-        "services.nodeports",
-        "services.loadbalancers",
-    ];
-
     /// `helper.IsStandardResourceQuotaScope`.
     pub const STANDARD_SCOPES: &[&str] = &[
         "Terminating",
@@ -2047,29 +2036,12 @@ pub mod quota_validation {
         "requests.memory",
     ];
 
-    const NEGATIVE: &str = "must be greater than or equal to 0";
-
     fn is_quota_hugepage(name: &str) -> bool {
         name.starts_with("hugepages-") || name.starts_with("requests.hugepages-")
     }
 
     fn is_standard_quota_resource(name: &str) -> bool {
         STANDARD_QUOTA_RESOURCES.contains(&name) || is_quota_hugepage(name)
-    }
-
-    fn is_native(name: &str) -> bool {
-        !name.contains('/') || name.contains("kubernetes.io/")
-    }
-
-    /// `helper.IsExtendedResourceName`.
-    fn is_extended(name: &str) -> bool {
-        !is_native(name)
-            && !name.starts_with("requests.")
-            && is_qualified_name(&format!("requests.{name}")).is_empty()
-    }
-
-    fn is_integer_resource(name: &str) -> bool {
-        INTEGER_RESOURCES.contains(&name) || is_extended(name)
     }
 
     /// `helper.IsResourceQuotaScopeValidForResource`.
@@ -2157,25 +2129,22 @@ pub mod quota_validation {
         }
     }
 
-    /// `ValidateResourceQuantityValue`.
-    fn validate_quantity(name: &str, q: &Quantity, path: &FieldPath, errs: &mut ErrorList) {
-        if *q < Quantity::default() {
-            errs.push(FieldError::invalid(path, q.as_str(), NEGATIVE));
-        }
-        if is_integer_resource(name) && q.as_milli_i64().is_some_and(|m| m % 1000 != 0) {
-            errs.push(FieldError::invalid(path, q.as_str(), "must be an integer"));
-        }
-    }
+    type Hard = BTreeMap<String, Quantity>;
 
+    /// `validateResourceQuotaResourceList`: a value that `stored` holds under
+    /// the same name was accepted when it was stored.
     fn validate_list(
-        list: Option<&BTreeMap<String, Quantity>>,
+        list: Option<&Hard>,
+        stored: [Option<&Hard>; 2],
         path: &FieldPath,
         errs: &mut ErrorList,
     ) {
         for (k, v) in list.into_iter().flatten() {
             let p = path.key(k);
             validate_resource_name(k, &p, errs);
-            validate_quantity(k, v, &p, errs);
+            if !stored.into_iter().flatten().any(|s| s.get(k) == Some(v)) {
+                errs.append(validate_resource_quantity_value(k, v, &p));
+            }
         }
     }
 
@@ -2312,28 +2281,48 @@ pub mod quota_validation {
         }
     }
 
-    /// `ValidateResourceQuotaSpec`.
-    #[must_use]
-    pub fn validate_spec(spec: &ResourceQuotaSpec, path: &FieldPath) -> ErrorList {
+    /// `validateResourceQuotaSpec`.
+    fn validate_spec(spec: &ResourceQuotaSpec, old_hard: Option<&Hard>) -> ErrorList {
+        let path = FieldPath::new("spec");
         let mut errs = ErrorList::default();
-        validate_list(spec.hard.as_ref(), &path.child("hard"), &mut errs);
-        validate_scopes(spec, path, &mut errs);
-        validate_scope_selector(spec, path, &mut errs);
+        validate_list(
+            spec.hard.as_ref(),
+            [old_hard, None],
+            &path.child("hard"),
+            &mut errs,
+        );
+        validate_scopes(spec, &path, &mut errs);
+        validate_scope_selector(spec, &path, &mut errs);
         errs
     }
 
-    fn validate_status(q: &ResourceQuota, errs: &mut ErrorList) {
+    /// The quota controller copies `spec.hard` into `status.hard`, so a stored
+    /// spec value counts as stored there too.
+    fn validate_status(q: &ResourceQuota, old: Option<&ResourceQuota>, errs: &mut ErrorList) {
         let sp = FieldPath::new("status");
-        validate_list(q.status.hard.as_ref(), &sp.child("hard"), errs);
-        validate_list(q.status.used.as_ref(), &sp.child("used"), errs);
+        let old_hard = old.and_then(|o| o.status.hard.as_ref());
+        let old_spec = old.and_then(|o| o.spec.hard.as_ref());
+        let old_used = old.and_then(|o| o.status.used.as_ref());
+        validate_list(
+            q.status.hard.as_ref(),
+            [old_hard, old_spec],
+            &sp.child("hard"),
+            errs,
+        );
+        validate_list(
+            q.status.used.as_ref(),
+            [old_used, None],
+            &sp.child("used"),
+            errs,
+        );
     }
 
     /// `ValidateResourceQuota`.
     #[must_use]
     pub fn validate(q: &ResourceQuota) -> ErrorList {
         let mut errs = validate_meta::<ResourceQuota>(&q.metadata);
-        errs.append(validate_spec(&q.spec, &FieldPath::new("spec")));
-        validate_status(q, &mut errs);
+        errs.append(validate_spec(&q.spec, None));
+        validate_status(q, None, &mut errs);
         errs
     }
 
@@ -2342,7 +2331,7 @@ pub mod quota_validation {
     pub fn validate_update(new: &ResourceQuota, old: &ResourceQuota) -> ErrorList {
         let mut errs =
             validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
-        errs.append(validate_spec(&new.spec, &FieldPath::new("spec")));
+        errs.append(validate_spec(&new.spec, old.spec.hard.as_ref()));
         let new_scopes: BTreeSet<&str> = new.spec.scopes.iter().map(String::as_str).collect();
         let old_scopes: BTreeSet<&str> = old.spec.scopes.iter().map(String::as_str).collect();
         if new_scopes != old_scopes {
@@ -2360,7 +2349,7 @@ pub mod quota_validation {
     pub fn validate_status_update(new: &ResourceQuota, old: &ResourceQuota) -> ErrorList {
         let mut errs =
             validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
-        validate_status(new, &mut errs);
+        validate_status(new, Some(old), &mut errs);
         errs
     }
 }

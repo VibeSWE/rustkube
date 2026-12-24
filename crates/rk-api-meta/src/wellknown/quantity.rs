@@ -1117,6 +1117,14 @@ impl Quantity {
         self.as_nanos_i128() == Some(0)
     }
 
+    /// Whether the value is a whole number, at any magnitude (the second
+    /// result of `Quantity.AsScale(0)`).
+    #[must_use]
+    pub fn is_integer(&self) -> bool {
+        self.as_nanos_i128()
+            .map_or_else(|| self.num().exp >= 0, |n| n % NANO == 0)
+    }
+
     /// `ParseQuantity` acceptance check.
     #[must_use]
     pub fn is_valid(s: &str) -> bool {

@@ -1326,7 +1326,7 @@ fn validate_container_common(
     errs.append(validate_resource_requirements_with(
         &c.resources,
         validate_container_resource_name,
-        Some(pod_claim_names),
+        pod_claim_names,
         opts,
         &path.child("resources"),
     ));
@@ -3695,7 +3695,7 @@ pub fn validate_pod_spec_with_options(
         opts,
         &path.child("ephemeralContainers"),
     ));
-    errs.append(validate_pod_resources(spec, opts, path));
+    errs.append(validate_pod_resources(spec, &pod_claim_names, opts, path));
     errs.append(validate_host_network(spec, opts, path));
     errs.append(validate_restart_policy(
         &spec.restart_policy,

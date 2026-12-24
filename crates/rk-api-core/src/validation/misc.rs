@@ -21,6 +21,7 @@ use crate::core_v1::{
     Binding, ConfigMap, EndpointAddress, EndpointPort, Endpoints, LimitRange, Namespace, Node,
     Secret, ServiceAccount, Taint, Toleration,
 };
+use crate::resource::is_limit_only_resource;
 
 const TAINT_EFFECTS: [&str; 3] = ["NoSchedule", "PreferNoSchedule", "NoExecute"];
 const IMMUTABLE_WHEN_SET: &str = "field is immutable when `immutable` is set";
@@ -762,6 +763,12 @@ fn validate_limit_range_resource_name(
     value: &str,
     path: &FieldPath,
 ) -> ErrorList {
+    if is_limit_only_resource(value) {
+        let msg = format!(
+            "{value} may only be specified in pod and container limits, not in a LimitRange"
+        );
+        return FieldError::forbidden(path, msg).into();
+    }
     match limit_type {
         "Pod" | "Container" => validate_container_resource_name(value, path),
         _ => validate_resource_name(value, path),

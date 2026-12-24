@@ -1,6 +1,7 @@
 //! Resource names, quantities and requirements: `ValidateContainerResourceName`,
 //! `ValidateResourceQuantityValue`, `ValidateContainerResourceRequirements` and
-//! `validatePodResources` (`pkg/apis/core/validation/validation.go`).
+//! `validatePodResources` (`pkg/apis/core/validation/validation.go`,
+//! Kubernetes v1.38.0).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +12,10 @@ use rk_api_meta::validation::{
 
 use super::options::PodValidationOptions;
 use crate::core_v1::{PodSpec, ResourceClaim, ResourceRequirements};
+use crate::resource::{
+    ResourceList, aggregate_spec_limits, aggregate_spec_requests, is_limit_only_resource,
+    is_supported_pod_level_resource,
+};
 
 const STANDARD_CONTAINER_RESOURCES: [&str; 3] = ["cpu", "memory", "ephemeral-storage"];
 const STANDARD_RESOURCES: [&str; 20] = [
@@ -36,6 +41,21 @@ const STANDARD_RESOURCES: [&str; 20] = [
     "services.loadbalancers",
 ];
 
+/// `helper.integerResources`: counted in whole units. Extended resources are
+/// too, see [`is_integer_resource_name`].
+const INTEGER_RESOURCES: [&str; 10] = [
+    "pods",
+    "resourcequotas",
+    "services",
+    "replicationcontrollers",
+    "secrets",
+    "configmaps",
+    "persistentvolumeclaims",
+    "services.nodeports",
+    "services.loadbalancers",
+    "pids",
+];
+
 pub(super) fn is_huge_page(name: &str) -> bool {
     name.starts_with("hugepages-")
 }
@@ -50,6 +70,11 @@ fn is_extended_resource(name: &str) -> bool {
     !is_native_resource(name)
         && !name.starts_with("requests.")
         && is_qualified_name(&format!("requests.{name}")).is_empty()
+}
+
+/// `helper.IsIntegerResourceName`.
+fn is_integer_resource_name(name: &str) -> bool {
+    INTEGER_RESOURCES.contains(&name) || is_extended_resource(name)
 }
 
 /// `validateResourceName`: a qualified name, and a standard resource unless
@@ -104,16 +129,23 @@ fn validate_pod_resource_name(name: &str, path: &FieldPath) -> ErrorList {
     if !errs.is_empty() {
         return errs;
     }
-    if matches!(name, "cpu" | "memory") || is_huge_page(name) {
+    if is_supported_pod_level_resource(name) {
         errs
     } else {
         FieldError::not_supported(path, name, &SUPPORTED_POD_LEVEL_RESOURCES).into()
     }
 }
 
-/// `ValidateResourceQuantityValue`: non-negative, integral for extended
-/// resources.
-fn validate_quantity_value(name: &str, q: &Quantity, path: &FieldPath) -> ErrorList {
+/// `isIntegerResourceValue`: a whole number of any size, or a fraction that
+/// rounds up to a whole number of milli-units.
+fn is_integer_resource_value(q: &Quantity) -> bool {
+    q.is_integer() || q.as_milli_i64().is_some_and(|m| m % 1000 == 0)
+}
+
+/// `ValidateResourceQuantityValue`: non-negative, and whole for resources
+/// that are counted in units.
+#[must_use]
+pub fn validate_resource_quantity_value(name: &str, q: &Quantity, path: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
     if *q < Quantity::default() {
         errs.push(FieldError::invalid(
@@ -122,7 +154,7 @@ fn validate_quantity_value(name: &str, q: &Quantity, path: &FieldPath) -> ErrorL
             "must be greater than or equal to 0",
         ));
     }
-    if !is_native_resource(name) && q.as_milli_i64().is_some_and(|m| m % 1000 != 0) {
+    if is_integer_resource_name(name) && !is_integer_resource_value(q) {
         errs.push(FieldError::invalid(path, q.as_str(), "must be an integer"));
     }
     errs
@@ -229,7 +261,7 @@ fn validate_resource_claim_names(
 pub(super) fn validate_resource_requirements_with(
     r: &ResourceRequirements,
     name_fn: fn(&str, &FieldPath) -> ErrorList,
-    pod_claim_names: Option<&BTreeSet<&str>>,
+    pod_claim_names: &BTreeSet<&str>,
     opts: PodValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
@@ -242,15 +274,26 @@ pub(super) fn validate_resource_requirements_with(
     for (name, q) in limits {
         let p = lim_path.key(name);
         errs.append(name_fn(name, &p));
-        errs.append(validate_quantity_value(name, q, &p));
+        errs.append(validate_resource_quantity_value(name, q, &p));
         errs.append(validate_huge_page_value(name, q, opts, &p));
         huge_pages |= is_huge_page(name);
         cpu_or_memory |= matches!(name.as_str(), "cpu" | "memory");
     }
     for (name, q) in r.requests.iter().flatten() {
         let p = req_path.key(name);
-        errs.append(name_fn(name, &p));
-        errs.append(validate_quantity_value(name, q, &p));
+        let name_errs = name_fn(name, &p);
+        let known_name = name_errs.is_empty();
+        errs.append(name_errs);
+        errs.append(validate_resource_quantity_value(name, q, &p));
+        if is_limit_only_resource(name) {
+            if known_name {
+                errs.push(FieldError::forbidden(
+                    &p,
+                    format!("{name} may only be specified in limits, not requests"),
+                ));
+            }
+            continue;
+        }
         let overcommit = is_native_resource(name) && !is_huge_page(name);
         match limits.get(name) {
             Some(l) if q != l && !overcommit => errs.push(FieldError::invalid(
@@ -282,15 +325,11 @@ pub(super) fn validate_resource_requirements_with(
             "HugePages require cpu or memory",
         ));
     }
-    if let Some(pod_claims) = pod_claim_names {
-        if let Some(claims) = r.claims.as_deref() {
-            errs.append(validate_resource_claim_names(
-                claims,
-                pod_claims,
-                &path.child("claims"),
-            ));
-        }
-    }
+    errs.append(validate_resource_claim_names(
+        r.claims.as_deref().unwrap_or_default(),
+        pod_claim_names,
+        &path.child("claims"),
+    ));
     errs
 }
 
@@ -300,145 +339,130 @@ pub(super) fn validate_resource_requirements_with(
 /// pages only alongside `cpu` or `memory`.
 #[must_use]
 pub fn validate_resource_requirements(r: &ResourceRequirements, path: &FieldPath) -> ErrorList {
-    let empty = BTreeSet::new();
     validate_resource_requirements_with(
         r,
         validate_container_resource_name,
-        Some(&empty),
+        &BTreeSet::new(),
         PodValidationOptions::POD,
         path,
     )
 }
 
-type ResourceList = BTreeMap<String, Quantity>;
-
-/// `addResourceList`.
-fn add_resource_list(into: &mut ResourceList, add: &ResourceList) {
-    for (k, v) in add {
-        match into.get_mut(k) {
-            Some(cur) => {
-                if let Some(sum) = cur.checked_add(v) {
-                    *cur = sum;
-                }
-            }
-            None => {
-                into.insert(k.clone(), v.clone());
-            }
-        }
-    }
+/// Every container limit in `limits` that is above the pod's own limit.
+fn limits_above_pod<'a>(
+    limits: Option<&'a ResourceList>,
+    pod_limits: &'a ResourceList,
+) -> impl Iterator<Item = (&'a str, &'a Quantity, String)> {
+    limits
+        .into_iter()
+        .flatten()
+        .filter_map(move |(name, limit)| {
+            let pod = pod_limits.get(name).filter(|pod| limit > *pod)?;
+            let msg = format!(
+                "must be less than or equal to pod limits of {}",
+                pod.as_str()
+            );
+            Some((name.as_str(), limit, msg))
+        })
 }
 
-/// `maxResourceList`.
-fn max_resource_list(into: &mut ResourceList, other: &ResourceList) {
-    for (k, v) in other {
-        match into.get_mut(k) {
-            Some(cur) if *v > *cur => *cur = v.clone(),
-            Some(_) => {}
-            None => {
-                into.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
-
-/// `resourcehelper.AggregateContainerRequests` / `AggregateContainerLimits`
-/// (no overhead, no in-place-resize status): the sum over regular and
-/// restartable (sidecar) init containers, maxed against every init
-/// container's own value plus the sidecars started before it.
-fn aggregate_containers(
-    spec: &PodSpec,
-    pick: fn(&ResourceRequirements) -> Option<&ResourceList>,
-) -> ResourceList {
-    let empty = ResourceList::new();
-    let mut total = ResourceList::new();
-    for c in spec.containers.iter().flatten() {
-        add_resource_list(&mut total, pick(&c.resources).unwrap_or(&empty));
-    }
-    let mut sidecars = ResourceList::new();
-    let mut inits = ResourceList::new();
-    for c in &spec.init_containers {
-        let own = pick(&c.resources).unwrap_or(&empty);
-        if c.restart_policy.as_deref() == Some("Always") {
-            add_resource_list(&mut total, own);
-            add_resource_list(&mut sidecars, own);
-            max_resource_list(&mut inits, &sidecars);
-        } else {
-            let mut tmp = own.clone();
-            add_resource_list(&mut tmp, &sidecars);
-            max_resource_list(&mut inits, &tmp);
-        }
-    }
-    max_resource_list(&mut total, &inits);
-    total
-}
-
-/// `validatePodResourceConsistency`.
-fn validate_pod_resource_consistency(
-    spec: &PodSpec,
-    pod: &ResourceRequirements,
+/// Pod-level values below what the containers add up to. A sum that no
+/// quantity can hold is an error too: upstream has no such limit, and skipping
+/// it would accept the pod.
+fn validate_aggregate(
+    aggregate: Result<ResourceList, String>,
+    pod: &ResourceList,
+    kind: &str,
+    counts: fn(&str) -> bool,
     path: &FieldPath,
 ) -> ErrorList {
+    let aggregate = match aggregate {
+        Ok(aggregate) => aggregate,
+        Err(overflow) => return FieldError::forbidden(path, overflow).into(),
+    };
     let mut errs = ErrorList::new();
-    let empty = ResourceList::new();
-    let (pod_reqs, pod_lims) = (
-        pod.requests.as_ref().unwrap_or(&empty),
-        pod.limits.as_ref().unwrap_or(&empty),
-    );
-    let req_path = path.child("requests");
-    for (name, ctr) in aggregate_containers(spec, |r| r.requests.as_ref()) {
-        if let Some(p) = pod_reqs.get(&name) {
-            if ctr > *p {
-                errs.push(FieldError::invalid(
-                    &req_path.key(&name),
-                    p.as_str(),
-                    format!(
-                        "must be greater than or equal to aggregate container requests of {}",
-                        ctr.as_str()
-                    ),
-                ));
-            }
-        }
-    }
-    for (name, ctr) in aggregate_containers(spec, |r| r.limits.as_ref()) {
-        if !is_huge_page(&name) {
-            continue;
-        }
-        if let Some(p) = pod_lims.get(&name) {
-            if ctr > *p {
-                errs.push(FieldError::invalid(
-                    &path.child("limits").key(&name),
-                    p.as_str(),
-                    format!(
-                        "must be greater than or equal to aggregate container limits of {}",
-                        ctr.as_str()
-                    ),
-                ));
-            }
-        }
-    }
-    for (i, c) in spec.containers.iter().flatten().enumerate() {
-        for (name, lim) in c.resources.limits.iter().flatten() {
-            if let Some(p) = pod_lims.get(name) {
-                if lim > p {
-                    errs.push(FieldError::invalid(
-                        &path.child("containers").index(i).key(name).child("limits"),
-                        lim.as_str(),
-                        format!("must be less than or equal to pod limits of {}", p.as_str()),
-                    ));
-                }
-            }
+    for (name, ctrs) in aggregate.iter().filter(|(name, _)| counts(name)) {
+        if let Some(pod) = pod.get(name).filter(|pod| ctrs > *pod) {
+            errs.push(FieldError::invalid(
+                &path.key(name),
+                pod.as_str(),
+                format!(
+                    "must be greater than or equal to aggregate container {kind} of {}",
+                    ctrs.as_str()
+                ),
+            ));
         }
     }
     errs
 }
 
-/// `validatePodResources` (`PodLevelResources` is on by default in
-/// v1.38): pod-level `spec.resources` use only `cpu`, `memory` and
-/// huge pages, satisfy the per-list rules of
-/// [`validate_resource_requirements`], and are consistent with the
-/// containers (aggregate requests, huge-page limits, per-container limits).
+/// `validatePodResourceConsistency`. Init-container limits are checked since
+/// v1.38 (`PodLevelResourcesFixInitContainerLimits`); an update of a stored
+/// pod that already breaks that rule is let through.
+fn validate_pod_resource_consistency(
+    spec: &PodSpec,
+    pod: &ResourceRequirements,
+    opts: PodValidationOptions,
+    path: &FieldPath,
+) -> ErrorList {
+    let resources = path.child("resources");
+    let empty = ResourceList::new();
+    let pod_limits = pod.limits.as_ref().unwrap_or(&empty);
+    let mut errs = validate_aggregate(
+        aggregate_spec_requests(spec),
+        pod.requests.as_ref().unwrap_or(&empty),
+        "requests",
+        |_| true,
+        &resources.child("requests"),
+    );
+    errs.append(validate_aggregate(
+        aggregate_spec_limits(spec),
+        pod_limits,
+        "limits",
+        is_huge_page,
+        &resources.child("limits"),
+    ));
+    for (i, c) in spec.containers.iter().flatten().enumerate() {
+        for (name, limit, msg) in limits_above_pod(c.resources.limits.as_ref(), pod_limits) {
+            let p = resources.child("containers").index(i).key(name);
+            errs.push(FieldError::invalid(&p.child("limits"), limit.as_str(), msg));
+        }
+    }
+    for (i, c) in spec.init_containers.iter().enumerate() {
+        for (name, limit, msg) in limits_above_pod(c.resources.limits.as_ref(), pod_limits) {
+            if opts.allow_init_container_limits_exceeding_pod_limits
+                && !is_limit_only_resource(name)
+            {
+                continue;
+            }
+            let p = path.child("initContainers").index(i).child("resources");
+            errs.push(FieldError::invalid(
+                &p.child("limits").key(name),
+                limit.as_str(),
+                msg,
+            ));
+        }
+    }
+    errs
+}
+
+/// The name check of `validatePodResourceRequirements`: `pids` passes here
+/// and is refused as a whole by [`validate_pod_resources`].
+fn validate_pod_or_pid_resource_name(name: &str, path: &FieldPath) -> ErrorList {
+    if name == "pids" {
+        return ErrorList::new();
+    }
+    validate_pod_resource_name(name, path)
+}
+
+/// `validatePodResources`: pod-level `spec.resources` use only `cpu`, `memory`
+/// and huge pages, satisfy the per-list rules of
+/// [`validate_resource_requirements`], and are consistent with the containers.
+///
+/// `limits[pids]` needs `PerPodPIDLimit`, which is off by default in v1.38.
 pub(super) fn validate_pod_resources(
     spec: &PodSpec,
+    pod_claim_names: &BTreeSet<&str>,
     opts: PodValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
@@ -450,7 +474,7 @@ pub(super) fn validate_pod_resources(
         return FieldError::forbidden(&rp, "may not be set for a windows pod").into();
     }
     let mut errs = ErrorList::new();
-    if r.claims.as_deref().is_some_and(|c| !c.is_empty()) {
+    if r.claims.is_some() {
         errs.push(FieldError::forbidden(
             &rp.child("claims"),
             "claims may not be set for Resources at pod-level",
@@ -458,11 +482,17 @@ pub(super) fn validate_pod_resources(
     }
     errs.append(validate_resource_requirements_with(
         r,
-        validate_pod_resource_name,
-        None,
+        validate_pod_or_pid_resource_name,
+        pod_claim_names,
         opts,
         &rp,
     ));
-    errs.append(validate_pod_resource_consistency(spec, r, &rp));
+    if r.limits.as_ref().is_some_and(|l| l.contains_key("pids")) {
+        errs.push(FieldError::forbidden(
+            &rp.child("limits").key("pids"),
+            "requires the PerPodPIDLimit feature gate",
+        ));
+    }
+    errs.append(validate_pod_resource_consistency(spec, r, opts, path));
     errs
 }

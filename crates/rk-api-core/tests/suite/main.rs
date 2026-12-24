@@ -9,5 +9,6 @@ pub mod wire;
 
 mod pod_resources_v138;
 mod pod_v138;
+mod resource_rules_v138;
 mod roundtrip;
 mod validation;
