@@ -4438,9 +4438,9 @@ fn persistent_volume_create_and_update_validation() {
 mod pod_subresources {
     use super::{T, assert_only, assert_valid, first_container, fixtures};
     use rk_api_core::core_v1::{
-        Container, ContainerPort, ContainerResizePolicy, ContainerState, ContainerStatus,
-        EphemeralContainer, EphemeralContainerCommon, Lifecycle, Pod, PodOS, PodSpec,
-        ResourceRequirements, VolumeDevice, VolumeMount,
+        Container, ContainerPort, ContainerResizePolicy, EphemeralContainer,
+        EphemeralContainerCommon, Lifecycle, Pod, PodOS, PodSpec, ResourceRequirements,
+        VolumeDevice, VolumeMount,
     };
     use rk_api_core::validation::{
         ErrorList, MIRROR_POD_ANNOTATION_KEY, PodValidationOptions,
@@ -4637,8 +4637,11 @@ mod pod_subresources {
             assert_has(&errs, T::Forbidden, "spec", ONLY_CPU_MEM);
         }
         // "invalid: adding non-resizable resources to a container without
-        // resources" (best-effort -> burstable also trips the QoS rule).
-        let errs = validate_pod_resize(&with_storage(true, "1Gi"), &sized(&[], &[]));
+        // resources".
+        let errs = validate_pod_resize(
+            &sized(&[], &[("ephemeral-storage", "10Gi")]),
+            &sized(&[], &[]),
+        );
         assert_has(&errs, T::Forbidden, "spec", ONLY_CPU_MEM);
         // "storage limit change for sidecar containers", "storage request
         // change for sidecar containers".
@@ -4804,41 +4807,7 @@ mod pod_subresources {
     }
 
     #[test]
-    fn resize_needs_a_node_that_reports_container_resources() {
-        const UNSUPPORTED: &str = "Pod running on node without support for resize";
-        let old = sized(&[("cpu", "100m")], &[]);
-        let new = sized(&[("cpu", "200m")], &[]);
-        let status = |running: bool, resources: bool| ContainerStatus {
-            name: "web".to_owned(),
-            state: ContainerState {
-                running: running.then(Box::default),
-                waiting: (!running).then(Box::default),
-                terminated: None,
-            },
-            resources: resources.then(Box::default),
-            ..ContainerStatus::default()
-        };
-        // "Pod with nil Resource field in Status".
-        let mut stored = old.clone();
-        stored.status.container_statuses = vec![status(true, false)];
-        assert_has(
-            &validate_pod_resize(&new, &stored),
-            T::Forbidden,
-            "spec",
-            UNSUPPORTED,
-        );
-        // "Pod with non-nil Resources field in Status".
-        stored.status.container_statuses = vec![status(true, true)];
-        assert_valid(&validate_pod_resize(&new, &stored));
-        // "Pod without running containers".
-        assert_valid(&validate_pod_resize(&new, &old));
-        // "Pod with containers which are not running yet".
-        stored.status.container_statuses = vec![status(false, false)];
-        assert_valid(&validate_pod_resize(&new, &stored));
-    }
-
-    #[test]
-    fn resize_keeps_the_container_list_and_volumes() {
+    fn resize_keeps_the_container_list() {
         const ADDED: &str = "containers may not be added or removed on resize";
         const RENAMED: &str = "containers may not be renamed or reordered on resize";
         let two = || {
@@ -4882,18 +4851,6 @@ mod pod_subresources {
         first_container(&mut renamed).name = "other".to_owned();
         let errs = validate_pod_resize(&renamed, &one);
         assert_has(&errs, T::Forbidden, "spec.containers[0].name", RENAMED);
-        // "volumes immutable on resize when FG disabled".
-        let mut new = sized(&[("cpu", "200m")], &[]);
-        new.spec.volumes.clear();
-        first_container(&mut new).volume_mounts.clear();
-        let mut old = one;
-        first_container(&mut old).volume_mounts.clear();
-        assert_has(
-            &validate_pod_resize(&new, &old),
-            T::Forbidden,
-            "spec.volumes",
-            "volumes are immutable on resize when InPlacePodVerticalScalingMemoryBackedVolumes feature gate is disabled",
-        );
     }
 
     #[test]
@@ -4920,7 +4877,7 @@ mod pod_subresources {
         let errs = validate_pod_resize(&new, &mirror);
         assert_eq!(errs.len(), 1, "{errs}");
         assert_has(&errs, T::Forbidden, ROOT, "static pods cannot be resized");
-        // Upstream `InPlacePodLevelResourcesVerticalScaling` (v1.37 default on):
+        // Upstream `InPlacePodLevelResourcesVerticalScaling` (GA in v1.38):
         // container-only and pod-level cpu/memory resizes are allowed; removing
         // pod-level resources or mutating non-cpu/memory pod-level resources is
         // forbidden.

@@ -29,6 +29,7 @@
 //!   `DELETE` replies).
 //! * [`conformance`] — regression tests for the upstream-conformance and
 //!   security fixes (authn/authz, admission, lifecycle, strategies).
+//! * [`core_v138`] — `core/v1` strategy behaviour that v1.38 changed.
 //! * [`create_on_update`] — `PUT` on a missing object creates it for every
 //!   upstream `AllowCreateOnUpdate` kind, through the full create path
 //!   (allocation, RBAC escalation / bind, admission as `CREATE`).
@@ -109,6 +110,7 @@
 //! * [`dra_taint_rules`] — `resource.k8s.io/v1` `devicetaintrules` and
 //!   `devicetaintrules/status` (KEP-5055): discovery, CRUD, generation and
 //!   `timeAdded` tracking, status-only `/status` writes and validation.
+//! * [`dra_v138`] — `resource.k8s.io/v1` fields behind the v1.38 gates.
 //! * [`storage_version_migrations`] — `storagemigration.k8s.io/v1`
 //!   `storageversionmigrations` and `/status` (KEP-4192): discovery, CRUD,
 //!   watch, immutable `spec.resource`, status-only `/status` writes and the
@@ -145,6 +147,7 @@ mod common;
 mod compat;
 mod conformance;
 mod controllers_rest_r8;
+mod core_v138;
 mod crd;
 mod crd_r2;
 mod crd_r3;
@@ -158,6 +161,7 @@ mod dra_r4;
 mod dra_r5;
 mod dra_smp;
 mod dra_taint_rules;
+mod dra_v138;
 mod evictions_w5b;
 mod flowcontrol;
 mod header_count;

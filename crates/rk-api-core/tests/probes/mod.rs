@@ -121,6 +121,15 @@ fn default_tolerations() -> Vec<Toleration> {
 fn admitted_pod() -> Pod {
     let mut pod = fixtures::pod();
     pod.spec.tolerations = default_tolerations();
+    // v1.38 defaults the probe protocol (`H2CContainerProbe`); every stored
+    // Pod has it.
+    for c in pod.spec.containers.iter_mut().flatten() {
+        if let Some(p) = c.liveness_probe.as_deref_mut() {
+            if let Some(g) = p.probe_handler.http_get.as_deref_mut() {
+                g.protocol = Some("HTTP1".to_owned());
+            }
+        }
+    }
     pod
 }
 

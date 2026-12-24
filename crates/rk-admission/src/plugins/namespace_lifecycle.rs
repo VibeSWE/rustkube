@@ -22,7 +22,7 @@ use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
 /// Canonical upstream plugin name.
 pub const PLUGIN_NAME: &str = "NamespaceLifecycle";
 
-/// Upstream Kubernetes v1.37.3 immortal system namespaces that cannot be deleted
+/// Upstream Kubernetes v1.38.0 immortal system namespaces that cannot be deleted
 /// (`default`, `kube-system`, `kube-public`).
 pub const IMMORTAL_NAMESPACES: [&str; 3] = ["default", "kube-system", "kube-public"];
 

@@ -142,7 +142,7 @@ pub fn validate_persistent_volume_update(
     }
 
     // `validation.go:2315-2318`: `MutablePVNodeAffinity` is Alpha (off at
-    // v1.37.3; `kube_features.go:1864-1866`). Allow setting `nodeAffinity`
+    // v1.38.0; `kube_features.go:1892-1894`). Allow setting `nodeAffinity`
     // when previously unset, and allow beta-to-GA topology/os/arch label
     // upgrades (`validatePvNodeAffinity`, `validation.go:9701-9740`).
     if let Some(old_na) = old.spec.node_affinity.as_deref() {
@@ -160,7 +160,7 @@ pub fn validate_persistent_volume_update(
     }
 
     // `validation.go:2320-2329`: `VolumeAttributesClass` is GA and locked to
-    // true in v1.37.3 (`kube_features.go:2266-2271`). Updating from non-nil
+    // true in v1.38.0 (`kube_features.go:2251-2256`). Updating from non-nil
     // to nil is forbidden.
     if old.spec.volume_attributes_class_name.is_some()
         && new.spec.volume_attributes_class_name.is_none()
@@ -253,7 +253,7 @@ fn validate_persistent_volume_spec(
     }
 
     // `volumeAttributesClassName` (`validation.go:2273-2284`;
-    // `VolumeAttributesClass` is GA and locked to true in v1.37.3).
+    // `VolumeAttributesClass` is GA and locked to true in v1.38.0).
     if let Some(vac) = spec.volume_attributes_class_name.as_deref() {
         let vac_path = path.child("volumeAttributesClassName");
         if vac.is_empty() {

@@ -282,7 +282,8 @@ fn pod_writes_prefetch_only_what_their_admission_reads() {
         b["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("does not reference that secret"),
+            // v1.38 `checkMountableSecrets`.
+            .contains("pod references secrets [\"forbidden\"] which are not allowed"),
         "{b}"
     );
     assert!(

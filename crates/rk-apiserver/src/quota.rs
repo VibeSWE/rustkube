@@ -38,13 +38,14 @@ use rk_admission::plugins::resource_quota::{
 use rk_admission::{AdmissionObject, BuiltinPlugin};
 use rk_api_core::{PersistentVolumeClaim, Pod, ResourceQuota, Service};
 use rk_api_meta::ObjectMeta;
+use rk_api_meta::semantic::semantic_eq;
 use rk_store_api::{BatchOp, ExpectRev, KvEntry, KvStore, Revision, WriteOp};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{
-    ApiPipeline, MAX_RETRIES, WatchedPrefixCache, decode_stored, encode_stored, put_value, qr,
-    rv_string,
+    ApiPipeline, MAX_RETRIES, UpdateMode, WatchedPrefixCache, decode_stored, encode_stored,
+    put_value, qr, rv_string,
 };
 use crate::registry::{self, ResourceId};
 
@@ -197,6 +198,39 @@ const fn usage_on_update_def(def: &registry::ResourceDef) -> bool {
         def.id,
         ResourceId::Pods | ResourceId::Services | ResourceId::PersistentVolumeClaims
     )
+}
+
+/// Whether an update that does not remove the object is checked against
+/// `status.hard`. Of the Pod writes (`podEvaluator.Handles`) that is a
+/// resize, a change of the terminating scope, and a status update that
+/// changes what DRA drivers grant beyond the spec. Any other only records
+/// usage, so a Pod that predates a quota can still be labelled.
+pub(crate) fn enforce_on_update(
+    def: &registry::ResourceDef,
+    mode: UpdateMode,
+    new: &dyn crate::erased::DynApiObj,
+    old: &dyn crate::erased::DynApiObj,
+) -> bool {
+    if !matches!(def.id, ResourceId::Pods) {
+        return true;
+    }
+    let (Some(new), Some(old)) = (
+        new.as_any().downcast_ref::<Pod>(),
+        old.as_any().downcast_ref::<Pod>(),
+    ) else {
+        return false;
+    };
+    match mode {
+        UpdateMode::Main => {
+            resource_quota::pod_is_terminating(new) != resource_quota::pod_is_terminating(old)
+        }
+        UpdateMode::Resize => true,
+        UpdateMode::Status => {
+            let new = &new.status.extra_node_allocatable_resources;
+            !new.is_empty() && !semantic_eq(new, &old.status.extra_node_allocatable_resources)
+        }
+        _ => false,
+    }
 }
 
 /// The admission view of `obj` that quota evaluation needs (counted kinds

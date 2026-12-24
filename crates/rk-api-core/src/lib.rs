@@ -7,6 +7,8 @@
 //!   carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and `type_meta()`.
 //! * [`defaults`]: upstream `SetDefaults_*` ports for Pod, Service, Namespace, ConfigMap, Secret, ServiceAccount, Node, Endpoints and Binding
 //!   (idempotent; each rule mirrors a row of the generated `DEFAULTS` table).
+//! * [`resource`]: upstream `PodRequests` / `PodLimits` and the container
+//!   aggregates they build on.
 //! * [`validation`]: upstream `Validate*` / `Validate*Update` ports for Pod, Service, Namespace, ConfigMap, Secret, ServiceAccount, Node, Endpoints and Binding,
 //!   returning `rk_api_meta::validation::ErrorList`.
 //!
@@ -17,6 +19,7 @@
 #![warn(missing_docs)]
 
 pub mod defaults;
+pub mod resource;
 pub mod template;
 pub mod validation;
 pub mod warnings;

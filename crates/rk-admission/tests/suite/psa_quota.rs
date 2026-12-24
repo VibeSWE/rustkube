@@ -24,7 +24,7 @@ fn decode<M: rk_api_meta::schema::Message>(v: &Value) -> M {
     rk_wire::decode_json(&raw, &DecodeOptions::default(), &mut Vec::new()).unwrap()
 }
 
-fn pod(spec: &Value) -> Pod {
+pub(super) fn pod(spec: &Value) -> Pod {
     decode(&json!({"apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "p", "namespace": "ns"}, "spec": spec}))
 }
@@ -388,17 +388,17 @@ fn psa_chain_enforce_warn_audit_and_updates() {
     assert_eq!(out.warnings.len(), 1, "{out:?}");
 }
 
-fn quota(name: &str, hard: &Value, used: &Value) -> ResourceQuota {
+pub(super) fn quota(name: &str, hard: &Value, used: &Value) -> ResourceQuota {
     decode(&json!({"apiVersion": "v1", "kind": "ResourceQuota",
         "metadata": {"name": name, "namespace": "ns"},
         "spec": {"hard": hard}, "status": {"hard": hard, "used": used}}))
 }
 
-fn q(s: &str) -> Quantity {
+pub(super) fn q(s: &str) -> Quantity {
     Quantity::parse(s).unwrap()
 }
 
-fn charge(
+pub(super) fn charge(
     quotas: &[ResourceQuota],
     resource: &str,
     new: Option<&AdmissionObject>,
@@ -421,7 +421,7 @@ fn charge(
 }
 
 /// The fixed evaluation clock of the quota fixtures.
-const NOW: rk_api_meta::Time = rk_api_meta::Time::from_unix_seconds(1_800_000_000);
+pub(super) const NOW: rk_api_meta::Time = rk_api_meta::Time::from_unix_seconds(1_800_000_000);
 
 #[test]
 fn quota_charge_pods_compute_and_release() {
