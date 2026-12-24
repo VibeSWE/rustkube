@@ -765,6 +765,7 @@ fn golden_table(h: &mut Fnv) {
         resource_version: "42".to_owned(),
         continue_: "c1".to_owned(),
         remaining_item_count: Some(9),
+        shard_info: None,
     };
     for v in [&ver, &plain] {
         for include_object in [

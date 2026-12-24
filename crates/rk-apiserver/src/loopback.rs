@@ -212,6 +212,7 @@ impl Query {
     fn list(&mut self, o: &ListOptions) -> &mut Self {
         self.put("labelSelector", &o.label_selector)
             .put("fieldSelector", &o.field_selector)
+            .put("shardSelector", &o.shard_selector)
             .put("resourceVersion", &o.resource_version)
             .put("resourceVersionMatch", &o.resource_version_match)
             .put("continue", &o.continue_)
@@ -433,6 +434,7 @@ where
         q.put("watch", "true")
             .put("labelSelector", &opts.label_selector)
             .put("fieldSelector", &opts.field_selector)
+            .put("shardSelector", &opts.shard_selector)
             .put("resourceVersion", &opts.resource_version)
             .opt(
                 "resourceVersionMatch",

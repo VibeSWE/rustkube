@@ -13,6 +13,7 @@
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
+//! * [`sharding`] — `shardSelector` LIST / WATCH / DELETECOLLECTION.
 //! * [`prop_api_semantics`] — seeded DST sweeps: writes and dry-run against
 //!   a model, paginated selector lists as one snapshot, concurrent patches.
 //! * [`patch_retry`] — F-297: a PATCH without a resourceVersion precondition
@@ -174,6 +175,7 @@ mod r7;
 mod request_deadline_r10;
 mod semantics;
 mod served_r2;
+mod sharding;
 mod smp_restore_errors;
 mod ssa;
 mod ssa_r1;

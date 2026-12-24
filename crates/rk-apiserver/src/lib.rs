@@ -90,6 +90,7 @@ pub mod rest;
 pub mod selector;
 pub mod server;
 pub(crate) mod server_trust;
+mod sharding;
 pub mod ssa;
 pub mod subresource;
 pub(crate) use rk_apiserver_presentation::table;

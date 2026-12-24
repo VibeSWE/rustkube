@@ -42,12 +42,10 @@ pub const INITIAL_EVENTS_END: &str = "k8s.io/initial-events-end";
 /// Upstream `410 Expired` watch message.
 pub const WATCH_TOO_OLD: &str = "The resourceVersion for the provided watch is too old.";
 
-/// Wait-until-fresh timeout for WatchList (`sendInitialEvents=true`) requests
-/// whose `resourceVersion` is ahead of the store (upstream
-/// `cacher/watch_cache.go` `blockTimeout = 3 * time.Second`).
+/// Longest wait of a WatchList request for a future `resourceVersion`
+/// (upstream `cacher/watch_cache.go` `blockTimeout = 3 * time.Second`).
 pub(crate) const WATCH_FRESH_WAIT: Duration = Duration::from_secs(3);
-/// Poll interval while waiting for an unrelated store write to advance the
-/// global revision to a future WatchList `resourceVersion`.
+/// Poll interval of that wait: any store write advances the revision.
 const WATCH_FRESH_POLL: Duration = Duration::from_millis(50);
 
 /// Whether a watch must obtain a linearizable [`KvStore::read_index`]
@@ -73,6 +71,8 @@ pub struct WatchParams {
     pub label_selector: String,
     /// `fieldSelector`.
     pub field_selector: String,
+    /// `shardSelector`.
+    pub shard_selector: String,
     /// `resourceVersion` to start after.
     pub resource_version: String,
     /// `sendInitialEvents`.
@@ -1776,7 +1776,7 @@ impl<S: KvStore> ApiPipeline<S> {
         linear_rev: Option<Revision>,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
         crate::pipeline::check_cluster_scope::<K>(ns)?;
-        let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
+        let sel = Selectors::of_watch::<K>(p)?;
         let mut eff_ns: Option<&str> = if !K::DEF.namespaced {
             Some("")
         } else if !ns.is_empty() {

@@ -1220,6 +1220,7 @@ pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
     ListParams {
         label_selector: q.label_selector.to_owned(),
         field_selector: q.field_selector.to_owned(),
+        shard_selector: q.shard_selector.to_owned(),
         resource_version: q.resource_version.to_owned(),
         resource_version_match: q.resource_version_match,
         resource_version_match_raw: q.resource_version_match_raw().to_owned(),
@@ -4184,6 +4185,7 @@ where
         let p = WatchParams {
             label_selector: q.label_selector.to_owned(),
             field_selector,
+            shard_selector: q.shard_selector.to_owned(),
             resource_version: q.resource_version.to_owned(),
             send_initial_events: q.send_initial_events(),
             allow_bookmarks: q.allow_watch_bookmarks(),

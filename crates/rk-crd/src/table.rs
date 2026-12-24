@@ -18,6 +18,9 @@ pub struct TableListMeta {
     pub continue_: String,
     /// `metadata.remainingItemCount`.
     pub remaining_item_count: Option<i64>,
+    /// `metadata.shardInfo`; upstream's tables leave it out, its object and
+    /// metadata lists carry it.
+    pub shard_info: Option<Box<rk_api_meta::ShardInfo>>,
 }
 
 /// Table rendering options.
