@@ -3154,19 +3154,20 @@ impl AgentKubelet {
         self.kubelet.pod_lookup()
     }
 
-    /// Where the endpoint reads pod / container usage: the in-memory
-    /// runtime has none; `rustkube-rt` (run separately) under its
-    /// `--cgroup-parent` (the agent's `--cgroup-parent`).
+    /// Where the endpoint reads pod / container usage: nowhere for the fake
+    /// runtime, else the runtime's `--cgroup-parent` and API socket.
     fn usage_mode(cfg: &AgentConfig) -> UsageMode {
         match &cfg.runtime {
             AgentRuntime::Fake => UsageMode::Fake,
-            AgentRuntime::Rt { cgroup_parent, .. } => UsageMode::Cgroup {
-                pod_parent: cgroup_parent.clone(),
-            },
+            AgentRuntime::Rt {
+                cgroup_parent,
+                socket,
+                ..
+            } => UsageMode::cgroup(cgroup_parent, socket),
             #[cfg(feature = "cri")]
-            AgentRuntime::Cri { .. } => UsageMode::Cgroup {
-                pod_parent: PathBuf::from(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT),
-            },
+            AgentRuntime::Cri { socket, .. } => {
+                UsageMode::cgroup(rustkube_server_single::DEFAULT_RT_CGROUP_PARENT, socket)
+            }
         }
     }
 }
@@ -6213,7 +6214,7 @@ mod tests {
             })
         };
         let parent = |cfg: &AgentConfig| match AgentKubelet::usage_mode(cfg) {
-            UsageMode::Cgroup { pod_parent } => Some(pod_parent),
+            UsageMode::Cgroup { pod_parent, .. } => Some(pod_parent),
             UsageMode::Fake => None,
         };
         let cfg = run(&[]).expect("default");
@@ -6223,11 +6224,10 @@ mod tests {
                 rustkube_server_single::DEFAULT_RT_CGROUP_PARENT
             ))
         );
-        let cfg = run(&["--cgroup-parent", "/sys/fs/cgroup/rk-run-1/agent"]).expect("custom");
-        assert_eq!(
-            parent(&cfg),
-            Some(PathBuf::from("/sys/fs/cgroup/rk-run-1/agent"))
-        );
+        let cg = "/sys/fs/cgroup/rk-run-1/agent";
+        let cfg = run(&["--cgroup-parent", cg, "--runtime-socket", "/r.sock"]).expect("custom");
+        let want = UsageMode::cgroup(cg, "/r.sock");
+        assert_eq!(AgentKubelet::usage_mode(&cfg), want);
         assert!(run(&["--cgroup-parent", "relative/agent"]).is_err());
         assert!(run(&["--fake-runtime", "--cgroup-parent", "/sys/fs/cgroup/x"]).is_err());
         let fake = run(&["--fake-runtime"]).expect("fake");

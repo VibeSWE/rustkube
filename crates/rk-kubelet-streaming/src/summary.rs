@@ -11,10 +11,13 @@
 //!   `nodeName` / `startTime` / `cpu` / `memory` (upstream `GetCPUAndMemoryStats`).
 //! * [`SummaryCollector`] fills it from the live host: cgroup v2 `cpu.stat`,
 //!   `memory.current` / `memory.stat` / `memory.max` (node at the cgroup root,
-//!   pods and containers at their leaves), `/proc/net/dev` (node; pods through
+//!   pods and containers at their leaves, `systemContainers` as the `system`
+//!   submodule finds them), `/proc/net/dev` (node; pods through
 //!   `/proc/<pid>/net/dev` of a process verified to be in the pod),
-//!   `fstatvfs` (node `fs`, `runtime.imageFs`, container `rootfs` / `logs`,
-//!   volumes), bounded disk-usage walks (container logs, pod volumes),
+//!   `fstatvfs` (node `fs`, `runtime.imageFs` / `containerFs`, container
+//!   `rootfs` / `logs`, volumes), bounded disk-usage walks (container logs,
+//!   pod volumes, then container writable layers, see the `writable`
+//!   submodule),
 //!   `/proc/stat` `btime`, `kernel.pid_max` / `kernel.threads-max` and
 //!   `/proc/loadavg` (`rlimit`). `usageNanoCores` is the rate between two
 //!   collections at least [`MIN_RATE_WINDOW`] apart (the first collection of a
@@ -36,8 +39,9 @@
 //!
 //! One request ([`CollectCtx`]) is bounded in time (its deadline, checked
 //! between pods and inside walks) and work ([`MAX_REQUEST_FS_ENTRIES`] across
-//! all walks; [`MAX_DU_ENTRIES`] / [`MAX_DU_DEPTH`] per walk; every file read
-//! capped), `only_cpu_and_memory` skips all filesystem and network work, and
+//! all walks; [`MAX_DU_ENTRIES`] / [`MAX_DU_DEPTH`] per walk; at most
+//! [`MAX_LAYER_WALK_TIME`] for all writable layers; every file read capped),
+//! `only_cpu_and_memory` skips all filesystem and network work, and
 //! the encoded body is capped at [`MAX_SUMMARY_BYTES`]. A reading that cannot
 //! be taken is omitted, never guessed.
 
@@ -55,13 +59,21 @@ use crate::route::{Query, is_dns1123_label};
 use crate::stats::{ResourceSnapshot, parse_kv_u64};
 
 mod encode;
+#[cfg(test)]
+mod parity_tests;
 mod psi;
+mod system;
+mod writable;
 
 #[cfg(test)]
 use encode::{Capped, encode_pod};
 pub use encode::{encode_summary, encode_summary_within, write_rfc3339};
 pub use psi::{IoStats, PsiData, PsiStats, parse_psi_stats};
 use psi::{read_psi_file, read_root_psi};
+pub use system::{SYSTEM_CONTAINER_KUBELET, SYSTEM_CONTAINER_PODS, SYSTEM_CONTAINER_RUNTIME};
+use system::{SystemCgroups, SystemRaw, cgroup_created};
+pub use writable::MAX_LAYER_WALK_TIME;
+use writable::add_writable_layers;
 
 /// Shortest interval between two CPU readings used for `usageNanoCores`.
 pub const MIN_RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -96,6 +108,8 @@ pub struct Summary {
 pub struct NodeStats {
     /// `nodeName`.
     pub node_name: String,
+    /// `systemContainers` (omitted when empty).
+    pub system_containers: Vec<ContainerStats>,
     /// `startTime` (Unix seconds; `null` when unknown).
     pub start_time: Option<i64>,
     /// `cpu`.
@@ -119,6 +133,9 @@ pub struct NodeStats {
 pub struct RuntimeStats {
     /// `imageFs`.
     pub image_fs: Option<FsStats>,
+    /// `containerFs`: the filesystem of the containers' writable layers. Its
+    /// usage is the filesystem's, like `imageFs`.
+    pub container_fs: Option<FsStats>,
 }
 
 /// Upstream `RlimitStats`.
@@ -426,6 +443,14 @@ impl CollectCtx {
             }
             None => Ok(()),
         }
+    }
+
+    /// When optional work that may take `limit` must stop: after `limit`, or
+    /// after half of the time left before the deadline when that is less, so
+    /// that work alone never expires the request.
+    fn soft_deadline(&self, limit: Duration) -> Instant {
+        let now = Instant::now();
+        now + limit.min(self.deadline.saturating_duration_since(now) / 2)
     }
 
     /// Draw one directory entry from the budget (`false` once exhausted).
@@ -860,6 +885,8 @@ struct Walk<'a> {
     seen: BTreeSet<u64>,
     entries: usize,
     max_entries: usize,
+    /// Give the reading up (not the request) once this has passed.
+    until: Option<Instant>,
     usage: DiskUsage,
 }
 
@@ -884,6 +911,9 @@ impl Walk<'_> {
             }
             if self.entries.is_multiple_of(DEADLINE_CHECK_EVERY) {
                 self.ctx.check()?;
+                if self.until.is_some_and(|t| Instant::now() >= t) {
+                    return Ok(false);
+                }
             }
             let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(st) => st,
@@ -941,6 +971,17 @@ pub fn du_fd(
     max_entries: usize,
     ctx: &CollectCtx,
 ) -> Result<Option<DiskUsage>, SummaryError> {
+    du_fd_until(dir, max_entries, None, ctx)
+}
+
+/// [`du_fd`] that also gives the reading up (`Ok(None)`) once `until` has
+/// passed.
+fn du_fd_until(
+    dir: BorrowedFd<'_>,
+    max_entries: usize,
+    until: Option<Instant>,
+    ctx: &CollectCtx,
+) -> Result<Option<DiskUsage>, SummaryError> {
     ctx.check()?;
     let Ok(st) = rustix::fs::fstat(dir) else {
         return Ok(None);
@@ -957,6 +998,7 @@ pub fn du_fd(
         seen,
         entries: 0,
         max_entries,
+        until,
         usage: DiskUsage {
             bytes: allocated_bytes(&st),
             inodes: 1,
@@ -1123,17 +1165,30 @@ pub struct HostPaths {
     pub proc_root: PathBuf,
     /// Directory whose filesystem is the node `fs` (the kubelet root dir).
     pub node_fs: Option<PathBuf>,
-    /// Directory whose filesystem is `runtime.imageFs` and container `rootfs`.
+    /// Directory whose filesystem is `runtime.imageFs` (and `containerFs` /
+    /// container `rootfs` while [`Self::writable_layers`] does not exist).
     pub image_fs: Option<PathBuf>,
     /// CRI log root: container logs at `<ns>_<pod>_<uid>/<container>/`.
     pub log_root: Option<PathBuf>,
     /// Kubelet pods directory: volumes at `<uid>/volumes/<name>/`.
     pub pods_dir: Option<PathBuf>,
+    /// The runtime's container directories: writable layers at
+    /// `<runtime container id>/upper/`. Its filesystem is
+    /// `runtime.containerFs` and container `rootfs`.
+    pub writable_layers: Option<PathBuf>,
+    /// The kubelet's process: its cgroup is the `kubelet` system container.
+    pub kubelet_pid: Option<u32>,
+    /// The runtime's API socket: the cgroup of the process listening on it is
+    /// the `runtime` system container.
+    pub runtime_socket: Option<PathBuf>,
+    /// The cgroup holding every pod's cgroup, relative to
+    /// [`Self::cgroup_root`]: the `pods` system container.
+    pub pods_cgroup: Option<PathBuf>,
 }
 
 impl HostPaths {
-    /// Production paths: `cgroup_root`, `/proc`, no filesystems, no logs or
-    /// volumes.
+    /// Production paths: `cgroup_root`, `/proc`, this process as the kubelet,
+    /// no filesystems, logs, volumes, writable layers, runtime or pod parent.
     #[must_use]
     pub fn new(cgroup_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -1143,6 +1198,10 @@ impl HostPaths {
             image_fs: None,
             log_root: None,
             pods_dir: None,
+            writable_layers: None,
+            kubelet_pid: Some(std::process::id()),
+            runtime_socket: None,
+            pods_cgroup: None,
         }
     }
 }
@@ -1173,6 +1232,10 @@ pub struct SummaryContainer {
     pub start_time: Option<i64>,
     /// Usage source.
     pub usage: ContainerUsage,
+    /// The runtime's id of the container, naming its directory below
+    /// [`HostPaths::writable_layers`]; `None` when it has no writable layer to
+    /// measure.
+    pub runtime_id: Option<String>,
 }
 
 /// One pod of the node inventory handed to [`SummaryCollector::collect`]
@@ -1191,6 +1254,14 @@ pub struct SummaryPod {
     pub start_time: Option<i64>,
     /// Pod-level cgroup (relative to the cgroup root); `None` sums containers.
     pub cgroup_rel_path: Option<PathBuf>,
+    /// The pod's memory limit (upstream `PodLimits`: only when every container
+    /// has one). `availableBytes` counts from it unless the pod's own cgroup
+    /// has a `memory.max`.
+    pub memory_limit: Option<u64>,
+    /// Names of the volumes whose usage upstream meters (its plugin has a
+    /// metrics provider). Any other directory below `volumes/` is not
+    /// reported.
+    pub metered_volumes: Vec<String>,
     /// Running containers.
     pub containers: Vec<SummaryContainer>,
 }
@@ -1285,8 +1356,10 @@ struct Roots {
     proc: Option<OwnedFd>,
     logs: Option<OwnedFd>,
     pods: Option<OwnedFd>,
+    layers: Option<OwnedFd>,
     node_fs: Option<FsStats>,
     image_fs: Option<FsStats>,
+    container_fs: Option<FsStats>,
 }
 
 impl Roots {
@@ -1327,6 +1400,9 @@ impl Ephemeral {
 pub struct SummaryCollector {
     paths: HostPaths,
     rates: Mutex<BTreeMap<String, RatePoint>>,
+    system: SystemCgroups,
+    /// Unix seconds: the `kubelet` system container's start time.
+    created: i64,
 }
 
 impl SummaryCollector {
@@ -1336,6 +1412,8 @@ impl SummaryCollector {
         Self {
             paths,
             rates: Mutex::new(BTreeMap::new()),
+            system: SystemCgroups::default(),
+            created: unix_now(),
         }
     }
 
@@ -1382,8 +1460,10 @@ impl SummaryCollector {
                 proc,
                 logs: None,
                 pods: None,
+                layers: None,
                 node_fs: None,
                 image_fs: None,
+                container_fs: None,
             };
         }
         let fs_of = |p: &Option<PathBuf>| {
@@ -1391,13 +1471,62 @@ impl SummaryCollector {
                 .and_then(open_trusted_root)
                 .and_then(|fd| fstatvfs_stats(fd.as_fd(), now))
         };
+        let layers = self
+            .paths
+            .writable_layers
+            .as_deref()
+            .and_then(open_trusted_root);
+        let image_fs = fs_of(&self.paths.image_fs);
         Roots {
             proc,
             logs: self.paths.log_root.as_deref().and_then(open_trusted_root),
             pods: self.paths.pods_dir.as_deref().and_then(open_trusted_root),
             node_fs: fs_of(&self.paths.node_fs),
-            image_fs: fs_of(&self.paths.image_fs),
+            image_fs,
+            // Unless told otherwise the layers share the images' filesystem
+            // (upstream's CRI provider reports one for both, too).
+            container_fs: layers
+                .as_ref()
+                .and_then(|fd| fstatvfs_stats(fd.as_fd(), now))
+                .or(image_fs),
+            layers,
         }
+    }
+
+    /// The system containers' readings ([`system`]); `node` is the cgroup
+    /// root's, already taken.
+    fn system_raws(
+        &self,
+        roots: &Roots,
+        node: &Raw,
+        boot: Option<i64>,
+        ctx: &CollectCtx,
+    ) -> Result<Vec<SystemRaw>, SummaryError> {
+        let read_io = !ctx.opts().only_cpu_and_memory;
+        let found = self.system.find(&self.paths, roots.proc(), ctx)?;
+        Ok(found
+            .into_iter()
+            .map(|c| {
+                let root = c.rel.as_os_str().is_empty();
+                SystemRaw {
+                    name: c.name,
+                    start_time: if c.name == SYSTEM_CONTAINER_KUBELET {
+                        Some(self.created)
+                    } else if root {
+                        boot
+                    } else {
+                        cgroup_created(&self.abs(&c.rel), boot)
+                    },
+                    raw: if root {
+                        *node
+                    } else {
+                        self.read_cgroup(&c.rel, read_io)
+                    },
+                    node_limited: root || c.name == SYSTEM_CONTAINER_PODS,
+                }
+            })
+            .filter(|c| c.raw.cpu_ns.is_some() || c.raw.mem.is_some())
+            .collect())
     }
 
     /// Collect the node and `pods` now, within `ctx`.
@@ -1450,6 +1579,11 @@ impl SummaryCollector {
                 .then(|| read_root_psi(&self.paths.cgroup_root, roots.proc(), "io"))
                 .flatten(),
         };
+        let boot = roots
+            .proc_text("stat", MAX_LARGE_FILE_BYTES)
+            .as_deref()
+            .and_then(proc_stat_btime);
+        let system = self.system_raws(&roots, &node_raw, boot, ctx)?;
         let mut pod_raws: Vec<(Raw, Vec<Raw>)> = Vec::with_capacity(pods.len());
         for p in pods {
             ctx.check()?;
@@ -1476,6 +1610,8 @@ impl SummaryCollector {
         // 2. Rates (brief lock). Keys not seen this round are dropped unless
         //    a newer overlapping scrape observed them (`seen`, not the rate
         //    baseline, which stays put inside the window).
+        let system_keys: Vec<String> = system.iter().map(|c| format!("sys/{}", c.name)).collect();
+        let mut system_rates: Vec<Option<u64>> = Vec::with_capacity(system.len());
         let rate_slots = 1 + pods.iter().map(|p| 1 + p.containers.len()).sum::<usize>();
         let mut rates: Vec<Option<u64>> = Vec::with_capacity(rate_slots);
         {
@@ -1489,6 +1625,9 @@ impl SummaryCollector {
                 rate
             };
             rates.push(step(String::from("node"), node_raw.cpu_ns));
+            for (key, c) in system_keys.into_iter().zip(&system) {
+                system_rates.push(step(key, c.raw.cpu_ns));
+            }
             for (p, (pod, ctrs)) in pods.iter().zip(&pod_raws) {
                 rates.push(step(
                     format!("pod/{}/{}/{}", p.namespace, p.name, p.uid),
@@ -1521,10 +1660,12 @@ impl SummaryCollector {
         let mut rate_pos = 1usize;
         let mut node = NodeStats {
             node_name: node_name.to_owned(),
-            start_time: roots
-                .proc_text("stat", MAX_LARGE_FILE_BYTES)
-                .as_deref()
-                .and_then(proc_stat_btime),
+            system_containers: system
+                .iter()
+                .zip(system_rates)
+                .map(|(c, rate)| c.stats(now, capacity, rate))
+                .collect(),
+            start_time: boot,
             cpu: cpu(rates.first().copied().flatten(), &node_raw),
             memory: node_raw
                 .mem
@@ -1555,7 +1696,10 @@ impl SummaryCollector {
                     network_stats(ifaces, now)
                 });
             node.fs = roots.node_fs;
-            node.runtime = roots.image_fs.map(|f| RuntimeStats { image_fs: Some(f) });
+            node.runtime = roots.container_fs.map(|f| RuntimeStats {
+                image_fs: roots.image_fs,
+                container_fs: Some(f),
+            });
             node.rlimit = Some(RlimitStats {
                 time: now,
                 max_pid: max_pid(small("sys/kernel/pid_max"), small("sys/kernel/threads-max")),
@@ -1574,6 +1718,10 @@ impl SummaryCollector {
             let ctr_rates = rates.get(rate_pos..rate_pos + ctrs.len()).unwrap_or(&[]);
             rate_pos += ctrs.len();
             out.push(self.pod_stats(p, pod, ctrs, pod_rate, ctr_rates, now, &roots, ctx)?);
+        }
+        // Last, so the layers never take the budget from logs and volumes.
+        if let Some(layers) = &roots.layers {
+            add_writable_layers(layers.as_fd(), pods, &mut out, ctx)?;
         }
         out.sort_by(|a, b| {
             (&a.pod_ref.namespace, &a.pod_ref.name).cmp(&(&b.pod_ref.namespace, &b.pod_ref.name))
@@ -1613,8 +1761,9 @@ impl SummaryCollector {
     }
 
     /// The pod's volume directories `<uid>/volumes/<name>` below the pinned
-    /// pods directory: names that are DNS-1123 labels, real directories (never
-    /// symlinks), sorted, at most [`MAX_POD_VOLUMES`]. A volume on its own
+    /// pods directory: names that are DNS-1123 labels and among
+    /// [`SummaryPod::metered_volumes`], real directories (never symlinks),
+    /// sorted, at most [`MAX_POD_VOLUMES`]. A volume on its own
     /// mount (tmpfs, a PV) reports its filesystem's usage; one on the kubelet
     /// filesystem a bounded walk (counted into `eph`).
     fn pod_volumes(
@@ -1661,7 +1810,7 @@ impl SummaryCollector {
             let Ok(name) = name.to_str() else {
                 continue;
             };
-            if is_dns1123_label(name) {
+            if is_dns1123_label(name) && p.metered_volumes.iter().any(|v| v == name) {
                 names.push(name.to_owned());
             }
         }
@@ -1772,9 +1921,9 @@ impl SummaryCollector {
                 cpu: cpu(ctr_rate, raw),
                 memory: raw.mem.map(|m| m.stats(now, None, raw.mem_psi)),
                 io: io(raw),
-                // The writable layer's own usage is not metered: capacity /
-                // availability / inodes of the image filesystem only.
-                rootfs: roots.image_fs.map(|f| FsStats {
+                // The filesystem's figures; [`add_writable_layers`] fills in
+                // the layer's own usage.
+                rootfs: roots.container_fs.map(|f| FsStats {
                     used_bytes: None,
                     inodes_used: None,
                     ..f
@@ -1798,7 +1947,7 @@ impl SummaryCollector {
             start_time: p.start_time,
             containers,
             cpu: cpu(pod_rate, pod),
-            memory: pod.mem.map(|m| m.stats(now, None, pod.mem_psi)),
+            memory: pod.mem.map(|m| m.stats(now, p.memory_limit, pod.mem_psi)),
             io: io(pod),
             network,
             volume,
@@ -1841,12 +1990,12 @@ mod tests {
     use super::*;
     use crate::stats::{ContainerResourceStats, PodResourceStats};
 
-    fn write(dir: &Path, file: &str, body: &str) {
+    pub(super) fn write(dir: &Path, file: &str, body: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join(file), body).unwrap();
     }
 
-    fn cgroup(dir: &Path, usec: u64, cur: u64, stat: &str, max: &str) {
+    pub(super) fn cgroup(dir: &Path, usec: u64, cur: u64, stat: &str, max: &str) {
         write(dir, "cpu.stat", &format!("usage_usec {usec}\n"));
         write(dir, "memory.current", &format!("{cur}\n"));
         write(dir, "memory.stat", stat);
@@ -1854,15 +2003,15 @@ mod tests {
     }
 
     /// A request context with a generous deadline.
-    fn ctx() -> CollectCtx {
+    pub(super) fn ctx() -> CollectCtx {
         ctx_with(SummaryOptions::default())
     }
 
-    fn ctx_with(opts: SummaryOptions) -> CollectCtx {
+    pub(super) fn ctx_with(opts: SummaryOptions) -> CollectCtx {
         CollectCtx::new(opts, Instant::now() + Duration::from_secs(600))
     }
 
-    const ONLY: SummaryOptions = SummaryOptions {
+    pub(super) const ONLY: SummaryOptions = SummaryOptions {
         only_cpu_and_memory: true,
     };
 
@@ -1875,13 +2024,13 @@ mod tests {
     /// A fixture host: cgroup root + one pod (two containers, one with a
     /// limit), procfs texts (pid 4242 in container `a`'s cgroup), a log dir
     /// and a volume.
-    struct Fixture {
-        td: tempfile::TempDir,
-        paths: HostPaths,
-        pods: Vec<SummaryPod>,
+    pub(super) struct Fixture {
+        pub(super) td: tempfile::TempDir,
+        pub(super) paths: HostPaths,
+        pub(super) pods: Vec<SummaryPod>,
     }
 
-    fn fixture() -> Fixture {
+    pub(super) fn fixture() -> Fixture {
         let td = tempfile::tempdir().unwrap();
         let root = td.path().join("cg");
         let proc_root = td.path().join("proc");
@@ -1943,6 +2092,10 @@ mod tests {
             image_fs: Some(td.path().to_path_buf()),
             log_root: Some(td.path().join("logs")),
             pods_dir: Some(td.path().join("kubelet/pods")),
+            writable_layers: None,
+            kubelet_pid: None,
+            runtime_socket: None,
+            pods_cgroup: None,
         };
         let pods = vec![SummaryPod {
             namespace: "ns".into(),
@@ -1950,16 +2103,20 @@ mod tests {
             uid: "u1".into(),
             start_time: Some(1_700_000_100),
             cgroup_rel_path: Some(PathBuf::from("rk/pod-u1")),
+            memory_limit: None,
+            metered_volumes: vec!["cache".into(), "evil".into()],
             containers: vec![
                 SummaryContainer {
                     name: "a".into(),
                     start_time: Some(1_700_000_101),
                     usage: ContainerUsage::Cgroup(PathBuf::from("rk/pod-u1/ctr-a")),
+                    runtime_id: None,
                 },
                 SummaryContainer {
                     name: "b".into(),
                     start_time: None,
                     usage: ContainerUsage::Cgroup(PathBuf::from("rk/pod-u1/ctr-b")),
+                    runtime_id: None,
                 },
             ],
         }];
@@ -2142,8 +2299,10 @@ mod tests {
             proc: None,
             logs: None,
             pods: open_trusted_root(td.path()),
+            layers: None,
             node_fs: None,
             image_fs: None,
+            container_fs: None,
         };
         let pod = SummaryPod {
             namespace: "ns".into(),
@@ -2151,6 +2310,8 @@ mod tests {
             uid: "u1".into(),
             start_time: None,
             cgroup_rel_path: None,
+            memory_limit: None,
+            metered_volumes: Vec::new(),
             containers: Vec::new(),
         };
         let mut eph = Ephemeral {
@@ -2289,6 +2450,8 @@ mod tests {
             uid: "u2".into(),
             start_time: None,
             cgroup_rel_path: None,
+            memory_limit: None,
+            metered_volumes: Vec::new(),
             containers: Vec::new(),
         });
         pods.push(SummaryPod {
@@ -2297,6 +2460,8 @@ mod tests {
             uid: "..".into(),
             start_time: None,
             cgroup_rel_path: None,
+            memory_limit: None,
+            metered_volumes: Vec::new(),
             containers: Vec::new(),
         });
         let c = SummaryCollector::new(fx.paths);
@@ -2617,6 +2782,8 @@ mod tests {
             uid: "u".into(),
             start_time: None,
             cgroup_rel_path: None,
+            memory_limit: None,
+            metered_volumes: Vec::new(),
             containers: vec![
                 SummaryContainer {
                     name: "x".into(),
@@ -2625,11 +2792,13 @@ mod tests {
                         cpu_ns,
                         memory_bytes: 64,
                     },
+                    runtime_id: None,
                 },
                 SummaryContainer {
                     name: "y".into(),
                     start_time: Some(10),
                     usage: ContainerUsage::Unknown,
+                    runtime_id: None,
                 },
             ],
         };
