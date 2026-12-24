@@ -32,7 +32,7 @@ fn state_with_pod(sources: Vec<VolumeSource>) -> FakeClusterState {
         metadata: meta("default", "mypod"),
         ..Pod::default()
     };
-    pod.spec.node_name = "mynode".to_owned();
+    "mynode".clone_into(&mut pod.spec.node_name);
     pod.spec.volumes = sources
         .into_iter()
         .enumerate()
@@ -71,7 +71,7 @@ fn add_claim(state: &mut FakeClusterState) {
         metadata: meta("default", "pvclaim"),
         ..PersistentVolumeClaim::default()
     };
-    pvc.spec.volume_name = "pvname".to_owned();
+    "pvname".clone_into(&mut pvc.spec.volume_name);
     state.add_pvc(pvc);
 }
 
