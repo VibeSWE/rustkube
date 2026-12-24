@@ -4,12 +4,14 @@
 //! the resize conditions tell which generation they are about.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::Quantity;
+use rk_kubelet::checkpoint::CheckpointDir;
 
-use crate::harness::{Harness, NS, condition, container, pod, status_of, wait_until};
+use crate::harness::{Harness, NS, condition, config, container, pod, status_of, wait_until};
 
 const MI: u64 = 1 << 20;
 
@@ -55,7 +57,10 @@ fn sized(h: &Harness, name: &str, mi: u64) -> bool {
 }
 
 async fn start(limit: Option<&str>, container_memory: &str) -> Harness {
-    let h = Harness::start().await;
+    let mut cfg = config();
+    // A restarted kubelet finds the allocations of the one before it.
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    let h = Harness::start_with(cfg).await;
     let c = with_memory(container("c1"), container_memory);
     let mut p = pod("web", vec![c]);
     p.spec.volumes = vec![memory_volume("cache", limit)];

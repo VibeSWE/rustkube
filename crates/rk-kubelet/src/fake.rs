@@ -852,6 +852,9 @@ fn op_patch_node_status(
     if keys.contains("runtimeHandlers") {
         cur.status.runtime_handlers = p.status.runtime_handlers;
     }
+    if keys.contains("declaredFeatures") {
+        cur.status.declared_features = p.status.declared_features;
+    }
     if keys.contains("features") {
         cur.status.features = p.status.features;
     }

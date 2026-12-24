@@ -871,17 +871,18 @@ mod tests {
                 "nameserver 127.0.0.53\nsearch example.net\noptions edns0 trust-ad\n"
             );
         }
-        // Not hostNetwork: the unreachable stub is dropped.
+        // Not hostNetwork: the unreachable stub is dropped, which leaves no
+        // inherited nameserver, so localhost is named (upstream v1.38
+        // `GetPodDNS`, dns.go:477-481; a resolver without any uses it too).
         let r = render_pod_resolv_conf(&pod_in("default", "Default"), &kubelet_cfg(), Some(host));
         assert_eq!(
             r,
             Ok(Some(
-                "search example.net\noptions edns0 trust-ad\n".to_owned()
+                "nameserver 127.0.0.1\nsearch example.net\noptions edns0 trust-ad\n".to_owned()
             ))
         );
     }
 
-    /// Host files are parsed leniently: garbage tokens are dropped, never rendered.
     /// Upstream `TestGetPodDNSFiltersUnusableInheritedNameservers`.
     #[test]
     fn inherited_nameservers_unusable_from_the_pod_network_are_filtered() {
@@ -931,6 +932,7 @@ mod tests {
         assert_eq!(got.servers, ["127.0.0.1", "9.9.9.9"]);
     }
 
+    /// Host files are parsed leniently: garbage tokens are dropped, never rendered.
     #[test]
     fn host_garbage_tokens_are_dropped() {
         let host = "nameserver bogus\nnameserver 192.0.2.9\nsearch ok.example bad!dom\noptions ndots:2 we$ird\n";
