@@ -18,7 +18,7 @@ zero rejects; re-import is idempotent. Proven against the shipped release binari
      re-import yields the byte-identical checkpoint (idempotent); the kine import
      yields the same bytes as the etcd import.
   4. Boot the release `rustkube-server-single` directly on the imported data dir and
-     verify with pinned real `kubectl` v1.37.3: every CRD Established and served in
+     verify with pinned real `kubectl` v1.37.4: every CRD Established and served in
      discovery at every served version (preferred version, scope, short names,
      categories, status / scale subresources); every custom resource and built-in
      object readable with its uid, labels, annotations, owner references, spec and
@@ -65,7 +65,7 @@ import fixture  # noqa: E402
 from fixture import INITIAL_REVISION, Fixture, check  # noqa: E402
 
 KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+KUBECTL_VERSION = "v1.37.4"
 NODE_NAME = "rk-import-node"
 EXIT_REFUSED = 4
 EXIT_REJECTED = 6
@@ -937,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bin-dir", help="directory with release `rustkube` and `rustkube-server-single`")
     ap.add_argument("--rustkube", help="path to the release `rustkube` binary")
     ap.add_argument("--server", help="path to the release `rustkube-server-single` binary")
-    ap.add_argument("--kubectl", help="kubectl v1.37.3 binary (default: the pinned skew-harness cache)")
+    ap.add_argument("--kubectl", help="kubectl v1.37.4 binary (default: the pinned skew-harness cache)")
     ap.add_argument("--cache-dir", help="pinned binary cache directory")
     ap.add_argument("--work-dir", help="parent of the run's temporary directory")
     ap.add_argument("--allow-volatile", action="store_true", help="tmpfs work dir (auto-detected)")

@@ -20,7 +20,7 @@ Load, running for the whole gate:
   * an HTTPS API prober (admin mTLS) that creates one labelled ConfigMap per
     iteration on a rotating voter and reads it back from ANOTHER voter
     (linearizable read-your-writes across voters);
-  * a pinned `kubectl v1.37.3` prober doing the same through `kubectl create
+  * a pinned `kubectl v1.37.4` prober doing the same through `kubectl create
     -f -` / `kubectl get -o json`;
   * a `/raft/status` monitor recording every (voter, term, role) sample.
 

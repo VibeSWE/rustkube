@@ -1836,7 +1836,7 @@ fn builtin_schemas_carry_upstream_required_descriptions_defaults() {
     ] {
         let p = &doc["io.k8s.api.core.v1.ContainerPort"]["properties"]["protocol"];
         assert_eq!(p["default"], "TCP", "{what}");
-        // A live 1.37 server (OpenAPIEnums on) appends the `+enum` values.
+        // A live 1.38 server (OpenAPIEnums on) appends the `+enum` values.
         assert_eq!(
             p["description"],
             "Protocol for port. Must be UDP, TCP, or SCTP. Defaults to \"TCP\".\n\n\
@@ -1859,7 +1859,7 @@ fn builtin_schemas_carry_upstream_required_descriptions_defaults() {
         &apps["components"]["schemas"]["io.k8s.api.apps.v1.Deployment"]["properties"]["spec"];
     assert_eq!(
         spec["description"],
-        "Specification of the desired behavior of the Deployment."
+        "spec defines the desired behavior of the Deployment."
     );
     assert_eq!(spec["default"], json!({}));
 }

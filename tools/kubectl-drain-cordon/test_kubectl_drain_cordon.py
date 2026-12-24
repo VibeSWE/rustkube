@@ -486,9 +486,9 @@ def verify_drain_output(parsed: dict, original_web: dict[str, str], worker_ds_na
                         worker_node: str = WORKER_NODE, extra_evicted: Iterable[str] = ()) -> int:
     """Validate parsed `kubectl drain --ignore-daemonsets --delete-emptydir-data` output.
 
-    Note on warnings (real pinned `kubectl v1.37.3`, `pkg/drain/filters.go`):
+    Note on warnings (real pinned `kubectl v1.37.4`, `pkg/drain/filters.go`):
     `unreplicatedFilter` overwrites `localStorageFilter`'s warning for ReplicaSet-owned
-    Pods, so real `kubectl v1.37.3` emits ONLY the DaemonSet warning here (and does NOT
+    Pods, so real `kubectl v1.37.4` emits ONLY the DaemonSet warning here (and does NOT
     emit `deleting Pods with local storage` for ReplicaSet-owned `web` Pods). The emptyDir
     behavior is proved by `test_drain_refuses_without_flags` (refusal without the flag) plus
     the eviction checks below (eviction succeeds with `--delete-emptydir-data`).

@@ -3,7 +3,7 @@
 
 Runs the shipped release `rustkube-server-single` (`--fake-runtime`, node on
 this host's routable address) and drives every upgrade-aware connect
-subresource with the real pinned `kubectl` v1.37.3:
+subresource with the real pinned `kubectl` v1.37.4:
 
   * discovery: `pods/{log,exec,attach,portforward,proxy}`, `nodes/proxy`,
     `services/proxy` advertised in `/api/v1` with upstream's verbs; the Node
@@ -97,7 +97,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 SKEW_DIR = SCRIPT_DIR.parent / "kubectl-skew-harness"
 
 KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+KUBECTL_VERSION = "v1.37.4"
 NODE_NAME = "rk-np-gate"
 NS = "default"
 FAKE_LOG_LINE = "rustkube fake runtime: started container app"
@@ -2280,7 +2280,7 @@ class SelfTest(unittest.TestCase):
         'I1205 round_trippers.go:632] "Response" status="200 OK" milliseconds=0\n'
         'I1205 round_trippers.go:527] "Request" verb="GET" url="https://h/api/v1/namespaces/default/pods/web/exec'
         '?command=true&stdout=true" headers=<\n\tAuthorization: Bearer <masked>\n'
-        '\tSec-Websocket-Protocol: v5.channel.k8s.io\n\tUser-Agent: kubectl/v1.37.3\n >\n'
+        '\tSec-Websocket-Protocol: v5.channel.k8s.io\n\tUser-Agent: kubectl/v1.37.4\n >\n'
         'I1205 round_trippers.go:632] "Response" status="101 Switching Protocols" milliseconds=41\n')
     SPDY_EXEC = (
         'I1205 round_trippers.go:527] "Request" verb="POST" url="https://h/api/v1/namespaces/default/pods/web/exec'

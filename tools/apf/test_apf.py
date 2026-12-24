@@ -3,7 +3,7 @@
 
 Drives the RELEASE `rustkube-server-single` binary
 (`server --single-node --fake-runtime --no-proxy`) with the real pinned
-`kubectl v1.37.3` (slot `1.37` of `tools/kubectl-skew-harness/versions.json`)
+`kubectl v1.37.4` (slot `1.37` of `tools/kubectl-skew-harness/versions.json`)
 and proves the three exit criteria end to end:
 
 1. Served bootstrap: `flowcontrol.apiserver.k8s.io/v1` is discoverable and serves
@@ -62,7 +62,7 @@ AUTOUPDATE = "apf.kubernetes.io/autoupdate-spec"
 HDR_FS = "x-kubernetes-pf-flowschema-uid"
 HDR_PL = "x-kubernetes-pf-prioritylevel-uid"
 KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+KUBECTL_VERSION = "v1.37.4"
 
 # Upstream v1.38.0 `apiserver/pkg/apis/flowcontrol/bootstrap/default.go`.
 # name -> (priority level, matchingPrecedence, distinguisher type or None)
