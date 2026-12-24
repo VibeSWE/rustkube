@@ -562,7 +562,8 @@ async fn serve_conn<S, I>(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .max_buf_size(MAX_HTTP_HEAD_BYTES);
+        .max_buf_size(MAX_HTTP_HEAD_BYTES)
+        .max_headers(rk_apiserver::server::MAX_HTTP1_HEADER_VALUES);
     let (max_streams, stream_win, conn_win) = shared.scrape.memory_profile.http2_server_limits();
     builder
         .http2()

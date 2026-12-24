@@ -170,6 +170,16 @@ async fn impersonation_without_grants_is_forbidden_and_never_escalates() {
             IMPER_DENIED,
         );
     }
+    // Hundreds of groups, one header each, reach the authorizer too (v1.38
+    // accepts 16384 header values; hyper's default answers 431 above 100).
+    let groups: Vec<String> = (0..600).map(|i| format!("group-{i}")).collect();
+    let mut many = vec![
+        ("Authorization", imper.as_str()),
+        ("Impersonate-User", "erin"),
+    ];
+    many.extend(groups.iter().map(|g| ("Impersonate-Group", g.as_str())));
+    let (code, body) = get_as(addr, ca, &pods, &many).await;
+    assert_forbidden(code, &body, "imper as erin + 600 groups", IMPER_DENIED);
     let (code, body) = get_as(
         addr,
         ca,

@@ -160,6 +160,7 @@ mod dra_smp;
 mod dra_taint_rules;
 mod evictions_w5b;
 mod flowcontrol;
+mod header_count;
 mod http;
 mod list_delete_p2;
 mod loopback;
