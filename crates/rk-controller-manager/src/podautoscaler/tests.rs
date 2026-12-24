@@ -2470,8 +2470,10 @@ fn r2_p1_8_malformed_metrics_response_errors_and_holds_replicas() {
 }
 
 /// R2 P1-9: a Pod with Pod-level memory requests and container-level CPU
-/// requests (plus optional Pod overhead) computes effective whole-Pod CPU
-/// requests matching upstream `resourcehelpers.PodRequests`.
+/// requests uses the sum of the container requests for CPU. Since v1.38 the
+/// Pod overhead does not count: upstream reads the container requests
+/// themselves (`calculateRequests`, case "Pod-level request set only for
+/// another resource: sum container requests").
 #[test]
 fn r2_p1_9_mixed_pod_level_memory_and_container_cpu_requests() {
     use rk_api_core::ResourceRequirements;
@@ -2480,8 +2482,8 @@ fn r2_p1_9_mixed_pod_level_memory_and_container_cpu_requests() {
     let mut pods = s.pods();
     for p in &mut pods {
         let mut pod = (**p).clone();
-        // Pod-level memory ONLY; CPU remains on the containers (2 * 125m = 250m)
-        // plus 50m pod overhead => effective CPU request = 300m -> 500/300 = 166%.
+        // Pod-level memory ONLY; CPU remains on the containers (2 * 125m = 250m);
+        // the 50m pod overhead is left out -> 500/250 = 200%.
         pod.0.spec.resources = Some(Box::new(ResourceRequirements {
             requests: Some(BTreeMap::from([(
                 "memory".to_owned(),
@@ -2518,9 +2520,9 @@ fn r2_p1_9_mixed_pod_level_memory_and_container_cpu_requests() {
         NOW,
     ))
     .expect("mixed pod-level memory + container-level CPU requests must succeed");
-    // Usage 500m per pod / effective request 300m = 166% utilization; target 50% -> ceil(2 * 166/50) = 7.
-    assert_eq!(util, 166);
-    assert_eq!(replicas, 7);
+    // Usage 500m per pod / request 250m = 200% utilization; target 50% -> 2 * 200/50 = 8.
+    assert_eq!(util, 200);
+    assert_eq!(replicas, 8);
 }
 
 /// R2 P2-3: `RestMetricsClient` discovers a `v1beta1`-only custom metrics
@@ -3097,3 +3099,6 @@ fn external_metric_recovers_after_transient_timeout_with_keda_payload() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[path = "k138_tests.rs"]
+mod k138_tests;

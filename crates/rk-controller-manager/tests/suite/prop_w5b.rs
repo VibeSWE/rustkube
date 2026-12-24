@@ -313,6 +313,7 @@ fn check_statefulset(
     parent: &str,
     ordinal: i32,
     replicas: i32,
+    partition: i32,
     mu: Option<&Fence>,
 ) -> Result<(), TestCaseError> {
     let name = format!("{parent}-{ordinal}");
@@ -325,12 +326,14 @@ fn check_statefulset(
     if let Some(f) = mu {
         set.spec.update_strategy.rolling_update =
             Some(Box::new(RollingUpdateStatefulSetStrategy {
+                partition: Some(partition),
                 max_unavailable: Some(f.value()),
-                ..RollingUpdateStatefulSetStrategy::default()
             }));
     }
     let got = rk_controller_manager::workloads::statefulset::max_unavailable(&set, replicas);
-    let want = mu.map_or(1, |f| f.scaled(replicas, false)).max(1);
+    // v1.38: a percentage counts only the ordinals an update may touch.
+    let range = (replicas - partition).max(0);
+    let want = mu.map_or(1, |f| f.scaled(range, false)).max(1);
     prop_assert_eq!(got, usize::try_from(want).unwrap());
     Ok(())
 }
@@ -386,8 +389,9 @@ proptest! {
         parent in "[a-z]([a-z0-9-]{0,20}[a-z0-9])?",
         ordinal in 0i32..1_000_000,
         replicas in 0i32..50,
+        partition in 0i32..60,
         mu in prop::option::of(fence_strategy()),
     ) {
-        check_statefulset(&parent, ordinal, replicas, mu.as_ref())?;
+        check_statefulset(&parent, ordinal, replicas, partition, mu.as_ref())?;
     }
 }

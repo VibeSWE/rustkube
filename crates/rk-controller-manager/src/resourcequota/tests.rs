@@ -1217,3 +1217,6 @@ fn status_only_update_with_diverged_hard_enqueues_quota() {
     respec.spec.hard = Some(list(&[("pods", "9")]));
     assert!(quota_update_needs_sync(&synced, &respec));
 }
+
+#[path = "k138_tests.rs"]
+mod k138_tests;
