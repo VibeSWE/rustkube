@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use rk_api_core::{
-    Container, ContainerStatus, PersistentVolumeClaim, Pod, PodAffinityTerm,
-    ScopedResourceSelectorRequirement, Service, WeightedPodAffinityTerm,
+    Container, ContainerStatus, ExtraNodeAllocatableResource, PersistentVolumeClaim, Pod,
+    PodAffinityTerm, ScopedResourceSelectorRequirement, Service, WeightedPodAffinityTerm,
 };
 use rk_api_meta::wellknown::{Format, Quantity};
 use rk_api_resource::{DeviceClass, ResourceClaim};
@@ -106,8 +106,17 @@ pub fn mask(list: &ResourceList, names: &[String]) -> ResourceList {
         .collect()
 }
 
+/// `IsLimitOnlyResource`: resources that never take part in the totals.
+fn is_limit_only(name: &str) -> bool {
+    name == "swap" || name == "pids"
+}
+
+/// `addResourceList`.
 fn add_into(dst: &mut ResourceList, src: Option<&ResourceList>) {
     for (name, q) in src.into_iter().flatten() {
+        if is_limit_only(name) {
+            continue;
+        }
         let sum = match dst.get(name) {
             Some(have) => have.checked_add(q).unwrap_or_else(|| have.clone()),
             None => q.clone(),
@@ -119,10 +128,28 @@ fn add_into(dst: &mut ResourceList, src: Option<&ResourceList>) {
 /// `maxResourceList`.
 fn max_into(dst: &mut ResourceList, src: &ResourceList) {
     for (name, q) in src {
+        if is_limit_only(name) {
+            continue;
+        }
         if dst.get(name).is_none_or(|have| q > have) {
             dst.insert(name.clone(), q.clone());
         }
     }
+}
+
+/// `subtractResourceList`: `list` less the matching entries of `other`,
+/// never below zero.
+fn subtract(list: &ResourceList, other: Option<&ResourceList>) -> ResourceList {
+    let zero = count(0);
+    let mut out = list.clone();
+    for (name, q) in other.into_iter().flatten() {
+        if let Some(have) = out.get_mut(name) {
+            if let Some(less) = have.checked_sub(q) {
+                *have = less.max(zero.clone());
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -191,13 +218,21 @@ fn resize_infeasible(pod: &Pod) -> bool {
         .is_some_and(|c| c.reason == "Infeasible")
 }
 
-/// `findContainerStatus`.
-fn container_status<'a>(pod: &'a Pod, name: &str) -> Option<&'a ContainerStatus> {
-    pod.status
-        .container_statuses
+/// `containerStatusPairs`: each container with its status, then the statuses
+/// of running containers that were removed from the pod. Those hold their
+/// resources until they stop.
+fn container_pairs<'a>(
+    containers: &'a [Container],
+    statuses: &'a [ContainerStatus],
+) -> impl Iterator<Item = (Option<&'a Container>, Option<&'a ContainerStatus>)> {
+    let present = containers
         .iter()
-        .chain(&pod.status.init_container_statuses)
-        .find(|s| s.name == name)
+        .map(move |c| (Some(c), statuses.iter().find(|s| s.name == c.name)));
+    let removed = statuses
+        .iter()
+        .filter(move |s| s.state.running.is_some() && !containers.iter().any(|c| c.name == s.name))
+        .map(|s| (None, Some(s)));
+    present.chain(removed)
 }
 
 /// Which per-container list an aggregation reads.
@@ -212,13 +247,13 @@ enum Pick {
 
 /// `containerSpecRequests` .. `containerActuatedLimits`.
 fn pick<'a>(
-    c: &'a Container,
+    c: Option<&'a Container>,
     cs: Option<&'a ContainerStatus>,
     infeasible: bool,
     which: Pick,
 ) -> Option<&'a ResourceList> {
-    let spec_req = c.resources.requests.as_ref();
-    let spec_lim = c.resources.limits.as_ref();
+    let spec_req = c.and_then(|c| c.resources.requests.as_ref());
+    let spec_lim = c.and_then(|c| c.resources.limits.as_ref());
     let allocated = cs.and_then(|s| s.allocated_resources.as_ref());
     let actuated = cs.and_then(|s| s.resources.as_deref());
     match which {
@@ -239,21 +274,20 @@ fn pick<'a>(
 
 /// `aggregateContainerResourcesByFn`: the sum over app containers and
 /// restartable init containers, raised to the largest init-container
-/// footprint.
+/// footprint. Running containers removed from the spec count too.
 fn aggregate(pod: &Pod, which: Pick) -> ResourceList {
     let infeasible = resize_infeasible(pod);
     let mut result = ResourceList::new();
-    for c in pod.spec.containers.as_deref().unwrap_or_default() {
-        add_into(
-            &mut result,
-            pick(c, container_status(pod, &c.name), infeasible, which),
-        );
+    let containers = pod.spec.containers.as_deref().unwrap_or_default();
+    for (c, cs) in container_pairs(containers, &pod.status.container_statuses) {
+        add_into(&mut result, pick(c, cs, infeasible, which));
     }
     let mut restartable = ResourceList::new();
     let mut init = ResourceList::new();
-    for c in &pod.spec.init_containers {
-        let own = pick(c, container_status(pod, &c.name), infeasible, which);
-        if c.restart_policy.as_deref() == Some("Always") {
+    let statuses = &pod.status.init_container_statuses;
+    for (c, cs) in container_pairs(&pod.spec.init_containers, statuses) {
+        let own = pick(c, cs, infeasible, which);
+        if c.is_some_and(|c| c.restart_policy.as_deref() == Some("Always")) {
             add_into(&mut result, own);
             add_into(&mut restartable, own);
             max_into(&mut init, &restartable);
@@ -285,39 +319,141 @@ fn has_pod_level(list: Option<&ResourceList>) -> bool {
     list.is_some_and(|l| l.keys().any(|n| is_pod_level_resource(n)))
 }
 
-/// `resourcehelper.PodRequests` with `UseStatusResources` (in-place resize:
-/// the larger of the desired, allocated and actuated requests) and
+/// `effectivePodLevelResources`: the largest of the pod-level spec (unless
+/// its resize is infeasible) and what the kubelet reports. The reported
+/// lists include the pod overhead, which is taken out.
+fn effective_pod_level(
+    pod: &Pod,
+    spec: Option<&ResourceList>,
+    reported: [Option<&ResourceList>; 2],
+) -> ResourceList {
+    let mut result = ResourceList::new();
+    if let Some(spec) = spec.filter(|_| !resize_infeasible(pod)) {
+        max_into(&mut result, spec);
+    }
+    for list in reported.into_iter().flatten() {
+        max_into(&mut result, &subtract(list, pod.spec.overhead.as_ref()));
+    }
+    result
+}
+
+/// The pod entry of `status.extraNodeAllocatableResources` (DRA
+/// allocations): the totals of the whole pod.
+fn extra_node_allocatable(pod: &Pod) -> Option<&ExtraNodeAllocatableResource> {
+    pod.status
+        .extra_node_allocatable_resources
+        .iter()
+        .find(|e| e.container_name.is_empty())
+}
+
+/// `AggregateContainerRequests` with `UseStatusResources`.
+fn aggregate_requests(pod: &Pod) -> ResourceList {
+    let extra = extra_node_allocatable(pod).and_then(|e| e.requests.as_ref());
+    let overhead = pod.spec.overhead.as_ref();
+    let status = pod.status.resources.as_deref();
+    let mut reqs = ResourceList::new();
+    if let (Some(allocated), Some(actuated)) = (
+        pod.status.allocated_resources.as_ref(),
+        status.and_then(|r| r.requests.as_ref()),
+    ) {
+        // The pod-level status already holds the totals, with the extra
+        // resources and the overhead.
+        max_into(&mut reqs, &subtract(actuated, overhead));
+        max_into(&mut reqs, &subtract(allocated, overhead));
+    } else {
+        let mut allocated = aggregate(pod, Pick::AllocatedRequests);
+        add_into(&mut allocated, extra);
+        max_into(&mut reqs, &aggregate(pod, Pick::ActuatedRequests));
+        max_into(&mut reqs, &allocated);
+    }
+    if !resize_infeasible(pod) {
+        let mut spec = aggregate(pod, Pick::SpecRequests);
+        add_into(&mut spec, extra);
+        max_into(&mut reqs, &spec);
+    }
+    reqs
+}
+
+/// `resourcehelper.PodRequests` with upstream's `podResourcesOptions`
+/// (status resources, in-place pod-level resize, extra node allocatable
+/// resources): the larger of the desired, allocated and actuated requests,
 /// pod-level resources, plus the pod overhead.
 #[must_use]
 pub fn pod_requests(pod: &Pod) -> ResourceList {
-    let mut reqs = aggregate(pod, Pick::ActuatedRequests);
-    max_into(&mut reqs, &aggregate(pod, Pick::AllocatedRequests));
-    if !resize_infeasible(pod) {
-        max_into(&mut reqs, &aggregate(pod, Pick::SpecRequests));
-    }
+    let mut reqs = aggregate_requests(pod);
     let pod_level = pod.spec.resources.as_deref();
-    let pod_requests = pod_level.and_then(|r| r.requests.as_ref());
-    if has_pod_level(pod_requests) {
-        apply_pod_level(&mut reqs, pod_requests);
+    let spec = pod_level.and_then(|r| r.requests.as_ref());
+    if has_pod_level(spec) {
+        let status = pod.status.resources.as_deref();
+        let reported = [
+            status.and_then(|r| r.requests.as_ref()),
+            pod.status.allocated_resources.as_ref(),
+        ];
+        if status.is_some() || pod.status.allocated_resources.is_some() {
+            apply_pod_level(&mut reqs, Some(&effective_pod_level(pod, spec, reported)));
+        } else {
+            apply_pod_level(&mut reqs, spec);
+        }
     }
     add_into(&mut reqs, pod.spec.overhead.as_ref());
     reqs
 }
 
+/// `AggregateContainerLimits` with `UseStatusResources`. A `cpu` or `memory`
+/// limit that some container leaves unset (or zero) is no limit of the pod,
+/// and an extra resource raises an `ephemeral-storage` limit but never
+/// creates one.
+fn aggregate_limits(pod: &Pod) -> ResourceList {
+    const STORAGE: &str = "ephemeral-storage";
+    let extra = extra_node_allocatable(pod).and_then(|e| e.limits.as_ref());
+    let status = pod.status.resources.as_deref();
+    let mut limits = ResourceList::new();
+    if let Some(actuated) = status.and_then(|r| r.limits.as_ref()) {
+        max_into(&mut limits, &subtract(actuated, pod.spec.overhead.as_ref()));
+    } else {
+        max_into(&mut limits, &aggregate(pod, Pick::ActuatedLimits));
+    }
+    if !resize_infeasible(pod) {
+        let mut spec = aggregate(pod, Pick::SpecLimits);
+        add_into(&mut spec, extra);
+        max_into(&mut limits, &spec);
+    }
+    let mut spec_limits = pod
+        .spec
+        .init_containers
+        .iter()
+        .chain(pod.spec.containers.iter().flatten())
+        .map(|c| c.resources.limits.as_ref());
+    for name in ["cpu", "memory"] {
+        let unset = |list: Option<&ResourceList>| {
+            list.and_then(|l| l.get(name)).is_none_or(Quantity::is_zero)
+        };
+        if spec_limits.clone().any(unset) {
+            limits.remove(name);
+        }
+    }
+    if extra.is_some_and(|e| !e.is_empty())
+        && !spec_limits.any(|l| l.is_some_and(|l| l.contains_key(STORAGE)))
+    {
+        limits.remove(STORAGE);
+    }
+    limits
+}
+
 /// `resourcehelper.PodLimits` (same options as [`pod_requests`]).
 #[must_use]
 pub fn pod_limits(pod: &Pod) -> ResourceList {
-    let mut limits = aggregate(pod, Pick::ActuatedLimits);
-    if !resize_infeasible(pod) {
-        max_into(&mut limits, &aggregate(pod, Pick::SpecLimits));
-    }
+    let mut limits = aggregate_limits(pod);
     let pod_level = pod.spec.resources.as_deref();
-    let (pod_requests, pod_limits) = (
-        pod_level.and_then(|r| r.requests.as_ref()),
-        pod_level.and_then(|r| r.limits.as_ref()),
-    );
-    if has_pod_level(pod_requests) || has_pod_level(pod_limits) {
-        apply_pod_level(&mut limits, pod_limits);
+    let spec = pod_level.and_then(|r| r.limits.as_ref());
+    if has_pod_level(pod_level.and_then(|r| r.requests.as_ref())) || has_pod_level(spec) {
+        match pod.status.resources.as_deref() {
+            Some(status) => {
+                let effective = effective_pod_level(pod, spec, [status.limits.as_ref(), None]);
+                apply_pod_level(&mut limits, Some(&effective));
+            }
+            None => apply_pod_level(&mut limits, spec),
+        }
     }
     // Overhead only raises a limit that is set.
     for (name, q) in pod.spec.overhead.iter().flatten() {

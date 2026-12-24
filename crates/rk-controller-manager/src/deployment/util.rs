@@ -218,6 +218,11 @@ fn skip_copy_annotation(key: &str) -> bool {
             | DESIRED_REPLICAS_ANNOTATION
             | MAX_REPLICAS_ANNOTATION
             | ROLLBACK_TO_ANNOTATION
+            // Managed on Pods and ReplicaSets by the workload scheduling
+            // integration; never copied from a Deployment (v1.38).
+            | "scheduling.k8s.io/workload-name"
+            | "scheduling.k8s.io/group-template-name"
+            | "scheduling.k8s.io/parent-compositepodgroup"
     )
 }
 
@@ -866,6 +871,35 @@ mod tests {
                 "mutation {idx} disagreed with strip_hash"
             );
         }
+    }
+
+    /// v1.38 `annotationsToSkip`: the workload scheduling annotations stay on
+    /// the object they were set on.
+    #[test]
+    fn k138_scheduling_annotations_are_not_copied() {
+        let keys = [
+            "scheduling.k8s.io/workload-name",
+            "scheduling.k8s.io/group-template-name",
+            "scheduling.k8s.io/parent-compositepodgroup",
+        ];
+        let mut d = deployment(2, 1.into(), 0.into());
+        d.metadata.annotations = Some(
+            keys.iter()
+                .chain(&["user/key"])
+                .map(|k| ((*k).to_owned(), "v".to_owned()))
+                .collect(),
+        );
+        let mut rs = ReplicaSet::default();
+        assert!(copy_deployment_annotations_to_rs(&d, &mut rs));
+        assert_eq!(
+            rs.metadata.annotations,
+            Some(BTreeMap::from([("user/key".to_owned(), "v".to_owned())]))
+        );
+        // Rollback: the Deployment keeps its own, the ReplicaSet's are not
+        // brought back.
+        set_deployment_annotations_to(&mut d, &ReplicaSet::default());
+        let kept = d.metadata.annotations.unwrap_or_default();
+        assert_eq!(kept.len(), keys.len());
     }
 
     #[test]
