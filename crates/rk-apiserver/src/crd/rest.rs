@@ -631,6 +631,11 @@ impl CrSelectors {
         })
     }
 
+    /// The selectors of a WATCH.
+    pub(crate) fn of_watch(ver: &CompiledVersion, p: &WatchParams) -> ApiResult<Self> {
+        Self::parse(ver, &p.label_selector, &p.field_selector)?.with_shard(&p.shard_selector)
+    }
+
     /// Adds the raw `shardSelector` query value (`""` = none).
     pub(crate) fn with_shard(mut self, raw: &str) -> ApiResult<Self> {
         self.shard = crate::sharding::parse(raw)?;

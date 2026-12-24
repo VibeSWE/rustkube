@@ -367,7 +367,7 @@ mod tests {
     fn stale_delete_now_refreshes_once_then_removes() {
         // Two relabels: v1 during the update on v0, v2 during the update on
         // v1. The second errDeleteNow is on a current state: removal.
-        let mut f = Flow::new(false, false);
+        let mut f = Flow::<u8>::new(false, false);
         f.enter(Phase::Update);
         assert_eq!(f.delete_now(rev(1)), Next::Retry);
         assert!(matches!(f.begin(rev(2)), Begin::Run), "moved: update again");
@@ -380,7 +380,7 @@ mod tests {
 
     #[test]
     fn unchanged_delete_now_removes_on_the_same_read_with_empty_rv() {
-        let mut f = Flow::new(true, false);
+        let mut f = Flow::<u8>::new(true, false);
         f.enter(Phase::Update);
         assert_eq!(f.delete_now(rev(1)), Next::Retry);
         assert!(matches!(f.begin(rev(1)), Begin::Run));
@@ -447,12 +447,12 @@ mod tests {
 
     #[test]
     fn already_deleting_returns_the_object_found_terminating() {
-        let mut f = Flow::new(false, false);
+        let mut f = Flow::<u8>::new(false, false);
         f.enter(Phase::Update);
         assert_eq!(f.already_deleting(rev(1), 7), Next::Retry);
         assert!(matches!(f.begin(rev(1)), Begin::AlreadyDeleting(7)));
         // Moved meanwhile: the newer object, not the first one found.
-        let mut f = Flow::new(false, false);
+        let mut f = Flow::<u8>::new(false, false);
         f.enter(Phase::Update);
         assert_eq!(f.already_deleting(rev(1), 7), Next::Retry);
         assert!(matches!(f.begin(rev(2)), Begin::Run));

@@ -1145,8 +1145,7 @@ where
         target: WatchTarget,
         linear_rev: Option<Revision>,
     ) -> ApiResult<CrWatch<S::Watch>> {
-        let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?
-            .with_shard(&p.shard_selector)?;
+        let sel = CrSelectors::of_watch(&r.ver, p)?;
         let mut prefix = r.crd.prefix();
         if r.crd.namespaced && !ns.is_empty() {
             prefix.push_str(ns);
