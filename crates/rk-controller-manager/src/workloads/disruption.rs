@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use rk_api_apps::{Deployment, ReplicaSet, StatefulSet};
 use rk_api_autoscaling::Scale;
 use rk_api_core::{Pod, PodCondition, ReplicationController};
-use rk_api_meta::{Condition, OwnerReference, Time};
+use rk_api_meta::{Condition, ObjectMeta, OwnerReference, Time};
 use rk_api_policy::{PodDisruptionBudget, PodDisruptionBudgetStatus};
 use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, RkClient, Subresource};
 use rk_controller_runtime::{
@@ -407,6 +407,19 @@ fn pdb_keys_for_labels(
     }
 }
 
+/// The v1.38 `MultiplePodDisruptionBudgets` text: every matching budget by
+/// name, sorted, in Go's `%q` form of a string slice.
+fn multiple_pdbs_message(pod: &ObjectMeta, pdbs: &[ObjectKey]) -> String {
+    let mut names: Vec<String> = pdbs.iter().map(|k| format!("{:?}", k.name())).collect();
+    names.sort_unstable();
+    format!(
+        "Pod {:?}/{:?} matches multiple PodDisruptionBudgets [{}]. Overlapping PDBs are unsupported for eviction.",
+        pod.namespace,
+        pod.name,
+        names.join(" ")
+    )
+}
+
 fn map_pod_event<C, S>(
     ctx: &ControllerContext<C, S>,
     lister: &Lister<PdbObj>,
@@ -420,24 +433,16 @@ fn map_pod_event<C, S>(
         obj.metadata.labels_or_empty(),
         &mut current,
     );
-    // Upstream `getPdbForPod` (`disruption.go:616-620`): warn on the pod when
-    // it matches more than one PDB.
+    // Upstream `warnMultiplePodDisruptionBudgets`: only for the labels the pod
+    // carries now, before the budgets its old labels matched are added.
     if current.len() > 1 && !matches!(ev, InformerEvent::Resync(_)) {
-        if let Some(first) = current.first() {
-            let msg = format!(
-                "Pod {:?}/{:?} matches multiple PodDisruptionBudgets.  Chose {:?} arbitrarily.",
-                obj.metadata.namespace,
-                obj.metadata.name,
-                first.name()
-            );
-            ctx.emit_event(
-                "controllermanager",
-                object_ref(&obj.0),
-                "Warning",
-                REASON_MULTIPLE_PDBS,
-                msg,
-            );
-        }
+        ctx.emit_event(
+            "controllermanager",
+            object_ref(&obj.0),
+            "Warning",
+            REASON_MULTIPLE_PDBS,
+            multiple_pdbs_message(&obj.metadata, &current),
+        );
     }
     if let Some(old) = ev.old_object() {
         if old.metadata.labels != obj.metadata.labels {

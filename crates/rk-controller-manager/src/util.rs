@@ -326,6 +326,14 @@ pub fn client_err(err: ClientError) -> ControllerError {
     ControllerError::from(err)
 }
 
+/// Upstream `utilerrors.NewAggregate` of two errors: neither message is lost.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn join_errors(first: &ControllerError, second: &ControllerError) -> ControllerError {
+    ControllerError::reconcile(format!("[{first}, {second}]"))
+}
+
 /// `true` if a controller error wraps a client `NotFound`.
 #[must_use]
 pub fn is_not_found(err: &ControllerError) -> bool {
