@@ -108,7 +108,7 @@ fn quantities(m: Option<&BTreeMap<String, Quantity>>) -> ResourceList {
 /// longer in the spec: they hold the resources their status reports until
 /// they stop (`containerStatusPairs`).
 fn containers<'a>(
-    spec: impl Iterator<Item = &'a Container>,
+    spec: impl Iterator<Item = &'a Container> + Clone,
     init: bool,
     statuses: &[ContainerStatus],
 ) -> Vec<ContainerInput> {
@@ -121,10 +121,9 @@ fn containers<'a>(
             .unwrap_or_default(),
         ..ContainerInput::default()
     };
-    let mut names: Vec<&str> = Vec::new();
+    let listed = spec.clone();
     let mut out: Vec<ContainerInput> = spec
         .map(|c| {
-            names.push(&c.name);
             let status = statuses.iter().find(|s| s.name == c.name);
             ContainerInput {
                 requests: quantities(c.resources.requests.as_ref()),
@@ -137,7 +136,7 @@ fn containers<'a>(
     out.extend(
         statuses
             .iter()
-            .filter(|s| s.state.running.is_some() && !names.contains(&s.name.as_str()))
+            .filter(|s| s.state.running.is_some() && !listed.clone().any(|c| c.name == s.name))
             .map(|s| ContainerInput {
                 removed: true,
                 ..status_input(s)

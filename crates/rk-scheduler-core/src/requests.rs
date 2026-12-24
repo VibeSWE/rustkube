@@ -15,13 +15,17 @@ pub(crate) fn list_get(list: &[(Sym, i128)], k: Sym) -> Option<i128> {
     list.iter().find(|(n, _)| *n == k).map(|&(_, v)| v)
 }
 
+fn add(dst: &mut MilliList, k: Sym, v: i128) {
+    if let Some(slot) = dst.iter_mut().find(|(n, _)| *n == k) {
+        slot.1 = slot.1.saturating_add(v);
+    } else {
+        dst.push((k, v));
+    }
+}
+
 fn list_add(dst: &mut MilliList, src: &[(Sym, i128)]) {
     for &(k, v) in src {
-        if let Some(slot) = dst.iter_mut().find(|(n, _)| *n == k) {
-            slot.1 = slot.1.saturating_add(v);
-        } else {
-            dst.push((k, v));
-        }
+        add(dst, k, v);
     }
 }
 
@@ -50,7 +54,7 @@ pub(crate) fn intern_list(interner: &mut Interner, list: &[(String, i128)]) -> M
     let mut out: MilliList = Vec::with_capacity(list.len());
     for (name, milli) in list {
         let k = interner.intern(name);
-        list_add(&mut out, &[(k, *milli)]);
+        add(&mut out, k, *milli);
     }
     out
 }
@@ -86,40 +90,51 @@ fn pick(c: &ContainerInput, which: Pick, infeasible: bool) -> Option<&ResourceLi
     }
 }
 
+/// Adds the `which` requests of `c` to `dst`, with the
+/// `NonMissingContainerRequests` defaults if `non_missing`.
+fn add_container(
+    interner: &mut Interner,
+    dst: &mut MilliList,
+    c: &ContainerInput,
+    (which, infeasible, non_missing): (Pick, bool, bool),
+) {
+    // The defaults apply to containers in the spec.
+    let mut no_cpu = non_missing && !c.removed;
+    let mut no_memory = no_cpu;
+    for (name, milli) in pick(c, which, infeasible).into_iter().flatten() {
+        let k = interner.intern(name);
+        no_cpu &= k != Sym::CPU;
+        no_memory &= k != Sym::MEMORY;
+        add(dst, k, *milli);
+    }
+    if no_cpu {
+        add(dst, Sym::CPU, DEFAULT_MILLI_CPU_REQUEST);
+    }
+    if no_memory {
+        let milli = DEFAULT_MEMORY_REQUEST.saturating_mul(1000);
+        add(dst, Sym::MEMORY, milli);
+    }
+}
+
 /// `aggregateContainerResourcesByFn`: app containers and sidecars add up,
 /// each other init container counts at its peak together with the sidecars
 /// started before it.
 fn aggregate(interner: &mut Interner, pod: &PodInput, which: Pick, non_missing: bool) -> MilliList {
-    let infeasible = pod.resize == PodResize::Infeasible;
-    let mut container = |c: &ContainerInput| {
-        let mut out = pick(c, which, infeasible)
-            .map(|l| intern_list(interner, l))
-            .unwrap_or_default();
-        // `NonMissingContainerRequests` applies to containers in the spec.
-        if non_missing && !c.removed {
-            if list_get(&out, Sym::CPU).is_none() {
-                out.push((Sym::CPU, DEFAULT_MILLI_CPU_REQUEST));
-            }
-            if list_get(&out, Sym::MEMORY).is_none() {
-                out.push((Sym::MEMORY, DEFAULT_MEMORY_REQUEST.saturating_mul(1000)));
-            }
-        }
-        out
-    };
+    let how = (which, pod.resize == PodResize::Infeasible, non_missing);
     let mut reqs = MilliList::new();
     for c in &pod.containers {
-        list_add(&mut reqs, &container(c));
+        add_container(interner, &mut reqs, c, how);
     }
     let mut restartable = MilliList::new();
     let mut init = MilliList::new();
     for c in &pod.init_containers {
-        let mut own = container(c);
         if c.sidecar {
-            list_add(&mut reqs, &own);
-            list_add(&mut restartable, &own);
+            add_container(interner, &mut reqs, c, how);
+            add_container(interner, &mut restartable, c, how);
             list_max(&mut init, &restartable);
         } else {
-            list_add(&mut own, &restartable);
+            let mut own = restartable.clone();
+            add_container(interner, &mut own, c, how);
             list_max(&mut init, &own);
         }
     }
@@ -137,19 +152,25 @@ fn aggregate_container_requests(
     non_missing: bool,
 ) -> MilliList {
     let extra = intern_list(interner, &pod.extra_node_allocatable);
+    let infeasible = pod.resize == PodResize::Infeasible;
+    let any = |test: fn(&ContainerInput) -> bool| {
+        let mut all = pod.containers.iter().chain(&pod.init_containers);
+        all.any(test)
+    };
     let mut reqs = MilliList::new();
-    if pod.status_pod_allocated.is_empty() || pod.status_pod_requests.is_empty() {
+    let spec_counted = if pod.status_pod_allocated.is_empty() || pod.status_pod_requests.is_empty()
+    {
         // The kubelet does not count the extra node allocatable resources in
         // the containers' `allocatedResources`.
-        list_add(
-            &mut reqs,
-            &aggregate(interner, pod, Pick::Allocated, non_missing),
-        );
+        reqs = aggregate(interner, pod, Pick::Allocated, non_missing);
         list_add(&mut reqs, &extra);
-        list_max(
-            &mut reqs,
-            &aggregate(interner, pod, Pick::Actuated, non_missing),
-        );
+        // Without a status the three aggregates are the same one: most pods
+        // the scheduler compiles are not running yet.
+        if any(|c| !c.status_requests.is_empty()) {
+            let actuated = aggregate(interner, pod, Pick::Actuated, non_missing);
+            list_max(&mut reqs, &actuated);
+        }
+        !any(|c| !c.allocated.is_empty())
     } else {
         // Pod-level status holds the aggregate of all containers, including
         // the extra node allocatable resources and the overhead.
@@ -158,8 +179,9 @@ fn aggregate_container_requests(
             list_sub(&mut status, overhead);
             list_max(&mut reqs, &status);
         }
-    }
-    if pod.resize != PodResize::Infeasible {
+        false
+    };
+    if !infeasible && !spec_counted {
         let mut spec = aggregate(interner, pod, Pick::Spec, non_missing);
         list_add(&mut spec, &extra);
         list_max(&mut reqs, &spec);
