@@ -773,6 +773,10 @@ pub fn event_line(ev: &SchedulerEvent) -> Option<String> {
             .str("event", "preemption-cancelled")
             .str("pod", pod)
             .finish(),
+        SchedulerEvent::ResizeEvaluated { pod } => json::Obj::new()
+            .str("event", "resize-evaluated")
+            .str("pod", pod)
+            .finish(),
         SchedulerEvent::BindFailed { pod, message }
         | SchedulerEvent::BindUnknown { pod, message }
         | SchedulerEvent::PreemptionFailed { pod, message }
@@ -1257,6 +1261,8 @@ mod tests {
             l,
             r#"{"event":"shadow-compare","pod":"ns/a","shadowNode":null,"actualNode":"n2","agree":false}"#
         );
+        let l = event_line(&SchedulerEvent::ResizeEvaluated { pod: "ns/a".into() }).unwrap();
+        assert_eq!(l, r#"{"event":"resize-evaluated","pod":"ns/a"}"#);
         assert!(event_line(&SchedulerEvent::ReportObsolete { pod: "x".into() }).is_none());
     }
 

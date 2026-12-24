@@ -253,6 +253,7 @@ fn cycle(c: &mut Core) -> Option<String> {
         CycleOutcome::Preempt(_)
         | CycleOutcome::Unschedulable(_)
         | CycleOutcome::Error(_)
+        | CycleOutcome::Resize(_)
         | CycleOutcome::Skipped(_) => None,
     }
 }
@@ -2117,7 +2118,7 @@ fn core_in_place_resize_charges_max_of_spec_allocated_and_actual() {
         input.containers[0].status_requests,
         vec![("memory".to_owned(), (2i128 << 30) * 1000)]
     );
-    assert_eq!(input.status_pod_requests, vec![("cpu".to_owned(), 3000)]);
+    assert_eq!(input.status_pod_allocated, vec![("cpu".to_owned(), 3000)]);
 }
 
 /// P1-6: exact i128 quantities (`9Pi != 10Pi`), negatives rejected at the
@@ -8101,7 +8102,7 @@ mod preemption_dra_integration {
             .and_then(|r| r.exactly.as_mut())
         {
             ex.capacity = Some(Box::new(CapacityRequirements {
-                requests: Some([("memory".to_owned(), qty("300u"))].into_iter().collect()),
+                requests: Some([("memory".to_owned(), qty("300m"))].into_iter().collect()),
             }));
             ex.tolerations.push(DeviceToleration {
                 key: "tier".to_owned(),
@@ -8135,7 +8136,7 @@ mod preemption_dra_integration {
             .unwrap()
             .0;
 
-        // DeviceClass + shareable ResourceSlice with requestPolicy (min=200u, step=200u, max=800u).
+        // DeviceClass + shareable ResourceSlice with requestPolicy (min=200m, step=200m, max=800m).
         let mut dc = mk_device_class("gpu", &["device.driver == \"gpu.example.com\""]);
         dc.spec.config.push(DeviceClassConfiguration {
             device_configuration: DeviceConfiguration {
@@ -8145,7 +8146,7 @@ mod preemption_dra_integration {
                 })),
             },
         });
-        let mut dev = mk_gpu_device("g0", "A100", "1m", true);
+        let mut dev = mk_gpu_device("g0", "A100", "1", true);
         dev.allow_multiple_allocations = Some(true);
         dev.taints.push(rk_api_resource::DeviceTaint {
             key: "tier".to_owned(),
@@ -8155,12 +8156,12 @@ mod preemption_dra_integration {
         });
         if let Some(cap) = dev.capacity.as_mut().and_then(|m| m.get_mut("memory")) {
             cap.request_policy = Some(Box::new(CapacityRequestPolicy {
-                default: Some(qty("200u")),
+                default: Some(qty("200m")),
                 valid_values: Vec::new(),
                 valid_range: Some(Box::new(CapacityRequestPolicyRange {
-                    min: Some(qty("200u")),
-                    max: Some(qty("800u")),
-                    step: Some(qty("200u")),
+                    min: Some(qty("200m")),
+                    max: Some(qty("800m")),
+                    step: Some(qty("200m")),
                 })),
             }));
         }
@@ -8228,13 +8229,13 @@ mod preemption_dra_integration {
             is_lowercase_uuid(sid),
             "shareID must be lowercase UUID: {sid}"
         );
-        // 300u rounded up by step=200u -> 400u persisted in consumedCapacity!
+        // 300m rounded up by step=200m -> 400m persisted in consumedCapacity!
         let consumed = r0
             .consumed_capacity
             .as_ref()
             .and_then(|m| m.get("memory"))
             .expect("consumedCapacity.memory must be persisted");
-        assert_eq!(rk_scheduler::quantity_nanos(consumed), 400_000);
+        assert_eq!(rk_scheduler::quantity_nanos(consumed), 400_000_000);
         assert_eq!(r0.tolerations.len(), 1);
         assert_eq!(alloc.devices.config.len(), 2);
         assert_eq!(stored_claim.status.reserved_for.len(), 1);
@@ -8256,7 +8257,7 @@ mod preemption_dra_integration {
         // Complete the bind in SchedulerCore, then DELETE the ResourceClaim in rk-apiserver:
         // because of the delete-protection finalizer, rk-apiserver sets deletionTimestamp
         // without removing it. Feed that terminating claim to SchedulerCore: it MUST still
-        // charge its 400u capacity (leaving only 600u out of 1m) until deallocated!
+        // charge its 400m capacity (leaving only 600m out of 1) until deallocated!
         core.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound);
         client
             .delete(
@@ -8281,7 +8282,7 @@ mod preemption_dra_integration {
             old: Arc::new(ResourceClaimObject(claim)),
             new: Arc::new(ResourceClaimObject(deleting_claim)),
         }));
-        // New claim asking for 800u exceeds remaining 600u -> Unschedulable!
+        // New claim asking for 800m exceeds remaining 600m -> Unschedulable!
         let mut c2 = mk_claim("ns", "c-too-big", "gpu", &[], 1, "ExactCount");
         if let Some(ex) = c2
             .spec
@@ -8292,7 +8293,7 @@ mod preemption_dra_integration {
             .and_then(|r| r.exactly.as_mut())
         {
             ex.capacity = Some(Box::new(CapacityRequirements {
-                requests: Some([("memory".to_owned(), qty("800u"))].into_iter().collect()),
+                requests: Some([("memory".to_owned(), qty("800m"))].into_iter().collect()),
             }));
             ex.tolerations.push(DeviceToleration {
                 key: "tier".to_owned(),
@@ -8310,7 +8311,7 @@ mod preemption_dra_integration {
         ))));
         assert!(
             matches!(core.schedule_one().unwrap(), CycleOutcome::Unschedulable(_)),
-            "allocated claim with deletionTimestamp must still consume 400u capacity"
+            "allocated claim with deletionTimestamp must still consume 400m capacity"
         );
     }
 
@@ -10755,6 +10756,9 @@ mod preemption_dra_integration {
         use rk_scheduler_core::DELETE_PROTECTION_FINALIZER;
         use std::collections::VecDeque;
         use std::sync::Mutex;
+
+        mod k138_dra;
+        mod k138_resize;
 
         type Api = rk_apiserver::LoopbackClient<rk_mvcc_cacher::MvccCacher>;
 

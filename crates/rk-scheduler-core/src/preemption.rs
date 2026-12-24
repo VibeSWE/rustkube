@@ -1,5 +1,5 @@
 //! PDB-aware `DefaultPreemption` PostFilter kernel
-//! (`k8s.io/kubernetes@v1.37.3/pkg/scheduler/framework/plugins/defaultpreemption`).
+//! (`k8s.io/kubernetes@v1.38.0/pkg/scheduler/framework/plugins/defaultpreemption`).
 //!
 //! Pure, deterministic, zero-async simulation over [`ClusterSnapshot`]:
 //!
@@ -40,6 +40,7 @@ use crate::cycle::ResourceScoringStrategy;
 use crate::extension::{NoExtension, NodeExtension};
 use crate::info::{NodeInfo, PdbInfo, PodInfo};
 use crate::input::PreemptionPolicy;
+use crate::intern::Interner;
 use crate::plugins::{
     Cycle, FilterCode, PreFilterState, filter_node_code, filter_simulated_node, filter_static_node,
 };
@@ -138,6 +139,20 @@ pub fn select_preemption_candidate(
     select_preemption_candidate_with(snap, preemptor, &mut NoExtension)
 }
 
+/// Filter inputs of a preemption attempt (its scores are never used).
+pub(crate) fn preemption_cycle<'a>(snap: &'a ClusterSnapshot, preemptor: &'a PodInfo) -> Cycle<'a> {
+    Cycle {
+        snap,
+        pod: preemptor,
+        interner: &snap.interner,
+        ns_labels: snap
+            .namespace_labels(preemptor.namespace)
+            .unwrap_or(&snap.empty_labels),
+        hard_pod_affinity_weight: 1,
+        strategy: ResourceScoringStrategy::LeastAllocated,
+    }
+}
+
 /// Runs PDB-aware `DefaultPreemption` with a statically dispatched
 /// [`NodeExtension`] (e.g. `VolumeBinding` + `DynamicResources`).
 pub fn select_preemption_candidate_with<E: NodeExtension>(
@@ -157,16 +172,7 @@ pub fn select_preemption_candidate_with<E: NodeExtension>(
         };
     }
 
-    let cy = Cycle {
-        snap,
-        pod: preemptor,
-        interner: &snap.interner,
-        ns_labels: snap
-            .namespace_labels(preemptor.namespace)
-            .unwrap_or(&snap.empty_labels),
-        hard_pod_affinity_weight: 1,
-        strategy: ResourceScoringStrategy::LeastAllocated,
-    };
+    let cy = preemption_cycle(snap, preemptor);
 
     let mut pre = PreFilterState::default();
     pre.compute(&cy);
@@ -192,7 +198,13 @@ pub fn select_preemption_candidate_with<E: NodeExtension>(
         let Some(node) = slot.info.as_ref() else {
             continue;
         };
-        if let Some(cand) = evaluate_candidate_node(&cy, &pre, (slot_idx, slot), node, &pdbs, ext) {
+        if filter_static_node(&cy, node).is_some() {
+            continue;
+        }
+        let mut fits = |removed: &[&PodInfo], uids: &[&str]| {
+            filter_simulated_node(&cy, &pre, (slot_idx, slot), node, removed, uids, ext)
+        };
+        if let Ok(cand) = evaluate_candidate_node(&cy, slot_idx, slot, node, &pdbs, &mut fits) {
             let take = best
                 .as_ref()
                 .is_none_or(|cur| cmp_candidate(&cand, cur) == Ordering::Less);
@@ -240,30 +252,38 @@ fn existing_nomination_still_waiting<E: NodeExtension>(
     {
         return false;
     }
-    slot.pods
-        .iter()
-        .filter_map(|&ps| {
-            cy.snap
-                .pods
-                .get(ps as usize)
-                .and_then(|p| p.info.as_deref())
-        })
+    preempted_pod_terminating(cy, slot)
+}
+
+/// The node hosts a lower-priority pod that is terminating because the
+/// scheduler preempted it.
+pub(crate) fn preempted_pod_terminating(cy: &Cycle<'_>, slot: &NodeSlot) -> bool {
+    cy.pod_infos_on(slot)
         .any(|p| p.priority < cy.pod.priority && p.terminating && p.preempted_by_scheduler)
 }
 
+/// Runs the preemptor's Filter plugins on a node without some pods, given with
+/// their UIDs. Cold path: called once per considered victim.
+pub(crate) type SimulatedFit<'f> = dyn FnMut(&[&PodInfo], &[&str]) -> bool + 'f;
+
+/// Why [`evaluate_candidate_node`] found no way to make room on a node.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum NoVictims {
+    /// The node has no pod that the preemptor may preempt.
+    NoLowerPriority,
+    /// Preempting all of them would not be enough.
+    NotEnough,
+}
+
 /// Evaluates a single candidate node (`SelectVictimsOnNode`).
-fn evaluate_candidate_node<E: NodeExtension>(
+pub(crate) fn evaluate_candidate_node(
     cy: &Cycle<'_>,
-    pre: &PreFilterState,
-    (slot_idx, slot): (u32, &NodeSlot),
+    slot_idx: u32,
+    slot: &NodeSlot,
     node: &NodeInfo,
     pdbs: &[&PdbInfo],
-    ext: &mut E,
-) -> Option<PreemptionCandidate> {
-    if filter_static_node(cy, node).is_some() {
-        return None;
-    }
-
+    fits: &mut SimulatedFit<'_>,
+) -> Result<PreemptionCandidate, NoVictims> {
     let mut terminating_lower: Vec<&PodInfo> = Vec::new();
     let mut active_lower: Vec<&PodInfo> = Vec::new();
     for &ps in &slot.pods {
@@ -289,7 +309,7 @@ fn evaluate_candidate_node<E: NodeExtension>(
     }
 
     if terminating_lower.is_empty() && active_lower.is_empty() {
-        return None;
+        return Err(NoVictims::NoLowerPriority);
     }
 
     // Step 1: check if removing ALL lower-priority pods makes the preemptor fit.
@@ -298,16 +318,8 @@ fn evaluate_candidate_node<E: NodeExtension>(
     all_removed.extend_from_slice(&terminating_lower);
     all_removed.extend_from_slice(&active_lower);
     let all_uids: Vec<&str> = all_removed.iter().map(|p| &*p.uid).collect();
-    if !filter_simulated_node(
-        cy,
-        pre,
-        (slot_idx, slot),
-        node,
-        &all_removed,
-        &all_uids,
-        ext,
-    ) {
-        return None;
+    if !fits(&all_removed, &all_uids) {
+        return Err(NoVictims::NotEnough);
     }
 
     let node_name = cy.interner.resolve(node.name).to_owned();
@@ -316,16 +328,8 @@ fn evaluate_candidate_node<E: NodeExtension>(
     // makes the preemptor fit, no new victims need to be evicted!
     if !terminating_lower.is_empty() {
         let term_uids: Vec<&str> = terminating_lower.iter().map(|p| &*p.uid).collect();
-        if filter_simulated_node(
-            cy,
-            pre,
-            (slot_idx, slot),
-            node,
-            &terminating_lower,
-            &term_uids,
-            ext,
-        ) {
-            return Some(PreemptionCandidate {
+        if fits(&terminating_lower, &term_uids) {
+            return Ok(PreemptionCandidate {
                 node: NodeId(slot_idx),
                 node_name,
                 victims: Vec::new(),
@@ -337,16 +341,14 @@ fn evaluate_candidate_node<E: NodeExtension>(
         }
     }
 
-    Some(select_victims_on_node(
-        cy,
-        pre,
-        (slot_idx, slot),
-        node,
+    Ok(select_victims_on_node(
+        cy.interner,
+        NodeId(slot_idx),
         node_name,
         &terminating_lower,
         &active_lower,
         pdbs,
-        ext,
+        fits,
     ))
 }
 
@@ -360,17 +362,14 @@ fn more_important(a: &PodInfo, b: &PodInfo) -> Ordering {
 }
 
 /// Upstream `SelectVictimsOnNode` reprieve with `filterPodsWithPDBViolation`.
-#[allow(clippy::too_many_arguments)]
-fn select_victims_on_node<E: NodeExtension>(
-    cy: &Cycle<'_>,
-    pre: &PreFilterState,
-    (slot_idx, slot): (u32, &NodeSlot),
-    node: &NodeInfo,
+fn select_victims_on_node(
+    interner: &Interner,
+    node: NodeId,
     node_name: String,
     terminating_lower: &[&PodInfo],
     active_lower: &[&PodInfo],
     pdbs: &[&PdbInfo],
-    ext: &mut E,
+    fits: &mut SimulatedFit<'_>,
 ) -> PreemptionCandidate {
     let mut ordered: Vec<&PodInfo> = active_lower.to_vec();
     ordered.sort_by(|a, b| more_important(a, b));
@@ -383,7 +382,7 @@ fn select_victims_on_node<E: NodeExtension>(
     for &p in &ordered {
         let mut violated = false;
         for (j, pdb) in pdbs.iter().enumerate() {
-            if !pdb.counts_for_preemption(p, cy.interner) {
+            if !pdb.counts_for_preemption(p, interner) {
                 continue;
             }
             if let Some(a) = allowed.get_mut(j) {
@@ -415,14 +414,13 @@ fn select_victims_on_node<E: NodeExtension>(
         removed.retain(|r| r.uid != p.uid);
         uids.clear();
         uids.extend(removed.iter().map(|r| &*r.uid));
-        let fits = filter_simulated_node(cy, pre, (slot_idx, slot), node, &removed, &uids, ext);
-        if !fits {
+        if !fits(&removed, &uids) {
             removed.push(p);
             victims.push((p, is_violating));
         }
     }
     victims.sort_by(|a, b| more_important(a.0, b.0));
-    build_candidate(NodeId(slot_idx), node_name, &victims, cy.interner)
+    build_candidate(node, node_name, &victims, interner)
 }
 
 /// Maps `Option<i64>` start time so unset (`None` = not yet started) is treated
@@ -439,7 +437,7 @@ fn build_candidate(
     node: NodeId,
     node_name: String,
     chosen: &[(&PodInfo, bool)],
-    interner: &crate::intern::Interner,
+    interner: &Interner,
 ) -> PreemptionCandidate {
     let mut victims: Vec<VictimPod> = Vec::with_capacity(chosen.len());
     let mut num_pdb_violations = 0u32;

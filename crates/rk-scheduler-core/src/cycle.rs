@@ -395,6 +395,12 @@ impl GenericScheduler {
 
     fn score<E: NodeExtension>(&self, cy: &Cycle<'_>, scratch: &mut ScheduleScratch, ext: &mut E) {
         scratch.prescore.compute(cy, &scratch.feasible);
+        // A best-effort pod is balanced too when its devices use node
+        // allocatable resources.
+        scratch.prescore.balanced_active |= scratch
+            .feasible
+            .iter()
+            .any(|&s| ext.extra_requests(NodeId(s)).is_some());
         for (pos, &slot_idx) in scratch.feasible.iter().enumerate() {
             let row = cy
                 .snap
@@ -402,7 +408,10 @@ impl GenericScheduler {
                 .get(slot_idx as usize)
                 .and_then(|slot| slot.info.as_ref().map(|i| (slot, i)))
                 .map_or([0; NUM_SCORE_PLUGINS], |(slot, info)| {
-                    scratch.prescore.raw_scores(cy, slot_idx, slot, info, pos)
+                    let extra = ext.extra_requests(NodeId(slot_idx));
+                    scratch
+                        .prescore
+                        .raw_scores(cy, slot_idx, slot, info, pos, extra)
                 });
             scratch.scores.push(row);
         }
