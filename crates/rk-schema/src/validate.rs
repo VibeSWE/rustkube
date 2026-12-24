@@ -8,6 +8,7 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hash as _, Hasher};
 
 use rk_dyndoc::{DynDoc, DynNode, NodeId, ValueKind, ValueRef};
 
+use crate::bounds;
 use crate::compile::{
     AdditionalPropsCompiled, CompiledSchema, FormatKind, NumericBounds, SchemaNode, SchemaNodeId,
     SchemaSpan, SchemaType,
@@ -738,11 +739,9 @@ impl ValidateCtx<'_> {
                     if let Some(min) = lb.min_length {
                         if rune_count < min {
                             self.errs.push_parts(
-                                ValidationErrorKind::Invalid,
+                                ValidationErrorKind::TooShort,
                                 self.path.clone(),
-                                format!(
-                                    "Invalid value: length {rune_count} is shorter than minLength {min}"
-                                ),
+                                bounds::too_short(min),
                             );
                         }
                     }
@@ -751,9 +750,7 @@ impl ValidateCtx<'_> {
                             self.errs.push_parts(
                                 ValidationErrorKind::TooLong,
                                 self.path.clone(),
-                                format!(
-                                    "Too long: may not be more than {max} characters (got {rune_count})"
-                                ),
+                                bounds::too_long(max),
                             );
                         }
                     }
@@ -825,9 +822,9 @@ impl ValidateCtx<'_> {
                 if let Some(min) = lb.min_items {
                     if count < min {
                         self.errs.push_parts(
-                            ValidationErrorKind::Invalid,
+                            ValidationErrorKind::TooFew,
                             self.path.clone(),
-                            format!("Invalid value: must have at least {min} items (got {count})"),
+                            bounds::too_few(count, min),
                         );
                     }
                 }
@@ -836,7 +833,7 @@ impl ValidateCtx<'_> {
                         self.errs.push_parts(
                             ValidationErrorKind::TooMany,
                             self.path.clone(),
-                            format!("Too many: {count}: must have at most {max} items"),
+                            bounds::too_many(count, max),
                         );
                     }
                 }
@@ -1093,11 +1090,9 @@ impl ValidateCtx<'_> {
                 if let Some(min) = lb.min_properties {
                     if prop_count < min {
                         self.errs.push_parts(
-                            ValidationErrorKind::Invalid,
+                            ValidationErrorKind::TooFew,
                             self.path.clone(),
-                            format!(
-                                "Invalid value: must have at least {min} properties (got {prop_count})"
-                            ),
+                            bounds::too_few(prop_count, min),
                         );
                     }
                 }
@@ -1106,7 +1101,7 @@ impl ValidateCtx<'_> {
                         self.errs.push_parts(
                             ValidationErrorKind::TooMany,
                             self.path.clone(),
-                            format!("Too many: {prop_count}: must have at most {max} properties"),
+                            bounds::too_many(prop_count, max),
                         );
                     }
                 }
