@@ -151,6 +151,11 @@ pub struct DraOptions {
     /// read of the PreBind wait, where a failed or stalled read fails the
     /// attempt.
     pub claim_request_timeout: Duration,
+    /// Upstream feature gate `DRANodeAllocatableResources`: count what devices
+    /// take from the node's own resources. It needs min compatibility version
+    /// 1.38 and is therefore off in a default v1.38 cluster, where the API
+    /// server drops the fields it uses.
+    pub node_allocatable: bool,
 }
 
 impl Default for DraOptions {
@@ -160,6 +165,7 @@ impl Default for DraOptions {
             binding_timeout: Duration::from_secs(600),
             binding_poll_interval: Duration::from_secs(5),
             claim_request_timeout: Duration::from_secs(10),
+            node_allocatable: false,
         }
     }
 }
@@ -768,7 +774,9 @@ impl DraControllerState {
                 } else {
                     let slice = Arc::new(Arc::unwrap_or_clone(o).0);
                     self.upsert_slice(&slice);
-                    self.node_allocatable.upsert(&slice);
+                    if self.options.node_allocatable {
+                        self.node_allocatable.upsert(&slice);
+                    }
                     self.raw_slices.insert(slice.metadata.name.clone(), slice);
                 }
                 ClusterEvent::RESOURCE_SLICE_CHANGE
@@ -2669,6 +2677,8 @@ pub struct DraFilter<'a> {
     /// (upstream Filter `unavailableClaims`).
     off_node: Vec<String>,
     node_allocatable: Option<NodeAllocatableFilter<'a>>,
+    /// `node_slot` -> message of a [`FailReason::DraNodeAllocatable`] node.
+    failures: BTreeMap<u32, String>,
 }
 
 impl<'a> DraFilter<'a> {
@@ -2692,6 +2702,7 @@ impl<'a> DraFilter<'a> {
             error: None,
             off_node: Vec::new(),
             node_allocatable: None,
+            failures: BTreeMap::new(),
         }
     }
 
@@ -2732,6 +2743,27 @@ impl<'a> DraFilter<'a> {
             })
     }
 
+    /// `checkExtendedResourceCapacity`: without `DRAExtendedResourceCapacity`
+    /// (off by default) a class that asks for capacity with
+    /// `extendedResourceRequest` must not be used, its devices would be
+    /// allocated without that capacity.
+    fn unsupported_class(&self, node: NodeId) -> Option<String> {
+        self.prefilter.extended_resources.iter().find_map(|ext| {
+            let class = &ext.device_class_name;
+            let spec = &self.state.raw_classes.get(class)?.spec;
+            spec.extended_resource_request.as_ref()?;
+            let sym = self.snap.interner().get(&ext.resource_name);
+            let info = self.snap.node_info(node)?;
+            let own = sym.map_or(0, |sym| info.allocatable.scalar(sym));
+            (own == 0).then(|| {
+                format!(
+                    "device class {class} sets extendedResourceRequest, which requires the \
+                     DRAExtendedResourceCapacity feature"
+                )
+            })
+        })
+    }
+
     fn verdict(&mut self, res: Result<i64, DraAllocError>) -> Result<i64, FailReason> {
         match res {
             Ok(rank) => Ok(rank),
@@ -2764,6 +2796,12 @@ impl NodeExtension for DraFilter<'_> {
                 Ok(_) => ExtVerdict::PASS,
                 Err(reason) => ExtVerdict::fail(*reason),
             };
+        }
+        if let Some(message) = self.unsupported_class(node) {
+            let reason = FailReason::DraNodeAllocatable;
+            self.failures.insert(node.index(), message);
+            self.memo.insert(node.index(), Err(reason));
+            return ExtVerdict::fail(reason);
         }
         let res = self.state.core.solve_node(
             self.snap,
@@ -2820,7 +2858,7 @@ impl NodeExtension for DraFilter<'_> {
     }
 
     fn take_failure_detail(&mut self, node: NodeId, _name: &str) -> Option<String> {
-        self.node_allocatable_failure(node)
+        self.failures.get(&node.index()).cloned()
     }
 
     fn prepare_score(&mut self, feasible_node_indices: &[u32]) {

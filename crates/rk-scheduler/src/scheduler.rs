@@ -2982,7 +2982,10 @@ impl<K: Clock> SchedulerCore<K> {
             .to_owned();
         // Entries of an earlier attempt must not stay on the bound pod.
         let stale_extra = extra.is_empty()
-            && self.dra.is_some()
+            && self
+                .dra
+                .as_ref()
+                .is_some_and(|d| d.options().node_allocatable)
             && !obj.0.status.extra_node_allocatable_resources.is_empty();
         if stale_extra && dra_plan.is_none() {
             dra_plan = Some(DraPodAllocationPlan {
@@ -2990,23 +2993,9 @@ impl<K: Clock> SchedulerCore<K> {
                 ..DraPodAllocationPlan::default()
             });
         }
-        // The assumed pod is charged for what its devices use, too.
-        let info = if extra.is_empty() {
-            info
-        } else {
-            let mut input = self.pod_input(&obj.0);
-            input.extra_node_allocatable = extra_node_allocatable(&extra);
-            match self.snapshot.compile_pod(&input) {
-                Ok(info) => info,
-                Err(e) => {
-                    self.queue.requeue_backoff(&key);
-                    return CycleOutcome::Error(ErrorReport {
-                        key,
-                        pod: obj,
-                        message: format!("running Reserve plugin \"DynamicResources\": {e}"),
-                    });
-                }
-            }
+        let info = match self.charge_extra(&obj.0, info, &extra) {
+            Ok(info) => info,
+            Err(message) => return self.reserve_failed(key, obj, "DynamicResources", &message),
         };
         // The attempt is this cycle's reservation generation: every volume and
         // DRA assumption below is owned by `(pod uid, attempt)`.
@@ -3014,48 +3003,18 @@ impl<K: Clock> SchedulerCore<K> {
         let attempt = self.next_attempt;
         let plan = match self.reserve_volumes(&obj.0, &node, vols, &info.uid, attempt) {
             Ok(p) => p,
-            Err(message) => {
-                self.queue.requeue_backoff(&key);
-                return CycleOutcome::Error(ErrorReport {
-                    key,
-                    pod: obj,
-                    message: format!("running Reserve plugin \"VolumeBinding\": {message}"),
-                });
-            }
+            Err(message) => return self.reserve_failed(key, obj, "VolumeBinding", &message),
         };
-        let dra_prebind = match dra_plan {
-            Some(dp)
-                if !dp.new_allocations.is_empty()
-                    || !dp.existing_claims.is_empty()
-                    || dp.extended_allocation.is_some()
-                    || stale_extra =>
-            {
-                match self.dra.as_mut() {
-                    Some(state) => match state.reserve(&obj.0, attempt, &dp) {
-                        Ok(mut pb) => {
-                            pb.extra_node_allocatable =
-                                (stale_extra || !extra.is_empty()).then_some(extra);
-                            Some(Arc::new(pb))
-                        }
-                        Err(message) => {
-                            if let Some(p) = plan.as_deref() {
-                                self.release_volumes(p);
-                            }
-                            self.forget_pod_volumes(&info.uid);
-                            self.queue.requeue_backoff(&key);
-                            return CycleOutcome::Error(ErrorReport {
-                                key,
-                                pod: obj,
-                                message: format!(
-                                    "running Reserve plugin \"DynamicResources\": {message}"
-                                ),
-                            });
-                        }
-                    },
-                    None => None,
+        let record = (stale_extra || !extra.is_empty()).then_some(extra);
+        let dra_prebind = match self.reserve_dra(&obj.0, attempt, dra_plan.as_ref(), record) {
+            Ok(p) => p,
+            Err(message) => {
+                if let Some(p) = plan.as_deref() {
+                    self.release_volumes(p);
                 }
+                self.forget_pod_volumes(&info.uid);
+                return self.reserve_failed(key, obj, "DynamicResources", &message);
             }
-            _ => None,
         };
         let uid: Arc<str> = Arc::from(&*info.uid);
         // `assume_pod` drops the pod's nomination (upstream
@@ -3124,6 +3083,63 @@ impl<K: Clock> SchedulerCore<K> {
             dra: dra_prebind,
             retired,
         })
+    }
+
+    /// Ends a cycle whose Reserve plugin `plugin` failed with `message`.
+    fn reserve_failed(
+        &mut self,
+        key: Arc<str>,
+        pod: Arc<PodObject>,
+        plugin: &str,
+        message: &str,
+    ) -> CycleOutcome {
+        self.queue.requeue_backoff(&key);
+        CycleOutcome::Error(ErrorReport {
+            key,
+            pod,
+            message: format!("running Reserve plugin \"{plugin}\": {message}"),
+        })
+    }
+
+    /// `info` with what the pod's devices take from the node: the assumed
+    /// pod is charged for that, too.
+    fn charge_extra(
+        &mut self,
+        pod: &Pod,
+        info: Arc<PodInfo>,
+        extra: &[ExtraNodeAllocatableResource],
+    ) -> Result<Arc<PodInfo>, String> {
+        if extra.is_empty() {
+            return Ok(info);
+        }
+        let mut input = self.pod_input(pod);
+        input.extra_node_allocatable = extra_node_allocatable(extra);
+        self.snapshot.compile_pod(&input).map_err(|e| e.to_string())
+    }
+
+    /// `DynamicResources` Reserve: assumes (owned by `(uid, attempt)`) what
+    /// `plan` allocates and reserves. PreBind then writes `extra` to the pod's
+    /// status, if any.
+    fn reserve_dra(
+        &mut self,
+        pod: &Pod,
+        attempt: u64,
+        plan: Option<&DraPodAllocationPlan>,
+        extra: Option<Vec<ExtraNodeAllocatableResource>>,
+    ) -> Result<Option<Arc<DraPreBindPlan>>, String> {
+        let Some((plan, state)) = plan.zip(self.dra.as_mut()) else {
+            return Ok(None);
+        };
+        if plan.new_allocations.is_empty()
+            && plan.existing_claims.is_empty()
+            && plan.extended_allocation.is_none()
+            && extra.is_none()
+        {
+            return Ok(None);
+        }
+        let mut prebind = state.reserve(pod, attempt, plan)?;
+        prebind.extra_node_allocatable = extra;
+        Ok(Some(Arc::new(prebind)))
     }
 
     /// `VolumeBinding` Reserve: assumes (owned by `(uid, attempt)`) the
@@ -6145,10 +6161,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         let lister = self.pods.clone();
         let events = self.events.clone();
         let attempts = self.patch_attempts;
-        let dra = self.dra_opts.is_some();
+        let node_allocatable = self.dra_opts.is_some_and(|o| o.node_allocatable);
         async move {
             let p = &req.pod.0;
-            let stale_extra = dra && !p.status.extra_node_allocatable_resources.is_empty();
+            let stale_extra =
+                node_allocatable && !p.status.extra_node_allocatable_resources.is_empty();
             let preemptor = Preemptor::Pending {
                 pod: p,
                 uid: &req.uid,
@@ -6292,7 +6309,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
         let lister = self.pods.clone();
         let events = self.events.clone();
         let attempts = self.patch_attempts;
-        let postfilter = self.dra_opts.is_some() && kind == ReportKind::Unschedulable;
+        let postfilter =
+            self.dra_opts.is_some_and(|o| o.node_allocatable) && kind == ReportKind::Unschedulable;
         async move {
             let p = &pod.0;
             let stale_extra = postfilter && !p.status.extra_node_allocatable_resources.is_empty();

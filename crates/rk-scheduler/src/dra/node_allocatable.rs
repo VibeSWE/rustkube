@@ -137,7 +137,6 @@ pub(super) struct NodeAllocatableFilter<'a> {
     claims: Vec<PodDraClaimRef>,
     extended: Vec<ContainerExtendedResourceRequest>,
     demands: BTreeMap<u32, NodeDemand>,
-    failures: BTreeMap<u32, String>,
 }
 
 fn overflow(name: &str) -> String {
@@ -651,7 +650,6 @@ impl<'a> DraFilter<'a> {
                 claims: resolve_claim_refs(pod).unwrap_or_default(),
                 extended: create_extended_requests_and_mappings(pod, &self.state.core).1,
                 demands: BTreeMap::new(),
-                failures: BTreeMap::new(),
             });
         }
         self
@@ -675,7 +673,7 @@ impl<'a> DraFilter<'a> {
                 return Ok(solution);
             }
             Err(Reject::Unusable(reason)) => {
-                own.failures.insert(node.index(), reason);
+                self.failures.insert(node.index(), reason);
             }
             Err(Reject::Error(message)) => {
                 if self.error.is_none() {
@@ -684,11 +682,6 @@ impl<'a> DraFilter<'a> {
             }
         }
         Err(FailReason::DraNodeAllocatable)
-    }
-
-    pub(super) fn node_allocatable_failure(&self, node: NodeId) -> Option<String> {
-        let own = self.node_allocatable.as_ref()?;
-        own.failures.get(&node.index()).cloned()
     }
 
     /// [`rk_scheduler_core::NodeExtension::extra_requests`].
