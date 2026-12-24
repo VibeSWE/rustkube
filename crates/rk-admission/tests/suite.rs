@@ -8,8 +8,9 @@
 //! admission (ValidatingAdmissionPolicy / MutatingAdmissionPolicy engines,
 //! webhook configuration validation and the AdmissionReview codec), and
 //! [`psa_quota`]: `PodSecurity` fixtures per upstream check and the
-//! `ResourceQuota` evaluator, and [`state_needs`]: soundness of the
-//! declared per-phase prefetch needs.
+//! `ResourceQuota` evaluator, [`state_needs`]: soundness of the declared
+//! per-phase prefetch needs, and [`core_v138`] and [`quota_v138`]: what
+//! v1.38 changed in the plugins for core objects.
 
 #![allow(
     clippy::unwrap_used,
@@ -20,10 +21,14 @@
 
 #[path = "suite/cert_and_ingress.rs"]
 mod cert_and_ingress;
+#[path = "suite/core_v138.rs"]
+mod core_v138;
 #[path = "suite/policy.rs"]
 mod policy;
 #[path = "suite/psa_quota.rs"]
 mod psa_quota;
+#[path = "suite/quota_v138.rs"]
+mod quota_v138;
 #[path = "suite/security_mutants.rs"]
 mod security_mutants;
 #[path = "suite/state_needs.rs"]
@@ -2825,8 +2830,8 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
         .admit(&create_attrs, &mut reg_init_obj, None, &state)
         .expect("regular init 1 CPU + app 1 CPU = max(1,1) = 1 <= 1500m");
 
-    // 3. P1 & v1.37.3 alignment: Pod-level spec.resources overrides ONLY cpu & memory
-    //    (NOT hugepages-* per upstream limitranger/admission.go:677-689).
+    // 3. P1: Pod-level spec.resources overrides cpu, memory and, since v1.38,
+    //    hugepages-* (upstream limitranger/admission.go:743-748,797-802).
     let mut pod_level = make_pod("default", "pod-level", vec![app]);
     pod_level.spec.resources = Some(Box::new(ResourceRequirements {
         requests: Some(res_map(&[("cpu", "2"), ("memory", "256Mi")])),
@@ -2841,9 +2846,9 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
             .is_forbidden()
     );
 
-    // Verify pod-level `hugepages-2Mi` does NOT override container-summed hugepages (v1.37.3):
-    // (a) Container uses 2Mi (<= 4Mi max) while Pod-level specifies 8Mi -> ALLOWED.
-    // (b) Two containers sum to 6Mi (> 4Mi max) while Pod-level specifies 2Mi -> REJECTED.
+    // Pod-level `hugepages-2Mi` overrides container-summed hugepages (v1.38):
+    // (a) Container uses 2Mi (<= 4Mi max) while Pod-level specifies 8Mi -> REJECTED.
+    // (b) Two containers sum to 6Mi (> 4Mi max) while Pod-level specifies 2Mi -> ALLOWED.
     let mut hp_state = FakeClusterState::with_defaults();
     hp_state.add_limit_range(
         "default",
@@ -2869,16 +2874,19 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
         limits: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         ..ResourceRequirements::default()
     };
-    let mut hp_pod_allowed = make_pod("default", "hp-ok", vec![hp_c_small]);
-    hp_pod_allowed.spec.resources = Some(Box::new(ResourceRequirements {
+    let mut hp_pod_exceeded = make_pod("default", "hp-bad", vec![hp_c_small]);
+    hp_pod_exceeded.spec.resources = Some(Box::new(ResourceRequirements {
         requests: Some(res_map(&[("hugepages-2Mi", "8Mi")])),
         limits: Some(res_map(&[("hugepages-2Mi", "8Mi")])),
         ..ResourceRequirements::default()
     }));
-    let mut hp_ok_obj = AdmissionObject::pod(hp_pod_allowed);
-    chain
-        .admit(&create_attrs, &mut hp_ok_obj, None, &hp_state)
-        .expect("pod-level hugepages-2Mi must NOT override container-summed 2Mi <= 4Mi");
+    let mut hp_bad_obj = AdmissionObject::pod(hp_pod_exceeded);
+    assert!(
+        chain
+            .admit(&create_attrs, &mut hp_bad_obj, None, &hp_state)
+            .expect_err("pod-level hugepages-2Mi of 8Mi exceeds the 4Mi max")
+            .is_forbidden()
+    );
 
     let mut hp_c1 = simple_container("c1", "img:1");
     hp_c1.resources = ResourceRequirements {
@@ -2892,21 +2900,16 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
         limits: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         ..ResourceRequirements::default()
     };
-    let mut hp_pod_exceeded = make_pod("default", "hp-bad", vec![hp_c1, hp_c2]);
-    hp_pod_exceeded.spec.resources = Some(Box::new(ResourceRequirements {
+    let mut hp_pod_allowed = make_pod("default", "hp-ok", vec![hp_c1, hp_c2]);
+    hp_pod_allowed.spec.resources = Some(Box::new(ResourceRequirements {
         requests: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         limits: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         ..ResourceRequirements::default()
     }));
-    let mut hp_bad_obj = AdmissionObject::pod(hp_pod_exceeded);
-    assert!(
-        chain
-            .admit(&create_attrs, &mut hp_bad_obj, None, &hp_state)
-            .expect_err(
-                "container-summed hugepages-2Mi (6Mi > 4Mi) must NOT be masked by pod-level 2Mi"
-            )
-            .is_forbidden()
-    );
+    let mut hp_ok_obj = AdmissionObject::pod(hp_pod_allowed);
+    chain
+        .admit(&create_attrs, &mut hp_ok_obj, None, &hp_state)
+        .expect("pod-level hugepages-2Mi of 2Mi replaces the container sum of 6Mi");
 
     // 4. P1: limit == 0 with request > 0 MUST be rejected for maxLimitRequestRatio!
     let mut zero_lim_c = simple_container("z", "img:1");
@@ -3027,12 +3030,20 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
     )
     .with_subresource(Subresource::Resize);
     let mut resize_obj = AdmissionObject::pod(oversized_pod.clone());
+    // v1.38 `PodValidateLimitFunc` skips the values a resize leaves as stored,
+    // so the stored Pod holds others.
+    let small_pod = make_pod(
+        "default",
+        "existing",
+        vec![make_c("app", "100m", "100m", "64Mi")],
+    );
+    let old_small_obj = AdmissionObject::pod(small_pod);
     assert!(
         chain
             .admit(
                 &resize_update,
                 &mut resize_obj,
-                Some(&old_ordinary_obj),
+                Some(&old_small_obj),
                 &state
             )
             .expect_err("pods/resize exceeding Pod max must be rejected")
@@ -3613,7 +3624,9 @@ fn subresource_custom_wire_names_canonicalized_and_enforced_identically() {
         ..ResourceRequirements::default()
     };
     let big_pod = make_pod("default", "p-resize", vec![big_c]);
-    let old_big_pod = AdmissionObject::pod(big_pod.clone());
+    // v1.38 `PodValidateLimitFunc` only checks what the resize changes.
+    let small_c = simple_container("app", "img:1");
+    let old_small_pod = AdmissionObject::pod(make_pod("default", "p-resize", vec![small_c]));
     let resize_base = AdmissionAttributes::for_pod(
         "default",
         "p-resize",
@@ -3623,7 +3636,7 @@ fn subresource_custom_wire_names_canonicalized_and_enforced_identically() {
     for attrs in custom_variants(&resize_base, "resize") {
         let mut obj = AdmissionObject::pod(big_pod.clone());
         let err = chain
-            .admit(&attrs, &mut obj, Some(&old_big_pod), &state)
+            .admit(&attrs, &mut obj, Some(&old_small_pod), &state)
             .expect_err("Custom(\"resize\") must enforce LimitRanger identically to Resize");
         assert!(err.is_forbidden());
         assert_eq!(err.plugin(), BuiltinPlugin::LimitRanger.as_str());
@@ -3779,9 +3792,13 @@ fn limit_ranger_deletion_exemption_checks_old_object_only() {
         Identity::apiserver(),
     )
     .with_subresource(Subresource::Resize);
-    let mut non_deleting_old = incoming_deleting_pod.clone();
-    non_deleting_old.metadata.deletion_timestamp = None;
-    let non_deleting_old_obj = AdmissionObject::pod(non_deleting_old);
+    // Its other resources make the resize change the checked total (v1.38
+    // `PodValidateLimitFunc` skips stored values).
+    let non_deleting_old_obj = AdmissionObject::pod(make_pod(
+        "default",
+        "spoof-del",
+        vec![simple_container("app", "img:1")],
+    ));
     let mut resize_obj = AdmissionObject::pod(incoming_deleting_pod);
     let err_resize = chain
         .admit(
@@ -3797,7 +3814,7 @@ fn limit_ranger_deletion_exemption_checks_old_object_only() {
     // 3. PVC Create / Update with deletionTimestamp only on incoming PVC -> NOT exempted;
     //    PVC Update with deletionTimestamp on old_object -> Exempted!
     let pvc_gvr = GroupVersionResource::core_v1("persistentvolumeclaims");
-    let make_pvc = |deleting: bool| {
+    let make_pvc = |storage: &str, deleting: bool| {
         AdmissionObject::persistent_volume_claim(PersistentVolumeClaim {
             metadata: ObjectMeta {
                 namespace: "default".to_owned(),
@@ -3807,7 +3824,7 @@ fn limit_ranger_deletion_exemption_checks_old_object_only() {
             },
             spec: PersistentVolumeClaimSpec {
                 resources: VolumeResourceRequirements {
-                    requests: Some(res_map(&[("storage", "20Gi")])),
+                    requests: Some(res_map(&[("storage", storage)])),
                     ..VolumeResourceRequirements::default()
                 },
                 ..PersistentVolumeClaimSpec::default()
@@ -3829,7 +3846,7 @@ fn limit_ranger_deletion_exemption_checks_old_object_only() {
 
     assert!(
         chain
-            .admit(&pvc_create, &mut make_pvc(true), None, &state)
+            .admit(&pvc_create, &mut make_pvc("20Gi", true), None, &state)
             .expect_err("PVC Create with deletionTimestamp must NOT be exempted")
             .is_forbidden()
     );
@@ -3837,8 +3854,8 @@ fn limit_ranger_deletion_exemption_checks_old_object_only() {
         chain
             .admit(
                 &pvc_update,
-                &mut make_pvc(true),
-                Some(&make_pvc(false)),
+                &mut make_pvc("20Gi", true),
+                Some(&make_pvc("30Gi", false)),
                 &state
             )
             .expect_err("PVC Update with non-deleting old_object must NOT be exempted")
@@ -3847,8 +3864,8 @@ fn limit_ranger_deletion_exemption_checks_old_object_only() {
     chain
         .admit(
             &pvc_update,
-            &mut make_pvc(false),
-            Some(&make_pvc(true)),
+            &mut make_pvc("20Gi", false),
+            Some(&make_pvc("30Gi", true)),
             &state,
         )
         .expect("PVC Update with deleting old_object must be exempted");
@@ -4849,7 +4866,8 @@ fn service_account_mutate_resolves_the_service_account_once() {
     assert!(err.is_forbidden());
     assert!(
         err.to_status().message.contains(
-            "volume with secret.secretName=\"s1\" is not allowed because service account default does not reference that secret"
+            // v1.38 `checkMountableSecrets`.
+            "pod references secrets [\"s1\"] which are not allowed because service account default does not reference them"
         ),
         "{:?}",
         err.to_status()

@@ -9,24 +9,33 @@ use rk_api_meta::generated::meta_v1::LabelSelector;
 use rk_api_meta::validation::{
     BadValue, DNS1123_LABEL_MAX_LENGTH, DNS1123_SUBDOMAIN_MAX_LENGTH, ErrorList, FieldError,
     FieldPath, inclusive_range_error, invalid_each, is_config_map_key, is_dns1123_label,
-    is_dns1123_subdomain, is_env_var_name, is_qualified_name, is_valid_ip, is_valid_label_value,
-    is_valid_port_name, is_valid_port_num, json_quote, json_string_list, json_string_map,
-    name_is_dns_subdomain, validate_annotations, validate_dns1123_label, validate_label_name,
-    validate_label_selector, validate_labels, validate_nonnegative_field, validate_object_meta,
-    validate_object_meta_update, validate_positive_field, validate_qualified_name,
+    is_dns1123_subdomain, is_env_var_name, is_valid_ip, is_valid_label_value, is_valid_port_name,
+    is_valid_port_num, json_quote, json_string_list, json_string_map, name_is_dns_subdomain,
+    validate_annotations, validate_dns1123_label, validate_label_name, validate_label_selector,
+    validate_labels, validate_nonnegative_field, validate_object_meta, validate_object_meta_update,
+    validate_positive_field, validate_qualified_name,
 };
 
+use super::handlers::{LifecycleContext, validate_container_lifecycle, validate_container_probes};
 use super::misc::validate_tolerations;
-use super::{FILE_MODE_ERROR_MSG, validate_port_num_or_name, validate_protocol};
+use super::options::{
+    PodValidationOptions, has_invalid_pod_deletion_cost, is_valid_pod_deletion_cost,
+};
+use super::pod_subresource::validate_added_container_name;
+use super::resources::{
+    validate_container_resource_name, validate_overhead, validate_pod_resources,
+    validate_resource_requirements_with,
+};
+use super::{EMPTY_DIR_MODE_ERROR_MSG, FILE_MODE_ERROR_MSG, validate_protocol};
 use crate::core_v1::{
     Affinity, AppArmorProfile, ClusterTrustBundleProjection, ConfigMapKeySelector, Container,
     ContainerPort, ContainerResizePolicy, ContainerRestartRule, DownwardAPIVolumeFile,
     EnvFromSource, EnvVar, EphemeralContainer, EphemeralContainerCommon, FileKeySelector,
     HostAlias, KeyToPath, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
     ObjectFieldSelector, Pod, PodCertificateProjection, PodDNSConfig, PodOS, PodSecurityContext,
-    PodSpec, PodTemplate, PodTemplateSpec, PreferredSchedulingTerm, Probe, ProbeHandler,
-    ProjectedVolumeSource, ResourceClaim, ResourceFieldSelector, ResourceRequirements,
-    SeccompProfile, SecretKeySelector, SecurityContext, ServiceAccountTokenProjection, Toleration,
+    PodSpec, PodTemplate, PodTemplateSpec, PreferredSchedulingTerm, ProjectedVolumeSource,
+    ResourceFieldSelector, ResourceRequirements, SeccompProfile, SecretKeySelector,
+    SecurityContext, SecurityProfileOCI, ServiceAccountTokenProjection, Toleration,
     TopologySpreadConstraint, Volume, VolumeDevice, VolumeMount, VolumeSource,
     WindowsSecurityContextOptions,
 };
@@ -43,418 +52,11 @@ pub const APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX: &str =
 /// `core.PodDeletionCost`.
 pub const POD_DELETION_COST: &str = "controller.kubernetes.io/pod-deletion-cost";
 
-/// The subset of upstream `PodValidationOptions` whose answer differs
-/// between a Pod and a pod template; everything else follows the v1.37
-/// default feature-gate set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PodValidationOptions {
-    /// `opts.ResourceIsPod`: the spec belongs to a `Pod` (not a workload
-    /// template). With `hostNetwork: true`, a template may leave `hostPort`
-    /// unset (`0`) because `SetDefaults_Pod` fills it from `containerPort`
-    /// when the Pod is created (`validatePodHostNetworkDeps`).
-    pub resource_is_pod: bool,
-    /// `opts.AllowInvalidLabelValueInRequiredNodeAffinity`: skip the
-    /// label-value check on `requiredDuringSchedulingIgnoredDuringExecution`
-    /// match-expression values. Only ever `true` on update, when the *old*
-    /// pod already held such a value (see [`Self::for_pod_update`]).
-    pub allow_invalid_label_value_in_required_node_affinity: bool,
-    /// `opts.AllowIndivisibleHugePagesValues`: skip the "multiple of the
-    /// page size" check on `hugepages-<size>` quantities. Only ever `true`
-    /// on update, when the *old* pod already held such a value (see
-    /// [`Self::for_pod_update`]).
-    pub allow_indivisible_hugepages: bool,
-    /// `opts.AllowInvalidPodDeletionCost`: skip the
-    /// `controller.kubernetes.io/pod-deletion-cost` check. Only ever `true`
-    /// on update / `/status` update when the *old* pod already persisted an
-    /// invalid deletion-cost annotation (`pkg/api/pod/util.go:498`, see
-    /// [`Self::for_pod_update`]).
-    pub allow_invalid_pod_deletion_cost: bool,
-    /// `opts.AllowInvalidTopologySpreadConstraintLabelSelector`: skip the
-    /// `labelSelector` check on `topologySpreadConstraints`. Only ever `true`
-    /// on update when the *old* pod already persisted an invalid selector
-    /// (`pkg/api/pod/util.go:459`).
-    pub allow_invalid_topology_spread_constraint_label_selector: bool,
-    /// `opts.OldPodViolatesMatchLabelKeysValidation`: switch
-    /// `topologySpreadConstraints[*].matchLabelKeys` validation from preferred
-    /// (`ValidateMatchLabelKeysAndMismatchLabelKeys`) to legacy
-    /// (`ValidateMatchLabelKeysInTopologySpread`) on update when the *old*
-    /// pod/template failed preferred validation (`pkg/api/pod/util.go:460-464`,
-    /// `pkg/apis/core/validation/validation.go:9204-9210`).
-    pub old_pod_violates_match_label_keys_validation: bool,
-    /// `opts.AllowUserNamespacesHostNetworkSupport`: permit `hostNetwork: true`
-    /// with `hostUsers: false`. Default `false` in v1.37 (`UserNamespacesHostNetworkSupport`
-    /// is alpha/off); `true` on update only when the *old* pod already used both
-    /// (`pkg/api/pod/util.go:447`).
-    pub allow_user_namespaces_host_network_support: bool,
-    /// `opts.AllowUserNamespacesWithVolumeDevices`: permit `volumeDevices`
-    /// with `hostUsers: false` on update when the *old* pod/template already
-    /// persisted both (`pkg/api/pod/util.go:491`,
-    /// `pkg/apis/core/validation/validation.go:4066`).
-    pub allow_user_namespaces_with_volume_devices: bool,
-    /// `opts.AllowExistingRestartContainerForNonSidecarInitContainer`: permit
-    /// `resizePolicy[*].restartPolicy: RestartContainer` on non-sidecar init
-    /// containers on update when the *old* pod already persisted it
-    /// (`pkg/api/pod/util.go:439`).
-    pub allow_existing_restart_container_for_non_sidecar_init_container: bool,
-    /// `opts.AllowSysAdminWhenPrivilegeEscalationFalse`: permit
-    /// `allowPrivilegeEscalation: false` together with `CAP_SYS_ADMIN` on
-    /// update when the *old* pod/template already persisted it
-    /// (`pkg/api/pod/util.go:496`, `validation.go:8832`).
-    pub allow_sys_admin_when_privilege_escalation_false: bool,
-}
-
-impl PodValidationOptions {
-    /// Options for creating a `Pod` (`ValidatePodCreate`): fully strict.
-    pub const POD: Self = Self {
-        resource_is_pod: true,
-        allow_invalid_label_value_in_required_node_affinity: false,
-        allow_indivisible_hugepages: false,
-        allow_invalid_pod_deletion_cost: false,
-        allow_invalid_topology_spread_constraint_label_selector: false,
-        old_pod_violates_match_label_keys_validation: false,
-        allow_user_namespaces_host_network_support: false,
-        allow_user_namespaces_with_volume_devices: false,
-        allow_existing_restart_container_for_non_sidecar_init_container: false,
-        allow_sys_admin_when_privilege_escalation_false: false,
-    };
-    /// Options for an embedded `PodTemplateSpec` (Deployment, ReplicaSet,
-    /// DaemonSet, StatefulSet, Job, PodTemplate, ...).
-    pub const TEMPLATE: Self = Self {
-        resource_is_pod: false,
-        allow_invalid_label_value_in_required_node_affinity: false,
-        allow_indivisible_hugepages: false,
-        allow_invalid_pod_deletion_cost: false,
-        allow_invalid_topology_spread_constraint_label_selector: false,
-        old_pod_violates_match_label_keys_validation: false,
-        allow_user_namespaces_host_network_support: false,
-        allow_user_namespaces_with_volume_devices: false,
-        allow_existing_restart_container_for_non_sidecar_init_container: false,
-        allow_sys_admin_when_privilege_escalation_false: false,
-    };
-
-    /// `GetValidationOptionsFromPodSpecAndMeta(new, old, ...)` for
-    /// `ValidatePodUpdate`: [`Self::POD`], relaxed only for legacy values
-    /// the *old* pod already persisted, so an existing pod carrying them
-    /// can still take an image-only update, scheduling-gate removal or
-    /// `/status` update while create stays strict.
-    #[must_use]
-    pub fn for_pod_update(old: &Pod) -> Self {
-        Self {
-            allow_invalid_label_value_in_required_node_affinity:
-                has_invalid_label_value_in_required_node_affinity(&old.spec),
-            allow_indivisible_hugepages: uses_indivisible_huge_pages_values(&old.spec),
-            allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
-                old.metadata.annotations.as_ref(),
-            ),
-            allow_invalid_topology_spread_constraint_label_selector:
-                has_invalid_topology_spread_constraint_label_selector(&old.spec),
-            old_pod_violates_match_label_keys_validation:
-                has_invalid_topology_spread_constraint_match_label_keys(&old.spec),
-            allow_user_namespaces_host_network_support: old.spec.host_users == Some(false)
-                && old.spec.host_network,
-            allow_user_namespaces_with_volume_devices: has_user_namespaces_with_volume_devices(
-                &old.spec,
-            ),
-            allow_existing_restart_container_for_non_sidecar_init_container:
-                has_restart_container_for_non_sidecar_init_container(&old.spec),
-            allow_sys_admin_when_privilege_escalation_false:
-                has_sys_admin_when_privilege_escalation_false(&old.spec),
-            ..Self::POD
-        }
-    }
-
-    /// `GetValidationOptionsFromPodTemplate(new, old)` (`pkg/api/pod/util.go:667`)
-    /// for workload template updates: [`Self::TEMPLATE`], relaxed only for
-    /// legacy values the *old* template already persisted (invalid required
-    /// node-affinity label values, indivisible hugepages quantities, or an
-    /// invalid `controller.kubernetes.io/pod-deletion-cost` annotation).
-    #[must_use]
-    pub fn for_pod_template_update(old: &PodTemplateSpec) -> Self {
-        Self {
-            allow_invalid_label_value_in_required_node_affinity:
-                has_invalid_label_value_in_required_node_affinity(&old.spec),
-            allow_indivisible_hugepages: uses_indivisible_huge_pages_values(&old.spec),
-            allow_invalid_pod_deletion_cost: has_invalid_pod_deletion_cost(
-                old.metadata.annotations.as_ref(),
-            ),
-            allow_invalid_topology_spread_constraint_label_selector:
-                has_invalid_topology_spread_constraint_label_selector(&old.spec),
-            old_pod_violates_match_label_keys_validation:
-                has_invalid_topology_spread_constraint_match_label_keys(&old.spec),
-            allow_user_namespaces_host_network_support: old.spec.host_users == Some(false)
-                && old.spec.host_network,
-            allow_user_namespaces_with_volume_devices: has_user_namespaces_with_volume_devices(
-                &old.spec,
-            ),
-            allow_existing_restart_container_for_non_sidecar_init_container:
-                has_restart_container_for_non_sidecar_init_container(&old.spec),
-            allow_sys_admin_when_privilege_escalation_false:
-                has_sys_admin_when_privilege_escalation_false(&old.spec),
-            ..Self::TEMPLATE
-        }
-    }
-}
-
-/// `useAllowSysAdminWhenPrivilegeEscalationFalse` (`pkg/api/pod/util.go:575-605`).
-fn has_sys_admin_when_privilege_escalation_false(spec: &PodSpec) -> bool {
-    let check = |sc: Option<&SecurityContext>| {
-        let Some(sc) = sc else { return false };
-        if sc.allow_privilege_escalation == Some(true) {
-            return false;
-        }
-        sc.capabilities
-            .as_deref()
-            .is_some_and(|c| c.add.iter().any(|a| a == "CAP_SYS_ADMIN"))
-    };
-    spec.init_containers
-        .iter()
-        .chain(spec.containers.iter().flatten())
-        .any(|c| check(c.security_context.as_deref()))
-        || spec
-            .ephemeral_containers
-            .iter()
-            .any(|c| check(c.ephemeral_container_common.security_context.as_deref()))
-}
-
-/// `hasInvalidTopologySpreadConstraintLabelSelector` (`pkg/api/pod/util.go:459`).
-fn has_invalid_topology_spread_constraint_label_selector(spec: &PodSpec) -> bool {
-    let empty = FieldPath::new("");
-    spec.topology_spread_constraints
-        .iter()
-        .any(|c| !validate_label_selector(c.label_selector.as_deref(), &empty).is_empty())
-}
-
-/// `hasInvalidTopologySpreadConstrainMatchLabelKeys` (`pkg/api/pod/util.go:375`).
-fn has_invalid_topology_spread_constraint_match_label_keys(spec: &PodSpec) -> bool {
-    let empty = FieldPath::new("");
-    spec.topology_spread_constraints.iter().any(|c| {
-        !validate_match_label_keys(&c.match_label_keys, c.label_selector.as_deref(), &empty)
-            .is_empty()
-    })
-}
-
-/// `hasUserNamespacesWithVolumeDevices` (`pkg/api/pod/util.go:1944`).
-fn has_user_namespaces_with_volume_devices(spec: &PodSpec) -> bool {
-    if spec.host_users != Some(false) {
-        return false;
-    }
-    spec.init_containers
-        .iter()
-        .any(|c| !c.volume_devices.is_empty())
-        || spec
-            .containers
-            .iter()
-            .flatten()
-            .any(|c| !c.volume_devices.is_empty())
-        || spec
-            .ephemeral_containers
-            .iter()
-            .any(|c| !c.ephemeral_container_common.volume_devices.is_empty())
-}
-
-/// `hasRestartContainerForNonSidecarInitContainer` (`pkg/api/pod/util.go:439`).
-fn has_restart_container_for_non_sidecar_init_container(spec: &PodSpec) -> bool {
-    spec.init_containers.iter().any(|c| {
-        c.restart_policy.as_deref() != Some("Always")
-            && c.resize_policy
-                .iter()
-                .any(|p| p.restart_policy == "RestartContainer")
-    })
-}
-
-/// `helper.GetDeletionCostFromPodAnnotations`
-/// (`pkg/apis/core/helper/helpers.go:529`): strict base-10 32-bit signed
-/// integer check matching upstream `validFirstDigit` +
-/// `strconv.ParseInt(value, 10, 32)`. Rejects leading `'+'` (e.g. `"+10"`)
-/// and leading zeros (e.g. `"008"`).
-fn is_valid_pod_deletion_cost(v: &str) -> bool {
-    let valid_first_digit = matches!(v.as_bytes().first(), Some(b'-' | b'1'..=b'9')) || v == "0";
-    valid_first_digit && v.parse::<i32>().is_ok()
-}
-
-/// `oldPodMeta` compatibility check in
-/// `GetValidationOptionsFromPodSpecAndMeta` (`pkg/api/pod/util.go:498`):
-/// `true` when existing annotations already carry an invalid
-/// `controller.kubernetes.io/pod-deletion-cost` value.
-fn has_invalid_pod_deletion_cost(annotations: Option<&BTreeMap<String, String>>) -> bool {
-    annotations
-        .and_then(|a| a.get(POD_DELETION_COST))
-        .is_some_and(|v| !is_valid_pod_deletion_cost(v))
-}
-
-/// `hasInvalidLabelValueInRequiredNodeAffinity`
-/// (`helper.HasInvalidLabelValueInNodeSelectorTerms`): some required
-/// node-affinity match-expression value is not a valid label value.
-fn has_invalid_label_value_in_required_node_affinity(spec: &PodSpec) -> bool {
-    spec.affinity
-        .as_deref()
-        .and_then(|a| a.node_affinity.as_deref())
-        .and_then(|n| {
-            n.required_during_scheduling_ignored_during_execution
-                .as_deref()
-        })
-        .and_then(|r| r.node_selector_terms.as_deref())
-        .unwrap_or_default()
-        .iter()
-        .flat_map(|t| &t.match_expressions)
-        .flat_map(|e| &e.values)
-        .any(|v| !is_valid_label_value(v).is_empty())
-}
-
-/// `usesIndivisibleHugePagesValues`: some huge-page quantity in any
-/// container (init, regular, ephemeral), `spec.overhead` or pod-level
-/// `spec.resources` is not a multiple of its page size.
-fn uses_indivisible_huge_pages_values(spec: &PodSpec) -> bool {
-    let indivisible = |list: Option<&BTreeMap<String, Quantity>>| {
-        list.into_iter()
-            .flatten()
-            .any(|(n, q)| is_huge_page(n) && !is_huge_page_value_divisible(n, q))
-    };
-    let in_reqs = |r: &ResourceRequirements| {
-        indivisible(r.limits.as_ref()) || indivisible(r.requests.as_ref())
-    };
-    spec.init_containers
-        .iter()
-        .chain(spec.containers.iter().flatten())
-        .any(|c| in_reqs(&c.resources))
-        || spec
-            .ephemeral_containers
-            .iter()
-            .any(|c| in_reqs(&c.ephemeral_container_common.resources))
-        || indivisible(spec.overhead.as_ref())
-        || spec.resources.as_deref().is_some_and(in_reqs)
-}
-
 /// The volumes that validated cleanly (`vols` upstream), keyed by name:
 /// mounts may only reference these. The value is `isMatchedDevice`'s
 /// `isPVC` (a `persistentVolumeClaim` or `ephemeral` source, the only ones
 /// `volumeDevices` may use).
 pub type ValidVolumes = BTreeMap<String, bool>;
-
-// ---------------------------------------------------------------------------
-// Probes.
-// ---------------------------------------------------------------------------
-
-fn validate_handler(h: &ProbeHandler, path: &FieldPath) -> ErrorList {
-    let mut errs = ErrorList::new();
-    let mut n = 0;
-    let mut take = |name: &str, errs: &mut ErrorList| -> bool {
-        if n > 0 {
-            errs.push(FieldError::forbidden(
-                &path.child(name),
-                "may not specify more than 1 handler type",
-            ));
-            false
-        } else {
-            n += 1;
-            true
-        }
-    };
-    if let Some(e) = h.exec.as_deref() {
-        if take("exec", &mut errs) && e.command.is_empty() {
-            errs.push(FieldError::required(
-                &path.child("exec").child("command"),
-                "",
-            ));
-        }
-    }
-    if let Some(g) = h.http_get.as_deref() {
-        if take("httpGet", &mut errs) {
-            let p = path.child("httpGet");
-            if g.path.is_empty() {
-                errs.push(FieldError::required(&p.child("path"), ""));
-            }
-            errs.append(validate_port_num_or_name(&g.port, &p.child("port")));
-            if !matches!(g.scheme.as_str(), "HTTP" | "HTTPS") {
-                errs.push(FieldError::not_supported(
-                    &p.child("scheme"),
-                    &g.scheme,
-                    &["HTTP", "HTTPS"],
-                ));
-            }
-        }
-    }
-    if let Some(t) = h.tcp_socket.as_deref() {
-        if take("tcpSocket", &mut errs) {
-            errs.append(validate_port_num_or_name(
-                &t.port,
-                &path.child("tcpSocket").child("port"),
-            ));
-        }
-    }
-    if let Some(g) = h.grpc.as_deref() {
-        if take("grpc", &mut errs) {
-            let v = i64::from(g.port);
-            errs.append(invalid_each(
-                &path.child("grpc").child("port"),
-                v,
-                is_valid_port_num(v),
-            ));
-        }
-    }
-    if n == 0 {
-        errs.push(FieldError::required(path, "must specify a handler type"));
-    }
-    errs
-}
-
-/// `validateProbe` (handler, non-negative timings, positive grace period).
-#[must_use]
-pub fn validate_probe(p: &Probe, path: &FieldPath) -> ErrorList {
-    let mut errs = validate_handler(&p.probe_handler, path);
-    for (name, v) in [
-        ("initialDelaySeconds", p.initial_delay_seconds),
-        ("timeoutSeconds", p.timeout_seconds),
-        ("periodSeconds", p.period_seconds),
-        ("successThreshold", p.success_threshold),
-        ("failureThreshold", p.failure_threshold),
-    ] {
-        errs.append(validate_nonnegative_field(i64::from(v), &path.child(name)));
-    }
-    if let Some(g) = p.termination_grace_period_seconds {
-        if g <= 0 {
-            errs.push(FieldError::invalid(
-                &path.child("terminationGracePeriodSeconds"),
-                g,
-                "must be greater than 0",
-            ));
-        }
-    }
-    errs
-}
-
-/// `validateLivenessProbe` / `validateReadinessProbe` / `validateStartupProbe`.
-fn validate_container_probes(c: &Container, path: &FieldPath) -> ErrorList {
-    let mut errs = ErrorList::new();
-    for (name, probe) in [
-        ("livenessProbe", &c.liveness_probe),
-        ("startupProbe", &c.startup_probe),
-    ] {
-        if let Some(p) = probe.as_deref() {
-            let pp = path.child(name);
-            errs.append(validate_probe(p, &pp));
-            if p.success_threshold != 1 {
-                errs.push(FieldError::invalid(
-                    &pp.child("successThreshold"),
-                    p.success_threshold,
-                    "must be 1",
-                ));
-            }
-        }
-    }
-    if let Some(p) = c.readiness_probe.as_deref() {
-        let pp = path.child("readinessProbe");
-        errs.append(validate_probe(p, &pp));
-        if let Some(g) = p.termination_grace_period_seconds {
-            errs.push(FieldError::invalid(
-                &pp.child("terminationGracePeriodSeconds"),
-                g,
-                "must not be set for readinessProbes",
-            ));
-        }
-    }
-    errs
-}
 
 // ---------------------------------------------------------------------------
 // Container fields.
@@ -750,7 +352,7 @@ fn validate_env_value_from(e: &EnvVar, path: &FieldPath) -> ErrorList {
         n += 1;
         errs.append(validate_file_key_selector(fkr, &path.child("fileKeyRef")));
     }
-    // `EnvFiles` is beta/on in v1.37.3 (`AllowEnvFilesValidation: true`).
+    // `EnvFiles` is beta/on in v1.38 (`AllowEnvFilesValidation: true`).
     match n {
         0 => errs.push(FieldError::invalid(
             path,
@@ -902,7 +504,7 @@ fn validate_mount_propagation(mp: &str, container: &Container, path: &FieldPath)
 const SUPPORTED_RECURSIVE_READ_ONLY: [&str; 3] = ["Disabled", "Enabled", "IfPossible"];
 
 /// `validateMountRecursiveReadOnly` (`pkg/apis/core/validation/validation.go:1480`).
-/// `RecursiveReadOnlyMounts` is GA/locked-on in v1.37.3.
+/// `RecursiveReadOnlyMounts` is GA.
 fn validate_mount_recursive_read_only(m: &VolumeMount, path: &FieldPath) -> ErrorList {
     let Some(rro) = m.recursive_read_only.as_deref() else {
         return ErrorList::new();
@@ -1090,465 +692,6 @@ fn validate_pull_policy(policy: &str, path: &FieldPath) -> ErrorList {
 }
 
 // ---------------------------------------------------------------------------
-// Resources.
-// ---------------------------------------------------------------------------
-
-const STANDARD_CONTAINER_RESOURCES: [&str; 3] = ["cpu", "memory", "ephemeral-storage"];
-const STANDARD_RESOURCES: [&str; 20] = [
-    "cpu",
-    "memory",
-    "ephemeral-storage",
-    "requests.cpu",
-    "requests.memory",
-    "requests.ephemeral-storage",
-    "limits.cpu",
-    "limits.memory",
-    "limits.ephemeral-storage",
-    "pods",
-    "services",
-    "replicationcontrollers",
-    "resourcequotas",
-    "secrets",
-    "configmaps",
-    "persistentvolumeclaims",
-    "storage",
-    "requests.storage",
-    "services.nodeports",
-    "services.loadbalancers",
-];
-
-pub(super) fn is_huge_page(name: &str) -> bool {
-    name.starts_with("hugepages-")
-}
-
-/// `helper.IsNativeResource`.
-pub(super) fn is_native_resource(name: &str) -> bool {
-    !name.contains('/') || name.contains("kubernetes.io/")
-}
-
-/// `helper.IsExtendedResourceName`.
-fn is_extended_resource(name: &str) -> bool {
-    !is_native_resource(name)
-        && !name.starts_with("requests.")
-        && is_qualified_name(&format!("requests.{name}")).is_empty()
-}
-
-/// `validateResourceName`: a qualified name, and a standard resource unless
-/// fully qualified.
-pub(super) fn validate_resource_name(name: &str, path: &FieldPath) -> ErrorList {
-    let mut errs = invalid_each(path, name, is_qualified_name(name));
-    if !errs.is_empty() {
-        return errs;
-    }
-    if !(name.contains('/')
-        || STANDARD_RESOURCES.contains(&name)
-        || is_huge_page(name)
-        || name.starts_with("requests.hugepages-"))
-    {
-        errs.push(FieldError::invalid(
-            path,
-            name,
-            "must be a standard resource type or fully qualified",
-        ));
-    }
-    errs
-}
-
-/// `ValidateContainerResourceName`.
-pub fn validate_container_resource_name(name: &str, path: &FieldPath) -> ErrorList {
-    let mut errs = validate_resource_name(name, path);
-    if !name.contains('/') {
-        if !(STANDARD_CONTAINER_RESOURCES.contains(&name) || is_huge_page(name)) {
-            errs.push(FieldError::invalid(
-                path,
-                name,
-                "must be a standard resource for containers",
-            ));
-        }
-    } else if !is_native_resource(name) && !is_extended_resource(name) {
-        errs.push(FieldError::invalid(
-            path,
-            name,
-            "doesn't follow extended resource name standard",
-        ));
-    }
-    errs
-}
-
-/// `resourcehelper.SupportedPodLevelResources()` (sorted, as `sets.List`
-/// prints it): `cpu`, `memory` and every `hugepages-<size>`.
-const SUPPORTED_POD_LEVEL_RESOURCES: [&str; 3] = ["cpu", "hugepages-", "memory"];
-
-/// `validatePodResourceName`.
-fn validate_pod_resource_name(name: &str, path: &FieldPath) -> ErrorList {
-    let errs = validate_resource_name(name, path);
-    if !errs.is_empty() {
-        return errs;
-    }
-    if matches!(name, "cpu" | "memory") || is_huge_page(name) {
-        errs
-    } else {
-        FieldError::not_supported(path, name, &SUPPORTED_POD_LEVEL_RESOURCES).into()
-    }
-}
-
-/// `ValidateResourceQuantityValue`: non-negative, integral for extended
-/// resources.
-fn validate_quantity_value(name: &str, q: &Quantity, path: &FieldPath) -> ErrorList {
-    let mut errs = ErrorList::new();
-    if *q < Quantity::default() {
-        errs.push(FieldError::invalid(
-            path,
-            q.as_str(),
-            "must be greater than or equal to 0",
-        ));
-    }
-    if !is_native_resource(name) && q.as_milli_i64().is_some_and(|m| m % 1000 != 0) {
-        errs.push(FieldError::invalid(path, q.as_str(), "must be an integer"));
-    }
-    errs
-}
-
-/// `helper.IsHugePageResourceValueDivisible`: the page size parsed from
-/// `hugepages-<size>` is a positive whole number of bytes and `q.Value()`
-/// is an exact multiple of it.
-fn is_huge_page_value_divisible(name: &str, q: &Quantity) -> bool {
-    let Some(page) = name
-        .strip_prefix("hugepages-")
-        .and_then(|s| Quantity::parse(s).ok())
-    else {
-        return false;
-    };
-    if page <= Quantity::default() || page.as_milli_i64().is_none_or(|m| m % 1000 != 0) {
-        return false;
-    }
-    match (q.as_bytes_i64(), page.as_bytes_i64()) {
-        (Some(v), Some(size)) if size > 0 => v % size == 0,
-        _ => false,
-    }
-}
-
-/// `validateResourceQuantityHugePageValue`: a `hugepages-<size>` quantity
-/// must be an integer multiple of `<size>` (e.g. `hugepages-2Mi: 3Mi` is
-/// rejected) unless `opts.AllowIndivisibleHugePagesValues` (set only on
-/// update when the *old* pod already held an indivisible value).
-fn validate_huge_page_value(
-    name: &str,
-    q: &Quantity,
-    opts: PodValidationOptions,
-    path: &FieldPath,
-) -> ErrorList {
-    if opts.allow_indivisible_hugepages
-        || !is_huge_page(name)
-        || is_huge_page_value_divisible(name, q)
-    {
-        return ErrorList::new();
-    }
-    FieldError::invalid(
-        path,
-        q.as_str(),
-        format!("{} is not positive integer multiple of {name}", q.as_str()),
-    )
-    .into()
-}
-
-/// `validateResourceClaimNames` (`pkg/apis/core/validation/validation.go:8332-8387`).
-fn validate_resource_claim_names(
-    claims: &[ResourceClaim],
-    pod_claim_names: &BTreeSet<&str>,
-    path: &FieldPath,
-) -> ErrorList {
-    let mut errs = ErrorList::new();
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    for (i, claim) in claims.iter().enumerate() {
-        let ip = path.index(i);
-        let name = claim.name.as_str();
-        if name.is_empty() {
-            errs.push(FieldError::required(&ip, ""));
-            continue;
-        }
-        if names.contains(name) {
-            errs.push(FieldError::duplicate(&ip, name));
-        } else {
-            let key = if claim.request.is_empty() {
-                for existing in &names {
-                    if let Some((prefix, _)) = existing.split_once('/') {
-                        if prefix == name {
-                            errs.push(FieldError::duplicate(&ip, name));
-                        }
-                    }
-                }
-                name.to_owned()
-            } else {
-                errs.append(validate_dns1123_label(&claim.request, &ip.child("request")));
-                format!("{name}/{}", claim.request)
-            };
-            if names.contains(&key) {
-                errs.push(FieldError::duplicate(&ip, &key));
-            }
-            names.insert(key);
-        }
-        if !pod_claim_names.contains(name) {
-            let mut err = FieldError::not_found(&ip, name);
-            if pod_claim_names.is_empty() {
-                "must be one of the names in pod.spec.resourceClaims which is empty"
-                    .clone_into(&mut err.detail);
-            } else {
-                let list: Vec<&str> = pod_claim_names.iter().copied().collect();
-                err.detail = format!(
-                    "must be one of the names in pod.spec.resourceClaims: {}",
-                    list.join(", ")
-                );
-            }
-            errs.push(err);
-        }
-    }
-    errs
-}
-
-/// `validateResourceRequirements` with the given resource-name validator.
-fn validate_resource_requirements_with(
-    r: &ResourceRequirements,
-    name_fn: fn(&str, &FieldPath) -> ErrorList,
-    pod_claim_names: Option<&BTreeSet<&str>>,
-    opts: PodValidationOptions,
-    path: &FieldPath,
-) -> ErrorList {
-    let mut errs = ErrorList::new();
-    let lim_path = path.child("limits");
-    let req_path = path.child("requests");
-    let empty = BTreeMap::new();
-    let limits = r.limits.as_ref().unwrap_or(&empty);
-    let (mut cpu_or_memory, mut huge_pages) = (false, false);
-    for (name, q) in limits {
-        let p = lim_path.key(name);
-        errs.append(name_fn(name, &p));
-        errs.append(validate_quantity_value(name, q, &p));
-        errs.append(validate_huge_page_value(name, q, opts, &p));
-        huge_pages |= is_huge_page(name);
-        cpu_or_memory |= matches!(name.as_str(), "cpu" | "memory");
-    }
-    for (name, q) in r.requests.iter().flatten() {
-        let p = req_path.key(name);
-        errs.append(name_fn(name, &p));
-        errs.append(validate_quantity_value(name, q, &p));
-        let overcommit = is_native_resource(name) && !is_huge_page(name);
-        match limits.get(name) {
-            Some(l) if q != l && !overcommit => errs.push(FieldError::invalid(
-                &req_path,
-                q.as_str(),
-                format!("must be equal to {name} limit of {}", l.as_str()),
-            )),
-            Some(l) if q > l => errs.push(FieldError::invalid(
-                &req_path,
-                q.as_str(),
-                format!(
-                    "must be less than or equal to {name} limit of {}",
-                    l.as_str()
-                ),
-            )),
-            None if !overcommit => errs.push(FieldError::required(
-                &lim_path,
-                "Limit must be set for non overcommitable resources",
-            )),
-            _ => {}
-        }
-        errs.append(validate_huge_page_value(name, q, opts, &p));
-        huge_pages |= is_huge_page(name);
-        cpu_or_memory |= matches!(name.as_str(), "cpu" | "memory");
-    }
-    if huge_pages && !cpu_or_memory {
-        errs.push(FieldError::forbidden(
-            path,
-            "HugePages require cpu or memory",
-        ));
-    }
-    if let Some(pod_claims) = pod_claim_names {
-        if let Some(claims) = r.claims.as_deref() {
-            errs.append(validate_resource_claim_names(
-                claims,
-                pod_claims,
-                &path.child("claims"),
-            ));
-        }
-    }
-    errs
-}
-
-/// `ValidateContainerResourceRequirements`: valid container resource names
-/// and values, `requests <= limits` (by [`Quantity`] value), request ==
-/// limit for non-overcommittable (extended / huge-page) resources, and huge
-/// pages only alongside `cpu` or `memory`.
-#[must_use]
-pub fn validate_resource_requirements(r: &ResourceRequirements, path: &FieldPath) -> ErrorList {
-    let empty = BTreeSet::new();
-    validate_resource_requirements_with(
-        r,
-        validate_container_resource_name,
-        Some(&empty),
-        PodValidationOptions::POD,
-        path,
-    )
-}
-
-type ResourceList = BTreeMap<String, Quantity>;
-
-/// `addResourceList`.
-fn add_resource_list(into: &mut ResourceList, add: &ResourceList) {
-    for (k, v) in add {
-        match into.get_mut(k) {
-            Some(cur) => {
-                if let Some(sum) = cur.checked_add(v) {
-                    *cur = sum;
-                }
-            }
-            None => {
-                into.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
-
-/// `maxResourceList`.
-fn max_resource_list(into: &mut ResourceList, other: &ResourceList) {
-    for (k, v) in other {
-        match into.get_mut(k) {
-            Some(cur) if *v > *cur => *cur = v.clone(),
-            Some(_) => {}
-            None => {
-                into.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
-
-/// `resourcehelper.AggregateContainerRequests` / `AggregateContainerLimits`
-/// (no overhead, no in-place-resize status): the sum over regular and
-/// restartable (sidecar) init containers, maxed against every init
-/// container's own value plus the sidecars started before it.
-fn aggregate_containers(
-    spec: &PodSpec,
-    pick: fn(&ResourceRequirements) -> Option<&ResourceList>,
-) -> ResourceList {
-    let empty = ResourceList::new();
-    let mut total = ResourceList::new();
-    for c in spec.containers.iter().flatten() {
-        add_resource_list(&mut total, pick(&c.resources).unwrap_or(&empty));
-    }
-    let mut sidecars = ResourceList::new();
-    let mut inits = ResourceList::new();
-    for c in &spec.init_containers {
-        let own = pick(&c.resources).unwrap_or(&empty);
-        if c.restart_policy.as_deref() == Some("Always") {
-            add_resource_list(&mut total, own);
-            add_resource_list(&mut sidecars, own);
-            max_resource_list(&mut inits, &sidecars);
-        } else {
-            let mut tmp = own.clone();
-            add_resource_list(&mut tmp, &sidecars);
-            max_resource_list(&mut inits, &tmp);
-        }
-    }
-    max_resource_list(&mut total, &inits);
-    total
-}
-
-/// `validatePodResourceConsistency`.
-fn validate_pod_resource_consistency(
-    spec: &PodSpec,
-    pod: &ResourceRequirements,
-    path: &FieldPath,
-) -> ErrorList {
-    let mut errs = ErrorList::new();
-    let empty = ResourceList::new();
-    let (pod_reqs, pod_lims) = (
-        pod.requests.as_ref().unwrap_or(&empty),
-        pod.limits.as_ref().unwrap_or(&empty),
-    );
-    let req_path = path.child("requests");
-    for (name, ctr) in aggregate_containers(spec, |r| r.requests.as_ref()) {
-        if let Some(p) = pod_reqs.get(&name) {
-            if ctr > *p {
-                errs.push(FieldError::invalid(
-                    &req_path.key(&name),
-                    p.as_str(),
-                    format!(
-                        "must be greater than or equal to aggregate container requests of {}",
-                        ctr.as_str()
-                    ),
-                ));
-            }
-        }
-    }
-    for (name, ctr) in aggregate_containers(spec, |r| r.limits.as_ref()) {
-        if !is_huge_page(&name) {
-            continue;
-        }
-        if let Some(p) = pod_lims.get(&name) {
-            if ctr > *p {
-                errs.push(FieldError::invalid(
-                    &path.child("limits").key(&name),
-                    p.as_str(),
-                    format!(
-                        "must be greater than or equal to aggregate container limits of {}",
-                        ctr.as_str()
-                    ),
-                ));
-            }
-        }
-    }
-    for (i, c) in spec.containers.iter().flatten().enumerate() {
-        for (name, lim) in c.resources.limits.iter().flatten() {
-            if let Some(p) = pod_lims.get(name) {
-                if lim > p {
-                    errs.push(FieldError::invalid(
-                        &path.child("containers").index(i).key(name).child("limits"),
-                        lim.as_str(),
-                        format!("must be less than or equal to pod limits of {}", p.as_str()),
-                    ));
-                }
-            }
-        }
-    }
-    errs
-}
-
-/// `validatePodResources` (`PodLevelResources` is on by default in
-/// v1.37): pod-level `spec.resources` use only `cpu`, `memory` and
-/// huge pages, satisfy the per-list rules of
-/// [`validate_resource_requirements`], and are consistent with the
-/// containers (aggregate requests, huge-page limits, per-container limits).
-fn validate_pod_resources(
-    spec: &PodSpec,
-    opts: PodValidationOptions,
-    path: &FieldPath,
-) -> ErrorList {
-    let Some(r) = spec.resources.as_deref() else {
-        return ErrorList::new();
-    };
-    let rp = path.child("resources");
-    if spec.os.as_deref().is_some_and(|os| os.name == "windows") {
-        return FieldError::forbidden(&rp, "may not be set for a windows pod").into();
-    }
-    let mut errs = ErrorList::new();
-    if r.claims.as_deref().is_some_and(|c| !c.is_empty()) {
-        errs.push(FieldError::forbidden(
-            &rp.child("claims"),
-            "claims may not be set for Resources at pod-level",
-        ));
-    }
-    errs.append(validate_resource_requirements_with(
-        r,
-        validate_pod_resource_name,
-        None,
-        opts,
-        &rp,
-    ));
-    errs.append(validate_pod_resource_consistency(spec, r, &rp));
-    errs
-}
-
-// ---------------------------------------------------------------------------
 // Security contexts.
 // ---------------------------------------------------------------------------
 
@@ -1562,6 +705,32 @@ fn validate_id(id: Option<i64>, path: &FieldPath) -> ErrorList {
     }
 }
 
+/// `defaultUser` of the volume source at `path` (`AtomicWriteVolumeUserFields`).
+fn validate_default_user(id: Option<i64>, path: &FieldPath) -> ErrorList {
+    if id.is_none() {
+        return ErrorList::new();
+    }
+    validate_id(id, &path.child("defaultUser"))
+}
+
+/// `json.Marshal(*core.SecurityProfileOCI)` (internal type: Go field names).
+fn oci_profile_json(o: &SecurityProfileOCI) -> String {
+    let base = o.base_profile.as_deref().map_or_else(
+        || "null".to_owned(),
+        |b| {
+            let lp = b
+                .localhost_profile
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_quote);
+            format!(
+                "{{\"Type\":{},\"LocalhostProfile\":{lp}}}",
+                json_quote(&b.type_)
+            )
+        },
+    );
+    format!("{{\"Ref\":{},\"BaseProfile\":{base}}}", json_quote(&o.ref_))
+}
+
 /// `json.Marshal(*core.SeccompProfile)` (internal type: Go field names).
 fn seccomp_profile_json(sp: &SeccompProfile) -> String {
     let lp = sp
@@ -1569,12 +738,17 @@ fn seccomp_profile_json(sp: &SeccompProfile) -> String {
         .as_deref()
         .map_or_else(|| "null".to_owned(), json_quote);
     format!(
-        "{{\"Type\":{},\"LocalhostProfile\":{lp}}}",
-        json_quote(&sp.type_)
+        "{{\"Type\":{},\"LocalhostProfile\":{lp},\"OCI\":{}}}",
+        json_quote(&sp.type_),
+        sp.oci
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), oci_profile_json),
     )
 }
 
-/// `validateSeccompProfileField`.
+/// `validateSeccompProfileField`. `type: OCI` needs the `SecurityProfileOCI`
+/// gate (alpha, off in v1.38), so no stored object uses it and it is refused
+/// like any unknown type.
 fn validate_seccomp_profile(sp: Option<&SeccompProfile>, path: &FieldPath) -> ErrorList {
     const TYPES: [&str; 3] = ["Localhost", "RuntimeDefault", "Unconfined"];
     let mut errs = ErrorList::new();
@@ -2162,7 +1336,7 @@ fn validate_container_common(
     errs.append(validate_resource_requirements_with(
         &c.resources,
         validate_container_resource_name,
-        Some(pod_claim_names),
+        pod_claim_names,
         opts,
         &path.child("resources"),
     ));
@@ -2203,13 +1377,13 @@ fn check_host_port_conflicts(containers: &[Container], path: &FieldPath) -> Erro
 /// `supportedContainerRestartPolicies` (sorted).
 const CONTAINER_RESTART_POLICIES: [&str; 3] = ["Always", "Never", "OnFailure"];
 /// `supportedContainerRestartRuleActionsWithRestartAllContainers` (sorted;
-/// `RestartAllContainersOnContainerExits` is on by default in v1.37).
+/// `RestartAllContainersOnContainerExits` is on by default in v1.38).
 const CONTAINER_RESTART_RULE_ACTIONS: [&str; 2] = ["Restart", "RestartAllContainers"];
 /// `supportedContainerRestartPolicyOperators` (sorted).
 const CONTAINER_RESTART_RULE_OPERATORS: [&str; 2] = ["In", "NotIn"];
 
 /// `validateContainerRestartPolicy` (`ContainerRestartRules` is on by
-/// default in v1.37): a container-level `restartPolicy` is one of
+/// default in v1.38): a container-level `restartPolicy` is one of
 /// `Always` / `Never` / `OnFailure` and is required when
 /// `restartPolicyRules` are set (at most 20 rules, each with a supported
 /// action and an `exitCodes` matcher of at most 255 values).
@@ -2295,17 +1469,20 @@ pub fn validate_containers(
         &empty_claims,
         "Always",
         true,
+        LifecycleContext::default(),
         PodValidationOptions::POD,
         path,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_containers_impl(
     containers: &[Container],
     vols: &ValidVolumes,
     pod_claim_names: &BTreeSet<&str>,
     pod_restart_policy: &str,
     host_users: bool,
+    lifecycle: LifecycleContext<'_>,
     opts: PodValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
@@ -2329,6 +1506,7 @@ fn validate_containers_impl(
         if !names.insert(c.name.as_str()) {
             errs.push(FieldError::duplicate(&ip.child("name"), &c.name));
         }
+        errs.append(validate_container_lifecycle(c, lifecycle, &ip));
         errs.append(validate_container_probes(c, &ip));
         errs.append(validate_container_restart_policy(
             c.restart_policy.as_deref(),
@@ -2344,7 +1522,7 @@ const INIT_FORBIDDEN: &str = "may not be set for init containers without restart
 
 /// `validateInitContainers`: names unique across init and regular
 /// containers; `restartPolicy` / `restartPolicyRules` per
-/// `validateInitContainerRestartPolicy` (v1.37: `Always`, `OnFailure` and
+/// `validateInitContainerRestartPolicy` (v1.38: `Always`, `OnFailure` and
 /// `Never` are all accepted); probes and lifecycle only for restartable
 /// (sidecar, `restartPolicy: Always`) ones; `resizePolicy` with
 /// `RestartContainer` forbidden on non-sidecar init containers
@@ -2357,6 +1535,7 @@ fn validate_init_containers(
     pod_claim_names: &BTreeSet<&str>,
     pod_restart_policy: &str,
     host_users: bool,
+    lifecycle: LifecycleContext<'_>,
     opts: PodValidationOptions,
     path: &FieldPath,
 ) -> ErrorList {
@@ -2394,6 +1573,7 @@ fn validate_init_containers(
         }
         errs.append(check_host_port_conflicts(std::slice::from_ref(c), path));
         if sidecar {
+            errs.append(validate_container_lifecycle(c, lifecycle, &ip));
             errs.append(validate_container_probes(c, &ip));
         } else {
             let set = [
@@ -3227,6 +2407,13 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
                 "SizeLimit field must be a valid resource quantity",
             ));
         }
+        if let Some(m) = e.mode.filter(|m| !(0..=0o1777).contains(m)) {
+            errs.push(FieldError::invalid(
+                &path.child("emptyDir").child("mode"),
+                m,
+                EMPTY_DIR_MODE_ERROR_MSG,
+            ));
+        }
     }
     if let Some(x) = s.secret.as_deref() {
         let p = path.child("secret");
@@ -3234,6 +2421,7 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
             errs.push(FieldError::required(&p.child("secretName"), ""));
         }
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
+        errs.append(validate_default_user(x.default_user, &p));
         errs.append(validate_items(&x.items, &p.child("items")));
     }
     if let Some(x) = s.config_map.as_deref() {
@@ -3242,6 +2430,7 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
             errs.push(FieldError::required(&p.child("name"), ""));
         }
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
+        errs.append(validate_default_user(x.default_user, &p));
         errs.append(validate_items(&x.items, &p.child("items")));
     }
     errs.append(validate_other_sources(s, path));
@@ -3261,7 +2450,7 @@ fn validate_other_sources(s: &VolumeSource, path: &FieldPath) -> ErrorList {
     if let Some(x) = s.downward_api.as_deref() {
         let p = path.child("downwardAPI");
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
-        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
+        errs.append(validate_default_user(x.default_user, &p));
         for f in &x.items {
             errs.append(validate_downward_api_file(f, &p));
         }
@@ -3269,7 +2458,7 @@ fn validate_other_sources(s: &VolumeSource, path: &FieldPath) -> ErrorList {
     if let Some(x) = s.projected.as_deref() {
         let p = path.child("projected");
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
-        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
+        errs.append(validate_default_user(x.default_user, &p));
         errs.append(validate_projection_sources(x, &p));
     }
     if let Some(x) = s.image.as_deref() {
@@ -3827,6 +3016,15 @@ fn validate_pod_spec_scalars(spec: &PodSpec, path: &FieldPath) -> ErrorList {
             name_is_dns_subdomain(n, false),
         ));
     }
+    // `ValidateRuntimeClassName`: v1.38 admission treats an empty name as
+    // unset, which leaves the rejection to this rule.
+    if let Some(n) = spec.runtime_class_name.as_deref() {
+        errs.append(invalid_each(
+            &path.child("runtimeClassName"),
+            n,
+            name_is_dns_subdomain(n, false),
+        ));
+    }
     if let Some(p) = spec.preemption_policy.as_deref() {
         let pp = path.child("preemptionPolicy");
         match p {
@@ -3880,8 +3078,8 @@ fn validate_label_keys(
 
 /// `ValidateMatchLabelKeysAndMismatchLabelKeys` (`pkg/apis/core/validation/validation.go:9295`).
 /// Both `MatchLabelKeysInPodTopologySpread` and
-/// `MatchLabelKeysInPodTopologySpreadSelectorMerge` are beta/on in v1.37.3.
-fn validate_match_label_keys(
+/// `MatchLabelKeysInPodTopologySpreadSelectorMerge` are beta/on in v1.38.
+pub(super) fn validate_match_label_keys(
     match_label_keys: &[String],
     label_selector: Option<&LabelSelector>,
     path: &FieldPath,
@@ -4025,7 +3223,7 @@ fn validate_topology_spread_constraints(
         ));
         // `validation.go:9202-9224`: `MatchLabelKeysInPodTopologySpread` and
         // `MatchLabelKeysInPodTopologySpreadSelectorMerge` are both beta/on in
-        // v1.37.3, so updates fall back to legacy validation only when the old
+        // v1.38, so updates fall back to legacy validation only when the old
         // pod/template failed preferred validation.
         if opts.old_pod_violates_match_label_keys_validation {
             errs.append(validate_match_label_keys_in_topology_spread(
@@ -4089,7 +3287,7 @@ fn is_sloppy_ip(value: &str) -> bool {
 
 /// `IsValidIPForLegacyField` (`pkg/apis/core/validation/validation.go:10040`,
 /// `staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:30-87`) with
-/// `StrictIPCIDRValidation` enabled (beta/on in v1.37.3).
+/// `StrictIPCIDRValidation` enabled (GA and locked on in v1.38).
 fn validate_ip_for_legacy_field(value: &str, path: &FieldPath) -> ErrorList {
     use std::net::IpAddr;
     match value.parse::<IpAddr>() {
@@ -4271,7 +3469,7 @@ fn validate_windows(spec: &PodSpec, path: &FieldPath) -> ErrorList {
 const HOSTNAME_OVERRIDE_MAX_LEN: i64 = 64;
 
 /// `validatePodHostName` (`pkg/apis/core/validation/validation.go`, the
-/// `HostnameOverride` feature, GA and locked on in v1.37): a
+/// `HostnameOverride` feature, GA and locked on in v1.38): a
 /// `spec.hostnameOverride` may not be combined with `setHostnameAsFQDN:
 /// true` or `hostNetwork: true`, is at most 64 bytes and must be an RFC 1123
 /// DNS subdomain.
@@ -4352,6 +3550,29 @@ pub fn validate_host_users(
                 ));
             }
         }
+    }
+    errs
+}
+
+/// `validatePodNetwork` with the `NetworkIsolatedPods` gate off (alpha in
+/// v1.38). `podNetwork: Default` never gets here (it is dropped like any
+/// gated-off field), but `Isolated` is refused rather than dropped: a silent
+/// drop would attach a Pod that asked for isolation to the Pod network.
+fn validate_pod_network(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if spec.pod_network.is_none() {
+        return errs;
+    }
+    let p = path.child("podNetwork");
+    errs.push(FieldError::forbidden(
+        &p,
+        "the NetworkIsolatedPods feature gate is disabled",
+    ));
+    if spec.host_network {
+        errs.push(FieldError::forbidden(
+            &p,
+            "may not be set when hostNetwork is true",
+        ));
     }
     errs
 }
@@ -4437,12 +3658,17 @@ pub fn validate_pod_spec_with_options(
         .filter(|n| !n.is_empty())
         .collect();
     let containers = spec.containers.as_deref().unwrap_or_default();
+    let lifecycle = LifecycleContext {
+        grace: spec.termination_grace_period_seconds,
+        os: spec.os.as_deref(),
+    };
     errs.append(validate_containers_impl(
         containers,
         &vols,
         &pod_claim_names,
         &spec.restart_policy,
         host_users,
+        lifecycle,
         opts,
         &path.child("containers"),
     ));
@@ -4453,6 +3679,7 @@ pub fn validate_pod_spec_with_options(
         &pod_claim_names,
         &spec.restart_policy,
         host_users,
+        lifecycle,
         opts,
         &path.child("initContainers"),
     ));
@@ -4467,7 +3694,7 @@ pub fn validate_pod_spec_with_options(
         opts,
         &path.child("ephemeralContainers"),
     ));
-    errs.append(validate_pod_resources(spec, opts, path));
+    errs.append(validate_pod_resources(spec, &pod_claim_names, opts, path));
     errs.append(validate_host_network(spec, opts, path));
     errs.append(validate_restart_policy(
         &spec.restart_policy,
@@ -4515,25 +3742,34 @@ pub fn validate_pod_spec_with_options(
     errs.append(validate_windows_host_process_pod(spec, path));
     errs.append(validate_host_users(spec, opts, path));
     errs.append(validate_pod_host_name(spec, path));
+    errs.append(validate_pod_network(spec, path));
     errs.append(validate_pod_spec_scalars(spec, path));
+    errs.append(validate_overhead(spec, opts, path));
     if !spec.host_aliases.is_empty() {
         errs.append(validate_host_aliases(
             &spec.host_aliases,
             &path.child("hostAliases"),
         ));
     }
-    if let Some(os) = spec.os.as_deref() {
-        let os_errs = validate_os(os, &path.child("os"));
-        if !os_errs.is_empty() {
-            errs.append(os_errs);
-        } else if os.name == "linux" {
-            errs.append(validate_linux(spec, path));
-        } else if os.name == "windows" {
-            errs.append(validate_windows(spec, path));
-        }
-    }
+    errs.append(validate_pod_os(spec, path));
     errs.append(validate_file_key_ref_volumes(spec, path));
     errs
+}
+
+/// `spec.os` and the fields that the named OS does not support.
+fn validate_pod_os(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let Some(os) = spec.os.as_deref() else {
+        return ErrorList::new();
+    };
+    let errs = validate_os(os, &path.child("os"));
+    if !errs.is_empty() {
+        return errs;
+    }
+    match os.name.as_str() {
+        "linux" => validate_linux(spec, path),
+        "windows" => validate_windows(spec, path),
+        _ => errs,
+    }
 }
 
 /// `ValidatePodSpecificAnnotations`: a mirror-pod annotation requires
@@ -4816,8 +4052,18 @@ pub fn validate_pod(pod: &Pod) -> ErrorList {
 // Pod update.
 // ---------------------------------------------------------------------------
 
-/// The updatable-field list of upstream's generic spec-change message.
-const POD_UPDATE_FORBIDDEN: &str = "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)";
+/// Upstream's generic spec-change message with `updatablePodSpecFields`.
+const POD_UPDATE_FORBIDDEN: &str = concat!(
+    "pod updates may not change fields other than ",
+    "`spec.containers[*].image`,",
+    "`spec.initContainers[*].image`,",
+    "`spec.activeDeadlineSeconds`,",
+    "`spec.tolerations` (only additions to existing tolerations),",
+    "`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),",
+    "`spec.schedulingGates` (only deletions of existing scheduling gates),",
+    "`spec.nodeSelector` (only additions, and only while the pod has scheduling gates),",
+    "`spec.affinity.nodeAffinity` (only while the pod has scheduling gates)",
+);
 
 /// `ValidateContainerUpdates`: same count; images non-empty and trimmed.
 /// Returns `true` when validation must stop (containers added / removed).
@@ -5259,10 +4505,11 @@ fn format_ephemeral_container_diff(
     out
 }
 
-/// `ValidatePodEphemeralContainersUpdate` (`pkg/apis/core/validation/validation.go:6454-6485`):
+/// `ValidatePodEphemeralContainersUpdate` (`pkg/apis/core/validation/validation.go`, v1.38.0):
 /// validates metadata/spec/annotations of `new` (with update-compat options
-/// derived from `old`), rejects static (mirror) pods, and requires all existing
-/// `old.spec.ephemeralContainers` entries to remain present and unchanged.
+/// derived from `old`), rejects static (mirror) pods, requires all existing
+/// `old.spec.ephemeralContainers` entries to remain present and unchanged, and
+/// keeps a new one from taking the name of a container that still has a status.
 #[must_use]
 pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorList {
     let mp = FieldPath::new("metadata");
@@ -5276,7 +4523,7 @@ pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorLi
         old,
         &mp.child("annotations"),
     ));
-    // Static pods do not support ephemeral containers (`validation.go:6462`).
+    // Static pods do not support ephemeral containers.
     if old
         .metadata
         .annotations
@@ -5311,6 +4558,19 @@ pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorLi
                 ));
             }
             Some(_) => {}
+        }
+    }
+    let stored: BTreeSet<&str> = old
+        .spec
+        .ephemeral_containers
+        .iter()
+        .map(|c| c.ephemeral_container_common.name.as_str())
+        .collect();
+    for (i, ec) in new.spec.ephemeral_containers.iter().enumerate() {
+        let name = ec.ephemeral_container_common.name.as_str();
+        if !stored.contains(name) {
+            let path = spec_path.index(i).child("name");
+            errs.append(validate_added_container_name(name, &new.spec, old, &path));
         }
     }
     errs

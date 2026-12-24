@@ -1,11 +1,11 @@
 //! `RuntimeClass` built-in admission plugin.
 //!
-//! Exact port of upstream Kubernetes v1.37.3
+//! Exact port of upstream Kubernetes v1.38
 //! `plugin/pkg/admission/runtimeclass/admission.go` and
 //! `pkg/util/tolerations/tolerations.go`:
 //!
 //! * **Phase 1 (Mutating, `Pod` `Create`, no subresource):**
-//!   - If `pod.spec.runtimeClassName` is `None`, do nothing.
+//!   - If `pod.spec.runtimeClassName` is `None` or empty, do nothing.
 //!   - Look up the named `RuntimeClass` in [`ClusterStateLookup`]; if absent,
 //!     reject with `403 Forbidden`.
 //!   - Apply `runtimeClass.overhead.podFixed` to `pod.spec.overhead` (rejecting
@@ -17,12 +17,14 @@
 //!     upstream's `MergeTolerations`.
 //! * **Phase 2 (Validating, `Pod` `Create`, no subresource):**
 //!   - Verify `pod.spec.overhead` matches the selected `RuntimeClass`'s
-//!     `overhead.podFixed`, and reject any `pod.spec.overhead` when no
-//!     `RuntimeClass` (or no `RuntimeClass.overhead`) is defined.
+//!     `overhead.podFixed`, and reject a non-empty `pod.spec.overhead` when
+//!     no `RuntimeClass` (or no `RuntimeClass.overhead`) is defined.
+
+use std::collections::BTreeMap;
 
 use rk_api_core::{Pod, Toleration};
-use rk_api_meta::GroupResource;
 use rk_api_meta::semantic::semantic_eq;
+use rk_api_meta::{GroupResource, Quantity};
 
 use crate::chain::StateNeeds;
 use crate::error::AdmissionError;
@@ -54,9 +56,10 @@ fn lookup_class(
     pod: &Pod,
     state: &dyn ClusterStateLookup,
 ) -> Result<Option<RuntimeClassInfo>, AdmissionError> {
-    let Some(name) = pod.spec.runtime_class_name.as_deref() else {
+    let name = pod.spec.runtime_class_name.as_deref().unwrap_or_default();
+    if name.is_empty() {
         return Ok(None);
-    };
+    }
     let Some(rc) = state.get_runtime_class(name) else {
         let pod_name = if !attrs.name.is_empty() {
             attrs.name.as_str()
@@ -182,7 +185,10 @@ fn validate_overhead(
     pod: &Pod,
     rc: Option<&RuntimeClassInfo>,
 ) -> Result<(), AdmissionError> {
-    if let Some(rc) = rc.filter(|r| r.has_overhead) {
+    let is_set = |list: &Option<BTreeMap<String, Quantity>>| {
+        list.as_ref().is_some_and(|list| !list.is_empty())
+    };
+    if let Some(rc) = rc.filter(|r| r.has_overhead && is_set(&r.overhead_pod_fixed)) {
         if !semantic_eq(&rc.overhead_pod_fixed, &pod.spec.overhead) {
             return Err(AdmissionError::forbidden(
                 PLUGIN_NAME,
@@ -191,7 +197,7 @@ fn validate_overhead(
                 "pod rejected: Pod's Overhead doesn't match RuntimeClass's defined Overhead",
             ));
         }
-    } else if pod.spec.overhead.is_some() {
+    } else if is_set(&pod.spec.overhead) {
         return Err(AdmissionError::forbidden(
             PLUGIN_NAME,
             GroupResource::new("", "pods"),

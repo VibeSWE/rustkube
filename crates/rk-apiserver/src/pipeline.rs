@@ -1,6 +1,6 @@
 //! `ApiPipeline<S: KvStore>`: the typed `genericregistry.Store` equivalent.
 //!
-//! Every verb follows the upstream v1.37 order of operations:
+//! Every verb follows the upstream v1.38 order of operations:
 //!
 //! * **create**: namespace match → admission mutate → `BeforeCreate`
 //!   (`PrepareForCreate`, system fields, `generateName`, `Validate`,
@@ -3642,7 +3642,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 ns,
                 name,
                 key: &entry_key,
-                enforce: enforce_quota_on_update_def(ops.def, removing, mode),
+                enforce: !removing && crate::quota::enforce_on_update(ops.def, mode, &*new, &*old),
                 dry_run: w.dry_run,
                 bump_gen: stage.bump_gen,
             };
@@ -6988,10 +6988,6 @@ pub(crate) fn should_delete_during_update_erased(new: &dyn DynApiObj, old: &dyn 
             .deletion_grace_period_seconds
             .is_none_or(|g| g == 0)
         && new.deletable_on_update()
-}
-
-const fn enforce_quota_on_update_def(def: &ResourceDef, removing: bool, mode: UpdateMode) -> bool {
-    !(removing || (matches!(def.id, ResourceId::Pods) && matches!(mode, UpdateMode::Status)))
 }
 
 /// `ValidateDeleteOptions` + `ValidateIgnoreStoreReadError` matching upstream

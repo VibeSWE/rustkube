@@ -4315,16 +4315,6 @@ fn pod_stale_extended_fence_patch(
     out
 }
 
-fn clear_pod_extended_claim_status_patch(uid: &str, resource_version: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(112 + uid.len() + resource_version.len());
-    out.extend_from_slice(br#"{"metadata":{"uid":"#);
-    write_json_string(uid, &mut out);
-    out.extend_from_slice(br#","resourceVersion":"#);
-    write_json_string(resource_version, &mut out);
-    out.extend_from_slice(br#"},"status":{"extendedResourceClaimStatus":null}}"#);
-    out
-}
-
 // ============================================================================
 // DRA claim cleanup lease (honoured by `pods/binding`)
 // ============================================================================
@@ -4939,9 +4929,19 @@ async fn fence_live_pod_rv<C: RkClient>(
     }
 }
 
-/// Conditionally clears `pod.status.extendedResourceClaimStatus` on rollback /
-/// cleanup ONLY when the live Pod (same UID, still unbound) still points to
-/// `rec.entry.name`, using `(uid, resourceVersion)` preconditions.
+/// Settles `pod.status.extendedResourceClaimStatus` on rollback / cleanup.
+///
+/// The attempt's forward patch of that field may have timed out and still be
+/// in flight. It is conditional on the Pod version it was built on, so
+/// advancing the live version now (a non-noop conditional patch, checked to
+/// have moved it) guarantees that it can only fail with `409` and never lands
+/// after this cleanup — pointing the Pod at a deleted claim or overwriting
+/// another writer's newer selection.
+///
+/// A stored status that names `rec.entry.name` stays: since v1.38 the API
+/// server keeps the field when a write omits it or sets it to `null`
+/// (`podStatusStrategy.PrepareForUpdate`), and the next attempt replaces it.
+/// The patch still asks for the clear, which an older API server honours.
 async fn clear_pod_extended_status_step<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -4967,7 +4967,11 @@ async fn clear_pod_extended_status_step<C: RkClient>(
         }
         Some(Err(_)) | None => return Err(RecoveryStep::RetryLater),
     };
-    if live.metadata.uid != rec.pod_uid || !live.spec.node_name.is_empty() {
+    if live.metadata.uid != rec.pod_uid
+        || !live.spec.node_name.is_empty()
+        || live.metadata.deletion_timestamp.is_some()
+        || matches!(live.status.phase.as_str(), "Succeeded" | "Failed")
+    {
         rec.entry.clear_pod_extended_status = false;
         return Ok(());
     }
@@ -4976,53 +4980,10 @@ async fn clear_pod_extended_status_step<C: RkClient>(
         .extended_resource_claim_status
         .as_deref()
         .is_some_and(|st| st.resource_claim_name == rec.entry.name);
-    if !points_to_ours {
-        // Our forward `extendedResourceClaimStatus` patch may have timed out
-        // and still be in flight. It is conditional on the Pod version it
-        // was built on, so advancing the live version now (a non-noop
-        // conditional patch) guarantees it can only fail with `409` and never
-        // lands after this cleanup — pointing the Pod at a deleted claim or
-        // overwriting another writer's newer selection.
-        if matches!(live.status.phase.as_str(), "Succeeded" | "Failed")
-            || live.metadata.deletion_timestamp.is_some()
-        {
-            rec.entry.clear_pod_extended_status = false;
-            return Ok(());
-        }
-        let msg = format!("rolling back extended resource claim {}", rec.entry.name);
-        return match fence_live_pod_rv(client, ctx, &live, &msg, false, None, limit).await {
-            Ok(_) => {
-                rec.entry.clear_pod_extended_status = false;
-                Ok(())
-            }
-            Err(step) => Err(step),
-        };
-    }
-    if live.metadata.resource_version.is_empty() {
-        return Err(RecoveryStep::RetryLater);
-    }
-    let body = clear_pod_extended_claim_status_patch(&rec.pod_uid, &live.metadata.resource_version);
-    let target = ObjectRef::namespaced(PodObject::gvr(), &rec.entry.namespace, &rec.consumer.name);
-    let patch_opts = PatchOptions::default();
-    let patch = client.patch_subresource(
-        ctx,
-        &target,
-        &Subresource::Status,
-        PatchBody::strategic_merge_patch(body),
-        &patch_opts,
-    );
-    match bounded(limit, patch).await {
-        Some(Ok(_)) => {
-            rec.entry.clear_pod_extended_status = false;
-            Ok(())
-        }
-        Some(Err(e)) if e.is_not_found() => {
-            rec.entry.clear_pod_extended_status = false;
-            Ok(())
-        }
-        Some(Err(e)) if e.is_conflict() => Err(RecoveryStep::RetryNow),
-        Some(Err(_)) | None => Err(RecoveryStep::RetryLater),
-    }
+    let msg = format!("rolling back extended resource claim {}", rec.entry.name);
+    fence_live_pod_rv(client, ctx, &live, &msg, points_to_ours, None, limit).await?;
+    rec.entry.clear_pod_extended_status = false;
+    Ok(())
 }
 
 /// `true` while `c` is still the implicit extended-resource claim of the

@@ -13,7 +13,7 @@ use rk_api_meta::validation::{
     validate_object_meta, validate_object_meta_update, validate_qualified_name,
 };
 
-use super::pod::{
+use super::resources::{
     is_huge_page, is_native_resource, validate_container_resource_name, validate_resource_name,
 };
 use super::{MAX_SECRET_SIZE, validate_non_special_ip, validate_protocol};
@@ -21,6 +21,7 @@ use crate::core_v1::{
     Binding, ConfigMap, EndpointAddress, EndpointPort, Endpoints, LimitRange, Namespace, Node,
     Secret, ServiceAccount, Taint, Toleration,
 };
+use crate::resource::is_limit_only_resource;
 
 const TAINT_EFFECTS: [&str; 3] = ["NoSchedule", "PreferNoSchedule", "NoExecute"];
 const IMMUTABLE_WHEN_SET: &str = "field is immutable when `immutable` is set";
@@ -404,8 +405,8 @@ pub fn validate_secret(s: &Secret) -> ErrorList {
     errs
 }
 
-/// `ValidateSecretUpdate`: metadata update rules, immutable `type`,
-/// `immutable` secrets keep their data, then [`validate_secret`].
+/// `ValidateSecretUpdate`: metadata update rules, immutable `type` (the
+/// declarative rule, which reports no value), `immutable` secrets keep their data, then [`validate_secret`].
 #[must_use]
 pub fn validate_secret_update(new: &Secret, old: &Secret) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
@@ -413,7 +414,7 @@ pub fn validate_secret_update(new: &Secret, old: &Secret) -> ErrorList {
         &new.type_,
         &old.type_,
         &FieldPath::new("type"),
-        || BadValue::from(&new.type_),
+        || BadValue::Null,
     ));
     let data_changed = merged_secret_data(new) != merged_secret_data(old);
     errs.append(immutable_payload_errors(
@@ -498,12 +499,51 @@ fn validate_pod_cidrs(cidrs: &[String]) -> ErrorList {
     errs
 }
 
+/// `Validate_NodePodPreemptionPolicy`: at most 20 distinct label keys. An
+/// unchanged list, and a key that the stored one has, are not checked again.
+fn validate_pod_preemption_policy(new: &Node, old: Option<&Node>) -> ErrorList {
+    const MAX_CONDITIONS: usize = 20;
+    fn keys(node: &Node) -> &[String] {
+        let policy = node.spec.pod_preemption_policy.as_deref();
+        policy.map_or(&[], |p| p.disable_resize_preemption.as_slice())
+    }
+    let (new, old) = (keys(new), old.map_or(&[][..], keys));
+    let mut errs = ErrorList::new();
+    if new == old {
+        return errs;
+    }
+    let path = FieldPath::new("spec")
+        .child("podPreemptionPolicy")
+        .child("disableResizePreemption");
+    if new.len() > MAX_CONDITIONS {
+        let actual = i64::try_from(new.len()).unwrap_or(i64::MAX);
+        return FieldError::too_many(&path, actual, 20).into();
+    }
+    for (i, key) in new.iter().enumerate().filter(|(_, k)| !old.contains(k)) {
+        errs.append(validate_label_name(key, &path.index(i)));
+    }
+    let mut seen = BTreeSet::new();
+    for (i, key) in new.iter().enumerate() {
+        if !seen.insert(key) {
+            errs.push(FieldError::duplicate(&path.index(i), key));
+        }
+    }
+    errs
+}
+
 /// `ValidateNode`: DNS-subdomain name, cluster-scoped, taints (reported
-/// under `metadata.taints`, like upstream) and `podCIDRs`.
+/// under `metadata.taints`, like upstream), `podCIDRs` and
+/// `podPreemptionPolicy`.
 ///
 /// Deviation: node status resource lists are not validated here.
 #[must_use]
 pub fn validate_node(node: &Node) -> ErrorList {
+    let mut errs = validate_node_base(node);
+    errs.append(validate_pod_preemption_policy(node, None));
+    errs
+}
+
+fn validate_node_base(node: &Node) -> ErrorList {
     let mp = metadata_path();
     let mut errs = validate_object_meta(&node.metadata, false, name_is_dns_subdomain, &mp);
     if !node.spec.taints.is_empty() {
@@ -515,7 +555,7 @@ pub fn validate_node(node: &Node) -> ErrorList {
     errs
 }
 
-/// Strategy-level node update: [`validate_node`] then `ValidateNodeUpdate`
+/// Strategy-level node update: `ValidateNode` then `ValidateNodeUpdate`
 /// (`podCIDRs` / `providerID` set-once, `externalID` immutable, unique
 /// status addresses, taints).
 #[must_use]
@@ -523,7 +563,8 @@ pub fn validate_node_update(new: &Node, old: &Node) -> ErrorList {
     const CIDR_MSG: &str = "node updates may not change podCIDR except from \"\" to valid";
     let mp = metadata_path();
     let sp = FieldPath::new("spec");
-    let mut errs = validate_node(new);
+    let mut errs = validate_node_base(new);
+    errs.append(validate_pod_preemption_policy(new, Some(old)));
     errs.append(validate_object_meta_update(
         &new.metadata,
         &old.metadata,
@@ -546,14 +587,14 @@ pub fn validate_node_update(new: &Node, old: &Node) -> ErrorList {
         seen.push(a);
     }
     let (o, n) = (&old.spec.pod_cidrs, &new.spec.pod_cidrs);
-    if !o.is_empty() {
-        if o.len() == n.len() {
-            for _ in o.iter().zip(n).filter(|(a, b)| a != b) {
-                errs.push(FieldError::forbidden(&sp.child("podCIDRs"), CIDR_MSG));
-            }
-        } else {
-            errs.push(FieldError::forbidden(&sp.child("podCIDRs"), CIDR_MSG));
-        }
+    if !o.is_empty() && n.is_empty() {
+        errs.push(FieldError::invalid(
+            &sp.child("podCIDRs"),
+            BadValue::Null,
+            "field cannot be cleared once set",
+        ));
+    } else if !o.is_empty() && o != n {
+        errs.push(FieldError::forbidden(&sp.child("podCIDRs"), CIDR_MSG));
     }
     if !old.spec.provider_id.is_empty() {
         let detail = if new.spec.provider_id.is_empty() {
@@ -762,6 +803,12 @@ fn validate_limit_range_resource_name(
     value: &str,
     path: &FieldPath,
 ) -> ErrorList {
+    if is_limit_only_resource(value) {
+        let msg = format!(
+            "{value} may only be specified in pod and container limits, not in a LimitRange"
+        );
+        return FieldError::forbidden(path, msg).into();
+    }
     match limit_type {
         "Pod" | "Container" => validate_container_resource_name(value, path),
         _ => validate_resource_name(value, path),

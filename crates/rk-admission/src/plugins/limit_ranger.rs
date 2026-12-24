@@ -5,18 +5,21 @@
 //!   `old_object.metadata.deletionTimestamp` is set, and skipping ordinary `Pod` `Update`s):
 //!   - Applies namespace `LimitRange` `Container` `default` (limits) and
 //!     `defaultRequest` (requests) values to every `container` and `initContainer`,
-//!     recording defaulted resources in the `"kubernetes.io/limit-ranger"` annotation.
+//!     recording defaulted resources in the `"kubernetes.io/limit-ranger"` annotation
+//!     (on a resize in an audit annotation: the Pod keeps its annotation).
 //!   - Enforces `min`, `max`, and `maxLimitRequestRatio` constraints for both
 //!     `Container` and `Pod` `LimitRangeItem` types using exact [`rk_api_meta::Quantity`]
 //!     ordering, exact 256-bit ratio arithmetic (rejecting `limit == 0` and unrepresentable
 //!     overflows), restartable sidecar init container accounting, and Pod-level
-//!     `spec.resources` overrides (`cpu`, `memory` per upstream v1.37.3).
+//!     `spec.resources` overrides (`cpu`, `memory`, `hugepages-*`). A resize
+//!     is not checked for the requests and limits it leaves as stored.
 //! * On `PersistentVolumeClaim` `Create` and `Update` (exempting deleting PVCs):
 //!   - Enforces `PersistentVolumeClaim` `LimitRangeItem` `min` and `max` bounds against
-//!     `pvc.spec.resources.requests`.
+//!     `pvc.spec.resources.requests`, except for a stored request that stays.
 
 use std::collections::BTreeMap;
 
+use rk_api_core::resource::is_supported_pod_level_resource;
 use rk_api_core::{Container, LimitRange, LimitRangeItem, PersistentVolumeClaim, Pod};
 use rk_api_meta::{GroupResource, Quantity};
 
@@ -39,6 +42,10 @@ pub const LIMIT_TYPE_PVC: &str = "PersistentVolumeClaim";
 
 /// Pod annotation recording resources defaulted by `LimitRanger`.
 pub const LIMIT_RANGER_ANNOTATION: &str = "kubernetes.io/limit-ranger";
+
+/// Audit annotation holding, on updates, the [`LIMIT_RANGER_ANNOTATION`] value
+/// for the applied defaults, which the Pod itself does not keep.
+pub const LIMIT_RANGER_AUDIT_ANNOTATION: &str = "limitranger.admission.k8s.io/limit-ranger";
 
 const NANOS_PER_UNIT: u128 = 1_000_000_000;
 
@@ -88,12 +95,14 @@ pub fn state_needs(phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateN
 
 /// Mutating phase of `LimitRanger`: applies `Container` defaults from all
 /// `LimitRange` objects in the pod's namespace and emits the
-/// `kubernetes.io/limit-ranger` annotation when defaults are applied.
+/// `kubernetes.io/limit-ranger` annotation when defaults are applied. On
+/// updates that value goes to `audit` instead ([`preserve_limit_annotation`]).
 pub fn mutate(
     attrs: &AdmissionAttributes,
     obj: &mut AdmissionObject,
     old_obj: Option<&AdmissionObject>,
     state: &dyn ClusterStateLookup,
+    audit: &mut Vec<(String, String)>,
 ) {
     if !supports_pod_op(attrs) || is_marked_for_deletion(attrs, old_obj) {
         return;
@@ -120,6 +129,36 @@ pub fn mutate(
             .annotations
             .get_or_insert_with(BTreeMap::new)
             .insert(LIMIT_RANGER_ANNOTATION.to_owned(), val);
+    }
+    if let Some(old) = old_obj.and_then(AdmissionObject::as_pod) {
+        preserve_limit_annotation(pod, old, audit);
+    }
+}
+
+/// `preserveLimitAnnotation`: an update keeps the stored
+/// [`LIMIT_RANGER_ANNOTATION`], as the resize subresource drops metadata
+/// changes. A changed value is recorded in `audit`.
+fn preserve_limit_annotation(pod: &mut Pod, old: &Pod, audit: &mut Vec<(String, String)>) {
+    let value = |p: &Pod| {
+        let annotations = p.metadata.annotations.as_ref();
+        annotations
+            .and_then(|a| a.get(LIMIT_RANGER_ANNOTATION))
+            .cloned()
+    };
+    let (new_value, old_value) = (value(pod), value(old));
+    if new_value.as_deref().unwrap_or_default() == old_value.as_deref().unwrap_or_default() {
+        return;
+    }
+    if let Some(new_value) = new_value.filter(|v| !v.is_empty()) {
+        audit.push((LIMIT_RANGER_AUDIT_ANNOTATION.to_owned(), new_value));
+    }
+    if let Some(old_value) = old_value {
+        pod.metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert(LIMIT_RANGER_ANNOTATION.to_owned(), old_value);
+    } else if let Some(annotations) = pod.metadata.annotations.as_mut() {
+        annotations.remove(LIMIT_RANGER_ANNOTATION);
     }
 }
 
@@ -359,13 +398,14 @@ pub fn validate(
             return Ok(());
         }
 
+        let old_pod = old_obj.and_then(AdmissionObject::as_pod);
         let mut violations = Vec::new();
         for lr in &limit_ranges {
             for item in lr.spec.limits.iter().flatten() {
                 if item.type_ == LIMIT_TYPE_CONTAINER {
-                    validate_containers_against_item(pod, item, &mut violations);
+                    validate_containers_against_item(pod, old_pod, item, &mut violations);
                 } else if item.type_ == LIMIT_TYPE_POD {
-                    validate_pod_against_item(pod, pod_name, item, &mut violations)?;
+                    validate_pod_against_item(pod, old_pod, pod_name, item, &mut violations)?;
                 }
             }
         }
@@ -393,11 +433,12 @@ pub fn validate(
             return Ok(());
         }
 
+        let old_pvc = old_obj.and_then(AdmissionObject::as_pvc);
         let mut violations = Vec::new();
         for lr in &limit_ranges {
             for item in lr.spec.limits.iter().flatten() {
                 if item.type_ == LIMIT_TYPE_PVC {
-                    validate_pvc_against_item(pvc, item, &mut violations);
+                    validate_pvc_against_item(pvc, old_pvc, item, &mut violations);
                 }
             }
         }
@@ -416,70 +457,118 @@ pub fn validate(
     Ok(())
 }
 
+/// `PersistentVolumeClaimValidateLimitFunc`: a request that `old` already
+/// holds is not checked again.
 fn validate_pvc_against_item(
     pvc: &PersistentVolumeClaim,
+    old: Option<&PersistentVolumeClaim>,
     item: &LimitRangeItem,
     violations: &mut Vec<String>,
 ) {
     let requests = pvc.spec.resources.requests.as_ref();
-    if let Some(mins) = item.min.as_ref() {
-        for (res, min_qty) in mins {
-            match requests.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}.  No request is specified"
-                )),
-                Some(req) if req < min_qty => violations.push(format!(
-                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but request is {req}"
-                )),
-                Some(_) => {}
-            }
+    let stored = old.and_then(|o| o.spec.resources.requests.as_ref());
+    let request = |res: &str| requests.and_then(|m| m.get(res));
+    let unchanged = |res: &str| {
+        let stored = stored.and_then(|m| m.get(res));
+        stored.is_some() && request(res) == stored
+    };
+    for (res, min_qty) in item.min.iter().flatten().filter(|(k, _)| !unchanged(k)) {
+        match request(res) {
+            None => violations.push(format!(
+                "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}.  No request is specified"
+            )),
+            Some(req) if req < min_qty => violations.push(format!(
+                "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but request is {req}"
+            )),
+            Some(_) => {}
         }
     }
-
-    if let Some(maxes) = item.max.as_ref() {
-        for (res, max_qty) in maxes {
-            match requests.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}.  No request is specified"
-                )),
-                Some(req) if req > max_qty => violations.push(format!(
-                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but request is {req}"
-                )),
-                Some(_) => {}
-            }
+    for (res, max_qty) in item.max.iter().flatten().filter(|(k, _)| !unchanged(k)) {
+        match request(res) {
+            None => violations.push(format!(
+                "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}.  No request is specified"
+            )),
+            Some(req) if req > max_qty => violations.push(format!(
+                "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but request is {req}"
+            )),
+            Some(_) => {}
         }
     }
 }
 
+/// The requests and limits that one constraint reads.
+#[derive(Clone, Copy)]
+struct Usage<'a> {
+    requests: Option<&'a ResourceMap>,
+    limits: Option<&'a ResourceMap>,
+}
+
+impl<'a> Usage<'a> {
+    fn of(c: &'a Container) -> Self {
+        Self {
+            requests: c.resources.requests.as_ref(),
+            limits: c.resources.limits.as_ref(),
+        }
+    }
+
+    fn of_totals((requests, limits): &'a (ResourceMap, ResourceMap)) -> Self {
+        Self {
+            requests: Some(requests),
+            limits: Some(limits),
+        }
+    }
+
+    fn request(self, res: &str) -> Option<&'a Quantity> {
+        self.requests.and_then(|m| m.get(res))
+    }
+
+    fn limit(self, res: &str) -> Option<&'a Quantity> {
+        self.limits.and_then(|m| m.get(res))
+    }
+
+    /// `resourceUnchanged`: every constraint reads the request and the limit,
+    /// so neither may have moved.
+    fn same(self, old: Self, res: &str) -> bool {
+        self.request(res) == old.request(res) && self.limit(res) == old.limit(res)
+    }
+}
+
+/// `validateContainerLimits`: a value that the container of the same name
+/// holds in `old` is not checked again.
 fn validate_containers_against_item(
     pod: &Pod,
+    old: Option<&Pod>,
     item: &LimitRangeItem,
     violations: &mut Vec<String>,
 ) {
-    for container in pod
-        .spec
-        .containers
-        .iter()
-        .flatten()
-        .chain(&pod.spec.init_containers)
-    {
-        let requests = container.resources.requests.as_ref();
-        let limits = container.resources.limits.as_ref();
-        verify_constraints(LIMIT_TYPE_CONTAINER, requests, limits, item, violations);
+    let old = |stored: fn(&Pod) -> &[Container], name: &str| {
+        let stored = old.map_or(&[][..], stored);
+        stored.iter().find(|c| c.name == name).map(Usage::of)
+    };
+    let regular: fn(&Pod) -> &[Container] = |p| p.spec.containers.as_deref().unwrap_or_default();
+    let init: fn(&Pod) -> &[Container] = |p| p.spec.init_containers.as_slice();
+    for list in [regular, init] {
+        for c in list(pod) {
+            let stored = old(list, &c.name);
+            verify_constraints(LIMIT_TYPE_CONTAINER, Usage::of(c), stored, item, violations);
+        }
     }
 }
 
 fn validate_pod_against_item(
     pod: &Pod,
+    old: Option<&Pod>,
     pod_name: &str,
     item: &LimitRangeItem,
     violations: &mut Vec<String>,
 ) -> Result<(), AdmissionError> {
-    let (pod_requests, pod_limits) = compute_pod_resource_totals(pod, pod_name)?;
+    let totals = compute_pod_resource_totals(pod, pod_name)?;
+    // Stored totals that no quantity can hold count as changed.
+    let stored = old.and_then(|o| compute_pod_resource_totals(o, pod_name).ok());
     verify_constraints(
         LIMIT_TYPE_POD,
-        Some(&pod_requests),
-        Some(&pod_limits),
+        Usage::of_totals(&totals),
+        stored.as_ref().map(Usage::of_totals),
         item,
         violations,
     );
@@ -501,78 +590,69 @@ fn aggregate(violations: &[String]) -> String {
     }
 }
 
+/// Checks `usage` against `item`, except where `old` already holds the same
+/// request and limit: a stored value is valid by definition.
 fn verify_constraints(
     scope: &str,
-    requests: Option<&BTreeMap<String, Quantity>>,
-    limits: Option<&BTreeMap<String, Quantity>>,
+    usage: Usage<'_>,
+    old: Option<Usage<'_>>,
     item: &LimitRangeItem,
     violations: &mut Vec<String>,
 ) {
+    let changed = |res: &str| old.is_none_or(|old| !usage.same(old, res));
     // Upstream `minConstraint` / `maxConstraint` report at most one error
     // per resource: the first failing check, in this order.
-    if let Some(mins) = item.min.as_ref() {
-        for (res, min_qty) in mins {
-            let req = requests.and_then(|m| m.get(res));
-            let lim = limits.and_then(|m| m.get(res));
-            let msg = match (req, lim) {
-                (None, _) => Some(format!(
-                    "minimum {res} usage per {scope} is {min_qty}.  No request is specified"
-                )),
-                (Some(req), _) if req < min_qty => Some(format!(
-                    "minimum {res} usage per {scope} is {min_qty}, but request is {req}"
-                )),
-                (_, Some(lim)) if lim < min_qty => Some(format!(
-                    "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
-                )),
-                _ => None,
-            };
-            violations.extend(msg);
-        }
+    for (res, min_qty) in item.min.iter().flatten().filter(|(k, _)| changed(k)) {
+        let msg = match (usage.request(res), usage.limit(res)) {
+            (None, _) => Some(format!(
+                "minimum {res} usage per {scope} is {min_qty}.  No request is specified"
+            )),
+            (Some(req), _) if req < min_qty => Some(format!(
+                "minimum {res} usage per {scope} is {min_qty}, but request is {req}"
+            )),
+            (_, Some(lim)) if lim < min_qty => Some(format!(
+                "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
+            )),
+            _ => None,
+        };
+        violations.extend(msg);
     }
-
-    if let Some(maxes) = item.max.as_ref() {
-        for (res, max_qty) in maxes {
-            let req = requests.and_then(|m| m.get(res));
-            let lim = limits.and_then(|m| m.get(res));
-            let msg = match (lim, req) {
-                (None, _) => Some(format!(
-                    "maximum {res} usage per {scope} is {max_qty}.  No limit is specified"
-                )),
-                (Some(lim), _) if lim > max_qty => Some(format!(
-                    "maximum {res} usage per {scope} is {max_qty}, but limit is {lim}"
-                )),
-                (_, Some(req)) if req > max_qty => Some(format!(
-                    "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
-                )),
-                _ => None,
-            };
-            violations.extend(msg);
-        }
+    for (res, max_qty) in item.max.iter().flatten().filter(|(k, _)| changed(k)) {
+        let msg = match (usage.limit(res), usage.request(res)) {
+            (None, _) => Some(format!(
+                "maximum {res} usage per {scope} is {max_qty}.  No limit is specified"
+            )),
+            (Some(lim), _) if lim > max_qty => Some(format!(
+                "maximum {res} usage per {scope} is {max_qty}, but limit is {lim}"
+            )),
+            (_, Some(req)) if req > max_qty => Some(format!(
+                "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
+            )),
+            _ => None,
+        };
+        violations.extend(msg);
     }
-
-    if let Some(ratios) = item.max_limit_request_ratio.as_ref() {
-        for (res, max_ratio) in ratios {
-            verify_ratio(scope, res, requests, limits, max_ratio, violations);
-        }
+    let ratios = item.max_limit_request_ratio.iter().flatten();
+    for (res, max_ratio) in ratios.filter(|(k, _)| changed(k)) {
+        verify_ratio(scope, res, usage, max_ratio, violations);
     }
 }
 
 fn verify_ratio(
     scope: &str,
     res: &str,
-    requests: Option<&BTreeMap<String, Quantity>>,
-    limits: Option<&BTreeMap<String, Quantity>>,
+    usage: Usage<'_>,
     max_ratio: &Quantity,
     violations: &mut Vec<String>,
 ) {
     let zero = Quantity::default();
-    let Some(req) = requests.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
+    let Some(req) = usage.request(res).filter(|q| *q > &zero) else {
         violations.push(format!(
             "{res} max limit to request ratio per {scope} is {max_ratio}, but no request is specified or request is 0"
         ));
         return;
     };
-    let Some(lim) = limits.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
+    let Some(lim) = usage.limit(res).filter(|q| *q > &zero) else {
         violations.push(format!(
             "{res} max limit to request ratio per {scope} is {max_ratio}, but no limit is specified or limit is 0"
         ));
@@ -651,14 +731,11 @@ fn ratio_exceeds(
     Ok(lhs > rhs)
 }
 
-/// Upstream v1.37.3 `limitranger/admission.go:677-689`: Pod-level `spec.resources`
-/// overrides ONLY `cpu` and `memory` (NOT `hugepages-*`).
-fn is_supported_pod_level_resource(name: &str) -> bool {
-    name == "cpu" || name == "memory"
-}
+type ResourceMap = BTreeMap<String, Quantity>;
 
-/// Computes effective Pod requests and limits matching upstream Kubernetes v1.37.3
-/// (`podRequests` / `podLimits` in `limitranger/admission.go:574-675`):
+/// Computes effective Pod requests and limits like upstream `podRequests` /
+/// `podLimits` in `limitranger/admission.go`, which sum a limit that only some
+/// containers set, unlike [`rk_api_core::resource::pod_limits`]:
 /// * Regular containers are summed.
 /// * Restartable sidecar init containers (`restartPolicy == Some("Always")`) run
 ///   concurrently with app containers and subsequent init containers, so they are
@@ -667,9 +744,7 @@ fn is_supported_pod_level_resource(name: &str) -> bool {
 ///   sidecars (`max(init_max, restartable_init + init_i)`), and final pod usage is
 ///   `max(container_total, init_max)`.
 /// * Explicit Pod-level `spec.resources` overrides supported resources
-///   (`cpu`, `memory`).
-type ResourceMap = BTreeMap<String, Quantity>;
-
+///   (`cpu`, `memory`, `hugepages-*`).
 fn compute_pod_resource_totals(
     pod: &Pod,
     pod_name: &str,
@@ -797,8 +872,7 @@ mod tests {
 
     use super::{
         LIMIT_TYPE_CONTAINER, LIMIT_TYPE_POD, collect_container_defaults,
-        compute_pod_resource_totals, is_supported_pod_level_resource, mul_u128_wide,
-        set_defaults_limit_range_item,
+        compute_pod_resource_totals, mul_u128_wide, set_defaults_limit_range_item,
     };
 
     fn qty(s: &str) -> Quantity {
@@ -916,13 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn pod_level_override_applies_only_to_cpu_and_memory_not_hugepages() {
-        assert!(is_supported_pod_level_resource("cpu"));
-        assert!(is_supported_pod_level_resource("memory"));
-        assert!(!is_supported_pod_level_resource("hugepages-2Mi"));
-        assert!(!is_supported_pod_level_resource("hugepages-1Gi"));
-        assert!(!is_supported_pod_level_resource("ephemeral-storage"));
-
+    fn pod_level_override_applies_to_cpu_memory_and_hugepages() {
         let c1 = Container {
             name: "c1".to_owned(),
             resources: ResourceRequirements {
@@ -966,6 +1034,7 @@ mod tests {
                         ("cpu", "2"),
                         ("memory", "1Gi"),
                         ("hugepages-2Mi", "100Mi"),
+                        ("ephemeral-storage", "1Gi"),
                     ])),
                     limits: Some(res_map(&[
                         ("cpu", "3"),
@@ -980,13 +1049,14 @@ mod tests {
         };
 
         let (reqs, lims) = compute_pod_resource_totals(&pod, "p").expect("compute totals");
-        // CPU and memory are overridden by Pod-level spec.resources.
+        // Overridden by Pod-level spec.resources, like in v1.38
+        // `isSupportedPodLevelResource`, which delegates to component-helpers.
         assert_eq!(reqs.get("cpu"), Some(&qty("2")));
         assert_eq!(reqs.get("memory"), Some(&qty("1Gi")));
         assert_eq!(lims.get("cpu"), Some(&qty("3")));
         assert_eq!(lims.get("memory"), Some(&qty("2Gi")));
-        // hugepages-2Mi stays container-summed (4Mi + 2Mi = 6Mi), NOT overridden to 100Mi.
-        assert_eq!(reqs.get("hugepages-2Mi"), Some(&qty("6Mi")));
-        assert_eq!(lims.get("hugepages-2Mi"), Some(&qty("6Mi")));
+        assert_eq!(reqs.get("hugepages-2Mi"), Some(&qty("100Mi")));
+        assert_eq!(lims.get("hugepages-2Mi"), Some(&qty("100Mi")));
+        assert_eq!(reqs.get("ephemeral-storage"), None);
     }
 }

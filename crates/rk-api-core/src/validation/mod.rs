@@ -1,5 +1,5 @@
 //! `core/v1` validation: ports of `k8s.io/kubernetes/pkg/apis/core/validation`
-//! (Kubernetes v1.37.3) for the Phase-1 kinds.
+//! (Kubernetes v1.38.0) for the Phase-1 kinds.
 //!
 //! Every function returns an [`ErrorList`] whose paths, types and messages
 //! match upstream, so `errs.to_status(GroupResource::new("", "Pod"), name)`
@@ -16,7 +16,7 @@
 //!   exactly;
 //! * the `pod updates may not change fields other than ...` message omits
 //!   upstream's trailing `cmp.Diff` dump;
-//! * feature-gated rules follow the v1.37 default gate set, and checks that
+//! * feature-gated rules follow the v1.38 default gate set, and checks that
 //!   need cluster configuration (service CIDRs, IP allocation) live in the
 //!   registries, except the node-port range check, which
 //!   [`validate_service_with_options`] performs against
@@ -31,17 +31,23 @@
     )
 )]
 
+mod handlers;
 mod misc;
+mod options;
 mod persistent_volume;
 mod pod;
+mod pod_resize;
+mod pod_status;
 mod pod_subresource;
 mod pv;
 mod rc;
+mod resources;
 mod service;
 mod template_security;
 
 pub use rk_api_meta::validation::*;
 
+pub use self::handlers::validate_probe;
 pub use self::misc::{
     validate_binding, validate_config_map, validate_config_map_update, validate_endpoints,
     validate_endpoints_update, validate_limit_range, validate_limit_range_update,
@@ -49,26 +55,32 @@ pub use self::misc::{
     validate_secret, validate_secret_update, validate_service_account,
     validate_service_account_update, validate_taint_effect, validate_tolerations,
 };
+pub use self::options::PodValidationOptions;
 pub use self::persistent_volume::validate_inline_persistent_volume_spec;
 pub use self::pod::{
     APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
-    PodValidationOptions, ValidVolumes, is_valid_sysctl_name, validate_container_ports,
-    validate_container_resource_name, validate_containers, validate_env, validate_env_from,
-    validate_host_users, validate_node_selector, validate_pod,
+    ValidVolumes, is_valid_sysctl_name, validate_container_ports, validate_containers,
+    validate_env, validate_env_from, validate_host_users, validate_node_selector, validate_pod,
     validate_pod_ephemeral_containers_update, validate_pod_host_name, validate_pod_spec,
     validate_pod_spec_with_options, validate_pod_specific_annotation_updates,
     validate_pod_specific_annotations, validate_pod_specific_annotations_with_options,
     validate_pod_template, validate_pod_template_spec, validate_pod_template_spec_with_options,
-    validate_pod_template_update, validate_pod_update, validate_probe, validate_resize_policy,
-    validate_resource_requirements, validate_volume_devices, validate_volumes,
+    validate_pod_template_update, validate_pod_update, validate_resize_policy,
+    validate_volume_devices, validate_volumes,
 };
+pub use self::pod_resize::{
+    RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, drop_non_resize_updates, validate_pod_resize,
+};
+pub use self::pod_status::{prepare_pod_status_update, validate_pod_status};
 pub use self::pod_subresource::{
-    RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, compute_pod_qos,
-    drop_non_ephemeral_container_updates, drop_non_resize_updates, ephemeral_as_container,
-    get_pod_qos, validate_pod_resize,
+    compute_pod_qos, drop_non_ephemeral_container_updates, ephemeral_as_container, get_pod_qos,
 };
 pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
 pub use self::rc::{validate_replication_controller, validate_replication_controller_update};
+pub use self::resources::{
+    validate_container_resource_name, validate_resource_quantity_value,
+    validate_resource_requirements,
+};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
     validate_load_balancer_status, validate_service, validate_service_cluster_ips_related_fields,
@@ -90,6 +102,10 @@ pub const MAX_SECRET_SIZE: usize = 1024 * 1024;
 
 /// `fileModeErrorMsg`.
 pub const FILE_MODE_ERROR_MSG: &str = "must be a number between 0 and 0777 (octal), both inclusive";
+
+/// `emptyDirModeErrorMsg`: `emptyDir.mode` also takes the sticky bit.
+pub const EMPTY_DIR_MODE_ERROR_MSG: &str =
+    "must be a number between 0 and 01777 (octal), both inclusive";
 
 /// `ValidatePortNumOrName`.
 #[must_use]

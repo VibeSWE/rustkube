@@ -1,6 +1,6 @@
 //! `PersistentVolumeClaimResize` built-in validating admission plugin.
 //!
-//! Exact port of upstream Kubernetes v1.37.3
+//! Exact port of upstream Kubernetes v1.38.0
 //! `plugin/pkg/admission/storage/persistentvolume/resize/admission.go`:
 //!
 //! * On `PersistentVolumeClaim` `Update` (no subresource):

@@ -1,7 +1,7 @@
 //! Annotation-versus-field consistency of a Pod template's seccomp and
 //! AppArmor settings: `validateSeccompAnnotationsAndFields` and
 //! `validateAppArmorAnnotationsAndFieldsMatchOnCreate`
-//! (`pkg/apis/core/validation/validation.go`, v1.37.3), both part of
+//! (`pkg/apis/core/validation/validation.go`, v1.38), both part of
 //! `ValidatePodTemplateSpec`.
 
 use std::collections::BTreeMap;
@@ -42,6 +42,8 @@ fn seccomp_mismatch(
             }
             Some(_) => None,
         },
+        // No annotation value stands for an OCI profile.
+        "OCI" => type_err(),
         _ => None,
     }
 }

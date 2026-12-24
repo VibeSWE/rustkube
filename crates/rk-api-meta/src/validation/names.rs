@@ -259,7 +259,8 @@ pub fn is_dns1035_label(value: &str) -> Vec<String> {
     errs
 }
 
-/// `validation.IsQualifiedName` (label keys, annotation keys, finalizers).
+/// `content.IsLabelKey`, which `validation.IsQualifiedName` names too (label
+/// keys, annotation keys, finalizers).
 #[must_use]
 pub fn is_qualified_name(value: &str) -> Vec<String> {
     let mut errs = Vec::new();
@@ -281,7 +282,7 @@ pub fn is_qualified_name(value: &str) -> Vec<String> {
         }
         _ => {
             errs.push(format!(
-                "a qualified name {} with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')",
+                "a valid label key {} with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')",
                 regex_error(
                     QUALIFIED_NAME_ERR,
                     QUALIFIED_NAME_FMT,
@@ -369,6 +370,20 @@ pub fn is_env_var_name(value: &str) -> Vec<String> {
         errs.push(RELAXED_ENV_VAR_ERR.to_owned());
     }
     errs
+}
+
+/// `validation.IsHTTPHeaderName`: a non-empty run of alphanumerics and `-`.
+#[must_use]
+pub fn is_http_header_name(value: &str) -> Vec<String> {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    if !value.is_empty() && value.bytes().all(ok) {
+        return Vec::new();
+    }
+    vec![regex_error(
+        "a valid HTTP header must consist of alphanumeric characters or '-'",
+        "[-A-Za-z0-9]+",
+        &["X-Header-Name"],
+    )]
 }
 
 /// `validation.IsValidPortNum`.
@@ -571,8 +586,8 @@ fn parse_ip_strict_internal(path: &FieldPath, value: &str) -> (Option<IpAddr>, E
     (Some(sloppy), errs)
 }
 
-/// `validation.IsValidIPForLegacyField` with v1.37 default
-/// `StrictIPCIDRValidation: true`
+/// `validation.IsValidIPForLegacyField` with
+/// `StrictIPCIDRValidation` (GA and locked on since v1.38)
 /// (`staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:81`).
 #[must_use]
 pub fn is_valid_ip_for_legacy_field(
@@ -650,8 +665,8 @@ fn parse_cidr_strict_internal(path: &FieldPath, value: &str) -> (Option<(IpAddr,
     (Some((masked, prefix)), errs)
 }
 
-/// `validation.IsValidCIDRForLegacyField` with v1.37 default
-/// `StrictIPCIDRValidation: true`
+/// `validation.IsValidCIDRForLegacyField` with
+/// `StrictIPCIDRValidation` (GA and locked on since v1.38)
 /// (`staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:185`).
 #[must_use]
 pub fn is_valid_cidr_for_legacy_field(

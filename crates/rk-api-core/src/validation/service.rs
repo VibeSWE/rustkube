@@ -602,7 +602,7 @@ pub fn validate_service(svc: &Service) -> ErrorList {
 }
 
 /// `ValidateServiceCreate`: the name is a DNS-1123 **label**
-/// (`RelaxedServiceNameValidation` is GA and locked on in v1.37, so
+/// (`RelaxedServiceNameValidation` is GA and locked on since v1.37, so
 /// `1-api` / `123-abc` are valid); ports, session affinity, cluster IPs /
 /// IP families, external IPs, type, node ports (inside
 /// `opts.node_port_range`), load-balancer fields and traffic policies.
