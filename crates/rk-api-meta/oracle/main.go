@@ -405,12 +405,14 @@ func genQuantity() {
 		}
 		line("qtyproto", x(body), x([]byte(q.String())), encOr(q), pbOr(&q))
 	}
-	// Arithmetic and ordering over valid values.
+	// Arithmetic and ordering over valid values, as read back from their
+	// canonical text (Add and Sub round by the operands' internal scales, which
+	// writing a quantity out may change: "10e40" is "100e39").
 	var valid []resource.Quantity
 	var validS []string
 	for _, s := range corpus {
 		if q, err := resource.ParseQuantity(s); err == nil && len(s) < 40 && tame(q) {
-			valid = append(valid, q)
+			valid = append(valid, resource.MustParse(q.String()))
 			validS = append(validS, s)
 		}
 	}
@@ -995,9 +997,10 @@ func genRegressions() {
 	for _, p := range [][2]string{{"1000E", "1"}, {"1", "1000E"}, {"1000E", "1000E"}, {"1000E", "1e21"},
 		{"1e4095", "1"}, {"1e4095", "-1"}, {"-1e4095", "1"}, {"1e4095", "1e4095"}, {"100000E", "-1"},
 		{"1e20", "1n"}, {"1e21", "1n"}, {"1e29", "1n"}, {"1n", "1e29"}, {"1e28", "1"}, {"1e29", "1"}, {"1e30", "1"}, {"1", "-1e30"},
-		{"1e1000000", "1n"}, {"-1", "1e4096"}, {"1e2147483647", "1e2147483647"}, {"1Ei", "1e30"}, {"8Ei", "8Ei"},
+		{"1e1000000", "1n"}, {"-1", "1e4096"}, {"1e2147483647", "1e2147483647"}, {"9e2147483647", "1e2147483647"}, {"1Ei", "1e30"}, {"8Ei", "8Ei"},
 		{"12345678901234567890123456789", "1n"}, {"9223372036854775807", "9223372036854775807"}, {"-9223372036854775808", "-1"}} {
 		qa, qb := resource.MustParse(p[0]), resource.MustParse(p[1])
+		qa, qb = resource.MustParse(qa.String()), resource.MustParse(qb.String())
 		sum := qa.DeepCopy()
 		sum.Add(qb)
 		diff := qa.DeepCopy()
