@@ -69,10 +69,16 @@ use std::sync::Arc;
 use crate::diagnosis::FailReason;
 use crate::error::{Error, ErrorKind, err_cold};
 use crate::info::NodeInfo;
-use crate::input::{NodeSelectorTermInput, RequirementInput};
+use crate::input::{NodeFeatures, NodeSelectorTermInput, RequirementInput};
 use crate::intern::Interner;
 use crate::selector::matches_node_selector_terms;
 use crate::snapshot::{ClusterSnapshot, NodeId};
+
+mod capacity;
+
+use self::capacity::{
+    capacity_index, consumed_amount, device_satisfies_capacity, names_match, requested_amount,
+};
 
 /// Kubernetes `resource.ResourceClaimReservedForMaxSize` (max pods in
 /// `ResourceClaim.status.reservedFor`).
@@ -163,6 +169,13 @@ enum AttrElem<'a> {
     Ver(&'a str),
 }
 
+impl<'a> AttrElem<'a> {
+    /// Versions compare without their build metadata (`semver.Version.EQ`).
+    fn version(v: &'a str) -> Self {
+        Self::Ver(v.split_once('+').map_or(v, |(core, _)| core))
+    }
+}
+
 impl DraAttributeValue {
     fn len(&self) -> usize {
         match self {
@@ -178,11 +191,11 @@ impl DraAttributeValue {
             Self::Int(v) => (i == 0).then_some(AttrElem::Int(*v)),
             Self::Bool(v) => (i == 0).then_some(AttrElem::Bool(*v)),
             Self::String(v) => (i == 0).then_some(AttrElem::Str(v)),
-            Self::Version(v) => (i == 0).then_some(AttrElem::Ver(v)),
+            Self::Version(v) => (i == 0).then_some(AttrElem::version(v)),
             Self::Ints(v) => v.get(i).map(|x| AttrElem::Int(*x)),
             Self::Bools(v) => v.get(i).map(|x| AttrElem::Bool(*x)),
             Self::Strings(v) => v.get(i).map(|x| AttrElem::Str(x)),
-            Self::Versions(v) => v.get(i).map(|x| AttrElem::Ver(x)),
+            Self::Versions(v) => v.get(i).map(|x| AttrElem::version(x)),
         }
     }
 
@@ -260,35 +273,6 @@ pub struct DraRequestPolicy {
     pub valid_range: Option<DraValidRange>,
 }
 
-impl DraRequestPolicy {
-    /// Amount actually consumed for a `requested` amount (`None`: the request
-    /// violates the policy).
-    #[must_use]
-    pub fn apply(&self, requested: i128) -> Option<i128> {
-        if let Some(r) = &self.valid_range {
-            let mut v = requested.max(r.min);
-            if let Some(step) = r.step.filter(|s| *s > 0) {
-                let over = v.checked_sub(r.min)?;
-                let k = over.checked_add(step - 1)? / step;
-                v = r.min.checked_add(k.checked_mul(step)?)?;
-            }
-            if r.max.is_some_and(|max| v > max) {
-                return None;
-            }
-            return Some(v);
-        }
-        if !self.valid_values.is_empty() {
-            return self
-                .valid_values
-                .iter()
-                .copied()
-                .filter(|v| *v >= requested)
-                .min();
-        }
-        Some(requested)
-    }
-}
-
 /// One `Device.capacity` entry.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DraCapacity {
@@ -298,7 +282,7 @@ pub struct DraCapacity {
     pub value: i128,
     /// Raw `Quantity` string (for CEL `quantity()` evaluation).
     pub raw: String,
-    /// `requestPolicy` (consulted only for `allowMultipleAllocations`).
+    /// `requestPolicy`: how a requested amount is rounded.
     pub request_policy: Option<DraRequestPolicy>,
     /// `true` when the capacity or its request policy contained a `Quantity`
     /// that could not be represented exactly in `i128` nano-units (fails
@@ -404,6 +388,9 @@ pub struct ResourceSliceInput {
     pub resource_slice_count: i64,
     /// Node visibility of this slice.
     pub node_selection: DraNodeSelection,
+    /// `spec.skipNodeOperations`: only nodes that declare
+    /// [`NodeFeatures::DRA_OPTIONAL_NODE_OPERATIONS`] can use the devices.
+    pub skip_node_operations: Vec<String>,
     /// `spec.devices`.
     pub devices: Vec<DraDeviceInput>,
 }
@@ -530,6 +517,8 @@ pub struct DraAllocatedDevice {
     pub binding_conditions: Vec<String>,
     /// `bindingFailureConditions` copied from the device.
     pub binding_failure_conditions: Vec<String>,
+    /// `skipNodeOperations` copied from the device's slice.
+    pub skip_node_operations: Vec<String>,
 }
 
 impl DraAllocatedDevice {
@@ -1088,6 +1077,8 @@ struct InvDevice {
     counters_len: u32,
     /// The device's slice holds a device with `bindingConditions`.
     slice_binding: bool,
+    /// The device's slice sets `skipNodeOperations`.
+    skip_node_ops: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1234,6 +1225,7 @@ impl Inventory {
                         counters_start,
                         counters_len,
                         slice_binding,
+                        skip_node_ops: !s.skip_node_operations.is_empty(),
                     });
                 }
             }
@@ -1269,6 +1261,7 @@ impl Inventory {
                     continue;
                 }
                 for (name, value) in &set.counters {
+                    invalid |= *value < 0;
                     let key = (set.name.as_str(), name.as_str());
                     if let Entry::Vacant(slot) = counter_index.entry(key) {
                         slot.insert(u32::try_from(self.counters.len()).unwrap_or(u32::MAX));
@@ -1301,6 +1294,7 @@ impl Inventory {
         let mut invalid = false;
         for c in &d.consumes_counters {
             for (name, amount) in &c.counters {
+                invalid |= *amount < 0;
                 match counter_index.get(&(c.counter_set.as_str(), name.as_str())) {
                     Some(idx) => {
                         let overflowed = c.overflow_counters.iter().any(|o| o == name);
@@ -1664,6 +1658,14 @@ impl DraState {
         uids
     }
 
+    /// `true` when `claim_key` is reserved for somebody else than the pod
+    /// `pod_uid`.
+    #[must_use]
+    pub fn reserved_for_other(&self, claim_key: &str, pod_uid: &str) -> bool {
+        let uids = self.effective_reserved_uids(claim_key);
+        uids.iter().any(|uid| *uid != pod_uid)
+    }
+
     /// [`Self::prefilter_pod_at`] without a binding-timeout clock (a pending
     /// `bindingConditions` claim never times out).
     ///
@@ -1909,8 +1911,8 @@ impl DraState {
         rank
     }
 
-    /// Checks the pod's already-allocated claims against `node`: only the
-    /// allocation's `nodeSelector` depends on the node. `reservedFor`
+    /// Checks the pod's already-allocated claims against `node`: only
+    /// [`allocation_usable_on`] depends on the node. `reservedFor`
     /// capacity and the binding state were decided once for the pod by
     /// [`Self::prefilter_pod_at`] (`prefilter` must come from this state),
     /// so no consumer list is scanned per node.
@@ -1924,17 +1926,15 @@ impl DraState {
             let Some(alloc) = self.effective_allocation(key) else {
                 return Err(FailReason::DraClaimNotFound);
             };
-            if let Some(terms) = alloc.node_selector.as_deref() {
-                if !matches_node_selector_terms(terms, &node.labels, node.name, interner) {
-                    return Err(FailReason::DraNodeMismatch);
-                }
+            if !allocation_usable_on(alloc, node, interner) {
+                return Err(FailReason::DraNodeMismatch);
             }
         }
         Ok(())
     }
 
     /// Appends to `out` the keys of the pod's already-allocated claims whose
-    /// allocation `nodeSelector` does not match `node_id` (not yet in `out`).
+    /// allocation `node_id` cannot use (not yet in `out`).
     ///
     /// Upstream Filter records exactly these as `unavailableClaims` of the
     /// node it rejects; when the pod ends up unschedulable, PostFilter may
@@ -1955,10 +1955,7 @@ impl DraState {
         for key in &prefilter.allocated_claims {
             let off_node = self
                 .effective_allocation(key)
-                .and_then(|a| a.node_selector.as_deref())
-                .is_some_and(|terms| {
-                    !matches_node_selector_terms(terms, &node.labels, node.name, interner)
-                });
+                .is_some_and(|alloc| !allocation_usable_on(alloc, node, interner));
             if off_node && !out.contains(key) {
                 out.push(key.clone());
             }
@@ -2071,6 +2068,9 @@ impl DraState {
             eval,
             s: scratch,
             has_incomplete_visible,
+            optional_node_ops: node
+                .features
+                .contains(NodeFeatures::DRA_OPTIONAL_NODE_OPERATIONS),
         };
         if solver.solve(0)? {
             Ok(alloc_rank.saturating_add(solver.rank()))
@@ -2231,6 +2231,7 @@ impl DraState {
                     tolerations: sub.tolerations.clone(),
                     binding_conditions: dev.binding_conditions.clone(),
                     binding_failure_conditions: dev.binding_failure_conditions.clone(),
+                    skip_node_operations: slice.skip_node_operations.clone(),
                 });
             }
             let node_selector = allocation_node_selector(&selections, node_name);
@@ -2340,6 +2341,7 @@ impl DraState {
                 tolerations: sub.tolerations.clone(),
                 binding_conditions: dev.binding_conditions.clone(),
                 binding_failure_conditions: dev.binding_failure_conditions.clone(),
+                skip_node_operations: slice.skip_node_operations.clone(),
             });
         }
         let node_selector = allocation_node_selector(selections, node_name);
@@ -2424,9 +2426,9 @@ impl DraState {
                 let found = self.inventory.lookup(&res.driver, &res.pool, &res.device);
                 // Shared counters are charged in result order exactly like
                 // the search charged its picks (`Solver::try_pick`): every
-                // result, except a further share of a device that is
-                // already shared.
-                if let Some(inv) = found {
+                // result without admin access, except a further share of a
+                // device that is already shared.
+                if let Some(inv) = found.filter(|_| !res.admin_access) {
                     let already_shared = usage.blocked(inv) == 1 || plan_shared.contains(&inv);
                     if !self.charge_plan_counters(inv, already_shared, &usage, &mut plan_counters) {
                         return Err(err_counters_exhausted(&res.key()));
@@ -2438,16 +2440,20 @@ impl DraState {
                     }
                     return Err(err_device_in_use(&res.key()));
                 };
+                if res.admin_access {
+                    // Consumes nothing; one claim only must not hold the same
+                    // exclusive device twice.
+                    let exclusive = self
+                        .inventory
+                        .device(inv)
+                        .is_some_and(|(_, dev)| !dev.allow_multiple_allocations);
+                    if exclusive && !plan_excl_by_claim.insert((claim_idx, inv)) {
+                        return Err(err_device_in_use(&res.key()));
+                    }
+                    continue;
+                }
                 let blocked = usage.blocked(inv);
                 if res.share_id.is_none() {
-                    if res.admin_access {
-                        // Checked within this claim only: admin access never
-                        // blocks the pod's other claims (upstream v1.37.4).
-                        if !plan_excl_by_claim.insert((claim_idx, inv)) {
-                            return Err(err_device_in_use(&res.key()));
-                        }
-                        continue;
-                    }
                     if blocked != 0
                         || plan_shared.contains(&inv)
                         || !plan_excl_any.insert(inv)
@@ -2457,7 +2463,7 @@ impl DraState {
                     }
                     continue;
                 }
-                if !res.admin_access && (blocked == 2 || plan_excl_any.contains(&inv)) {
+                if blocked == 2 || plan_excl_any.contains(&inv) {
                     return Err(err_device_in_use(&res.key()));
                 }
                 plan_shared.insert(inv);
@@ -2847,6 +2853,8 @@ struct Solver<'a, E> {
     eval: &'a mut E,
     s: &'a mut DraScratch,
     has_incomplete_visible: bool,
+    /// The node can use devices with `skipNodeOperations`.
+    optional_node_ops: bool,
 }
 
 impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
@@ -3127,14 +3135,17 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
             None => return false,
         };
         let allow_multiple = dev.allow_multiple_allocations;
-        // Upstream `allocator_incubating.go:1338,1424,1449`:
-        // - Non-multi-allocatable devices are tracked per-claim even for admin
-        //   requests so two admin requests in ONE claim never pick the same
+        if d.skip_node_ops && !self.optional_node_ops {
+            return false;
+        }
+        // Upstream v1.38.0 `allocateDevice`:
+        // - Non-multi-allocatable devices are tracked per claim even for admin
+        //   requests, so two admin requests of ONE claim never pick the same
         //   exclusive device, while cross-claim admin access stays allowed.
-        // - Multi-allocatable devices apply shared-capacity accounting and
-        //   assign a shareID for BOTH normal and admin requests.
+        // - Admin access consumes neither capacity nor shared counters and
+        //   gets no shareID.
         let exclusive = !allow_multiple;
-        let shared = allow_multiple;
+        let shared = allow_multiple && !admin;
         let i = inv as usize;
         let local_excl_count = self.s.local_excl.get(i).copied().unwrap_or(u32::MAX);
         let local_shared = self.s.local_shared.get(i).copied().unwrap_or(0);
@@ -3154,7 +3165,7 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
                 return false;
             }
         }
-        if shared && !admin && (blocked == 2 || local_excl_count > 0) {
+        if shared && (blocked == 2 || local_excl_count > 0) {
             return false;
         }
         let consumed_start = self.s.consumed.len();
@@ -3170,7 +3181,8 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
                         self.s.consumed.truncate(consumed_start);
                         return false;
                     };
-                    let Some(w) = consumed_amount(sub_req, &d.key.driver, cap) else {
+                    let requested = requested_amount(sub_req, &d.key.driver, cap);
+                    let Ok(Some(w)) = consumed_amount(requested, cap) else {
                         self.s.consumed.truncate(consumed_start);
                         return false;
                     };
@@ -3202,11 +3214,11 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
                 self.s.consumed.push((inv, ci, want));
             }
         }
-        // A further share of a device that is already shared (persisted,
-        // assumed or picked by this search) does not charge its counters
-        // again (upstream `skipCounterCheck`).
-        let already_shared = allow_multiple && (blocked == 1 || local_shared > 0);
-        let Some(counters) = self.reserve_counters(d, already_shared) else {
+        // Admin access, and a further share of a device that is already shared
+        // (persisted, assumed or picked by this search), do not charge its
+        // counters (upstream `skipCounterCheck`).
+        let skip_counters = admin || (allow_multiple && (blocked == 1 || local_shared > 0));
+        let Some(counters) = self.reserve_counters(d, skip_counters) else {
             self.s.consumed.truncate(consumed_start);
             return false;
         };
@@ -3256,8 +3268,8 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
     /// `Some(true)`: reserved (released by [`Self::undo_to`]);
     /// `Some(false)`: nothing to reserve; `None`: a counter is exhausted or
     /// overflowed (nothing stays reserved). Index arithmetic only — no allocation.
-    fn reserve_counters(&mut self, d: &InvDevice, already_shared: bool) -> Option<bool> {
-        if d.counters_len == 0 || already_shared {
+    fn reserve_counters(&mut self, d: &InvDevice, skip: bool) -> Option<bool> {
+        if d.counters_len == 0 || skip {
             return Some(false);
         }
         let state: &'a DraState = self.state;
@@ -3432,7 +3444,7 @@ fn first_available_score(index: usize) -> i64 {
 /// Devices with `bindingConditions` and devices that consume shared counters
 /// are eligible like any other (upstream `isSelectable` with
 /// `DRADeviceBindingConditions` and `DRAPartitionableDevices` enabled, the
-/// v1.37.3 defaults): the former make PreBind wait, the latter are subject
+/// defaults): the former make PreBind wait, the latter are subject
 /// to the dynamic counter check in `Solver::reserve_counters`.
 fn static_match<E: DeviceSelectorEval>(
     class: &DeviceClassInput,
@@ -3445,7 +3457,9 @@ fn static_match<E: DeviceSelectorEval>(
     if !device_taints_tolerated(&dev.taints, &sub.tolerations) {
         return Ok(false);
     }
-    if !device_satisfies_capacity(driver, dev, sub) {
+    // An invalid request is only an error for a device the selectors match.
+    let capacity = device_satisfies_capacity(driver, dev, sub);
+    if matches!(capacity, Ok(false)) {
         return Ok(false);
     }
     let view = DraDeviceView {
@@ -3458,7 +3472,7 @@ fn static_match<E: DeviceSelectorEval>(
             return Ok(false);
         }
     }
-    Ok(true)
+    capacity
 }
 
 /// Deterministic canonical lowercase UUID (`8-4-4-4-12`, version 5 / RFC 4122
@@ -3580,6 +3594,24 @@ fn err_reserved_for_full(key: &str) -> Error {
         ErrorKind::InvalidInput,
         format!("DRA Reserve: claim {key} reservedFor is full"),
     )
+}
+
+/// `node` can use the devices of an existing allocation: it matches the
+/// allocation's `nodeSelector` and has the feature that devices with
+/// `skipNodeOperations` need.
+fn allocation_usable_on(alloc: &DraClaimAllocation, node: &NodeInfo, interner: &Interner) -> bool {
+    let selected = alloc
+        .node_selector
+        .as_deref()
+        .is_none_or(|terms| matches_node_selector_terms(terms, &node.labels, node.name, interner));
+    selected
+        && (node
+            .features
+            .contains(NodeFeatures::DRA_OPTIONAL_NODE_OPERATIONS)
+            || alloc
+                .results
+                .iter()
+                .all(|r| r.skip_node_operations.is_empty()))
 }
 
 /// Effective node selection of a visible device.
@@ -3731,81 +3763,6 @@ fn device_taints_tolerated(taints: &[DraDeviceTaint], tolerations: &[DraDeviceTo
         }
         tolerations.iter().any(|tol| tol.tolerates(t))
     })
-}
-
-/// Capacity requests: every requested capacity must exist; exclusive
-/// devices need `capacity >= request`; shareable devices need a
-/// policy-valid consumed amount `<= capacity`.
-fn device_satisfies_capacity(driver: &str, dev: &DraDeviceInput, sub: &DraSubRequestInput) -> bool {
-    if sub.capacity_overflow {
-        return false;
-    }
-    for (name, want) in &sub.capacity_requests {
-        let Some(ci) = capacity_index(driver, dev, name) else {
-            return false;
-        };
-        let Some(cap) = dev.capacity.get(ci as usize) else {
-            return false;
-        };
-        if cap.overflow {
-            return false;
-        }
-        let consumed = if dev.allow_multiple_allocations {
-            match &cap.request_policy {
-                Some(p) => p.apply(*want),
-                None => Some(*want),
-            }
-        } else {
-            Some(*want)
-        };
-        if consumed.is_none_or(|c| c > cap.value) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Amount of `cap` a shared allocation for `sub` consumes (`None`: violates
-/// the capacity's `requestPolicy` or overflowed).
-fn consumed_amount(sub: &DraSubRequestInput, driver: &str, cap: &DraCapacity) -> Option<i128> {
-    if sub.capacity_overflow || cap.overflow {
-        return None;
-    }
-    let requested = sub
-        .capacity_requests
-        .iter()
-        .find(|(n, _)| names_match(driver, n, &cap.name))
-        .map(|(_, v)| *v);
-    match (requested, &cap.request_policy) {
-        (None, Some(p)) => Some(p.default.unwrap_or(cap.value)),
-        (None, None) => Some(cap.value),
-        (Some(r), Some(p)) => p.apply(r),
-        (Some(r), None) => Some(r),
-    }
-}
-
-fn names_match(driver: &str, a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    let (ok_a, sa) = qualify(driver, a);
-    let (ok_b, sb) = qualify(driver, b);
-    ok_a && ok_b && sa == sb
-}
-
-fn qualify<'s>(driver: &str, s: &'s str) -> (bool, &'s str) {
-    match s.split_once('/') {
-        Some((dom, short)) if dom == driver => (true, short),
-        Some(_) => (false, s),
-        None => (true, s),
-    }
-}
-
-fn capacity_index(driver: &str, dev: &DraDeviceInput, name: &str) -> Option<u32> {
-    dev.capacity
-        .iter()
-        .position(|c| names_match(driver, &c.name, name))
-        .and_then(|i| u32::try_from(i).ok())
 }
 
 /// Looks up a device attribute supporting both qualified (`"<driver>/<name>"`)
