@@ -281,10 +281,7 @@ fn layer_walk_time_is_bounded_below_the_deadline() {
 
     let left = |secs| {
         let now = Instant::now();
-        let ctx = CollectCtx::new(
-            SummaryOptions::default(),
-            now + Duration::from_millis(secs * 1_000),
-        );
+        let ctx = CollectCtx::new(SummaryOptions::default(), now + Duration::from_secs(secs));
         ctx.soft_deadline(MAX_LAYER_WALK_TIME) - now
     };
     assert!(

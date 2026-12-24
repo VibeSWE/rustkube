@@ -1495,7 +1495,7 @@ mod tests {
         );
         let s = source.summary("n1", &summary_ctx()).unwrap();
         assert!(s.node.runtime.as_ref().unwrap().container_fs.is_some());
-        let system = |name| s.node.system_containers.iter().find(|c| c.name == name);
+        let system = |name: &'static str| s.node.system_containers.iter().find(|c| c.name == name);
         let pods = system("pods").unwrap();
         assert!(pods.memory.unwrap().available_bytes.is_some());
         assert!(system("runtime").is_none(), "nothing listens");
