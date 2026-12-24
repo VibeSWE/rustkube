@@ -829,7 +829,7 @@ impl apigen::ValueVisitorMut for Fill {
             Some(WellKnownMut::Quantity(q)) => {
                 let mut x = Quantity::parse(self.pick(FILL_QTYS)).unwrap_or_default();
                 if self.below(16) == 0 {
-                    // Cached non-zero text over a zero amount (`omitzero`).
+                    // `null` over a set value: zero in the old format.
                     x = Quantity::parse("1m").unwrap();
                     x.unmarshal_json_null();
                 }
