@@ -534,14 +534,13 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
     let a = api();
     seed_default_ns(&a);
 
-    // 1. Disabled Pod template field `volumes[].emptyDir.mode` is dropped on create.
-    let mut job = minimal_job("drop-mode");
-    job["spec"]["template"]["spec"]["volumes"] =
-        json!([{"name": "scratch", "emptyDir": {"mode": 448}}]);
+    // 1. The gated-off Pod template field `schedulingGroup` is dropped on create.
+    let mut job = minimal_job("drop-group");
+    job["spec"]["template"]["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
     let created = ok(&a, Method::Post, JOBS, job);
     assert!(
-        created["spec"]["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
-        "emptyDir.mode must be dropped on create: {created}"
+        created["spec"]["template"]["spec"]["schedulingGroup"].is_null(),
+        "schedulingGroup must be dropped on create: {created}"
     );
 
     // 2. Conflicting seccomp annotation vs typed seccompProfile is rejected.

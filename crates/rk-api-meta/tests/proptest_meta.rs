@@ -130,10 +130,15 @@ proptest! {
             if let (Some(x), Some(y)) = (qa.as_nanos_i128(), qb.as_nanos_i128()) {
                 prop_assert_eq!(qa.cmp(&qb), x.cmp(&y));
             }
-            // a + b - b == a numerically, when representable.
             if let Some(sum) = qa.checked_add(&qb) {
-                let back = sum.checked_sub(&qb).expect("sub");
-                prop_assert_eq!(&back, &qa);
+                // a + b - b == a, below the 29 orders of magnitude upstream
+                // starts to round at.
+                let exact = |q: &Quantity| {
+                    q.as_nanos_i128().is_some_and(|n| n.unsigned_abs() < 10u128.pow(28))
+                };
+                if exact(&qa) && exact(&qb) {
+                    prop_assert_eq!(&sum.checked_sub(&qb).expect("sub"), &qa);
+                }
                 prop_assert!(Quantity::parse(sum.as_str()).is_ok(), "{}", sum.as_str());
             }
         }

@@ -346,7 +346,7 @@ fn canonical_i64(value: i64, scale: i32, format: Format) -> String {
     }
     let mut amount = value.unsigned_abs();
     let mut e = i64::from(scale);
-    while amount % 10 == 0 {
+    while amount.is_multiple_of(10) {
         amount /= 10;
         e += 1;
     }
@@ -780,10 +780,9 @@ impl Num {
         if a < 0 { mag.reverse() } else { mag }
     }
 
-    /// `boundScaleGap`: `self` rounded away from zero to within
-    /// [`MAX_SIGNIFICANT_DIGITS`] orders of magnitude of the coarser `o`.
-    fn bounded(&self, o: &Self) -> Option<Self> {
-        let floor = o.exp - i64::try_from(MAX_SIGNIFICANT_DIGITS).unwrap_or(0);
+    /// `boundScaleGap`: `self` rounded away from zero to a multiple of
+    /// `10^floor`; `None` when it already is one.
+    fn bounded(&self, floor: i64) -> Option<Self> {
         if self.exp >= floor {
             return None;
         }
@@ -800,13 +799,14 @@ impl Num {
     }
 
     /// `self + (-1)^negate_o × o` (`addDecBoundedScale`): when the operands'
-    /// lowest digits are more than 29 orders of magnitude apart, the finer
-    /// operand is first rounded away from zero. `None` when the result has
-    /// more than [`MAX_BIG_DIGITS`] significant digits.
+    /// scales are more than 29 orders of magnitude apart, the finer operand is
+    /// first rounded away from zero. `None` when the result has more than
+    /// [`MAX_BIG_DIGITS`] significant digits.
     ///
-    /// Upstream measures the gap on its internal scales, which keep trailing
-    /// zeros of the input; here both operands are normalised.
-    fn add(&self, o: &Self, negate_o: bool) -> Option<Self> {
+    /// `scales` are those of the operands' texts ([`text_scale`]), as upstream
+    /// has them after reading the canonical text. (An upstream value that was
+    /// never written out keeps the scale of its input, `40` for `"10e40"`.)
+    fn add(&self, o: &Self, negate_o: bool, scales: (i64, i64)) -> Option<Self> {
         let o_neg = o.neg != negate_o;
         if o.digits.is_empty() {
             return Some(Self {
@@ -822,7 +822,11 @@ impl Num {
                 exp: o.exp,
             });
         }
-        let (low_self, low_o) = (self.bounded(o), o.bounded(self));
+        let gap = i64::try_from(MAX_SIGNIFICANT_DIGITS).unwrap_or(0);
+        let (low_self, low_o) = (
+            self.bounded(scales.1.saturating_sub(gap)),
+            o.bounded(scales.0.saturating_sub(gap)),
+        );
         let (this, o) = (
             low_self.as_ref().unwrap_or(self),
             low_o.as_ref().unwrap_or(o),
@@ -929,6 +933,28 @@ fn nanos_of(repr: &[u8]) -> Option<i128> {
     Some(v)
 }
 
+/// The scale upstream gives the amount it parses from a canonical `String()`:
+/// the power of ten its (up to 29 digit) mantissa is multiplied with.
+fn text_scale(repr: &[u8]) -> i64 {
+    let Ok(p) = split(repr) else {
+        return 0;
+    };
+    let Some((base, exponent, _)) = interpret(p.suffix) else {
+        return 0;
+    };
+    let len = |s: &[u8]| i64::try_from(s.len()).unwrap_or(i64::MAX);
+    let fraction = len(p.denom);
+    if base != 10 {
+        return -fraction;
+    }
+    let zeros = p.num.iter().chain(p.denom).take_while(|&&c| c == b'0');
+    let significant = len(p.num) + fraction - i64::try_from(zeros.count()).unwrap_or(i64::MAX);
+    let dropped = significant - i64::try_from(MAX_SIGNIFICANT_DIGITS).unwrap_or(0);
+    exponent
+        .saturating_sub(fraction)
+        .saturating_add(dropped.max(0))
+}
+
 /// Exact symbolic value of a canonical `String()` (or cached input).
 fn num_of(repr: &[u8]) -> Num {
     let Ok(p) = split(repr) else {
@@ -972,7 +998,11 @@ fn canonical_num(n: &Num, format: Format) -> Option<String> {
         Format::BinarySI => Format::DecimalSI,
         f => f,
     };
-    i32::try_from(n.exp).ok()?;
+    // `canonical_decimal` writes exponents past `i32` out as zeros, which only
+    // sums of the largest quantities need.
+    if n.exp > i64::from(i32::MAX) + MAX_BIG_DIGITS {
+        return None;
+    }
     Some(canonical_decimal(n.neg, &n.digits, n.exp, format))
 }
 
@@ -1077,18 +1107,18 @@ impl Quantity {
     #[must_use]
     pub fn new(value: i64, format: Format) -> Self {
         // Every `i64 × 10^-3` value has a canonical form.
-        Self::from_num(Num::from_i128(i128::from(value), 0), format).unwrap_or_default()
+        Self::from_num(&Num::from_i128(i128::from(value), 0), format).unwrap_or_default()
     }
 
     /// `resource.NewMilliQuantity(milli, format)`.
     #[must_use]
     pub fn new_milli(milli: i64, format: Format) -> Self {
-        Self::from_num(Num::from_i128(i128::from(milli), -3), format).unwrap_or_default()
+        Self::from_num(&Num::from_i128(i128::from(milli), -3), format).unwrap_or_default()
     }
 
-    fn from_num(n: Num, format: Format) -> Option<Self> {
+    fn from_num(n: &Num, format: Format) -> Option<Self> {
         Some(Self {
-            repr: canonical_num(&n, format)?.into_boxed_str(),
+            repr: canonical_num(n, format)?.into_boxed_str(),
             format,
         })
     }
@@ -1171,15 +1201,20 @@ impl Quantity {
                 a.checked_add(b)
             };
             if let Some(r) = r {
-                return Self::from_num(Num::from_i128(r, -9), format);
+                return Self::from_num(&Num::from_i128(r, -9), format);
             }
         }
-        Self::from_num(self.num().add(&other.num(), negate)?, format)
+        let scales = (
+            text_scale(self.as_str().as_bytes()),
+            text_scale(other.as_str().as_bytes()),
+        );
+        Self::from_num(&self.num().add(&other.num(), negate, scales)?, format)
     }
 
     /// `q.Add(y)` as a new value. Operands more than 29 orders of magnitude
-    /// apart are rounded as upstream. `None` when the sum would need more than
-    /// 4096 significant digits or an exponent beyond `i32`.
+    /// apart are rounded as upstream, so the sum of two parsed quantities always
+    /// fits. `None` only when repeated sums need more than 4096 significant
+    /// digits.
     #[must_use]
     pub fn checked_add(&self, other: &Self) -> Option<Self> {
         self.combine(other, false)
@@ -1429,6 +1464,13 @@ mod tests {
                 "99999999999999999999999999999e-9",
             ),
             ("1e2147483647", "1e2147483647", "20e2147483646", "0"),
+            // The sum's own exponent (`2^31`) does not fit `i32`.
+            (
+                "9e2147483647",
+                "1e2147483647",
+                "100e2147483646",
+                "80e2147483646",
+            ),
         ] {
             let (x, y) = (q(a), q(b));
             assert_eq!(x.checked_add(&y).unwrap().as_str(), sum, "{a} + {b}");
