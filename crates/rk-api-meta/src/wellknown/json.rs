@@ -545,7 +545,8 @@ pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
 
 /// Appends the Go `string` holding raw bytes `b` as a JSON string, exactly like
 /// Go's HTML-safe `encoding/json` (`encodeState.string`): every byte of an
-/// invalid UTF-8 sequence becomes the six characters `\ufffd`, `<`, `>`, `&`,
+/// invalid UTF-8 sequence becomes U+FFFD (written raw since Go 1.27, which
+/// builds Kubernetes v1.38; an escape before), `<`, `>`, `&`,
 /// U+2028 and U+2029 are `\u`-escaped, and control bytes use the short
 /// escapes or `\u00XX`.
 pub(crate) fn write_bytes_str(b: &[u8], out: &mut Vec<u8>) {
@@ -565,7 +566,7 @@ pub(crate) fn write_bytes_str(b: &[u8], out: &mut Vec<u8>) {
                 // next byte.
                 let valid = e.valid_up_to();
                 escape_utf8_body(rest.get(..valid).unwrap_or_default(), out);
-                out.extend_from_slice(b"\\ufffd");
+                out.extend_from_slice("\u{fffd}".as_bytes());
                 rest = rest.get(valid + 1..).unwrap_or_default();
             }
         }
@@ -6827,9 +6828,9 @@ mod tests {
             write_bytes_str(v, &mut o);
             String::from_utf8(o).unwrap()
         };
-        assert_eq!(b(b"a\xffb"), r#""a\ufffdb""#);
-        assert_eq!(b(b"\xe2\x82A"), r#""\ufffd\ufffdA""#);
-        assert_eq!(b(b"\xed\xa0\x80"), r#""\ufffd\ufffd\ufffd""#);
+        assert_eq!(b(b"a\xffb"), "\"a\u{fffd}b\"");
+        assert_eq!(b(b"\xe2\x82A"), "\"\u{fffd}\u{fffd}A\"");
+        assert_eq!(b(b"\xed\xa0\x80"), "\"\u{fffd}\u{fffd}\u{fffd}\"");
         assert_eq!(b("é\u{2028}<".as_bytes()), r#""é\u2028\u003c""#);
     }
 
@@ -7737,7 +7738,7 @@ mod escape_equiv_tests {
                     Err(_) => 0,
                 };
                 let esc: Option<&[u8]> = match (n, b.get(i + 1), b.get(i + 2)) {
-                    (0, _, _) => Some(b"\\ufffd"),
+                    (0, _, _) => Some("\u{fffd}".as_bytes()),
                     (3, Some(&0x80), Some(&0xa8)) if c == 0xe2 => Some(b"\\u2028"),
                     (3, Some(&0x80), Some(&0xa9)) if c == 0xe2 => Some(b"\\u2029"),
                     _ => None,

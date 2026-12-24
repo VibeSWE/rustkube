@@ -363,9 +363,8 @@ pub(in crate::kind) struct DraQuantityKey {
     digits: String,
     /// Power of 10 multiplying `digits` (`0` when `sign == 0`).
     scale: i64,
-    /// Only populated when `Quantity::as_nanos_i128()` is `None` AND
-    /// `!Quantity::display_is_exact()` (e.g. `1000E` whose display text drops
-    /// the exponent past `E`), ensuring it never collides with `1`.
+    /// The quantity itself, for a suffix this key cannot turn into a power of
+    /// ten (a binary amount past `i128` nano-units, which parsing never yields).
     opaque: Option<Quantity>,
 }
 
@@ -402,14 +401,6 @@ impl DraQuantityKey {
                 digits: String::new(),
                 scale: 0,
                 opaque: None,
-            };
-        }
-        if !q.display_is_exact() {
-            return Self {
-                sign: 1,
-                digits: String::new(),
-                scale: 0,
-                opaque: Some(q.clone()),
             };
         }
         let text = q.as_str();
