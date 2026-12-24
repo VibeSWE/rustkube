@@ -7,6 +7,7 @@ pub mod fixtures;
 #[path = "../support/wire.rs"]
 pub mod wire;
 
+mod pod_resources_v138;
 mod pod_v138;
 mod roundtrip;
 mod validation;

@@ -985,12 +985,11 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     fn prepare_for_update(&mut self, old: &Self) {
         self.status.clone_from(&old.status);
         // `PodLevelResourcesFixDefaulting`: keep existing pod-level resources
-        // for clients that completely drop `spec.resources` on update, then
-        // re-run defaulting so any previously unmanaged resource is complete.
+        // for clients that completely drop `spec.resources` on update. They
+        // are not defaulted again: only `pods/resize` may change them.
         if self.spec.resources.is_none() && old.spec.resources.is_some() {
             self.spec.resources.clone_from(&old.spec.resources);
         }
-        rk_api_core::defaults::default_pod_level_resources(self);
         rk_api_core::template::drop_disabled_pod_spec_fields(&mut self.spec, Some(&old.spec));
     }
 
