@@ -6,6 +6,7 @@
 //! built-in admission chain).
 
 use rk_admission::AdmissionChain;
+use rk_apiserver::auth::{Authorizer, AuthzAttributes, Decision};
 use rk_apiserver::rest::RestReply;
 use rk_apiserver::{ApiPipeline, PipelineConfig};
 use rk_mvcc_cacher::MvccCacher;
@@ -931,6 +932,24 @@ fn f12_volume_attributes_class_gets_protection_finalizer_on_create() {
 // Finding 13: NodeRestriction uses stored CSIDriver token audiences
 // ---------------------------------------------------------------------------
 
+/// Allows everything except `request-serviceaccounts-token-audience`, which
+/// needs the audience as the resource and the ServiceAccount as the name.
+struct AudienceGrant;
+
+impl Authorizer for AudienceGrant {
+    fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+        if a.verb != "request-serviceaccounts-token-audience"
+            || (a.identity.username == "system:node:node-a"
+                && (a.api_group, a.api_version, a.resource) == ("", "v1", "granted.example.com")
+                && (a.namespace, a.name, a.subresource) == ("default", "default", ""))
+        {
+            Decision::Allow
+        } else {
+            Decision::Deny(String::new())
+        }
+    }
+}
+
 #[test]
 fn f13_node_restriction_uses_stored_csi_driver_token_audiences() {
     let ring = rk_authn::SigningKeyRing::new(rk_authn::SigningKey::generate().unwrap());
@@ -941,7 +960,9 @@ fn f13_node_restriction_uses_stored_csi_driver_token_audiences() {
         )
         .unwrap(),
     );
-    let a = api().with_token_issuer(issuer);
+    let a = api()
+        .with_token_issuer(issuer)
+        .with_authorizer(AudienceGrant);
     seed_default_ns(&a);
 
     ok(
@@ -1074,6 +1095,16 @@ fn f13_node_restriction_uses_stored_csi_driver_token_audiences() {
             message(&o).contains("not authorized to request tokens for audience"),
             "{o}"
         );
+
+        // `buildAuthorizerAttributes`: an explicit grant is an escape hatch.
+        let (c, o) = call_as(
+            &a,
+            &kubelet,
+            Method::Post,
+            token_path,
+            &make_tr("granted.example.com"),
+        );
+        assert_eq!(c, 201, "granted audience must pass NodeRestriction: {o}");
     }
 }
 

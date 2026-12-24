@@ -20,6 +20,8 @@
 
 #[path = "suite/cert_and_ingress.rs"]
 mod cert_and_ingress;
+#[path = "suite/node_audience.rs"]
+mod node_audience;
 #[path = "suite/policy.rs"]
 mod policy;
 #[path = "suite/psa_quota.rs"]

@@ -449,10 +449,11 @@ pub trait ClusterStateLookup: Send + Sync {
         None
     }
 
-    /// Returns `true` if the `CSIDriver` named `driver_name` declares a
-    /// `spec.tokenRequests` entry for `audience`.
-    fn csi_driver_has_token_audience(&self, _driver_name: &str, _audience: &str) -> bool {
-        false
+    /// Whether the `CSIDriver` named `driver_name` declares a
+    /// `spec.tokenRequests` entry for `audience`; `None` when there is no
+    /// such driver.
+    fn csi_driver_has_token_audience(&self, _driver_name: &str, _audience: &str) -> Option<bool> {
+        None
     }
 
     /// Authorizer fallback hook matching upstream `NodeRestriction`'s
@@ -770,10 +771,10 @@ impl ClusterStateLookup for FakeClusterState {
         self.pvs.get(name).cloned()
     }
 
-    fn csi_driver_has_token_audience(&self, driver_name: &str, audience: &str) -> bool {
+    fn csi_driver_has_token_audience(&self, driver_name: &str, audience: &str) -> Option<bool> {
         self.csi_driver_token_audiences
             .get(driver_name)
-            .is_some_and(|auds| auds.contains(audience))
+            .map(|auds| auds.contains(audience))
     }
 
     fn is_node_authorized_for_token_audience(

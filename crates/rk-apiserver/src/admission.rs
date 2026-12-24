@@ -304,6 +304,9 @@ pub(crate) struct Snapshot {
     pvcs: BTreeMap<(String, String), PersistentVolumeClaim>,
     pvs: BTreeMap<String, PersistentVolume>,
     csi_driver_audiences: BTreeMap<String, BTreeSet<String>>,
+    /// The `(namespace, ServiceAccount, audience)` a node may request tokens
+    /// for by an explicit grant ([`ApiPipeline::authorize_node_audience`]).
+    node_audience: Option<(String, String, String)>,
 }
 
 fn pc_info(pc: &PriorityClass) -> PriorityClassInfo {
@@ -466,10 +469,22 @@ impl ClusterStateLookup for Snapshot {
         self.pvs.get(name).cloned()
     }
 
-    fn csi_driver_has_token_audience(&self, driver_name: &str, audience: &str) -> bool {
+    fn csi_driver_has_token_audience(&self, driver_name: &str, audience: &str) -> Option<bool> {
         self.csi_driver_audiences
             .get(driver_name)
-            .is_some_and(|auds| auds.contains(audience))
+            .map(|auds| auds.contains(audience))
+    }
+
+    fn is_node_authorized_for_token_audience(
+        &self,
+        _node_name: &str,
+        namespace: &str,
+        sa_name: &str,
+        audience: &str,
+    ) -> bool {
+        self.node_audience
+            .as_ref()
+            .is_some_and(|(ns, sa, aud)| ns == namespace && sa == sa_name && aud == audience)
     }
 }
 
@@ -937,6 +952,54 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
+    /// `NodeRestriction`'s escape hatch for a node's `TokenRequest`: asks the
+    /// authorizer for the verb `request-serviceaccounts-token-audience` on
+    /// the resource named by the audience and the ServiceAccount's name
+    /// (upstream `buildAuthorizerAttributes`). The chain is synchronous, so
+    /// the answer is taken before it runs.
+    async fn authorize_node_audience(
+        &self,
+        snap: &mut Snapshot,
+        a: &Admit<'_>,
+        obj: &AdmissionObject,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        snap.node_audience = None;
+        let audience = obj
+            .as_token_request()
+            .and_then(|tr| tr.spec.audiences.as_deref());
+        let Some([audience]) = audience else {
+            return Ok(());
+        };
+        let is_node = w
+            .identity
+            .groups
+            .iter()
+            .any(|g| g == rk_client_api::GROUP_SYSTEM_NODES);
+        if audience.is_empty() || !is_node {
+            return Ok(());
+        }
+        self.ensure_rbac_fresh().await?;
+        let decision = self.authz.authorize(&crate::auth::AuthzAttributes {
+            identity: w.identity,
+            verb: "request-serviceaccounts-token-audience",
+            resource_request: true,
+            api_group: registry::SERVICEACCOUNTS.group,
+            api_version: registry::SERVICEACCOUNTS.version,
+            resource: audience,
+            subresource: "",
+            namespace: a.ns,
+            name: a.name,
+            path: "",
+            field_selector: "",
+            label_selector: "",
+        });
+        if decision == crate::auth::Decision::Allow {
+            snap.node_audience = Some((a.ns.to_owned(), a.name.to_owned(), audience.clone()));
+        }
+        Ok(())
+    }
+
     /// Live Pod / Node / ServiceAccount a `PodCertificateRequest` names, for
     /// `NodeRestriction`'s binding checks.
     async fn snapshot_pod_certificate_request(
@@ -1036,6 +1099,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 Box::pin(self.snapshot(a.ns, obj, prefetch_ingress_classes, a.ns_pin, needs))
                     .await?;
             snap.captured_rev = (self.store.current_revision() == rev_before).then_some(rev_before);
+            if obj.as_token_request().is_some() {
+                Box::pin(self.authorize_node_audience(&mut snap, a, obj, w)).await?;
+            }
             match chain.admit_mutate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -1141,8 +1207,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 Some(b) if b.captured_rev == Some(current_rev) => *b,
                 _ => Snapshot::default(),
             };
-            let snap =
+            let mut snap =
                 Box::pin(self.snapshot_into(base, a.ns, obj, false, a.ns_pin, needs)).await?;
+            if obj.as_token_request().is_some() {
+                Box::pin(self.authorize_node_audience(&mut snap, a, obj, w)).await?;
+            }
             match chain.admit_validate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
