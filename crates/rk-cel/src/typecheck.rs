@@ -2018,6 +2018,11 @@ fn try_check_list_optional_time_method(
             require_list_or_dyn(Some(recv), "isSorted")?;
             CelType::Bool
         }
+        "includes" => {
+            // Overload `list_includes_dyn_dyn`: any receiver, any argument.
+            require_arity(func, args.len(), 1)?;
+            CelType::Bool
+        }
         "min" | "max" | "sum" => {
             require_arity(func, args.len(), 0)?;
             require_list_or_dyn(Some(recv), func)?;

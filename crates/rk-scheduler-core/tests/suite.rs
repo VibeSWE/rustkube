@@ -1857,6 +1857,11 @@ mod extension {
 #[path = "suite/prop_invariants.rs"]
 mod prop_invariants;
 
+#[path = "suite/k138.rs"]
+mod k138;
+#[path = "suite/k138_dra.rs"]
+mod k138_dra;
+
 mod preemption_tests {
     use super::*;
     use rk_scheduler_core::{
@@ -2608,6 +2613,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![gpu_dev("old-gpu", "V100", 16, "d0")],
         });
         dra.upsert_resource_slice(ResourceSliceInput {
@@ -2617,6 +2623,7 @@ mod dra_tests {
             pool_generation: 2,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![gpu_dev("new-gpu", "H100", 80, "d1")],
         });
         dra.upsert_resource_claim(ResourceClaimInput {
@@ -2669,6 +2676,7 @@ mod dra_tests {
                 "In",
                 &["r1"],
             )]),
+            skip_node_operations: Vec::new(),
             devices: vec![
                 gpu_dev("g0", "A100", 40, "d0"),
                 gpu_dev("g1", "A100", 40, "d1"),
@@ -2774,6 +2782,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![gpu_dev("g-excl", "A100", 40, "d0"), shared, tainted],
         });
 
@@ -2923,6 +2932,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![gpu_dev("g0", "A100", 40, "d0")],
         });
 
@@ -3327,6 +3337,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![DraDeviceInput {
                 name: "g0".to_owned(),
                 capacity: vec![mem_cap, bw_cap],
@@ -3551,6 +3562,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: 2,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: Vec::new(),
         });
         dra.upsert_resource_slice(ResourceSliceInput {
@@ -3560,6 +3572,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![
                 gpu_dev("g0", "A100", 40, "d0"),
                 gpu_dev("g1", "A100", 40, "d0"),
@@ -3633,6 +3646,7 @@ mod dra_tests {
             pool_generation: 2,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![
                 gpu_dev("g0", "H100", 80, "d0"),
                 gpu_dev("g1", "A100", 40, "d0"),
@@ -3695,6 +3709,7 @@ mod dra_tests {
             pool_generation: 3,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: many_devs,
         });
         dra.upsert_resource_claim(ResourceClaimInput {
@@ -3765,6 +3780,7 @@ mod dra_tests {
             pool_generation: 4,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![bc_dev],
         });
         dra.upsert_resource_claim(ResourceClaimInput {
@@ -3797,6 +3813,7 @@ mod dra_tests {
             pool_generation: 5,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![gpu_dev("g0", "A100", 40, "nv0")],
         });
         dra.upsert_device_class(DeviceClassInput {
@@ -3854,6 +3871,7 @@ mod dra_tests {
                 match_expressions: vec![RequirementInput::new("zone", "In", &["a"])],
                 match_fields: Vec::new(),
             }]),
+            skip_node_operations: Vec::new(),
             devices: vec![
                 mk_list_dev("l0", &["a", "b"], &["t0", "t1"]),
                 mk_list_dev("l1", &["b", "c"], &["t2", "t3"]),
@@ -3901,6 +3919,7 @@ mod dra_tests {
                 match_expressions: vec![RequirementInput::new("rack", "In", &["r1"])],
                 match_fields: Vec::new(),
             }]),
+            skip_node_operations: Vec::new(),
             devices: vec![mk_list_dev("l3", &["b", "d"], &["t6", "t7"])],
         });
         dra.upsert_resource_claim(ResourceClaimInput {
@@ -3958,6 +3977,7 @@ mod dra_tests {
                 match_expressions: vec![RequirementInput::new("rack", "In", &["r1"])],
                 match_fields: Vec::new(),
             }]),
+            skip_node_operations: Vec::new(),
             devices: vec![mk_list_dev("l3", &["b", "d"], &["t1", "t7"])],
         });
         assert_eq!(
@@ -4192,6 +4212,7 @@ mod dra_tests {
                 pool_generation: 1,
                 resource_slice_count: 1,
                 node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+                skip_node_operations: Vec::new(),
                 devices: vec![
                     DraDeviceInput {
                         name: "part-0".to_owned(),
@@ -4252,6 +4273,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: slices_in_pool,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices,
         }
     }
@@ -4698,6 +4720,7 @@ mod dra_tests {
                 pool_generation: 1,
                 resource_slice_count: 1,
                 node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+                skip_node_operations: Vec::new(),
                 devices: vec![gpu_dev("g0", "H100", 80, "d0")],
             });
             dra.upsert_resource_claim(claim("c1", "uid-c1", "5"));
@@ -4831,6 +4854,7 @@ mod dra_tests {
                 pool_generation: 1,
                 resource_slice_count: 1,
                 node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+                skip_node_operations: Vec::new(),
                 devices: vec![gpu_dev("g0", "H100", 80, "d0")],
             });
             // Claim C: already allocated to g0, sole consumer is `victim`.
@@ -4905,6 +4929,7 @@ mod dra_tests {
                 pool_generation: 2,
                 resource_slice_count: 1,
                 node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+                skip_node_operations: Vec::new(),
                 devices: vec![
                     gpu_dev("g0", "H100", 80, "d0"),
                     gpu_dev("g1", "H100", 80, "d1"),
@@ -4943,6 +4968,7 @@ mod dra_tests {
                 pool_generation: 1,
                 resource_slice_count: 1,
                 node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+                skip_node_operations: Vec::new(),
                 devices: vec![DraDeviceInput {
                     name: "f0".to_owned(),
                     ..DraDeviceInput::default()
@@ -4955,6 +4981,7 @@ mod dra_tests {
                 pool_generation: 1,
                 resource_slice_count: 1,
                 node_selection: DraNodeSelection::NodeName("n2".to_owned()),
+                skip_node_operations: Vec::new(),
                 devices: vec![DraDeviceInput {
                     name: "s0".to_owned(),
                     ..DraDeviceInput::default()
@@ -5095,6 +5122,7 @@ mod dra_tests {
                 pool_generation: 1,
                 resource_slice_count: 1,
                 node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+                skip_node_operations: Vec::new(),
                 devices: vec![DraDeviceInput {
                     name: "loc0".to_owned(),
                     ..DraDeviceInput::default()
@@ -5110,6 +5138,7 @@ mod dra_tests {
                     match_expressions: vec![RequirementInput::new("zone", "In", &["east"])],
                     match_fields: Vec::new(),
                 }]),
+                skip_node_operations: Vec::new(),
                 devices: vec![DraDeviceInput {
                     name: "zon0".to_owned(),
                     ..DraDeviceInput::default()
@@ -5239,6 +5268,7 @@ mod dra_tests {
                     match_expressions: vec![RequirementInput::new("zone", "In", &["east"])],
                     match_fields: Vec::new(),
                 }]),
+                skip_node_operations: Vec::new(),
                 devices: vec![DraDeviceInput {
                     name: "zon0".to_owned(),
                     ..DraDeviceInput::default()
@@ -5314,6 +5344,7 @@ mod dra_tests {
             pool_generation: 1,
             resource_slice_count: 1,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: vec![DraDeviceInput {
                 name: "loc0".to_owned(),
                 ..DraDeviceInput::default()
@@ -5329,6 +5360,7 @@ mod dra_tests {
                 match_expressions: vec![RequirementInput::new("zone", "In", &["east"])],
                 match_fields: Vec::new(),
             }]),
+            skip_node_operations: Vec::new(),
             devices: vec![DraDeviceInput {
                 name: "zon0".to_owned(),
                 ..DraDeviceInput::default()
@@ -5669,10 +5701,10 @@ mod dra_tests {
 
     /// R6 Finding 16 (P1): Authorized admin requests must:
     /// (a) not select the same exclusive device twice within ONE claim;
-    /// (b) apply shared-capacity accounting and emit share_id on multi-allocatable devices;
     /// (c) preserve cross-claim admin access to an already-allocated exclusive device.
+    /// (Shareable devices: `k138_dra::admin_access_consumes_no_capacity`.)
     #[test]
-    fn dra_r6_f16_admin_access_same_claim_exclusive_and_shared_capacity() {
+    fn dra_r6_f16_admin_access_same_claim_exclusive() {
         use rk_scheduler_core::{DraAllocatedDevice, DraClaimAllocation};
 
         let snap = snap_with(&[node("n1")]);
@@ -5752,77 +5784,5 @@ mod dra_tests {
             .expect("cross-claim admin access to an allocated exclusive device must still succeed");
         assert_eq!(cross_plan.new_allocations[0].1.results[0].device, "g0");
         assert!(cross_plan.new_allocations[0].1.results[0].admin_access);
-
-        // (b) Multi-allocatable device with 10 units memory: adminAccess must enforce
-        // consumed capacity and emit share_id + consumed_capacity.
-        let mut dra_shared = DraState::new();
-        dra_shared.upsert_device_class(DeviceClassInput {
-            name: "gpu".to_owned(),
-            cel_selectors: Vec::new(),
-            ..DeviceClassInput::default()
-        });
-        dra_shared.upsert_resource_slice(slice_in_pool(
-            "s-shared",
-            "p0",
-            1,
-            vec![DraDeviceInput {
-                name: "sg0".to_owned(),
-                allow_multiple_allocations: true,
-                capacity: vec![DraCapacity::new("memory", 10 * NANO, "10")],
-                ..DraDeviceInput::default()
-            }],
-        ));
-        let mut req_6_a = exact_req("r1", "gpu", DraAllocationMode::ExactCount(1));
-        if let DraRequestMode::Exactly(s) = &mut req_6_a.mode {
-            s.admin_access = true;
-            s.capacity_requests = vec![("memory".to_owned(), 6 * NANO)];
-        }
-        let mut req_6_b = exact_req("r2", "gpu", DraAllocationMode::ExactCount(1));
-        if let DraRequestMode::Exactly(s) = &mut req_6_b.mode {
-            s.admin_access = true;
-            s.capacity_requests = vec![("memory".to_owned(), 6 * NANO)];
-        }
-        // Single admin request for 6 fits and gets share_id + consumed_capacity.
-        dra_shared.upsert_resource_claim(ResourceClaimInput {
-            namespace: "ns".to_owned(),
-            name: "c-adm-one".to_owned(),
-            uid: "uid-adm-one".to_owned(),
-            resource_version: "1".to_owned(),
-            requests: vec![req_6_a.clone()],
-            ..ResourceClaimInput::default()
-        });
-        let pf_one = dra_shared
-            .prefilter_pod("p-one", &claim_ref("c-adm-one"))
-            .unwrap();
-        let plan_one = alloc(&dra_shared, &snap, n1, &pf_one).expect("6 <= 10 must fit");
-        let res_one = &plan_one.new_allocations[0].1.results[0];
-        assert!(res_one.admin_access);
-        assert!(
-            res_one.share_id.is_some(),
-            "adminAccess on allowMultipleAllocations device must get a share_id"
-        );
-        assert_eq!(
-            res_one.consumed_capacity,
-            vec![("memory".to_owned(), 6 * NANO)],
-            "adminAccess on allowMultipleAllocations device must record consumed_capacity"
-        );
-
-        // Two admin requests of 6 each (12 > 10) must fail capacity check!
-        dra_shared.upsert_resource_claim(ResourceClaimInput {
-            namespace: "ns".to_owned(),
-            name: "c-adm-over".to_owned(),
-            uid: "uid-adm-over".to_owned(),
-            resource_version: "1".to_owned(),
-            requests: vec![req_6_a, req_6_b],
-            ..ResourceClaimInput::default()
-        });
-        let pf_over = dra_shared
-            .prefilter_pod("p-over", &claim_ref("c-adm-over"))
-            .unwrap();
-        assert_eq!(
-            alloc(&dra_shared, &snap, n1, &pf_over),
-            Err(FailReason::DraCannotAllocate),
-            "two 6-unit admin requests on a 10-unit multi-allocatable device must fail capacity check"
-        );
     }
 }
