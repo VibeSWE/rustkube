@@ -109,6 +109,7 @@
 //! * [`dra_taint_rules`] — `resource.k8s.io/v1` `devicetaintrules` and
 //!   `devicetaintrules/status` (KEP-5055): discovery, CRUD, generation and
 //!   `timeAdded` tracking, status-only `/status` writes and validation.
+//! * [`dra_v138`] — `resource.k8s.io/v1` fields behind the v1.38 gates.
 //! * [`storage_version_migrations`] — `storagemigration.k8s.io/v1`
 //!   `storageversionmigrations` and `/status` (KEP-4192): discovery, CRUD,
 //!   watch, immutable `spec.resource`, status-only `/status` writes and the
@@ -159,6 +160,7 @@ mod dra_r4;
 mod dra_r5;
 mod dra_smp;
 mod dra_taint_rules;
+mod dra_v138;
 mod evictions_w5b;
 mod flowcontrol;
 mod http;

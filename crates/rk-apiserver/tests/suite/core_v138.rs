@@ -13,8 +13,11 @@ use rk_apiserver::kind::quota_validation;
 use rk_apiserver::pod_resize_admission::{
     validate_pod_resize_against_node, validate_requests_within_allocatable,
 };
+use rk_apiserver::registry::PODS as PODS_KIND;
 use rk_apiserver::{ApiPipeline, PipelineConfig};
+use rk_dst::block_on;
 use rk_mvcc_cacher::MvccCacher;
+use rk_store_api::{KvStore as _, TxnOutcome, TxnRequest};
 use rk_wire::Method;
 use serde_json::{Value, json};
 
@@ -28,6 +31,23 @@ fn api() -> ApiPipeline<MvccCacher> {
 
 fn req(a: &ApiPipeline<MvccCacher>, method: Method, target: &str, body: &Value) -> (u16, Value) {
     json_of(call(a, method, target, body))
+}
+
+/// Changes the object stored at `key` without the rules of a request, as if
+/// a server with other feature gates had written it.
+pub(crate) fn edit_stored<M: rk_api_meta::schema::Message>(
+    a: &ApiPipeline<MvccCacher>,
+    key: String,
+    edit: impl FnOnce(&mut M),
+) {
+    let (entry, _) = block_on(a.store().get(key.as_bytes(), None)).unwrap();
+    let options = rk_wire::DecodeOptions::default();
+    let mut object: M = rk_wire::decode_protobuf(&entry.unwrap().value, &options).unwrap();
+    edit(&mut object);
+    let mut raw = Vec::new();
+    rk_wire::encode_protobuf(&object, &mut raw).unwrap();
+    let put = block_on(a.store().txn(TxnRequest::put(key.into_bytes(), raw))).unwrap();
+    assert!(matches!(put, TxnOutcome::Committed { .. }));
 }
 
 type List<'a> = &'a [(&'a str, &'a str)];
@@ -234,18 +254,30 @@ fn pod_update_does_not_default_pod_level_resources_again() {
     assert_eq!(code, 422, "{refused}");
 }
 
-/// `podStatusStrategy`: `volumeStatuses` needs an alpha gate, a cleared
-/// `observedGeneration`, QoS class or DRA field keeps its stored value, and
-/// the new fields are validated.
+/// One pod level entry, as the scheduler writes it for a DRA device.
+fn extra_cpu(cpu: &str) -> ExtraNodeAllocatableResource {
+    ExtraNodeAllocatableResource {
+        requests: list(&[("cpu", cpu)]),
+        limits: list(&[("cpu", cpu)]),
+        ..ExtraNodeAllocatableResource::default()
+    }
+}
+
+/// `podStatusStrategy`: `volumeStatuses` and `extraNodeAllocatableResources`
+/// need gates that are off, a cleared `observedGeneration`, QoS class or DRA
+/// field keeps its stored value, and the new fields are validated.
 #[test]
 fn pod_status_update_follows_the_v138_strategy() {
     let a = api();
+    let extra = json!([{"requests": {"cpu": "1"}, "limits": {"cpu": "1"}}]);
     let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {
-        "containers": [{"name": "c", "image": "busybox"}]}});
+        "containers": [{"name": "c", "image": "busybox"}]},
+        "status": {"extraNodeAllocatableResources": extra}});
     let (code, mut stored) = req(&a, Method::Post, PODS, &pod);
     assert_eq!(code, 201, "{stored}");
+    let extras = |pod: &Value| pod["status"].get("extraNodeAllocatableResources").cloned();
+    assert_eq!(extras(&stored), None, "{stored}");
     let target = format!("{PODS}/p/status");
-    let extra = json!([{"requests": {"cpu": "1"}, "limits": {"cpu": "1"}}]);
     stored["status"]["observedGeneration"] = json!(1);
     stored["status"]["conditions"] =
         json!([{"type": "Ready", "status": "True", "observedGeneration": 1}]);
@@ -254,9 +286,21 @@ fn pod_status_update_follows_the_v138_strategy() {
     let (code, set) = req(&a, Method::Put, &target, &stored);
     assert_eq!(code, 200, "{set}");
     assert_eq!(set["status"].get("volumeStatuses"), None, "{set}");
-    assert_eq!(set["status"]["extraNodeAllocatableResources"], extra);
+    assert_eq!(extras(&set), None, "{set}");
+    let patch = json!({"status": {"extraNodeAllocatableResources": extra}});
+    let (code, patched) = req(&a, Method::Patch, &target, &patch);
+    assert_eq!(code, 200, "{patched}");
+    assert_eq!(extras(&patched), None, "{patched}");
 
-    let mut cleared = set.clone();
+    // A Pod that already uses the gated field keeps it.
+    edit_stored(&a, PODS_KIND.key("default", "p"), |pod: &mut Pod| {
+        pod.status.extra_node_allocatable_resources = vec![extra_cpu("1")];
+    });
+    let (code, set) = req(&a, Method::Get, &format!("{PODS}/p"), &Value::Null);
+    assert_eq!(code, 200, "{set}");
+    assert_eq!(extras(&set), Some(extra.clone()), "{set}");
+
+    let mut cleared = set;
     cleared["status"] = json!({"conditions": [{"type": "Ready", "status": "False"}]});
     let (code, kept) = req(&a, Method::Put, &target, &cleared);
     assert_eq!(code, 200, "{kept}");
@@ -264,9 +308,16 @@ fn pod_status_update_follows_the_v138_strategy() {
     assert_eq!(kept["status"]["conditions"][0]["status"], "False");
     assert_eq!(kept["status"]["conditions"][0]["observedGeneration"], 1);
     assert_eq!(kept["status"]["qosClass"], "BestEffort");
-    assert_eq!(kept["status"]["extraNodeAllocatableResources"], extra);
+    assert_eq!(extras(&kept), Some(extra), "{kept}");
 
-    let mut bad = kept;
+    let two = json!([{"requests": {"cpu": "2"}, "limits": {"cpu": "2"}}]);
+    let mut changed = kept;
+    changed["status"]["extraNodeAllocatableResources"] = two.clone();
+    let (code, changed) = req(&a, Method::Put, &target, &changed);
+    assert_eq!(code, 200, "{changed}");
+    assert_eq!(extras(&changed), Some(two), "{changed}");
+
+    let mut bad = changed;
     bad["status"]["observedGeneration"] = json!(-1);
     bad["status"]["extraNodeAllocatableResources"][0]["containerName"] = json!("c");
     let (code, refused) = req(&a, Method::Put, &target, &bad);
@@ -395,9 +446,9 @@ fn pod_resize_admission_counts_all_requests() {
     check(&pod, &[("cpu", "200m")], "");
 }
 
-/// A server that checks quotas, with the Pod `p` requesting 100m CPU and a
-/// quota `q` on `hard`.
-fn quota_api(hard: &Value) -> (ApiPipeline<MvccCacher>, Value) {
+/// A server that checks quotas, with the Pod `p` requesting 100m CPU, of
+/// which `edit` changes what is stored, and a quota `q` on `hard`.
+fn quota_api(hard: &Value, edit: impl FnOnce(&mut Pod)) -> (ApiPipeline<MvccCacher>, Value) {
     let plugins = AdmissionConfig::none().with_plugin(BuiltinPlugin::ResourceQuota, true);
     let a = api().with_config(PipelineConfig {
         elide_noop_updates: true,
@@ -408,6 +459,9 @@ fn quota_api(hard: &Value) -> (ApiPipeline<MvccCacher>, Value) {
             "resources": {"requests": {"cpu": "100m"}}}]}});
     let (code, stored) = req(&a, Method::Post, PODS, &pod);
     assert_eq!(code, 201, "{stored}");
+    edit_stored(&a, PODS_KIND.key("default", "p"), edit);
+    let (code, stored) = req(&a, Method::Get, &format!("{PODS}/p"), &Value::Null);
+    assert_eq!(code, 200, "{stored}");
     let quota = json!({"apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "q"},
                        "spec": {"hard": hard}});
     let (code, body) = req(&a, Method::Post, QUOTAS, &quota);
@@ -425,9 +479,13 @@ fn used_cpu(a: &ApiPipeline<MvccCacher>) -> Value {
 
 /// `TestAdmitPodStatusExtraNodeAllocatableResources`: a status update that
 /// changes what DRA drivers add is checked, any other only records usage.
+/// The Pod already uses the field: its gate is off by default.
 #[test]
 fn quota_checks_extra_node_allocatable_resources() {
-    let (a, mut pod) = quota_api(&json!({"requests.cpu": "2"}));
+    let (a, mut pod) = quota_api(&json!({"requests.cpu": "2"}), |pod| {
+        pod.status.extra_node_allocatable_resources = vec![extra_cpu("500m")];
+    });
+    assert_eq!(used_cpu(&a), "600m");
     let target = format!("{PODS}/p/status");
     let extra = |cpu: &str| {
         let list = json!({"cpu": cpu});
@@ -438,9 +496,9 @@ fn quota_checks_extra_node_allocatable_resources() {
     assert_eq!(code, 403, "{refused}");
     assert_eq!(
         refused["message"],
-        "pods \"p\" is forbidden: exceeded quota: q, requested: requests.cpu=3, used: requests.cpu=100m, limited: requests.cpu=2"
+        "pods \"p\" is forbidden: exceeded quota: q, requested: requests.cpu=2500m, used: requests.cpu=600m, limited: requests.cpu=2"
     );
-    assert_eq!(used_cpu(&a), "100m");
+    assert_eq!(used_cpu(&a), "600m");
 
     pod["status"]["extraNodeAllocatableResources"] = extra("1");
     let (code, mut pod) = req(&a, Method::Put, &target, &pod);
@@ -460,7 +518,8 @@ fn quota_checks_extra_node_allocatable_resources() {
 /// that Pod does not.
 #[test]
 fn quota_constraints_apply_to_a_resize() {
-    let (a, mut pod) = quota_api(&json!({"requests.cpu": "2", "requests.memory": "1Gi"}));
+    let hard = json!({"requests.cpu": "2", "requests.memory": "1Gi"});
+    let (a, mut pod) = quota_api(&hard, |_| {});
     pod["metadata"]["labels"] = json!({"a": "b"});
     let (code, mut pod) = req(&a, Method::Put, &format!("{PODS}/p"), &pod);
     assert_eq!(code, 200, "{pod}");

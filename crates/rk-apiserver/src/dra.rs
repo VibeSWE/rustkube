@@ -1,5 +1,5 @@
 //! `resource.k8s.io/v1` REST strategy pieces beyond field validation
-//! (upstream v1.37.3 `pkg/apis/resource/v1/defaults.go`,
+//! (upstream v1.38.0 `pkg/apis/resource/v1/defaults.go`,
 //! `pkg/registry/resource/**/strategy.go`, `pkg/registry/resource/utils.go`,
 //! `pkg/api/resourceclaimspec/util.go` and the DRA CEL compiler of
 //! `k8s.io/dynamic-resource-allocation/cel`):
@@ -7,7 +7,7 @@
 //! * **defaulting** ([`default_claim_spec`], [`default_claim_status`],
 //!   [`default_slice_taints`]);
 //! * **`PrepareForCreate` / `PrepareForUpdate`**: fields of feature gates
-//!   that are off by default in v1.37 are dropped unless the stored object
+//!   that are off by default in v1.38 are dropped unless the stored object
 //!   already uses them ([`drop_disabled_claim_spec`],
 //!   [`prepare_claim_status`], [`drop_disabled_slice`]), and the status of a
 //!   device that was deallocated is pruned;
@@ -19,15 +19,19 @@
 //!   `resourceclaims/binding` for allocation / reservation changes and the
 //!   per-driver `resourceclaims/driver` check for device status changes.
 //!
-//! Feature gates are the v1.37.3 defaults (RustKube has no gate switch for
+//! Feature gates are the v1.38.0 defaults (RustKube has no gate switch for
 //! this group): `DRAAdminAccess`, `DRAConsumableCapacity`,
-//! `DRADeviceBindingConditions`, `DRADeviceTaints`, `DRAPartitionableDevices`,
-//! `DRAPrioritizedList`, `DRAResourceClaimDeviceStatus`,
-//! `DRAResourceClaimGranularStatusAuthorization` and
-//! `DRAFractionalCapacityRange` are on; `DRADerivedAttributes`,
-//! `DRADeviceCompatibilityGroups`, `DRAListTypeAttributes`,
-//! `DRANodeAllocatableResources`, `DRAOptionalNodeOperations` and
-//! `DRAPartitionableDevicesType` are off.
+//! `DRADeviceBindingConditions`, `DRADeviceTaints`,
+//! `DRAFractionalCapacityRange`, `DRAListTypeAttributes`,
+//! `DRAOptionalNodeOperations`, `DRAPartitionableDevices`,
+//! `DRAPrioritizedList`, `DRAResourceClaimDeviceStatus` and
+//! `DRAResourceClaimGranularStatusAuthorization` are on;
+//! `DRADerivedAttributes`, `DRADeviceCompatibilityGroups`,
+//! `DRAExtendedResourceCapacity`, `DRANodeAllocatableResources`,
+//! `DRAPartitionableDevicesType` and `DRASharedConsumableCapacity` are off.
+//! `DRANodeAllocatableResources` is on by default only from
+//! `MinCompatibilityVersion` 1.38, and a v1.38 server emulates 1.37 as its
+//! minimum.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -267,15 +271,17 @@ fn shared_capacity_in_use(slice: &ResourceSlice) -> bool {
 /// * `DRADeviceCompatibilityGroups`: `consumesCounters[].compatibilityGroups`;
 /// * `DRASharedConsumableCapacity`: `sharedCounters[].counters[].consumptionPolicy`
 ///   and `consumesCounters[].counters[].valueFrom`;
-/// * `DRANodeAllocatableResources`: `devices[].nodeAllocatableResources`;
-/// * `DRAListTypeAttributes`: the list values of device attributes;
-/// * `DRAPartitionableDevicesType`: `spec.partitionTypeAttribute`;
-/// * `DRAOptionalNodeOperations`: `spec.skipNodeOperations`.
+/// * `DRANodeAllocatableResources`: `devices[].nodeAllocatableResources`,
+///   in use when any stored device has an entry;
+/// * `DRAPartitionableDevicesType`: `spec.partitionTypeAttribute`.
 pub fn drop_disabled_slice(new: &mut ResourceSlice, old: Option<&ResourceSlice>) {
     let old_devices = || old.into_iter().flat_map(|o| &o.spec.devices);
     let groups_in_use = old_devices()
         .flat_map(|d| &d.consumes_counters)
         .any(|c| !c.compatibility_groups.is_empty());
+    let node_allocatable_in_use = old_devices()
+        .filter_map(|d| d.node_allocatable_resources.as_ref())
+        .any(|resources| !resources.is_empty());
     let partition_type_in_use = old.is_some_and(|o| o.spec.partition_type_attribute.is_some());
 
     if !old.is_some_and(shared_capacity_in_use) {
@@ -302,6 +308,9 @@ pub fn drop_disabled_slice(new: &mut ResourceSlice, old: Option<&ResourceSlice>)
             for consumption in &mut device.consumes_counters {
                 consumption.compatibility_groups = Vec::new();
             }
+        }
+        if !node_allocatable_in_use {
+            device.node_allocatable_resources = None;
         }
     }
     if !partition_type_in_use {
@@ -1092,7 +1101,7 @@ mod tests {
     }
 
     /// What of the gated fields a slice carries, by group.
-    fn gated(slice: &ResourceSlice) -> [bool; 3] {
+    fn gated(slice: &ResourceSlice) -> [bool; 4] {
         [
             slice
                 .spec
@@ -1101,6 +1110,11 @@ mod tests {
                 .flat_map(|d| &d.consumes_counters)
                 .any(|c| !c.compatibility_groups.is_empty()),
             slice.spec.partition_type_attribute.is_some(),
+            slice
+                .spec
+                .devices
+                .iter()
+                .any(|d| d.node_allocatable_resources.is_some()),
             shared_capacity_in_use(slice),
         ]
     }
@@ -1110,17 +1124,15 @@ mod tests {
     #[test]
     fn dra_slice_drops_each_disabled_field_group_unless_stored() {
         let full = gated_slice();
-        assert_eq!(gated(&full), [true; 3], "the fixture decodes every field");
+        assert_eq!(gated(&full), [true; 4], "the fixture decodes every field");
 
         let mut plain = full.clone();
         drop_disabled_slice(&mut plain, None);
-        assert_eq!(gated(&plain), [false; 3]);
+        assert_eq!(gated(&plain), [false; 4]);
         // What is not gated stays, including the fields whose gate is on
-        // since v1.38: list attributes, `nodeAllocatableResources` and
-        // `skipNodeOperations`.
+        // since v1.38: list attributes and `skipNodeOperations`.
         let device = plain.spec.devices.first().unwrap();
         assert_eq!(device.attributes, full.spec.devices[0].attributes);
-        assert!(device.node_allocatable_resources.is_some());
         assert_eq!(plain.spec.skip_node_operations, ["*"]);
         assert_eq!(device.consumes_counters.len(), 1);
 
@@ -1129,13 +1141,21 @@ mod tests {
         assert_eq!(new, plain);
 
         // One stored group at a time keeps exactly that group.
-        for group in 0..3 {
+        for group in 0..4 {
             let mut old = plain.clone();
             let device = old.spec.devices.first_mut().unwrap();
             let consumption = device.consumes_counters.first_mut().unwrap();
+            // An empty map is not a use.
+            device.node_allocatable_resources = Some(BTreeMap::new());
             match group {
                 0 => consumption.compatibility_groups = vec!["z".to_owned()],
                 1 => old.spec.partition_type_attribute = Some("x".to_owned()),
+                2 => {
+                    device.node_allocatable_resources = Some(BTreeMap::from([(
+                        "memory".to_owned(),
+                        rk_api_resource::NodeAllocatableResource::default(),
+                    )]));
+                }
                 _ => {
                     consumption
                         .counters
@@ -1148,7 +1168,7 @@ mod tests {
             }
             let mut new = full.clone();
             drop_disabled_slice(&mut new, Some(&old));
-            let mut expected = [false; 3];
+            let mut expected = [false; 4];
             if let Some(slot) = expected.get_mut(group) {
                 *slot = true;
             }

@@ -18,9 +18,10 @@ const NOT_NEGATIVE: &str = "must be a non-negative integer";
 /// fields that an older client drops because it does not know them, and every
 /// `observedGeneration` that the write leaves at zero.
 ///
-/// `volumeStatuses` is dropped: `CSIVolumeHealth` and
-/// `DynamicNodeLocalEphemeralVolumes` are off by default, so no stored Pod
-/// has one.
+/// Fields of gates that are off by default are dropped:
+/// `extraNodeAllocatableResources` (`DRANodeAllocatableResources`) unless the
+/// stored Pod has an entry, and `volumeStatuses` (`CSIVolumeHealth`,
+/// `DynamicNodeLocalEphemeralVolumes`), which no stored Pod has.
 ///
 /// Upstream clears a DRA list for an explicit `[]`. A decoded list does not
 /// say whether it was absent or `[]`, so both keep the stored one here.
@@ -36,7 +37,9 @@ pub fn prepare_pod_status_update(new: &mut PodStatus, old: &PodStatus) {
         new.extended_resource_claim_status
             .clone_from(&old.extended_resource_claim_status);
     }
-    if new.extra_node_allocatable_resources.is_empty() {
+    if new.extra_node_allocatable_resources.is_empty()
+        || old.extra_node_allocatable_resources.is_empty()
+    {
         new.extra_node_allocatable_resources
             .clone_from(&old.extra_node_allocatable_resources);
     }

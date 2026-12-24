@@ -297,7 +297,8 @@ fn status_update_preserves_observed_generation() {
 }
 
 /// `podStatusStrategy.PrepareForUpdate`: a client that does not know the DRA
-/// fields does not clear them, and `volumeStatuses` needs an alpha gate.
+/// fields does not clear them, `extraNodeAllocatableResources` is only kept
+/// where the stored Pod uses it, and `volumeStatuses` needs an alpha gate.
 #[test]
 fn status_update_preserves_dra_fields_and_drops_volume_statuses() {
     let one: List<'_> = &[("cpu", "1")];
@@ -334,4 +335,12 @@ fn status_update_preserves_dra_fields_and_drops_volume_statuses() {
     }];
     prepare_pod_status_update(&mut new, &old);
     assert_eq!(new, changed);
+
+    let unused = PodStatus {
+        extra_node_allocatable_resources: vec![],
+        ..old
+    };
+    prepare_pod_status_update(&mut new, &unused);
+    assert!(new.extra_node_allocatable_resources.is_empty());
+    assert_eq!(new.resource_claim_statuses, changed.resource_claim_statuses);
 }
