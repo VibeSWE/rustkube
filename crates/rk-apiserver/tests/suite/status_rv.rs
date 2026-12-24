@@ -139,7 +139,8 @@ fn a_pending_graceful_delete_keeps_the_stored_revision() {
 
 #[test]
 fn a_binding_status_carries_the_bound_pods_revision() {
-    let a = api();
+    // The legacy collection is opt-in.
+    let a = api().with_legacy_core_apis(std::sync::Arc::new(Vec::new));
     let legacy = "/api/v1/namespaces/default/bindings";
     for (name, path) in [
         ("p1", format!("{PODS}/p1/binding")),
