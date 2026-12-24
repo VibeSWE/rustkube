@@ -1,5 +1,5 @@
-# Upstream node e2e (kubernetes/kubernetes test/e2e_node, e2e_node.test v1.37.4, [NodeConformance]) on a
-# single-node RustKube (`sudo rustkube server`, README's quick start) AND on upstream v1.37.4 (the suite
+# Upstream node e2e (kubernetes/kubernetes test/e2e_node, e2e_node.test v1.38.0, [NodeConformance]) on a
+# single-node RustKube (`sudo rustkube server`, README's quick start) AND on upstream v1.38.0 (the suite
 # starting its own apiserver + the upstream kubelet on containerd 2.x) on the same runner type. Only specs
 # that pass upstream and fail on RustKube are gaps (tools/e2e-extended/compare.py); everything that fails
 # on both is the venue.
@@ -7,7 +7,7 @@
 # Phase 1 tests a kubelet the suite does not manage (--start-services=false): no [Serial] / [Disruptive] /
 # [Flaky] / [Alpha] / [Feature:*] spec, and no spec that rewrites the kubelet config, restarts the kubelet,
 # or dials the CRI or podresources sockets (tools/e2e-node/plan.py; tools/e2e-node/classify.py derived the
-# per-spec needs from the v1.37.4 source). The suite reads the kubelet's configuration from
+# per-spec needs from the v1.38.0 source). The suite reads the kubelet's configuration from
 # /api/v1/nodes/<node>/proxy/configz before any spec runs.
 #
 # Free on public-repo GitHub-hosted runners. Gap-finding only: never a qualifying run, never touches
@@ -44,7 +44,7 @@ on:
         type: string
         default: "4"
       upstream:
-        description: "Also run the same shards on upstream v1.37.4 (kubelet + containerd) and diff"
+        description: "Also run the same shards on upstream v1.38.0 (kubelet + containerd) and diff"
         type: boolean
         default: true
       profile:
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           need="tools/e2e-node/plan.py tools/e2e-node/common.sh tools/e2e-node/run-rustkube.sh
-                tools/e2e-node/run-upstream.sh tools/e2e-node/node-conformance-v1.37.4.tsv
+                tools/e2e-node/run-upstream.sh tools/e2e-node/node-conformance-v1.38.0.tsv
                 tools/e2e-extended/plan.py tools/e2e-extended/compare.py"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
           case "$TIER" in default|slow|all|serial|phase2) ;; *) echo "tier must be default, slow, all, serial or phase2"; exit 2 ;; esac
@@ -131,12 +131,12 @@ jobs:
           { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "tier=$TIER"; echo "procs=$procs"; } >> "$GITHUB_OUTPUT"
           echo "testing $want @ $sha (tier $TIER, procs $procs)"
 
-      - name: Fetch upstream e2e_node.test v1.37.4 (sha256-pinned)
+      - name: Fetch upstream e2e_node.test v1.38.0 (sha256-pinned)
         if: steps.ref.outputs.ok == 'true'
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.37.4/kubernetes-test-linux-amd64.tar.gz
-          echo "584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4  kt.tgz" | sha256sum -c -
+          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.38.0/kubernetes-test-linux-amd64.tar.gz
+          echo "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29  kt.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/kt" && tar -xzf kt.tgz -C "$RUNNER_TEMP/kt" kubernetes/test/bin/e2e_node.test && rm kt.tgz
 
       - name: Plan + verify shards (ginkgo dry-run must select exactly the planned specs)
@@ -156,7 +156,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/src" plan
           git archive "$SHA" tools/e2e-node tools/e2e-extended | tar -x -C "$RUNNER_TEMP/src"
           python3 -I "$RUNNER_TEMP/src/tools/e2e-node/plan.py" \
-            --list "$RUNNER_TEMP/src/tools/e2e-node/node-conformance-v1.37.4.tsv" \
+            --list "$RUNNER_TEMP/src/tools/e2e-node/node-conformance-v1.38.0.tsv" \
             --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --out plan \
             --verify-e2e "$RUNNER_TEMP/kt/kubernetes/test/bin/e2e_node.test" --matrix-out matrix.json
           echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
@@ -317,7 +317,7 @@ jobs:
           sudo swapoff -a
           df -h /; nproc; free -g; uname -r
 
-      - name: Run the shard on upstream v1.37.4 (kubelet + containerd)
+      - name: Run the shard on upstream v1.38.0 (kubelet + containerd)
         env:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ needs.resolve.outputs.procs }}
@@ -371,7 +371,7 @@ jobs:
           for d in dl/e2e-node-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
           rc=0  # a regression or an unmatched spec name fails the job, after the report is shown
           python3 -I tools/e2e-extended/compare.py --plan dl/e2e-node-plan/plan.json --rk rk --up up \
-            --title "Node e2e [NodeConformance]: RustKube vs upstream v1.37.4" \
+            --title "Node e2e [NodeConformance]: RustKube vs upstream v1.38.0" \
             --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report || rc=$?
           cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"

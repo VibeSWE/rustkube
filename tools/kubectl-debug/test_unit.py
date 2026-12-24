@@ -78,7 +78,7 @@ def ephemeral_pod(**over: object) -> dict:
 class Slots(unittest.TestCase):
     def test_parse(self) -> None:
         self.assertEqual(gate.parse_slots("1.36, 1.37,1.38"), ["1.36", "1.37", "1.38"])
-        for bad in ("", " , ", "1.37,1.37", "v1.37", "1.37.4", "latest"):
+        for bad in ("", " , ", "1.37,1.37", "v1.37", "1.38.0", "latest"):
             with self.assertRaises(gate.VerificationError, msg=bad):
                 gate.parse_slots(bad)
 

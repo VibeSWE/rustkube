@@ -26,7 +26,7 @@ Every subcommand takes `--rc ~/.cache/rk-rc/<rc>/manifest.json` (validated by rc
   conformance --run-dir D --out F   nightly conformance run dir (META, results.json, SHA256SUMS),
                                     judged by rc.conformance_verdicts(): META SHA must be the RC
                                     commit and every listed binary must match the manifest.
-                                    result=pass only for a full/complete 462/462 run.
+                                    result=pass only for a full/complete 467/467 run.
   chaos       --report R --out F    tools/crash-powerloss `--report-out` JSON. Its recorded
                                     rustkube-server-single sha256 (and its `rc` block, when
                                     present) must match the RC. result=pass only when the report

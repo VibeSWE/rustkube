@@ -168,10 +168,10 @@ COREDNS_GATE = TOOLS / "coredns-stock" / "test_coredns_stock.py"
 
 GATE = "test-metrics-server-apiservice"
 DESCRIPTION = "Phase-2 gate test-metrics-server-apiservice: stock metrics-server through APIService aggregation."
-K8S_VERSION = "v1.37.4"
+K8S_VERSION = "v1.38.0"
 RUSTKUBE_GIT_COMMIT = "rustkube"
 RUSTKUBE_COMPILER = "rustc"
-RUSTKUBE_MINOR = "37"
+RUSTKUBE_MINOR = "38"
 
 MS_REPO = "registry.k8s.io/metrics-server/metrics-server"
 MS_NS = "kube-system"

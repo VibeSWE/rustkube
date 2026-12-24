@@ -289,7 +289,7 @@ fn check_detects_stale_missing_and_unexpected_files() {
 #[test]
 fn tampered_ir_is_rejected() {
     let t = scratch_repo("ir", true);
-    let p = t.root.join("apigen/ir/v1.37.4/rbac_v1.json");
+    let p = t.root.join("apigen/ir/v1.38.0/rbac_v1.json");
     let s = fs::read_to_string(&p)
         .expect("read")
         .replacen("\"Role\"", "\"Rolf\"", 1);
@@ -678,7 +678,7 @@ fn main() {
     assert!(apps_v1::kind_by_plural("deployments").is_some());
     assert_eq!(rk_api_apps::generated::schema_of(ObjectMeta::MSG).map(|s| s.name), Some("ObjectMeta"));
     assert_eq!(rk_api_apps::generated::schema_of(Pod::MSG).map(|s| s.name), Some("Pod"));
-    assert_eq!(rk_api_meta::generated::KUBERNETES_VERSION, "v1.37.4");
+    assert_eq!(rk_api_meta::generated::KUBERNETES_VERSION, "v1.38.0");
     println!("apigen smoke ok");
 }
 "#;
@@ -851,12 +851,12 @@ fn kinds_are_sorted_by_plural() {
 #[test]
 fn check_reports_unexpected_ir_files_and_write_keeps_them() {
     let t = scratch_repo("irextra", true);
-    let extra = t.root.join("apigen/ir/v1.37.4/stray.json");
+    let extra = t.root.join("apigen/ir/v1.38.0/stray.json");
     fs::write(&extra, "{}\n").expect("write");
     let o = xtask(&["--check"], &t.root);
     assert!(!o.status.success());
     assert!(
-        text(&o).contains("unexpected: apigen/ir/v1.37.4/stray.json"),
+        text(&o).contains("unexpected: apigen/ir/v1.38.0/stray.json"),
         "{}",
         text(&o)
     );
@@ -899,7 +899,7 @@ fn manifest_rejects_root_dot_and_nested_out_dirs() {
         ("..", "`..`"),
         ("crates/rk-api-core", "nested"),
         ("crates/rk-api-core/src/generated/.", "nested"),
-        ("apigen/ir/v1.37.4", "IR directory"),
+        ("apigen/ir/v1.38.0", "IR directory"),
     ] {
         let t = scratch_repo("manifest", true);
         write_manifest(&t.root, |v| {
@@ -912,7 +912,7 @@ fn manifest_rejects_root_dot_and_nested_out_dirs() {
         }
         // Nothing outside the generator's directories was touched.
         assert!(t.root.join("apigen/manifest.json").exists());
-        assert!(t.root.join("apigen/ir/v1.37.4/index.json").exists());
+        assert!(t.root.join("apigen/ir/v1.38.0/index.json").exists());
     }
 }
 
@@ -974,7 +974,7 @@ fn refuses_symlinked_output_dirs_and_files() {
 fn refuses_symlinked_ir() {
     use std::os::unix::fs::symlink;
     let t = scratch_repo("symir", true);
-    let p = t.root.join("apigen/ir/v1.37.4/rbac_v1.json");
+    let p = t.root.join("apigen/ir/v1.38.0/rbac_v1.json");
     let copy = t.root.join("rbac_v1.json");
     fs::rename(&p, &copy).expect("mv");
     symlink(&copy, &p).expect("symlink");
@@ -986,7 +986,7 @@ fn refuses_symlinked_ir() {
 #[test]
 fn ir_index_group_files_are_confined() {
     let t = scratch_repo("irpath", true);
-    let p = t.root.join("apigen/ir/v1.37.4/index.json");
+    let p = t.root.join("apigen/ir/v1.38.0/index.json");
     let s = fs::read_to_string(&p).expect("read").replacen(
         "\"rbac_v1.json\"",
         "\"../../manifest.json\"",
@@ -1114,7 +1114,7 @@ fn refresh_sh_validates_k8s_tag_before_touching_anything() {
         (rel.as_str(), "K8S_TAG must match"),
         ("../../../../tmp/victim", "K8S_TAG must match"),
         ("v1.37", "K8S_TAG must match"),
-        ("v1.37.4\nx", "K8S_TAG must match"),
+        ("v1.38.0\nx", "K8S_TAG must match"),
         ("v1.36.0", "does not match go.mod"),
     ] {
         let o = Command::new("bash")

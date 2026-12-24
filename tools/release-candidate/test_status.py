@@ -243,13 +243,13 @@ class TestRecordConformance(unittest.TestCase):
         self.assertEqual(v["conformance-70-run"], "FAIL")
 
     def test_negative_notrun_spec_is_incomplete(self) -> None:
-        v = self._verdicts(passed=461, notrun=1)
+        v = self._verdicts(passed=466, notrun=1)
         self.assertEqual((v["conformance-70-run"], v["conformance-100-run"]), ("INCOMPLETE", "INCOMPLETE"))
 
     def test_negative_interrupted_or_unscheduled_spec_is_incomplete(self) -> None:
         for st in ("interrupted", "unscheduled"):
             with self.subTest(st=st):
-                v = self._verdicts(passed=461, notrun=1, notrun_status=st)
+                v = self._verdicts(passed=466, notrun=1, notrun_status=st)
                 self.assertEqual((v["conformance-70-run"], v["conformance-100-run"]), ("INCOMPLETE", "INCOMPLETE"))
 
     def test_negative_partial_or_stopped_run_is_incomplete(self) -> None:
@@ -328,16 +328,16 @@ class TestRecordConformance(unittest.TestCase):
 
     def test_cli_incomplete_run_recorded_but_never_counts(self) -> None:
         for _ in range(2):
-            rd = _conf_run(self.runs, self.rc, passed=461, notrun=1)
+            rd = _conf_run(self.runs, self.rc, passed=466, notrun=1)
             self.assertEqual(rc_mod.main(["record-conformance", "--rc", str(self.rc), "--run-dir", str(rd)]), 0)
         gates = rc_mod.rc_status(self.rc)["gates"]
         g70, g100 = gates["conformance-70"], gates["conformance-100"]
         self.assertEqual((g70["qualified"], g70["runs"], g70["latest_verdict"]), (False, 2, "INCOMPLETE"))
-        # conformance-100 records only a full 462/462 pass (supervisor ruling 2026-12-08)
+        # conformance-100 records only a full 467/467 pass (supervisor ruling 2026-12-08)
         self.assertEqual((g100["qualified"], g100["runs"]), (False, 0))
 
     def test_cli_460_of_462_records_70_only_never_a_blocking_100_fail(self) -> None:
-        rd = _conf_run(self.runs, self.rc, passed=460)
+        rd = _conf_run(self.runs, self.rc, passed=465)
         self.assertEqual(rc_mod.main(["record-conformance", "--rc", str(self.rc), "--run-dir", str(rd)]), 0)
         gates = rc_mod.rc_status(self.rc)["gates"]
         self.assertEqual(gates["conformance-70"]["runs"], 1)

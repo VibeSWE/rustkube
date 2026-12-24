@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # rk-test-cmd.sh - run one plan.py shard of the upstream kubectl command suite (kubernetes test/cmd
-# v1.37.4, unmodified scripts) against a single-node `rustkube server` instead of kube-apiserver +
+# v1.38.0, unmodified scripts) against a single-node `rustkube server` instead of kube-apiserver +
 # kube-controller-manager. rk-driver.sh mirrors upstream hack/make-rules/test-cmd.sh; every
 # difference is listed in deviations.json. The upstream baseline is upstream-test-cmd.sh.
 #

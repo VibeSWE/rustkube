@@ -63,8 +63,8 @@ pub const SECCOMP_POD_ANNOTATION: &str = "seccomp.security.alpha.kubernetes.io/p
 pub const SECCOMP_CONTAINER_ANNOTATION_PREFIX: &str =
     "container.seccomp.security.alpha.kubernetes.io/";
 
-/// Latest policy minor version this implementation knows (`v1.37`).
-pub const LATEST_MINOR: u16 = 37;
+/// Latest policy minor version this implementation knows (`v1.38`).
+pub const LATEST_MINOR: u16 = 38;
 
 /// Pod Security Admission exemptions (upstream
 /// `PodSecurityConfiguration.exemptions`).
@@ -208,7 +208,7 @@ impl Version {
         let bad = || {
             (
                 Self::LATEST,
-                "must be 'latest' or of the form v1.x, e.g. v1.37".to_owned(),
+                "must be 'latest' or of the form v1.x, e.g. v1.38".to_owned(),
             )
         };
         let minor = s.strip_prefix("v1.").ok_or_else(bad)?;

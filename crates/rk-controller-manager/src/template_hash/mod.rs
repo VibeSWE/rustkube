@@ -1,6 +1,6 @@
 //! Byte-exact upstream `pod-template-hash` (`controller.ComputeHash`).
 //!
-//! Upstream (`pkg/controller/controller_utils.go:1395-1407` at v1.37.3):
+//! Upstream (`pkg/controller/controller_utils.go:1395-1407` at v1.38.0):
 //!
 //! ```go
 //! hasher := fnv.New32a()
@@ -25,7 +25,7 @@
 //! * map keys are sorted by their string form.
 //!
 //! The Go field order, Go field names and Go type strings come from the
-//! checked-in apigen IR (`apigen/ir/v1.37.3`), compiled into
+//! checked-in apigen IR (`apigen/ir/v1.38.0`), compiled into
 //! [`spew_table`] (regenerated and drift-checked by
 //! `template_hash::tests::spew_table_is_generated_from_apigen_ir`).
 //!

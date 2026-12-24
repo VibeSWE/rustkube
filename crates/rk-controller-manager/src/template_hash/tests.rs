@@ -16,7 +16,7 @@ use crate::workloads::history::{
     daemon_revision_patch, hash_controller_revision, revision_hash, revision_patch,
 };
 
-/// Output of `tools/pod-template-hash-golden/run.sh` (upstream v1.37.3
+/// Output of `tools/pod-template-hash-golden/run.sh` (upstream v1.38.0
 /// `controller.ComputeHash` after a protobuf round trip, as KCM sees it).
 const GOLDEN: &str = include_str!("testdata/golden.json");
 /// The input corpus the golden file was generated from.
@@ -24,7 +24,7 @@ const CORPUS: &str = include_str!("testdata/corpus.json");
 /// Checked-in generated table.
 const TABLE: &str = include_str!("spew_table.rs");
 /// IR the table is generated from.
-const IR_TAG: &str = "v1.37.4";
+const IR_TAG: &str = "v1.38.0";
 
 fn decode(template: &Value) -> PodTemplateSpec {
     let raw = serde_json::to_vec(template).unwrap();
@@ -138,7 +138,7 @@ fn cd4_golden_vectors_match_upstream_compute_hash() {
 /// `getPatch` bytes (`pkg/controller/daemon/update.go:505-526`), and
 /// `history.HashControllerRevision` (`pkg/controller/history/controller_history.go:134-146`,
 /// both with `probe == nil` and decimal `collisionCount`) match real upstream
-/// v1.37.3 byte for byte.
+/// v1.38.0 byte for byte.
 #[test]
 fn cd4_golden_vectors_match_upstream_controller_revision_patch_and_hash() {
     let cases = golden();

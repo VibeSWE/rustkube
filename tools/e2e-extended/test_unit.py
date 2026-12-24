@@ -17,7 +17,7 @@ sys.path.insert(0, HERE)
 import compare  # noqa: E402
 import plan  # noqa: E402
 
-LIST = os.path.join(REPO, "tools", "e2e-disruptive", "upstream-e2e-v1.37.4-list-tests.txt")
+LIST = os.path.join(REPO, "tools", "e2e-disruptive", "upstream-e2e-v1.38.0-list-tests.txt")
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-extended.yml")
 
 
@@ -75,7 +75,7 @@ class PlanTest(unittest.TestCase):
         cls.names = plan.read_list(LIST)
 
     def test_source_list(self):
-        self.assertEqual(len(self.names), 3206)
+        self.assertEqual(len(self.names), 3303)
 
     def test_tiers_disjoint_and_all_is_union(self):
         d = {n for n in self.names if plan.in_tier(n, "default")}
@@ -88,9 +88,9 @@ class PlanTest(unittest.TestCase):
         self.assertGreater(len(d), 1070)
         self.assertGreater(len(f), 125)
         for feat in ("InPlacePodVerticalScaling", "VolumeAttributesClass",
-                     "UserNamespacesSupport", "SupplementalGroupsPolicy",
+                     "UserNamespacesSupport",
                      "EnvFiles", "SCTPConnectivity", "StorageCapacityScoring",
-                     "PodLevelResources", "LocalhostNodePorts"):
+                     "LocalhostNodePorts"):
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in a), f"missing graduated Feature:{feat}")
         self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in (a | f)))
         self.assertFalse(any("[Alpha]" in n or "[Feature:OffByDefault]" in n or "[Feature:SELinux]" in n for n in f))
@@ -305,7 +305,7 @@ class PinsTest(unittest.TestCase):
             wf = f.read()
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "--verify-e2e", "nightly-2n.sh",
-                       "584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4",
+                       "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29",
                        "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
 

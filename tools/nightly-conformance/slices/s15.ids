@@ -4,6 +4,7 @@
 [sig-api-machinery] MutatingAdmissionPolicy [Privileged:ClusterAdmin] should mutate a Deployment [Conformance]
 [sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a replication controller. [Conformance]
 [sig-api-machinery] Watchers should be able to start watching from a specific resource version [Conformance]
+[sig-api-machinery] WebSocket streaming port forwarding over the WebSocket tunnel should forward to a server listening on localhost [LinuxOnly] [Conformance]
 [sig-apps] Daemon set should update pod when spec was updated and update strategy is RollingUpdate [Conformance] [Serial]
 [sig-apps] Job should allow to use a pod failure policy to ignore failure matching on DisruptionTarget condition [Conformance]
 [sig-apps] ReplicaSet should list and delete a collection of ReplicaSets [Conformance]

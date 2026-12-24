@@ -51,8 +51,8 @@ PIN = VERSIONS["kube-state-metrics"]
 TYPES: dict[str, str] = dict(PIN["default_resources"])
 RUSTKUBE_VERSION = {
     "major": "1",
-    "minor": "37",
-    "gitVersion": "v1.37.4",
+    "minor": "38",
+    "gitVersion": "v1.38.0",
     "gitCommit": "rustkube",
     "gitTreeState": "clean",
     "goVersion": "rustc",

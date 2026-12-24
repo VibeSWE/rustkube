@@ -1,7 +1,7 @@
 {
   "comment": "Pins for the Phase-2 gate test-sonobuoy-quick. Sonobuoy archive SHA-256s are the publisher's own sonobuoy_<v>_checksums.txt (whose own digest is checksums_sha256, as reported by the GitHub release asset API); binary_sha256 is the SHA-256 of the `sonobuoy` member extracted from the verified archive. All values were re-derived from the downloaded bytes on 2026-12-05. v0.57.6 (published 2026-12-04) is deliberately not used yet: pin a release only after it has been public for at least two weeks. Image digests are the multi-arch index digests served by the registries for the given tags (manifest bytes re-hashed locally). kubectl comes from the kubectl-skew-harness pin file (slot 1.37 = v1.37.3).",
   "resolved_on": "2026-12-05",
-  "kubernetes_version": "v1.37.4",
+  "kubernetes_version": "v1.38.0",
   "sonobuoy": {
     "version": "v0.57.5",
     "release_url": "https://github.com/vmware-tanzu/sonobuoy/releases/tag/v0.57.5",
@@ -23,7 +23,7 @@
     }
   },
   "images": {
-    "conformance": "registry.k8s.io/conformance:v1.37.4@sha256:3ca82e54af4debd3cdfe34553932842bc7418f4c4a4e6a1415014005de5cbe31",
+    "conformance": "registry.k8s.io/conformance:v1.38.0@sha256:c0986eb42de15965dd6809850e580e2a275c37feb95f4f4bf1e06a4e97b56038",
     "sonobuoy": "sonobuoy/sonobuoy:v0.57.5@sha256:7a65a613a53017dfbe674f61890f8f5b16b4a8085286f625eeb42b6ae64c48b8",
     "systemd_logs": "sonobuoy/systemd-logs:v0.4@sha256:0b8b2b7b43b03f7db26e7e4b99be402495b77b496f5a5b0425b3c226bc1e9cbd"
   },

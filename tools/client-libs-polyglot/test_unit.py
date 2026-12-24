@@ -73,7 +73,7 @@ def good_steps(lang: str, ns: str, identity: dict | None = None, skip_pod_io: bo
     identity = identity or IDENTITY
     expected_sa = rp._expected_rbac_user(run_id)
     ev = {
-        "version": dict(identity, gitVersion="v1.37.4"),
+        "version": dict(identity, gitVersion="v1.38.0"),
         "discovery": {"has_core_v1": True, "has_apps": True, "has_configmaps": True},
         "openapi_v3": {"configmap_schema": True},
         "namespace_create": {"namespace": ns, "uid": ns_uid, "http_status": 201, "nonce_label_verified": True},
@@ -799,7 +799,7 @@ class TestDriverSources(unittest.TestCase):
         stripped_elf = make_minimal_elf64([(".text", 1), (".rodata", 1)])
         unstripped_elf = make_minimal_elf64([(".text", 1), (".symtab", 2)])
         debug_sec_elf = make_minimal_elf64([(".text", 1), (".debug_info", 1)])
-        good_ver = lambda _argv: "rustkube-server-single 0.1.0 (kubernetes v1.37.4)"  # noqa: E731
+        good_ver = lambda _argv: "rustkube-server-single 0.1.0 (kubernetes v1.38.0)"  # noqa: E731
 
         # Stripped release ELF with valid --version -> positive provenance (even if relocated)
         p_ok = unk_dir / "rustkube-server-single"
@@ -822,9 +822,9 @@ class TestDriverSources(unittest.TestCase):
         # Bad --version outputs rejected even on stripped ELF in release/
         p_rel = rel_dir / "rustkube-server-single"
         p_rel.write_bytes(stripped_elf)
-        for bad_ver in ("", "rustkube-server-single 0.1.0-debug (kubernetes v1.37.4)",
-                        "rustkube-server-single 0.1.0-dirty (kubernetes v1.37.4)",
-                        "rustkube-server-single unknown (kubernetes v1.37.4)",
+        for bad_ver in ("", "rustkube-server-single 0.1.0-debug (kubernetes v1.38.0)",
+                        "rustkube-server-single 0.1.0-dirty (kubernetes v1.38.0)",
+                        "rustkube-server-single unknown (kubernetes v1.38.0)",
                         "some-other-binary 1.0.0"):
             with self.subTest(bad_ver=bad_ver):
                 pr = rp.inspect_binary_provenance(p_rel, run=lambda _a, v=bad_ver: v)
@@ -1155,7 +1155,7 @@ class TestBootShippedBinary(OrchestratorHarness):
                 import os, pathlib, sys, time
                 args = sys.argv[1:]
                 if args == ["--version"]:
-                    print("rustkube-server-single 0.1.0 (kubernetes v1.37.4)")
+                    print("rustkube-server-single 0.1.0 (kubernetes v1.38.0)")
                     sys.exit(0)
                 val = lambda f: args[args.index(f) + 1]
                 out = pathlib.Path(val("--data-dir")) / "admin.kubeconfig"
@@ -1169,7 +1169,7 @@ class TestBootShippedBinary(OrchestratorHarness):
                 import os, sys
                 args = sys.argv[1:]
                 if args == ["--version"]:
-                    print("rustkube-server-single 0.1.0 (kubernetes v1.37.4)")
+                    print("rustkube-server-single 0.1.0 (kubernetes v1.38.0)")
                     sys.exit(0)
                 val = lambda f: args[args.index(f) + 1]
                 if args[:2] != ["server", "--single-node"]:
@@ -1699,7 +1699,7 @@ class TestAstraR3Blockers(OrchestratorHarness):
         b = d / "rustkube-server-single"
         b.write_text(f"#!{sys.executable}\nimport sys\n"
                      "if sys.argv[1:] == ['--version']:\n"
-                     "    print('rustkube-server-single 0.1.0 (kubernetes v1.37.4)'); sys.exit(0)\n"
+                     "    print('rustkube-server-single 0.1.0 (kubernetes v1.38.0)'); sys.exit(0)\n"
                      "sys.exit(3)\n")
         b.chmod(0o755)
         code, rep = self.run_orch("--ready-timeout", "10", langs={"python": "good"}, target=["--bin-dir", str(d)])

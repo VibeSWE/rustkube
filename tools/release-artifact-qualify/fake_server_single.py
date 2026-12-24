@@ -27,7 +27,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 ENV = os.environ
-KUBE_VERSION = ENV.get("FAKE_KUBE_VERSION", "v1.37.4")
+KUBE_VERSION = ENV.get("FAKE_KUBE_VERSION", "v1.38.0")
 # Mirrors rustkube-server-single main.rs: printed ONLY on the graceful path after the
 # SIGINT/SIGTERM handler cancelled the run (qualify_artifact.GRACEFUL_SHUTDOWN_LINE).
 GRACEFUL_SHUTDOWN_LINE = "rustkube-server-single stopped"
@@ -112,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/version":
             self.send_json(200, {
-                "major": "1", "minor": "37", "gitVersion": KUBE_VERSION,
+                "major": "1", "minor": "38", "gitVersion": KUBE_VERSION,
                 "gitCommit": ENV.get("FAKE_GIT_COMMIT", "rustkube"),
                 "compiler": ENV.get("FAKE_COMPILER", "rustc"), "platform": "linux/amd64",
             })

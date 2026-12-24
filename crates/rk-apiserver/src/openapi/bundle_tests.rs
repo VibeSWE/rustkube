@@ -11,7 +11,7 @@ fn gz(data: &[u8]) -> Vec<u8> {
 fn sample_v2() -> Value {
     json!({
         "swagger": "2.0",
-        "info": { "title": "Kubernetes", "version": "v1.37.4" },
+        "info": { "title": "Kubernetes", "version": "v1.38.0" },
         "paths": {
             "/api/v1/namespaces/{namespace}/pods": { "get": { "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.core.v1.PodList" } } }, "parameters": [{ "$ref": "#/parameters/limit-1NfNmdNH" }] } },
             "/api/v1/namespaces/{namespace}/pods/{name}/log": { "get": { "responses": {} } },

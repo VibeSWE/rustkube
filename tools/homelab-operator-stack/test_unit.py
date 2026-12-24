@@ -117,7 +117,7 @@ FAKE_KEY_PEM = (
     + base64.b64encode(b"SYNTHETIC-TEST-ONLY-NOT-A-REAL-PRIVATE-KEY-0123456789").decode()
     + "\n-----END PRIVATE KEY-----\n"
 )
-RK_VERSION = {"major": "1", "minor": "37", "gitVersion": "v1.37.4-rustkube", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
+RK_VERSION = {"major": "1", "minor": "38", "gitVersion": "v1.38.0-rustkube", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
 K3S_VERSION = {"major": "1", "minor": "37", "gitVersion": "v1.37.3+k3s1", "gitCommit": "0123456789abcdef", "compiler": "gc", "platform": "linux/amd64"}
 # A REAL source kubeconfig file (the harness parses it before kubectl ever
 # sees it); its path carries a sentinel so disclosure tests can find leaks.

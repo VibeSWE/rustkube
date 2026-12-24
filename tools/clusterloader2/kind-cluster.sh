@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# kind-cluster.sh - upstream side of the clusterloader2 harness: an upstream Kubernetes v1.37.4
+# kind-cluster.sh - upstream side of the clusterloader2 harness: an upstream Kubernetes v1.38.0
 # control plane (one kind node: kube-apiserver, one etcd member, kube-scheduler,
 # kube-controller-manager; NoSchedule-tainted like the RustKube --disable-agent server) plus N
 # kubemark hollow nodes (upstream kubelet code with an in-memory CRI) running as host processes,

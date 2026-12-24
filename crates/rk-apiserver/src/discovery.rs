@@ -22,7 +22,7 @@ use crate::catalog::{ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo};
 use crate::error::{ApiError, ApiResult};
 
 /// Kubernetes version this server implements.
-pub const KUBE_VERSION: &str = "v1.37.4";
+pub const KUBE_VERSION: &str = "v1.38.0";
 
 const _: () = {
     let mut a = KUBE_VERSION.as_bytes();
@@ -214,11 +214,11 @@ pub fn platform() -> &'static str {
 pub fn version_json() -> Vec<u8> {
     let v = serde_json::json!({
         "major": "1",
-        "minor": "37",
+        "minor": "38",
         "emulationMajor": "1",
-        "emulationMinor": "37",
+        "emulationMinor": "38",
         "minCompatibilityMajor": "1",
-        "minCompatibilityMinor": "36",
+        "minCompatibilityMinor": "37",
         "gitVersion": KUBE_VERSION,
         "gitCommit": "rustkube",
         "gitTreeState": "clean",
@@ -773,7 +773,7 @@ mod tests {
         assert!(
             String::from_utf8(version_json())
                 .unwrap()
-                .contains("v1.37.4")
+                .contains("v1.38.0")
         );
     }
 

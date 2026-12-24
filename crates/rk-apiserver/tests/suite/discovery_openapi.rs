@@ -504,7 +504,7 @@ fn openapi_v2_json_protobuf_gzip_and_304() {
     let etag = header(&j, "ETag").unwrap().to_owned();
     let doc = body_json(&j);
     assert_eq!(doc["swagger"], "2.0");
-    assert_eq!(doc["info"]["version"], "v1.37.4");
+    assert_eq!(doc["info"]["version"], "v1.38.0");
     let pod = &doc["definitions"]["io.k8s.api.core.v1.Pod"];
     assert_eq!(
         pod["x-kubernetes-group-version-kind"],
@@ -564,7 +564,7 @@ fn openapi_v2_json_protobuf_gzip_and_304() {
     let info = bytes_of(d, 2)[0];
     assert_eq!(
         (str_of(info, 1), str_of(info, 2)),
-        ("Kubernetes", "v1.37.4")
+        ("Kubernetes", "v1.38.0")
     );
     let paths = bytes_of(d, 8)[0];
     let pods_path = named(paths, 2, "/api/v1/namespaces/{namespace}/pods").unwrap();
@@ -779,7 +779,7 @@ fn upstream_like_bundle() -> Vec<u8> {
         "openapi_v2": v2,
         "openapi_v3": {
             "apis/apps/v1": apps_v3,
-            "apis/storagemigration.k8s.io/v1beta1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.4" }, "paths": {} }
+            "apis/storagemigration.k8s.io/v1beta1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.38.0" }, "paths": {} }
         }
     });
     gz(&serde_json::to_vec(&bundle).unwrap())
@@ -1730,7 +1730,7 @@ fn openapi_v3_group_versions_serve_gnostic_protobuf() {
         let info = bytes_of(d, 2)[0];
         assert_eq!(
             (str_of(info, 1), str_of(info, 6)),
-            ("Kubernetes", "v1.37.4")
+            ("Kubernetes", "v1.38.0")
         );
         let paths = bytes_of(d, 4)[0];
         assert_eq!(

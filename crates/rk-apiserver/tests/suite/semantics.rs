@@ -1314,7 +1314,7 @@ fn routing_discovery_and_health() {
     );
     let (c, v) = req(&a, Method::Get, "/version", Value::Null);
     assert_eq!(c, 200);
-    assert_eq!(v["gitVersion"], "v1.37.4");
+    assert_eq!(v["gitVersion"], "v1.38.0");
     let (c, v) = req(&a, Method::Get, "/api", Value::Null);
     assert_eq!(c, 200);
     assert_eq!(v["versions"], json!(["v1"]));

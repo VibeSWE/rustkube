@@ -366,13 +366,13 @@ class GatesTest(unittest.TestCase):
 
     @staticmethod
     def _line(sha: str, passed: int, reg: int, mode: str = "full", status: str = "complete", qual: str = "1") -> str:
-        return (f"2026-01-01\t{sha}\t{passed}/462\tregressions={reg}\tnew=0\tmode={mode}\tstatus={status}\tdir=d"
+        return (f"2026-01-01\t{sha}\t{passed}/467\tregressions={reg}\tnew=0\tmode={mode}\tstatus={status}\tdir=d"
                 + (f"\tqualifying={qual}" if qual else ""))
 
     def test_negative_non_qualifying_runs_never_count(self) -> None:
         for qual in ("0", ""):  # an iteration (non-RC) run, and a pre-policy-19 line without the field
             with self.subTest(qual=qual):
-                out = self._gates([self._line("aaaaaaaa", 462, 0, qual=qual), self._line("aaaaaaaa", 462, 0, qual=qual)])
+                out = self._gates([self._line("aaaaaaaa", 467, 0, qual=qual), self._line("aaaaaaaa", 467, 0, qual=qual)])
                 self.assertIn("conformance-70: not yet (0 full run(s)", out)
                 self.assertNotIn("READY", out)
 
@@ -392,17 +392,17 @@ class GatesTest(unittest.TestCase):
         self.assertIn("conformance-70: not yet", out)
 
     def test_incomplete_lines_never_count(self) -> None:
-        inc = "2026-01-01\teeeeeeee\t462/462\tregressions=-\tnew=-\tmode=full\tstatus=incomplete\tdir=d\tqualifying=1"
+        inc = "2026-01-01\teeeeeeee\t462/467\tregressions=-\tnew=-\tmode=full\tstatus=incomplete\tdir=d\tqualifying=1"
         out = self._gates([inc, inc.replace("eeeeeeee", "ffffffff")])
         self.assertIn("conformance-70: not yet (0 full run(s)", out)
-        self.assertIn("latest full run 0/462", out)
+        self.assertIn("latest full run 0/467", out)
 
     def test_hundred_needs_same_build(self) -> None:
-        out = self._gates([self._line("aaaaaaaa", 462, 0)])
+        out = self._gates([self._line("aaaaaaaa", 467, 0)])
         self.assertIn("1 of 2: confirm with a second full run on aaaaaaaa", out)
-        out = self._gates([self._line("aaaaaaaa", 462, 0), self._line("aaaaaaaa", 462, 0)])
+        out = self._gates([self._line("aaaaaaaa", 467, 0), self._line("aaaaaaaa", 467, 0)])
         self.assertIn("conformance-100: READY", out)
-        out = self._gates([self._line("aaaaaaaa", 462, 0), self._line("bbbbbbbb", 462, 0)])
+        out = self._gates([self._line("aaaaaaaa", 467, 0), self._line("bbbbbbbb", 467, 0)])
         self.assertNotIn("conformance-100: READY", out)
 
     def test_help(self) -> None:
@@ -606,7 +606,7 @@ class AnalyzeTest(unittest.TestCase):
             self.assertIn("Qualifying | no", summary)
 
     def _ledger_toml(self, statuses: dict[str, str]) -> str:
-        head = 'schema_version = 1\nkubernetes_version = "v1.37.4"\nwire_content_type = "application/vnd.kubernetes.protobuf"\n'
+        head = 'schema_version = 1\nkubernetes_version = "v1.38.0"\nwire_content_type = "application/vnd.kubernetes.protobuf"\n'
         return head + "".join(f'\n[[tests]]\nid = "{i}"\nstatus = "{statuses.get(i, "pending")}"\ntrack = "t"\n'
                               for i in self.IDS)
 
@@ -718,7 +718,7 @@ class MiscTest(unittest.TestCase):
                 seen[i] = sl
                 self.assertIn("[Conformance]", i)
                 self.assertTrue(rx.search(i), f"{sl}.regex does not focus {i}")
-        self.assertEqual(len(seen), 462)
+        self.assertEqual(len(seen), 467)
         for i in (HERE / "multinode.txt").read_text().splitlines():
             self.assertIn(i, seen)
 

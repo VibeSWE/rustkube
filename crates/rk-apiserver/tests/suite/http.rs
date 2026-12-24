@@ -313,7 +313,7 @@ fn http1_and_http2_crud_watch_and_negotiation() {
             // Non-resource endpoints.
             let (code, _, b) = c.req("GET", "/version", &[], Vec::new()).await;
             assert_eq!(code, 200);
-            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["gitVersion"], "v1.37.4");
+            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["gitVersion"], "v1.38.0");
             for (p, body) in [("/healthz", "ok"), ("/livez", "ok"), ("/readyz", "ok"), ("/livez/ping", "ok")] {
                 let (code, h, b) = c.req("GET", p, &[], Vec::new()).await;
                 assert_eq!((code, &b[..]), (200, body.as_bytes()), "{p}");

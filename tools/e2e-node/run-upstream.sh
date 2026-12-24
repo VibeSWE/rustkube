@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # run-upstream.sh - the upstream baseline of .github/workflows/e2e-node.yml: one plan.py shard of the
-# node e2e suite (e2e_node.test v1.37.4, [NodeConformance]) on the same runner type, with the suite
+# node e2e suite (e2e_node.test v1.38.0, [NodeConformance]) on the same runner type, with the suite
 # starting its own services the way upstream's local node e2e does (--start-services: in-process
-# etcd + kube-apiserver + namespace controller, the upstream v1.37.4 kubelet under systemd-run) on a
+# etcd + kube-apiserver + namespace controller, the upstream v1.38.0 kubelet under systemd-run) on a
 # pinned containerd 2.x + runc + CNI bridge. Same ginkgo/e2e_node.test flags as run-rustkube.sh
 # (common.sh run_suite).
 #
@@ -14,7 +14,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tools/e2e-node/common.sh
 . "$HERE/common.sh"
-KUBELET_SHA256=a5ff029af81e589483737d40bf1e1a755bdee0cc84eebddcb270999cfbe209cf
+KUBELET_SHA256=5d0162dbabbb0bb933e77032e488ed1f96b7276f9d52d5e1d0d6034d31ab5c44
 CONTAINERD_VER=2.3.8
 CONTAINERD_SHA256=71ff9e76ddf3091f3e8a19dac67a13ebdaa2c3c6d1202b582d30321208fe6597
 RUNC_VER=v1.4.4

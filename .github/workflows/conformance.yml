@@ -1,4 +1,4 @@
-# Upstream v1.37.4 [Conformance] suite (462 specs) on a two-node RustKube cluster, on a free
+# Upstream v1.38.0 [Conformance] suite (467 specs) on a two-node RustKube cluster, on a free
 # GitHub-hosted runner (public repo). Same venue and harness as the gboat runs: two systemd-nspawn
 # nodes (tools/nightly-conformance/setup-nspawn.sh) driven by tools/nightly-conformance/nightly-2n.sh.
 #
@@ -42,7 +42,7 @@ on:
         options: [gate, release]
         default: gate
       focus:
-        description: "Optional ginkgo focus regex for a partial run (empty = all 462 [Conformance] specs)"
+        description: "Optional ginkgo focus regex for a partial run (empty = all 467 [Conformance] specs)"
         type: string
         default: ""
       procs:
@@ -110,7 +110,7 @@ jobs:
           fi
           git worktree add -q --detach state HEAD && cd state || exit 0
           git checkout -q --orphan conformance-status && git rm -rfq . || exit 0
-          echo '{"color": "lightgrey", "label": "conformance v1.37.4", "message": "no complete run", "schemaVersion": 1}' > badge.json
+          echo '{"color": "lightgrey", "label": "conformance v1.38.0", "message": "no complete run", "schemaVersion": 1}' > badge.json
           echo '{"latest": null, "last_complete": null, "note": "created by conformance.yml; filled by the first full run on main", "schema": 1}' > status.json
           git add badge.json status.json
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \

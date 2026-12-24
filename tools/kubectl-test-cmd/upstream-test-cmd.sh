@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # upstream-test-cmd.sh - the upstream baseline: runs upstream's own, unmodified
-# hack/make-rules/test-cmd.sh (kube-apiserver + kube-controller-manager v1.37.4 release binaries on
+# hack/make-rules/test-cmd.sh (kube-apiserver + kube-controller-manager v1.38.0 release binaries on
 # etcd, exactly its flags: token auth file, RBAC,AlwaysAllow, its admission set) for one plan.py
 # shard (WHAT tokens), so a function that passes here and fails on RustKube (rk-test-cmd.sh) is a
 # RustKube gap, not the venue.

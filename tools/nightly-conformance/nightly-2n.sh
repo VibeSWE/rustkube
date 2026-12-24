@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nightly-2n.sh - the full upstream v1.37.4 [Conformance] suite (all 462 specs, ONE ginkgo run) on a
+# nightly-2n.sh - the full upstream v1.38.0 [Conformance] suite (all 467 specs, ONE ginkgo run) on a
 # two-node RustKube cluster, so the 2 multi-node specs run too. It replaces that night's nightly.sh run
 # and records into the same ledger, ratchet.log and gates.
 #
@@ -179,7 +179,7 @@ san() { ssh "${SSHO[@]}" "$AN" "$@"; }
 GSTATS=""; RID=""; RERUN_NOTE=""; E2E=""; KC=""
 
 ratchet() { # status pass regressions new
-  local pr="$2/462" m=full; [ "$MODE" = full ] || { pr="$2/partial"; m="partial(2n-focus)"; }
+  local pr="$2/467" m=full; [ "$MODE" = full ] || { pr="$2/partial"; m="partial(2n-focus)"; }
   printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\tqualifying=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
     "$m" "$1" "$(basename "$OUT")" "${QUAL:-0}" >> "$NB/ratchet.log"
 }

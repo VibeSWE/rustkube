@@ -15,11 +15,11 @@
 #   (`application/vnd.kubernetes.protobuf`); forcing JSON is prohibited.
 #
 # Upstream test suite source:
-#   Kubernetes v1.37.4 kubernetes-test-linux-amd64.tar.gz
-#   SHA256: 584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4
+#   Kubernetes v1.38.0 kubernetes-test-linux-amd64.tar.gz
+#   SHA256: 89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29
 
 schema_version = 1
-kubernetes_version = "v1.37.4"
+kubernetes_version = "v1.38.0"
 wire_content_type = "application/vnd.kubernetes.protobuf"
 
 [[tests]]
@@ -713,6 +713,30 @@ owner = "sig-api-machinery"
 id = "[sig-api-machinery] Watchers should receive events on concurrent watches in same order [Conformance]"
 status = "pass"
 since = "77df699c"
+track = "02-apiserver"
+owner = "sig-api-machinery"
+
+[[tests]]
+id = "[sig-api-machinery] WebSocket streaming port forwarding over the WebSocket tunnel should forward to a server listening on 0.0.0.0 [Conformance]"
+status = "pending"
+track = "02-apiserver"
+owner = "sig-api-machinery"
+
+[[tests]]
+id = "[sig-api-machinery] WebSocket streaming port forwarding over the WebSocket tunnel should forward to a server listening on localhost [LinuxOnly] [Conformance]"
+status = "pending"
+track = "02-apiserver"
+owner = "sig-api-machinery"
+
+[[tests]]
+id = "[sig-api-machinery] WebSocket streaming should attach over the WebSocket v5.channel.k8s.io subprotocol [Conformance]"
+status = "pending"
+track = "02-apiserver"
+owner = "sig-api-machinery"
+
+[[tests]]
+id = "[sig-api-machinery] WebSocket streaming should exec over the WebSocket v5.channel.k8s.io subprotocol with stdin close and exit code [Conformance]"
+status = "pending"
 track = "02-apiserver"
 owner = "sig-api-machinery"
 
@@ -2127,6 +2151,12 @@ owner = "sig-node"
 id = "[sig-node] Pod InPlace Resize Container resize pod via the replace endpoint [MinimumKubeletVersion:1.34] [Conformance]"
 status = "pass"
 since = "77df699c"
+track = "07-kubelet-runtime"
+owner = "sig-node"
+
+[[tests]]
+id = "[sig-node] Pod Level Resources should support pod-level resource limits and requests specification [LinuxOnly] [Conformance]"
+status = "pending"
 track = "07-kubelet-runtime"
 owner = "sig-node"
 

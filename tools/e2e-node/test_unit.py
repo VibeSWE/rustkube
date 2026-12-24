@@ -20,7 +20,7 @@ sys.path.insert(0, HERE)
 import classify  # noqa: E402
 import plan  # noqa: E402
 
-LIST = os.path.join(HERE, "node-conformance-v1.37.4.tsv")
+LIST = os.path.join(HERE, "node-conformance-v1.38.0.tsv")
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-node.yml")
 
 
@@ -93,7 +93,7 @@ var _ = SIGDescribe("Outer", func() {
 class ListTest(unittest.TestCase):
     def test_checked_in_list(self):
         rows = plan.read_list(LIST)
-        self.assertEqual(len(rows), 623)  # 617 + 6 "with AppArmor" (host variants)
+        self.assertEqual(len(rows), 634)  # 628 + 6 "with AppArmor" (host variants)
         self.assertTrue(all("[NodeConformance]" in n for n, _ in rows))
         # Every spec that restarts or reconfigures the kubelet, or dials CRI / podresources, is out of
         # phase 1, whatever its tags.
@@ -107,7 +107,7 @@ class ListTest(unittest.TestCase):
         s = plan.build_plan(rows, "slow", 3)
         a = plan.build_plan(rows, "all", 3)
         ser = plan.build_plan(rows, "serial", 1)
-        self.assertEqual(d["selected"], 438)
+        self.assertEqual(d["selected"], 446)
         self.assertEqual(d["selected"] + s["selected"], a["selected"])
         self.assertEqual(ser["selected"], 9)
         names = {x for sh in d["shards"] for x in sh["names"]}
@@ -124,8 +124,7 @@ class ListTest(unittest.TestCase):
 
         p2 = plan.build_plan(rows, "phase2", 1)
         p2_names = [x for sh in p2["shards"] for x in sh["names"]]
-        self.assertEqual(p2["selected"], 7)
-        self.assertTrue(any("MirrorPod when kubelet restarts" in x for x in p2_names))
+        self.assertEqual(p2["selected"], 6)
         self.assertTrue(any("podresources metrics" in x for x in p2_names))
         self.assertEqual(sum(1 for x in p2_names if "GarbageCollect Garbage Collection Test" in x), 3)
         self.assertEqual(sum(1 for x in p2_names if "Device Plugin Failures Pod Status" in x), 2)
@@ -139,7 +138,7 @@ class ListTest(unittest.TestCase):
         rows = plan.read_list(LIST)
         registered = {plan.norm(n) for n, _ in rows if "without AppArmor" not in n}
         d = plan.build_plan(rows, "default", 3, registered=registered)
-        self.assertEqual(d["selected"], 436)
+        self.assertEqual(d["selected"], 444)
         names = {x for sh in d["shards"] for x in sh["names"]}
         self.assertFalse(any("without AppArmor" in x for x in names))
         self.assertEqual(plan.excluded_summary(rows, registered)[plan.NOT_REGISTERED], 2)
@@ -184,7 +183,7 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(json.load(f), ["s00", "s01"])
             with open(os.path.join(d, "plan.json")) as f:
                 j = json.load(f)
-            self.assertEqual(j["selected"], 438)
+            self.assertEqual(j["selected"], 446)
             self.assertNotIn("focus", j["shards"][0])
             with open(os.path.join(d, "s00.focus")) as f:
                 self.assertTrue(f.read().startswith("(?:^|\\s)(?:"))
@@ -197,7 +196,7 @@ class WorkflowTest(unittest.TestCase):
         with open(WORKFLOW) as f:
             wf = f.read()
         for f in ("tools/e2e-node/plan.py", "tools/e2e-node/run-rustkube.sh", "tools/e2e-node/run-upstream.sh",
-                  "tools/e2e-node/common.sh", "tools/e2e-node/node-conformance-v1.37.4.tsv",
+                  "tools/e2e-node/common.sh", "tools/e2e-node/node-conformance-v1.38.0.tsv",
                   "tools/e2e-extended/compare.py"):
             self.assertIn(f, wf)
             self.assertTrue(os.path.exists(os.path.join(REPO, f)), f)

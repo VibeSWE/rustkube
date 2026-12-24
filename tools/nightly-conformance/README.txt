@@ -1,7 +1,7 @@
 RustKube nightly conformance runbook
 ====================================
 
-Unattended nightly run of the upstream v1.37.4 [Conformance] suite (462 specs) against the
+Unattended nightly run of the upstream v1.38.0 [Conformance] suite (467 specs) against the
 RELEASE rustkube-server-single binary on one idle single-node venue. No agent is needed.
 
 Files in this directory
@@ -115,9 +115,9 @@ Ledger rules
 Gates (gates.py -> nightly/gates.txt and the summary)
 ------------------------------------------------------
 Only `mode=full status=complete qualifying=1` ratchet lines count.
-- conformance-70: the last 2 consecutive full nightlies have regressions=0 (and pass >= 324).
-- conformance-100: 462/462 on a full run, confirmed by a second full run on the SAME build
-  (`nightly.sh --sha <sha8>`); the gate then reads READY. 462 needs the 2 multi-node specs, which
+- conformance-70: the last 2 consecutive full nightlies have regressions=0 (and pass >= 327).
+- conformance-100: 467/467 on a full run, confirmed by a second full run on the SAME build
+  (`nightly.sh --sha <sha8>`); the gate then reads READY. 467 needs the 2 multi-node specs, which
   a single-node venue cannot run.
 
 Definition of done is unchanged: a node counts as done only once it is proven on the release

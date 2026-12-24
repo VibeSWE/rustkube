@@ -1,6 +1,6 @@
 # Baseline for tools/storage-e2e/local-csi.testdriver.yaml: the upstream reference CSI driver
 # (kubernetes-csi/csi-driver-host-path, pinned in install-csi-hostpath.sh) on a two-node upstream
-# v1.37.4 kind cluster, described with EXACTLY the same capabilities, size range and binding mode
+# v1.38.0 kind cluster, described with EXACTLY the same capabilities, size range and binding mode
 # (WaitForFirstConsumer class from hostpath-baseline.storageclass.yaml), so the same specs run on both
 # sides and a spec that passes here but fails on RustKube is a RustKube gap. compare.py maps
 # `[Driver: hostpath.csi.k8s.io]` onto `[Driver: local.csi.rustkube.io]`. test_unit.py keeps the two

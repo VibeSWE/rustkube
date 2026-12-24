@@ -48,7 +48,7 @@ QUICK_TEST = "[sig-node] Pods should be submitted and removed [NodeConformance] 
 RUSTKUBE_VERSION = {
     "clientVersion": {"gitVersion": "v1.37.3"},
     "serverVersion": {
-        "major": "1", "minor": "37", "gitVersion": "v1.37.4", "gitCommit": "rustkube",
+        "major": "1", "minor": "38", "gitVersion": "v1.38.0", "gitCommit": "rustkube",
         "compiler": "rustc", "goVersion": "rustc", "platform": "linux/amd64",
     },
 }
@@ -63,7 +63,7 @@ K3S_VERSION = {
 def node(name: str, ready: bool = True) -> dict[str, Any]:
     return {
         "metadata": {"name": name},
-        "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "False"}], "nodeInfo": {"kubeletVersion": "v1.37.4"}},
+        "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "False"}], "nodeInfo": {"kubeletVersion": "v1.38.0"}},
     }
 
 
@@ -519,7 +519,7 @@ class FakeCluster:
         self.scenario_path = tmp / "scenario.json"
         self.save()
         self.tools = sq.Tools(bindir / "sonobuoy", bindir / "kubectl", self.kubeconfig, {
-            "conformance": "registry.k8s.io/conformance:v1.37.4@sha256:" + "a" * 64,
+            "conformance": "registry.k8s.io/conformance:v1.38.0@sha256:" + "a" * 64,
             "sonobuoy": "sonobuoy/sonobuoy:v0.57.5@sha256:" + "b" * 64,
             "systemd_logs": "sonobuoy/systemd-logs:v0.4@sha256:" + "c" * 64,
         })
@@ -659,7 +659,7 @@ class PinFileTests(unittest.TestCase):
 
     def test_committed_image_and_kubectl_pins(self) -> None:
         images = sq.image_pins(self.versions)
-        self.assertTrue(images["conformance"].startswith("registry.k8s.io/conformance:v1.37.4@sha256:"))
+        self.assertTrue(images["conformance"].startswith("registry.k8s.io/conformance:v1.38.0@sha256:"))
         self.assertIn(f":{self.versions['sonobuoy']['version']}@sha256:", images["sonobuoy"])
         self.assertEqual(self.versions["kubernetes_version"], sq.K8S_VERSION)
         for plat in ("linux/amd64", "linux/arm64"):
@@ -680,7 +680,7 @@ class PinFileTests(unittest.TestCase):
         with self.assertRaises(sq.GateError):
             sq.sonobuoy_pin(bad, "linux/amd64")
         bad = json.loads(json.dumps(self.versions))
-        bad["images"]["conformance"] = "registry.k8s.io/conformance:v1.37.4"
+        bad["images"]["conformance"] = "registry.k8s.io/conformance:v1.38.0"
         with self.assertRaisesRegex(sq.GateError, "sha256"):
             sq.image_pins(bad)
         bad = json.loads(json.dumps(self.versions))
@@ -789,7 +789,7 @@ class IdentityTests(unittest.TestCase):
     def test_rustkube_is_accepted(self) -> None:
         info = sq.verify_server_identity(RUSTKUBE_VERSION, allow_control=False)
         self.assertEqual(info["identity"], "rustkube")
-        self.assertEqual(info["serverVersion"]["gitVersion"], "v1.37.4")
+        self.assertEqual(info["serverVersion"]["gitVersion"], "v1.38.0")
 
     def test_non_rustkube_rejected_without_allow_control(self) -> None:
         with self.assertRaisesRegex(sq.GateError, "non-RustKube"):
@@ -910,7 +910,7 @@ class TarballTests(TmpCase):
 
 class SonobuoyOutputTests(unittest.TestCase):
     # Verbatim shapes printed by the pinned sonobuoy v0.57.5 `results` command.
-    REPORT = "Plugin: e2e\nStatus: passed\nTotal: 3\nPassed: 2\nFailed: 0\nSkipped: 1\n\nRun Details:\nAPI Server version: v1.37.4\nPlugin: bogus\n"
+    REPORT = "Plugin: e2e\nStatus: passed\nTotal: 3\nPassed: 2\nFailed: 0\nSkipped: 1\n\nRun Details:\nAPI Server version: v1.38.0\nPlugin: bogus\n"
     DETAILED = (
         '{"name":"[SynchronizedBeforeSuite]","status":"passed","meta":{"path":"e2e|junit_01.xml"},"details":{"time":1}}\n'
         '{"name":"' + QUICK_TEST.replace('"', '\\"') + '","status":"passed","meta":{"path":"e2e|junit_01.xml"},"details":{"time":12.25}}\n'
@@ -1002,7 +1002,7 @@ class GateFlowTests(TmpCase):
         self.assertTrue(rep["teardown"]["verified"])
         self.assertEqual(fc.sonobuoy_cmds(), ["version", "run", "status", "retrieve", "results", "results"])
         run_args = fc.calls("sonobuoy")[1]
-        for flag in (["--mode", "quick"], ["--kubernetes-version", "v1.37.4"], ["--kube-conformance-image", fc.tools.images["conformance"]],
+        for flag in (["--mode", "quick"], ["--kubernetes-version", "v1.38.0"], ["--kube-conformance-image", fc.tools.images["conformance"]],
                      ["--sonobuoy-image", fc.tools.images["sonobuoy"]], ["--systemd-logs-image", fc.tools.images["systemd_logs"]]):
             i = run_args.index(flag[0])
             self.assertEqual(run_args[i:i + 2], flag)

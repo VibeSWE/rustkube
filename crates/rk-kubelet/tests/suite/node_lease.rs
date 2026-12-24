@@ -120,7 +120,7 @@ async fn registers_node_with_capacity_labels_conditions_and_taints() {
             .any(|a| a.type_ == "InternalIP" && a.address == "192.168.1.10")
     );
     assert!(n.status.addresses.iter().any(|a| a.type_ == "Hostname"));
-    assert_eq!(n.status.node_info.kubelet_version, "v1.37.4-rustkube");
+    assert_eq!(n.status.node_info.kubelet_version, "v1.38.0-rustkube");
     #[cfg(target_os = "linux")]
     {
         assert!(

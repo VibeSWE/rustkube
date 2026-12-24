@@ -35,7 +35,7 @@ use crate::ledger::{
 static DRY_RUN_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default pinned upstream Kubernetes version tracked in `conformance/ledger.toml`.
-pub const DEFAULT_KUBERNETES_VERSION: &str = "v1.37.4";
+pub const DEFAULT_KUBERNETES_VERSION: &str = "v1.38.0";
 
 /// Default Ginkgo focus regex matching all upstream CNCF Conformance tests.
 pub const DEFAULT_CONFORMANCE_FOCUS: &str = r"\[Conformance\]";
@@ -43,13 +43,13 @@ pub const DEFAULT_CONFORMANCE_FOCUS: &str = r"\[Conformance\]";
 /// Default root directory for archived conformance run artifacts.
 pub const DEFAULT_ARCHIVE_DIR: &str = "target/conformance-runs";
 
-/// Pinned upstream download URL for Kubernetes `v1.37.4` `kubernetes-test-linux-amd64.tar.gz`.
+/// Pinned upstream download URL for Kubernetes `v1.38.0` `kubernetes-test-linux-amd64.tar.gz`.
 pub const PINNED_KUBERNETES_TEST_TARBALL_URL: &str =
-    "https://dl.k8s.io/v1.37.4/kubernetes-test-linux-amd64.tar.gz";
+    "https://dl.k8s.io/v1.38.0/kubernetes-test-linux-amd64.tar.gz";
 
-/// Pinned SHA-256 digest of upstream Kubernetes `v1.37.4` `kubernetes-test-linux-amd64.tar.gz`.
+/// Pinned SHA-256 digest of upstream Kubernetes `v1.38.0` `kubernetes-test-linux-amd64.tar.gz`.
 pub const PINNED_KUBERNETES_TEST_TARBALL_SHA256: &str =
-    "584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4";
+    "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29";
 
 /// Format of an ingested conformance test report.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -523,7 +523,7 @@ pub fn build_e2e_args(
 /// Builds the exact command-line arguments for invoking unmodified `sonobuoy run`,
 /// pinning `--kubernetes-version`, forwarding `--focus`/`--skip`/`--nodes` via
 /// `E2E_FOCUS`/`E2E_SKIP`/`E2E_PARALLEL` (`y` for `--nodes > 1`, `false` for
-/// `--nodes == 1`, matching K8s v1.37.4 `go-runner` boolean semantics), and
+/// `--nodes == 1`, matching K8s v1.38.0 `go-runner` boolean semantics), and
 /// always emitting
 /// `--plugin-env=e2e.E2E_EXTRA_ARGS=--kube-api-content-type=application/vnd.kubernetes.protobuf`
 /// last.
@@ -3144,7 +3144,7 @@ S [0.000 seconds]\n\
     #[test]
     fn sync_populates_pending_with_deterministic_order_and_metadata() {
         let report = parse_ginkgo_json(SAMPLE_GINKGO_JSON).expect("parse ginkgo");
-        let sync = sync_ledger(None, &report, "v1.37.4", true).expect("sync ledger");
+        let sync = sync_ledger(None, &report, "v1.38.0", true).expect("sync ledger");
         assert_eq!(sync.added, 2);
         assert_eq!(sync.ledger.tests.len(), 2);
         // Lexicographically sorted: `[sig-apps]` before `[sig-node]`
@@ -3160,7 +3160,7 @@ S [0.000 seconds]\n\
     fn evaluate_detects_fail_skipped_and_missing_regressions() {
         let baseline = ConformanceLedger {
             schema_version: EXPECTED_SCHEMA_VERSION,
-            kubernetes_version: "v1.37.4".to_owned(),
+            kubernetes_version: "v1.38.0".to_owned(),
             wire_content_type: REQUIRED_WIRE_CONTENT_TYPE.to_owned(),
             tests: vec![
                 TestEntry {

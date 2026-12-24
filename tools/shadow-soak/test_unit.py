@@ -52,7 +52,7 @@ USAGE = read(os.path.join(FIXTURES, "rk-shadow-mirror-usage.txt"))
 METRICS = read(os.path.join(FIXTURES, "rk-shadow-mirror-metrics.prom"))
 DiskUsage = collections.namedtuple("DiskUsage", "total used free")
 
-RK_VERSION = {"major": "1", "minor": "37", "gitVersion": "v1.37.4", "gitCommit": "rustkube",
+RK_VERSION = {"major": "1", "minor": "38", "gitVersion": "v1.38.0", "gitCommit": "rustkube",
               "compiler": "rustc", "goVersion": "rustc", "platform": "linux/amd64"}
 K3S_VERSION = {"major": "1", "minor": "33", "gitVersion": "v1.33.4+k3s1",
                "gitCommit": "0123456789abcdef0123456789abcdef01234567", "compiler": "gc", "goVersion": "go1.24"}
@@ -1198,7 +1198,7 @@ def synth_record(ts: float, healthy: bool = True, errors: float = 3, rss: int = 
         "mirror": {"readyz_status": 200 if healthy else 503, "metrics": metrics},
         "process": {"rss_bytes": rss, "open_fds": 40},
         "storage": {"wal_bytes": 4096, "wal_source": "target_wal_dir", "state_free_bytes": 500 * ss.GIB},
-        "target": {"version": {"compiler": "rustc", "gitCommit": "rustkube", "gitVersion": "v1.37.4"},
+        "target": {"version": {"compiler": "rustc", "gitCommit": "rustkube", "gitVersion": "v1.38.0"},
                    "readyz_ok": True,
                    "commit_hist": {"buckets": [["0.005", 0], ["0.025", commits], ["0.1", commits], ["0.25", commits],
                                                ["+Inf", commits]], "count": commits}},

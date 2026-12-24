@@ -1,4 +1,4 @@
-//! @generated from `apigen/ir/v1.37.4` by `template_hash::tests::spew_table_is_generated_from_apigen_ir`
+//! @generated from `apigen/ir/v1.38.0` by `template_hash::tests::spew_table_is_generated_from_apigen_ir`
 //! (`RK_BLESS_SPEW_TABLE=1 cargo test -p rk-controller-manager --lib spew_table`).
 //! Do not edit. Go struct layouts reachable from `core/v1.PodTemplateSpec`.
 
@@ -58,6 +58,10 @@ pub(super) static CORE_V1_CEPH_FS_VOLUME_SOURCE: Msg = Msg { fields: &[
     Field { go: "SecretFile", json: "secretFile", go_type: "string", shape: Shape::Value, kind: Kind::Str, inline: false },
     Field { go: "SecretRef", json: "secretRef", go_type: "*v1.LocalObjectReference", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_LOCAL_OBJECT_REFERENCE), inline: false },
     Field { go: "ReadOnly", json: "readOnly", go_type: "bool", shape: Shape::Value, kind: Kind::Bool, inline: false },
+] };
+/// `core/v1.CgroupOptions`.
+pub(super) static CORE_V1_CGROUP_OPTIONS: Msg = Msg { fields: &[
+    Field { go: "MountMode", json: "mountMode", go_type: "*v1.CgroupMountMode", shape: Shape::Ptr, kind: Kind::Str, inline: false },
 ] };
 /// `core/v1.CinderVolumeSource`.
 pub(super) static CORE_V1_CINDER_VOLUME_SOURCE: Msg = Msg { fields: &[
@@ -124,6 +128,7 @@ pub(super) static CORE_V1_CONTAINER: Msg = Msg { fields: &[
     Field { go: "TerminationMessagePolicy", json: "terminationMessagePolicy", go_type: "v1.TerminationMessagePolicy", shape: Shape::Value, kind: Kind::Str, inline: false },
     Field { go: "ImagePullPolicy", json: "imagePullPolicy", go_type: "v1.PullPolicy", shape: Shape::Value, kind: Kind::Str, inline: false },
     Field { go: "SecurityContext", json: "securityContext", go_type: "*v1.SecurityContext", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_SECURITY_CONTEXT), inline: false },
+    Field { go: "HostCgroupNamespace", json: "hostCgroupNamespace", go_type: "*bool", shape: Shape::Ptr, kind: Kind::Bool, inline: false },
     Field { go: "Stdin", json: "stdin", go_type: "bool", shape: Shape::Value, kind: Kind::Bool, inline: false },
     Field { go: "StdinOnce", json: "stdinOnce", go_type: "bool", shape: Shape::Value, kind: Kind::Bool, inline: false },
     Field { go: "TTY", json: "tty", go_type: "bool", shape: Shape::Value, kind: Kind::Bool, inline: false },
@@ -224,6 +229,7 @@ pub(super) static CORE_V1_EPHEMERAL_CONTAINER_COMMON: Msg = Msg { fields: &[
     Field { go: "TerminationMessagePolicy", json: "terminationMessagePolicy", go_type: "v1.TerminationMessagePolicy", shape: Shape::Value, kind: Kind::Str, inline: false },
     Field { go: "ImagePullPolicy", json: "imagePullPolicy", go_type: "v1.PullPolicy", shape: Shape::Value, kind: Kind::Str, inline: false },
     Field { go: "SecurityContext", json: "securityContext", go_type: "*v1.SecurityContext", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_SECURITY_CONTEXT), inline: false },
+    Field { go: "HostCgroupNamespace", json: "hostCgroupNamespace", go_type: "*bool", shape: Shape::Ptr, kind: Kind::Bool, inline: false },
     Field { go: "Stdin", json: "stdin", go_type: "bool", shape: Shape::Value, kind: Kind::Bool, inline: false },
     Field { go: "StdinOnce", json: "stdinOnce", go_type: "bool", shape: Shape::Value, kind: Kind::Bool, inline: false },
     Field { go: "TTY", json: "tty", go_type: "bool", shape: Shape::Value, kind: Kind::Bool, inline: false },
@@ -543,6 +549,7 @@ pub(super) static CORE_V1_POD_SPEC: Msg = Msg { fields: &[
     Field { go: "HostnameOverride", json: "hostnameOverride", go_type: "*string", shape: Shape::Ptr, kind: Kind::Str, inline: false },
     Field { go: "SchedulingGroup", json: "schedulingGroup", go_type: "*v1.PodSchedulingGroup", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_POD_SCHEDULING_GROUP), inline: false },
     Field { go: "EvictionResponders", json: "evictionResponders", go_type: "[]v1.EvictionResponder", shape: Shape::List, kind: Kind::Msg(&CORE_V1_EVICTION_RESPONDER), inline: false },
+    Field { go: "PodNetwork", json: "podNetwork", go_type: "*v1.PodNetwork", shape: Shape::Ptr, kind: Kind::Str, inline: false },
 ] };
 /// `core/v1.PodTemplateSpec`.
 pub(super) static CORE_V1_POD_TEMPLATE_SPEC: Msg = Msg { fields: &[
@@ -644,6 +651,7 @@ pub(super) static CORE_V1_SCALE_IO_VOLUME_SOURCE: Msg = Msg { fields: &[
 pub(super) static CORE_V1_SECCOMP_PROFILE: Msg = Msg { fields: &[
     Field { go: "Type", json: "type", go_type: "v1.SeccompProfileType", shape: Shape::Value, kind: Kind::Str, inline: false },
     Field { go: "LocalhostProfile", json: "localhostProfile", go_type: "*string", shape: Shape::Ptr, kind: Kind::Str, inline: false },
+    Field { go: "OCI", json: "oci", go_type: "*v1.SecurityProfileOCI", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_SECURITY_PROFILE_OCI), inline: false },
 ] };
 /// `core/v1.SecretEnvSource`.
 pub(super) static CORE_V1_SECRET_ENV_SOURCE: Msg = Msg { fields: &[
@@ -684,6 +692,17 @@ pub(super) static CORE_V1_SECURITY_CONTEXT: Msg = Msg { fields: &[
     Field { go: "ProcMount", json: "procMount", go_type: "*v1.ProcMountType", shape: Shape::Ptr, kind: Kind::Str, inline: false },
     Field { go: "SeccompProfile", json: "seccompProfile", go_type: "*v1.SeccompProfile", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_SECCOMP_PROFILE), inline: false },
     Field { go: "AppArmorProfile", json: "appArmorProfile", go_type: "*v1.AppArmorProfile", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_APP_ARMOR_PROFILE), inline: false },
+    Field { go: "CgroupOptions", json: "cgroupOptions", go_type: "*v1.CgroupOptions", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_CGROUP_OPTIONS), inline: false },
+] };
+/// `core/v1.SecurityProfileOCI`.
+pub(super) static CORE_V1_SECURITY_PROFILE_OCI: Msg = Msg { fields: &[
+    Field { go: "Ref", json: "ref", go_type: "string", shape: Shape::Value, kind: Kind::Str, inline: false },
+    Field { go: "BaseProfile", json: "baseProfile", go_type: "*v1.SecurityProfileOCIBase", shape: Shape::Ptr, kind: Kind::Msg(&CORE_V1_SECURITY_PROFILE_OCI_BASE), inline: false },
+] };
+/// `core/v1.SecurityProfileOCIBase`.
+pub(super) static CORE_V1_SECURITY_PROFILE_OCI_BASE: Msg = Msg { fields: &[
+    Field { go: "Type", json: "type", go_type: "v1.SecurityProfileOCIBaseType", shape: Shape::Value, kind: Kind::Str, inline: false },
+    Field { go: "LocalhostProfile", json: "localhostProfile", go_type: "*string", shape: Shape::Ptr, kind: Kind::Str, inline: false },
 ] };
 /// `core/v1.ServiceAccountTokenProjection`.
 pub(super) static CORE_V1_SERVICE_ACCOUNT_TOKEN_PROJECTION: Msg = Msg { fields: &[

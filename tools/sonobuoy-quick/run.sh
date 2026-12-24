@@ -2,7 +2,7 @@
 # Phase-2 test-gate `test-sonobuoy-quick` (docs/build-graph/graph.yaml):
 # "sonobuoy quick mode passes". Unmodified, SHA-256-pinned Sonobuoy
 # (tools/sonobuoy-quick/versions.json) runs `sonobuoy run --mode quick
-# --kubernetes-version v1.37.4 --wait` against a real RustKube cluster.
+# --kubernetes-version v1.38.0 --wait` against a real RustKube cluster.
 #
 #   existing 1- or 2-node RustKube cluster:
 #     tools/sonobuoy-quick/run.sh --kubeconfig <path> [--expect-nodes 2] --report-out <file>

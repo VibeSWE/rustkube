@@ -108,7 +108,7 @@ def report(root, number):
         commit=COMMIT, manifest_sha256=rc.load_manifest(cand / "manifest.json")[1], build=c.read_build(cand),
         product=prod, harness_commit=COMMIT, harness_modified=False, github={}, binaries=bins,
         harness_files={n: sq.sha256_file(HERE / n) for n in c.RUNNER_FILES},
-        server=dict(serverVersion=dict(gitCommit="rustkube", compiler="rustc", major="1", minor="37",
+        server=dict(serverVersion=dict(gitCommit="rustkube", compiler="rustc", major="1", minor="38",
                                        gitVersion=c.K8S_VERSION)),
         nodes=dict(node_count=2, ready_count=2, nodes=[
             dict(name=f"rk2n-{cluster}-{role}", ready=True, taints=0) for role in ("cp", "wk")]),
