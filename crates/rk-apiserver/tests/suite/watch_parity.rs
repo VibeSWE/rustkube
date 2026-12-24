@@ -1469,7 +1469,9 @@ fn golden_watch_get_list_render_bytes() {
         }));
         h = hash_reply(h, r);
     }
-    // Independently replayed against the pre-optimization server at 87613e85.
-    const GOLDEN: u64 = 0xa0d1_d6d6_3f76_1cb9;
+    // Replayed against the pre-optimization server at 87613e85, then moved to
+    // the v1.38 text of the ConfigMap table's `Data` column (with the v1.37
+    // text the digest is still 0xa0d1_d6d6_3f76_1cb9).
+    const GOLDEN: u64 = 0x5d3f_96a5_a39a_4db9;
     assert_eq!(h, GOLDEN, "golden render digest {h:#018x}");
 }

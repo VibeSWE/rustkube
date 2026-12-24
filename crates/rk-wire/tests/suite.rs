@@ -3129,8 +3129,8 @@ fn extract_golden_step_stdout_object<'a>(doc: &'a str, step_id: &str) -> &'a str
 /// 1. ALL 36/36 group-versions (35 named + core `v1`) and 100 served kinds in
 ///    pinned Kubernetes v1.37.3 `api/discovery/apis.json`, with exact upstream
 ///    version priority order and `preferredVersion` per group; AND
-/// 2. The exact K3s v1.37.3 default-served `/apis` `APIGroupList` golden
-///    (`tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json`),
+/// 2. The exact K3s v1.38.0 default-served `/apis` `APIGroupList` golden
+///    (`tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster/discovery/kubectl-1.38.json`),
 ///    group list, group order, version order (including `autoscaling/v2` before
 ///    `autoscaling/v1`), and `preferredVersion` per group.
 #[test]
@@ -3454,10 +3454,10 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     assert_eq!(by_group["storagemigration.k8s.io"], vec!["v1", "v1beta1"]);
 
     // Verify the generated default-served `/apis` discovery document matches
-    // K3s v1.37.3 `kubectl get --raw /apis` golden verbatim (group list,
+    // K3s v1.38.0 `kubectl get --raw /apis` golden verbatim (group list,
     // group order, version order, AND preferredVersion per group!).
     let k3s_golden_file = include_str!(
-        "../../../tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json"
+        "../../../tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster/discovery/kubectl-1.38.json"
     );
     let raw_apis_json = extract_golden_step_stdout_object(k3s_golden_file, "raw-apis");
     let mut gw = Vec::new();
@@ -3526,7 +3526,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     };
     assert_eq!(
         default_doc, k3s_golden_doc,
-        "generated default discovery APIGroupList must match K3s v1.37.3 golden verbatim"
+        "generated default discovery APIGroupList must match K3s v1.38.0 golden verbatim"
     );
 
     // Round-trip the full 35-GV `APIGroupList` (all 23 named groups).

@@ -5,7 +5,7 @@
 //! over HTTPS with the admin kubeconfig and compares it with the committed
 //! fixture `tools/served-surface/surface.json`:
 //!
-//! * `upstream`: what a stock `kube-apiserver` v1.37.3 serves by default
+//! * `upstream`: what a stock `kube-apiserver` v1.38.0 serves by default
 //!   (recorded once by `tools/served-surface/record_upstream.py`);
 //! * `owners`: the build-graph node owning each resource (the only place
 //!   ownership is recorded; a node's status is read from
@@ -568,7 +568,7 @@ async fn served_surface_matches_upstream_for_done_nodes() {
     unknown["resources"]["v1"]["widgets"] = json!({});
     assert_eq!(
         compare(&fixture, &unknown, &statuses),
-        ["v1/widgets: served but not part of the upstream \"v1.37.3\" surface"]
+        ["v1/widgets: served but not part of the upstream \"v1.38.0\" surface"]
     );
     // The built-in metrics API is the expected add-on (on by default):
     // served exactly as recorded; absent (`--no-metrics-api`) also passes;
