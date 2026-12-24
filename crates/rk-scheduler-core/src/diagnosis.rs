@@ -197,9 +197,13 @@ pub enum FailReason {
     /// `preventPodSchedulingIfMissing` is not installed on the node (the
     /// dynamic detail is `<driver> CSI driver is not installed on the node`).
     CsiDriverNotInstalled = 27,
+    /// `dynamicresources` (`DRANodeAllocatableResources`): the pod's devices
+    /// use node allocatable resources that it cannot have on this node (the
+    /// dynamic detail says why).
+    DraNodeAllocatable = 28,
 }
 
-const REASON_COUNT: usize = 28;
+const REASON_COUNT: usize = 29;
 
 impl FailReason {
     /// All reasons.
@@ -232,6 +236,7 @@ impl FailReason {
         Self::DraClaimNotCreated,
         Self::VolumeConflict,
         Self::CsiDriverNotInstalled,
+        Self::DraNodeAllocatable,
     ];
 
     /// Upstream status reason string.
@@ -276,6 +281,9 @@ impl FailReason {
             Self::DraClaimNotCreated => "ResourceClaim not created yet",
             Self::VolumeConflict => "node(s) have volume that is already mounted by another pod",
             Self::CsiDriverNotInstalled => "CSI driver is not installed on the node",
+            Self::DraNodeAllocatable => {
+                "node allocatable resource claim cannot be used on the node"
+            }
         }
     }
 
@@ -308,7 +316,8 @@ impl FailReason {
             | Self::DraReservedForFull
             | Self::DraClaimNotAvailable
             | Self::DraClaimWriteUnsettled
-            | Self::DraClaimNotCreated => Plugin::DynamicResources,
+            | Self::DraClaimNotCreated
+            | Self::DraNodeAllocatable => Plugin::DynamicResources,
         }
     }
 }
@@ -394,13 +403,25 @@ impl Diagnosis {
     ) {
         self.record_verdict(verdict);
         if let Some(msg) = detail {
-            if let Some(e) = self.dynamic_reasons.iter_mut().find(|(m, _)| *m == msg) {
-                e.1 += 1;
-            } else {
-                // PERF-ALLOW(hot-loop-alloc): failure-only dynamic reason text.
-                self.dynamic_reasons.push((msg, 1));
-            }
+            self.record_text(msg);
         }
+    }
+
+    /// Records a dynamic reason text of one node.
+    pub(crate) fn record_text(&mut self, msg: String) {
+        if let Some(e) = self.dynamic_reasons.iter_mut().find(|(m, _)| *m == msg) {
+            e.1 += 1;
+        } else {
+            // PERF-ALLOW(hot-loop-alloc): failure-only dynamic reason text.
+            self.dynamic_reasons.push((msg, 1));
+        }
+    }
+
+    /// Adds `plugin` to the rejecting plugins of a reason that another
+    /// plugin shares.
+    #[inline]
+    pub(crate) fn mark_failed(&mut self, plugin: Plugin) {
+        self.failed.insert(plugin);
     }
 
     #[inline]
@@ -443,12 +464,18 @@ impl Diagnosis {
     /// `(reason, node count)` histogram (cold, allocating).
     #[must_use]
     pub fn reasons(&self, interner: &Interner) -> Vec<(String, u32)> {
-        let dynamic_csi = !self.dynamic_reasons.is_empty();
+        // These reasons always come with a dynamic detail that replaces them.
+        let detailed = |r: FailReason| {
+            matches!(
+                r,
+                FailReason::CsiDriverNotInstalled | FailReason::DraNodeAllocatable
+            ) && !self.dynamic_reasons.is_empty()
+        };
         let mut out: Vec<(String, u32)> = FailReason::ALL
             .iter()
             .filter_map(|&r| {
                 let c = self.count(r);
-                if c == 0 || (r == FailReason::CsiDriverNotInstalled && dynamic_csi) {
+                if c == 0 || detailed(r) {
                     return None;
                 }
                 Some((r.message().to_owned(), c))

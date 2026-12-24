@@ -10,7 +10,7 @@
 //!   multisets, anti-affinity and affinity pod lists, topology domain counts)
 //!   is checked against a from-scratch full-scan oracle
 //!   ([`ClusterSnapshot::verify_indexes`]).
-//! * [`GenericScheduler::schedule_pod`]: upstream `v1.37.3` default-profile
+//! * [`GenericScheduler::schedule_pod`]: upstream `v1.38.0` default-profile
 //!   PreFilter / Filter / PreScore / Score / NormalizeScore for `NodeName`,
 //!   `NodeUnschedulable`, `TaintToleration`, `NodeAffinity`, `NodePorts`,
 //!   `NodeResourcesFit` (`LeastAllocated` / `MostAllocated`),
@@ -55,6 +55,8 @@ pub mod input;
 pub mod intern;
 pub mod plugins;
 pub mod preemption;
+mod requests;
+pub mod resize;
 pub mod selector;
 pub mod snapshot;
 
@@ -85,9 +87,10 @@ pub use error::{Error, ErrorKind};
 pub use extension::{ExtVerdict, NoExtension, NodeExtension};
 pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PdbInfo, PodInfo, ResourceVec};
 pub use input::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
-    ResourceList, TaintInput, TolerationInput, TopologySpreadInput, units,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeFeatures, NodeInput,
+    NodeSelectorTermInput, PdbInput, PodAffinityInput, PodAffinityTermInput, PodInput, PodResize,
+    PreemptionPolicy, RequirementInput, ResourceList, TaintInput, TolerationInput,
+    TopologySpreadInput, units,
 };
 pub use intern::{Interner, Sym};
 pub use plugins::{MAX_NODE_SCORE, ScorePlugin};
@@ -95,6 +98,7 @@ pub use preemption::{
     PreemptionCandidate, PreemptionOutcome, VictimPod, cmp_candidate, select_preemption_candidate,
     select_preemption_candidate_with,
 };
+pub use resize::{ERR_REASON_RESIZE_PREEMPTION_DISABLED, ResizeOutcome, evaluate_deferred_resize};
 pub use selector::matches_node_selector_terms;
 pub use snapshot::{ClusterSnapshot, IndexDigest, NodeDigest, NodeId};
 
