@@ -208,9 +208,12 @@ impl DraManager {
                 });
             }
             if !resources.is_empty() && out.iter().all(|s| s.name != name) {
+                resources.sort_by(|a, b| a.resource_id.cmp(&b.resource_id));
                 out.push(v1::ResourceStatus { name, resources });
             }
         }
+        // A stable order: the same health never looks like a new status.
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
