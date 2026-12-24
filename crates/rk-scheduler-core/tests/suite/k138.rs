@@ -393,7 +393,7 @@ fn resize_preempts_only_the_pods_it_needs() {
     let o = evaluate(&s, "ns/p");
     assert_eq!(victims(&o), ["lower"]);
     let ResizeOutcome::Preempt { message, candidate } = o else {
-        unreachable!()
+        panic!("expected a preemption")
     };
     assert_eq!(candidate.node_name, "n1");
     assert_eq!(

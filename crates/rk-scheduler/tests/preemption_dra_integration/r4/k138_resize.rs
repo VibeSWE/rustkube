@@ -204,7 +204,7 @@ fn deferred_resize_preempts_and_waits_for_its_victims() {
     let r = resize(&mut c);
     assert_eq!(victims(&r.verdict), ["ns/low"]);
     let ResizeVerdict::Preempt { message, .. } = &r.verdict else {
-        unreachable!()
+        panic!("expected a preemption, got {r:?}")
     };
     assert_eq!(
         message,
