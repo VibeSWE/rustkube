@@ -28,7 +28,7 @@ use crate::schema::{CelListType, CelType, ObjectSchema};
 use crate::stdlib::{eval_global, eval_method, eval_namespaced};
 use crate::typecheck::is_builtin_namespace;
 use crate::value::{
-    CelTypeKind, CelValue, EvalValue, cel_eq_metered, cel_eq_with_hint_metered,
+    CelTypeKind, CelValue, EvalValue, cel_eq_metered, cel_eq_with_hint_metered, cel_rel,
     is_visible_object_entry, map_list_keys_match_metered,
 };
 

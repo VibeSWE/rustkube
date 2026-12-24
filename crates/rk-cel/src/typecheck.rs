@@ -9,7 +9,7 @@ use crate::ast::{
 };
 use crate::diag::{
     celgo_assignable, celgo_equivalent, msg_expected_type, msg_no_overload, msg_not_a_range,
-    msg_undeclared, msg_undefined_field, msg_unselectable,
+    msg_undeclared, msg_undeclared_qualified, msg_undefined_field, msg_unselectable,
 };
 use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1, err_msg2};
 use crate::regex_nfa::NfaRegex;

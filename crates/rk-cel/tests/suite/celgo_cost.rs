@@ -274,6 +274,8 @@ fn celgo_cost_of_macros_literals_and_library_calls() {
         // `sets.contains` multiplies both list sizes.
         ("sets.contains([1, 2, 3], [1, 2])", 10 + 10 + 6 + 1),
         ("lists.range(5).size() == 5", 5 + 1 + 10 + 1 + 1),
+        // A type is a scalar since cel-go v0.33 (v1.37: no bound at all).
+        ("type(device.driver) == type('a')", (2 + 1) + 1 + 1),
     ];
     let mut failures = Vec::new();
     for (expression, want) in cases {

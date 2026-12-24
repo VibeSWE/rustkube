@@ -154,7 +154,8 @@ struct Coster<'a> {
     locals: Vec<Local<'a>>,
 }
 
-/// `isScalar`: a type whose size is 1 whatever the value.
+/// `isScalar`: a type whose size is 1 whatever the value (a type itself since
+/// cel-go v0.33, so `type(a) == type(b)` has a bounded cost).
 fn is_scalar(ty: &CelType) -> bool {
     match ty {
         CelType::Bool
@@ -162,6 +163,7 @@ fn is_scalar(ty: &CelType) -> bool {
         | CelType::Duration
         | CelType::Int
         | CelType::Timestamp
+        | CelType::Type
         | CelType::Uint => true,
         CelType::Optional(inner) => is_scalar(inner),
         _ => false,

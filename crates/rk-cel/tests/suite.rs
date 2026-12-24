@@ -18,6 +18,8 @@ mod celgo_diag;
 mod k3s_crd_corpus;
 #[path = "suite/nan_order.rs"]
 mod nan_order;
+#[path = "suite/url_cost.rs"]
+mod url_cost;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
