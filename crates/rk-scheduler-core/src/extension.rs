@@ -10,6 +10,7 @@
 //! zero-allocation hot path is unchanged.
 
 use crate::diagnosis::FailReason;
+use crate::info::ResourceVec;
 use crate::snapshot::NodeId;
 
 /// Extension Filter verdict: a set of [`FailReason`]s (empty = feasible).
@@ -101,6 +102,17 @@ pub trait NodeExtension {
         _removed_pod_uids: &[&str],
     ) -> ExtVerdict {
         self.filter_late(node, name)
+    }
+
+    /// Node allocatable resources that the pod uses on `node` on top of its
+    /// own requests, through the devices the last passing
+    /// [`Self::filter_late`] picked there (`DRANodeAllocatableResources`,
+    /// the pod-level `status.extraNodeAllocatableResources` entry). The
+    /// kernel checks them against the node's free capacity and counts them
+    /// in the `NodeResourcesFit` / `NodeResourcesBalancedAllocation` scores.
+    #[inline]
+    fn extra_requests(&self, _node: NodeId) -> Option<&ResourceVec> {
+        None
     }
 
     /// `true` when scalar resource `name` is backed by a DRA `DeviceClass`

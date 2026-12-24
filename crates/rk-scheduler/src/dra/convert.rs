@@ -122,8 +122,20 @@ pub fn resource_slice_to_input(rs: &ResourceSlice) -> ResourceSliceInput {
         pool_generation: rs.spec.pool.generation,
         resource_slice_count: rs.spec.pool.resource_slice_count,
         node_selection,
-        devices: rs.spec.devices.iter().map(device_to_input).collect(),
+        skip_node_operations: rs.spec.skip_node_operations.clone(),
+        devices: rs
+            .spec
+            .devices
+            .iter()
+            .map(|d| device_to_input(&rs.spec.driver, d))
+            .collect(),
     }
+}
+
+/// `false` for a short name that `map` also has qualified with the driver
+/// name: the qualified entry wins (upstream `draapi` conversion).
+fn wins<T>(driver: &str, map: &BTreeMap<String, T>, name: &str) -> bool {
+    name.contains('/') || !map.contains_key(&format!("{driver}/{name}"))
 }
 
 /// Exact nano-units of a quantity (saturating out-of-range magnitudes).
@@ -187,12 +199,13 @@ fn request_policy_to_input(p: &CapacityRequestPolicy) -> Option<DraRequestPolicy
     })
 }
 
-fn device_to_input(d: &Device) -> DraDeviceInput {
+fn device_to_input(driver: &str, d: &Device) -> DraDeviceInput {
     let attributes = d
         .attributes
         .as_ref()
         .map(|m| {
             m.iter()
+                .filter(|(k, _)| wins(driver, m, k))
                 .filter_map(|(k, v)| attr_to_input(v).map(|av| (k.clone(), av)))
                 .collect()
         })
@@ -202,6 +215,7 @@ fn device_to_input(d: &Device) -> DraDeviceInput {
         .as_ref()
         .map(|m| {
             m.iter()
+                .filter(|(k, _)| wins(driver, m, k))
                 .map(|(k, cap)| {
                     let val_opt = cap.value.as_nanos_i128();
                     let (request_policy, policy_overflow) = match cap.request_policy.as_deref() {
@@ -567,6 +581,7 @@ pub fn allocation_from_api(a: &AllocationResult) -> DraClaimAllocation {
                 tolerations: r.tolerations.iter().map(toleration_from_api).collect(),
                 binding_conditions: r.binding_conditions.clone(),
                 binding_failure_conditions: r.binding_failure_conditions.clone(),
+                skip_node_operations: r.skip_node_operations.clone(),
             }
         })
         .collect();
@@ -610,6 +625,7 @@ pub fn allocation_to_api(
             tolerations: r.tolerations.iter().map(toleration_to_api).collect(),
             binding_conditions: r.binding_conditions.clone(),
             binding_failure_conditions: r.binding_failure_conditions.clone(),
+            skip_node_operations: r.skip_node_operations.clone(),
             ..DeviceRequestAllocationResult::default()
         })
         .collect();

@@ -70,16 +70,18 @@ pub use queue::{
     SchedulingQueue, TokioClock, interest_of, plugin_interest,
 };
 pub use report::{
-    BindVerdict, REASON_PREEMPTED, REASON_PREEMPTION_BY_SCHEDULER, bind_error_is_ambiguous,
-    bind_verdict, clear_nominated_node_patch, disruption_target_patch,
-    pod_status_patch_with_nomination, report_is_current,
+    BindVerdict, CONDITION_SCHEDULER_EVALUATION_COMPLETED, REASON_DEFERRED_POD_RESIZE,
+    REASON_PREEMPTED, REASON_PREEMPTION_BY_SCHEDULER, bind_error_is_ambiguous, bind_verdict,
+    clear_nominated_node_patch, disruption_target_patch, pod_status_patch_with_nomination,
+    report_is_current, resize_evaluated_patch,
 };
 pub use scheduler::{
     BindCheck, BindCompletion, BindEstablished, BindOutcome, BindReport, BindRequest, CycleOutcome,
     DRA_PREBIND_DISABLED, ErrorReport, InvalidConfig, MAX_ASSUME_TTL, NomineeRef,
-    PREBIND_CANCELLED, PreemptBasis, PreemptRequest, PreemptionOptions, PreemptionResult, RunStats,
-    Scheduler, SchedulerCore, SchedulerEvent, SchedulerOptions, UnschedulableReport,
-    WatchConfirmedBind, establish_bind, prebind_and_bind, prebind_and_bind_with_dra, run_bind,
+    PREBIND_CANCELLED, PreemptBasis, PreemptRequest, PreemptionOptions, PreemptionResult,
+    ResizeCycle, ResizeVerdict, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
+    SchedulerOptions, UnschedulableReport, WatchConfirmedBind, establish_bind, prebind_and_bind,
+    prebind_and_bind_with_dra, run_bind,
 };
 pub use shadow::{
     ShadowComparison, ShadowDecision, ShadowNodeState, ShadowOptions, ShadowStats, ShadowVerdict,
@@ -87,6 +89,7 @@ pub use shadow::{
 };
 pub use translate::{
     DEFAULT_SCHEDULER_NAME, node_to_input, pdb_to_input, pod_key, pod_to_input, quantity_milli,
+    resize_awaits_evaluation,
 };
 pub use volume::{
     MAX_BIND_TIMEOUT, PREBIND_TIMEOUT, VolumeBindingOptions, VolumeEvent, VolumeFilter, VolumeKind,

@@ -11,13 +11,16 @@
 //! `(key, count)` runs + binary search), so steady-state cycles never touch
 //! the heap.
 
+use self::extra::extra_fits;
 use crate::cycle::{ResourceScoringStrategy, reserve_capped};
 use crate::diagnosis::{Diagnosis, FailReason};
 use crate::extension::NodeExtension;
-use crate::info::{HostPort, NodeInfo, PodInfo, SpreadConstraint};
+use crate::info::{HostPort, NodeInfo, PodInfo, ResourceVec, SpreadConstraint};
 use crate::intern::{Interner, Sym};
 use crate::selector::{AffinityTerm, LabelSelector, Labels};
 use crate::snapshot::{ClusterSnapshot, NodeId, NodeSlot};
+
+mod extra;
 
 /// `fwk.MaxNodeScore`.
 pub const MAX_NODE_SCORE: i64 = 100;
@@ -72,7 +75,7 @@ pub(crate) struct Nominees<'a> {
 }
 
 impl<'a> Nominees<'a> {
-    fn iter(self) -> impl Iterator<Item = &'a PodInfo> + 'a {
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a PodInfo> + 'a {
         let Self { snap, list, pod } = self;
         list.iter()
             .filter_map(move |&i| snap.nominated_info(i))
@@ -84,7 +87,7 @@ impl<'a> Cycle<'a> {
     /// Eligible nominees on `node` (`None` when none would be added, so
     /// pass 1 is skipped exactly like upstream's `podsAdded == false`).
     #[inline]
-    fn nominees_on(&self, node: &NodeInfo) -> Option<Nominees<'a>> {
+    pub(crate) fn nominees_on(&self, node: &NodeInfo) -> Option<Nominees<'a>> {
         let list = self.snap.nominated_on(node.name)?;
         let nom = Nominees {
             snap: self.snap,
@@ -94,7 +97,13 @@ impl<'a> Cycle<'a> {
         nom.iter().next().map(|_| nom)
     }
 
-    fn pod_infos_on(&self, node: &'a NodeSlot) -> impl Iterator<Item = &'a PodInfo> + 'a {
+    pub(crate) fn pod_infos_on<'s>(
+        &self,
+        node: &'s NodeSlot,
+    ) -> impl Iterator<Item = &'s PodInfo> + 's
+    where
+        'a: 's,
+    {
         let snap: &'a ClusterSnapshot = self.snap;
         let pods = &snap.pods;
         node.pods
@@ -350,7 +359,7 @@ impl PreFilterState {
                 } else if !cy.included(c, node_info) {
                     continue;
                 }
-                if c.selector.is_empty() || !c.selector.matches(&p.labels, cy.interner) {
+                if !c.selector.matches(&p.labels, cy.interner) {
                     continue;
                 }
                 let Some(value) = node_info.labels.get(c.topology_key) else {
@@ -552,6 +561,7 @@ pub(crate) fn filter_node_code<E: NodeExtension>(
         return FilterCode::Success;
     }
     let req = &cy.pod.requests;
+    let extra = ext.extra_requests(NodeId(slot_idx));
     let alloc = &node.allocatable;
     let unresolvable = FailReason::ALL
         .into_iter()
@@ -574,11 +584,17 @@ pub(crate) fn filter_node_code<E: NodeExtension>(
             | FailReason::DraReservedForFull
             | FailReason::DraClaimNotAvailable
             | FailReason::DraClaimWriteUnsettled
+            | FailReason::DraNodeAllocatable
             | FailReason::CsiDriverNotInstalled => true,
-            FailReason::InsufficientCpu => req.milli_cpu > alloc.milli_cpu,
-            FailReason::InsufficientMemory => req.memory > alloc.memory,
+            FailReason::InsufficientCpu => {
+                req.milli_cpu + extra.map_or(0, |e| e.milli_cpu) > alloc.milli_cpu
+            }
+            FailReason::InsufficientMemory => {
+                req.memory + extra.map_or(0, |e| e.memory) > alloc.memory
+            }
             FailReason::InsufficientEphemeralStorage => {
-                req.ephemeral_storage > alloc.ephemeral_storage
+                req.ephemeral_storage + extra.map_or(0, |e| e.ephemeral_storage)
+                    > alloc.ephemeral_storage
             }
             FailReason::NodePortsConflict
             | FailReason::TooManyPods
@@ -591,7 +607,11 @@ pub(crate) fn filter_node_code<E: NodeExtension>(
         || req
             .scalars
             .iter()
-            .any(|&(name, q)| diag.scalar_count(name) > 0 && q > alloc.scalar(name));
+            .chain(extra.iter().flat_map(|e| &e.scalars))
+            .any(|&(name, _)| {
+                let q = req.scalar(name) + extra.map_or(0, |e| e.scalar(name));
+                diag.scalar_count(name) > 0 && q > alloc.scalar(name)
+            });
     if unresolvable {
         FilterCode::UnschedulableAndUnresolvable
     } else {
@@ -651,6 +671,9 @@ fn filter_rest<E: NodeExtension>(
             let detail = ext.take_failure_detail(id, name);
             diag.record_verdict_detail(verdict, detail);
             return false;
+        }
+        if let Some(extra) = ext.extra_requests(id) {
+            return extra_fits(cy.pod, extra, slot, node, &[], nom, Some(diag));
         }
     }
     true
@@ -776,7 +799,8 @@ fn filter_simulated_pass<E: NodeExtension>(
         let _ = ext.take_failure_detail(id, name);
         return false;
     }
-    true
+    ext.extra_requests(id)
+        .is_none_or(|extra| extra_fits(cy.pod, extra, slot, node, removed, nom, None))
 }
 
 fn sim_ports_ok(
@@ -1588,7 +1612,7 @@ impl PreScoreState {
                 continue;
             };
             if c.topology_key == Sym::LABEL_HOSTNAME {
-                if !has_host || c.selector.is_empty() {
+                if !has_host {
                     continue;
                 }
                 if let Ok(i) = soft_host_counts.binary_search_by_key(&(s.idx, node_idx), |e| e.0) {
@@ -1620,7 +1644,7 @@ impl PreScoreState {
                     continue;
                 }
             }
-            if c.selector.is_empty() || !c.selector.matches(&p.labels, cy.interner) {
+            if !c.selector.matches(&p.labels, cy.interner) {
                 continue;
             }
             let v = node_info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
@@ -1716,6 +1740,7 @@ impl PreScoreState {
         slot: &NodeSlot,
         node: &NodeInfo,
         feasible_pos: usize,
+        extra: Option<&ResourceVec>,
     ) -> [i64; NUM_SCORE_PLUGINS] {
         let pod = cy.pod;
         let mut out = [0i64; NUM_SCORE_PLUGINS];
@@ -1723,7 +1748,8 @@ impl PreScoreState {
         if self.node_affinity_active {
             out[1] = node_affinity_score(pod, node, cy.interner);
         }
-        out[2] = fit_score(cy.strategy, pod, slot, node);
+        let extra = extra.map_or([0, 0], |e| [e.milli_cpu, e.memory]);
+        out[2] = fit_score(cy.strategy, pod, extra, slot, node);
         if self.spread_active {
             let ignored = self
                 .spread_ignored
@@ -1740,7 +1766,7 @@ impl PreScoreState {
             out[4] = ipa_score(&self.ipa, &node.labels);
         }
         if self.balanced_active {
-            out[5] = balanced_score(pod, slot, node);
+            out[5] = balanced_score(pod, extra, slot, node);
         }
         out
     }
@@ -1922,21 +1948,24 @@ fn most_requested(requested: i128, capacity: i128) -> i64 {
 }
 
 /// `NodeResourcesFit` Score (`LeastAllocated` / `MostAllocated`) over `cpu` +
-/// `memory` (weight 1 each), using non-zero requests.
-#[inline]
+/// `memory` (weight 1 each), using non-zero requests plus the node allocatable
+/// resources (`extra`) of the pod's DRA devices.
 fn fit_score(
     strategy: ResourceScoringStrategy,
     pod: &PodInfo,
+    [extra_cpu, extra_mem]: [i128; 2],
     slot: &NodeSlot,
     node: &NodeInfo,
 ) -> i64 {
+    let pod_cpu = pod.non_zero_cpu.saturating_add(extra_cpu);
+    let pod_mem = pod.non_zero_mem.saturating_add(extra_mem);
     let resources = [
         (
-            slot.non_zero_cpu.saturating_add(pod.non_zero_cpu),
+            slot.non_zero_cpu.saturating_add(pod_cpu),
             node.allocatable.milli_cpu,
         ),
         (
-            slot.non_zero_mem.saturating_add(pod.non_zero_mem),
+            slot.non_zero_mem.saturating_add(pod_mem),
             node.allocatable.memory,
         ),
     ];
@@ -1964,11 +1993,20 @@ fn fit_score(
 /// at 1). E.g. a `+20% cpu / 0% memory` pod scores `70` on an empty node and
 /// `80` on a node at `0% cpu / 80% memory`.
 #[inline]
-fn balanced_score(pod: &PodInfo, slot: &NodeSlot, node: &NodeInfo) -> i64 {
+fn balanced_score(
+    pod: &PodInfo,
+    [extra_cpu, extra_mem]: [i128; 2],
+    slot: &NodeSlot,
+    node: &NodeInfo,
+) -> i64 {
     let allocated = [slot.requested.milli_cpu, slot.requested.memory];
     let requested = [
-        allocated[0].saturating_add(pod.requests.milli_cpu),
-        allocated[1].saturating_add(pod.requests.memory),
+        allocated[0]
+            .saturating_add(pod.requests.milli_cpu)
+            .saturating_add(extra_cpu),
+        allocated[1]
+            .saturating_add(pod.requests.memory)
+            .saturating_add(extra_mem),
     ];
     let allocatable = [node.allocatable.milli_cpu, node.allocatable.memory];
     let with_pod = balanced_resource_score(requested, allocatable);

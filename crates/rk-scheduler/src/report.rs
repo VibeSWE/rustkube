@@ -152,27 +152,87 @@ pub fn pod_status_patch_with_nomination(
     nominated_node: Option<&str>,
     now: SystemTime,
 ) -> Vec<u8> {
-    let extra = nominated_node.map_or(0, |n| 32 + n.len());
+    let change = NotScheduled {
+        reason,
+        message,
+        nominated_node,
+        clear_extra_node_allocatable: false,
+    };
+    not_scheduled_patch((uid, resource_version, generation), &change, now)
+}
+
+/// What a scheduling failure changes in the pod status.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct NotScheduled<'a> {
+    /// `PodScheduled=False` reason.
+    pub(crate) reason: &'a str,
+    /// `PodScheduled=False` message.
+    pub(crate) message: &'a str,
+    /// New `status.nominatedNodeName` (`Some("")` clears it).
+    pub(crate) nominated_node: Option<&'a str>,
+    /// Remove `status.extraNodeAllocatableResources`.
+    pub(crate) clear_extra_node_allocatable: bool,
+}
+
+/// The [`NotScheduled`] patch of the pod `(uid, resourceVersion,
+/// generation)`; the first two are preconditions.
+pub(crate) fn not_scheduled_patch(
+    (uid, resource_version, generation): (&str, &str, i64),
+    change: &NotScheduled<'_>,
+    now: SystemTime,
+) -> Vec<u8> {
+    let extra = change.nominated_node.map_or(0, |n| 32 + n.len());
     let mut out =
-        Vec::with_capacity(256 + message.len() + uid.len() + resource_version.len() + extra);
+        Vec::with_capacity(288 + change.message.len() + uid.len() + resource_version.len() + extra);
     out.extend_from_slice(br#"{"metadata":{"uid":"#);
     write_json_string(uid, &mut out);
     out.extend_from_slice(br#","resourceVersion":"#);
     write_json_string(resource_version, &mut out);
     out.extend_from_slice(br#"},"status":{"#);
-    if let Some(node) = nominated_node {
+    if let Some(node) = change.nominated_node {
         out.extend_from_slice(br#""nominatedNodeName":"#);
         write_json_string(node, &mut out);
         out.push(b',');
+    }
+    if change.clear_extra_node_allocatable {
+        // A map list without a patch strategy: a strategic merge replaces it.
+        out.extend_from_slice(br#""extraNodeAllocatableResources":[],"#);
     }
     out.extend_from_slice(
         br#""conditions":[{"type":"PodScheduled","status":"False","observedGeneration":"#,
     );
     out.extend_from_slice(generation.to_string().as_bytes());
     out.extend_from_slice(br#","reason":"#);
-    write_json_string(reason, &mut out);
+    write_json_string(change.reason, &mut out);
     out.extend_from_slice(br#","message":"#);
-    write_json_string(message, &mut out);
+    write_json_string(change.message, &mut out);
+    out.extend_from_slice(br#","lastProbeTime":null,"lastTransitionTime":""#);
+    Time::from_system_time(now).write_rfc3339(&mut out);
+    out.extend_from_slice(br#""}]}}"#);
+    out
+}
+
+/// `v1.SchedulerEvaluationCompleted` pod condition type: the scheduler is
+/// done with a deferred resize of the pod.
+pub const CONDITION_SCHEDULER_EVALUATION_COMPLETED: &str = "SchedulerEvaluationCompleted";
+/// `v1.PodReasonDeferredPodResize`.
+pub const REASON_DEFERRED_POD_RESIZE: &str = "DeferredPodResize";
+
+/// Strategic-merge patch body for the `pods/status` of a deferred resize that
+/// fits its node: `SchedulerEvaluationCompleted=True` for `generation`, with a
+/// `metadata.uid` precondition. There is none on the resourceVersion: a
+/// condition of an older generation counts for nothing.
+#[must_use]
+pub fn resize_evaluated_patch(uid: &str, generation: i64, now: SystemTime) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + uid.len());
+    out.extend_from_slice(br#"{"metadata":{"uid":"#);
+    write_json_string(uid, &mut out);
+    out.extend_from_slice(br#"},"status":{"conditions":[{"type":"#);
+    write_json_string(CONDITION_SCHEDULER_EVALUATION_COMPLETED, &mut out);
+    out.extend_from_slice(br#","status":"True","observedGeneration":"#);
+    out.extend_from_slice(generation.to_string().as_bytes());
+    out.extend_from_slice(br#","reason":"#);
+    write_json_string(REASON_DEFERRED_POD_RESIZE, &mut out);
     out.extend_from_slice(br#","lastProbeTime":null,"lastTransitionTime":""#);
     Time::from_system_time(now).write_rfc3339(&mut out);
     out.extend_from_slice(br#""}]}}"#);

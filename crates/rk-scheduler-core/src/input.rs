@@ -38,9 +38,10 @@ pub struct ContainerInput {
     /// `resources.requests` (milli-units).
     pub requests: ResourceList,
     /// `status.containerStatuses[].allocatedResources` (in-place resize,
-    /// KEP-1287): the kernel accounts `max(spec, allocated, status)` per
-    /// resource so lowering a running pod's spec request before the kubelet
-    /// actuates the resize never over-commits its node.
+    /// KEP-1287): the kernel accounts the `max` of the pod's spec, allocated
+    /// and actuated aggregates per resource, so lowering a running pod's
+    /// spec request before the kubelet actuates the resize never
+    /// over-commits its node.
     pub allocated: ResourceList,
     /// `status.containerStatuses[].resources.requests` (actuated requests).
     pub status_requests: ResourceList,
@@ -48,6 +49,9 @@ pub struct ContainerInput {
     pub host_ports: Vec<HostPortInput>,
     /// `restartPolicy: Always` on an init container (KEP-753 sidecar).
     pub sidecar: bool,
+    /// A running container that is no longer in the pod spec: it holds the
+    /// resources its status reports until it stops.
+    pub removed: bool,
 }
 
 /// One `containerPort` with a host port.
@@ -238,7 +242,63 @@ pub struct NodeInput {
     pub unschedulable: bool,
     /// `status.allocatable` (milli-units).
     pub allocatable: ResourceList,
+    /// `status.declaredFeatures` ([`NodeFeatures::parse`]).
+    pub features: NodeFeatures,
+    /// `spec.podPreemptionPolicy.disableResizePreemption` is not empty: pods
+    /// on the node are not preempted for a deferred resize.
+    pub resize_preemption_disabled: bool,
 }
+
+/// The `status.declaredFeatures` of a node that scheduling depends on
+/// (`k8s.io/component-helpers/nodedeclaredfeatures`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct NodeFeatures(u8);
+
+const _: () = assert!(core::mem::size_of::<NodeFeatures>() == 1);
+
+impl NodeFeatures {
+    /// `DRAExtraNodeAllocatableResources`: the kubelet counts
+    /// `pod.status.extraNodeAllocatableResources`.
+    pub const DRA_EXTRA_NODE_ALLOCATABLE: Self = Self(1);
+    /// `DRAOptionalNodeOperations`: the kubelet honours
+    /// `skipNodeOperations` of an allocation.
+    pub const DRA_OPTIONAL_NODE_OPERATIONS: Self = Self(1 << 1);
+
+    /// The known features among `declared`.
+    #[must_use]
+    pub fn parse<'a>(declared: impl IntoIterator<Item = &'a str>) -> Self {
+        declared.into_iter().fold(Self::default(), |acc, f| {
+            let bit = match f {
+                "DRAExtraNodeAllocatableResources" => Self::DRA_EXTRA_NODE_ALLOCATABLE.0,
+                "DRAOptionalNodeOperations" => Self::DRA_OPTIONAL_NODE_OPERATIONS.0,
+                _ => 0,
+            };
+            Self(acc.0 | bit)
+        })
+    }
+
+    /// `true` when every feature of `other` is declared.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+/// `PodResizePending` condition of a pod (`resourcehelper.IsPodResizeDeferred`
+/// / `IsPodResizeInfeasible`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum PodResize {
+    /// No pending resize the scheduler treats specially.
+    #[default]
+    None = 0,
+    /// Reason `Deferred`: feasible on the node, but not right now.
+    Deferred = 1,
+    /// Reason `Infeasible`: rejected, so the spec requests do not count.
+    Infeasible = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<PodResize>() == 1);
 
 impl NodeInput {
     /// Node with `cpu_milli` / `memory_bytes` / `pods` allocatable and a
@@ -255,6 +315,8 @@ impl NodeInput {
                 ("memory".to_owned(), units(memory_bytes)),
                 ("pods".to_owned(), units(pods)),
             ],
+            features: NodeFeatures::default(),
+            resize_preemption_disabled: false,
         }
     }
 
@@ -282,6 +344,13 @@ impl NodeInput {
     pub fn allocatable(mut self, name: &str, milli: i128) -> Self {
         self.allocatable.retain(|(k, _)| k != name);
         self.allocatable.push((name.to_owned(), milli));
+        self
+    }
+
+    /// Sets `status.declaredFeatures`.
+    #[must_use]
+    pub fn features(mut self, declared: &[&str]) -> Self {
+        self.features = NodeFeatures::parse(declared.iter().copied());
         self
     }
 
@@ -402,9 +471,19 @@ pub struct PodInput {
     pub init_containers: Vec<ContainerInput>,
     /// `spec.resources.requests` (pod-level resources, KEP-2837).
     pub pod_requests: ResourceList,
-    /// Pod-level `max(status.allocatedResources, status.resources.requests)`
-    /// (pod-level in-place resize); max'd into `pod_requests`.
+    /// Pod-level `status.allocatedResources` (in-place resize). The kubelet
+    /// reports it including the overhead.
+    pub status_pod_allocated: ResourceList,
+    /// Pod-level `status.resources.requests` (actuated requests), including
+    /// the overhead.
     pub status_pod_requests: ResourceList,
+    /// Pending in-place resize.
+    pub resize: PodResize,
+    /// Pod-level requests of `status.extraNodeAllocatableResources` (the
+    /// entry without a container name): node allocatable resources that the
+    /// pod's DRA devices use. Set only for bound and assumed pods; the
+    /// entries of an unbound pod are left over from a failed attempt.
+    pub extra_node_allocatable: ResourceList,
     /// `spec.overhead`.
     pub overhead: ResourceList,
     /// `spec.nodeSelector`.

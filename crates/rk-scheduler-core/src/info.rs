@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind, err_cold};
 use crate::input::{
-    ContainerInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
-    PodAffinityTermInput, PodInput, PreemptionPolicy, ResourceList, TopologySpreadInput,
+    LabelSelectorInput, NodeFeatures, NodeInput, NodeSelectorTermInput, PdbInput,
+    PodAffinityTermInput, PodInput, PodResize, PreemptionPolicy, ResourceList, TopologySpreadInput,
 };
 use crate::intern::{Interner, Sym, SymMarks};
+use crate::requests::{intern_list, list_get, pod_requests_milli, with_allocated_requests};
 use crate::selector::{AffinityTerm, LabelSelector, Labels, NodeTerm, SelOp, WeightedAffinityTerm};
 
 /// `v1.LabelTopologyZone`.
@@ -155,11 +156,6 @@ pub fn is_scalar_resource_name(name: &str) -> bool {
         || name.starts_with("attachable-volumes-")
 }
 
-/// `resourcehelper.IsSupportedPodLevelResource` (`cpu`, `memory`, hugepages).
-fn is_supported_pod_level_resource(name: &str) -> bool {
-    name == "cpu" || name == "memory" || name.starts_with("hugepages-")
-}
-
 /// `Quantity.Value()` of a milli-unit amount (rounded away from zero).
 #[inline]
 #[must_use]
@@ -196,125 +192,6 @@ fn err_out_of_range(resource: &str, v: i128) -> Error {
             "{resource} amount {v} is outside the kernel's exact range 0..={MAX_AMOUNT} (milli-units)"
         ),
     )
-}
-
-type MilliList = Vec<(Sym, i128)>;
-
-fn list_get(list: &[(Sym, i128)], k: Sym) -> Option<i128> {
-    list.iter().find(|(n, _)| *n == k).map(|&(_, v)| v)
-}
-
-fn list_add(dst: &mut MilliList, src: &[(Sym, i128)]) {
-    for &(k, v) in src {
-        if let Some(slot) = dst.iter_mut().find(|(n, _)| *n == k) {
-            slot.1 = slot.1.saturating_add(v);
-        } else {
-            dst.push((k, v));
-        }
-    }
-}
-
-fn list_max(dst: &mut MilliList, src: &[(Sym, i128)]) {
-    for &(k, v) in src {
-        if let Some(slot) = dst.iter_mut().find(|(n, _)| *n == k) {
-            if v > slot.1 {
-                slot.1 = v;
-            }
-        } else {
-            dst.push((k, v));
-        }
-    }
-}
-
-fn intern_list(interner: &mut Interner, list: &[(String, i128)]) -> MilliList {
-    let mut out: MilliList = Vec::with_capacity(list.len());
-    for (name, milli) in list {
-        let k = interner.intern(name);
-        list_add(&mut out, &[(k, *milli)]);
-    }
-    out
-}
-
-/// Per-container requests: `max(spec.requests, status.allocatedResources,
-/// status.resources.requests)` per resource (upstream `PodRequests` with
-/// `UseStatusResources`, in-place resize), then `NonMissingContainerRequests`
-/// defaults.
-fn container_requests(interner: &mut Interner, c: &ContainerInput, non_missing: bool) -> MilliList {
-    let mut out = intern_list(interner, &c.requests);
-    let allocated = intern_list(interner, &c.allocated);
-    list_max(&mut out, &allocated);
-    let status = intern_list(interner, &c.status_requests);
-    list_max(&mut out, &status);
-    if non_missing {
-        if list_get(&out, Sym::CPU).is_none() {
-            out.push((Sym::CPU, DEFAULT_MILLI_CPU_REQUEST));
-        }
-        if list_get(&out, Sym::MEMORY).is_none() {
-            out.push((Sym::MEMORY, DEFAULT_MEMORY_REQUEST.saturating_mul(1000)));
-        }
-    }
-    out
-}
-
-/// Port of `resourcehelper.PodRequests` in milli-units: app containers summed,
-/// sidecar (`restartPolicy: Always`) init containers accumulated, regular init
-/// containers max'd against (their request + preceding sidecars), pod-level
-/// `spec.resources.requests` (max'd with pod-level resize status) override
-/// for supported resources, plus overhead.
-fn pod_requests_milli(interner: &mut Interner, pod: &PodInput, non_missing: bool) -> MilliList {
-    let mut reqs: MilliList = Vec::new();
-    for c in &pod.containers {
-        let cr = container_requests(interner, c, non_missing);
-        list_add(&mut reqs, &cr);
-    }
-    let mut restartable: MilliList = Vec::new();
-    let mut init: MilliList = Vec::new();
-    for c in &pod.init_containers {
-        let cr = container_requests(interner, c, non_missing);
-        if c.sidecar {
-            list_add(&mut reqs, &cr);
-            list_add(&mut restartable, &cr);
-            list_max(&mut init, &restartable);
-        } else {
-            let mut tmp = cr;
-            list_add(&mut tmp, &restartable);
-            list_max(&mut init, &tmp);
-        }
-    }
-    list_max(&mut reqs, &init);
-    let pod_level_set = pod
-        .pod_requests
-        .iter()
-        .any(|(n, _)| is_supported_pod_level_resource(n));
-    if pod_level_set {
-        // Effective spec request, per resource: the pod-level
-        // `spec.resources.requests` value where one is set (supported
-        // resources only), otherwise the container aggregate above.
-        let pod_level = intern_list(interner, &pod.pod_requests);
-        for (k, milli) in pod_level {
-            if is_supported_pod_level_resource(interner.resolve(k)) {
-                if let Some(slot) = reqs.iter_mut().find(|(n, _)| *n == k) {
-                    slot.1 = milli;
-                } else {
-                    reqs.push((k, milli));
-                }
-            }
-        }
-        // Pod-level resize status (`status.allocatedResources` /
-        // `status.resources.requests`) is max'd in **per resource** — it
-        // never overwrites the effective spec request, so an old, smaller
-        // pod-status memory allocation cannot undercharge container memory
-        // when only pod-level CPU is set.
-        let status = intern_list(interner, &pod.status_pod_requests);
-        for (k, milli) in status {
-            if is_supported_pod_level_resource(interner.resolve(k)) {
-                list_max(&mut reqs, &[(k, milli)]);
-            }
-        }
-    }
-    let overhead = intern_list(interner, &pod.overhead);
-    list_add(&mut reqs, &overhead);
-    reqs
 }
 
 /// Converts a milli-unit list into a [`ResourceVec`] (`framework.Resource.Add`)
@@ -382,7 +259,13 @@ pub(crate) fn validate_pod(pod: &PodInput) -> Result<(), Error> {
     let containers = pod.containers.iter().chain(pod.init_containers.iter());
     let lists = containers
         .flat_map(|c| [&c.requests, &c.allocated, &c.status_requests])
-        .chain([&pod.pod_requests, &pod.status_pod_requests, &pod.overhead]);
+        .chain([
+            &pod.pod_requests,
+            &pod.status_pod_allocated,
+            &pod.status_pod_requests,
+            &pod.overhead,
+            &pod.extra_node_allocatable,
+        ]);
     match first_invalid(lists) {
         None => Ok(()),
         Some((name, v)) => Err(err_invalid_amount(
@@ -509,6 +392,10 @@ pub struct NodeInfo {
     /// `status.allocatable.pods`, exact (`0..=`[`MAX_AMOUNT`]; never
     /// clamped to `i64`).
     pub allowed_pods: i128,
+    /// `status.declaredFeatures` the kernel's plugins look at.
+    pub features: NodeFeatures,
+    /// `spec.podPreemptionPolicy.disableResizePreemption` is not empty.
+    pub resize_preemption_disabled: bool,
 }
 
 impl NodeInfo {
@@ -536,6 +423,8 @@ impl NodeInfo {
             unschedulable: node.unschedulable,
             allocatable,
             allowed_pods,
+            features: node.features,
+            resize_preemption_disabled: node.resize_preemption_disabled,
         })
     }
 
@@ -547,6 +436,8 @@ impl NodeInfo {
             unschedulable: _,
             allocatable,
             allowed_pods: _,
+            features: _,
+            resize_preemption_disabled: _,
         } = self;
         marks.mark(*name);
         labels.mark_syms(marks);
@@ -674,6 +565,12 @@ pub struct PodInfo {
     pub start_time_secs: Option<i64>,
     /// `status.nominatedNodeName` ([`Sym::EMPTY`] when unset).
     pub nominated_node: Sym,
+    /// State of the pod's pending in-place resize.
+    pub resize: PodResize,
+    /// Requests without the desired ones of a deferred resize, i.e.
+    /// `max(allocated, actuated)`. `None` unless the pod's resize is
+    /// [`PodResize::Deferred`].
+    pub(crate) allocated_requests: Option<Box<ResourceVec>>,
     /// Exact requests (`PodRequests` incl. overhead and resize status).
     pub requests: ResourceVec,
     /// Non-zero CPU request (defaults `100m` for containers without one).
@@ -716,6 +613,19 @@ pub struct PodInfo {
     pub spread_system_defaulted: bool,
 }
 
+/// The requests a deferred resize still has on its node.
+fn allocated_requests(
+    interner: &mut Interner,
+    pod: &PodInput,
+) -> Result<Option<Box<ResourceVec>>, Error> {
+    if pod.resize != PodResize::Deferred {
+        return Ok(None);
+    }
+    let allocated = pod_requests_milli(interner, &with_allocated_requests(pod), false);
+    let (requests, _) = to_resource_vec(interner, &allocated)?;
+    Ok(Some(Box::new(requests)))
+}
+
 impl PodInfo {
     /// `metadata.name` (the part of [`Self::key`] after `namespace/`).
     #[must_use]
@@ -731,6 +641,7 @@ impl PodInfo {
         let labels = Labels::compile(interner, &pod.labels);
         let exact = pod_requests_milli(interner, pod, false);
         let (requests, _) = to_resource_vec(interner, &exact)?;
+        let allocated_requests = allocated_requests(interner, pod)?;
         let non_zero = pod_requests_milli(interner, pod, true);
         let non_zero_cpu = checked_amount(
             list_get(&non_zero, Sym::CPU).unwrap_or(0),
@@ -824,6 +735,8 @@ impl PodInfo {
             preemption_policy: pod.preemption_policy,
             start_time_secs: pod.start_time_secs,
             nominated_node: interner.intern(&pod.nominated_node_name),
+            resize: pod.resize,
+            allocated_requests,
             requests,
             non_zero_cpu,
             non_zero_mem,
@@ -843,6 +756,14 @@ impl PodInfo {
             spread_system_defaulted,
             labels,
         })
+    }
+
+    /// A bound pod whose pending resize the scheduler evaluates
+    /// (`resourcehelper.IsPodResizeDeferred` with `spec.nodeName` set).
+    #[inline]
+    #[must_use]
+    pub fn is_deferred_resize(&self) -> bool {
+        self.resize == PodResize::Deferred && !self.node_name.is_empty()
     }
 
     /// Namespace symbol.
@@ -917,6 +838,8 @@ impl PodInfo {
             preemption_policy: _,
             start_time_secs: _,
             nominated_node,
+            resize: _,
+            allocated_requests,
             requests,
             non_zero_cpu: _,
             non_zero_mem: _,
@@ -940,6 +863,9 @@ impl PodInfo {
         marks.mark(*node_name);
         marks.mark(*nominated_node);
         requests.mark_syms(marks);
+        if let Some(allocated) = allocated_requests {
+            allocated.mark_syms(marks);
+        }
         for hp in host_ports {
             let HostPort {
                 ip,

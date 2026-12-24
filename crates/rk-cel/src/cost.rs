@@ -3831,6 +3831,7 @@ impl<'a> StaticCostEstimator<'a> {
             | "charAt" | "contains" | "indexOf" | "lastIndexOf" | "split" | "format" => {
                 self.estimate_string_method_op(target, func, arg_ids, recv_ns, arg0_ns)
             }
+            "includes" => self.estimate_includes_op(target, arg_ids, recv_ns, arg0_ns),
             "join"
             | "distinct"
             | "reverse"
@@ -4161,6 +4162,33 @@ impl<'a> StaticCostEstimator<'a> {
             }
             _ => (str_cost, NodeSize::leaf(1)),
         }
+    }
+
+    /// `includes`: a scan like `indexOf` when the receiver is a list, one
+    /// equality comparison otherwise.
+    fn estimate_includes_op(
+        &self,
+        target: ExprId,
+        arg_ids: &[ExprId],
+        recv_ns: NodeSize,
+        arg0_ns: NodeSize,
+    ) -> (u64, NodeSize) {
+        let (scan, _) = self.estimate_index_of_op(target, arg_ids, recv_ns, arg0_ns);
+        let mut eq = 0u64;
+        if let Some(&wanted) = arg_ids.first() {
+            let wanted_types = self.reachable_types(wanted);
+            for recv in self.reachable_types(target) {
+                for &w in &wanted_types {
+                    eq = eq.max(Self::reachable_pair_elem_eq_cost(
+                        recv,
+                        Some(recv_ns),
+                        w,
+                        Some(arg0_ns),
+                    ));
+                }
+            }
+        }
+        (scan.max(eq.saturating_add(2)), NodeSize::leaf(1))
     }
 
     fn estimate_string_method_op(
