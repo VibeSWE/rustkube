@@ -2919,7 +2919,7 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
     assert_object_roundtrip(&apisvc, "apiregistration.k8s.io", "v1", "APIService");
 
     // 23-30. Remaining 8 group-versions from Kubernetes v1.37.3 discovery
-    // (complete 36/36 coverage).
+    // (complete 35/35 coverage).
     let ctb_beta = rk_api_certificates::certificates_v1beta1::ClusterTrustBundle {
         type_meta: rk_api_certificates::certificates_v1beta1::ClusterTrustBundle::type_meta(),
         metadata: corpus_meta("example.com:beta-root", None),
@@ -3126,15 +3126,15 @@ fn extract_golden_step_stdout_object<'a>(doc: &'a str, step_id: &str) -> &'a str
 
 /// Discovery group/version catalog built from every generated `rk-api-*` crate
 /// matches:
-/// 1. ALL 36/36 group-versions (35 named + core `v1`) and 100 served kinds in
-///    pinned Kubernetes v1.37.3 `api/discovery/apis.json`, with exact upstream
+/// 1. ALL 35/35 group-versions (34 named + core `v1`) and 97 served kinds in
+///    pinned Kubernetes v1.38.0 `api/discovery/apis.json`, with exact upstream
 ///    version priority order and `preferredVersion` per group; AND
 /// 2. The exact K3s v1.38.0 default-served `/apis` `APIGroupList` golden
 ///    (`tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster/discovery/kubectl-1.38.json`),
 ///    group list, group order, version order (including `autoscaling/v2` before
 ///    `autoscaling/v1`), and `preferredVersion` per group.
 #[test]
-fn discovery_group_versions_match_k8s_v137_and_k3s() {
+fn discovery_group_versions_match_k8s_v138_and_k3s() {
     use rk_api_meta::schema::KindEntry;
     use std::collections::BTreeSet;
 
@@ -3374,7 +3374,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
         }
     }
 
-    // Exact 36/36 group-versions from pinned Kubernetes v1.37.3
+    // Exact 35/35 group-versions from pinned Kubernetes v1.38.0
     // `api/discovery/apis.json` (+ core `v1`).
     let k8s_v138_all_gvs: BTreeSet<String> = [
         "admissionregistration.k8s.io/v1",
@@ -3420,7 +3420,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
         gvs, k8s_v138_all_gvs,
         "generated group-versions must match all 35/35 pinned Kubernetes v1.38.0 discovery GVs"
     );
-    assert_eq!(total_kinds, 100, "expected all 100 served built-in kinds");
+    assert_eq!(total_kinds, 97, "expected all 97 served built-in kinds");
 
     // Build the full 35-GV discovery catalog with upstream version priority
     // ordering (highest GA > beta > alpha) and verify every multi-version group.
@@ -3445,7 +3445,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     );
     assert_eq!(
         by_group["resource.k8s.io"],
-        vec!["v1", "v1beta2", "v1beta1", "v1alpha3"]
+        vec!["v1", "v1beta2", "v1alpha3"]
     );
     assert_eq!(
         by_group["scheduling.k8s.io"],
