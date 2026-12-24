@@ -12,6 +12,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod list_streaming;
 mod uds_dst;
 
 use std::fmt::Debug;

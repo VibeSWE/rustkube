@@ -120,10 +120,15 @@ fn now_ns() -> i64 {
 
 #[path = "suite/f340_r8.rs"]
 mod f340_r8;
+#[path = "suite/list_streaming.rs"]
+mod list_streaming;
 
 #[derive(Default)]
 struct MockState {
     recovery: Option<f340_r8::Recovery>,
+    /// The streaming list RPCs (`None` = `Unimplemented`, a runtime
+    /// predating them).
+    streams: Option<list_streaming::Streams>,
     seq: u64,
     sandboxes: BTreeMap<String, PodSandbox>,
     sandbox_ips: HashMap<String, String>,
@@ -842,6 +847,15 @@ async fn route(mock: Arc<Mock>, req: http::Request<BoxBody>) -> http::Response<B
         }
         runtime_service::LIST_POD_SANDBOX => {
             unary(mock, &path, Call::Sync(Mock::list_pod_sandbox), req).await
+        }
+        runtime_service::STREAM_POD_SANDBOXES => {
+            list_streaming::serve(mock, &path, Mock::list_pod_sandbox, req).await
+        }
+        runtime_service::STREAM_CONTAINERS => {
+            list_streaming::serve(mock, &path, Mock::list_containers, req).await
+        }
+        image_service::STREAM_IMAGES => {
+            list_streaming::serve(mock, &path, Mock::list_images, req).await
         }
         runtime_service::CREATE_CONTAINER => {
             unary(mock, &path, Call::Sync(Mock::create_container), req).await
