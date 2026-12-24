@@ -5481,7 +5481,7 @@ fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
     // change bumps it; a metadata change does not.
     assert_eq!(created["metadata"]["generation"], 1, "{created}");
     let one = format!("{ctbs}/example.com:signer:bundle-1");
-    let mut relabel = created.clone();
+    let mut relabel = created;
     relabel["metadata"]["labels"]["env"] = json!("test");
     let (c, relabelled) = req(&a, Method::Put, &one, relabel);
     assert_eq!(c, 200, "{relabelled}");
