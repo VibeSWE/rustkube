@@ -259,7 +259,8 @@ pub fn is_dns1035_label(value: &str) -> Vec<String> {
     errs
 }
 
-/// `validation.IsQualifiedName` (label keys, annotation keys, finalizers).
+/// `content.IsLabelKey`, which `validation.IsQualifiedName` names too (label
+/// keys, annotation keys, finalizers).
 #[must_use]
 pub fn is_qualified_name(value: &str) -> Vec<String> {
     let mut errs = Vec::new();
@@ -281,7 +282,7 @@ pub fn is_qualified_name(value: &str) -> Vec<String> {
         }
         _ => {
             errs.push(format!(
-                "a qualified name {} with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')",
+                "a valid label key {} with an optional DNS subdomain prefix and '/' (e.g. 'example.com/MyName')",
                 regex_error(
                     QUALIFIED_NAME_ERR,
                     QUALIFIED_NAME_FMT,
