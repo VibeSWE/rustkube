@@ -36,6 +36,21 @@ fn timed_out(server: &FakeServer, ns: &str, name: &str) -> bool {
     })
 }
 
+/// Both Pods of `img` exist and the status counts them, ready or not. With
+/// the kubelet off this is an unfinished rollout: `Progressing` is
+/// `ReplicaSetUpdated`, the state upstream's cases start from. (After a
+/// finished one the deadline is not checked: `DeploymentTimedOut`.)
+fn started(server: &FakeServer, ns: &str, name: &str, img: &str) -> bool {
+    live_pods(server, ns).len() == 2
+        && rs_with(server, ns, name, img).is_some_and(|rs| rs.status.replicas == 2)
+        && server.get::<Deployment>(ns, name).is_some_and(|d| {
+            d.status.observed_generation == d.metadata.generation
+                && d.status.replicas == 2
+                && d.status.updated_replicas == 2
+                && d.status.available_replicas == 0
+        })
+}
+
 fn set_image(server: &FakeServer, ns: &str, name: &str, img: &str) {
     update_retry::<Deployment, _>(server, ns, name, |d| d.spec.template = template(name, img));
 }
@@ -64,9 +79,17 @@ async fn k138_deployment_old_replicaset_scale_down_failure_times_out() {
         let server = FakeServer::new();
         make_ns(&server, ns).await;
         let h = controllers(&server).await;
+        // A rolling update creates the new ReplicaSet first, which starts a
+        // new deadline; `Recreate` only has the one of an unfinished rollout.
+        let recreate = strategy == "Recreate";
+        server.set_kubelet(!recreate);
         server.create_now(with_deadline(ns, "web", strategy));
-        eventually(&server, ns, "v1 rolled out", || {
-            deployment_done(&server, ns, "web", 2, "v1")
+        eventually(&server, ns, "v1 started", || {
+            if recreate {
+                started(&server, ns, "web", "v1")
+            } else {
+                deployment_done(&server, ns, "web", 2, "v1")
+            }
         })
         .await;
         let old = rs_with(&server, ns, "web", "v1").unwrap();
@@ -82,6 +105,7 @@ async fn k138_deployment_old_replicaset_scale_down_failure_times_out() {
             "the old ReplicaSet could not be scaled down"
         );
         // The error is still retried: the rollout ends once writes work.
+        server.set_kubelet(true);
         server.fail_update_of("apps", "replicasets", &old.metadata.name, false);
         eventually(&server, ns, "v2 rolled out", || {
             deployment_done(&server, ns, "web", 2, "v2")
@@ -101,13 +125,17 @@ async fn k138_deployment_recreate_scale_up_failure_times_out() {
     make_ns(&server, ns).await;
     let h = controllers(&server).await;
     server.create_now(with_deadline(ns, "web", "Recreate"));
-    for img in ["v1", "v2"] {
-        set_image(&server, ns, "web", img);
-        eventually(&server, ns, "rolled out", || {
-            deployment_done(&server, ns, "web", 2, img)
-        })
-        .await;
-    }
+    eventually(&server, ns, "v1 rolled out", || {
+        deployment_done(&server, ns, "web", 2, "v1")
+    })
+    .await;
+    // v2 never becomes ready, so its rollout is unfinished when v1 returns.
+    server.set_kubelet(false);
+    set_image(&server, ns, "web", "v2");
+    eventually(&server, ns, "v2 started", || {
+        started(&server, ns, "web", "v2")
+    })
+    .await;
     // One v2 Pod stops slowly, which holds the scale-up of v1 back until the
     // fault below is in place.
     let held = live_pods(&server, ns).remove(0).metadata.name;
@@ -143,6 +171,7 @@ async fn k138_deployment_recreate_scale_up_failure_times_out() {
         rs_with(&server, ns, "web", "v1").unwrap().spec.replicas,
         Some(0)
     );
+    server.set_kubelet(true);
     server.fail_update_of("apps", "replicasets", &new.metadata.name, false);
     eventually(&server, ns, "v1 is back", || {
         deployment_done(&server, ns, "web", 2, "v1")
