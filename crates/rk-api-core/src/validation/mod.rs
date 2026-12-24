@@ -36,6 +36,7 @@ mod misc;
 mod options;
 mod persistent_volume;
 mod pod;
+mod pod_resize;
 mod pod_subresource;
 mod pv;
 mod rc;
@@ -66,10 +67,11 @@ pub use self::pod::{
     validate_pod_template_update, validate_pod_update, validate_resize_policy,
     validate_volume_devices, validate_volumes,
 };
+pub use self::pod_resize::{
+    RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, drop_non_resize_updates, validate_pod_resize,
+};
 pub use self::pod_subresource::{
-    RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, compute_pod_qos,
-    drop_non_ephemeral_container_updates, drop_non_resize_updates, ephemeral_as_container,
-    get_pod_qos, validate_pod_resize,
+    compute_pod_qos, drop_non_ephemeral_container_updates, ephemeral_as_container, get_pod_qos,
 };
 pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
 pub use self::rc::{validate_replication_controller, validate_replication_controller_update};

@@ -21,6 +21,7 @@ use super::misc::validate_tolerations;
 use super::options::{
     PodValidationOptions, has_invalid_pod_deletion_cost, is_valid_pod_deletion_cost,
 };
+use super::pod_subresource::validate_added_container_name;
 use super::resources::{
     validate_container_resource_name, validate_pod_resources, validate_resource_requirements_with,
 };
@@ -4498,10 +4499,11 @@ fn format_ephemeral_container_diff(
     out
 }
 
-/// `ValidatePodEphemeralContainersUpdate` (`pkg/apis/core/validation/validation.go:6454-6485`):
+/// `ValidatePodEphemeralContainersUpdate` (`pkg/apis/core/validation/validation.go`, v1.38.0):
 /// validates metadata/spec/annotations of `new` (with update-compat options
-/// derived from `old`), rejects static (mirror) pods, and requires all existing
-/// `old.spec.ephemeralContainers` entries to remain present and unchanged.
+/// derived from `old`), rejects static (mirror) pods, requires all existing
+/// `old.spec.ephemeralContainers` entries to remain present and unchanged, and
+/// keeps a new one from taking the name of a container that still has a status.
 #[must_use]
 pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorList {
     let mp = FieldPath::new("metadata");
@@ -4515,7 +4517,7 @@ pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorLi
         old,
         &mp.child("annotations"),
     ));
-    // Static pods do not support ephemeral containers (`validation.go:6462`).
+    // Static pods do not support ephemeral containers.
     if old
         .metadata
         .annotations
@@ -4550,6 +4552,19 @@ pub fn validate_pod_ephemeral_containers_update(new: &Pod, old: &Pod) -> ErrorLi
                 ));
             }
             Some(_) => {}
+        }
+    }
+    let stored: BTreeSet<&str> = old
+        .spec
+        .ephemeral_containers
+        .iter()
+        .map(|c| c.ephemeral_container_common.name.as_str())
+        .collect();
+    for (i, ec) in new.spec.ephemeral_containers.iter().enumerate() {
+        let name = ec.ephemeral_container_common.name.as_str();
+        if !stored.contains(name) {
+            let path = spec_path.index(i).child("name");
+            errs.append(validate_added_container_name(name, &new.spec, old, &path));
         }
     }
     errs

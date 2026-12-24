@@ -6,7 +6,23 @@ use std::collections::BTreeMap;
 use rk_api_core::ResourceQuota;
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::ErrorList;
+use rk_apiserver::ApiPipeline;
 use rk_apiserver::kind::quota_validation;
+use rk_mvcc_cacher::MvccCacher;
+use rk_wire::Method;
+use serde_json::{Value, json};
+
+use crate::common::{call, json_of};
+
+const PODS: &str = "/api/v1/namespaces/default/pods";
+
+fn api() -> ApiPipeline<MvccCacher> {
+    ApiPipeline::new(MvccCacher::new())
+}
+
+fn req(a: &ApiPipeline<MvccCacher>, method: Method, target: &str, body: &Value) -> (u16, Value) {
+    json_of(call(a, method, target, body))
+}
 
 type List<'a> = &'a [(&'a str, &'a str)];
 
@@ -154,4 +170,60 @@ fn quota_status_update_keeps_stored_quantities() {
         let want: Vec<&str> = want.into_iter().collect();
         assert_eq!(fields(&errs), want, "{case}");
     }
+}
+
+/// `podResizeStrategy`: a resize may change the size limit of a memory-backed
+/// `emptyDir` volume, and completes a new pod-level list.
+#[test]
+fn pod_resize_changes_memory_backed_volumes_and_pod_level_resources() {
+    let a = api();
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {
+        "containers": [{"name": "c", "image": "busybox", "resources": {
+            "requests": {"cpu": "100m", "memory": "64Mi"}, "limits": {"memory": "128Mi"}}}],
+        "volumes": [{"name": "cache", "emptyDir": {"medium": "Memory", "sizeLimit": "32Mi"}}]}});
+    let (code, stored) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{stored}");
+    let mut new = stored.clone();
+    new["spec"]["volumes"][0]["emptyDir"]["sizeLimit"] = json!("64Mi");
+    new["spec"]["resources"] = json!({"requests": {"cpu": "200m"}});
+    let (code, resized) = req(&a, Method::Put, &format!("{PODS}/p/resize"), &new);
+    assert_eq!(code, 200, "{resized}");
+    assert_eq!(
+        resized["spec"]["volumes"][0]["emptyDir"]["sizeLimit"],
+        "64Mi"
+    );
+    assert_eq!(
+        resized["spec"]["resources"],
+        json!({"requests": {"cpu": "200m", "memory": "64Mi"}, "limits": {"memory": "128Mi"}})
+    );
+    assert_eq!(resized["metadata"]["generation"], 2);
+}
+
+/// `podStrategy.PrepareForUpdate`: a plain update keeps the pod-level
+/// resources and does not default them again.
+#[test]
+fn pod_update_does_not_default_pod_level_resources_again() {
+    let a = api();
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {
+        "resources": {"limits": {"cpu": "1"}},
+        "containers": [{"name": "c", "image": "busybox", "resources": {
+            "requests": {"memory": "64Mi"}, "limits": {"memory": "128Mi"}}}]}});
+    let (code, stored) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{stored}");
+    let complete = json!({"requests": {"cpu": "1", "memory": "64Mi"},
+                          "limits": {"cpu": "1", "memory": "128Mi"}});
+    assert_eq!(stored["spec"]["resources"], complete);
+
+    let mut dropped = stored.clone();
+    dropped["spec"].as_object_mut().unwrap().remove("resources");
+    dropped["metadata"]["labels"] = json!({"a": "b"});
+    let (code, updated) = req(&a, Method::Put, &format!("{PODS}/p"), &dropped);
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["spec"]["resources"], complete);
+
+    // Defaulting the shortened list would hide that it was changed.
+    let mut shortened = updated;
+    shortened["spec"]["resources"] = json!({"limits": {"cpu": "1"}});
+    let (code, refused) = req(&a, Method::Put, &format!("{PODS}/p"), &shortened);
+    assert_eq!(code, 422, "{refused}");
 }

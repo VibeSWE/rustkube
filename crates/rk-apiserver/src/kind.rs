@@ -20,6 +20,7 @@ use std::fmt;
 
 use rk_admission::AdmissionObject;
 use rk_api_core::template::drop_disabled_template_fields;
+use rk_api_core::validation::compute_pod_qos;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_dns1123_subdomain,
@@ -767,81 +768,6 @@ macro_rules! admission_variant {
 // core/v1
 // ---------------------------------------------------------------------------
 
-/// `GetPodQOS` over `cpu` / `memory` requests and limits of every
-/// (init) container.
-#[must_use]
-pub fn pod_qos(spec: &rk_api_core::PodSpec) -> &'static str {
-    if let Some(pod_res) = spec.resources.as_deref() {
-        let pod_level_set = pod_res
-            .requests
-            .iter()
-            .flatten()
-            .chain(pod_res.limits.iter().flatten())
-            .any(|(k, _)| k == "cpu" || k == "memory" || k.starts_with("hugepages-"));
-        if pod_level_set {
-            let mut any = false;
-            let mut guaranteed = true;
-            for res in ["cpu", "memory"] {
-                let req = pod_res
-                    .requests
-                    .as_ref()
-                    .and_then(|m| m.get(res))
-                    .filter(|q| !q.is_zero());
-                let lim = pod_res
-                    .limits
-                    .as_ref()
-                    .and_then(|m| m.get(res))
-                    .filter(|q| !q.is_zero());
-                any |= req.is_some() || lim.is_some();
-                match (req, lim) {
-                    (Some(r), Some(l)) if quantity_eq(r, l) => {}
-                    _ => guaranteed = false,
-                }
-            }
-            return if !any {
-                "BestEffort"
-            } else if guaranteed {
-                "Guaranteed"
-            } else {
-                "Burstable"
-            };
-        }
-    }
-    let mut any = false;
-    let mut guaranteed = true;
-    let containers = spec
-        .containers
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .chain(&spec.init_containers);
-    for c in containers {
-        let requests = c.resources.requests.as_ref();
-        let limits = c.resources.limits.as_ref();
-        for res in ["cpu", "memory"] {
-            let req = requests.and_then(|m| m.get(res)).filter(|q| !q.is_zero());
-            let lim = limits.and_then(|m| m.get(res)).filter(|q| !q.is_zero());
-            any |= req.is_some() || lim.is_some();
-            match (req, lim) {
-                (_, None) => guaranteed = false,
-                (Some(r), Some(l)) if !quantity_eq(r, l) => guaranteed = false,
-                _ => {}
-            }
-        }
-    }
-    if !any {
-        "BestEffort"
-    } else if guaranteed {
-        "Guaranteed"
-    } else {
-        "Burstable"
-    }
-}
-
-fn quantity_eq(a: &Quantity, b: &Quantity) -> bool {
-    a.cmp(b).is_eq()
-}
-
 fn bool_str(b: bool) -> Cow<'static, str> {
     Cow::Borrowed(if b { "true" } else { "false" })
 }
@@ -944,7 +870,7 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
         rk_api_core::defaults::default_pod_level_resources(self);
         self.status = rk_api_core::PodStatus {
             phase: "Pending".to_owned(),
-            qos_class: pod_qos(&self.spec).to_owned(),
+            qos_class: compute_pod_qos(&self.spec).to_owned(),
             ..rk_api_core::PodStatus::default()
         };
         if !self.spec.scheduling_gates.is_empty() {
@@ -959,7 +885,7 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
         // `mutateTopologySpreadConstraints` (`pkg/registry/core/pod/strategy.go:99,932-948`):
         // merge pod label values for `matchLabelKeys` into `labelSelector.matchExpressions`
         // before `ValidatePodCreate`. Both `MatchLabelKeysInPodTopologySpread` and
-        // `MatchLabelKeysInPodTopologySpreadSelectorMerge` are beta/on in v1.37.3.
+        // `MatchLabelKeysInPodTopologySpreadSelectorMerge` are on in v1.38.
         if let Some(labels) = self.metadata.labels.as_ref() {
             for constraint in &mut self.spec.topology_spread_constraints {
                 if constraint.match_label_keys.is_empty() {
@@ -1007,7 +933,7 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     fn adopt_status(&mut self, new: &Self) {
         self.status.clone_from(&new.status);
         if self.status.qos_class.is_empty() {
-            self.status.qos_class = pod_qos(&self.spec).to_owned();
+            self.status.qos_class = compute_pod_qos(&self.spec).to_owned();
         }
     }
 
@@ -1019,6 +945,7 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
         } else {
             rk_api_core::validation::drop_non_ephemeral_container_updates(self, old);
         }
+        rk_api_core::template::drop_disabled_pod_spec_fields(&mut self.spec, Some(&old.spec));
     }
 
     /// `ValidatePodEphemeralContainersUpdate` / `ValidatePodResize`.
@@ -5750,20 +5677,21 @@ mod tests {
             containers: Some(vec![rk_api_core::Container::default()]),
             ..Default::default()
         };
-        assert_eq!(pod_qos(&spec), "BestEffort");
+        assert_eq!(compute_pod_qos(&spec), "BestEffort");
         let q = Quantity::parse("100m").unwrap();
         let mut m = BTreeMap::new();
         m.insert("cpu".to_owned(), q);
         m.insert("memory".to_owned(), Quantity::parse("64Mi").unwrap());
         if let Some(c) = spec.containers.as_mut().and_then(|c| c.first_mut()) {
             c.resources.limits = Some(m.clone());
+            c.resources.requests = Some(m.clone());
         }
-        assert_eq!(pod_qos(&spec), "Guaranteed");
+        assert_eq!(compute_pod_qos(&spec), "Guaranteed");
         m.remove("memory");
         if let Some(c) = spec.containers.as_mut().and_then(|c| c.first_mut()) {
             c.resources.limits = Some(m);
         }
-        assert_eq!(pod_qos(&spec), "Burstable");
+        assert_eq!(compute_pod_qos(&spec), "Burstable");
     }
 
     #[test]
