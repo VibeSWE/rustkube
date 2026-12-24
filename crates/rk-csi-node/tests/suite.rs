@@ -1639,3 +1639,57 @@ async fn dra_plugin_v1beta1_fallback_works() {
     assert_eq!(resp.claims["beta-uid"].devices.len(), 1);
     handle.shutdown().await;
 }
+
+/// Upstream `TestAddDRAPlugin` name and endpoint cases (v1.38): the plugin
+/// learns why it was refused, and nothing is registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dra_plugins_with_a_bad_name_or_endpoint_are_refused() {
+    let long = "d".repeat(64);
+    for (case, name, endpoint, why) in [
+        (
+            "path",
+            "../evil",
+            Some("dra.sock"),
+            "invalid DRA driver name: driverName: Invalid value: \"../evil\"",
+        ),
+        (
+            "long",
+            long.as_str(),
+            Some("dra.sock"),
+            "invalid DRA driver name: driverName: Too long: may not be more than 63 bytes",
+        ),
+        (
+            "empty",
+            "",
+            Some("dra.sock"),
+            "invalid DRA driver name: driverName: Required value",
+        ),
+        (
+            "no-endpoint",
+            "gpu.example.com",
+            None,
+            "empty DRA plugin endpoint",
+        ),
+    ] {
+        let e = env();
+        let reg = MockRegistrar::new(PluginInfo {
+            r#type: rk_csi_node::registration::DRA_PLUGIN_TYPE.to_owned(),
+            name: name.to_owned(),
+            endpoint: endpoint
+                .map(|f| e.plugin_dir.join(f).to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            supported_versions: vec![rk_csi_node::dra::DRA_V1_SERVICE.to_owned()],
+        });
+        let _reg_srv = reg.serve(&e.reg_dir.join("dra-reg.sock")).unwrap();
+        let dra_registry = rk_csi_node::DraPluginRegistry::new();
+        let handle = PluginWatcher::new(watcher_config(&e.reg_dir), CsiPluginRegistry::new())
+            .with_dra_registry(dra_registry.clone())
+            .spawn();
+
+        let status = reg.wait_for_status(T).await.unwrap();
+        assert!(!status.plugin_registered, "{case}: {status:?}");
+        assert!(status.error.starts_with(why), "{case}: {status:?}");
+        assert!(dra_registry.get(name).is_none(), "{case}");
+        handle.shutdown().await;
+    }
+}
