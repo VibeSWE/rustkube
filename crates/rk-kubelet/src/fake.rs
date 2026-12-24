@@ -4827,6 +4827,9 @@ pub struct FakeVolumes {
     setup_gate: Mutex<(bool, u32)>,
     setup_gate_cv: std::sync::Condvar,
     fail_teardowns: Mutex<u32>,
+    /// [`Self::resizes`] and the volume whose resize fails until healed.
+    resizes: Mutex<Vec<(String, u64)>>,
+    failing_resize: Mutex<Option<String>>,
     setups: Mutex<HashMap<String, u32>>,
     teardown_delay: Mutex<Duration>,
     /// Per-pod extra teardown delay (real time, blocking-pool thread).
@@ -4886,6 +4889,18 @@ impl FakeVolumes {
     #[must_use]
     pub fn plans(&self, pod_uid: &str) -> Option<Vec<VolumePlan>> {
         lock(&self.active).get(pod_uid).cloned()
+    }
+
+    /// `(volume name, bytes)` of every successful
+    /// [`VolumeManager::resize_memory_volume`], in order.
+    #[must_use]
+    pub fn resizes(&self) -> Vec<(String, u64)> {
+        lock(&self.resizes).clone()
+    }
+
+    /// Resizing volume `name` fails until `None` is set.
+    pub fn fail_resize_of(&self, name: Option<&str>) {
+        *lock(&self.failing_resize) = name.map(str::to_owned);
     }
 
     /// Pods torn down (in order).
@@ -5257,6 +5272,14 @@ impl VolumeManager for FakeVolumes {
         }
         drop(records);
         Ok(out)
+    }
+
+    fn resize_memory_volume(&self, _pod_uid: &str, name: &str, bytes: u64) -> Result<()> {
+        if lock(&self.failing_resize).as_deref() == Some(name) {
+            return Err(err(ErrorKind::Volume, "injected volume resize failure"));
+        }
+        lock(&self.resizes).push((name.to_owned(), bytes));
+        Ok(())
     }
 
     fn release_memory_volumes(

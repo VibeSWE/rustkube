@@ -62,6 +62,7 @@ mod regressions_r6;
 mod regressions_r7;
 mod regressions_r8;
 mod regressions_r9;
+mod resize_volumes;
 mod restart;
 mod restart_all;
 mod runtime_class;

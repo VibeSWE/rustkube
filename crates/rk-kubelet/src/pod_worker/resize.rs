@@ -9,11 +9,14 @@ use rk_api_core::core_v1 as v1;
 use super::{Incarnations, Kill, Stop, Worker, app_containers, kill_container, resize_message};
 use crate::allocation::{ContainerAlloc, REASON_INFEASIBLE, ResizeDecision};
 use crate::api::{PodObj, to_time};
-use crate::context::KubeletEnv;
+use crate::context::{KubeletEnv, Shared};
 use crate::error::ErrorKind;
 use crate::events::EventType;
 use crate::lifecycle::{container_resource_limits, pod_grace, pod_resource_limits};
 use crate::runtime::{ContainerInfo, PodRuntime};
+
+const PENDING: &str = "PodResizePending";
+const IN_PROGRESS: &str = "PodResizeInProgress";
 
 #[derive(Default)]
 pub(super) struct ResizeSync {
@@ -21,36 +24,84 @@ pub(super) struct ResizeSync {
     pub(super) initial_pod_cgroup_error: Option<String>,
 }
 
+/// Connects the allocation manager's central retry of deferred resizes: an
+/// accepted one wakes its pod's worker, one that still finds no room asks the
+/// scheduler again.
+pub(crate) fn install_resize_callbacks<E: KubeletEnv>(shared: &Arc<Shared<E>>) {
+    let weak = Arc::downgrade(shared);
+    shared.alloc.set_resize_waker(Arc::new(move |uid: &str| {
+        if let Some(w) = weak.upgrade().and_then(|sh| sh.registry.waker(uid)) {
+            w.notify_one();
+        }
+    }));
+    let weak = Arc::downgrade(shared);
+    let reevaluated = move |uid: &str| {
+        if let Some(sh) = weak.upgrade() {
+            sh.status.clear_scheduler_evaluation(uid);
+        }
+    };
+    shared.alloc.set_resize_reevaluated(Arc::new(reevaluated));
+}
+
 impl<E: KubeletEnv> Worker<E> {
+    /// Upstream `updatedPodResizeCondition`: the transition time only moves
+    /// when the reason changes. `generation` is the one of the resize the
+    /// condition is about, not necessarily the pod's latest.
     fn resize_condition(
         &self,
         ty: &str,
         prev: Option<&v1::PodCondition>,
         why: &str,
         msg: &str,
+        generation: i64,
     ) -> v1::PodCondition {
-        // Upstream `updatedPodResizeCondition`: the transition time only
-        // moves when the reason changes.
-        let prev = prev.or_else(|| {
-            self.api_pod
-                .status
-                .conditions
-                .iter()
-                .find(|c| c.type_ == ty)
-        });
         let now = to_time(self.sh.deps.clock.now());
-        let (probe, transition) = prev
-            .filter(|p| p.reason == why)
-            .map_or((now, now), |p| (p.last_probe_time, p.last_transition_time));
         v1::PodCondition {
             type_: ty.to_owned(),
             status: "True".to_owned(),
-            observed_generation: self.api_pod.metadata.generation,
-            last_probe_time: probe,
-            last_transition_time: transition,
+            observed_generation: generation,
+            last_probe_time: now,
+            last_transition_time: prev
+                .filter(|p| p.reason == why)
+                .map_or(now, |p| p.last_transition_time),
             reason: why.to_owned(),
             message: msg.to_owned(),
         }
+    }
+
+    /// Continues with the conditions an earlier kubelet process published
+    /// for this pod (upstream `BackfillPodResizeConditions`).
+    pub(super) fn backfill_resize_conditions(&mut self) {
+        for c in &self.api_pod.status.conditions {
+            let slot = match c.type_.as_str() {
+                PENDING => &mut self.st.resize_pending,
+                IN_PROGRESS => &mut self.st.resize_in_progress,
+                _ => continue,
+            };
+            slot.get_or_insert_with(|| c.clone());
+        }
+    }
+
+    /// Generation of the allocation being actuated: the one it was accepted
+    /// at, else (accepted before a kubelet restart) the one `known` is about.
+    fn resize_generation(&self, known: Option<&v1::PodCondition>) -> i64 {
+        match self.sh.alloc.allocated_generation(&self.uid) {
+            0 => known.map_or(self.api_pod.metadata.generation, |c| c.observed_generation),
+            generation => generation,
+        }
+    }
+
+    /// Upstream `SetPodResizeInProgressCondition`: `Some(generation)` when
+    /// this is a new resize; one in progress keeps its reason and message.
+    fn set_resize_in_progress(&mut self) -> Option<i64> {
+        let prev = self.st.resize_in_progress.take();
+        let generation = self.resize_generation(prev.as_ref());
+        let same = prev.filter(|p| p.observed_generation == generation);
+        let started = same.is_none().then_some(generation);
+        self.st.resize_in_progress = Some(
+            same.unwrap_or_else(|| self.resize_condition(IN_PROGRESS, None, "", "", generation)),
+        );
+        started
     }
 
     /// Refreshes the accepted allocation snapshot from the allocation manager.
@@ -61,17 +112,23 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         };
         let new_pod = self.sh.alloc.pod_level_alloc(&self.uid);
+        let new_volumes = self.sh.alloc.volume_limits(&self.uid);
         let alloc_changed = match &self.st.alloc {
             Some(old) => !crate::allocation::same_alloc(old, &new_alloc),
             None => true,
         };
         let pod_changed =
             !crate::allocation::same_opt_alloc(self.st.pod_alloc.as_ref(), new_pod.as_ref());
-        if !alloc_changed && !pod_changed {
+        let volumes_changed = match (&self.st.volume_limits, &new_volumes) {
+            (Some(old), Some(new)) => !crate::allocation::same_volume_limits(old, new),
+            (old, new) => old.is_some() != new.is_some(),
+        };
+        if !alloc_changed && !pod_changed && !volumes_changed {
             return false;
         }
         self.st.alloc = Some(new_alloc);
         self.st.pod_alloc = new_pod;
+        self.st.volume_limits = new_volumes;
         // Accepted resource allocations changed without necessarily changing
         // metadata.generation; invalidate volume refresh stamp so downward API
         // `resourceFieldRef` files re-materialise.
@@ -81,12 +138,44 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     async fn mark_resize_accepted(&mut self) {
-        self.st.resize_pending = None;
-        self.st.resize_in_progress =
-            Some(self.resize_condition("PodResizeInProgress", None, "", ""));
-        let msg = resize_message("Pod resize started", &self.pod, "");
-        self.record("", EventType::Normal, "ResizeStarted", &msg)
+        if let Some(generation) = self.set_resize_in_progress() {
+            let msg = resize_message("Pod resize started", &self.pod, generation, "");
+            self.record("", EventType::Normal, "ResizeStarted", &msg)
+                .await;
+        }
+    }
+
+    async fn mark_resize_completed(&mut self) {
+        let Some(done) = self.st.resize_in_progress.take() else {
+            return;
+        };
+        let generation = done.observed_generation;
+        let msg = resize_message("Pod resize completed", &self.pod, generation, "");
+        self.record("", EventType::Normal, "ResizeCompleted", &msg)
             .await;
+    }
+
+    /// The API pod's resize cannot be allocated now (`reason`): sets
+    /// `PodResizePending`, with an event unless this was already reported.
+    async fn mark_resize_pending(&mut self, reason: &str, message: &str) {
+        let generation = self.api_pod.metadata.generation;
+        let prev = self.st.resize_pending.take();
+        let cond = self.resize_condition(PENDING, prev.as_ref(), reason, message, generation);
+        self.st.resize_pending = Some(cond);
+        if prev.is_some_and(|p| p.reason == reason && p.observed_generation == generation) {
+            return;
+        }
+        let ev = if reason == REASON_INFEASIBLE {
+            "ResizeInfeasible"
+        } else {
+            // What the scheduler found out about an earlier resize does not
+            // hold for this one.
+            self.sh.status.clear_scheduler_evaluation(&self.uid);
+            "ResizeDeferred"
+        };
+        let prefix = format!("Pod resize {reason}");
+        let msg = resize_message(&prefix, &self.api_pod, generation, message);
+        self.record("", EventType::Warning, ev, &msg).await;
     }
 
     /// Step 1 of [`Self::sync_resize`]: asks the allocation manager whether
@@ -97,62 +186,31 @@ impl<E: KubeletEnv> Worker<E> {
     /// runtime RPC).
     async fn allocate_resize(&mut self, supported: bool) -> bool {
         let api_pod = Arc::clone(&self.api_pod);
-        match self
+        let decision = self
             .sh
             .blocking(move |sh| sh.alloc.resize(&api_pod, supported))
-            .await
-        {
-            ResizeDecision::Unchanged => {
-                if self.refresh_allocation() {
-                    self.mark_resize_accepted().await;
-                    true
-                } else {
-                    self.st.resize_pending = None;
-                    false
-                }
-            }
-            ResizeDecision::Accepted => {
-                let _ = self.refresh_allocation();
-                self.mark_resize_accepted().await;
-                true
-            }
-            ResizeDecision::Pending { reason, message } => {
-                let accepted_elsewhere = self.refresh_allocation();
-                if accepted_elsewhere {
-                    self.st.resize_in_progress =
-                        Some(self.resize_condition("PodResizeInProgress", None, "", ""));
-                    let msg = resize_message("Pod resize started", &self.pod, "");
-                    self.record("", EventType::Normal, "ResizeStarted", &msg)
-                        .await;
-                }
-                let prev = self.st.resize_pending.take();
-                let cond =
-                    self.resize_condition("PodResizePending", prev.as_ref(), reason, &message);
-                let changed = prev.as_ref().is_none_or(|p| {
-                    p.reason != cond.reason || p.observed_generation != cond.observed_generation
-                });
-                self.st.resize_pending = Some(cond);
-                if changed {
-                    let ev = if reason == REASON_INFEASIBLE {
-                        "ResizeInfeasible"
-                    } else {
-                        "ResizeDeferred"
-                    };
-                    let msg =
-                        resize_message(&format!("Pod resize {reason}"), &self.api_pod, &message);
-                    self.record("", EventType::Warning, ev, &msg).await;
-                }
-                accepted_elsewhere
-            }
-            ResizeDecision::Error(e) => {
-                // Checkpoint write failed: allocation was rolled back and NOT
-                // acknowledged; surface an error event and retry on next sync.
-                let msg = resize_message("Pod resize checkpoint error", &self.api_pod, &e);
-                self.record("", EventType::Warning, "ResizeError", &msg)
-                    .await;
-                false
-            }
+            .await;
+        if let ResizeDecision::Error(e) = decision {
+            // Checkpoint write failed: allocation was rolled back and NOT
+            // acknowledged; surface an error event and retry on next sync.
+            let generation = self.api_pod.metadata.generation;
+            let prefix = "Pod resize checkpoint error";
+            let msg = resize_message(prefix, &self.api_pod, generation, &e);
+            self.record("", EventType::Warning, "ResizeError", &msg)
+                .await;
+            return false;
         }
+        // Also accepted by a central retry since the last sync.
+        let accepted = self.refresh_allocation() || decision == ResizeDecision::Accepted;
+        if accepted {
+            self.mark_resize_accepted().await;
+        }
+        if let ResizeDecision::Pending { reason, message } = decision {
+            self.mark_resize_pending(reason, &message).await;
+        } else {
+            self.st.resize_pending = None;
+        }
+        accepted
     }
 
     /// In-place pod resize (KEP-1287), upstream `handlePodResourcesResize`
@@ -215,12 +273,15 @@ impl<E: KubeletEnv> Worker<E> {
             && !pod_dirty
             && ctrs_to_actuate.is_empty()
             && self.st.resize_in_progress.is_none();
-        let work_pending =
-            (pod_needs_actuation && !is_initial_pod_cgroup) || !ctrs_to_actuate.is_empty();
+        let volume_error = self.adopt_volume_sizes(&pod).await;
+        let work_pending = (pod_needs_actuation && !is_initial_pod_cgroup)
+            || !ctrs_to_actuate.is_empty()
+            || volume_error.is_some()
+            || !self.volumes_to_resize(&pod, false).is_empty();
         if accepted || (work_pending && self.st.resize_in_progress.is_none()) {
             if self.st.resize_in_progress.is_none() {
-                self.st.resize_in_progress =
-                    Some(self.resize_condition("PodResizeInProgress", None, "", ""));
+                // Work left by an earlier kubelet process: no event.
+                let _ = self.set_resize_in_progress();
             }
             // Publish accepted allocation and `PodResizeInProgress` BEFORE any
             // runtime RPC or container kill so clients observe in-flight resizes.
@@ -230,12 +291,18 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
 
-        let (mut error, desired_pod_lim, applied_pod_lim) = if pod_needs_actuation {
-            self.actuate_pod_grow(&rt, pod_desired.as_ref(), pod_actuated.as_ref())
-                .await
-        } else {
-            (None, None, None)
+        // Upstream order: shrink volumes (frees memory), cgroups, grow volumes.
+        // A failure stops the rest until the next sync.
+        let mut error = match volume_error {
+            None => self.actuate_volumes(&pod, true).await,
+            error => error,
         };
+        let (mut desired_pod_lim, mut applied_pod_lim) = (None, None);
+        if error.is_none() && pod_needs_actuation {
+            (error, desired_pod_lim, applied_pod_lim) = self
+                .actuate_pod_grow(&rt, pod_desired.as_ref(), pod_actuated.as_ref())
+                .await;
+        }
 
         let mut killed = false;
         if error.is_none() {
@@ -250,6 +317,10 @@ impl<E: KubeletEnv> Worker<E> {
             error = self
                 .actuate_pod_shrink(&rt, pod_desired.as_ref(), desired_pod_lim, applied_pod_lim)
                 .await;
+        }
+
+        if error.is_none() && !killed {
+            error = self.actuate_volumes(&pod, false).await;
         }
 
         // Gate initial container startup if required pod-level parent cgroup
@@ -546,20 +617,16 @@ impl<E: KubeletEnv> Worker<E> {
     ) {
         if let Some(e) = error {
             let prev = self.st.resize_in_progress.take();
-            let cond = self.resize_condition("PodResizeInProgress", prev.as_ref(), "Error", &e);
+            let generation = self.resize_generation(prev.as_ref());
+            let cond = self.resize_condition(IN_PROGRESS, prev.as_ref(), "Error", &e, generation);
             if prev.as_ref().is_none_or(|p| p.message != e) {
-                let msg = resize_message("Pod resize error", pod, &e);
+                let msg = resize_message("Pod resize error", pod, generation, &e);
                 self.record("", EventType::Warning, "ResizeError", &msg)
                     .await;
             }
             self.st.resize_in_progress = Some(cond);
-        } else if !killed
-            && self.all_actuated(groups)
-            && self.st.resize_in_progress.take().is_some()
-        {
-            let msg = resize_message("Pod resize completed", pod, "");
-            self.record("", EventType::Normal, "ResizeCompleted", &msg)
-                .await;
+        } else if !killed && self.all_actuated(groups) {
+            self.mark_resize_completed().await;
         }
     }
 
@@ -571,6 +638,9 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         }
         let pod = &self.pod;
+        if !self.volumes_to_resize(pod, false).is_empty() {
+            return false;
+        }
         if let Some(pd) =
             crate::pod_resources::effective_pod_cgroup_alloc(pod, self.st.pod_alloc.as_ref())
         {
@@ -602,6 +672,96 @@ impl<E: KubeletEnv> Worker<E> {
             })
     }
 
+    /// Before the status is generated: a pod being stopped has no pending
+    /// resize, and one without a running container none in progress
+    /// (upstream v1.38 `determinePodResizeStatus`).
+    pub(super) fn settle_resize(
+        &mut self,
+        groups: &HashMap<String, Incarnations>,
+        terminating: bool,
+    ) {
+        if !terminating {
+            return;
+        }
+        if self.st.resize_pending.take().is_some() {
+            self.sh.alloc.cancel_pending_resize(&self.uid);
+        }
+        let running = groups
+            .values()
+            .filter_map(|g| g.current.as_ref())
+            .any(ContainerInfo::is_running);
+        if !running {
+            self.st.resize_in_progress = None;
+        }
+    }
+
+    /// `Pod.status.resources` of a pod with `spec.resources`.
+    pub(super) fn pod_status_resources(
+        &self,
+        pod: &v1::Pod,
+        running: bool,
+    ) -> Option<Box<v1::ResourceRequirements>> {
+        let actuated = (running && self.sh.deps.runtime.supports_resource_update())
+            .then(|| self.sh.alloc.pod_level_actuated(&self.uid))
+            .flatten();
+        let allocated = self.st.pod_alloc.as_ref();
+        let r = crate::pod_resources::effective_pod_resources(pod, allocated, actuated.as_ref());
+        Some(Box::new(r))
+    }
+
+    /// The memory-backed `emptyDir`s whose size cap is not the allocated one
+    /// yet, with the new cap; those to shrink first when `shrink`.
+    fn volumes_to_resize(&self, pod: &v1::Pod, shrink: bool) -> Vec<(String, u64)> {
+        let mut volumes =
+            crate::volumes_empty_dir::memory_limits(pod, self.facts().node_memory_bytes);
+        volumes.retain(|(name, bytes)| {
+            self.st
+                .volume_sizes
+                .get(name)
+                .is_some_and(|now| if shrink { bytes < now } else { bytes != now })
+        });
+        volumes
+    }
+
+    /// Resizes the mounted memory-backed `emptyDir`s in place (upstream
+    /// `resizeMemoryBackedVolumes`): shrinks before the containers' limits
+    /// change, everything left after. Returns the first failure.
+    async fn actuate_volumes(&mut self, pod: &v1::Pod, shrink: bool) -> Option<String> {
+        let mut error = None;
+        for (name, bytes) in self.volumes_to_resize(pod, shrink) {
+            if let Err(e) = self.resize_volume(&name, bytes).await {
+                error.get_or_insert_with(|| resize_volume_error(&name, &e));
+            }
+        }
+        error
+    }
+
+    async fn resize_volume(&mut self, name: &str, bytes: u64) -> crate::error::Result<()> {
+        let (uid, volume) = (self.uid.clone(), name.to_owned());
+        self.sh
+            .blocking(move |sh| sh.deps.volumes.resize_memory_volume(&uid, &volume, bytes))
+            .await?;
+        self.st.volume_sizes.insert(name.to_owned(), bytes);
+        Ok(())
+    }
+
+    /// Sizes the volumes this process has not sized yet: just mounted, or by
+    /// an earlier kubelet process. That one's resize may still be in progress
+    /// (then its failure is returned); else a volume that cannot shrink to
+    /// its cap because of what is in it is no resize, only tried again.
+    async fn adopt_volume_sizes(&mut self, pod: &v1::Pod) -> Option<String> {
+        let mut volumes =
+            crate::volumes_empty_dir::memory_limits(pod, self.facts().node_memory_bytes);
+        volumes.retain(|(name, _)| !self.st.volume_sizes.contains_key(name));
+        let mut error = None;
+        for (name, bytes) in volumes {
+            if let Err(e) = self.resize_volume(&name, bytes).await {
+                error.get_or_insert_with(|| resize_volume_error(&name, &e));
+            }
+        }
+        error.filter(|_| self.st.resize_in_progress.is_some())
+    }
+
     pub(super) async fn finish_completed_resize(&mut self) {
         if self.st.resize_in_progress.is_none() {
             return;
@@ -610,13 +770,14 @@ impl<E: KubeletEnv> Worker<E> {
         // ([`Self::observe`]).
         if let Ok(after) = self.observe(true).await {
             if self.all_actuated(&after) {
-                self.st.resize_in_progress = None;
-                let msg = resize_message("Pod resize completed", &self.pod, "");
-                self.record("", EventType::Normal, "ResizeCompleted", &msg)
-                    .await;
+                self.mark_resize_completed().await;
             }
         }
     }
+}
+
+fn resize_volume_error(name: &str, e: &crate::error::Error) -> String {
+    format!("failed to resize volume {name}: {}", e.detail())
 }
 
 /// Computes the parent-cgroup limits to apply BEFORE child containers when

@@ -40,8 +40,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::allocation::{
-    AdmitError, ContainerAlloc, PodAlloc, pod_requests_list,
-    update_pod_from_allocation_with_pod_level,
+    AdmitError, ContainerAlloc, PodAlloc, VolumeLimits, pod_requests_list,
+    update_pod_from_allocation_with_pod_level, with_volume_limits,
 };
 use crate::api::{PodObj, ServiceObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
@@ -52,6 +52,8 @@ use crate::dns::{read_host_etc_hosts, render_pod_hosts};
 mod claims;
 mod resize;
 mod restart_all;
+
+pub(crate) use resize::install_resize_callbacks;
 
 use crate::downward::{PodRuntimeFacts, expand};
 use crate::error::{Error, ErrorKind, Result, err};
@@ -799,8 +801,8 @@ fn json_resources(out: &mut String, r: &v1::ResourceRequirements) {
 }
 
 /// Upstream `events.podResizeMessage`: `<prefix>: <json summary>` of the
-/// pod's container resources, generation and (optional) error.
-pub(crate) fn resize_message(prefix: &str, pod: &v1::Pod, error: &str) -> String {
+/// pod's container resources, the resize's generation and (optional) error.
+pub(crate) fn resize_message(prefix: &str, pod: &v1::Pod, generation: i64, error: &str) -> String {
     let mut out = format!("{prefix}: {{");
     let groups = [
         ("initContainers", pod.spec.init_containers.as_slice()),
@@ -827,7 +829,7 @@ pub(crate) fn resize_message(prefix: &str, pod: &v1::Pod, error: &str) -> String
         out.push_str("],");
     }
     {
-        let piece = format!("\"generation\":{}", pod.metadata.generation);
+        let piece = format!("\"generation\":{generation}");
         out.push_str(&piece);
     }
     if !error.is_empty() {
@@ -1161,6 +1163,10 @@ struct PodState {
     /// Resources this pod was admitted with (upstream "allocated"): what
     /// its containers are created from, whatever a newer spec asks for.
     alloc: Option<PodAlloc>,
+    /// Allocated limits of the memory-backed `emptyDir`s.
+    volume_limits: Option<VolumeLimits>,
+    /// Size cap each memory-backed `emptyDir` was last set to.
+    volume_sizes: HashMap<String, u64>,
     /// `PodResizePending` (the desired resources are not allocated yet).
     resize_pending: Option<v1::PodCondition>,
     /// `PodResizeInProgress` (allocated resources not yet actuated).
@@ -1266,6 +1272,8 @@ impl PodState {
         self.image_ids = HashMap::new();
         self.started_image = HashMap::new();
         self.alloc = None;
+        self.volume_limits = None;
+        self.volume_sizes = HashMap::new();
         self.pod_alloc = None;
         self.effective_actuated = HashMap::new();
         self.resize_pending = None;
@@ -1489,10 +1497,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// Recomputes [`Self::pod`] from the API pod and the allocation.
     fn reproject(&mut self) {
         self.pod = match &self.st.alloc {
-            Some(a) => update_pod_from_allocation_with_pod_level(
-                &self.api_pod,
-                a,
-                self.st.pod_alloc.as_ref(),
+            Some(a) => with_volume_limits(
+                update_pod_from_allocation_with_pod_level(
+                    &self.api_pod,
+                    a,
+                    self.st.pod_alloc.as_ref(),
+                ),
+                self.st.volume_limits.as_ref(),
             ),
             None => Arc::clone(&self.api_pod),
         };
@@ -1599,6 +1610,8 @@ impl<E: KubeletEnv> Worker<E> {
             Ok(alloc) => {
                 self.st.alloc = Some(alloc);
                 self.st.pod_alloc = self.sh.alloc.pod_level_alloc(&self.uid);
+                self.st.volume_limits = self.sh.alloc.volume_limits(&self.uid);
+                self.backfill_resize_conditions();
                 self.reproject();
             }
             Err(AdmitError::Rejected(r)) => {
@@ -8817,12 +8830,11 @@ impl<E: KubeletEnv> Worker<E> {
                 crate::termination::file_name(&x.name, x.attempt).as_deref() == Some(file.as_str())
             })
         });
+        self.settle_resize(groups, terminating);
+        let resize = [&self.st.resize_pending, &self.st.resize_in_progress];
         input
             .owned_conditions
-            .extend(self.st.resize_pending.iter().cloned());
-        input
-            .owned_conditions
-            .extend(self.st.resize_in_progress.iter().cloned());
+            .extend(resize.into_iter().flatten().cloned());
         input.owned_conditions.extend(self.history_condition());
         if crate::status::all_containers_could_restart(&pod.spec) {
             let phase = crate::status::compute_phase(&pod, &input);
@@ -8843,24 +8855,9 @@ impl<E: KubeletEnv> Worker<E> {
         }
         if self.st.alloc.is_some() {
             input.allocated_resources = pod_requests_list(&pod);
-            if let Some(spec_res) = pod.spec.resources.as_deref() {
+            if pod.spec.resources.is_some() {
                 let running = crate::status::compute_phase(&pod, &input) == "Running";
-                input.resources = if running {
-                    self.sh
-                        .deps
-                        .runtime
-                        .supports_resource_update()
-                        .then(|| self.sh.alloc.pod_level_actuated(&self.uid))
-                        .flatten()
-                        .map(|act| {
-                            let mut r = spec_res.clone();
-                            act.apply(&mut r);
-                            r.claims = None;
-                            Box::new(r)
-                        })
-                } else {
-                    Some(Box::new(spec_res.clone()))
-                };
+                input.resources = self.pod_status_resources(&pod, running);
             }
         }
         let now = self.sh.deps.clock.now();
