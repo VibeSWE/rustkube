@@ -325,11 +325,13 @@ pub(super) fn validate_resource_requirements_with(
             "HugePages require cpu or memory",
         ));
     }
-    errs.append(validate_resource_claim_names(
-        r.claims.as_deref().unwrap_or_default(),
-        pod_claim_names,
-        &path.child("claims"),
-    ));
+    if let Some(claims) = r.claims.as_deref() {
+        errs.append(validate_resource_claim_names(
+            claims,
+            pod_claim_names,
+            &path.child("claims"),
+        ));
+    }
     errs
 }
 

@@ -629,6 +629,7 @@ mod tests {
         let of = |memory: &str| {
             let quantity = Quantity::parse(memory).expect("quantity");
             let mut job = Job::default();
+            job.metadata.name = "job".to_owned();
             job.spec.template.spec.containers = Some(vec![Container {
                 resources: ResourceRequirements {
                     requests: Some([("memory".to_owned(), quantity)].into_iter().collect()),

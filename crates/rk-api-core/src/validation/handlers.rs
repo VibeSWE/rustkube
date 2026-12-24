@@ -9,8 +9,8 @@ use rk_api_meta::validation::{
 
 use super::validate_port_num_or_name;
 use crate::core_v1::{
-    Container, ExecAction, GRPCAction, HTTPGetAction, Lifecycle, LifecycleHandler, PodOS, Probe,
-    ProbeHandler, SleepAction, TCPSocketAction,
+    Container, ExecAction, GRPCAction, HTTPGetAction, LifecycleHandler, PodOS, Probe, ProbeHandler,
+    SleepAction, TCPSocketAction,
 };
 
 /// `supportedHTTPSchemes` (sorted, as `sets.List` prints it).
@@ -150,12 +150,15 @@ fn validate_http_get_action(g: &HTTPGetAction, path: &FieldPath) -> ErrorList {
         ));
     }
     if let Some(p) = g.protocol.as_deref() {
-        let pp = path.child("protocol");
         if !HTTP_PROTOCOLS.contains(&p) {
-            errs.push(FieldError::not_supported(&pp, p, &HTTP_PROTOCOLS));
+            errs.push(FieldError::not_supported(
+                &path.child("protocol"),
+                p,
+                &HTTP_PROTOCOLS,
+            ));
         } else if p == HTTP_PROTOCOL_HTTP2 && g.scheme != "HTTP" {
             errs.push(FieldError::invalid(
-                &pp,
+                &path.child("protocol"),
                 p,
                 "is only supported with HTTP (H2C)",
             ));
@@ -331,25 +334,34 @@ fn validate_stop_signal(signal: &str, os: Option<&PodOS>, path: &FieldPath) -> E
     }
 }
 
-/// `validateLifecycle` of a regular or sidecar container; `grace` is
-/// `spec.terminationGracePeriodSeconds`.
-pub(super) fn validate_lifecycle(
-    l: Option<&Lifecycle>,
-    grace: Option<i64>,
-    os: Option<&PodOS>,
+/// The Pod-wide settings the lifecycle hooks of a container are checked
+/// against.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LifecycleContext<'a> {
+    /// `spec.terminationGracePeriodSeconds`.
+    pub(super) grace: Option<i64>,
+    /// `spec.os`.
+    pub(super) os: Option<&'a PodOS>,
+}
+
+/// `validateLifecycle` of a regular or sidecar container at `path`.
+pub(super) fn validate_container_lifecycle(
+    c: &Container,
+    pod: LifecycleContext<'_>,
     path: &FieldPath,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
-    let Some(l) = l else {
+    let Some(l) = c.lifecycle.as_deref() else {
         return errs;
     };
+    let path = path.child("lifecycle");
     for (name, h) in [("postStart", &l.post_start), ("preStop", &l.pre_stop)] {
         if let Some(h) = h.as_deref() {
-            errs.append(validate_handler(h.into(), grace, &path.child(name)));
+            errs.append(validate_handler(h.into(), pod.grace, &path.child(name)));
         }
     }
     if let Some(s) = l.stop_signal.as_deref() {
-        errs.append(validate_stop_signal(s, os, &path.child("stopSignal")));
+        errs.append(validate_stop_signal(s, pod.os, &path.child("stopSignal")));
     }
     errs
 }

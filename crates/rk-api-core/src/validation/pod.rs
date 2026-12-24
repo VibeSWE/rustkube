@@ -16,7 +16,7 @@ use rk_api_meta::validation::{
     validate_positive_field, validate_qualified_name,
 };
 
-use super::handlers::{validate_container_probes, validate_lifecycle};
+use super::handlers::{LifecycleContext, validate_container_lifecycle, validate_container_probes};
 use super::misc::validate_tolerations;
 use super::options::{
     PodValidationOptions, has_invalid_pod_deletion_cost, is_valid_pod_deletion_cost,
@@ -703,6 +703,14 @@ fn validate_id(id: Option<i64>, path: &FieldPath) -> ErrorList {
         }
         _ => ErrorList::new(),
     }
+}
+
+/// `defaultUser` of the volume source at `path` (`AtomicWriteVolumeUserFields`).
+fn validate_default_user(id: Option<i64>, path: &FieldPath) -> ErrorList {
+    if id.is_none() {
+        return ErrorList::new();
+    }
+    validate_id(id, &path.child("defaultUser"))
 }
 
 /// `json.Marshal(*core.SecurityProfileOCI)` (internal type: Go field names).
@@ -1467,16 +1475,6 @@ pub fn validate_containers(
     )
 }
 
-/// The Pod-wide settings the lifecycle hooks of a container are checked
-/// against.
-#[derive(Clone, Copy, Default)]
-struct LifecycleContext<'a> {
-    /// `spec.terminationGracePeriodSeconds`.
-    grace: Option<i64>,
-    /// `spec.os`.
-    os: Option<&'a PodOS>,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn validate_containers_impl(
     containers: &[Container],
@@ -1508,12 +1506,7 @@ fn validate_containers_impl(
         if !names.insert(c.name.as_str()) {
             errs.push(FieldError::duplicate(&ip.child("name"), &c.name));
         }
-        errs.append(validate_lifecycle(
-            c.lifecycle.as_deref(),
-            lifecycle.grace,
-            lifecycle.os,
-            &ip.child("lifecycle"),
-        ));
+        errs.append(validate_container_lifecycle(c, lifecycle, &ip));
         errs.append(validate_container_probes(c, &ip));
         errs.append(validate_container_restart_policy(
             c.restart_policy.as_deref(),
@@ -1580,12 +1573,7 @@ fn validate_init_containers(
         }
         errs.append(check_host_port_conflicts(std::slice::from_ref(c), path));
         if sidecar {
-            errs.append(validate_lifecycle(
-                c.lifecycle.as_deref(),
-                lifecycle.grace,
-                lifecycle.os,
-                &ip.child("lifecycle"),
-            ));
+            errs.append(validate_container_lifecycle(c, lifecycle, &ip));
             errs.append(validate_container_probes(c, &ip));
         } else {
             let set = [
@@ -2433,7 +2421,7 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
             errs.push(FieldError::required(&p.child("secretName"), ""));
         }
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
-        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
+        errs.append(validate_default_user(x.default_user, &p));
         errs.append(validate_items(&x.items, &p.child("items")));
     }
     if let Some(x) = s.config_map.as_deref() {
@@ -2442,7 +2430,7 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
             errs.push(FieldError::required(&p.child("name"), ""));
         }
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
-        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
+        errs.append(validate_default_user(x.default_user, &p));
         errs.append(validate_items(&x.items, &p.child("items")));
     }
     errs.append(validate_other_sources(s, path));
@@ -2462,7 +2450,7 @@ fn validate_other_sources(s: &VolumeSource, path: &FieldPath) -> ErrorList {
     if let Some(x) = s.downward_api.as_deref() {
         let p = path.child("downwardAPI");
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
-        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
+        errs.append(validate_default_user(x.default_user, &p));
         for f in &x.items {
             errs.append(validate_downward_api_file(f, &p));
         }
@@ -2470,7 +2458,7 @@ fn validate_other_sources(s: &VolumeSource, path: &FieldPath) -> ErrorList {
     if let Some(x) = s.projected.as_deref() {
         let p = path.child("projected");
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
-        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
+        errs.append(validate_default_user(x.default_user, &p));
         errs.append(validate_projection_sources(x, &p));
     }
     if let Some(x) = s.image.as_deref() {

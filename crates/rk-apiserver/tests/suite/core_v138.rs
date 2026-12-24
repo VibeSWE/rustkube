@@ -269,7 +269,7 @@ fn extra_cpu(cpu: &str) -> ExtraNodeAllocatableResource {
 #[test]
 fn pod_status_update_follows_the_v138_strategy() {
     let a = api();
-    let extra = json!([{"requests": {"cpu": "1"}, "limits": {"cpu": "1"}}]);
+    let extra = json!([{"containerName": "", "requests": {"cpu": "1"}, "limits": {"cpu": "1"}}]);
     let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {
         "containers": [{"name": "c", "image": "busybox"}]},
         "status": {"extraNodeAllocatableResources": extra}});
@@ -310,7 +310,7 @@ fn pod_status_update_follows_the_v138_strategy() {
     assert_eq!(kept["status"]["qosClass"], "BestEffort");
     assert_eq!(extras(&kept), Some(extra), "{kept}");
 
-    let two = json!([{"requests": {"cpu": "2"}, "limits": {"cpu": "2"}}]);
+    let two = json!([{"containerName": "", "requests": {"cpu": "2"}, "limits": {"cpu": "2"}}]);
     let mut changed = kept;
     changed["status"]["extraNodeAllocatableResources"] = two.clone();
     let (code, changed) = req(&a, Method::Put, &target, &changed);
