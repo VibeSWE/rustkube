@@ -65,6 +65,7 @@ var (
 	rkAllowVolFlag   = flag.Bool("rk-allow-volatile", false, "Allow volatile (tmpfs) WAL data dirs")
 	rkWaitBeforeFlag = flag.Duration("rk-wait-before", time.Second, "Traffic warm-up duration before fault injection")
 	rkWaitAfterFlag  = flag.Duration("rk-wait-after", time.Second, "Traffic cool-down duration after fault injection")
+	rkMinQPSFlag     = flag.Float64("rk-raise-minimal-qps", 0, "Raise (never lower) etcd's minimum traffic before the fault: a control that forces the low-traffic path")
 	rkRunIndexFlag   = flag.Int("rk-run-index", -1, "Replay exactly one run index (seed = rk-seed + index; scenario and failpoint derive from the index)")
 )
 
@@ -117,21 +118,42 @@ type rkManifest struct {
 	} `json:"not_applicable"`
 }
 
+// rkTrafficTries bounds how often one run is tried when its traffic before the fault stays
+// below etcd's minimum (KeyValue.MinimalQPS). etcd calls such a run unreliable, so it proves
+// nothing either way. Only a try that passed every other check is repeated: a consistency
+// failure ends the run at once. A run that is too slow in every try fails.
+const rkTrafficTries = 3
+
+// rkSlowTry is a try that passed every consistency check with too little traffic. The
+// summary lists all of them (low_traffic_tries), and counts the runs that failed because
+// every try was one (too_slow_runs).
+type rkSlowTry struct {
+	RunIndex   int     `json:"run_index"`
+	Seed       int64   `json:"seed"`
+	Scenario   string  `json:"scenario"`
+	Failpoint  string  `json:"failpoint"`
+	Try        int     `json:"try"`
+	QPS        float64 `json:"qps_before_fault"`
+	MinimalQPS float64 `json:"minimal_qps"`
+}
+
 type rkRunTelemetry struct {
-	RunIndex             int    `json:"run_index"`
-	Seed                 int64  `json:"seed"`
-	Scenario             string `json:"scenario"`
-	Failpoint            string `json:"failpoint"`
-	FaultInjected        bool   `json:"fault_injected"`
-	KVOperations         int    `json:"kv_operations"`
-	WatchEvents          int    `json:"watch_events"`
-	SerializableReads    int    `json:"serializable_reads"`
-	PersistedWALRequests int    `json:"persisted_wal_requests"`
-	MaxRevision          int64  `json:"max_revision"`
-	LinearizationStatus  string `json:"linearization_status"`
-	WatchStatus          string `json:"watch_status"`
-	SerializableStatus   string `json:"serializable_status"`
-	DurationMs           int64  `json:"duration_ms"`
+	RunIndex             int     `json:"run_index"`
+	Seed                 int64   `json:"seed"`
+	Scenario             string  `json:"scenario"`
+	Failpoint            string  `json:"failpoint"`
+	FaultInjected        bool    `json:"fault_injected"`
+	KVOperations         int     `json:"kv_operations"`
+	WatchEvents          int     `json:"watch_events"`
+	SerializableReads    int     `json:"serializable_reads"`
+	PersistedWALRequests int     `json:"persisted_wal_requests"`
+	MaxRevision          int64   `json:"max_revision"`
+	LinearizationStatus  string  `json:"linearization_status"`
+	WatchStatus          string  `json:"watch_status"`
+	SerializableStatus   string  `json:"serializable_status"`
+	DurationMs           int64   `json:"duration_ms"`
+	QPSBeforeFault       float64 `json:"qps_before_fault"`
+	MinimalQPS           float64 `json:"minimal_qps"`
 	// FaultEvidence is the target-side proof that the injected fault actually
 	// took effect (proxy frames, delayed WAL writes, Raft snapshot installs).
 	FaultEvidence *rkFaultEvidence `json:"fault_evidence,omitempty"`
@@ -175,6 +197,8 @@ type rkSuiteSummary struct {
 	FaultsVerified        int              `json:"faults_verified"`
 	SnapshotInstalls      int              `json:"snapshot_installs_verified"`
 	SlowDiskDelays        int              `json:"slow_disk_delays_verified"`
+	LowTrafficTries       []rkSlowTry      `json:"low_traffic_tries"`
+	TooSlowRuns           int              `json:"too_slow_runs"`
 	ManifestActiveCount   int              `json:"manifest_active_count"`
 	ManifestNACount       int              `json:"manifest_na_count"`
 	ElapsedMs             int64            `json:"elapsed_ms"`
@@ -889,6 +913,8 @@ func rkExecuteSingleRun(
 	var g errgroup.Group
 	var failpointClientReport []report.ClientReport
 	var faultInjected bool
+	// Written before failpointInjectedCh is sent to, read after SimulateTraffic received it.
+	var faultStart time.Duration
 	failpointInjectedCh := make(chan report.FailpointInjection, 1)
 
 	baseTime := time.Now()
@@ -910,6 +936,7 @@ func rkExecuteSingleRun(
 		faultInjected = true
 		waitAfter := *rkWaitAfterFlag + time.Duration(rng.Intn(150))*time.Millisecond
 		time.Sleep(waitAfter)
+		faultStart = fr.FailpointInjection.Start
 		failpointInjectedCh <- fr.FailpointInjection
 		failpointClientReport = fr.Client
 		return nil
@@ -919,9 +946,21 @@ func rkExecuteSingleRun(
 	defer trafficSet.Close()
 	maxRevisionChan := make(chan int64, 1)
 	var maxRevision int64
+	var qpsBeforeFault float64
+	// SimulateTraffic would fail the test on low traffic. The same check runs below on the
+	// same reports, so the caller can repeat the run instead.
+	profile := scenario.Profile
+	minimalQPS := max(profile.KeyValue.MinimalQPS, *rkMinQPSFlag)
+	keyValue := *profile.KeyValue
+	keyValue.MinimalQPS = 0
+	profile.KeyValue = &keyValue
 	g.Go(func() error {
 		defer close(maxRevisionChan)
-		opReport := traffic.SimulateTraffic(runCtx, t, lg, epc, scenario.Profile, scenario.Traffic, failpointInjectedCh, trafficSet)
+		// Slightly earlier than SimulateTraffic's own start, which can only lower the result.
+		trafficStart := time.Since(baseTime)
+		opReport := traffic.SimulateTraffic(runCtx, t, lg, epc, profile, scenario.Traffic, failpointInjectedCh, trafficSet)
+		before := traffic.CalculateStats(opReport, trafficStart, faultStart)
+		qpsBeforeFault = before.QPS()
 		maxRevision = report.OperationsMaxRevision(opReport)
 		maxRevisionChan <- maxRevision
 		return nil
@@ -1014,6 +1053,8 @@ func rkExecuteSingleRun(
 		WatchStatus:          string(result.Watch.Status),
 		SerializableStatus:   string(result.Serializable.Status),
 		DurationMs:           time.Since(startWall).Milliseconds(),
+		QPSBeforeFault:       qpsBeforeFault,
+		MinimalQPS:           minimalQPS,
 		FaultEvidence:        evidence,
 	}
 }
@@ -1120,6 +1161,8 @@ func TestRustKubeRobustnessK8s(t *testing.T) {
 	results := make([]rkRunTelemetry, expectedRuns)
 	var mu sync.Mutex
 	failedRuns := 0
+	tooSlowRuns := 0
+	lowTrafficTries := make([]rkSlowTry, 0)
 
 	sem := make(chan struct{}, parallel)
 
@@ -1149,11 +1192,37 @@ func TestRustKubeRobustnessK8s(t *testing.T) {
 					}
 				}()
 
-				tel := rkExecuteSingleRun(st, runIdx, runSeed, basePort, scenario, fpIdx)
+				// A failed check ends the subtest inside rkExecuteSingleRun, so only a try
+				// that passed them all can be repeated.
+				var tel rkRunTelemetry
+				for try := 1; ; try++ {
+					tel = rkExecuteSingleRun(st, runIdx, runSeed, basePort, scenario, fpIdx)
+					if tel.QPSBeforeFault >= tel.MinimalQPS {
+						break
+					}
+					mu.Lock()
+					lowTrafficTries = append(lowTrafficTries, rkSlowTry{
+						RunIndex: runIdx, Seed: runSeed, Scenario: scenario.Name, Failpoint: tel.Failpoint,
+						Try: try, QPS: tel.QPSBeforeFault, MinimalQPS: tel.MinimalQPS,
+					})
+					if try == rkTrafficTries {
+						tooSlowRuns++
+					}
+					mu.Unlock()
+					if st.Failed() || try == rkTrafficTries {
+						st.Errorf("Requiring minimal %f qps before failpoint injection for test results to be reliable, got %f qps in try %d of %d",
+							tel.MinimalQPS, tel.QPSBeforeFault, try, rkTrafficTries)
+						break
+					}
+					st.Logf("RK_LOW_TRAFFIC run=%03d try=%d qps=%.1f minimum=%.1f: repeating", runIdx, try, tel.QPSBeforeFault, tel.MinimalQPS)
+				}
 				mu.Lock()
 				results[slot] = tel
 				mu.Unlock()
 				completed = true
+				if st.Failed() {
+					return
+				}
 				st.Logf("PASS run=%03d seed=%d scenario=%s failpoint=%s kv=%d watch=%d ser=%d wal=%d rev=%d dur=%dms evidence=%+v",
 					tel.RunIndex, tel.Seed, tel.Scenario, tel.Failpoint,
 					tel.KVOperations, tel.WatchEvents, tel.SerializableReads,
@@ -1170,6 +1239,8 @@ func TestRustKubeRobustnessK8s(t *testing.T) {
 		FailedRuns:          failedRuns,
 		SkippedRuns:         0,
 		BaseSeed:            baseSeed,
+		LowTrafficTries:     lowTrafficTries,
+		TooSlowRuns:         tooSlowRuns,
 		FaultCountsByType:   make(map[string]int),
 		ScenarioCounts:      make(map[string]int),
 		ManifestActiveCount: manifestActiveCount,

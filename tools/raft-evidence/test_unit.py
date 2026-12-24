@@ -21,6 +21,13 @@ DST = {
     "failures": [{"seed": "0x1", "replay": "HA_NEMESIS_ONE=0x1 …", "error": "stale read"}],
 }
 
+ROBUSTNESS = {
+    "total_runs": 100, "passed_runs": 100, "failed_runs": 0, "total_faults_injected": 100,
+    "fault_counts_by_type": {"Kill": 100}, "total_kv_operations": 5, "total_watch_events": 6,
+    "porcupine_passed": 100, "watch_passed": 100, "serializable_passed": 100,
+    "low_traffic_tries": [], "too_slow_runs": 0,
+}
+
 
 class PublishTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -66,6 +73,27 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(bad["passed"])
         self.assertIn("HA_NEMESIS_ONE=0x1", bad["limits"][0])
         self.assertEqual(self.badge()["color"], "red")
+
+    def test_a_too_slow_run_fails_without_looking_like_lost_consistency(self) -> None:
+        def robustness(commit: str, **changes: object) -> dict:
+            report = {**ROBUSTNESS, **changes}
+            return self.publish(commit, ["etcd-robustness"], {"etcd-robustness": report})["etcd-robustness"]
+
+        repeated = robustness("aaaa", low_traffic_tries=[{"try": 1}])
+        self.assertTrue(repeated["passed"])
+        self.assertIn("1 slow tries repeated", repeated["facts"][-1])
+        self.assertEqual(repeated["limits"], [])
+
+        slow = robustness("bbbb", passed_runs=99, failed_runs=1, too_slow_runs=1, low_traffic_tries=[{}] * 3)
+        self.assertFalse(slow["passed"])
+        self.assertIn("100 of 100", slow["facts"][0])
+        self.assertIn("2 slow tries repeated", slow["facts"][-1])
+        self.assertIn("below 100 requests/s in every try", slow["limits"][0])
+
+        wrong = robustness("cccc", passed_runs=99, failed_runs=1, porcupine_passed=99)
+        self.assertFalse(wrong["passed"])
+        self.assertIn("99 of 100", wrong["facts"][0])
+        self.assertIn("failed another check", wrong["limits"][0])
 
     def test_every_workflow_suite_is_known(self) -> None:
         text = (pathlib.Path(__file__).parents[2] / ".github/workflows/ha-3node.yml").read_text()

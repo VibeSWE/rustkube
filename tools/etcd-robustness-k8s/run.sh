@@ -22,6 +22,11 @@
 # private temp dir (removed on exit), and requires the JSON summary to report
 # exactly the requested number of completed, passed runs with 0 failures.
 #
+# etcd calls a run unreliable when its traffic before the fault stays below 100 requests/s.
+# Such a run is tried up to 3 times, every slow try is listed in the report
+# (low_traffic_tries), and three slow tries fail the suite. A run that fails any
+# consistency check is never repeated.
+#
 # Usage:
 #   tools/etcd-robustness-k8s/run.sh [--runs N] [--seed S] [--parallel P] [--real-disk]
 #                                    [--report-out PATH] [--run-index I]
@@ -378,6 +383,7 @@ if problems:
 print(f"==> [test-etcd-robustness-k8s] summary OK: {expected}/{expected} runs passed, "
       f"faults={s.get('total_faults_injected')} verified={s.get('faults_verified')} "
       f"snapshot_installs={s.get('snapshot_installs_verified')} slow_disk={s.get('slow_disk_delays_verified')} "
+      f"low_traffic_tries={len(s.get('low_traffic_tries') or [])} "
       f"min_serializable_reads={s.get('min_serializable_reads_per_run')} by_type={fc}")
 PY
 if (( test_rc != 0 )); then

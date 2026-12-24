@@ -83,11 +83,21 @@ def crash(r: Report) -> Figures:
 def robustness(r: Report) -> Figures:
     kinds = ", ".join(sorted(k for k, v in (r.get("fault_counts_by_type") or {}).items() if v))
     ok = r["failed_runs"] == 0 and r["passed_runs"] == r["total_runs"] > 0
-    return ok, [
-        f"{r['passed_runs']} of {r['total_runs']} seeded cluster runs passed etcd's linearizability, watch and serializable checks",
+    consistent = min(r["porcupine_passed"], r["watch_passed"], r["serializable_passed"])
+    facts = [
+        f"{consistent} of {r['total_runs']} seeded cluster runs passed etcd's linearizability, watch and serializable checks",
         f"{n(r['total_faults_injected'])} faults injected ({kinds})",
         f"{n(r['total_kv_operations'])} key-value operations, {n(r['total_watch_events'])} watch events",
-    ], []
+    ]
+    slow, tries = r["too_slow_runs"], len(r["low_traffic_tries"])
+    # The last slow try of a run that failed for it was not followed by another.
+    facts.append(f"{tries - slow} slow tries repeated (etcd needs 100 requests/s before the fault to trust a run)")
+    limits = []
+    if slow:
+        limits.append(f"{slow} runs failed: below 100 requests/s in every try, so etcd's suite does not trust them")
+    if other := r["failed_runs"] - slow:
+        limits.append(f"{other} runs failed another check: see the job log")
+    return ok, facts, limits
 
 
 def linearizability(r: Report) -> Figures:
