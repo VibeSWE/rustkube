@@ -235,6 +235,38 @@ fn significant_pod_update_compares_volumes_by_name() {
     }
 }
 
+/// `hostCgroupNamespace: true` is a baseline violation in every kind of
+/// container; `false` and unset are not.
+#[test]
+fn host_cgroup_namespace_is_checked_in_every_container_kind() {
+    let baseline = LevelVersion {
+        level: Level::Baseline,
+        version: Version::v1(30),
+    };
+    let check = |value: serde_json::Value| {
+        let c = |name: &str| serde_json::json!({"name": name, "image": "i", "hostCgroupNamespace": value});
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+            "spec": {
+                "initContainers": [c("init")],
+                "containers": [c("main")],
+                "ephemeralContainers": [c("debug")],
+            },
+        }))
+        .unwrap();
+        let pod: Pod =
+            rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut Vec::new())
+                .unwrap();
+        aggregate(&evaluate(baseline, &pod.metadata, &pod.spec))
+    };
+    assert_eq!(
+        check(serde_json::json!(true)),
+        "host namespaces (containers \"init\", \"main\", \"debug\" must not set hostCgroupNamespace=true)"
+    );
+    assert_eq!(check(serde_json::json!(false)), "");
+    assert_eq!(check(serde_json::Value::Null), "");
+}
+
 #[test]
 fn quoting_and_plurals() {
     assert_eq!(join_quote(&["a", "b"]), "\"a\", \"b\"");

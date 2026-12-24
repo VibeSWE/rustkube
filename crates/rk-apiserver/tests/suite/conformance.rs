@@ -4632,28 +4632,34 @@ fn r2_p2b_pod_template_drops_disabled_fields() {
         json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-p2b"},
         "template": {"spec": {
             "containers": [{"name": "c", "image": "nginx"}],
+            "schedulingGroup": {"podGroupName": "g"},
             "volumes": [{"name": "v", "emptyDir": {"mode": 420}}]
         }}}),
     );
     assert_eq!(c, 201, "{pt}");
     assert_eq!(pt["metadata"]["generation"], 1, "{pt}");
     assert!(
-        pt["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
-        "emptyDir.mode must be dropped on create: {pt}"
+        pt["template"]["spec"]["schedulingGroup"].is_null(),
+        "schedulingGroup must be dropped on create: {pt}"
+    );
+    // `EmptyDirVolumeMode` is on by default since v1.38.
+    assert_eq!(
+        pt["template"]["spec"]["volumes"][0]["emptyDir"]["mode"], 420,
+        "{pt}"
     );
 
-    // PUT adding disabled `emptyDir.mode: 420` drops it before generation comparison -> generation stays 1.
+    // PUT adding the gated-off `schedulingGroup` drops it before generation comparison -> generation stays 1.
     let mut put = pt;
-    put["template"]["spec"]["volumes"][0]["emptyDir"]["mode"] = json!(420);
+    put["template"]["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
     let (c, pt2) = req(&a, Method::Put, &format!("{PTMPLS}/pt-p2b"), put);
     assert_eq!(c, 200, "{pt2}");
     assert_eq!(
         pt2["metadata"]["generation"], 1,
-        "dropped emptyDir.mode must not bump generation: {pt2}"
+        "dropped schedulingGroup must not bump generation: {pt2}"
     );
     assert!(
-        pt2["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
-        "emptyDir.mode must be dropped on update: {pt2}"
+        pt2["template"]["spec"]["schedulingGroup"].is_null(),
+        "schedulingGroup must be dropped on update: {pt2}"
     );
 }
 
