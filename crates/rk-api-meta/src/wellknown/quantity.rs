@@ -27,7 +27,7 @@
 //! result does not fit `i64`.
 
 use std::cmp::Ordering;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
@@ -263,7 +263,7 @@ fn push_decimal_suffix(out: &mut String, exponent: i32, format: Format) {
     };
     if format == Format::DecimalExponent || si.is_empty() {
         out.push('e');
-        let _ = fmt::Write::write_fmt(out, format_args!("{exponent}"));
+        drop(write!(out, "{exponent}"));
     } else {
         out.push_str(si);
     }
@@ -302,7 +302,7 @@ const SHORT_TEXT: usize = 8;
 /// quantities per container on every request.
 fn push_integer(out: &mut String, v: u128) {
     // Writing to a `String` cannot fail.
-    let _ = fmt::Write::write_fmt(out, format_args!("{v}"));
+    drop(write!(out, "{v}"));
 }
 
 /// `binSuffixes.constructBytes(2, exponent*10)`: `None` past `Ei`.
