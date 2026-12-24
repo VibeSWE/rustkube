@@ -77,8 +77,11 @@ pub enum VolumeKind {
     EmptyDir {
         /// `medium: Memory` (tmpfs).
         memory: bool,
-        /// `sizeLimit` bytes.
+        /// Size cap in bytes ([`crate::volumes_empty_dir::memory_limit`]
+        /// for a memory-backed volume, else `sizeLimit`).
         size_limit: Option<u64>,
+        /// `mode` of the volume root (`None` = `0777`); no effect on tmpfs.
+        mode: Option<u32>,
         /// The pod's `securityContext.fsGroup`: the volume root gets this
         /// group, `setgid` and `ug+rwx` when it is set up (upstream
         /// `SetVolumeOwnership` on `emptyDir`), so files the containers
@@ -573,6 +576,15 @@ pub trait VolumeManager: Send + Sync + 'static {
         _trusted_memory_empty_dirs: &BTreeSet<String>,
     ) -> Result<usize> {
         Ok(0)
+    }
+    /// Changes the size of the mounted `medium: Memory` `emptyDir` `name` to
+    /// `bytes` in place (in-place pod resize), keeping its contents.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`]: more than `bytes` is in use, or the volume is
+    /// not mounted; its size is unchanged.
+    fn resize_memory_volume(&self, _pod_uid: &str, _name: &str, _bytes: u64) -> Result<()> {
+        Ok(())
     }
     /// Writes a kubelet-managed per-pod file (e.g. `etc-resolv.conf`) under
     /// `<root>/pods/<pod_uid>/<name>` and returns its host path and pinned
@@ -4269,16 +4281,7 @@ pub fn plan_volumes(
         let src = &vol.volume_source;
         let name = vol.name.as_str();
         let kind = if let Some(ed) = &src.empty_dir {
-            VolumeKind::EmptyDir {
-                memory: ed.medium == "Memory",
-                size_limit: ed
-                    .size_limit
-                    .as_ref()
-                    .and_then(rk_api_meta::Quantity::as_bytes_i64)
-                    .and_then(|b| u64::try_from(b).ok())
-                    .filter(|b| *b > 0),
-                fs_group: fsg,
-            }
+            crate::volumes_empty_dir::plan(pod, ed, facts.node_memory_bytes, fsg)
         } else if let Some(hp) = &src.host_path {
             VolumeKind::HostPath {
                 path: hp.path.clone(),
@@ -5452,6 +5455,7 @@ mod host_volume_manager {
                 VolumeKind::EmptyDir {
                     memory,
                     size_limit,
+                    mode,
                     fs_group,
                 } => {
                     fp.write(b"emptyDir");
@@ -5463,6 +5467,10 @@ mod host_volume_manager {
                     if let Some(gid) = fs_group {
                         fp.write(b"fsGroup");
                         fp.write(&gid.to_le_bytes());
+                    }
+                    if let Some(mode) = mode {
+                        fp.write(b"mode");
+                        fp.write(&mode.to_le_bytes());
                     }
                     None
                 }
@@ -5545,6 +5553,7 @@ mod host_volume_manager {
                     VolumeKind::EmptyDir {
                         memory,
                         size_limit,
+                        mode,
                         fs_group,
                     },
                     _,
@@ -5586,7 +5595,7 @@ mod host_volume_manager {
                     if disk {
                         crate::volumes_local::unmark_volume(markers.empty_dir_ready, name)?;
                     }
-                    let vol = rk_projected::setup_empty_dir(parent, name, medium)
+                    let vol = rk_projected::setup_resizable_empty_dir(parent, name, medium, *mode)
                         .map_err(|e| vol_err(name, &e))?;
                     if ready
                         && vol.adopted()
@@ -6399,6 +6408,21 @@ mod host_volume_manager {
             self.release_memory_counted(pod_uid, trusted_memory_empty_dirs)
         }
 
+        fn resize_memory_volume(&self, pod_uid: &str, name: &str, bytes: u64) -> Result<()> {
+            if !self.memory_backed {
+                return Ok(());
+            }
+            self.volumes_dir(pod_uid)?;
+            let _stripe = self.stripe(pod_uid);
+            let missing = || err(ErrorKind::Volume, format!("volume {name:?} is not mounted"));
+            let volumes = self.existing_pod_dirs(pod_uid)?.volumes;
+            let parent = volumes.ok_or_else(missing)?;
+            rk_projected::resize_memory_empty_dir(&parent, name, bytes)
+                .map_err(|e| vol_err(name, &e))?
+                .then_some(())
+                .ok_or_else(missing)
+        }
+
         fn request_csi_allocatable_refresh(&self, driver: Option<&str>) {
             if let Some(CsiHost(host)) = &self.csi {
                 host.request_allocatable_refresh(driver);
@@ -7102,6 +7126,7 @@ mod lock_tests {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         }];
@@ -7160,6 +7185,7 @@ mod lock_tests {
                 kind: VolumeKind::EmptyDir {
                     memory: false,
                     size_limit: None,
+                    mode: None,
                     fs_group: None,
                 },
             },
@@ -7705,6 +7731,7 @@ mod managed_tests {
                 kind: VolumeKind::EmptyDir {
                     memory: false,
                     size_limit: None,
+                    mode: None,
                     fs_group: None,
                 },
             },
@@ -7935,6 +7962,7 @@ mod shutdown_plan_tests {
             kind: VolumeKind::EmptyDir {
                 memory: true,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         }
@@ -8090,6 +8118,7 @@ mod shutdown_plan_tests {
             kind: VolumeKind::EmptyDir {
                 memory: true,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         };
@@ -8370,6 +8399,7 @@ mod shutdown_release_tests {
                 kind: VolumeKind::EmptyDir {
                     memory: true,
                     size_limit: None,
+                    mode: None,
                     fs_group: None,
                 },
             },

@@ -129,6 +129,7 @@ pub mod userns;
 pub mod volume_expansion;
 pub mod volume_metrics;
 pub mod volumes;
+pub(crate) mod volumes_empty_dir;
 #[cfg(target_os = "linux")]
 pub(crate) mod volumes_local;
 #[cfg(not(target_os = "linux"))]

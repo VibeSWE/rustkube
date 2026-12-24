@@ -563,6 +563,7 @@ mod tests {
                 kind: VolumeKind::EmptyDir {
                     memory: false,
                     size_limit: None,
+                    mode: None,
                     fs_group: None,
                 },
             },
