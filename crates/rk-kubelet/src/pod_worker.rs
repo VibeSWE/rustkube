@@ -1518,16 +1518,18 @@ impl<E: KubeletEnv> Worker<E> {
     /// `Failed` with the rejection reason (upstream `rejectPod`). A transient
     /// checkpoint persistence failure leaves `alloc = None` so the sync loop
     /// retries admission without acknowledging uncheckpointed state.
-    /// Resource fit, then upstream `appArmorAdmitHandler` (F-286). A pod
-    /// that fits but fails `AppArmor` admission never counts against other
-    /// pods: its allocation is deactivated here.
+    /// Resource fit, then upstream `appArmorAdmitHandler` (F-286) and
+    /// `declaredFeaturesAdmitHandler`. A pod that fits but fails one of them
+    /// never counts against other pods: its allocation is deactivated here.
     async fn admit_fit_and_apparmor(&self) -> std::result::Result<PodAlloc, AdmitError> {
         let pod = Arc::clone(&self.api_pod);
         let alloc = self
             .sh
             .blocking(move |sh| sh.alloc.add_pod_with_devices(&pod, sh.devices.as_ref()))
             .await?;
-        match crate::apparmor::admit(&self.api_pod, self.sh.apparmor_host) {
+        let admitted = crate::apparmor::admit(&self.api_pod, self.sh.apparmor_host)
+            .and_then(|()| crate::node::declared::admit(&self.api_pod));
+        match admitted {
             Ok(()) => Ok(alloc),
             Err((reason, message)) => {
                 let uid = self.uid.clone();

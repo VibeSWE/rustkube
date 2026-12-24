@@ -56,6 +56,24 @@ async fn node_status_advertises_runtime_handler_features() {
     })
     .await;
     let node = h.api.get::<v1::Node>("", NODE).expect("node status");
+    // The API server and the scheduler read what the kubelet can do here.
+    let declared = &node.status.declared_features;
+    assert!(
+        [
+            "DRAOptionalNodeOperations",
+            "RestartAllContainersOnContainerExits"
+        ]
+        .iter()
+        .all(|f| declared.iter().any(|d| d == f)),
+        "{declared:?}"
+    );
+    // The kubelet endpoint refuses `WebSocket` upgrades, so the API server
+    // must keep translating them.
+    assert!(
+        declared.iter().all(|d| d != "ExtendWebSocketsToKubelet"),
+        "{declared:?}"
+    );
+    assert!(declared.is_sorted(), "{declared:?}");
     assert_eq!(
         node.status
             .features

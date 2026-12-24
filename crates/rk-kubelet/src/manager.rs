@@ -2258,6 +2258,7 @@ async fn node_status_loop<E: KubeletEnv>(
         }
         holds = snap.pod_network_holds;
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
+        reporter.set_declared_features(crate::node::declared::features(&*sh.deps.runtime));
         let device_resources = if sh.devices.is_some() {
             sh.blocking(|sh| {
                 sh.devices.as_ref().map_or_else(
