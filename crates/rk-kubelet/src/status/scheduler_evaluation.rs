@@ -162,7 +162,7 @@ mod tests {
 
         /// The scheduler reports that it found no room.
         fn evaluate(&self) {
-            let mut p = (*self.live()).0.clone();
+            let mut p = self.live().0.clone();
             p.status.conditions.push(condition(
                 "SchedulerEvaluationCompleted",
                 "DeferredPodResize",
@@ -178,7 +178,7 @@ mod tests {
     /// again, and a later result is kept again.
     #[tokio::test]
     async fn a_reevaluation_removes_the_scheduler_result_once() {
-        let f = Fixture::deferred().await;
+        let f = Box::pin(Fixture::deferred()).await;
         f.sm.clear_scheduler_evaluation(&f.uid);
         assert!(f.sm.delivered(&f.uid), "nothing to remove yet");
 
@@ -205,7 +205,7 @@ mod tests {
     /// one written later is drift.
     #[tokio::test]
     async fn the_scheduler_result_goes_with_the_deferred_resize() {
-        let f = Fixture::deferred().await;
+        let f = Box::pin(Fixture::deferred()).await;
         f.evaluate();
         f.report(vec![condition("PodResizeInProgress", "", 2)])
             .await;

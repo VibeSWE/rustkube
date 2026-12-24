@@ -92,13 +92,16 @@ mod tests {
         }
     }
 
+    /// The memory limit of each container, `sizeLimit`, and the volume's cap.
+    type LimitCase = (&'static [Option<&'static str>], Option<&'static str>, u64);
+
     /// Upstream `TestCalculateEmptyDirMemorySize`: the smallest limit wins;
     /// a pod with an unlimited container has no memory limit.
     #[test]
     fn memory_limit_is_the_smallest_of_node_pod_and_size_limit() {
         const MI: u64 = 1 << 20;
         let node = 1024 << 20;
-        let cases: [(&[Option<&str>], Option<&str>, u64); 7] = [
+        let cases: [LimitCase; 7] = [
             (&[None], None, 1024 * MI),
             (&[None], Some("10Mi"), 10 * MI),
             (&[None], Some("0"), 1024 * MI),
