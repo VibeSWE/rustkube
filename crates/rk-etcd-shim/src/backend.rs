@@ -33,6 +33,10 @@ use crate::proto::mvccpb::KeyValue;
 use crate::range::{KeyRange, filter_by_revisions, sort_kvs};
 use crate::revision::{ETCD_INITIAL_REVISION, EtcdRevisions, to_etcd};
 
+#[path = "fast_path.rs"]
+mod fast_path;
+use fast_path::match_fast_cas_txn;
+
 /// Reported etcd server version string (matches pinned upstream etcd v3.7.3).
 pub const ETCD_SERVER_VERSION: &str = "3.7.3";
 /// Reported etcd cluster / storage schema version.
@@ -255,6 +259,12 @@ struct TxnPlan {
     /// Staged key overlay for any `Range(rev == 0)` occurring after writes in the
     /// same transaction (`Some(kv)` for staged puts, `None` for staged deletes).
     overlay: BTreeMap<Bytes, Option<KeyValue>>,
+    /// `true` if any compare, range, or delete scanned a multi-key range (or
+    /// historical revision), requiring a whole-store `expect_head` fence; when
+    /// `false`, per-key `ExpectRev` checks suffice and unrelated keys never conflict.
+    has_range_scan: bool,
+    /// Per-key pre-image fences recorded for every single-key compare/read in Phase 1.
+    read_fences: BTreeMap<Bytes, ExpectRev>,
 }
 
 #[derive(Clone, Default)]
@@ -437,7 +447,11 @@ impl<S: KvStore> EtcdBackend<S> {
     /// ([`ETCD_INITIAL_REVISION`]), so every committed revision `>= 1` stays
     /// readable, exactly like a fresh etcd.
     pub fn effective_compact_rev(&self) -> u64 {
-        let store_floor = self.store.compacted_revision().get();
+        let store_floor = self
+            .store
+            .compacted_revision()
+            .get()
+            .max(self.store.durable_compacted_revision().get());
         let explicit = self.explicit_compact_rev();
         let implicit = if store_floor > ETCD_INITIAL_REVISION {
             store_floor.saturating_add(1)
@@ -491,7 +505,10 @@ impl<S: KvStore> EtcdBackend<S> {
     /// hold the write lock until fan-out, and a replicated store (HA follower apply)
     /// publishes its fan-out watermark only after the events are queued.
     pub async fn read_barrier_revision(&self) -> u64 {
-        let _guard = self.rw_lock.read().await;
+        if !self.ha_lockfree_fast_path() {
+            let _guard = self.rw_lock.read().await;
+            return self.store.watch_progress_revision().get();
+        }
         self.store.watch_progress_revision().get()
     }
 
@@ -556,6 +573,20 @@ impl<S: KvStore> EtcdBackend<S> {
         self.cluster.is_some() && self.config.replicated_ha_leases
     }
 
+    /// `true` in HA mode without local `LeaseManager` state (`reject_leases_in_ha`
+    /// refuses every lease RPC), so MVCC reads, watch-progress sampling, and direct
+    /// single-key `HaRaftStore::txn` / `batch_txn` writes can execute lock-free and
+    /// pipeline into Raft group commit without holding `self.rw_lock`.
+    #[inline]
+    fn ha_lockfree_fast_path(&self) -> bool {
+        self.cluster.is_some() && !self.use_replicated_ha_leases()
+    }
+
+    #[inline]
+    fn can_fast_put(&self, req: &PutRequest) -> bool {
+        self.ha_lockfree_fast_path() && !req.ignore_value && !req.ignore_lease && req.lease == 0
+    }
+
     fn check_request_bytes(&self, msg: &impl Message) -> ShimResult<()> {
         if self.config.max_request_bytes > 0 && msg.encoded_len() > self.config.max_request_bytes {
             return Err(error::request_too_large());
@@ -577,6 +608,11 @@ impl<S: KvStore> EtcdBackend<S> {
         } else {
             false
         };
+        if self.ha_lockfree_fast_path() {
+            return self
+                .range_locked_inner(&req, None, None, read_index_done)
+                .await;
+        }
         let _guard = self.rw_lock.read().await;
         self.range_locked_inner(&req, None, None, read_index_done)
             .await
@@ -675,11 +711,15 @@ impl<S: KvStore> EtcdBackend<S> {
             total_count = total_count.saturating_sub(removed);
         }
 
-        // For historical reads, etcd reports the current store revision in header;
-        // for latest reads (`req.revision <= 0`), use the exact read snapshot revision so
+        // For historical reads (`req.revision > 0`), report `current_rev` sampled BEFORE
+        // checking `effective_compact_rev()` (verified in
+        // `RustKube.EtcdFastPath.lockfree_hist_range_linearizable`), so a concurrent
+        // lock-free `Compact` + write can never advance `header.revision` past a
+        // compaction boundary that was not yet observed at the check point.
+        // For latest reads (`req.revision <= 0`), use the exact read snapshot revision so
         // list-then-watch is strictly linearizable.
         let header_rev = if req.revision > 0 {
-            self.store.current_revision().get().max(read_rev)
+            current_rev.max(read_rev)
         } else {
             read_rev
         };
@@ -876,6 +916,13 @@ impl<S: KvStore> EtcdBackend<S> {
         if req.lease != 0 {
             self.reject_leases_in_ha()?;
         }
+        if !forwarded && self.can_fast_put(&req) {
+            match self.put_local_fast(&req).await {
+                Ok(resp) => return Ok(resp),
+                Err(LocalWriteErr::NotLeader) => {}
+                Err(LocalWriteErr::Status(s)) => return Err(s),
+            }
+        }
         if let Some(leader) = self.resolve_forward_target(forwarded).await? {
             return self.forward_put(leader, req).await;
         }
@@ -913,6 +960,13 @@ impl<S: KvStore> EtcdBackend<S> {
     }
 
     async fn put_local(&self, req: &PutRequest) -> Result<PutResponse, LocalWriteErr> {
+        if self.can_fast_put(req) {
+            return self.put_local_fast(req).await;
+        }
+        self.put_local_fenced(req).await
+    }
+
+    async fn put_local_fenced(&self, req: &PutRequest) -> Result<PutResponse, LocalWriteErr> {
         let _guard = self.rw_lock.write().await;
         let need_pre_read = req.ignore_value || req.ignore_lease || req.prev_kv;
         for attempt in 0..FENCED_WRITE_ATTEMPTS {
@@ -1056,7 +1110,16 @@ impl<S: KvStore> EtcdBackend<S> {
         forwarded: bool,
     ) -> ShimResult<DeleteRangeResponse> {
         self.check_request_bytes(&req)?;
-        let _ = KeyRange::classify(&req.key, &req.range_end)?;
+        let range = KeyRange::classify(&req.key, &req.range_end)?;
+        if !forwarded && self.ha_lockfree_fast_path() {
+            if let KeyRange::Single(key) = &range {
+                match self.delete_single_fast(key, req.prev_kv).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(LocalWriteErr::NotLeader) => {}
+                    Err(LocalWriteErr::Status(s)) => return Err(s),
+                }
+            }
+        }
         if let Some(leader) = self.resolve_forward_target(forwarded).await? {
             return self.forward_delete_range(leader, req).await;
         }
@@ -1101,8 +1164,13 @@ impl<S: KvStore> EtcdBackend<S> {
         &self,
         req: &DeleteRangeRequest,
     ) -> Result<DeleteRangeResponse, LocalWriteErr> {
-        let _guard = self.rw_lock.write().await;
         let range = KeyRange::classify(&req.key, &req.range_end).map_err(LocalWriteErr::Status)?;
+        if self.ha_lockfree_fast_path() {
+            if let KeyRange::Single(key) = &range {
+                return self.delete_single_fast(key, req.prev_kv).await;
+            }
+        }
+        let _guard = self.rw_lock.write().await;
         for attempt in 0..FENCED_WRITE_ATTEMPTS {
             let pinned_at = if self.cluster.is_some() {
                 let ri = self
@@ -1236,6 +1304,15 @@ impl<S: KvStore> EtcdBackend<S> {
         if txn_attaches_lease(&req) {
             self.reject_leases_in_ha()?;
         }
+        if !forwarded && self.ha_lockfree_fast_path() {
+            if let Some(fast) = match_fast_cas_txn(&req) {
+                match self.exec_fast_cas_txn(fast).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(LocalWriteErr::NotLeader) => {}
+                    Err(LocalWriteErr::Status(s)) => return Err(s),
+                }
+            }
+        }
         if let Some(leader) = self.resolve_forward_target(forwarded).await? {
             return self.forward_txn(leader, req).await;
         }
@@ -1276,7 +1353,16 @@ impl<S: KvStore> EtcdBackend<S> {
     }
 
     async fn txn_local(&self, req: &EtcdTxnRequest) -> Result<TxnResponse, LocalWriteErr> {
-        let _guard = self.rw_lock.write().await;
+        if self.ha_lockfree_fast_path() {
+            if let Some(fast) = match_fast_cas_txn(req) {
+                return self.exec_fast_cas_txn(fast).await;
+            }
+        }
+        let _guard = if self.ha_lockfree_fast_path() {
+            None
+        } else {
+            Some(self.rw_lock.write().await)
+        };
 
         for attempt in 0..FENCED_WRITE_ATTEMPTS {
             let (snapshot_rev, pinned_at) = if self.cluster.is_some() {
@@ -1299,6 +1385,8 @@ impl<S: KvStore> EtcdBackend<S> {
                 batch_ops: Vec::new(),
                 lease_ops: Vec::new(),
                 overlay: BTreeMap::new(),
+                has_range_scan: false,
+                read_fences: BTreeMap::new(),
             };
 
             let mut resp = self
@@ -1310,50 +1398,68 @@ impl<S: KvStore> EtcdBackend<S> {
                 snapshot_rev
             } else {
                 let expected_rev = snapshot_rev.saturating_add(1);
-                self.leases
-                    .stage_batch_history(expected_rev, &plan.lease_ops);
+                if !self.ha_lockfree_fast_path() {
+                    self.leases
+                        .stage_batch_history(expected_rev, &plan.lease_ops);
+                }
 
-                // Every compare, range and delete scan of the plan was evaluated at
-                // `snapshot_rev`: fence the commit on it so no write the plan did
-                // not observe (e.g. `x = 1` racing `if x = 0 then put y`, or a key
-                // inserted into a deleted range) is ordered in between. A conflict
-                // re-plans the whole `Txn` against a fresh snapshot.
+                // Single-key-only transactions (e.g. `Version(compact_rev_key) == t -> Put`)
+                // fence every read/compared/written key with its exact pre-image `ExpectRev`
+                // (`RustKube.EtcdFastPath.per_key_fence_preserves_compare`), so unrelated
+                // concurrent writes never cause false conflicts. Transactions with multi-key
+                // scans keep the whole-store `expect_head` fence.
+                let expect_head = if !plan.has_range_scan && self.cluster.is_some() {
+                    for (k, expect) in plan.read_fences {
+                        if !plan.put_keys.contains(&k) && !plan.deleted_keys.contains(&k) {
+                            plan.batch_ops.push(BatchOp::check(k, expect));
+                        }
+                    }
+                    None
+                } else {
+                    Some(Revision(snapshot_rev))
+                };
                 let batch_req = BatchTxnRequest {
                     ops: plan.batch_ops,
                     return_flags: TxnReturnFlags {
                         return_prev: false,
                         return_current: false,
                     },
-                    expect_head: Some(Revision(snapshot_rev)),
+                    expect_head,
                 };
                 let commit_resp = match self.store.batch_txn(batch_req).await {
                     Ok(r) => r,
                     Err(StoreError::Conflict { .. }) if attempt + 1 < FENCED_WRITE_ATTEMPTS => {
-                        self.leases
-                            .rollback_batch_history(expected_rev, &plan.lease_ops);
+                        if !self.ha_lockfree_fast_path() {
+                            self.leases
+                                .rollback_batch_history(expected_rev, &plan.lease_ops);
+                        }
                         continue;
                     }
                     Err(e) => {
-                        if matches!(e, StoreError::UncertainWrite) {
-                            self.reconcile_uncertain_batch(
-                                snapshot_rev,
-                                expected_rev,
-                                &plan.lease_ops,
-                            )
-                            .await;
-                        } else {
-                            self.leases
-                                .rollback_batch_history(expected_rev, &plan.lease_ops);
+                        if !self.ha_lockfree_fast_path() {
+                            if matches!(e, StoreError::UncertainWrite) {
+                                self.reconcile_uncertain_batch(
+                                    snapshot_rev,
+                                    expected_rev,
+                                    &plan.lease_ops,
+                                )
+                                .await;
+                            } else {
+                                self.leases
+                                    .rollback_batch_history(expected_rev, &plan.lease_ops);
+                            }
                         }
                         return Err(LocalWriteErr::from_store(e));
                     }
                 };
                 let rev = commit_resp.rev.get();
-                if commit_resp.mutated {
-                    self.leases.commit_batch(expected_rev, rev, &plan.lease_ops);
-                } else {
-                    self.leases
-                        .rollback_batch_history(expected_rev, &plan.lease_ops);
+                if !self.ha_lockfree_fast_path() {
+                    if commit_resp.mutated {
+                        self.leases.commit_batch(expected_rev, rev, &plan.lease_ops);
+                    } else {
+                        self.leases
+                            .rollback_batch_history(expected_rev, &plan.lease_ops);
+                    }
                 }
                 rev
             };
@@ -1375,7 +1481,7 @@ impl<S: KvStore> EtcdBackend<S> {
         Box::pin(async move {
             let mut succeeded = true;
             for cmp in &req.compare {
-                if !self.eval_compare_locked(cmp, plan.pinned_at).await? {
+                if !self.eval_compare_locked(cmp, plan).await? {
                     succeeded = false;
                     break;
                 }
@@ -1393,6 +1499,9 @@ impl<S: KvStore> EtcdBackend<S> {
             for op in ops {
                 let res = match &op.request {
                     Some(etcdserverpb::request_op::Request::RequestRange(r)) => {
+                        // A Range inside a mutating Txn may inspect arbitrary keys or
+                        // rely on `plan.overlay`'s predicted revision; keep `expect_head`.
+                        plan.has_range_scan = true;
                         let range_resp = self
                             .range_locked(r, Some(&plan.overlay), plan.pinned_at)
                             .await?;
@@ -1532,9 +1641,15 @@ impl<S: KvStore> EtcdBackend<S> {
                     .get(key, plan.pinned_at)
                     .await
                     .map_err(error::map_store_error)?;
+                if entry.is_none() {
+                    plan.read_fences
+                        .entry(Bytes::copy_from_slice(key))
+                        .or_insert(ExpectRev::Absent);
+                }
                 entry.into_iter().collect()
             }
             _ => {
+                plan.has_range_scan = true;
                 let page = self
                     .store
                     .list_page(range.scan_prefix(), None, 0, plan.pinned_at)
@@ -1580,11 +1695,7 @@ impl<S: KvStore> EtcdBackend<S> {
         })
     }
 
-    async fn eval_compare_locked(
-        &self,
-        cmp: &Compare,
-        pinned_at: Option<Revision>,
-    ) -> ShimResult<bool> {
+    async fn eval_compare_locked(&self, cmp: &Compare, plan: &mut TxnPlan) -> ShimResult<bool> {
         let range = KeyRange::classify(&cmp.key, &cmp.range_end)?;
         let Ok(result_op) = etcdserverpb::compare::CompareResult::try_from(cmp.result) else {
             return Err(Box::new(Status::invalid_argument(
@@ -1602,15 +1713,22 @@ impl<S: KvStore> EtcdBackend<S> {
             KeyRange::Single(key) => {
                 let (entry, _) = self
                     .store
-                    .get(key, pinned_at)
+                    .get(key, plan.pinned_at)
                     .await
                     .map_err(error::map_store_error)?;
+                let expect = entry
+                    .as_ref()
+                    .map_or(ExpectRev::Absent, |e| ExpectRev::Exact(e.mod_rev));
+                plan.read_fences
+                    .entry(Bytes::copy_from_slice(key))
+                    .or_insert(expect);
                 entry.map(|e| self.entry_to_kv(&e)).into_iter().collect()
             }
             _ => {
+                plan.has_range_scan = true;
                 let page = self
                     .store
-                    .list_page(range.scan_prefix(), None, 0, pinned_at)
+                    .list_page(range.scan_prefix(), None, 0, plan.pinned_at)
                     .await
                     .map_err(error::map_store_error)?;
                 page.entries
@@ -1717,7 +1835,11 @@ impl<S: KvStore> EtcdBackend<S> {
         &self,
         req: &CompactionRequest,
     ) -> Result<CompactionResponse, LocalWriteErr> {
-        let _guard = self.rw_lock.write().await;
+        let _guard = if self.ha_lockfree_fast_path() {
+            None
+        } else {
+            Some(self.rw_lock.write().await)
+        };
         if req.revision <= 0 {
             return Err(LocalWriteErr::Status(error::compacted()));
         }
@@ -1731,11 +1853,7 @@ impl<S: KvStore> EtcdBackend<S> {
         } else {
             self.store.current_revision().get()
         };
-        let floor = if self.cluster.is_some() {
-            self.explicit_compact_rev().max(ETCD_INITIAL_REVISION)
-        } else {
-            self.effective_compact_rev()
-        };
+        let floor = self.effective_compact_rev();
 
         if target > head {
             return Err(LocalWriteErr::Status(error::future_rev()));
@@ -1754,7 +1872,8 @@ impl<S: KvStore> EtcdBackend<S> {
             .compact(Revision(store_target))
             .await
             .map_err(LocalWriteErr::from_store)?;
-        self.explicit_compact_rev.store(target, Ordering::Release);
+        self.explicit_compact_rev
+            .fetch_max(target, Ordering::AcqRel);
         self.prune_lease_history();
 
         Ok(CompactionResponse {
@@ -2412,6 +2531,7 @@ impl<S: KvStore> EtcdBackend<S> {
     }
 }
 
+#[derive(Debug)]
 enum LocalWriteErr {
     NotLeader,
     Status(Box<Status>),
@@ -2800,201 +2920,5 @@ fn decode_ha_lease_meta(raw: &[u8]) -> Option<(i64, i64)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::proto::etcdserverpb::{
-        RequestOp, request_op::Request as OpReq, response_op::Response as OpResp,
-    };
-    use rk_mvcc_cacher::MvccCacher;
-
-    fn put_op(key: &str, value: &str) -> RequestOp {
-        RequestOp {
-            request: Some(OpReq::RequestPut(PutRequest {
-                key: key.as_bytes().to_vec(),
-                value: value.as_bytes().to_vec(),
-                ..Default::default()
-            })),
-        }
-    }
-
-    fn test_kv(key: &[u8], value: &[u8], rev: i64) -> KeyValue {
-        KeyValue {
-            key: Bytes::copy_from_slice(key),
-            create_revision: rev,
-            mod_revision: rev,
-            version: 1,
-            value: Bytes::copy_from_slice(value),
-            lease: 0,
-        }
-    }
-
-    /// Reference: the pre-merge implementation, which collected `base` into a
-    /// `BTreeMap` keyed by key and applied the overlay to it.
-    fn reference_btreemap_merge(
-        base: Vec<KeyValue>,
-        ov: &BTreeMap<Bytes, Option<KeyValue>>,
-        range: &KeyRange,
-        opts: RangeScanOpts,
-    ) -> (Vec<KeyValue>, i64) {
-        let mut merged: BTreeMap<Bytes, KeyValue> =
-            base.into_iter().map(|kv| (kv.key.clone(), kv)).collect();
-        for (k, staged) in ov {
-            if !range.matches(k) {
-                continue;
-            }
-            match staged {
-                Some(kv) => {
-                    let mut kv = kv.clone();
-                    if opts.materialize_keys_only {
-                        kv.value.clear();
-                    }
-                    merged.insert(k.clone(), kv);
-                }
-                None => {
-                    merged.remove(k);
-                }
-            }
-        }
-        let total = i64::try_from(merged.len()).unwrap_or(i64::MAX);
-        if opts.count_only {
-            return (Vec::new(), total);
-        }
-        let mut v: Vec<KeyValue> = merged.into_values().collect();
-        if opts.truncate_early && v.len() > opts.limit {
-            v.truncate(opts.limit);
-        }
-        (v, total)
-    }
-
-    /// `merge_staged_overlay` equals the `BTreeMap` reference for every range
-    /// form, random base subsets (sorted, in range) and random overlays of puts
-    /// and deletes (in and out of range), across every `RangeScanOpts` shape.
-    #[test]
-    fn overlay_merge_matches_btreemap_reference() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let universe: Vec<Vec<u8>> = ["a", "b", "c"]
-            .iter()
-            .flat_map(|p| (0..10).map(move |i| format!("/{p}/{i:02}").into_bytes()))
-            .collect();
-        let ranges: [(&[u8], &[u8]); 6] = [
-            (&b"/a/03"[..], &b""[..]),
-            (&b"/a/"[..], &b"/a0"[..]),
-            (&b"\0"[..], &b"\0"[..]),
-            (&b"/b/05"[..], &b"\0"[..]),
-            (&b"/a/05"[..], &b"/b/03"[..]),
-            (&b"/c/"[..], &b"/b/"[..]),
-        ];
-        let limits = [usize::MAX, 0, 1, 3];
-        let opts_grid: Vec<RangeScanOpts> = (0..32usize)
-            .map(|bits| RangeScanOpts {
-                count_only: bits & 1 != 0,
-                materialize_keys_only: bits & 2 != 0,
-                truncate_early: bits & 4 != 0,
-                limit: limits[bits >> 3],
-            })
-            .collect();
-        let mut cases = 0usize;
-        for (key, end) in ranges {
-            let range = KeyRange::classify(key, end).unwrap();
-            for round in 0..64u32 {
-                let base: Vec<KeyValue> = universe
-                    .iter()
-                    .filter(|k| next() % 2 == 0 && range.matches(k))
-                    .map(|k| test_kv(k, b"base", 2))
-                    .collect();
-                let mut ov: BTreeMap<Bytes, Option<KeyValue>> = BTreeMap::new();
-                let staged_value = format!("ov{round}");
-                for k in &universe {
-                    match next() % 4 {
-                        0 => {
-                            ov.insert(
-                                Bytes::copy_from_slice(k),
-                                Some(test_kv(k, staged_value.as_bytes(), 9)),
-                            );
-                        }
-                        1 => {
-                            ov.insert(Bytes::copy_from_slice(k), None);
-                        }
-                        _ => {}
-                    }
-                }
-                for (i, opts) in opts_grid.iter().enumerate() {
-                    let got = merge_staged_overlay(base.clone(), &ov, &range, *opts);
-                    let want = reference_btreemap_merge(base.clone(), &ov, &range, *opts);
-                    assert_eq!(got, want, "range {range:?} round {round} opts #{i}");
-                    cases += 1;
-                }
-            }
-        }
-        assert_eq!(cases, 6 * 64 * 32);
-    }
-
-    /// Probe: temporary ordered-map operations made by one `Txn` `Range` over a
-    /// 64-key prefix after staging an overwrite, a new key and a delete.
-    #[tokio::test]
-    async fn probe_overlay_range_map_ops() {
-        let backend = EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
-        for i in 0..64u32 {
-            backend
-                .put(PutRequest {
-                    key: format!("/ov/k{i:03}").into_bytes(),
-                    value: b"base".to_vec(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-        }
-        let before = OVERLAY_MAP_OPS.with(std::cell::Cell::get);
-        let resp = backend
-            .txn(EtcdTxnRequest {
-                compare: Vec::new(),
-                success: vec![
-                    put_op("/ov/k010", "staged"),
-                    put_op("/ov/k999", "new"),
-                    RequestOp {
-                        request: Some(OpReq::RequestDeleteRange(DeleteRangeRequest {
-                            key: b"/ov/k020".to_vec(),
-                            ..Default::default()
-                        })),
-                    },
-                    RequestOp {
-                        request: Some(OpReq::RequestRange(RangeRequest {
-                            key: b"/ov/".to_vec(),
-                            range_end: b"/ov0".to_vec(),
-                            ..Default::default()
-                        })),
-                    },
-                ],
-                failure: Vec::new(),
-            })
-            .await
-            .unwrap();
-        let n = OVERLAY_MAP_OPS.with(std::cell::Cell::get) - before;
-
-        let Some(OpResp::ResponseRange(range)) =
-            resp.responses.get(3).and_then(|r| r.response.as_ref())
-        else {
-            panic!("expected a range response: {resp:?}");
-        };
-        assert_eq!(range.count, 64);
-        assert_eq!(range.kvs.len(), 64);
-        assert!(range.kvs.windows(2).all(|w| w[0].key < w[1].key));
-        assert!(range.kvs.iter().all(|kv| kv.key != b"/ov/k020"[..]));
-        assert!(range.kvs.iter().any(|kv| kv.key == b"/ov/k999"[..]));
-        assert!(
-            range
-                .kvs
-                .iter()
-                .any(|kv| kv.key == b"/ov/k010"[..] && kv.value == b"staged"[..])
-        );
-
-        const OVERLAY_MAP_OPS_BUDGET: usize = 0;
-        assert_eq!(n, OVERLAY_MAP_OPS_BUDGET, "OVERLAY_MAP_OPS measured {n}");
-    }
-}
+#[path = "backend_tests.rs"]
+mod tests;

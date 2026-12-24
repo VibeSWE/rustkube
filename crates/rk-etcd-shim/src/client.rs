@@ -35,7 +35,7 @@ pub struct EtcdClient {
 impl EtcdClient {
     /// Connect to an etcd v3 endpoint (e.g. `"http://127.0.0.1:2379"`).
     pub async fn connect(endpoint: impl Into<String>) -> Result<Self, tonic::transport::Error> {
-        let ep = tonic::transport::Endpoint::from_shared(endpoint.into())?;
+        let ep = tonic::transport::Endpoint::from_shared(endpoint.into())?.tcp_nodelay(true);
         let channel = ep.connect().await?;
         Ok(Self {
             inner: tonic::client::Grpc::new(channel),
@@ -48,6 +48,7 @@ impl EtcdClient {
         connect_timeout: Duration,
     ) -> Result<Self, tonic::transport::Error> {
         let ep = tonic::transport::Endpoint::from_shared(endpoint.into())?
+            .tcp_nodelay(true)
             .connect_timeout(connect_timeout)
             .timeout(Duration::from_secs(5));
         let channel = ep.connect().await?;
