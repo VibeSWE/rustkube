@@ -80,6 +80,7 @@ pub fn validate_requests_within_allocatable(
     pod: &Pod,
     allocatable: Option<&BTreeMap<String, Quantity>>,
 ) -> Result<(), String> {
+    type Value = fn(&Quantity) -> Option<i64>;
     let requests = pod_requests(
         pod,
         PodResourcesOptions {
@@ -87,13 +88,13 @@ pub fn validate_requests_within_allocatable(
             ..PodResourcesOptions::default()
         },
     )?;
-    let value: [(&str, fn(&Quantity) -> Option<i64>); 2] = [
+    let checked: [(&str, Value); 2] = [
         ("cpu", Quantity::as_milli_i64),
         ("memory", Quantity::as_bytes_i64),
     ];
     let zero = Quantity::default();
     let mut exceeded = Vec::new();
-    for (name, value) in value {
+    for (name, value) in checked {
         let requested = requests.get(name).unwrap_or(&zero);
         let allocatable = allocatable.and_then(|m| m.get(name)).unwrap_or(&zero);
         if requested > allocatable {

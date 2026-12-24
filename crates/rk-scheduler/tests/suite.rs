@@ -12261,9 +12261,7 @@ mod preemption_dra_integration {
         /// allocation that differs in a single result field in a way the
         /// kernel type does not carry: `adminAccess: false` against an absent
         /// `adminAccess` (both are `false` to the allocator). The field is
-        /// one the API server stores under the default feature gates
-        /// (`skipNodeOperations`, used here before, is dropped on write
-        /// because `DRAOptionalNodeOperations` is off).
+        /// one the API server stores under the default feature gates.
         #[tokio::test]
         async fn dra_r4_p1_5_allocation_identity_compares_every_api_field() {
             let client = api_client();
