@@ -9,7 +9,6 @@
 //! * Reusable [`EvalScratch`] eliminating steady-state heap allocations for common validation rules.
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use rk_api_meta::{Duration, Time};
@@ -29,7 +28,7 @@ use crate::schema::{CelListType, CelType, ObjectSchema};
 use crate::stdlib::{eval_global, eval_method, eval_namespaced};
 use crate::typecheck::is_builtin_namespace;
 use crate::value::{
-    CelTypeKind, CelValue, EvalValue, cel_cmp, cel_eq_metered, cel_eq_with_hint_metered,
+    CelTypeKind, CelValue, EvalValue, cel_eq_metered, cel_eq_with_hint_metered,
     is_visible_object_entry, map_list_keys_match_metered,
 };
 
@@ -806,18 +805,15 @@ impl<'a> Evaluator<'a, '_, '_> {
                 )?;
                 Ok(CelValue::Bool(if op == BinaryOp::Eq { eq } else { !eq }))
             }
-            BinaryOp::Lt => Ok(CelValue::Bool(
-                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? == Ordering::Less,
-            )),
-            BinaryOp::Le => Ok(CelValue::Bool(
-                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? != Ordering::Greater,
-            )),
-            BinaryOp::Gt => Ok(CelValue::Bool(
-                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? == Ordering::Greater,
-            )),
-            BinaryOp::Ge => Ok(CelValue::Bool(
-                cel_cmp(&lv, &rv, &self.scratch.bytes_buf)? != Ordering::Less,
-            )),
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let ord = cel_rel(&lv, &rv, &self.scratch.bytes_buf)?;
+                Ok(CelValue::Bool(ord.is_some_and(|ord| match op {
+                    BinaryOp::Lt => ord.is_lt(),
+                    BinaryOp::Le => ord.is_le(),
+                    BinaryOp::Gt => ord.is_gt(),
+                    _ => ord.is_ge(),
+                })))
+            }
             BinaryOp::In => self.eval_in(&lv, &rv),
             BinaryOp::Add => self.eval_add(&lv, &rv, self.node_type(id)),
             BinaryOp::Sub => eval_sub(&lv, &rv),

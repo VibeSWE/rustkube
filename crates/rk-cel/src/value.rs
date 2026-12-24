@@ -1611,7 +1611,22 @@ const fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Ordering comparison (`<`, `<=`, `>`, `>=`) for CEL values.
+/// Outcome of a relational operator (`<`, `<=`, `>`, `>=`): `None` with a NaN
+/// operand, which orders before, after and equal to nothing (cel-go v0.33;
+/// earlier releases failed with "NaN values cannot be ordered").
+pub(crate) fn cel_rel(
+    a: &CelValue<'_>,
+    b: &CelValue<'_>,
+    scratch_bytes: &[u8],
+) -> Result<Option<Ordering>, CelError> {
+    let nan = |v: &CelValue<'_>| matches!(v, CelValue::Double(d) if d.is_nan());
+    if nan(a) || nan(b) {
+        return Ok(None);
+    }
+    cel_cmp(a, b, scratch_bytes).map(Some)
+}
+
+/// Order of two CEL values of one orderable type.
 pub(crate) fn cel_cmp(
     a: &CelValue<'_>,
     b: &CelValue<'_>,

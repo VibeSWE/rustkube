@@ -389,6 +389,29 @@ fn cel_bind_is_a_macro_only_where_the_environment_enables_it() {
     assert_eq!(err.kind(), CelErrorKind::UnknownIdentifier, "{err}");
 }
 
+/// v1.38 `library.CostEstimator.EstimateCallCost`: what a URL accessor returns
+/// is no longer than the URL (three times that when percent-encoded), so a
+/// string function applied to it has a bounded cost.
+#[test]
+fn url_components_are_bounded_by_the_url() {
+    let attribute = r#"device.attributes["dra.example.com"].address"#;
+    let plain = max_cost(&format!("{attribute}.matches('ab')"));
+    // Parsing traverses the attribute (64 * 0.1), the accessor costs 1.
+    let url = plain + 7 + 1;
+    for accessor in ["getScheme", "getHost", "getHostname", "getPort"] {
+        assert_eq!(
+            max_cost(&format!("url({attribute}).{accessor}().matches('ab')")),
+            url,
+            "{accessor}"
+        );
+    }
+    // 193 characters instead of 65 to match.
+    assert_eq!(
+        max_cost(&format!("url({attribute}).getEscapedPath().matches('ab')")),
+        url + 13
+    );
+}
+
 #[test]
 fn an_environment_without_self_does_not_resolve_self_or_old_self() {
     let env = dra_env();

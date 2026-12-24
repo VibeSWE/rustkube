@@ -16,6 +16,8 @@ mod celgo_cost;
 mod celgo_diag;
 #[path = "suite/k3s_crd_corpus.rs"]
 mod k3s_crd_corpus;
+#[path = "suite/nan_order.rs"]
+mod nan_order;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;

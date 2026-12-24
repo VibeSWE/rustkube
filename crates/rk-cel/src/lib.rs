@@ -48,6 +48,7 @@ pub mod schema;
 pub mod semver;
 pub mod shard;
 mod stdlib;
+mod suggest;
 pub mod typecheck;
 pub mod value;
 

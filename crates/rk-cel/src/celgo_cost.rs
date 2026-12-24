@@ -721,6 +721,12 @@ impl<'a> Coster<'a> {
                 (cost, None)
             }
             ("url", None, 1) => (traverse(size(0)), Some(size(0))),
+            // A component of the URL is no longer than the URL.
+            ("getScheme" | "getHostname" | "getHost" | "getPort" | "getQuery", Some(sz), _) => {
+                (1, Some(sz))
+            }
+            // Percent-encoding makes up to three characters of one.
+            ("getEscapedPath", Some(sz), _) => (1, Some(sz.mul(Size { min: 1, max: 3 }))),
             ("lowerAscii" | "upperAscii" | "substring" | "trim", Some(sz), _) => {
                 (traverse(sz), Some(sz))
             }
