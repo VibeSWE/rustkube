@@ -1,7 +1,7 @@
 //! Two-phase compiled-in admission chain ([`AdmissionChain`], [`AdmissionConfig`],
 //! [`BuiltinPlugin`], [`AdmissionOutcome`]).
 //!
-//! Execution order and phase placement match upstream Kubernetes v1.37.3
+//! Execution order and phase placement match upstream Kubernetes v1.38.0
 //! `pkg/kubeapiserver/options/plugins.go`:
 //! * **Phase 1 — Mutating (`admit_mutate`):**
 //!   1. `BuiltinDefaulting` (`rk-api-core` / `rk-api-apps` / `rk-api-authentication` defaults)
@@ -426,7 +426,7 @@ impl AdmissionChain {
             })
     }
 
-    /// Executes **Phase 1 (Mutating)** in exact upstream Kubernetes v1.37.3 order.
+    /// Executes **Phase 1 (Mutating)** in exact upstream Kubernetes v1.38.0 order.
     ///
     /// Idempotent across all built-in plugins: running `admit_mutate` twice on
     /// the same object yields an equal object.
@@ -510,7 +510,7 @@ impl AdmissionChain {
         Ok(outcome)
     }
 
-    /// Executes **Phase 2 (Validating)** in exact upstream Kubernetes v1.37.3 order.
+    /// Executes **Phase 2 (Validating)** in exact upstream Kubernetes v1.38.0 order.
     pub fn admit_validate(
         &self,
         attrs: &AdmissionAttributes,

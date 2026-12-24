@@ -1,6 +1,6 @@
 //! `ApiPipeline<S: KvStore>`: the typed `genericregistry.Store` equivalent.
 //!
-//! Every verb follows the upstream v1.37 order of operations:
+//! Every verb follows the upstream v1.38 order of operations:
 //!
 //! * **create**: namespace match → admission mutate → `BeforeCreate`
 //!   (`PrepareForCreate`, system fields, `generateName`, `Validate`,

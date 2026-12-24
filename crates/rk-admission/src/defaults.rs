@@ -10,7 +10,7 @@ use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
 /// Name of the built-in defaulting hook.
 pub const PLUGIN_NAME: &str = "BuiltinDefaulting";
 
-/// Applies upstream Kubernetes v1.37.3 `SetObjectDefaults_*` rules to any
+/// Applies upstream Kubernetes v1.38.0 `SetObjectDefaults_*` rules to any
 /// supported [`AdmissionObject`] on `Create` and `Update`.
 ///
 /// Idempotent: calling twice yields an identical object.

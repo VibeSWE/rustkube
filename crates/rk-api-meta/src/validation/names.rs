@@ -586,8 +586,8 @@ fn parse_ip_strict_internal(path: &FieldPath, value: &str) -> (Option<IpAddr>, E
     (Some(sloppy), errs)
 }
 
-/// `validation.IsValidIPForLegacyField` with v1.37 default
-/// `StrictIPCIDRValidation: true`
+/// `validation.IsValidIPForLegacyField` with
+/// `StrictIPCIDRValidation` (GA and locked on since v1.38)
 /// (`staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:81`).
 #[must_use]
 pub fn is_valid_ip_for_legacy_field(
@@ -665,8 +665,8 @@ fn parse_cidr_strict_internal(path: &FieldPath, value: &str) -> (Option<(IpAddr,
     (Some((masked, prefix)), errs)
 }
 
-/// `validation.IsValidCIDRForLegacyField` with v1.37 default
-/// `StrictIPCIDRValidation: true`
+/// `validation.IsValidCIDRForLegacyField` with
+/// `StrictIPCIDRValidation` (GA and locked on since v1.38)
 /// (`staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:185`).
 #[must_use]
 pub fn is_valid_cidr_for_legacy_field(
