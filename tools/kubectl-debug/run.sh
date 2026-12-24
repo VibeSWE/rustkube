@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Phase-3 S test-gate `test-kubectl-debug`: "kubectl debug (ephemeral
 # container, copy-to, node)" (docs/build-graph/graph.yaml). Real pinned
-# kubectl (v1.36 / v1.37.3 / v1.38 slots of
+# kubectl (v1.36 / v1.37.4 / v1.38 slots of
 # tools/kubectl-skew-harness/versions.json) against the shipped release
 # `rustkube-server-single server --single-node`.
 #

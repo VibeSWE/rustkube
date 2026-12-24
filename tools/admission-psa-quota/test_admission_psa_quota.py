@@ -3,7 +3,7 @@
 
 Drives the shipped release `rustkube-server-single` binary (`server
 --single-node --fake-runtime`, built-in admission chain, in-process
-controllers) with the real, sha256-pinned upstream `kubectl v1.37.3` and
+controllers) with the real, sha256-pinned upstream `kubectl v1.37.4` and
 proves the three built-in admission plugins end to end:
 
   1. Discovery: `kubectl version` / `kubectl api-resources` against the
@@ -51,7 +51,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
 GATE = "admission-psa-quota"
 KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+KUBECTL_VERSION = "v1.37.4"
 NODE_NAME = "rk-psa-quota-node"
 DEFAULT_STARTUP_TIMEOUT_S = 90.0
 

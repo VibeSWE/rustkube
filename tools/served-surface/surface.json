@@ -1,6 +1,6 @@
 {
   "upstream": {
-    "kubernetesVersion": "v1.37.3",
+    "kubernetesVersion": "v1.38.0",
     "coreVersions": [
       "v1"
     ],
@@ -1874,8 +1874,8 @@
     },
     "recordedFrom": {
       "binary": "kube-apiserver",
-      "version": "v1.37.3",
-      "sha256": "2c834e8bdf2c75ecdf8688634da436eddd972a8222358189171f927ed3356fd9",
+      "version": "v1.38.0",
+      "sha256": "de50ec2634148f2682dd83842f5c601a37cca5a4ba76553b830019d6a9a8ef68",
       "how": "SKEW_HARNESS_SANDBOX=1 python3 tools/served-surface/record_upstream.py (skew harness `control-plane up --no-controllers`: default feature gates and API enablement)"
     }
   },

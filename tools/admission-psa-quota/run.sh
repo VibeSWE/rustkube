@@ -2,7 +2,7 @@
 # RustKube Phase-3 node `rk-admission-psa-quota` release gate:
 # the shipped release `rustkube-server-single` (`server --single-node
 # --fake-runtime`, built-in admission chain + in-process controllers) driven
-# by the real sha256-pinned upstream `kubectl v1.37.3`, proving
+# by the real sha256-pinned upstream `kubectl v1.37.4`, proving
 #   * PodSecurity: `restricted` / `baseline` enforce (`403 violates
 #     PodSecurity …`), the `warn` `299` header (`Warning: would violate …`),
 #     controller templates warn-only, namespace label validation (`422`) and
@@ -17,7 +17,7 @@
 #   RK_PROFILE=gate|release|debug     build profile (default: gate -> target/gate/; release only
 #                                     for qualifying/measured runs); RK_BUILD_PROFILE overrides it
 #   RK_SERVER_SINGLE_BIN=<path>       prebuilt rustkube-server-single (skips cargo)
-#   KUBECTL=<path>                    kubectl v1.37.3 (default: pinned from
+#   KUBECTL=<path>                    kubectl v1.37.4 (default: pinned from
 #                                     tools/kubectl-skew-harness/versions.json, sha256-verified)
 #   SKEW_HARNESS_CACHE=<dir>          pinned binary cache directory
 #

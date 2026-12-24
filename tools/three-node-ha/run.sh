@@ -2,7 +2,7 @@
 # Release gate `three-node-ha`: three release `rustkube-server-single server
 # --ha-cluster --disable-agent` voters plus a `rustkube agent --fake-runtime`
 # worker joined through a follower, under continuous HTTPS API + pinned
-# `kubectl v1.37.3` read/write load:
+# `kubectl v1.37.4` read/write load:
 #   * rolling SIGTERM restart (or upgrade: --upgrade-bin-dir) of every voter,
 #     followers first and the leader last, with zero failed client operations,
 #     a graceful leader hand-off < 5 s and `/readyz`-gated rejoin;

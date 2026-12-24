@@ -1256,7 +1256,7 @@ def gate_ok(failures: list[str], selected: list[str], completed: list[str]) -> b
 
 
 def counts_for_gate(ok: bool, full_suite: bool, kubectl_version: str | None) -> bool:
-    """True only when the full suite passed against the pinned v1.37.3 kubectl."""
+    """True only when the full suite passed against the pinned v1.37.4 kubectl."""
     return ok and full_suite and kubectl_version == PINNED_KUBECTL_VERSION
 
 
@@ -1701,25 +1701,25 @@ class SelfTest(unittest.TestCase):
 
     # --- Astra R2 P2-1 & P2-2: pinned kubectl gate check + SIGTERM/SIGINT ----
     def test_counts_for_gate_requires_pinned_v137_kubectl(self):
-        self.assertEqual(PINNED_KUBECTL_VERSION, "v1.37.3")
-        self.assertTrue(counts_for_gate(True, True, "v1.37.3"))
-        self.assertFalse(counts_for_gate(True, True, "v1.36.7"))
-        self.assertFalse(counts_for_gate(True, True, "v1.38.0-beta.0"))
+        self.assertEqual(PINNED_KUBECTL_VERSION, "v1.37.4")
+        self.assertTrue(counts_for_gate(True, True, "v1.37.4"))
+        self.assertFalse(counts_for_gate(True, True, "v1.36.8"))
+        self.assertFalse(counts_for_gate(True, True, "v1.38.0"))
         self.assertFalse(counts_for_gate(True, True, None))
-        self.assertFalse(counts_for_gate(True, False, "v1.37.3"))
-        self.assertFalse(counts_for_gate(False, True, "v1.37.3"))
+        self.assertFalse(counts_for_gate(True, False, "v1.37.4"))
+        self.assertFalse(counts_for_gate(False, True, "v1.37.4"))
 
         def fine(c):
             return {"x": 1}
 
         proofs = (("a", fine),)
-        for wrong_ver in ("v1.36.7", "v1.38.0-beta.0", "v1.37.2"):
+        for wrong_ver in ("v1.36.8", "v1.38.0", "v1.37.2"):
             rc, rep = self._run_fake(proofs, ["--kubectl", sys.executable], kubectl_version=wrong_ver)
             self.assertEqual(rc, 0)
             self.assertIs(rep["ok"], True)
             self.assertEqual(rep["kubectlVersion"], wrong_ver)
             self.assertIs(rep["countsForGate"], False, f"{wrong_ver} must not count for gate")
-        rc, rep = self._run_fake(proofs, ["--kubectl", sys.executable], kubectl_version="v1.37.3")
+        rc, rep = self._run_fake(proofs, ["--kubectl", sys.executable], kubectl_version="v1.37.4")
         self.assertEqual(rc, 0)
         self.assertIs(rep["ok"], True)
         self.assertIs(rep["countsForGate"], True)

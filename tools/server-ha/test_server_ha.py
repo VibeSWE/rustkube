@@ -3,7 +3,7 @@
 
 Spawns three real `rustkube-server-single server --ha-cluster --disable-agent`
 processes sharing `ha-pki` cluster PKI + Raft peer mTLS and an `rk-crypto-kms`
-key file, then drives pinned `kubectl v1.37.3` (from
+key file, then drives pinned `kubectl v1.37.4` (from
 `tools/kubectl-skew-harness/versions.json`) through:
 
   1. Shared cluster PKI + `/readyz` == 200 across all 3 voters and single Raft leader.
@@ -12,7 +12,7 @@ key file, then drives pinned `kubectl v1.37.3` (from
      and the leader, and a duplicate create via the other follower is `409`.
   3. Leader CRUD (`ConfigMap`), encrypted `Secret` (`rk-crypto-kms`), CRD +
      Custom Resource (`with_crds()`), and zero local `Node` registration (`--disable-agent`).
-  4. Linearizable follower reads via pinned `kubectl v1.37.3` on both followers.
+  4. Linearizable follower reads via pinned `kubectl v1.37.4` on both followers.
   5. Encryption at rest, inspected for real: every voter's HA store dir MUST
      exist with readable WAL segments; zstd-compressed `RKHS` checkpoints are
      decoded (failing closed if they cannot be); ZERO plaintext Secret sentinel
@@ -1153,7 +1153,7 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             check(dcode == 409, f"expected 409 on duplicate forwarded create, got {dcode}: {dbody!r}")
             report["checks"]["follower_write_forwarded"] = True
 
-            # 4. Leader CRUD + KMS-encrypted Secret + CRD + Custom Resource via pinned kubectl v1.37.3.
+            # 4. Leader CRUD + KMS-encrypted Secret + CRD + Custom Resource via pinned kubectl v1.37.4.
             cm_res = run_kubectl(
                 kubectl_bin,
                 kcs[leader_id],
@@ -1185,7 +1185,7 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             check(cr_res.returncode == 0, f"kubectl apply Widget CR failed: {cr_res.stderr}")
             report["checks"]["leader_crud_crd_secret"] = True
 
-            # 5. Linearizable reads on BOTH followers via pinned kubectl v1.37.3!
+            # 5. Linearizable reads on BOTH followers via pinned kubectl v1.37.4!
             for fid in followers:
                 got_cm = run_kubectl(kubectl_bin, kcs[fid], ["get", "configmap", "ha-gate-cm", "-o", "json"])
                 check(got_cm.returncode == 0, f"follower {fid} get cm failed: {got_cm.stderr}")
@@ -1797,11 +1797,11 @@ def run_self_test() -> None:
     check(ep_pairs == {("192.0.2.7", 7443)} and es_pairs == {("192.0.2.7", 7443)}, f"bad endpoint parse: {ep_pairs} {es_pairs}")
     check(published_kubernetes_endpoints({}, {}) == (set(), set()), "empty endpoints must parse as empty")
 
-    # 6. Pinned kubectl v1.37.3 manifest presence via skewharness.
+    # 6. Pinned kubectl v1.37.4 manifest presence via skewharness.
     versions = skew_install.load_versions()
     v137 = versions["kubectl"][KUBECTL_SLOT]["version"]
-    check(v137 == "v1.37.3", f"expected pinned kubectl v1.37.3, got {v137!r}")
-    print("tools/server-ha self-test: OK (PYTHONOPTIMIZE-safe, fail-closed at-rest scan, SIGTERM verdict, pinned kubectl v1.37.3)")
+    check(v137 == "v1.37.4", f"expected pinned kubectl v1.37.4, got {v137!r}")
+    print("tools/server-ha self-test: OK (PYTHONOPTIMIZE-safe, fail-closed at-rest scan, SIGTERM verdict, pinned kubectl v1.37.4)")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

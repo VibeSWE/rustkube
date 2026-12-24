@@ -3,7 +3,7 @@
 
 Drives the RELEASE `rustkube-server-single` binary (`server --single-node
 --fake-runtime --no-proxy`, durable RaftStore) with a real, sha256-pinned
-`kubectl v1.37.3` and a local HTTPS admission webhook server, and proves:
+`kubectl v1.37.4` and a local HTTPS admission webhook server, and proves:
 
 * discovery: `admissionregistration.k8s.io/v1` is served with exactly the six
   upstream resources (`kubectl api-versions` / `kubectl api-resources`), and
@@ -67,7 +67,7 @@ RESOURCES = frozenset(
     }
 )
 KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+KUBECTL_VERSION = "v1.37.4"
 # How long a freshly written policy / webhook may take to be enforced.
 LIVE_DEADLINE_S = 20.0
 SLOW_WEBHOOK_S = 4.0
@@ -1147,7 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="run the offline harness unit tests")
     ap.add_argument("--bin-dir", default=str(REPO_ROOT / "target" / "release"),
                     help="directory holding the release rustkube-server-single (default: target/release)")
-    ap.add_argument("--kubectl", help="kubectl binary (default: pinned v1.37.3 from the skew-harness cache)")
+    ap.add_argument("--kubectl", help="kubectl binary (default: pinned v1.37.4 from the skew-harness cache)")
     ap.add_argument("--webhook-ip", help="non-loopback IP for the test webhook (default: primary IPv4)")
     ap.add_argument("--work-dir", help="work directory (kept)")
     ap.add_argument("--keep-work", action="store_true", help="keep the temporary work directory")
