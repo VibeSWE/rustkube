@@ -2063,44 +2063,48 @@ fn r5_20_disabled_gate_fields_are_dropped_from_claims_and_templates() {
     assert_eq!(c, 200, "{o}");
     assert_dropped(&o["spec"]["spec"]["devices"]);
 
-    // Status: `skipNodeOperations` (DRAOptionalNodeOperations) is dropped
-    // from a new allocation before validation, so even a combination the
-    // validator rejects is simply not stored.
+    // Status: `skipNodeOperations` (DRAOptionalNodeOperations, on in v1.38) is
+    // stored; `consumedCounters` (DRASharedConsumableCapacity) is dropped from
+    // a new allocation.
     create_claim(&a, NS, "s");
+    let skip = json!(["NodeUnprepareResources"]);
     let (c, o) = put_status(&a, NS, "s", |st| {
         let mut r = result("gpu.example.com");
-        r["skipNodeOperations"] = json!(["NodePrepareResources"]);
+        r["skipNodeOperations"] = skip.clone();
+        r["consumedCounters"] = json!([{"counterSet": "cs", "counters": {"mem": "1Gi"}}]);
         st["allocation"] = allocation(json!([r]));
     });
     assert_eq!(c, 200, "{o}");
     let stored = &o["status"]["allocation"]["devices"]["results"][0];
     assert_eq!(stored["device"], "g0", "{o}");
-    assert!(stored.get("skipNodeOperations").is_none(), "{o}");
+    assert_eq!(stored["skipNodeOperations"], skip);
+    assert!(stored.get("consumedCounters").is_none(), "{o}");
 }
 
 #[test]
 fn r5_20_resource_slice_defaults_and_disabled_gate_fields() {
     let a = api();
     let mut s = slice("s");
+    let skip = json!(["NodeUnprepareResources"]);
     {
         let spec = spec(&mut s);
-        spec["skipNodeOperations"] = json!(["NodePrepareResources"]);
+        spec["skipNodeOperations"] = skip.clone();
         spec["partitionTypeAttribute"] = json!("gpu.example.com/type");
         let device = &mut spec["devices"][0];
-        device["attributes"]["model"] = json!({"string": "H100", "strings": ["a", "b"]});
+        device["attributes"]["model"] = json!({"strings": ["a", "b"]});
         device["nodeAllocatableResources"] = json!({"cpu": {}});
         device["consumesCounters"][0]["compatibilityGroups"] = json!(["g1"]);
     }
     let (c, o) = req(&a, Method::Post, SLICES, s.clone());
     assert_eq!(c, 201, "{o}");
     let stored = &o["spec"];
-    assert!(stored.get("skipNodeOperations").is_none(), "{o}");
+    // `DRAOptionalNodeOperations` and `DRAListTypeAttributes` are on in v1.38.
+    assert_eq!(stored["skipNodeOperations"], skip);
     assert!(stored.get("partitionTypeAttribute").is_none(), "{o}");
     let device = &stored["devices"][0];
     assert_eq!(
         device["attributes"]["model"],
-        json!({"string": "H100"}),
-        "{o}"
+        json!({"strings": ["a", "b"]})
     );
     assert!(device.get("nodeAllocatableResources").is_none(), "{o}");
     assert_eq!(
@@ -2118,10 +2122,9 @@ fn r5_20_resource_slice_defaults_and_disabled_gate_fields() {
     );
     assert_eq!(o["metadata"]["generation"], 1, "{o}");
 
-    // A list-only attribute has no value left once the list is dropped.
-    let mut list_only = slice("list-only");
-    spec(&mut list_only)["devices"][0]["attributes"]["model"] = json!({"strings": ["a"]});
-    let (c, o2) = req(&a, Method::Post, SLICES, list_only);
+    let mut both = slice("both");
+    spec(&mut both)["devices"][0]["attributes"]["model"] = json!({"string": "a", "strings": ["a"]});
+    let (c, o2) = req(&a, Method::Post, SLICES, both);
     assert_cause(
         c,
         &o2,
@@ -2134,10 +2137,9 @@ fn r5_20_resource_slice_defaults_and_disabled_gate_fields() {
     // (as upstream, which compares the specs before dropping) the update
     // still counts as a spec change for `metadata.generation`.
     let mut upd = o.clone();
-    spec(&mut upd)["skipNodeOperations"] = json!(["*"]);
+    spec(&mut upd)["partitionTypeAttribute"] = json!("gpu.example.com/type");
     let (c, o3) = req(&a, Method::Put, &format!("{SLICES}/s"), upd);
     assert_eq!(c, 200, "{o3}");
-    assert!(o3["spec"].get("skipNodeOperations").is_none(), "{o3}");
     assert_eq!(o3["spec"], o["spec"], "{o3}");
     assert_eq!(
         o3["spec"]["devices"][0]["taints"][0]["timeAdded"],
