@@ -33,7 +33,7 @@ fn pod_with(f: impl FnOnce(&mut Pod)) -> Pod {
 }
 
 fn main_container(pod: &mut Pod) -> &mut Container {
-    &mut pod.spec.containers.as_mut().unwrap()[0]
+    &mut pod.spec.containers.as_mut().expect("containers")[0]
 }
 
 fn http_get(f: impl FnOnce(&mut HTTPGetAction)) -> Box<HTTPGetAction> {

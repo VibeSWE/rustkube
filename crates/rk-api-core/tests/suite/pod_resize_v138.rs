@@ -40,7 +40,7 @@ fn reqs(requests: List<'_>, limits: List<'_>) -> ResourceRequirements {
 /// The fixture pod whose only container `web` has these resources.
 fn pod(web: ResourceRequirements) -> Pod {
     let mut p = fixtures::pod();
-    p.spec.containers.as_mut().unwrap()[0].resources = web;
+    p.spec.containers.as_mut().expect("containers")[0].resources = web;
     p
 }
 
@@ -63,7 +63,7 @@ fn empty_dir(medium: &str, size_limit: Option<&str>) -> Volume {
         volume_source: VolumeSource {
             empty_dir: Some(Box::new(EmptyDirVolumeSource {
                 medium: medium.to_owned(),
-                size_limit: size_limit.map(|q| Quantity::parse(q).unwrap()),
+                size_limit: size_limit.map(|q| Quantity::parse(q).expect("quantity")),
                 ..EmptyDirVolumeSource::default()
             })),
             ..VolumeSource::default()

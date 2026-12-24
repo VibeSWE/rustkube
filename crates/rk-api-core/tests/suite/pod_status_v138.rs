@@ -60,7 +60,7 @@ fn check(case: &str, entries: Vec<ExtraNodeAllocatableResource>, want: &[&str]) 
         .iter()
         .map(|e| {
             let field = e.field.strip_prefix("status.extraNodeAllocatableResources");
-            format!("{}: {}", field.unwrap(), e.body())
+            format!("{}: {}", field.expect("a status path"), e.body())
         })
         .collect();
     got.sort_unstable();
