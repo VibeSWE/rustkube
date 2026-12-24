@@ -439,7 +439,7 @@ impl AdmissionChain {
     ) -> Result<AdmissionOutcome, AdmissionError> {
         let attrs = attrs.with_canonical_subresource();
         let attrs = attrs.as_ref();
-        let outcome = AdmissionOutcome::default();
+        let mut outcome = AdmissionOutcome::default();
 
         if self.config.is_enabled(BuiltinPlugin::BuiltinDefaulting) {
             defaults::apply_object_defaults(attrs, obj);
@@ -450,7 +450,8 @@ impl AdmissionChain {
         }
 
         if self.config.is_enabled(BuiltinPlugin::LimitRanger) {
-            limit_ranger::mutate(attrs, obj, old_obj, state);
+            let audit = &mut outcome.audit_annotations;
+            limit_ranger::mutate(attrs, obj, old_obj, state, audit);
         }
 
         if self.config.is_enabled(BuiltinPlugin::ServiceAccount) {
