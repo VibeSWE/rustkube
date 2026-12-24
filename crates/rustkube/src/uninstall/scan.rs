@@ -429,21 +429,23 @@ pub fn nft_tables_via_netlink<B: rk_proxy::rk_proxy_nft::NftBackend>(
         }
     };
     let mut found = Vec::new();
+    let probe_family = backend.capabilities().table_family_name();
     for (family, name) in KNOWN_NFT_TABLES {
-        let t = (family.to_owned(), name.to_owned());
         if family != "inet" {
+            let t = (family.to_owned(), name.to_owned());
             warnings.push(format!(
                 "no `nft` CLI: table {family} {name} cannot be listed, deleting it unconditionally"
             ));
             unprobed.push(t);
             continue;
         }
+        let t = (probe_family.to_owned(), name.to_owned());
         match backend.probe_table_owner(name) {
             Ok(TableOwnerProbe::Present { .. }) => found.push(t),
             Ok(TableOwnerProbe::Absent) => {}
             Err(e) => {
                 warnings.push(format!(
-                    "table {family} {name} cannot be probed ({e}): deleting it unconditionally"
+                    "table {probe_family} {name} cannot be probed ({e}): deleting it unconditionally"
                 ));
                 unprobed.push(t);
             }

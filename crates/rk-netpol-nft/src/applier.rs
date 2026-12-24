@@ -41,11 +41,11 @@ use std::sync::Arc;
 
 use rk_netpol::Ruleset;
 use rk_proxy_nft::{
-    CommitStats, DEFAULT_MAX_GENID_RETRIES, NFPROTO_INET, NftBackend, NftError, NftErrorKind,
-    NftOp, NftTransaction, TableOwnerProbe, pack_ops_into_batches,
+    CommitStats, DEFAULT_MAX_GENID_RETRIES, NftBackend, NftError, NftErrorKind, NftOp,
+    NftTransaction, TableOwnerProbe, pack_ops_into_batches,
 };
 
-use crate::render::{NETPOL_TABLE, generation_of, render, stable_objects};
+use crate::render::{NETPOL_TABLE, generation_of, render_for, stable_objects_for};
 
 /// Linux `EMSGSIZE` (`90`): the error kind of a cutover larger than one
 /// netlink datagram (see the module docs). Retryable, unlike `InvalidInput`.
@@ -119,15 +119,15 @@ fn err(kind: NftErrorKind, ctx: &str, detail: String) -> NftError {
 /// table its previous agent left).
 #[cold]
 #[inline(never)]
-fn err_foreign_table(ours: &[u8], userdata: Option<&[u8]>) -> NftError {
+fn err_foreign_table(family_name: &str, ours: &[u8], userdata: Option<&[u8]>) -> NftError {
     let prefix = NETPOL_OWNER_PREFIX.as_bytes();
     let node = |m: &[u8]| String::from_utf8_lossy(m.strip_prefix(prefix).unwrap_or(m)).into_owned();
-    let delete = format!("`nft delete table inet {NETPOL_TABLE}`");
+    let delete = format!("`nft delete table {family_name} {NETPOL_TABLE}`");
     let detail = match userdata {
         Some(u) if u.starts_with(prefix) => {
             let old = node(u);
             format!(
-                "inet {NETPOL_TABLE} exists with owner marker {:?}: the RustKube node agent of node \
+                "{family_name} {NETPOL_TABLE} exists with owner marker {:?}: the RustKube node agent of node \
                  {old:?} created it, not this one (node {:?}); refusing to program it. If no \
                  RustKube agent for node {old:?} runs on this host any more (the node was renamed \
                  or re-created, or its cluster torn down while it was stopped), the table is \
@@ -138,13 +138,13 @@ fn err_foreign_table(ours: &[u8], userdata: Option<&[u8]>) -> NftError {
             )
         }
         Some(u) => format!(
-            "inet {NETPOL_TABLE} exists with owner marker {:?}, not a RustKube node agent's; \
+            "{family_name} {NETPOL_TABLE} exists with owner marker {:?}, not a RustKube node agent's; \
              refusing to program it. Delete it with {delete} only once whatever created it is \
              gone",
             String::from_utf8_lossy(u)
         ),
         None => format!(
-            "inet {NETPOL_TABLE} exists with no owner marker, so RustKube did not create it; \
+            "{family_name} {NETPOL_TABLE} exists with no owner marker, so RustKube did not create it; \
              refusing to program it. Delete it with {delete} only once whatever created it is \
              gone"
         ),
@@ -193,9 +193,11 @@ impl<B: NftBackend> NetpolApplier<B> {
             TableOwnerProbe::Present { userdata } if userdata.as_deref() == Some(&self.marker) => {
                 Ok(true)
             }
-            TableOwnerProbe::Present { userdata } => {
-                Err(err_foreign_table(&self.marker, userdata.as_deref()))
-            }
+            TableOwnerProbe::Present { userdata } => Err(err_foreign_table(
+                self.backend.capabilities().table_family_name(),
+                &self.marker,
+                userdata.as_deref(),
+            )),
         }
     }
 
@@ -209,7 +211,10 @@ impl<B: NftBackend> NetpolApplier<B> {
                 return Err(NftError::kernel(
                     rk_proxy_nft::ERRNO_ENOENT,
                     "netpol batch",
-                    format!("inet {NETPOL_TABLE} vanished"),
+                    format!(
+                        "{} {NETPOL_TABLE} vanished",
+                        self.backend.capabilities().table_family_name()
+                    ),
                 ));
             }
             match self.backend.apply_transaction_at_genid(txn, genid) {
@@ -266,7 +271,12 @@ impl<B: NftBackend> NetpolApplier<B> {
     /// generation is left in the table (F-228), unless deleting it failed
     /// too (said in the error; reclaimed by the next successful sync).
     pub fn sync(&mut self, rs: &Ruleset) -> Result<SyncReport, NftError> {
-        if self.applied.as_ref() == Some(rs) {
+        let ipv6 = self.backend.capabilities().supports_ipv6();
+        if self
+            .applied
+            .as_ref()
+            .is_some_and(|prev| rulesets_equivalent(prev, rs, ipv6))
+        {
             // F-247: residue is retried even while nothing changes; the
             // confirmed `self.generation` is the one enforcing.
             let mut batches = 0usize;
@@ -305,9 +315,10 @@ impl<B: NftBackend> NetpolApplier<B> {
         } else {
             rk_proxy_nft::TableInventory::default()
         };
+        let family = self.backend.capabilities().table_family;
         let present =
             |n: &str| inv.base_chains.iter().any(|c| c == n) || inv.sets.iter().any(|s| s == n);
-        let mut stable: Vec<NftOp> = stable_objects()
+        let mut stable: Vec<NftOp> = stable_objects_for(family)
             .into_iter()
             .filter(|op| match op {
                 NftOp::AddBaseChain { name, .. } => !present(name),
@@ -318,7 +329,7 @@ impl<B: NftBackend> NetpolApplier<B> {
         if !exists {
             let mut first = NftTransaction::new();
             first.push(NftOp::CreateTableExclusive {
-                family: NFPROTO_INET,
+                family,
                 name: NETPOL_TABLE.to_owned(),
                 owner: self.marker.clone(),
             });
@@ -336,7 +347,7 @@ impl<B: NftBackend> NetpolApplier<B> {
             .max()
             .unwrap_or(0);
         let generation = self.generation.max(old_max).saturating_add(1);
-        let rendered = render(rs, generation);
+        let rendered = render_for(rs, generation, family);
         // F-228: render and size the cutover (pure) BEFORE anything of the
         // new generation reaches the kernel, so an oversized one creates
         // nothing for its retries to leak. F-246: sized exactly as sent,
@@ -463,6 +474,7 @@ impl<B: NftBackend> NetpolApplier<B> {
         remaining: &mut usize,
     ) -> Result<(), NftError> {
         *remaining = (*remaining).max(1);
+        let family = self.backend.capabilities().table_family;
         let inv = self.backend.list_table_objects(NETPOL_TABLE)?;
         let hit = |n: &&String| generation_of(n).is_some_and(&doomed);
         let table_arc: Arc<str> = Arc::from(NETPOL_TABLE);
@@ -471,7 +483,7 @@ impl<B: NftBackend> NetpolApplier<B> {
             .iter()
             .filter(hit)
             .map(|c| NftOp::DeleteChain {
-                family: NFPROTO_INET,
+                family,
                 table: Arc::clone(&table_arc),
                 name: c.clone(),
             })
@@ -481,7 +493,7 @@ impl<B: NftBackend> NetpolApplier<B> {
             .iter()
             .filter(hit)
             .map(|s| NftOp::DeleteSet {
-                family: NFPROTO_INET,
+                family,
                 table: Arc::clone(&table_arc),
                 name: s.clone(),
             })
@@ -521,6 +533,7 @@ impl<B: NftBackend> NetpolApplier<B> {
     /// # Errors
     /// Backend errors and [`NftErrorKind::ForeignTable`].
     pub fn remove_table(backend: &B) -> Result<bool, NftError> {
+        let caps = backend.capabilities();
         let genid = backend.get_genid()?;
         match backend.probe_table_owner(NETPOL_TABLE)? {
             TableOwnerProbe::Absent => Ok(false),
@@ -531,7 +544,7 @@ impl<B: NftBackend> NetpolApplier<B> {
             {
                 let mut txn = NftTransaction::new();
                 txn.push(NftOp::DeleteTable {
-                    family: NFPROTO_INET,
+                    family: caps.table_family,
                     name: NETPOL_TABLE.to_owned(),
                 });
                 backend.apply_transaction_at_genid(&txn, genid)?;
@@ -540,8 +553,67 @@ impl<B: NftBackend> NetpolApplier<B> {
             TableOwnerProbe::Present { .. } => Err(err(
                 NftErrorKind::ForeignTable,
                 "remove netpol table",
-                format!("inet {NETPOL_TABLE} is not ours"),
+                format!("{} {NETPOL_TABLE} is not ours", caps.table_family_name()),
             )),
+        }
+    }
+}
+
+/// Returns `true` when `a` and `b` render identical rulesets for the active
+/// table family (`inet` compares full `Ruleset`; IPv4-only ignores IPv6-only
+/// pods, IPs, CIDRs, and peer rules so IPv6-only churn hits the unchanged fast path).
+fn rulesets_equivalent(a: &Ruleset, b: &Ruleset, ipv6: bool) -> bool {
+    if ipv6 {
+        return a == b;
+    }
+    let eq_iter = |x: &[std::net::IpAddr], y: &[std::net::IpAddr]| {
+        x.iter()
+            .filter(|ip| ip.is_ipv4())
+            .eq(y.iter().filter(|ip| ip.is_ipv4()))
+    };
+    if !eq_iter(&a.known_ips, &b.known_ips) {
+        return false;
+    }
+    if !a
+        .gate_cidrs
+        .iter()
+        .filter(|c| c.addr().is_ipv4())
+        .eq(b.gate_cidrs.iter().filter(|c| c.addr().is_ipv4()))
+    {
+        return false;
+    }
+    let v4_chain_eq =
+        |x: Option<&rk_netpol::ChainPlan>, y: Option<&rk_netpol::ChainPlan>| match (x, y) {
+            (None, None) => true,
+            (Some(cx), Some(cy)) => cx
+                .rules
+                .iter()
+                .filter(|r| !matches!(r.addr, rk_netpol::AddrMatch::Prefixes { v6: true, .. }))
+                .eq(cy.rules.iter().filter(|r| {
+                    !matches!(r.addr, rk_netpol::AddrMatch::Prefixes { v6: true, .. })
+                })),
+            _ => false,
+        };
+    let mut pa = a
+        .pods
+        .iter()
+        .filter(|p| p.ips.iter().any(std::net::IpAddr::is_ipv4));
+    let mut pb = b
+        .pods
+        .iter()
+        .filter(|p| p.ips.iter().any(std::net::IpAddr::is_ipv4));
+    loop {
+        match (pa.next(), pb.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) => {
+                if !eq_iter(&x.ips, &y.ips)
+                    || !v4_chain_eq(x.ingress.as_ref(), y.ingress.as_ref())
+                    || !v4_chain_eq(x.egress.as_ref(), y.egress.as_ref())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
         }
     }
 }

@@ -4,9 +4,10 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::net::Ipv4Addr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -17,19 +18,22 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use crate::conntrack::{ConntrackCleaner, NetlinkConntrackCleaner};
 pub use crate::error::CommitStats;
 use crate::error::{
-    ERRNO_EACCES, ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL, ERRNO_ENOENT,
-    ERRNO_EOPNOTSUPP, ERRNO_EPERM, ERRNO_ERESTART, NftError, NftErrorKind,
+    ERRNO_EACCES, ERRNO_EAFNOSUPPORT, ERRNO_EAGAIN, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL,
+    ERRNO_ENOENT, ERRNO_EOPNOTSUPP, ERRNO_EPERM, ERRNO_EPROTONOSUPPORT, ERRNO_ERESTART, NftError,
+    NftErrorKind,
 };
 use crate::transaction::{NftOp, NftTransaction};
 use crate::wire::{
     BaseChainHook, BatchReplyFilter, ChainInfo, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
-    NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NftExpr, SetElemData, SetSpec,
-    TableOwnerProbe, decode_batch_headers, encode_getchain_dump_all_request,
+    ICMP_PORT_UNREACH, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NFPROTO_IPV4,
+    NFT_FIB_RESULT_ADDRTYPE, NFT_NG_INCREMENTAL, NFT_REG_1, NFT_REJECT_ICMP_UNREACH,
+    NFT_REJECT_ICMPX_PORT_UNREACH, NFT_REJECT_ICMPX_UNREACH, NFTA_FIB_F_DADDR, NftExpr,
+    SetElemData, SetSpec, TableOwnerProbe, decode_batch_headers, encode_getchain_dump_all_request,
     encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
     encode_getsetelem_dump_request, encode_gettable_dump_request, parse_batch_commit_reply,
-    parse_chain_dump_datagram, parse_chain_info_dump_datagram, parse_genid_reply_for_pid,
-    parse_set_dump_datagram, parse_setelem_dump_datagram, parse_table_dump_datagram,
-    validate_nft_name,
+    parse_batch_probe_reply, parse_chain_dump_datagram, parse_chain_info_dump_datagram,
+    parse_genid_reply_for_pid, parse_set_dump_datagram, parse_setelem_dump_datagram,
+    parse_table_dump_datagram, validate_nft_name,
 };
 use crate::wire::{NLMSG_DONE, NLMSG_ERROR, NLMSG_ERROR_MIN_PAYLOAD, NLMSG_HDRLEN, align4};
 
@@ -215,7 +219,85 @@ pub(crate) mod io_fault {
     }
 }
 
-/// Inventory of chains and named sets currently present in an `inet <table>` table,
+/// Kernel `nf_tables` feature capabilities reported by an [`NftBackend`].
+///
+/// Defaults to [`Self::full`] (`NFPROTO_INET` + `numgen` + `fib` + `reject`),
+/// matching standard dual-stack Linux kernels. Minimal IPv4-only kernels
+/// (such as stock `pithings/unkernel`, which compiles `CONFIG_NF_TABLES_IPV4=y`
+/// without `CONFIG_NF_TABLES_INET`, `CONFIG_NFT_NUMGEN`, `CONFIG_NFT_FIB*`, or
+/// `CONFIG_NFT_REJECT*`) are detected via a non-destructive aborted batch probe
+/// so `ProxyNftApplier` and `NetpolApplier` degrade cleanly without changing
+/// behavior on standard Linux kernels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NftCapabilities {
+    /// Table protocol family: [`NFPROTO_INET`] (dual-stack) or [`NFPROTO_IPV4`] (IPv4-only).
+    pub table_family: u8,
+    /// Kernel supports the `numgen` expression (`CONFIG_NFT_NUMGEN`).
+    pub numgen: bool,
+    /// Kernel supports the `fib` expression (`CONFIG_NFT_FIB*`).
+    pub fib: bool,
+    /// Kernel supports the `reject` expression (`CONFIG_NFT_REJECT*`).
+    pub reject: bool,
+}
+
+impl Default for NftCapabilities {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+impl NftCapabilities {
+    /// Full standard Linux dual-stack `inet` capabilities.
+    #[inline]
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            table_family: NFPROTO_INET,
+            numgen: true,
+            fib: true,
+            reject: true,
+        }
+    }
+
+    /// Minimal IPv4-only capabilities matching stock `pithings/unkernel`.
+    #[inline]
+    #[must_use]
+    pub const fn ipv4_only() -> Self {
+        Self {
+            table_family: NFPROTO_IPV4,
+            numgen: false,
+            fib: false,
+            reject: false,
+        }
+    }
+
+    /// Returns `true` when the backend's table family supports IPv6 (`NFPROTO_INET`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_ipv6(self) -> bool {
+        self.table_family == NFPROTO_INET
+    }
+
+    /// Human-readable `nft` family keyword (`"inet"` or `"ip"`).
+    #[inline]
+    #[must_use]
+    pub const fn table_family_name(self) -> &'static str {
+        if self.table_family == NFPROTO_IPV4 {
+            "ip"
+        } else {
+            "inet"
+        }
+    }
+
+    /// Returns `true` when any standard feature (`inet`, `numgen`, `fib`, `reject`) is absent.
+    #[inline]
+    #[must_use]
+    pub const fn is_degraded(self) -> bool {
+        self.table_family != NFPROTO_INET || !self.numgen || !self.fib || !self.reject
+    }
+}
+
+/// Inventory of chains and named sets currently present in a table,
 /// returned by [`NftBackend::list_table_objects`] to allocate collision-free generations
 /// and clean up stale objects left behind by a prior process instance.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -308,6 +390,20 @@ pub trait NftBackend: Send + Sync {
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         Ok(None)
     }
+
+    /// Kernel `nf_tables` capabilities supported by this backend.
+    ///
+    /// Defaults to [`NftCapabilities::full`] (`inet` + `numgen` + `fib` + `reject`).
+    fn capabilities(&self) -> NftCapabilities {
+        NftCapabilities::full()
+    }
+
+    /// Node-local IPv4 addresses used to populate `@nodeport_addrs_v4` when the
+    /// kernel lacks `CONFIG_NFT_FIB*` (`!capabilities().fib`) and no explicit
+    /// `node_port_addresses` are configured.
+    fn fallback_local_ipv4_addrs(&self) -> Vec<Ipv4Addr> {
+        Vec::new()
+    }
 }
 
 impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
@@ -345,6 +441,14 @@ impl<B: NftBackend + ?Sized> NftBackend for Arc<B> {
 
     fn default_conntrack_cleaner(&self) -> Result<Option<Box<dyn ConntrackCleaner>>, NftError> {
         (**self).default_conntrack_cleaner()
+    }
+
+    fn capabilities(&self) -> NftCapabilities {
+        (**self).capabilities()
+    }
+
+    fn fallback_local_ipv4_addrs(&self) -> Vec<Ipv4Addr> {
+        (**self).fallback_local_ipv4_addrs()
     }
 }
 
@@ -624,6 +728,8 @@ pub struct NetlinkNftBackend {
     /// the original socket was opened in (shared with the conntrack
     /// cleaner's socket opener).
     netns: Arc<NetnsPin>,
+    /// Lazily probed kernel `nf_tables` capabilities (non-destructive aborted batch).
+    caps: OnceLock<NftCapabilities>,
 }
 
 /// One bound `NETLINK_NETFILTER` socket plus its per-use retirement mark.
@@ -706,6 +812,7 @@ impl NetlinkNftBackend {
             max_genid_retries: DEFAULT_MAX_GENID_RETRIES,
             max_datagram_bytes: AtomicUsize::new(max_datagram_bytes),
             netns,
+            caps: OnceLock::new(),
         })
     }
 
@@ -1209,9 +1316,10 @@ impl NetlinkNftBackend {
 
     fn dump_table_chains_locked(
         sock: &NlSock,
+        family: u8,
         table: &str,
     ) -> Result<Vec<(String, bool)>, NftError> {
-        let (req, seq) = encode_getchain_dump_request(NFPROTO_INET, table)?;
+        let (req, seq) = encode_getchain_dump_request(family, table)?;
         let mut chains = Vec::new();
         match Self::run_dump_locked(
             sock,
@@ -1265,8 +1373,12 @@ impl NetlinkNftBackend {
         Ok(probe)
     }
 
-    fn dump_table_sets_locked(sock: &NlSock, table: &str) -> Result<Vec<String>, NftError> {
-        let (req, seq) = encode_getset_dump_request(NFPROTO_INET, table)?;
+    fn dump_table_sets_locked(
+        sock: &NlSock,
+        family: u8,
+        table: &str,
+    ) -> Result<Vec<String>, NftError> {
+        let (req, seq) = encode_getset_dump_request(family, table)?;
         let mut sets = Vec::new();
         match Self::run_dump_locked(
             sock,
@@ -1294,11 +1406,12 @@ impl NetlinkNftBackend {
     fn list_table_objects_locked(
         &self,
         sock: &NlSock,
+        family: u8,
         table: &str,
     ) -> Result<TableInventory, NftError> {
         let mut retries = 0usize;
         loop {
-            let chains = match Self::dump_table_chains_locked(sock, table) {
+            let chains = match Self::dump_table_chains_locked(sock, family, table) {
                 Ok(c) => c,
                 Err(err)
                     if err.kind()
@@ -1321,7 +1434,7 @@ impl NetlinkNftBackend {
                     "netlink socket retired after NFT_MSG_GETCHAIN; NFT_MSG_GETSET not sent",
                 ));
             }
-            let sets = match Self::dump_table_sets_locked(sock, table) {
+            let sets = match Self::dump_table_sets_locked(sock, family, table) {
                 Ok(s) => s,
                 Err(err)
                     if err.kind()
@@ -1729,6 +1842,213 @@ impl NetlinkNftBackend {
         }
         NetlinkConntrackCleaner::new_socket()
     }
+
+    #[cold]
+    #[inline(never)]
+    fn build_cap_probe_txn(family: u8) -> NftTransaction {
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let probe_id = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe_table = format!("__rk_cap_{}_{}", std::process::id(), probe_id);
+        let probe_table_arc: Arc<str> = Arc::from(probe_table.as_str());
+        let (reject_type, reject_code) = if family == NFPROTO_INET {
+            (NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_ICMPX_PORT_UNREACH)
+        } else {
+            (NFT_REJECT_ICMP_UNREACH, ICMP_PORT_UNREACH)
+        };
+
+        let mut txn = NftTransaction::new();
+        txn.push(NftOp::CreateTableExclusive {
+            family,
+            name: probe_table.clone(),
+            owner: b"rk-cap-probe".to_vec(),
+        });
+        txn.push(NftOp::AddRegularChain {
+            family,
+            table: Arc::clone(&probe_table_arc),
+            name: "c".to_owned(),
+        });
+        txn.push(NftOp::AddRule {
+            family,
+            table: probe_table.clone(),
+            chain: "c".to_owned(),
+            exprs: vec![NftExpr::Numgen {
+                dreg: NFT_REG_1,
+                modulus: 2,
+                ng_type: NFT_NG_INCREMENTAL,
+                offset: 0,
+            }],
+        });
+        txn.push(NftOp::AddRule {
+            family,
+            table: probe_table.clone(),
+            chain: "c".to_owned(),
+            exprs: vec![NftExpr::Fib {
+                dreg: NFT_REG_1,
+                result: NFT_FIB_RESULT_ADDRTYPE,
+                flags: NFTA_FIB_F_DADDR,
+            }],
+        });
+        txn.push(NftOp::AddRule {
+            family,
+            table: probe_table,
+            chain: "c".to_owned(),
+            exprs: vec![NftExpr::Reject {
+                reject_type,
+                icmp_code: Some(reject_code),
+            }],
+        });
+        // Deleting a chain that was never created in the freshly created table
+        // is guaranteed to return ENOENT and abort the entire batch cleanly.
+        txn.push(NftOp::DeleteChain {
+            family,
+            table: probe_table_arc,
+            name: "__rk_abort".to_owned(),
+        });
+        txn
+    }
+
+    /// Non-destructively probes `family` (`NFPROTO_INET` or `NFPROTO_IPV4`) and
+    /// the optional expressions (`numgen`, `fib`, `reject`) using a single
+    /// guaranteed-aborting batch (`DELCHAIN` of a nonexistent chain inside the
+    /// freshly created probe table forces `nf_tables_abort()`, leaving zero
+    /// tables and zero genid increment).
+    #[cold]
+    #[inline(never)]
+    fn probe_family_caps_locked(
+        sock: &NlSock,
+        family: u8,
+        recv_buf: &mut Vec<u8>,
+    ) -> Result<Option<NftCapabilities>, ()> {
+        let txn = Self::build_cap_probe_txn(family);
+        let Ok(finalized) = txn.encode(None) else {
+            return Err(());
+        };
+        let [
+            (seq_table, _),
+            (seq_chain, _),
+            (seq_numgen, _),
+            (seq_fib, _),
+            (seq_reject, _),
+            _,
+        ] = finalized.msg_labels.as_slice()
+        else {
+            return Err(());
+        };
+        let Ok((getgen_wire, gen_seq)) = encode_getgen_request() else {
+            return Err(());
+        };
+        if Self::send_exact(sock, &finalized.wire, "nft cap probe send", false).is_err() {
+            return Err(());
+        }
+        if Self::send_exact(sock, &getgen_wire, FENCE_SEND_CTX, true).is_err() {
+            sock.retire();
+            return Err(());
+        }
+
+        let filter = BatchReplyFilter {
+            begin_seq: finalized.begin_seq,
+            end_seq: finalized.end_seq,
+            gen_seq,
+            expected_pid: sock.reply_pid(),
+        };
+        let mut errs = [
+            (*seq_table, None),
+            (*seq_chain, None),
+            (*seq_numgen, None),
+            (*seq_fib, None),
+            (*seq_reject, None),
+        ];
+        let deadline = Self::recv_deadline(sock);
+        loop {
+            match Self::recv_reply(sock, recv_buf, deadline) {
+                Ok(n) if n > 0 => {
+                    let slice = recv_buf.get(..n).unwrap_or(&[]);
+                    match parse_batch_probe_reply(slice, filter, &mut errs) {
+                        Ok(true) => break,
+                        Ok(false) if Instant::now() < deadline => {}
+                        _ => {
+                            sock.retire();
+                            return Err(());
+                        }
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    sock.retire();
+                    return Err(());
+                }
+            }
+        }
+
+        let [
+            (_, err_table),
+            (_, err_chain),
+            (_, err_numgen),
+            (_, err_fib),
+            (_, err_reject),
+        ] = errs;
+        if let Some(errno) = err_table {
+            if matches!(
+                errno,
+                ERRNO_EOPNOTSUPP | ERRNO_EPROTONOSUPPORT | ERRNO_EAFNOSUPPORT | ERRNO_ENOENT
+            ) {
+                return Ok(None);
+            }
+            // EPERM/EACCES/EINVAL or unexpected failure: inconclusive, keep defaults.
+            return Err(());
+        }
+        if err_chain.is_some() {
+            return Err(());
+        }
+        Ok(Some(NftCapabilities {
+            table_family: family,
+            numgen: err_numgen.is_none(),
+            fib: err_fib.is_none(),
+            reject: err_reject.is_none(),
+        }))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn probe_capabilities(&self) -> NftCapabilities {
+        // Kernel nftables feature support is a kernel-wide property; reuse a
+        // definitive probe result across `NetlinkNftBackend::open()` instances
+        // in the same process (skipping the cache in unit tests so fake-socket
+        // tests exercise fresh probing independently).
+        #[cfg(not(test))]
+        static PROCESS_CAPS: OnceLock<NftCapabilities> = OnceLock::new();
+        #[cfg(not(test))]
+        if let Some(&cached) = PROCESS_CAPS.get() {
+            return cached;
+        }
+
+        // A 6-op probe batch produces < 2 KiB of replies; `recv_whole_datagram`
+        // grows the buffer automatically if a reply ever exceeds 4 KiB.
+        let mut recv_buf = vec![0u8; 4096];
+        let probed = self.with_sock(|sock| {
+            match Self::probe_family_caps_locked(sock, NFPROTO_INET, &mut recv_buf) {
+                Ok(Some(caps)) => Ok(Some(caps)),
+                Ok(None) => match Self::probe_family_caps_locked(sock, NFPROTO_IPV4, &mut recv_buf)
+                {
+                    Ok(Some(caps)) => Ok(Some(caps)),
+                    _ => Ok(None),
+                },
+                Err(()) => Ok(None),
+            }
+        });
+        match probed {
+            Ok(Some(caps)) => {
+                #[cfg(not(test))]
+                return *PROCESS_CAPS.get_or_init(|| caps);
+                #[cfg(test)]
+                caps
+            }
+            _ => NftCapabilities::full(),
+        }
+    }
+
+    fn table_family(&self) -> u8 {
+        self.capabilities().table_family
+    }
 }
 
 impl NftBackend for NetlinkNftBackend {
@@ -1801,16 +2121,18 @@ impl NftBackend for NetlinkNftBackend {
     }
 
     fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
-        self.with_sock(|sock| self.list_table_objects_locked(sock, table))
+        let family = self.table_family();
+        self.with_sock(|sock| self.list_table_objects_locked(sock, family, table))
     }
 
     fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
-        self.probe_table_owner_in(NFPROTO_INET, table)
+        self.probe_table_owner_in(self.table_family(), table)
     }
 
     fn list_set_keys(&self, table: &str, set: &str) -> Result<Vec<Vec<u8>>, NftError> {
+        let family = self.table_family();
         self.with_sock(|sock| {
-            let (req, seq) = encode_getsetelem_dump_request(NFPROTO_INET, table, set)?;
+            let (req, seq) = encode_getsetelem_dump_request(family, table, set)?;
             let mut keys = Vec::new();
             Self::run_dump_locked(
                 sock,
@@ -1842,826 +2164,21 @@ impl NftBackend for NetlinkNftBackend {
         }))?;
         Ok(Some(Box::new(cleaner)))
     }
-}
 
-/// Snapshot of one chain inside [`FakeNftState`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FakeChainState {
-    /// Base-chain hook (if hooked) or `None` for regular jump/goto chains.
-    pub hook: Option<BaseChainHook>,
-    /// Ordered rules installed in this chain.
-    pub rules: Vec<Vec<NftExpr>>,
-}
+    fn capabilities(&self) -> NftCapabilities {
+        *self.caps.get_or_init(|| self.probe_capabilities())
+    }
 
-/// Snapshot of one set/map inside [`FakeNftState`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FakeSetState {
-    /// Set/map specification.
-    pub spec: SetSpec,
-    /// Active elements keyed by raw wire key bytes.
-    pub elements: BTreeMap<Vec<u8>, SetElemData>,
-}
-
-/// Snapshot of one `nf_tables` table inside [`FakeNftState`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct FakeTableState {
-    /// Netfilter family (`NFPROTO_INET`).
-    pub family: u8,
-    /// Chains indexed by name.
-    pub chains: BTreeMap<String, FakeChainState>,
-    /// Sets/maps indexed by name.
-    pub sets: BTreeMap<String, FakeSetState>,
-    /// `NFTA_TABLE_USERDATA` set at creation (R4 P1-3 owner marker).
-    pub userdata: Option<Vec<u8>>,
-}
-
-/// Record of one committed transaction in [`FakeNftBackend`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FakeBatchRecord {
-    /// Generation ID after committing this batch.
-    pub genid: u32,
-    /// Number of operations in the batch.
-    pub ops: usize,
-    /// Number of set elements added.
-    pub elements_added: usize,
-    /// Number of set elements removed.
-    pub elements_removed: usize,
-    /// Wire length of the encoded netlink batch.
-    pub wire_bytes: usize,
-    /// Complete wire bytes (`NFNL_MSG_BATCH_BEGIN..END`) transmitted in this datagram.
-    pub wire: Vec<u8>,
-    /// Copy of the transaction ops for assertions.
-    pub transaction: NftTransaction,
-}
-
-/// Complete in-memory state tracked by [`FakeNftBackend`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct FakeNftState {
-    /// Current generation ID (incremented on every committed transaction).
-    pub genid: u32,
-    /// Tables indexed by `(family, table_name)`.
-    pub tables: BTreeMap<(u8, String), FakeTableState>,
-}
-
-struct FakeNftInner {
-    state: FakeNftState,
-    history: Vec<FakeBatchRecord>,
-    injected_errors: VecDeque<Option<NftError>>,
-    /// Upcoming commits that apply, then report `AmbiguousCommit`.
-    ambiguous_after_commit: usize,
-    max_genid_retries: usize,
-    max_datagram_bytes: usize,
-    /// R5: per upcoming [`NftBackend::probe_table_owner`] call (in order):
-    /// `Some(err)` fails it instead of probing, `None` probes normally.
-    probe_errors: VecDeque<Option<NftError>>,
-    /// R5: re-seeded `(name, userdata)` tables, one per subsequent
-    /// successful probe, applied right AFTER that probe read the state (a
-    /// concurrent out-of-band replacement between probe and commit).
-    /// R6: `None` entries are probes that pass without a re-seed.
-    after_probe_reseed: VecDeque<Option<(String, Option<Vec<u8>>)>>,
-    /// R5: number of [`NftBackend::apply_transaction_at_genid`] calls the
-    /// fake rejected with `ERESTART` (generation moved on).
-    pinned_conflicts: usize,
-}
-
-/// Source of [`FakeNftBackend`] ownership scopes.
-static FAKE_OWNERSHIP_SCOPES: AtomicU64 = AtomicU64::new(0);
-
-/// Deterministic in-memory transactional `nf_tables` verifier for testing.
-///
-/// * Wire-encodes EVERY transaction through [`NftTransaction::encode`] so wire
-///   serialization is continuously tested.
-/// * Applies operations atomically on a cloned state snapshot (rolling back on
-///   any error, matching kernel batch atomicity!).
-/// * Enforces kernel `ENOENT` / `EEXIST` invariants and supports deterministic
-///   fault injection (`inject_error`) for testing desync recovery & genid retries.
-pub struct FakeNftBackend {
-    inner: Mutex<FakeNftInner>,
-    /// Process-unique id of this in-memory ruleset: scopes its
-    /// [`Self::acquire_table_ownership`] locks.
-    ownership_scope: u64,
-}
-
-impl Default for FakeNftBackend {
-    fn default() -> Self {
-        Self::new()
+    fn fallback_local_ipv4_addrs(&self) -> Vec<Ipv4Addr> {
+        crate::conntrack::discover_local_ipv4_addrs().unwrap_or_default()
     }
 }
 
-impl FakeNftBackend {
-    /// Creates an empty [`FakeNftBackend`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(FakeNftInner {
-                state: FakeNftState::default(),
-                history: Vec::new(),
-                injected_errors: VecDeque::new(),
-                ambiguous_after_commit: 0,
-                max_genid_retries: DEFAULT_MAX_GENID_RETRIES,
-                max_datagram_bytes: DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
-                probe_errors: VecDeque::new(),
-                after_probe_reseed: VecDeque::new(),
-                pinned_conflicts: 0,
-            }),
-            ownership_scope: FAKE_OWNERSHIP_SCOPES.fetch_add(1, Ordering::Relaxed),
-        }
-    }
-
-    /// Exclusive ownership of `inet <table>` in **this** in-memory ruleset
-    /// (the fake's counterpart of the kernel's per-netns
-    /// [`crate::TableOwnership::acquire`]): an abstract `AF_UNIX` lock named
-    /// after this process and backend instance, so independent fakes —
-    /// in one process or in concurrent test processes sharing a network
-    /// namespace — never contend, while two proxies on the SAME fake (or a
-    /// restart racing a still-live predecessor) are refused exactly like
-    /// two live instances in one netns. Released on drop, like the real
-    /// lock.
-    ///
-    /// # Errors
-    /// As [`crate::TableOwnership::acquire`].
-    pub fn acquire_table_ownership(&self, table: &str) -> Result<crate::TableOwnership, NftError> {
-        let lock_name = format!(
-            "rk-nft-fake/{:x}/{:x}/{table}",
-            std::process::id(),
-            self.ownership_scope
-        );
-        crate::TableOwnership::acquire_named(&lock_name, table)
-    }
-
-    /// Overrides the maximum single-datagram wire size enforced by this verifier
-    /// (for testing staged multi-batch `NFNL_MSG_BATCH_BEGIN..END` cutover).
-    #[must_use]
-    pub fn with_max_datagram_bytes(self, limit: usize) -> Self {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .max_datagram_bytes = limit;
-        self
-    }
-
-    /// Seeds a synthetic element into an existing set/map (e.g. simulating a dynamic
-    /// packet-path `dynset` ClientIP affinity entry in tests).
-    pub fn seed_set_elem(
-        &self,
-        family: u8,
-        table: &str,
-        set: &str,
-        key: Vec<u8>,
-        data: SetElemData,
-    ) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(s) = guard
-            .state
-            .tables
-            .get_mut(&(family, table.to_owned()))
-            .and_then(|t| t.sets.get_mut(set))
-        {
-            s.elements.insert(key, data);
-        }
-    }
-
-    /// Queues an error to be returned by the next [`Self::apply_transaction`] attempt
-    /// (for testing `ENOENT`/`EEXIST` full-resync recovery or genid conflict retry).
-    pub fn inject_error(&self, err: NftError) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.injected_errors.push_back(Some(err));
-    }
-
-    /// Queues an error to be returned after `skip_calls` successful
-    /// [`Self::apply_transaction`] calls (for testing mid-`prepare` staged failures).
-    pub fn inject_error_after(&self, skip_calls: usize, err: NftError) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..skip_calls {
-            guard.injected_errors.push_back(None);
-        }
-        guard.injected_errors.push_back(Some(err));
-    }
-
-    /// R4 P1-3: the next `n` successful [`Self::apply_transaction`] commits
-    /// are applied to the state and THEN reported as
-    /// [`NftErrorKind::AmbiguousCommit`] (a lost ACK after the kernel
-    /// committed).
-    pub fn ambiguous_after_next_commits(&self, n: usize) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.ambiguous_after_commit = n;
-    }
-
-    /// R4 P1-3: creates an empty `(family, name)` table out of band (as a
-    /// foreign tool would), carrying `userdata` as its
-    /// `NFTA_TABLE_USERDATA` (`None`: no marker).
-    pub fn seed_foreign_table(&self, family: u8, name: &str, userdata: Option<Vec<u8>>) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.state.tables.insert(
-            (family, name.to_owned()),
-            FakeTableState {
-                family,
-                userdata,
-                ..FakeTableState::default()
-            },
-        );
-        guard.state.genid = guard.state.genid.wrapping_add(1);
-    }
-
-    /// R5: the next [`NftBackend::probe_table_owner`] call fails with
-    /// `err` (queued in order; the state is not read).
-    pub fn inject_probe_error(&self, err: NftError) {
-        self.inject_probe_error_after(0, err);
-    }
-
-    /// R5: after `skip_calls` normal [`NftBackend::probe_table_owner`]
-    /// calls, the next one fails with `err`.
-    pub fn inject_probe_error_after(&self, skip_calls: usize, err: NftError) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..skip_calls {
-            guard.probe_errors.push_back(None);
-        }
-        guard.probe_errors.push_back(Some(err));
-    }
-
-    /// R5: right AFTER the next successful [`NftBackend::probe_table_owner`]
-    /// read the state, `inet <name>` is (re)created out of band as an empty
-    /// table carrying `userdata` (replacing any same-named table), bumping
-    /// the ruleset generation — a concurrent replacement racing the
-    /// caller's probe-then-commit.
-    pub fn reseed_table_after_next_probe(&self, name: &str, userdata: Option<Vec<u8>>) {
-        self.reseed_table_after_probes(1, name, userdata);
-    }
-
-    /// R6: like [`Self::reseed_table_after_next_probe`], but the re-seed
-    /// happens right after the `nth` (1-based) upcoming successful
-    /// [`NftBackend::probe_table_owner`] call — e.g. between a later
-    /// stage's pre-commit probe and its generation-pinned commit.
-    pub fn reseed_table_after_probes(&self, nth: usize, name: &str, userdata: Option<Vec<u8>>) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 1..nth {
-            guard.after_probe_reseed.push_back(None);
-        }
-        guard
-            .after_probe_reseed
-            .push_back(Some((name.to_owned(), userdata)));
-    }
-
-    /// R5: how many [`NftBackend::apply_transaction_at_genid`] calls were
-    /// rejected with `ERESTART` because the generation had moved on.
-    #[must_use]
-    pub fn pinned_genid_conflicts(&self) -> usize {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.pinned_conflicts
-    }
-
-    /// Returns a cloned snapshot of the current in-memory kernel table state.
-    #[must_use]
-    pub fn state_snapshot(&self) -> FakeNftState {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.state.clone()
-    }
-
-    /// Returns all committed batch records in chronological order.
-    #[must_use]
-    pub fn history(&self) -> Vec<FakeBatchRecord> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.history.clone()
-    }
-
-    /// Returns the number of committed batches so far.
-    #[must_use]
-    pub fn batch_count(&self) -> usize {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.history.len()
-    }
-
-    /// Returns the most recently committed batch record, if any.
-    #[must_use]
-    pub fn last_batch(&self) -> Option<FakeBatchRecord> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.history.last().cloned()
-    }
-
-    /// Simulates an out-of-band external table deletion (to exercise real `ENOENT` desync recovery).
-    pub fn simulate_external_delete_table(&self, family: u8, name: &str) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.state.tables.remove(&(family, name.to_owned()));
-        guard.state.genid = guard.state.genid.wrapping_add(1);
-    }
-}
-
-impl FakeNftBackend {
-    /// Shared commit path: `pinned` is `Some(genid)` for
-    /// [`NftBackend::apply_transaction_at_genid`] (no retry, `ERESTART` on
-    /// a moved generation), `None` for the retrying
-    /// [`NftBackend::apply_transaction`].
-    fn commit_fake(
-        &self,
-        txn: &NftTransaction,
-        pinned: Option<u32>,
-    ) -> Result<CommitStats, NftError> {
-        if txn.is_empty() {
-            return Ok(CommitStats::default());
-        }
-        let (elements_added, elements_removed) = txn.element_counts();
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut retries = 0usize;
-
-        loop {
-            if let Some(Some(injected)) = guard.injected_errors.pop_front() {
-                if pinned.is_none()
-                    && injected.is_genid_conflict()
-                    && retries < guard.max_genid_retries
-                {
-                    retries += 1;
-                    continue;
-                }
-                return Err(injected);
-            }
-            if let Some(genid) = pinned {
-                if genid != guard.state.genid {
-                    guard.pinned_conflicts += 1;
-                    return Err(NftError::kernel(
-                        ERRNO_ERESTART,
-                        "FakeNftBackend::apply_transaction_at_genid",
-                        format!(
-                            "batch pinned to genid {genid}, live genid {}",
-                            guard.state.genid
-                        ),
-                    ));
-                }
-            }
-            // Always verify full wire encoding succeeds, stays within max_datagram_bytes,
-            // and is framed as a complete `NFNL_MSG_BATCH_BEGIN..END` datagram!
-            let finalized = txn.encode(Some(guard.state.genid))?;
-            let wire_bytes = finalized.wire.len();
-            let max_dgram = guard.max_datagram_bytes;
-            if wire_bytes > max_dgram {
-                drop(guard);
-                return Err(err_oversized_fake_batch(wire_bytes, max_dgram));
-            }
-            let headers = decode_batch_headers(&finalized.wire)?;
-            let valid_framing = headers.first().map(|h| h.msg_type) == Some(NFNL_MSG_BATCH_BEGIN)
-                && headers.last().map(|h| h.msg_type) == Some(NFNL_MSG_BATCH_END);
-            if !valid_framing {
-                return Err(NftError::new(
-                    NftErrorKind::Protocol,
-                    "FakeNftBackend::apply_transaction",
-                    "batch datagram must begin with NFNL_MSG_BATCH_BEGIN and end with NFNL_MSG_BATCH_END",
-                ));
-            }
-
-            // Apply atomically onto a clone; commit only if every op succeeds.
-            let mut staged = guard.state.clone();
-            apply_ops_to_fake_state(&mut staged, &txn.ops)?;
-            staged.genid = staged.genid.wrapping_add(1);
-
-            let new_genid = staged.genid;
-            guard.state = staged;
-            guard.history.push(FakeBatchRecord {
-                genid: new_genid,
-                ops: txn.len(),
-                elements_added,
-                elements_removed,
-                wire_bytes,
-                wire: finalized.wire,
-                transaction: txn.clone(),
-            });
-            if guard.ambiguous_after_commit > 0 {
-                guard.ambiguous_after_commit -= 1;
-                return Err(NftError::new(
-                    NftErrorKind::AmbiguousCommit,
-                    "FakeNftBackend::apply_transaction",
-                    "simulated lost ACK after commit",
-                ));
-            }
-
-            return Ok(CommitStats {
-                ops: txn.len(),
-                elements_added,
-                elements_removed,
-                wire_bytes,
-                retries,
-            });
-        }
-    }
-}
-
-impl NftBackend for FakeNftBackend {
-    fn apply_transaction(&self, txn: &NftTransaction) -> Result<CommitStats, NftError> {
-        self.commit_fake(txn, None)
-    }
-
-    fn apply_transaction_at_genid(
-        &self,
-        txn: &NftTransaction,
-        genid: u32,
-    ) -> Result<CommitStats, NftError> {
-        self.commit_fake(txn, Some(genid))
-    }
-
-    fn get_genid(&self) -> Result<u32, NftError> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(guard.state.genid)
-    }
-
-    fn list_table_objects(&self, table: &str) -> Result<TableInventory, NftError> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(tbl) = guard.state.tables.get(&(NFPROTO_INET, table.to_owned())) else {
-            return Ok(TableInventory::default());
-        };
-        let mut base_chains = Vec::new();
-        let mut regular_chains = Vec::new();
-        for (name, ch) in &tbl.chains {
-            if ch.hook.is_some() {
-                base_chains.push(name.clone());
-            } else {
-                regular_chains.push(name.clone());
-            }
-        }
-        let sets: Vec<String> = tbl.sets.keys().cloned().collect();
-        Ok(TableInventory {
-            base_chains,
-            regular_chains,
-            sets,
-        })
-    }
-
-    fn list_set_keys(&self, table: &str, set: &str) -> Result<Vec<Vec<u8>>, NftError> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(guard
-            .state
-            .tables
-            .get(&(NFPROTO_INET, table.to_owned()))
-            .and_then(|t| t.sets.get(set))
-            .map(|s| s.elements.keys().cloned().collect())
-            .unwrap_or_default())
-    }
-
-    fn probe_table_owner(&self, table: &str) -> Result<TableOwnerProbe, NftError> {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(Some(err)) = guard.probe_errors.pop_front() {
-            return Err(err);
-        }
-        let probe = guard
-            .state
-            .tables
-            .get(&(NFPROTO_INET, table.to_owned()))
-            .map_or(TableOwnerProbe::Absent, |t| TableOwnerProbe::Present {
-                userdata: t.userdata.clone(),
-            });
-        if let Some(Some((name, userdata))) = guard.after_probe_reseed.pop_front() {
-            guard.state.tables.insert(
-                (NFPROTO_INET, name),
-                FakeTableState {
-                    family: NFPROTO_INET,
-                    userdata,
-                    ..FakeTableState::default()
-                },
-            );
-            guard.state.genid = guard.state.genid.wrapping_add(1);
-        }
-        Ok(probe)
-    }
-
-    fn max_datagram_bytes(&self) -> usize {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.max_datagram_bytes
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn err_oversized_fake_batch(wire_bytes: usize, max_datagram_bytes: usize) -> NftError {
-    NftError::new(
-        NftErrorKind::InvalidInput,
-        "FakeNftBackend::apply_transaction",
-        format!("batch wire size {wire_bytes} exceeds max_datagram_bytes {max_datagram_bytes}"),
-    )
-}
-
-fn apply_ops_to_fake_state(state: &mut FakeNftState, ops: &[NftOp]) -> Result<(), NftError> {
-    for op in ops {
-        apply_one_fake_op(state, op)?;
-    }
-    Ok(())
-}
-
-/// `NLM_F_CREATE | NLM_F_EXCL` `NEWTABLE`: `EEXIST` on any same-named table.
-fn fake_create_table_exclusive(
-    state: &mut FakeNftState,
-    family: u8,
-    name: &str,
-    owner: &[u8],
-) -> Result<(), NftError> {
-    validate_nft_name("table", name)?;
-    let key = (family, name.to_owned());
-    if state.tables.contains_key(&key) {
-        return Err(NftError::kernel(
-            ERRNO_EEXIST,
-            format!("NEWTABLE(excl) {name}"),
-            "table already exists",
-        ));
-    }
-    state.tables.insert(
-        key,
-        FakeTableState {
-            family,
-            userdata: Some(owner.to_vec()),
-            ..FakeTableState::default()
-        },
-    );
-    Ok(())
-}
-
-fn apply_one_fake_op(state: &mut FakeNftState, op: &NftOp) -> Result<(), NftError> {
-    match op {
-        NftOp::AddTable { family, name } => {
-            validate_nft_name("table", name)?;
-            state
-                .tables
-                .entry((*family, name.clone()))
-                .or_insert_with(|| FakeTableState {
-                    family: *family,
-                    chains: BTreeMap::new(),
-                    sets: BTreeMap::new(),
-                    userdata: None,
-                });
-        }
-        NftOp::CreateTableExclusive {
-            family,
-            name,
-            owner,
-        } => fake_create_table_exclusive(state, *family, name, owner)?,
-        NftOp::DeleteTable { family, name } => {
-            validate_nft_name("table", name)?;
-            if state.tables.remove(&(*family, name.clone())).is_none() {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("DELTABLE {name}"),
-                    "table does not exist",
-                ));
-            }
-        }
-        NftOp::AddBaseChain {
-            family,
-            table,
-            name,
-            hook,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "NEWCHAIN")?;
-            // Match Linux `nf_tables_newchain` (NLM_F_CREATE without NLM_F_EXCL):
-            // idempotent if the base chain already exists, preserving its existing rules!
-            tbl.chains
-                .entry(name.clone())
-                .and_modify(|ch| {
-                    ch.hook = Some(hook.clone());
-                })
-                .or_insert_with(|| FakeChainState {
-                    hook: Some(hook.clone()),
-                    rules: Vec::new(),
-                });
-        }
-        NftOp::AddRegularChain {
-            family,
-            table,
-            name,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "NEWCHAIN")?;
-            if tbl.chains.contains_key(name) {
-                return Err(NftError::kernel(
-                    ERRNO_EEXIST,
-                    format!("NEWCHAIN {table}.{name}"),
-                    "chain already exists",
-                ));
-            }
-            tbl.chains.insert(
-                name.clone(),
-                FakeChainState {
-                    hook: None,
-                    rules: Vec::new(),
-                },
-            );
-        }
-        NftOp::DeleteChain {
-            family,
-            table,
-            name,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "DELCHAIN")?;
-            if !tbl.chains.contains_key(name) {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("DELCHAIN {table}.{name}"),
-                    "chain does not exist",
-                ));
-            }
-            if is_chain_referenced(tbl, name) {
-                return Err(NftError::kernel(
-                    ERRNO_EBUSY,
-                    format!("DELCHAIN {table}.{name}"),
-                    "chain is still referenced by a rule or verdict map",
-                ));
-            }
-            tbl.chains.remove(name);
-        }
-        NftOp::FlushChain {
-            family,
-            table,
-            chain,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "FLUSHRULE")?;
-            let Some(ch) = tbl.chains.get_mut(chain) else {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("FLUSHRULE {table}.{chain}"),
-                    "chain does not exist",
-                ));
-            };
-            ch.rules.clear();
-        }
-        other => apply_one_fake_set_or_rule_op(state, other)?,
-    }
-    Ok(())
-}
-
-fn apply_one_fake_set_or_rule_op(state: &mut FakeNftState, op: &NftOp) -> Result<(), NftError> {
-    match op {
-        NftOp::AddSet {
-            family,
-            table,
-            spec,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "NEWSET")?;
-            if tbl.sets.contains_key(&spec.name) {
-                return Err(NftError::kernel(
-                    ERRNO_EEXIST,
-                    format!("NEWSET {table}.{}", spec.name),
-                    "set already exists",
-                ));
-            }
-            tbl.sets.insert(
-                spec.name.clone(),
-                FakeSetState {
-                    spec: spec.clone(),
-                    elements: BTreeMap::new(),
-                },
-            );
-        }
-        NftOp::DeleteSet {
-            family,
-            table,
-            name,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "DELSET")?;
-            if !tbl.sets.contains_key(name) {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("DELSET {table}.{name}"),
-                    "set does not exist",
-                ));
-            }
-            if is_set_referenced(tbl, name) {
-                return Err(NftError::kernel(
-                    ERRNO_EBUSY,
-                    format!("DELSET {table}.{name}"),
-                    "set is still referenced by a chain rule",
-                ));
-            }
-            tbl.sets.remove(name);
-        }
-        NftOp::AddSetElems {
-            family,
-            table,
-            set,
-            elems,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "NEWSETELEM")?;
-            let Some(s) = tbl.sets.get_mut(set) else {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("NEWSETELEM {table}.{set}"),
-                    "set does not exist",
-                ));
-            };
-            for elem in elems {
-                s.elements.insert(elem.key.to_vec(), elem.data.clone());
-            }
-        }
-        NftOp::DeleteSetElems {
-            family,
-            table,
-            set,
-            keys,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "DELSETELEM")?;
-            let Some(s) = tbl.sets.get_mut(set) else {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("DELSETELEM {table}.{set}"),
-                    "set does not exist",
-                ));
-            };
-            for key in keys {
-                if s.elements.remove(key.as_slice()).is_none() {
-                    return Err(NftError::kernel(
-                        ERRNO_ENOENT,
-                        format!("DELSETELEM {table}.{set}"),
-                        "element key does not exist",
-                    ));
-                }
-            }
-        }
-        NftOp::FlushSet { family, table, set } => {
-            let tbl = get_table_mut(state, *family, table, "FLUSHSET")?;
-            let Some(s) = tbl.sets.get_mut(set) else {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("FLUSHSET {table}.{set}"),
-                    "set does not exist",
-                ));
-            };
-            s.elements.clear();
-        }
-        NftOp::AddRule {
-            family,
-            table,
-            chain,
-            exprs,
-        } => {
-            let tbl = get_table_mut(state, *family, table, "NEWRULE")?;
-            let Some(ch) = tbl.chains.get_mut(chain) else {
-                return Err(NftError::kernel(
-                    ERRNO_ENOENT,
-                    format!("NEWRULE {table}.{chain}"),
-                    "chain does not exist",
-                ));
-            };
-            ch.rules.push(exprs.clone());
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn is_chain_referenced(tbl: &FakeTableState, target: &str) -> bool {
-    for (cname, ch) in &tbl.chains {
-        if cname == target {
-            continue;
-        }
-        for rule in &ch.rules {
-            if rule.iter().any(|expr| {
-                matches!(
-                    expr,
-                    NftExpr::ImmediateVerdict { chain: Some(c), .. } if c == target
-                )
-            }) {
-                return true;
-            }
-        }
-    }
-    for set in tbl.sets.values() {
-        if set.elements.values().any(|data| {
-            matches!(
-                data,
-                SetElemData::Verdict { chain: Some(c), .. } if c == target
-            )
-        }) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_set_referenced(tbl: &FakeTableState, target: &str) -> bool {
-    for ch in tbl.chains.values() {
-        for rule in &ch.rules {
-            if rule.iter().any(|expr| {
-                matches!(
-                    expr,
-                    NftExpr::Lookup { set, .. } | NftExpr::Dynset { set, .. } if set == target
-                )
-            }) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn get_table_mut<'a>(
-    state: &'a mut FakeNftState,
-    family: u8,
-    table: &str,
-    op_label: &str,
-) -> Result<&'a mut FakeTableState, NftError> {
-    state
-        .tables
-        .get_mut(&(family, table.to_owned()))
-        .ok_or_else(|| {
-            NftError::kernel(
-                ERRNO_ENOENT,
-                format!("{op_label} {table}"),
-                "table does not exist",
-            )
-        })
-}
+#[path = "fake_backend.rs"]
+mod fake_backend;
+pub use fake_backend::{
+    FakeBatchRecord, FakeChainState, FakeNftBackend, FakeNftState, FakeSetState, FakeTableState,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2789,6 +2306,7 @@ mod tests {
             max_genid_retries: 0,
             max_datagram_bytes: AtomicUsize::new(max_dgram),
             netns: test_pin(),
+            caps: OnceLock::from(NftCapabilities::full()),
         };
 
         // Build a transaction whose total encoded wire size exceeds `max_dgram` (4 KiB).
@@ -2944,6 +2462,7 @@ mod tests {
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
                 netns: test_pin(),
+                caps: OnceLock::from(NftCapabilities::full()),
             };
             let t = std::thread::spawn(move || {
                 // Reply to NFT_MSG_GETCHAIN.
@@ -3000,6 +2519,7 @@ mod tests {
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
                 netns: test_pin(),
+                caps: OnceLock::from(NftCapabilities::full()),
             };
             let t = std::thread::spawn(move || {
                 let seq_ch = read_seq(&server_fd);
@@ -3035,6 +2555,7 @@ mod tests {
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
                 netns: test_pin(),
+                caps: OnceLock::from(NftCapabilities::full()),
             };
             let t = std::thread::spawn(move || {
                 let seq = read_seq(&server_fd);
@@ -3077,6 +2598,7 @@ mod tests {
                 max_genid_retries: 1,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
                 netns: test_pin(),
+                caps: OnceLock::from(NftCapabilities::full()),
             };
             (backend, server_fd)
         }
@@ -3154,6 +2676,7 @@ mod tests {
             max_genid_retries: 0,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
             netns: test_pin(),
+            caps: OnceLock::from(NftCapabilities::full()),
         };
 
         let server = std::thread::spawn(move || {
@@ -3214,6 +2737,7 @@ mod tests {
             max_genid_retries: 0,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
             netns: test_pin(),
+            caps: OnceLock::from(NftCapabilities::full()),
         };
 
         let server = std::thread::spawn(move || {
@@ -3277,6 +2801,7 @@ mod tests {
                 max_genid_retries: 0,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
                 netns: test_pin(),
+                caps: OnceLock::from(NftCapabilities::full()),
             };
 
             let server = std::thread::spawn(move || {
@@ -3344,6 +2869,7 @@ mod tests {
             max_genid_retries: 2,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
             netns: test_pin(),
+            caps: OnceLock::from(NftCapabilities::full()),
         };
 
         let server = std::thread::spawn(move || {
@@ -3424,6 +2950,7 @@ mod tests {
                 max_genid_retries: 0,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
                 netns: test_pin(),
+                caps: OnceLock::from(NftCapabilities::full()),
             };
             let start = Instant::now();
             let err = backend
@@ -3454,6 +2981,7 @@ mod tests {
                 max_genid_retries: 0,
                 max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
                 netns: test_pin(),
+                caps: OnceLock::from(NftCapabilities::full()),
             };
             let server = std::thread::spawn(move || {
                 let mut buf = vec![0u8; 4096];
@@ -3505,6 +3033,7 @@ mod tests {
             max_genid_retries: retries,
             max_datagram_bytes: AtomicUsize::new(DEFAULT_MAX_NETLINK_DATAGRAM_BYTES),
             netns: test_pin(),
+            caps: OnceLock::from(NftCapabilities::full()),
         };
         (backend, server_fd)
     }
@@ -5302,6 +4831,86 @@ mod tests {
                 None,
                 "no request may follow on the retired socket (inventory={inventory})"
             );
+        }
+    }
+
+    #[test]
+    fn capability_probe_detects_ipv4_only_and_missing_expressions() {
+        let (mut backend, server_fd) = r2_backend(8181, false, 0);
+        // Reset pre-populated caps so `capabilities()` exercises the live probe path.
+        backend.caps = OnceLock::new();
+
+        let server = std::thread::spawn(move || {
+            // Round 1: inet probe -> reject NEWTABLE with -EOPNOTSUPP.
+            let mut buf = vec![0u8; 8192];
+            let (n, _) =
+                rustix::net::recv(&server_fd, &mut buf, RecvFlags::empty()).expect("recv 1");
+            let hdrs1 = decode_batch_headers(buf.get(..n).unwrap_or(&[])).expect("headers 1");
+            let seq_table1 = hdrs1.get(1).expect("table hdr").seq;
+            let gen_seq1 = r4_req_seq(&server_fd);
+            r4_send(
+                &server_fd,
+                &build_nlmsg_err_with_pid(seq_table1, 8181, -ERRNO_EOPNOTSUPP),
+            );
+            r4_send(&server_fd, &build_newgen_with_pid(gen_seq1, 8181, 1));
+
+            // Round 2: ipv4 probe -> table+chain ok, numgen/fib/reject/abort return -ENOENT.
+            let (n2, _) =
+                rustix::net::recv(&server_fd, &mut buf, RecvFlags::empty()).expect("recv 2");
+            let hdrs2 = decode_batch_headers(buf.get(..n2).unwrap_or(&[])).expect("headers 2");
+            let seq_numgen = hdrs2.get(3).expect("numgen hdr").seq;
+            let seq_fib = hdrs2.get(4).expect("fib hdr").seq;
+            let seq_reject = hdrs2.get(5).expect("reject hdr").seq;
+            let seq_abort = hdrs2.get(6).expect("abort hdr").seq;
+            let gen_seq2 = r4_req_seq(&server_fd);
+            for seq in [seq_numgen, seq_fib, seq_reject, seq_abort] {
+                r4_send(
+                    &server_fd,
+                    &build_nlmsg_err_with_pid(seq, 8181, -ERRNO_ENOENT),
+                );
+            }
+            r4_send(&server_fd, &build_newgen_with_pid(gen_seq2, 8181, 1));
+        });
+
+        let caps = backend.capabilities();
+        server.join().expect("server");
+        assert_eq!(caps, NftCapabilities::ipv4_only());
+        assert!(!caps.supports_ipv6());
+        assert_eq!(caps.table_family_name(), "ip");
+        assert!(caps.is_degraded());
+    }
+
+    #[test]
+    fn capability_probe_preserves_full_on_standard_inet_and_eperm() {
+        for simulate_eperm in [false, true] {
+            let (mut backend, server_fd) = r2_backend(8282, false, 0);
+            backend.caps = OnceLock::new();
+            let server = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 8192];
+                let (n, _) =
+                    rustix::net::recv(&server_fd, &mut buf, RecvFlags::empty()).expect("recv");
+                let hdrs = decode_batch_headers(buf.get(..n).unwrap_or(&[])).expect("headers");
+                let seq_table = hdrs.get(1).expect("table hdr").seq;
+                let seq_abort = hdrs.get(6).expect("abort hdr").seq;
+                let gen_seq = r4_req_seq(&server_fd);
+                if simulate_eperm {
+                    r4_send(
+                        &server_fd,
+                        &build_nlmsg_err_with_pid(seq_table, 8282, -ERRNO_EPERM),
+                    );
+                } else {
+                    // Only the intentional abort sentinel fails; all expressions supported.
+                    r4_send(
+                        &server_fd,
+                        &build_nlmsg_err_with_pid(seq_abort, 8282, -ERRNO_ENOENT),
+                    );
+                }
+                r4_send(&server_fd, &build_newgen_with_pid(gen_seq, 8282, 1));
+            });
+            let caps = backend.capabilities();
+            server.join().expect("server");
+            assert_eq!(caps, NftCapabilities::full());
+            assert!(!caps.is_degraded());
         }
     }
 }

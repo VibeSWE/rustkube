@@ -632,6 +632,20 @@ impl rk_proxy::rk_proxy_nft::NftBackend for NodeNftBackend {
             Self::Fake(b) => b.default_conntrack_cleaner(),
         }
     }
+
+    fn capabilities(&self) -> rk_proxy::rk_proxy_nft::NftCapabilities {
+        match self {
+            Self::Netlink(b) => b.capabilities(),
+            Self::Fake(b) => b.capabilities(),
+        }
+    }
+
+    fn fallback_local_ipv4_addrs(&self) -> Vec<std::net::Ipv4Addr> {
+        match self {
+            Self::Netlink(b) => b.fallback_local_ipv4_addrs(),
+            Self::Fake(b) => b.fallback_local_ipv4_addrs(),
+        }
+    }
 }
 
 /// Opens a production netlink [`rk_proxy::ProxyController`] backed by

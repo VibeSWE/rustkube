@@ -23,7 +23,8 @@ use rk_proxy_model::{
 };
 
 use crate::backend::{
-    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, TableInventory,
+    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, NftCapabilities,
+    TableInventory,
 };
 use crate::conntrack::{ConntrackCleaner, UdpStaleFilter};
 pub use crate::error::{ApplyKind, ApplyReport};
@@ -36,17 +37,17 @@ use crate::transaction::{
     normalize_ops_into_single_txn, pack_op_groups_into_batches, pack_ops_into_batches,
 };
 use crate::wire::{
-    BaseChainHook, IPS_DST_NAT, NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NF_INET_LOCAL_OUT,
-    NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6,
+    BaseChainHook, ICMP_PORT_UNREACH, IPS_DST_NAT, NF_ACCEPT, NF_DROP, NF_INET_FORWARD,
+    NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING, NFPROTO_IPV4, NFPROTO_IPV6,
     NFT_BYTEORDER_HTON, NFT_CMP_EQ, NFT_CMP_NEQ, NFT_CT_STATUS, NFT_DATA_VERDICT,
     NFT_DYNSET_OP_UPDATE, NFT_FIB_RESULT_ADDRTYPE, NFT_GOTO, NFT_JUMP, NFT_META_IIFNAME,
     NFT_META_L4PROTO, NFT_META_MARK, NFT_META_NFPROTO, NFT_META_OIFNAME, NFT_NAT_DNAT,
     NFT_NG_INCREMENTAL, NFT_PAYLOAD_NETWORK_HEADER, NFT_PAYLOAD_TRANSPORT_HEADER, NFT_REG_1,
     NFT_REG_2, NFT_REG_VERDICT, NFT_REG32_01, NFT_REG32_02, NFT_REG32_04, NFT_REG32_05,
-    NFT_REJECT_ICMPX_PORT_UNREACH, NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_TCP_RST, NFT_RETURN,
-    NFT_RT_TCPMSS, NFT_SET_EVAL, NFT_SET_MAP, NFT_SET_TIMEOUT, NFTA_FIB_F_DADDR, NFTA_FIB_F_SADDR,
-    NftExpr, RTN_LOCAL, SetElem, SetElemData, SetSpec, SmallKey, TCPOPT_MAXSEG, TableOwnerProbe,
-    encode_ifname16, validate_ifname, validate_nft_name,
+    NFT_REJECT_ICMP_UNREACH, NFT_REJECT_ICMPX_PORT_UNREACH, NFT_REJECT_ICMPX_UNREACH,
+    NFT_REJECT_TCP_RST, NFT_RETURN, NFT_RT_TCPMSS, NFT_SET_EVAL, NFT_SET_MAP, NFT_SET_TIMEOUT,
+    NFTA_FIB_F_DADDR, NFTA_FIB_F_SADDR, NftExpr, RTN_LOCAL, SetElem, SetElemData, SetSpec,
+    SmallKey, TCPOPT_MAXSEG, TableOwnerProbe, encode_ifname16, validate_ifname, validate_nft_name,
 };
 
 // Informational nftables datatype IDs (`include/datatype.h`).
@@ -337,40 +338,55 @@ impl GenerationNames {
         }
     }
 
-    fn all_base_set_names(&self) -> [&str; 18] {
-        [
-            &self.svc_dnat_single_v4,
-            &self.svc_dnat_single_v6,
-            &self.svc_vmap_v4,
-            &self.svc_vmap_v6,
-            &self.svc_reject_v4,
-            &self.svc_reject_v6,
-            &self.svc_drop_v4,
-            &self.svc_drop_v6,
-            &self.nodeport_vmap_v4,
-            &self.nodeport_vmap_v6,
-            &self.nodeport_reject_v4,
-            &self.nodeport_reject_v6,
-            &self.nodeport_drop_v4,
-            &self.nodeport_drop_v6,
-            &self.nodeport_addrs_v4,
-            &self.nodeport_addrs_v6,
-            &self.hairpin_v4,
-            &self.hairpin_v6,
-        ]
+    fn reject_or_drop_set_for(&self, key: DispatchKey, reject: bool) -> &str {
+        if reject {
+            self.reject_set_for(key)
+        } else {
+            self.drop_set_for(key)
+        }
     }
 
-    fn all_dispatch_and_helper_chains(&self) -> [&str; 8] {
+    fn all_base_set_names_for(&self, caps: NftCapabilities) -> impl Iterator<Item = &str> {
+        let ipv6 = caps.supports_ipv6();
+        let reject = caps.reject;
         [
-            &self.disp_nat,
-            &self.disp_post,
-            &self.disp_filter,
-            &self.disp_mangle,
-            &self.dnat_single_v4,
-            &self.dnat_single_v6,
-            &self.mark_masq_v4,
-            &self.mark_masq_v6,
+            (false, false, self.svc_dnat_single_v4.as_str()),
+            (false, false, self.svc_vmap_v4.as_str()),
+            (false, true, self.svc_reject_v4.as_str()),
+            (false, false, self.svc_drop_v4.as_str()),
+            (false, false, self.nodeport_vmap_v4.as_str()),
+            (false, true, self.nodeport_reject_v4.as_str()),
+            (false, false, self.nodeport_drop_v4.as_str()),
+            (false, false, self.nodeport_addrs_v4.as_str()),
+            (false, false, self.hairpin_v4.as_str()),
+            (true, false, self.svc_dnat_single_v6.as_str()),
+            (true, false, self.svc_vmap_v6.as_str()),
+            (true, true, self.svc_reject_v6.as_str()),
+            (true, false, self.svc_drop_v6.as_str()),
+            (true, false, self.nodeport_vmap_v6.as_str()),
+            (true, true, self.nodeport_reject_v6.as_str()),
+            (true, false, self.nodeport_drop_v6.as_str()),
+            (true, false, self.nodeport_addrs_v6.as_str()),
+            (true, false, self.hairpin_v6.as_str()),
         ]
+        .into_iter()
+        .filter(move |&(is_v6, is_reject, _)| (!is_v6 || ipv6) && (!is_reject || reject))
+        .map(|(_, _, name)| name)
+    }
+
+    fn all_dispatch_and_helper_chains_for(&self, ipv6: bool) -> impl Iterator<Item = &str> {
+        [
+            self.disp_nat.as_str(),
+            self.disp_post.as_str(),
+            self.disp_filter.as_str(),
+            self.disp_mangle.as_str(),
+            self.dnat_single_v4.as_str(),
+            self.mark_masq_v4.as_str(),
+            self.dnat_single_v6.as_str(),
+            self.mark_masq_v6.as_str(),
+        ]
+        .into_iter()
+        .take(if ipv6 { 8 } else { 6 })
     }
 }
 
@@ -458,34 +474,34 @@ impl PendingCleanup {
     /// Emits strictly ordered cleanup ops:
     /// (1) ALL `FlushChain`, (2) ALL `FlushSet`, (3) ALL `DeleteChain`, (4) ALL `DeleteSet`
     /// so Linux `nf_tables_delchain` / `nf_tables_delset` NEVER hit `EBUSY`.
-    fn build_ordered_ops(&self, table: &Arc<str>) -> Vec<NftOp> {
+    fn build_ordered_ops(&self, family: u8, table: &Arc<str>) -> Vec<NftOp> {
         let mut ops = Vec::with_capacity(
             self.chains.len().saturating_mul(2) + self.flush_sets.len() + self.sets.len(),
         );
         for chain in &self.chains {
             ops.push(NftOp::FlushChain {
-                family: NFPROTO_INET,
+                family,
                 table: Arc::clone(table),
                 chain: chain.clone(),
             });
         }
         for set in &self.flush_sets {
             ops.push(NftOp::FlushSet {
-                family: NFPROTO_INET,
+                family,
                 table: Arc::clone(table),
                 set: set.clone(),
             });
         }
         for chain in &self.chains {
             ops.push(NftOp::DeleteChain {
-                family: NFPROTO_INET,
+                family,
                 table: Arc::clone(table),
                 name: chain.clone(),
             });
         }
         for set in &self.sets {
             ops.push(NftOp::DeleteSet {
-                family: NFPROTO_INET,
+                family,
                 table: Arc::clone(table),
                 name: set.clone(),
             });
@@ -552,11 +568,12 @@ impl StagedPlan {
 
     fn compile(
         self,
+        family: u8,
         table: &Arc<str>,
         max_datagram_bytes: usize,
         allow_merge_single: bool,
     ) -> Result<CompiledStages, NftError> {
-        let cleanup_ops_ordered = self.cleanup.build_ordered_ops(table);
+        let cleanup_ops_ordered = self.cleanup.build_ordered_ops(family, table);
 
         if allow_merge_single {
             let fits = fits_in_single_batch(
@@ -671,7 +688,7 @@ impl StagedTrackerPatch {
         self.affinity_maps.insert(id, Some(map));
     }
 
-    fn commit(self, tracker: &mut InstalledTracker, diff: &ProxyDiff) {
+    fn commit(self, tracker: &mut InstalledTracker, diff: &ProxyDiff, ipv6: bool) {
         tracker.gen_counter = self.gen_counter;
         for (key, opt) in self.dispatch {
             match opt {
@@ -699,11 +716,13 @@ impl StagedTrackerPatch {
         for &ip in &diff.hairpin_v4_removed {
             tracker.hairpin_v4.remove(&ip);
         }
-        for &ip in &diff.hairpin_v6_added {
-            tracker.hairpin_v6.insert(ip);
-        }
-        for &ip in &diff.hairpin_v6_removed {
-            tracker.hairpin_v6.remove(&ip);
+        if ipv6 {
+            for &ip in &diff.hairpin_v6_added {
+                tracker.hairpin_v6.insert(ip);
+            }
+            for &ip in &diff.hairpin_v6_removed {
+                tracker.hairpin_v6.remove(&ip);
+            }
         }
     }
 }
@@ -1145,7 +1164,11 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             }
             TableOwnerProbe::Present { userdata } => {
                 self.table_ownership = TableOwnershipState::NotOwned;
-                Err(err_foreign_table(&self.table, userdata.as_deref()))
+                Err(err_foreign_table(
+                    self.backend.capabilities().table_family_name(),
+                    &self.table,
+                    userdata.as_deref(),
+                ))
             }
         }
     }
@@ -1235,14 +1258,22 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 TableOwnerProbe::Present { userdata } => {
                     self.table_ownership = TableOwnershipState::NotOwned;
                     self.tracker.needs_full_resync = true;
-                    return Err(err_foreign_table(&self.table, userdata.as_deref()));
+                    return Err(err_foreign_table(
+                        self.backend.capabilities().table_family_name(),
+                        &self.table,
+                        userdata.as_deref(),
+                    ));
                 }
                 TableOwnerProbe::Absent => {
                     self.table_ownership = TableOwnershipState::NotOwned;
                     return Err(NftError::kernel(
                         ERRNO_ENOENT,
                         "probe owned table before batch",
-                        format!("inet {} no longer exists; full resync required", self.table),
+                        format!(
+                            "{} {} no longer exists; full resync required",
+                            self.backend.capabilities().table_family_name(),
+                            self.table
+                        ),
                     ));
                 }
             }
@@ -1325,6 +1356,14 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let next_gen = GenerationNames::for_gen(target_sync_gen);
         let mut staged = StagedPlan::default();
 
+        let caps = self.backend.capabilities();
+        let ipv6 = caps.supports_ipv6();
+        let fallback_local_v4 = if !caps.fib && state.config.node_port_addresses.is_empty() {
+            self.backend.fallback_local_ipv4_addrs()
+        } else {
+            Vec::new()
+        };
+
         // Stage 1 (Prepare): idempotently ensure table & hooked base chains exist, then
         // build the entire new generation's sets, helper chains, per-service chains, and
         // dispatch chains WITHOUT touching the currently-serving generation!
@@ -1336,6 +1375,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             &state.config,
             &next_gen,
             create,
+            caps,
+            &fallback_local_v4,
         )?;
 
         let mut next_tracker = InstalledTracker {
@@ -1347,13 +1388,20 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             dispatch: BTreeMap::new(),
             affinity_maps: BTreeMap::new(),
             hairpin_v4: state.hairpin_v4.clone(),
-            hairpin_v6: state.hairpin_v6.clone(),
+            hairpin_v6: if ipv6 {
+                state.hairpin_v6.clone()
+            } else {
+                BTreeSet::new()
+            },
         };
 
         // Create generation-scoped per-Service-port affinity maps in `prepare` (zero name
         // collision with any live affinity map from the previous generation OR any name
         // still awaiting post-cutover cleanup!).
         for (id, rule) in &state.services {
+            if !ipv6 && id.family == IpFamily::V6 {
+                continue;
+            }
             if let SessionAffinity::ClientIp { timeout_seconds } = rule.session_affinity {
                 let preferred = generation_affinity_map_name(id, target_sync_gen);
                 let aff_name = allocate_disjoint_affinity_map_name(
@@ -1365,6 +1413,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 );
                 queue_add_affinity_map(
                     &mut staged.prepare,
+                    caps.table_family,
                     &self.table,
                     &aff_name,
                     id.family,
@@ -1382,6 +1431,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         let mut dispatch_inserts = Vec::new();
         for (key, target) in state.dispatch_v4.iter().chain(state.dispatch_v6.iter()) {
+            if !ipv6 && key.family() == IpFamily::V6 {
+                continue;
+            }
             if let Some(rule) = state.services.get(&target.service) {
                 let aff_name = next_tracker
                     .affinity_maps
@@ -1399,6 +1451,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     rule,
                     aff_name,
                     &mut next_tracker.gen_counter,
+                    caps,
                 )?;
                 next_tracker.dispatch.insert(*key, installed);
             }
@@ -1407,6 +1460,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         queue_hairpin_adds(
             &mut staged.prepare,
+            caps,
             &self.table,
             &next_gen,
             &state.hairpin_v4,
@@ -1417,18 +1471,21 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             &self.table,
             &state.config,
             &next_gen,
+            caps,
         )?;
 
         // Stage 2 (Cutover): ALWAYS 1 tiny single-datagram batch (~1.2 KiB, 12 ops) swapping
         // the 6 base hook chains' jump rules atomically to `next_gen`'s dispatch chains!
-        staged
-            .cutover_groups
-            .push(build_generation_cutover_group(&self.table, &next_gen));
+        staged.cutover_groups.push(build_generation_cutover_group(
+            caps.table_family,
+            &self.table,
+            &next_gen,
+        ));
 
         // Stage 3 (Cleanup): retire the old generation's chains (flushed first, then deleted)
         // and sets, plus any orphaned chains/sets from previously-aborted prepares AND any
         // pre-existing objects discovered in the kernel table across a process restart.
-        queue_old_generation_cleanup(&mut staged, &self.table, &self.tracker);
+        queue_old_generation_cleanup(&mut staged, &self.table, &self.tracker, caps);
         queue_discovered_inventory_cleanup(&mut staged, &self.table, &discovered_inventory);
 
         // Execute dedicated `prepare -> single-datagram cutover -> cleanup` whenever updating
@@ -1439,6 +1496,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             && discovered_inventory.is_empty()
             && self.pending_cleanup.is_empty();
         let compiled = staged.compile(
+            caps.table_family,
             &self.table,
             self.backend.max_datagram_bytes(),
             allow_merge_single,
@@ -1525,6 +1583,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let Some(active_gen) = self.tracker.active_gen.clone() else {
             return self.sync_full(target_state);
         };
+        let caps = self.backend.capabilities();
+        let ipv6 = caps.supports_ipv6();
         let udp_target = UdpStaleFilter::for_state(target_state);
 
         let mut staged = StagedPlan::default();
@@ -1532,7 +1592,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // Collect every DispatchKey impacted either directly by `dispatch_changes`
         // OR indirectly because its backing `ServicePortRule` was updated/deleted!
-        let affected_keys = collect_affected_dispatch_keys(diff, target_state);
+        let affected_keys = collect_affected_dispatch_keys(diff, target_state, ipv6);
 
         // Reconcile stable per-Service-port affinity maps:
         // * New / timeout-rebuilt maps are created in `staged.prepare`, reserving every name
@@ -1545,6 +1605,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         //   referring chain!
         let aff_flushes = reconcile_affinity_maps(
             &mut staged,
+            caps,
             &self.table,
             diff,
             &self.pending_cleanup,
@@ -1562,6 +1623,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 queue_remove_dispatch_staged(
                     &mut key_cutover_ops,
                     &mut staged,
+                    caps,
                     &self.table,
                     &active_gen,
                     key,
@@ -1595,6 +1657,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     rule,
                     aff_name,
                     &mut patch.gen_counter,
+                    caps,
                 )?;
                 patch.dispatch.insert(key, Some(installed));
             } else if prev_installed.is_some() {
@@ -1615,7 +1678,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
 
         let mut hairpin_ops = Vec::new();
-        queue_hairpin_diff(&mut hairpin_ops, &self.table, &active_gen, diff);
+        queue_hairpin_diff(&mut hairpin_ops, caps, &self.table, &active_gen, diff);
         for op in hairpin_ops {
             staged.cutover_groups.push(CutoverGroup::new(vec![op]));
         }
@@ -1644,7 +1707,12 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             return Ok(report);
         }
 
-        let compiled = staged.compile(&self.table, self.backend.max_datagram_bytes(), true)?;
+        let compiled = staged.compile(
+            caps.table_family,
+            &self.table,
+            self.backend.max_datagram_bytes(),
+            true,
+        )?;
         let (mut total, used_merged_single) =
             match self.commit_incremental_cutover(&compiled, patch.gen_counter) {
                 Ok(res) => res,
@@ -1653,7 +1721,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             };
 
         // IMMEDIATELY commit the staged O(Δ) tracker patch right after cutover!
-        patch.commit(&mut self.tracker, diff);
+        patch.commit(&mut self.tracker, diff, ipv6);
         self.udp_committed = Some(udp_target);
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
@@ -1801,12 +1869,14 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 return false;
             }
         }
-        for ch in active_gen.all_dispatch_and_helper_chains() {
+        let caps = self.backend.capabilities();
+        let ipv6 = caps.supports_ipv6();
+        for ch in active_gen.all_dispatch_and_helper_chains_for(ipv6) {
             if !inv.regular_chains.iter().any(|c| c == ch) {
                 return false;
             }
         }
-        for set in active_gen.all_base_set_names() {
+        for set in active_gen.all_base_set_names_for(caps) {
             if !inv.sets.iter().any(|s| s == set) {
                 return false;
             }
@@ -1861,7 +1931,10 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             return Ok(());
         }
         if self.pending_cleanup.has_objects() {
-            let ops = self.pending_cleanup.build_ordered_ops(&self.table);
+            let table_family = self.backend.capabilities().table_family;
+            let ops = self
+                .pending_cleanup
+                .build_ordered_ops(table_family, &self.table);
             let batches = pack_ops_into_batches(ops, self.backend.max_datagram_bytes())?;
             let mut hit_enoent = false;
 
@@ -1894,7 +1967,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 // already missing in the kernel!
                 self.verify_active_generation_on_cleanup_enoent()?;
 
-                let remaining_ops = self.pending_cleanup.build_ordered_ops(&self.table);
+                let remaining_ops = self
+                    .pending_cleanup
+                    .build_ordered_ops(table_family, &self.table);
                 for op in &remaining_ops {
                     let single = NftTransaction {
                         ops: vec![op.clone()],
@@ -2005,8 +2080,12 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     /// change (a new Service without endpoints, a new port number or frontend
     /// address) leaves the digest alone and is no trigger.
     fn note_udp_slices(&mut self, target: &ProxyState) {
+        let ipv6 = self.backend.capabilities().supports_ipv6();
         if let Some(seen) = &self.udp_slices_seen {
             for family in [IpFamily::V4, IpFamily::V6] {
+                if !ipv6 && family == IpFamily::V6 {
+                    continue;
+                }
                 if seen.family(family) != target.udp_slices.family(family) {
                     if let Some(due) = self
                         .udp_reconcile_due
@@ -2052,10 +2131,17 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // (nftables/proxier.go:1916-1919). Only the families that completed
         // stop being due; the first error is returned after the loop, so a
         // family that keeps failing never starves the other one.
+        let ipv6 = self.backend.capabilities().supports_ipv6();
         let mut first_err = None;
         for is_ipv6 in [false, true] {
             let i = family_index(is_ipv6);
             if self.udp_reconcile_due.get(i) != Some(&true) {
+                continue;
+            }
+            if is_ipv6 && !ipv6 {
+                if let Some(due) = self.udp_reconcile_due.get_mut(i) {
+                    *due = false;
+                }
                 continue;
             }
             // R6-2: only the triggered family is dumped.
@@ -2180,7 +2266,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     fn delete_table_at_genid(&mut self, genid: u32) -> Result<CommitStats, NftError> {
         let mut txn = NftTransaction::new();
         txn.push(NftOp::DeleteTable {
-            family: NFPROTO_INET,
+            family: self.backend.capabilities().table_family,
             name: self.table.to_string(),
         });
         match self.backend.apply_transaction_at_genid(&txn, genid) {
@@ -2205,7 +2291,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     pub fn teardown(&mut self) -> Result<CommitStats, NftError> {
         let mut txn = NftTransaction::new();
         txn.push(NftOp::DeleteTable {
-            family: NFPROTO_INET,
+            family: self.backend.capabilities().table_family,
             name: self.table.to_string(),
         });
         let stats = match self.backend.apply_transaction(&txn) {
@@ -2243,7 +2329,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 /// R5 P1-2: a same-named table this applier did not create.
 #[cold]
 #[inline(never)]
-fn err_foreign_table(table: &str, userdata: Option<&[u8]>) -> NftError {
+fn err_foreign_table(family_name: &str, table: &str, userdata: Option<&[u8]>) -> NftError {
     let owner = match userdata {
         None => "no owner marker".to_owned(),
         Some(u) => format!("owner marker {:?}", String::from_utf8_lossy(u)),
@@ -2252,8 +2338,8 @@ fn err_foreign_table(table: &str, userdata: Option<&[u8]>) -> NftError {
         NftErrorKind::ForeignTable,
         "refuse foreign nftables table",
         format!(
-            "inet {table} already exists with {owner} (not created by this rk-proxy instance); \
-             refusing to program it — remove it (`nft delete table inet {table}`) if it is stale"
+            "{family_name} {table} already exists with {owner} (not created by this rk-proxy instance); \
+             refusing to program it — remove it (`nft delete table {family_name} {table}`) if it is stale"
         ),
     )
 }
@@ -2363,22 +2449,26 @@ fn enqueue_orphaned_prepare_objects(
     }
 }
 
-fn queue_old_generation_cleanup(staged: &mut StagedPlan, table: &str, prev: &InstalledTracker) {
+fn queue_old_generation_cleanup(
+    staged: &mut StagedPlan,
+    table: &str,
+    prev: &InstalledTracker,
+    caps: NftCapabilities,
+) {
+    let ipv6 = caps.supports_ipv6();
     if let Some(old_gen) = &prev.active_gen {
-        for chain in old_gen.all_dispatch_and_helper_chains() {
+        for chain in old_gen.all_dispatch_and_helper_chains_for(ipv6) {
             staged.push_cleanup_chain(table, chain.to_owned());
         }
         // Flush retired verdict maps BEFORE deleting retired service chains so no vmap
         // `goto <chain>` references remain to cause `EBUSY` on `DELCHAIN`!
-        for vmap in [
-            &old_gen.svc_vmap_v4,
-            &old_gen.svc_vmap_v6,
-            &old_gen.nodeport_vmap_v4,
-            &old_gen.nodeport_vmap_v6,
-        ] {
-            staged.push_cleanup_flush_set(table, vmap.clone());
+        staged.push_cleanup_flush_set(table, old_gen.svc_vmap_v4.clone());
+        staged.push_cleanup_flush_set(table, old_gen.nodeport_vmap_v4.clone());
+        if ipv6 {
+            staged.push_cleanup_flush_set(table, old_gen.svc_vmap_v6.clone());
+            staged.push_cleanup_flush_set(table, old_gen.nodeport_vmap_v6.clone());
         }
-        for set in old_gen.all_base_set_names() {
+        for set in old_gen.all_base_set_names_for(caps) {
             staged.push_cleanup_set(table, set.to_owned());
         }
     }
@@ -2459,14 +2549,18 @@ fn queue_generation_prepare_base(
     config: &ProxyConfig,
     gen_names: &GenerationNames,
     create: TableCreate,
+    caps: NftCapabilities,
+    fallback_local_v4: &[Ipv4Addr],
 ) -> Result<(), NftError> {
+    let table_family = caps.table_family;
+    let ipv6 = caps.supports_ipv6();
     // Create the table exclusively + owner-marked when it was absent (our
     // own existing table needs no table op) and ensure the 6 hooked base
     // chains exist WITHOUT deleting the table or flushing existing live
     // hook rules during `prepare`!
     if let TableCreate::Exclusive(owner) = create {
         ops.push(NftOp::CreateTableExclusive {
-            family: NFPROTO_INET,
+            family: table_family,
             name: table.to_string(),
             owner,
         });
@@ -2493,7 +2587,7 @@ fn queue_generation_prepare_base(
     ];
     for (name, chain_type, hooknum, priority) in base_chains {
         ops.push(NftOp::AddBaseChain {
-            family: NFPROTO_INET,
+            family: table_family,
             table: table.to_string(),
             name: name.to_owned(),
             hook: BaseChainHook {
@@ -2505,16 +2599,12 @@ fn queue_generation_prepare_base(
         });
     }
 
-    // Generation-scoped base dispatch sets & maps (IPv4 + IPv6).
-    for spec in base_set_specs(gen_names) {
-        ops.push(NftOp::AddSet {
-            family: NFPROTO_INET,
-            table: Arc::clone(table),
-            spec,
-        });
-    }
+    // Generation-scoped base dispatch sets & maps (IPv4, plus IPv6 on inet tables;
+    // reject sets are omitted when `!caps.reject` since zero-endpoint keys route to drop).
+    queue_base_sets(ops, table, gen_names, caps);
 
-    // Populate explicit `node_port_addresses` sets when configured.
+    // Populate explicit `node_port_addresses` sets when configured, or fall back
+    // to discovered local IPv4 addresses when `CONFIG_NFT_FIB*` is unavailable.
     if !config.node_port_addresses.is_empty() {
         let (np_v4, np_v6) = effective_node_port_addrs(config);
         if !np_v4.is_empty() {
@@ -2526,13 +2616,13 @@ fn queue_generation_prepare_base(
                 })
                 .collect();
             ops.push(NftOp::AddSetElems {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: Arc::clone(table),
                 set: gen_names.nodeport_addrs_v4.clone(),
                 elems,
             });
         }
-        if !np_v6.is_empty() {
+        if ipv6 && !np_v6.is_empty() {
             let elems = np_v6
                 .iter()
                 .map(|ip| SetElem {
@@ -2541,9 +2631,30 @@ fn queue_generation_prepare_base(
                 })
                 .collect();
             ops.push(NftOp::AddSetElems {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: Arc::clone(table),
                 set: gen_names.nodeport_addrs_v6.clone(),
+                elems,
+            });
+        }
+    } else if !caps.fib && !fallback_local_v4.is_empty() {
+        let elems: Vec<SetElem> = fallback_local_v4
+            .iter()
+            .copied()
+            .filter(|&ip| {
+                !(config.tailscale.exclude_cgnat_from_nodeport
+                    && config.tailscale.is_tailscale_cgnat(IpAddr::V4(ip)))
+            })
+            .map(|ip| SetElem {
+                key: SmallKey::from(ip.octets()),
+                data: SetElemData::None,
+            })
+            .collect();
+        if !elems.is_empty() {
+            ops.push(NftOp::AddSetElems {
+                family: table_family,
+                table: Arc::clone(table),
+                set: gen_names.nodeport_addrs_v4.clone(),
                 elems,
             });
         }
@@ -2553,25 +2664,49 @@ fn queue_generation_prepare_base(
     // single-backend fast-path helper chains (`dnat_single_v4` / `dnat_single_v6`).
     let mark = config.tailscale.fwmark_masq_bit;
     let cidrs_v4 = cluster_cidrs_for(config, IpFamily::V4);
-    let cidrs_v6 = cluster_cidrs_for(config, IpFamily::V6);
+    let cidrs_v6 = if ipv6 {
+        cluster_cidrs_for(config, IpFamily::V6)
+    } else {
+        Vec::new()
+    };
     queue_mark_masq_helper_chain(
         ops,
+        table_family,
         table,
         &gen_names.mark_masq_v4,
         IpFamily::V4,
         &cidrs_v4,
         mark,
     );
-    queue_mark_masq_helper_chain(
+    if ipv6 {
+        queue_mark_masq_helper_chain(
+            ops,
+            table_family,
+            table,
+            &gen_names.mark_masq_v6,
+            IpFamily::V6,
+            &cidrs_v6,
+            mark,
+        );
+    }
+    queue_single_dnat_helper_chain(
         ops,
+        table_family,
         table,
-        &gen_names.mark_masq_v6,
-        IpFamily::V6,
-        &cidrs_v6,
-        mark,
+        gen_names,
+        IpFamily::V4,
+        !cidrs_v4.is_empty(),
     );
-    queue_single_dnat_helper_chain(ops, table, gen_names, IpFamily::V4, !cidrs_v4.is_empty());
-    queue_single_dnat_helper_chain(ops, table, gen_names, IpFamily::V6, !cidrs_v6.is_empty());
+    if ipv6 {
+        queue_single_dnat_helper_chain(
+            ops,
+            table_family,
+            table,
+            gen_names,
+            IpFamily::V6,
+            !cidrs_v6.is_empty(),
+        );
+    }
     Ok(())
 }
 
@@ -2581,11 +2716,18 @@ fn queue_generation_dispatch_chains(
     table: &Arc<str>,
     config: &ProxyConfig,
     gen_names: &GenerationNames,
+    caps: NftCapabilities,
 ) -> Result<(), NftError> {
-    let has_explicit_np_addrs = !config.node_port_addresses.is_empty();
+    let table_family = caps.table_family;
+    let ipv6 = caps.supports_ipv6();
+    let use_np_addr_set = !config.node_port_addresses.is_empty() || !caps.fib;
     let mark = config.tailscale.fwmark_masq_bit;
     let cidrs_v4 = cluster_cidrs_for(config, IpFamily::V4);
-    let cidrs_v6 = cluster_cidrs_for(config, IpFamily::V6);
+    let cidrs_v6 = if ipv6 {
+        cluster_cidrs_for(config, IpFamily::V6)
+    } else {
+        Vec::new()
+    };
 
     for disp_chain in [
         &gen_names.disp_nat,
@@ -2594,45 +2736,55 @@ fn queue_generation_dispatch_chains(
         &gen_names.disp_mangle,
     ] {
         ops.push(NftOp::AddRegularChain {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             name: disp_chain.clone(),
         });
     }
 
     // NAT dispatch chain (`disp_nat_g<N>`, jumped to by `prerouting` and `output`).
-    let localhost_rules = [IpFamily::V4, IpFamily::V6]
-        .into_iter()
-        .filter(|&family| config.localhost_node_port_addr(family).is_some())
-        .map(build_localhost_tcp_return_rule);
-    let vip_rules = [
-        build_vip_vmap_rule(IpFamily::V4, gen_names),
-        build_vip_single_dnat_dispatch_rule(IpFamily::V4, gen_names, !cidrs_v4.is_empty()),
-        build_vip_vmap_rule(IpFamily::V6, gen_names),
-        build_vip_single_dnat_dispatch_rule(IpFamily::V6, gen_names, !cidrs_v6.is_empty()),
-    ];
-    let nodeport_rules = [
-        build_nodeport_vmap_rule(
-            IpFamily::V4,
+    let mut nat_rules = Vec::with_capacity(8);
+    nat_rules.push(build_vip_vmap_rule(IpFamily::V4, gen_names, table_family));
+    nat_rules.push(build_vip_single_dnat_dispatch_rule(
+        IpFamily::V4,
+        gen_names,
+        !cidrs_v4.is_empty(),
+        table_family,
+    ));
+    if ipv6 {
+        nat_rules.push(build_vip_vmap_rule(IpFamily::V6, gen_names, table_family));
+        nat_rules.push(build_vip_single_dnat_dispatch_rule(
+            IpFamily::V6,
             gen_names,
-            &config.tailscale,
-            has_explicit_np_addrs,
-        )?,
-        build_nodeport_vmap_rule(
+            !cidrs_v6.is_empty(),
+            table_family,
+        ));
+    }
+    // Only NodePort rules follow the loopback returns: a VIP match stays first.
+    for family in [IpFamily::V4, IpFamily::V6] {
+        if (family == IpFamily::V4 || ipv6) && config.localhost_node_port_addr(family).is_some() {
+            nat_rules.push(build_localhost_tcp_return_rule(family, table_family));
+        }
+    }
+    nat_rules.push(build_nodeport_vmap_rule(
+        IpFamily::V4,
+        gen_names,
+        &config.tailscale,
+        use_np_addr_set,
+        table_family,
+    )?);
+    if ipv6 {
+        nat_rules.push(build_nodeport_vmap_rule(
             IpFamily::V6,
             gen_names,
             &config.tailscale,
-            has_explicit_np_addrs,
-        )?,
-    ];
-    // Only NodePort rules follow the loopback returns: a VIP match stays first.
-    for rule in vip_rules
-        .into_iter()
-        .chain(localhost_rules)
-        .chain(nodeport_rules)
-    {
+            use_np_addr_set,
+            table_family,
+        )?);
+    }
+    for rule in nat_rules {
         ops.push(NftOp::AddRule {
-            family: NFPROTO_INET,
+            family: table_family,
             table: table.to_string(),
             chain: gen_names.disp_nat.clone(),
             exprs: rule,
@@ -2641,76 +2793,95 @@ fn queue_generation_dispatch_chains(
 
     // Postrouting dispatch chain (`disp_post_g<N>`): hairpin + scoped fwmark `0x4000` masquerade.
     ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
+        family: table_family,
         table: table.to_string(),
         chain: gen_names.disp_post.clone(),
-        exprs: build_hairpin_masq_rule(IpFamily::V4, gen_names),
+        exprs: build_hairpin_masq_rule(IpFamily::V4, gen_names, table_family),
     });
+    if ipv6 {
+        ops.push(NftOp::AddRule {
+            family: table_family,
+            table: table.to_string(),
+            chain: gen_names.disp_post.clone(),
+            exprs: build_hairpin_masq_rule(IpFamily::V6, gen_names, table_family),
+        });
+    }
     ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
-        table: table.to_string(),
-        chain: gen_names.disp_post.clone(),
-        exprs: build_hairpin_masq_rule(IpFamily::V6, gen_names),
-    });
-    ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
+        family: table_family,
         table: table.to_string(),
         chain: gen_names.disp_post.clone(),
         exprs: build_fwmark_masq_rule(mark),
     });
 
     // Filter dispatch chain (`disp_filter_g<N>`, jumped to by `filter_prerouting` / `filter_output`).
-    let filter_rules = [
-        build_vip_drop_rule(IpFamily::V4, gen_names),
-        build_vip_drop_rule(IpFamily::V6, gen_names),
-        build_nodeport_drop_rule(
-            IpFamily::V4,
-            gen_names,
-            &config.tailscale,
-            has_explicit_np_addrs,
-        )?,
-        build_nodeport_drop_rule(
+    let mut filter_rules = Vec::with_capacity(12);
+    filter_rules.push(build_vip_drop_rule(IpFamily::V4, gen_names, table_family));
+    if ipv6 {
+        filter_rules.push(build_vip_drop_rule(IpFamily::V6, gen_names, table_family));
+    }
+    filter_rules.push(build_nodeport_drop_rule(
+        IpFamily::V4,
+        gen_names,
+        &config.tailscale,
+        use_np_addr_set,
+        table_family,
+    )?);
+    if ipv6 {
+        filter_rules.push(build_nodeport_drop_rule(
             IpFamily::V6,
             gen_names,
             &config.tailscale,
-            has_explicit_np_addrs,
-        )?,
-        build_vip_reject_rule(IpFamily::V4, gen_names, true),
-        build_vip_reject_rule(IpFamily::V4, gen_names, false),
-        build_vip_reject_rule(IpFamily::V6, gen_names, true),
-        build_vip_reject_rule(IpFamily::V6, gen_names, false),
-        build_nodeport_reject_rule(
+            use_np_addr_set,
+            table_family,
+        )?);
+    }
+    // When `!caps.reject`, zero-endpoint Services route directly into `svc_drop_v*`
+    // and `nodeport_drop_v*`, avoiding duplicate per-packet lookups in `disp_filter`.
+    if caps.reject {
+        filter_rules.push(build_vip_reject_rule(IpFamily::V4, gen_names, true, caps));
+        filter_rules.push(build_vip_reject_rule(IpFamily::V4, gen_names, false, caps));
+        if ipv6 {
+            filter_rules.push(build_vip_reject_rule(IpFamily::V6, gen_names, true, caps));
+            filter_rules.push(build_vip_reject_rule(IpFamily::V6, gen_names, false, caps));
+        }
+        filter_rules.push(build_nodeport_reject_rule(
             IpFamily::V4,
             gen_names,
             &config.tailscale,
-            has_explicit_np_addrs,
+            use_np_addr_set,
             true,
-        )?,
-        build_nodeport_reject_rule(
+            caps,
+        )?);
+        filter_rules.push(build_nodeport_reject_rule(
             IpFamily::V4,
             gen_names,
             &config.tailscale,
-            has_explicit_np_addrs,
+            use_np_addr_set,
             false,
-        )?,
-        build_nodeport_reject_rule(
-            IpFamily::V6,
-            gen_names,
-            &config.tailscale,
-            has_explicit_np_addrs,
-            true,
-        )?,
-        build_nodeport_reject_rule(
-            IpFamily::V6,
-            gen_names,
-            &config.tailscale,
-            has_explicit_np_addrs,
-            false,
-        )?,
-    ];
+            caps,
+        )?);
+        if ipv6 {
+            filter_rules.push(build_nodeport_reject_rule(
+                IpFamily::V6,
+                gen_names,
+                &config.tailscale,
+                use_np_addr_set,
+                true,
+                caps,
+            )?);
+            filter_rules.push(build_nodeport_reject_rule(
+                IpFamily::V6,
+                gen_names,
+                &config.tailscale,
+                use_np_addr_set,
+                false,
+                caps,
+            )?);
+        }
+    }
     for rule in filter_rules {
         ops.push(NftOp::AddRule {
-            family: NFPROTO_INET,
+            family: table_family,
             table: table.to_string(),
             chain: gen_names.disp_filter.clone(),
             exprs: rule,
@@ -2719,38 +2890,46 @@ fn queue_generation_dispatch_chains(
 
     // Mangle forward dispatch chain (`disp_mangle_g<N>`): Tailscale 1280-MTU SYN MSS clamping.
     ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
+        family: table_family,
         table: table.to_string(),
         chain: gen_names.disp_mangle.clone(),
         exprs: build_mss_clamp_oif_rt_mtu_rule(&config.tailscale.interface)?,
     });
     ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
+        family: table_family,
         table: table.to_string(),
         chain: gen_names.disp_mangle.clone(),
         exprs: build_mss_clamp_iif_fixed_rule(
             &config.tailscale.interface,
             IpFamily::V4,
             config.tailscale.mss_v4,
+            table_family,
         )?,
     });
-    ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
-        table: table.to_string(),
-        chain: gen_names.disp_mangle.clone(),
-        exprs: build_mss_clamp_iif_fixed_rule(
-            &config.tailscale.interface,
-            IpFamily::V6,
-            config.tailscale.mss_v6,
-        )?,
-    });
+    if ipv6 {
+        ops.push(NftOp::AddRule {
+            family: table_family,
+            table: table.to_string(),
+            chain: gen_names.disp_mangle.clone(),
+            exprs: build_mss_clamp_iif_fixed_rule(
+                &config.tailscale.interface,
+                IpFamily::V6,
+                config.tailscale.mss_v6,
+                table_family,
+            )?,
+        });
+    }
 
     Ok(())
 }
 
 /// Builds the single tiny atomic `CutoverGroup` (12 ops, ~1.2 KiB) that swaps all 6
 /// base hook chains from the old generation to `next_gen`'s dispatch chains.
-fn build_generation_cutover_group(table: &Arc<str>, next_gen: &GenerationNames) -> CutoverGroup {
+fn build_generation_cutover_group(
+    table_family: u8,
+    table: &Arc<str>,
+    next_gen: &GenerationNames,
+) -> CutoverGroup {
     let swaps = [
         ("prerouting", &next_gen.disp_nat),
         ("output", &next_gen.disp_nat),
@@ -2762,12 +2941,12 @@ fn build_generation_cutover_group(table: &Arc<str>, next_gen: &GenerationNames) 
     let mut ops = Vec::with_capacity(swaps.len() * 2);
     for (base_chain, target_disp) in swaps {
         ops.push(NftOp::FlushChain {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             chain: base_chain.to_owned(),
         });
         ops.push(NftOp::AddRule {
-            family: NFPROTO_INET,
+            family: table_family,
             table: table.to_string(),
             chain: base_chain.to_owned(),
             exprs: vec![NftExpr::ImmediateVerdict {
@@ -2791,7 +2970,9 @@ fn queue_install_dispatch_for_config(
     rule: &ServicePortRule,
     affinity_map: Option<&str>,
     gen_counter: &mut u64,
+    caps: NftCapabilities,
 ) -> Result<InstalledDispatch, NftError> {
+    let table_family = caps.table_family;
     let family = key.family();
     let key_bytes = encode_dispatch_small_key(key);
     let family_cluster_cidrs = cluster_cidrs_for(config, family);
@@ -2820,23 +3001,28 @@ fn queue_install_dispatch_for_config(
             affinity_map,
             &family_cluster_cidrs,
             gen_counter,
+            caps,
         );
     }
 
     // Branch 2: ClusterIP (`Internal`) or `externalTrafficPolicy: Cluster` (`External`).
     let endpoints = rule.endpoints_for(target.traffic_class);
     if endpoints.is_empty() {
-        let reject_set = gen_names.reject_set_for(key);
+        let target_set = gen_names.reject_or_drop_set_for(key, caps.reject);
         dispatch_inserts.push(NftOp::AddSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
-            set: reject_set.to_owned(),
+            set: target_set.to_owned(),
             elems: vec![SetElem {
                 key: key_bytes,
                 data: SetElemData::None,
             }],
         });
-        return Ok(InstalledDispatch::Reject);
+        return Ok(if caps.reject {
+            InstalledDispatch::Reject
+        } else {
+            InstalledDispatch::Drop
+        });
     }
 
     let has_fw = target.has_source_ranges || !target.source_ranges.is_empty();
@@ -2852,7 +3038,7 @@ fn queue_install_dispatch_for_config(
         if let Some(&only) = endpoints.first() {
             let single_set = gen_names.single_dnat_set_for(family);
             dispatch_inserts.push(NftOp::AddSetElems {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: Arc::clone(table),
                 set: single_set.to_owned(),
                 elems: vec![SetElem {
@@ -2904,6 +3090,7 @@ fn queue_install_dispatch_for_config(
         entry_chain = format!("svc_{suffix}");
         queue_dnat_chain_with_sets(
             prepare,
+            caps,
             table,
             &entry_chain,
             &suffix,
@@ -2919,11 +3106,19 @@ fn queue_install_dispatch_for_config(
         // source ranges, none of which match this IP family, so drop all traffic.
         entry_chain = format!("fw_{suffix}");
         prepare.push(NftOp::AddRegularChain {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             name: entry_chain.clone(),
         });
-        queue_source_range_allowlist_rules(prepare, table, &entry_chain, "", family, &[]);
+        queue_source_range_allowlist_rules(
+            prepare,
+            table_family,
+            table,
+            &entry_chain,
+            "",
+            family,
+            &[],
+        );
     } else {
         // Allowlist firewall chain (`fw_<suffix>`) -> DNAT chain (`dnat_<suffix>`):
         // packets matching ANY CIDR in `loadBalancerSourceRanges` goto `dnat_<suffix>`;
@@ -2932,6 +3127,7 @@ fn queue_install_dispatch_for_config(
         let dnat_chain = format!("dnat_{suffix}");
         queue_dnat_chain_with_sets(
             prepare,
+            caps,
             table,
             &dnat_chain,
             &suffix,
@@ -2945,12 +3141,13 @@ fn queue_install_dispatch_for_config(
         extra_chains.push(dnat_chain.clone());
 
         prepare.push(NftOp::AddRegularChain {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             name: entry_chain.clone(),
         });
         queue_source_range_allowlist_rules(
             prepare,
+            table_family,
             table,
             &entry_chain,
             &dnat_chain,
@@ -2961,7 +3158,7 @@ fn queue_install_dispatch_for_config(
 
     let vmap_set = gen_names.vmap_set_for(key);
     dispatch_inserts.push(NftOp::AddSetElems {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         set: vmap_set.to_owned(),
         elems: vec![SetElem {
@@ -2995,7 +3192,9 @@ fn queue_install_external_local_dispatch(
     affinity_map: Option<&str>,
     family_cluster_cidrs: &[IpCidr],
     gen_counter: &mut u64,
+    caps: NftCapabilities,
 ) -> Result<InstalledDispatch, NftError> {
+    let table_family = caps.table_family;
     let family = key.family();
     let has_cluster_cidrs = !family_cluster_cidrs.is_empty();
     let has_cluster_eps = !rule.cluster_endpoints.is_empty();
@@ -3005,7 +3204,7 @@ fn queue_install_external_local_dispatch(
     // reject-vs-drop differentiation: put directly in `drop_set_for(key)` (`NF_DROP`).
     if !has_cluster_eps && !has_local_eps && !has_cluster_cidrs {
         dispatch_inserts.push(NftOp::AddSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             set: gen_names.drop_set_for(key).to_owned(),
             elems: vec![SetElem {
@@ -3037,6 +3236,7 @@ fn queue_install_external_local_dispatch(
         };
         queue_dnat_chain_with_sets(
             prepare,
+            caps,
             table,
             &name,
             &cls_suffix,
@@ -3060,6 +3260,7 @@ fn queue_install_external_local_dispatch(
         let ext_suffix = format!("e_{suffix}");
         queue_dnat_chain_with_sets(
             prepare,
+            caps,
             table,
             &name,
             &ext_suffix,
@@ -3077,10 +3278,10 @@ fn queue_install_external_local_dispatch(
 
     // Split chain (`svc_<suffix>`):
     // 1. In-cluster pod sources (`saddr` in `cluster_cidrs`) -> `cls_<suffix>` (or `NFT_RETURN` to reject set).
-    // 2. Host-originated sources (`fib saddr type == RTN_LOCAL`) -> `cls_<suffix>` (or `NFT_RETURN` to reject set).
+    // 2. Host-originated sources (`fib saddr type == RTN_LOCAL`, or `@nodeport_addrs_v*` when `!caps.fib`) -> `cls_<suffix>`.
     // 3. External non-cluster non-local sources -> `ext_<suffix>` (or `NF_DROP` if 0 local endpoints).
     prepare.push(NftOp::AddRegularChain {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         name: split_chain.clone(),
     });
@@ -3100,7 +3301,7 @@ fn queue_install_external_local_dispatch(
         if let Some(mut exprs) = build_saddr_cidr_match_exprs(family, cidr, NFT_CMP_EQ) {
             exprs.push(cluster_verdict.clone());
             prepare.push(NftOp::AddRule {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: table.to_string(),
                 chain: split_chain.clone(),
                 exprs,
@@ -3108,30 +3309,57 @@ fn queue_install_external_local_dispatch(
         }
     }
 
-    // Host-originated traffic (`fib saddr type == RTN_LOCAL`) -> cluster endpoints.
-    prepare.push(NftOp::AddRule {
-        family: NFPROTO_INET,
-        table: table.to_string(),
-        chain: split_chain.clone(),
-        exprs: vec![
-            NftExpr::Fib {
-                dreg: NFT_REG_1,
-                result: NFT_FIB_RESULT_ADDRTYPE,
-                flags: NFTA_FIB_F_SADDR,
-            },
-            NftExpr::Cmp {
-                sreg: NFT_REG_1,
-                op: NFT_CMP_EQ,
-                data: u32::from(RTN_LOCAL).to_ne_bytes().to_vec(),
-            },
-            cluster_verdict,
-        ],
-    });
+    // Host-originated traffic (`fib saddr type == RTN_LOCAL`, or fallback `@nodeport_addrs_v*`) -> cluster endpoints.
+    if caps.fib {
+        prepare.push(NftOp::AddRule {
+            family: table_family,
+            table: table.to_string(),
+            chain: split_chain.clone(),
+            exprs: vec![
+                NftExpr::Fib {
+                    dreg: NFT_REG_1,
+                    result: NFT_FIB_RESULT_ADDRTYPE,
+                    flags: NFTA_FIB_F_SADDR,
+                },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: NFT_CMP_EQ,
+                    data: u32::from(RTN_LOCAL).to_ne_bytes().to_vec(),
+                },
+                cluster_verdict,
+            ],
+        });
+    } else {
+        let (offset, len, addr_set) = match family {
+            IpFamily::V4 => (12, 4, gen_names.nodeport_addrs_v4.as_str()),
+            IpFamily::V6 => (8, 16, gen_names.nodeport_addrs_v6.as_str()),
+        };
+        prepare.push(NftOp::AddRule {
+            family: table_family,
+            table: table.to_string(),
+            chain: split_chain.clone(),
+            exprs: vec![
+                NftExpr::PayloadLoad {
+                    base: NFT_PAYLOAD_NETWORK_HEADER,
+                    offset,
+                    len,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::Lookup {
+                    set: addr_set.to_owned(),
+                    sreg: NFT_REG_1,
+                    dreg: None,
+                    flags: None,
+                },
+                cluster_verdict,
+            ],
+        });
+    }
 
     match &ext_chain {
         Some(target_ext) => {
             prepare.push(NftOp::AddRule {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: table.to_string(),
                 chain: split_chain.clone(),
                 exprs: vec![NftExpr::ImmediateVerdict {
@@ -3142,7 +3370,7 @@ fn queue_install_external_local_dispatch(
         }
         None => {
             prepare.push(NftOp::AddRule {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: table.to_string(),
                 chain: split_chain.clone(),
                 exprs: vec![
@@ -3171,12 +3399,13 @@ fn queue_install_external_local_dispatch(
     } else {
         let fw_chain = format!("fw_{suffix}");
         prepare.push(NftOp::AddRegularChain {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             name: fw_chain.clone(),
         });
         queue_source_range_allowlist_rules(
             prepare,
+            table_family,
             table,
             &fw_chain,
             &split_chain,
@@ -3196,9 +3425,11 @@ fn queue_install_external_local_dispatch(
 
     if also_in_reject_set {
         dispatch_inserts.push(NftOp::AddSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
-            set: gen_names.reject_set_for(key).to_owned(),
+            set: gen_names
+                .reject_or_drop_set_for(key, caps.reject)
+                .to_owned(),
             elems: vec![SetElem {
                 key: key_bytes.clone(),
                 data: SetElemData::None,
@@ -3207,7 +3438,7 @@ fn queue_install_external_local_dispatch(
     }
 
     dispatch_inserts.push(NftOp::AddSetElems {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         set: gen_names.vmap_set_for(key).to_owned(),
         elems: vec![SetElem {
@@ -3230,16 +3461,22 @@ fn queue_install_external_local_dispatch(
 fn collect_affected_dispatch_keys(
     diff: &ProxyDiff,
     target_state: &ProxyState,
+    ipv6: bool,
 ) -> BTreeSet<DispatchKey> {
     let mut affected_keys: BTreeSet<DispatchKey> = BTreeSet::new();
     for ch in &diff.dispatch_changes {
         match ch {
             DispatchChange::Upsert { key, .. } | DispatchChange::Remove { key } => {
-                affected_keys.insert(*key);
+                if ipv6 || key.family() == IpFamily::V4 {
+                    affected_keys.insert(*key);
+                }
             }
         }
     }
     let mut insert_if_owned = |rule: &ServicePortRule| {
+        if !ipv6 && rule.id.family == IpFamily::V6 {
+            return;
+        }
         let dispatch = match rule.id.family {
             IpFamily::V4 => &target_state.dispatch_v4,
             IpFamily::V6 => &target_state.dispatch_v6,
@@ -3284,13 +3521,16 @@ fn collect_affected_dispatch_keys(
     }
     if !diff.deleted_services.is_empty() {
         let deleted: BTreeSet<&ServicePortId> = diff.deleted_services.iter().collect();
-        for (key, target) in target_state
-            .dispatch_v4
-            .iter()
-            .chain(target_state.dispatch_v6.iter())
-        {
+        for (key, target) in &target_state.dispatch_v4 {
             if deleted.contains(&target.service) {
                 affected_keys.insert(*key);
+            }
+        }
+        if ipv6 {
+            for (key, target) in &target_state.dispatch_v6 {
+                if deleted.contains(&target.service) {
+                    affected_keys.insert(*key);
+                }
             }
         }
     }
@@ -3323,14 +3563,20 @@ fn allocate_disjoint_affinity_map_name(
 
 fn reconcile_affinity_maps(
     staged: &mut StagedPlan,
+    caps: NftCapabilities,
     table: &Arc<str>,
     diff: &ProxyDiff,
     pending_cleanup: &PendingCleanup,
     base_tracker: &InstalledTracker,
     patch: &mut StagedTrackerPatch,
 ) -> Vec<NftOp> {
+    let table_family = caps.table_family;
+    let ipv6 = caps.supports_ipv6();
     let mut flushes = Vec::new();
     for id in &diff.deleted_services {
+        if !ipv6 && id.family == IpFamily::V6 {
+            continue;
+        }
         if let Some(old_aff) = patch.take_affinity_map(base_tracker, id) {
             // P2.1: push into `cleanup` so `DeleteSet(aff_*)` is ALWAYS emitted
             // strictly AFTER `FlushChain` and `DeleteChain` of all chains referencing it!
@@ -3338,6 +3584,9 @@ fn reconcile_affinity_maps(
         }
     }
     for upd in &diff.updated_services {
+        if !ipv6 && upd.id.family == IpFamily::V6 {
+            continue;
+        }
         if upd.affinity_changed {
             let old_aff = patch.take_affinity_map(base_tracker, &upd.id);
             let old_name = old_aff.as_ref().map(|a| a.set_name.clone());
@@ -3358,6 +3607,7 @@ fn reconcile_affinity_maps(
                 );
                 queue_add_affinity_map(
                     &mut staged.prepare,
+                    table_family,
                     table,
                     &aff_name,
                     upd.id.family,
@@ -3390,7 +3640,7 @@ fn reconcile_affinity_maps(
             if endpoint_removed {
                 if let Some(existing) = patch.affinity_map(base_tracker, &upd.id) {
                     flushes.push(NftOp::FlushSet {
-                        family: NFPROTO_INET,
+                        family: table_family,
                         table: Arc::clone(table),
                         set: existing.set_name.clone(),
                     });
@@ -3399,6 +3649,9 @@ fn reconcile_affinity_maps(
         }
     }
     for svc in &diff.added_services {
+        if !ipv6 && svc.id.family == IpFamily::V6 {
+            continue;
+        }
         if let SessionAffinity::ClientIp { timeout_seconds } = svc.session_affinity {
             if !patch.has_affinity_map(base_tracker, &svc.id) {
                 let sync_gen = base_tracker.active_gen.as_ref().map_or(0, |g| g.sync_gen);
@@ -3412,6 +3665,7 @@ fn reconcile_affinity_maps(
                 );
                 queue_add_affinity_map(
                     &mut staged.prepare,
+                    table_family,
                     table,
                     &aff_name,
                     svc.id.family,
@@ -3441,6 +3695,7 @@ fn generation_affinity_map_name(id: &ServicePortId, sync_gen: u64) -> String {
 
 fn queue_add_affinity_map(
     ops: &mut Vec<NftOp>,
+    table_family: u8,
     table: &Arc<str>,
     name: &str,
     family: IpFamily,
@@ -3452,7 +3707,7 @@ fn queue_add_affinity_map(
     };
     let timeout_ms = u64::from(timeout_seconds).saturating_mul(1_000);
     ops.push(NftOp::AddSet {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         spec: SetSpec {
             name: name.to_owned(),
@@ -3470,6 +3725,7 @@ fn queue_add_affinity_map(
 #[allow(clippy::too_many_arguments)]
 fn queue_dnat_chain_with_sets(
     ops: &mut Vec<NftOp>,
+    caps: NftCapabilities,
     table: &Arc<str>,
     chain_name: &str,
     set_suffix: &str,
@@ -3480,48 +3736,58 @@ fn queue_dnat_chain_with_sets(
     masq_mode: MasqMode<'_>,
     created_sets: &mut Vec<String>,
 ) {
-    let ep_map_name = format!("ep_{set_suffix}");
+    let table_family = caps.table_family;
     let (data_type, data_len) = match family {
         IpFamily::V4 => (DATA_TYPE_ENDPOINT_V4, 8),
         IpFamily::V6 => (DATA_TYPE_ENDPOINT_V6, 20),
     };
 
-    ops.push(NftOp::AddSet {
-        family: NFPROTO_INET,
-        table: Arc::clone(table),
-        spec: SetSpec {
-            name: ep_map_name.clone(),
-            flags: NFT_SET_MAP,
-            key_type: TYPE_INTEGER,
-            key_len: 4,
-            data_type: Some(data_type),
-            data_len: Some(data_len),
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-    });
-    created_sets.push(ep_map_name.clone());
-
-    let mut elems = Vec::with_capacity(endpoints.len());
-    for (idx, &ep) in endpoints.iter().enumerate() {
-        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-        elems.push(SetElem {
-            key: SmallKey::from(idx_u32.to_ne_bytes()),
-            data: SetElemData::Value(encode_endpoint(ep)),
+    // Without `CONFIG_NFT_NUMGEN`, traffic pins to `endpoints[0]`: skip creating
+    // `ep_<suffix>` and emit a direct immediate DNAT rule instead of a constant-key
+    // map lookup on every connection.
+    let ep_map_name = if caps.numgen {
+        let name = format!("ep_{set_suffix}");
+        ops.push(NftOp::AddSet {
+            family: table_family,
+            table: Arc::clone(table),
+            spec: SetSpec {
+                name: name.clone(),
+                flags: NFT_SET_MAP,
+                key_type: TYPE_INTEGER,
+                key_len: 4,
+                data_type: Some(data_type),
+                data_len: Some(data_len),
+                timeout_ms: None,
+                gc_interval_ms: None,
+            },
         });
-    }
-    ops.push(NftOp::AddSetElems {
-        family: NFPROTO_INET,
-        table: Arc::clone(table),
-        set: ep_map_name.clone(),
-        elems,
-    });
+        created_sets.push(name.clone());
+
+        let mut elems = Vec::with_capacity(endpoints.len());
+        for (idx, &ep) in endpoints.iter().enumerate() {
+            let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+            elems.push(SetElem {
+                key: SmallKey::from(idx_u32.to_ne_bytes()),
+                data: SetElemData::Value(encode_endpoint(ep)),
+            });
+        }
+        ops.push(NftOp::AddSetElems {
+            family: table_family,
+            table: Arc::clone(table),
+            set: name.clone(),
+            elems,
+        });
+        Some(name)
+    } else {
+        None
+    };
 
     let active_ep_set = if let (SessionAffinity::ClientIp { timeout_seconds }, Some(aff_name)) =
         (session_affinity, affinity_map)
     {
         let valid_name = queue_active_ep_valid_set(
             ops,
+            table_family,
             table,
             set_suffix,
             data_type,
@@ -3539,7 +3805,7 @@ fn queue_dnat_chain_with_sets(
     };
 
     ops.push(NftOp::AddRegularChain {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         name: chain_name.to_owned(),
     });
@@ -3549,7 +3815,7 @@ fn queue_dnat_chain_with_sets(
         MasqMode::Always(bits) => Some(bits),
         MasqMode::NonPodViaChain(mark_chain) => {
             ops.push(NftOp::AddRule {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: table.to_string(),
                 chain: chain_name.to_owned(),
                 exprs: vec![NftExpr::ImmediateVerdict {
@@ -3562,11 +3828,11 @@ fn queue_dnat_chain_with_sets(
     };
 
     let modulus = u32::try_from(endpoints.len()).unwrap_or(1);
-    if let Some((aff_name, valid_set, timeout_ms)) = active_ep_set {
+    let affinity_update = if let Some((aff_name, valid_set, timeout_ms)) = active_ep_set {
         // Rule 1: sticky ClientIP hit on a still-active backend -> refresh timeout via
         // `dynset update`, then DNAT! Stale backends miss `valid_set` and fall through.
         ops.push(NftOp::AddRule {
-            family: NFPROTO_INET,
+            family: table_family,
             table: table.to_string(),
             chain: chain_name.to_owned(),
             exprs: build_affinity_lookup_dnat_rule(
@@ -3577,31 +3843,30 @@ fn queue_dnat_chain_with_sets(
                 inline_mark,
             ),
         });
-        // Rule 2: sticky miss -> select via numgen, record in dynamic timeout map, DNAT!
-        ops.push(NftOp::AddRule {
-            family: NFPROTO_INET,
-            table: table.to_string(),
-            chain: chain_name.to_owned(),
-            exprs: build_multi_dnat_rule(
-                family,
-                &ep_map_name,
-                modulus,
-                inline_mark,
-                Some((aff_name, timeout_ms)),
-            ),
-        });
+        Some((aff_name, timeout_ms))
     } else {
-        ops.push(NftOp::AddRule {
-            family: NFPROTO_INET,
-            table: table.to_string(),
-            chain: chain_name.to_owned(),
-            exprs: build_multi_dnat_rule(family, &ep_map_name, modulus, inline_mark, None),
-        });
-    }
+        None
+    };
+
+    let dnat_exprs = if let Some(ref map_name) = ep_map_name {
+        build_multi_dnat_rule(family, map_name, modulus, inline_mark, affinity_update)
+    } else if let Some(&first_ep) = endpoints.first() {
+        build_const_dnat_rule(family, first_ep, inline_mark, affinity_update)
+    } else {
+        return;
+    };
+    ops.push(NftOp::AddRule {
+        family: table_family,
+        table: table.to_string(),
+        chain: chain_name.to_owned(),
+        exprs: dnat_exprs,
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue_active_ep_valid_set(
     ops: &mut Vec<NftOp>,
+    table_family: u8,
     table: &Arc<str>,
     set_suffix: &str,
     data_type: u32,
@@ -3611,7 +3876,7 @@ fn queue_active_ep_valid_set(
 ) -> String {
     let valid_name = format!("epv_{set_suffix}");
     ops.push(NftOp::AddSet {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         spec: SetSpec {
             name: valid_name.clone(),
@@ -3633,7 +3898,7 @@ fn queue_active_ep_valid_set(
         })
         .collect();
     ops.push(NftOp::AddSetElems {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         set: valid_name.clone(),
         elems: valid_elems,
@@ -3644,24 +3909,28 @@ fn queue_active_ep_valid_set(
 fn queue_remove_dispatch_staged(
     cutover_deletes: &mut Vec<NftOp>,
     staged: &mut StagedPlan,
+    caps: NftCapabilities,
     table: &Arc<str>,
     gen_names: &GenerationNames,
     key: DispatchKey,
     prev: &InstalledDispatch,
 ) {
+    let table_family = caps.table_family;
     let key_bytes = encode_dispatch_small_key(key);
     match prev {
         InstalledDispatch::Reject => {
             cutover_deletes.push(NftOp::DeleteSetElems {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: Arc::clone(table),
-                set: gen_names.reject_set_for(key).to_owned(),
+                set: gen_names
+                    .reject_or_drop_set_for(key, caps.reject)
+                    .to_owned(),
                 keys: vec![key_bytes],
             });
         }
         InstalledDispatch::Drop => {
             cutover_deletes.push(NftOp::DeleteSetElems {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: Arc::clone(table),
                 set: gen_names.drop_set_for(key).to_owned(),
                 keys: vec![key_bytes],
@@ -3669,7 +3938,7 @@ fn queue_remove_dispatch_staged(
         }
         InstalledDispatch::SingleDnat(_) => {
             cutover_deletes.push(NftOp::DeleteSetElems {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: Arc::clone(table),
                 set: gen_names.single_dnat_set_for(key.family()).to_owned(),
                 keys: vec![key_bytes],
@@ -3682,16 +3951,18 @@ fn queue_remove_dispatch_staged(
             also_in_reject_set,
         } => {
             cutover_deletes.push(NftOp::DeleteSetElems {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: Arc::clone(table),
                 set: gen_names.vmap_set_for(key).to_owned(),
                 keys: vec![key_bytes.clone()],
             });
             if *also_in_reject_set {
                 cutover_deletes.push(NftOp::DeleteSetElems {
-                    family: NFPROTO_INET,
+                    family: table_family,
                     table: Arc::clone(table),
-                    set: gen_names.reject_set_for(key).to_owned(),
+                    set: gen_names
+                        .reject_or_drop_set_for(key, caps.reject)
+                        .to_owned(),
                     keys: vec![key_bytes],
                 });
             }
@@ -3710,10 +3981,13 @@ fn queue_remove_dispatch_staged(
 
 fn queue_hairpin_diff(
     ops: &mut Vec<NftOp>,
+    caps: NftCapabilities,
     table: &Arc<str>,
     gen_names: &GenerationNames,
     diff: &ProxyDiff,
 ) {
+    let table_family = caps.table_family;
+    let ipv6 = caps.supports_ipv6();
     if !diff.hairpin_v4_added.is_empty() {
         let elems: Vec<SetElem> = diff
             .hairpin_v4_added
@@ -3724,7 +3998,7 @@ fn queue_hairpin_diff(
             })
             .collect();
         ops.push(NftOp::AddSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             set: gen_names.hairpin_v4.clone(),
             elems,
@@ -3737,13 +4011,13 @@ fn queue_hairpin_diff(
             .map(|&ip| SmallKey::from(encode_hairpin_v4(ip)))
             .collect();
         ops.push(NftOp::DeleteSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             set: gen_names.hairpin_v4.clone(),
             keys,
         });
     }
-    if !diff.hairpin_v6_added.is_empty() {
+    if ipv6 && !diff.hairpin_v6_added.is_empty() {
         let elems: Vec<SetElem> = diff
             .hairpin_v6_added
             .iter()
@@ -3753,20 +4027,20 @@ fn queue_hairpin_diff(
             })
             .collect();
         ops.push(NftOp::AddSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             set: gen_names.hairpin_v6.clone(),
             elems,
         });
     }
-    if !diff.hairpin_v6_removed.is_empty() {
+    if ipv6 && !diff.hairpin_v6_removed.is_empty() {
         let keys: Vec<SmallKey> = diff
             .hairpin_v6_removed
             .iter()
             .map(|&ip| SmallKey::from(encode_hairpin_v6(ip)))
             .collect();
         ops.push(NftOp::DeleteSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             set: gen_names.hairpin_v6.clone(),
             keys,
@@ -3776,11 +4050,13 @@ fn queue_hairpin_diff(
 
 fn queue_hairpin_adds(
     ops: &mut Vec<NftOp>,
+    caps: NftCapabilities,
     table: &Arc<str>,
     gen_names: &GenerationNames,
     v4: &BTreeSet<Ipv4Addr>,
     v6: &BTreeSet<Ipv6Addr>,
 ) {
+    let table_family = caps.table_family;
     if !v4.is_empty() {
         let elems = v4
             .iter()
@@ -3790,13 +4066,13 @@ fn queue_hairpin_adds(
             })
             .collect();
         ops.push(NftOp::AddSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             set: gen_names.hairpin_v4.clone(),
             elems,
         });
     }
-    if !v6.is_empty() {
+    if caps.supports_ipv6() && !v6.is_empty() {
         let elems = v6
             .iter()
             .map(|&ip| SetElem {
@@ -3805,7 +4081,7 @@ fn queue_hairpin_adds(
             })
             .collect();
         ops.push(NftOp::AddSetElems {
-            family: NFPROTO_INET,
+            family: table_family,
             table: Arc::clone(table),
             set: gen_names.hairpin_v6.clone(),
             elems,
@@ -3814,49 +4090,42 @@ fn queue_hairpin_adds(
 }
 
 #[allow(clippy::too_many_lines)]
-fn base_set_specs(gen_names: &GenerationNames) -> [SetSpec; 18] {
-    [
-        SetSpec {
-            name: gen_names.svc_dnat_single_v4.clone(),
-            flags: NFT_SET_MAP,
-            key_type: KEY_TYPE_SVC_V4,
-            key_len: 12,
-            data_type: Some(DATA_TYPE_ENDPOINT_V4),
-            data_len: Some(8),
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.svc_dnat_single_v6.clone(),
-            flags: NFT_SET_MAP,
-            key_type: KEY_TYPE_SVC_V6,
-            key_len: 24,
-            data_type: Some(DATA_TYPE_ENDPOINT_V6),
-            data_len: Some(20),
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.svc_vmap_v4.clone(),
-            flags: NFT_SET_MAP,
-            key_type: KEY_TYPE_SVC_V4,
-            key_len: 12,
-            data_type: Some(NFT_DATA_VERDICT),
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.svc_vmap_v6.clone(),
-            flags: NFT_SET_MAP,
-            key_type: KEY_TYPE_SVC_V6,
-            key_len: 24,
-            data_type: Some(NFT_DATA_VERDICT),
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
+fn queue_base_sets(
+    ops: &mut Vec<NftOp>,
+    table: &Arc<str>,
+    gen_names: &GenerationNames,
+    caps: NftCapabilities,
+) {
+    let table_family = caps.table_family;
+    let mut push = |spec: SetSpec| {
+        ops.push(NftOp::AddSet {
+            family: table_family,
+            table: Arc::clone(table),
+            spec,
+        });
+    };
+    push(SetSpec {
+        name: gen_names.svc_dnat_single_v4.clone(),
+        flags: NFT_SET_MAP,
+        key_type: KEY_TYPE_SVC_V4,
+        key_len: 12,
+        data_type: Some(DATA_TYPE_ENDPOINT_V4),
+        data_len: Some(8),
+        timeout_ms: None,
+        gc_interval_ms: None,
+    });
+    push(SetSpec {
+        name: gen_names.svc_vmap_v4.clone(),
+        flags: NFT_SET_MAP,
+        key_type: KEY_TYPE_SVC_V4,
+        key_len: 12,
+        data_type: Some(NFT_DATA_VERDICT),
+        data_len: None,
+        timeout_ms: None,
+        gc_interval_ms: None,
+    });
+    if caps.reject {
+        push(SetSpec {
             name: gen_names.svc_reject_v4.clone(),
             flags: 0,
             key_type: KEY_TYPE_SVC_V4,
@@ -3865,58 +4134,30 @@ fn base_set_specs(gen_names: &GenerationNames) -> [SetSpec; 18] {
             data_len: None,
             timeout_ms: None,
             gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.svc_reject_v6.clone(),
-            flags: 0,
-            key_type: KEY_TYPE_SVC_V6,
-            key_len: 24,
-            data_type: None,
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.svc_drop_v4.clone(),
-            flags: 0,
-            key_type: KEY_TYPE_SVC_V4,
-            key_len: 12,
-            data_type: None,
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.svc_drop_v6.clone(),
-            flags: 0,
-            key_type: KEY_TYPE_SVC_V6,
-            key_len: 24,
-            data_type: None,
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.nodeport_vmap_v4.clone(),
-            flags: NFT_SET_MAP,
-            key_type: KEY_TYPE_NODEPORT,
-            key_len: 8,
-            data_type: Some(NFT_DATA_VERDICT),
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.nodeport_vmap_v6.clone(),
-            flags: NFT_SET_MAP,
-            key_type: KEY_TYPE_NODEPORT,
-            key_len: 8,
-            data_type: Some(NFT_DATA_VERDICT),
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
+        });
+    }
+    push(SetSpec {
+        name: gen_names.svc_drop_v4.clone(),
+        flags: 0,
+        key_type: KEY_TYPE_SVC_V4,
+        key_len: 12,
+        data_type: None,
+        data_len: None,
+        timeout_ms: None,
+        gc_interval_ms: None,
+    });
+    push(SetSpec {
+        name: gen_names.nodeport_vmap_v4.clone(),
+        flags: NFT_SET_MAP,
+        key_type: KEY_TYPE_NODEPORT,
+        key_len: 8,
+        data_type: Some(NFT_DATA_VERDICT),
+        data_len: None,
+        timeout_ms: None,
+        gc_interval_ms: None,
+    });
+    if caps.reject {
+        push(SetSpec {
             name: gen_names.nodeport_reject_v4.clone(),
             flags: 0,
             key_type: KEY_TYPE_NODEPORT,
@@ -3925,28 +4166,104 @@ fn base_set_specs(gen_names: &GenerationNames) -> [SetSpec; 18] {
             data_len: None,
             timeout_ms: None,
             gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.nodeport_reject_v6.clone(),
+        });
+    }
+    push(SetSpec {
+        name: gen_names.nodeport_drop_v4.clone(),
+        flags: 0,
+        key_type: KEY_TYPE_NODEPORT,
+        key_len: 8,
+        data_type: None,
+        data_len: None,
+        timeout_ms: None,
+        gc_interval_ms: None,
+    });
+    push(SetSpec {
+        name: gen_names.nodeport_addrs_v4.clone(),
+        flags: 0,
+        key_type: TYPE_IPADDR,
+        key_len: 4,
+        data_type: None,
+        data_len: None,
+        timeout_ms: None,
+        gc_interval_ms: None,
+    });
+    push(SetSpec {
+        name: gen_names.hairpin_v4.clone(),
+        flags: 0,
+        key_type: KEY_TYPE_HAIRPIN_V4,
+        key_len: 8,
+        data_type: None,
+        data_len: None,
+        timeout_ms: None,
+        gc_interval_ms: None,
+    });
+    if caps.supports_ipv6() {
+        push(SetSpec {
+            name: gen_names.svc_dnat_single_v6.clone(),
+            flags: NFT_SET_MAP,
+            key_type: KEY_TYPE_SVC_V6,
+            key_len: 24,
+            data_type: Some(DATA_TYPE_ENDPOINT_V6),
+            data_len: Some(20),
+            timeout_ms: None,
+            gc_interval_ms: None,
+        });
+        push(SetSpec {
+            name: gen_names.svc_vmap_v6.clone(),
+            flags: NFT_SET_MAP,
+            key_type: KEY_TYPE_SVC_V6,
+            key_len: 24,
+            data_type: Some(NFT_DATA_VERDICT),
+            data_len: None,
+            timeout_ms: None,
+            gc_interval_ms: None,
+        });
+        if caps.reject {
+            push(SetSpec {
+                name: gen_names.svc_reject_v6.clone(),
+                flags: 0,
+                key_type: KEY_TYPE_SVC_V6,
+                key_len: 24,
+                data_type: None,
+                data_len: None,
+                timeout_ms: None,
+                gc_interval_ms: None,
+            });
+        }
+        push(SetSpec {
+            name: gen_names.svc_drop_v6.clone(),
             flags: 0,
-            key_type: KEY_TYPE_NODEPORT,
-            key_len: 8,
+            key_type: KEY_TYPE_SVC_V6,
+            key_len: 24,
             data_type: None,
             data_len: None,
             timeout_ms: None,
             gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.nodeport_drop_v4.clone(),
-            flags: 0,
+        });
+        push(SetSpec {
+            name: gen_names.nodeport_vmap_v6.clone(),
+            flags: NFT_SET_MAP,
             key_type: KEY_TYPE_NODEPORT,
             key_len: 8,
-            data_type: None,
+            data_type: Some(NFT_DATA_VERDICT),
             data_len: None,
             timeout_ms: None,
             gc_interval_ms: None,
-        },
-        SetSpec {
+        });
+        if caps.reject {
+            push(SetSpec {
+                name: gen_names.nodeport_reject_v6.clone(),
+                flags: 0,
+                key_type: KEY_TYPE_NODEPORT,
+                key_len: 8,
+                data_type: None,
+                data_len: None,
+                timeout_ms: None,
+                gc_interval_ms: None,
+            });
+        }
+        push(SetSpec {
             name: gen_names.nodeport_drop_v6.clone(),
             flags: 0,
             key_type: KEY_TYPE_NODEPORT,
@@ -3955,18 +4272,8 @@ fn base_set_specs(gen_names: &GenerationNames) -> [SetSpec; 18] {
             data_len: None,
             timeout_ms: None,
             gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.nodeport_addrs_v4.clone(),
-            flags: 0,
-            key_type: TYPE_IPADDR,
-            key_len: 4,
-            data_type: None,
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
+        });
+        push(SetSpec {
             name: gen_names.nodeport_addrs_v6.clone(),
             flags: 0,
             key_type: TYPE_IP6ADDR,
@@ -3975,18 +4282,8 @@ fn base_set_specs(gen_names: &GenerationNames) -> [SetSpec; 18] {
             data_len: None,
             timeout_ms: None,
             gc_interval_ms: None,
-        },
-        SetSpec {
-            name: gen_names.hairpin_v4.clone(),
-            flags: 0,
-            key_type: KEY_TYPE_HAIRPIN_V4,
-            key_len: 8,
-            data_type: None,
-            data_len: None,
-            timeout_ms: None,
-            gc_interval_ms: None,
-        },
-        SetSpec {
+        });
+        push(SetSpec {
             name: gen_names.hairpin_v6.clone(),
             flags: 0,
             key_type: KEY_TYPE_HAIRPIN_V6,
@@ -3995,12 +4292,13 @@ fn base_set_specs(gen_names: &GenerationNames) -> [SetSpec; 18] {
             data_len: None,
             timeout_ms: None,
             gc_interval_ms: None,
-        },
-    ]
+        });
+    }
 }
 
 fn queue_mark_masq_helper_chain(
     ops: &mut Vec<NftOp>,
+    table_family: u8,
     table: &Arc<str>,
     chain: &str,
     family: IpFamily,
@@ -4008,7 +4306,7 @@ fn queue_mark_masq_helper_chain(
     mark: u32,
 ) {
     ops.push(NftOp::AddRegularChain {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         name: chain.to_owned(),
     });
@@ -4021,7 +4319,7 @@ fn queue_mark_masq_helper_chain(
                 chain: None,
             });
             ops.push(NftOp::AddRule {
-                family: NFPROTO_INET,
+                family: table_family,
                 table: table.to_string(),
                 chain: chain.to_owned(),
                 exprs,
@@ -4031,7 +4329,7 @@ fn queue_mark_masq_helper_chain(
     let mut mark_exprs = Vec::with_capacity(4);
     push_bitwise_or_mark(&mut mark_exprs, NFT_REG_1, mark);
     ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
+        family: table_family,
         table: table.to_string(),
         chain: chain.to_owned(),
         exprs: mark_exprs,
@@ -4040,6 +4338,7 @@ fn queue_mark_masq_helper_chain(
 
 fn queue_single_dnat_helper_chain(
     ops: &mut Vec<NftOp>,
+    table_family: u8,
     table: &Arc<str>,
     gen_names: &GenerationNames,
     family: IpFamily,
@@ -4050,14 +4349,14 @@ fn queue_single_dnat_helper_chain(
         IpFamily::V6 => &gen_names.dnat_single_v6,
     };
     ops.push(NftOp::AddRegularChain {
-        family: NFPROTO_INET,
+        family: table_family,
         table: Arc::clone(table),
         name: chain.clone(),
     });
     if has_cluster_cidrs {
         let mark_chain = gen_names.mark_masq_chain_for(family);
         ops.push(NftOp::AddRule {
-            family: NFPROTO_INET,
+            family: table_family,
             table: table.to_string(),
             chain: chain.clone(),
             exprs: vec![NftExpr::ImmediateVerdict {
@@ -4067,868 +4366,21 @@ fn queue_single_dnat_helper_chain(
         });
     }
     ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
+        family: table_family,
         table: table.to_string(),
         chain: chain.clone(),
-        exprs: build_vip_single_dnat_rule(family, gen_names, None),
+        exprs: build_vip_single_dnat_rule(family, gen_names, None, table_family),
     });
 }
 
-fn push_nfproto_match(exprs: &mut Vec<NftExpr>, family: IpFamily) {
-    let nfproto = match family {
-        IpFamily::V4 => NFPROTO_IPV4,
-        IpFamily::V6 => NFPROTO_IPV6,
-    };
-    exprs.push(NftExpr::MetaLoad {
-        key: NFT_META_NFPROTO,
-        dreg: NFT_REG_1,
-    });
-    exprs.push(NftExpr::Cmp {
-        sreg: NFT_REG_1,
-        op: NFT_CMP_EQ,
-        data: vec![nfproto],
-    });
-}
-
-fn push_vip_key_load(exprs: &mut Vec<NftExpr>, family: IpFamily) {
-    push_nfproto_match(exprs, family);
-    match family {
-        IpFamily::V4 => {
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 16,
-                len: 4,
-                dreg: NFT_REG_1,
-            });
-            exprs.push(NftExpr::MetaLoad {
-                key: NFT_META_L4PROTO,
-                dreg: NFT_REG32_01,
-            });
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_TRANSPORT_HEADER,
-                offset: 2,
-                len: 2,
-                dreg: NFT_REG32_02,
-            });
-        }
-        IpFamily::V6 => {
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 24,
-                len: 16,
-                dreg: NFT_REG_1,
-            });
-            exprs.push(NftExpr::MetaLoad {
-                key: NFT_META_L4PROTO,
-                dreg: NFT_REG32_04,
-            });
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_TRANSPORT_HEADER,
-                offset: 2,
-                len: 2,
-                dreg: NFT_REG32_05,
-            });
-        }
-    }
-}
-
-fn push_nodeport_match_prefix(
-    exprs: &mut Vec<NftExpr>,
-    family: IpFamily,
-    gen_names: &GenerationNames,
-    tailscale: &TailscaleConfig,
-    has_explicit_np_addrs: bool,
-) -> Result<(), NftError> {
-    push_nfproto_match(exprs, family);
-    // Exclude Tailscale incoming interface (`iifname != tailscale0`) AND CGNAT/ULA
-    // destination addresses from NodePort interception!
-    if tailscale.exclude_cgnat_from_nodeport {
-        exprs.push(NftExpr::MetaLoad {
-            key: NFT_META_IIFNAME,
-            dreg: NFT_REG_1,
-        });
-        exprs.push(NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_NEQ,
-            data: encode_ifname16(&tailscale.interface)?,
-        });
-        match family {
-            IpFamily::V4 => {
-                exprs.push(NftExpr::PayloadLoad {
-                    base: NFT_PAYLOAD_NETWORK_HEADER,
-                    offset: 16,
-                    len: 4,
-                    dreg: NFT_REG_1,
-                });
-                exprs.push(NftExpr::BitwiseMaskXor {
-                    sreg: NFT_REG_1,
-                    dreg: NFT_REG_1,
-                    len: 4,
-                    mask: tailscale.cgnat_v4.mask().to_be_bytes().to_vec(),
-                    xor: vec![0; 4],
-                });
-                exprs.push(NftExpr::Cmp {
-                    sreg: NFT_REG_1,
-                    op: NFT_CMP_NEQ,
-                    data: tailscale.cgnat_v4.network().octets().to_vec(),
-                });
-            }
-            IpFamily::V6 => {
-                exprs.push(NftExpr::PayloadLoad {
-                    base: NFT_PAYLOAD_NETWORK_HEADER,
-                    offset: 24,
-                    len: 16,
-                    dreg: NFT_REG_1,
-                });
-                exprs.push(NftExpr::BitwiseMaskXor {
-                    sreg: NFT_REG_1,
-                    dreg: NFT_REG_1,
-                    len: 16,
-                    mask: tailscale.cgnat_v6.mask().to_be_bytes().to_vec(),
-                    xor: vec![0; 16],
-                });
-                exprs.push(NftExpr::Cmp {
-                    sreg: NFT_REG_1,
-                    op: NFT_CMP_NEQ,
-                    data: tailscale.cgnat_v6.network().octets().to_vec(),
-                });
-            }
-        }
-    }
-
-    if has_explicit_np_addrs {
-        // Match destination IP strictly against configured `@nodeport_addrs_v{4,6}`!
-        let (offset, len, addr_set) = match family {
-            IpFamily::V4 => (16, 4, gen_names.nodeport_addrs_v4.as_str()),
-            IpFamily::V6 => (24, 16, gen_names.nodeport_addrs_v6.as_str()),
-        };
-        exprs.push(NftExpr::PayloadLoad {
-            base: NFT_PAYLOAD_NETWORK_HEADER,
-            offset,
-            len,
-            dreg: NFT_REG_1,
-        });
-        exprs.push(NftExpr::Lookup {
-            set: addr_set.to_owned(),
-            sreg: NFT_REG_1,
-            dreg: None,
-            flags: None,
-        });
-    } else {
-        // `fib daddr type == RTN_LOCAL` (endian-safe 4-byte host-order `u32` compare).
-        exprs.push(NftExpr::Fib {
-            dreg: NFT_REG_1,
-            result: NFT_FIB_RESULT_ADDRTYPE,
-            flags: NFTA_FIB_F_DADDR,
-        });
-        exprs.push(NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: u32::from(RTN_LOCAL).to_ne_bytes().to_vec(),
-        });
-    }
-
-    // NodePort lookup key: `meta l4proto . th dport` (8 B in REG_1..REG32_01).
-    exprs.push(NftExpr::MetaLoad {
-        key: NFT_META_L4PROTO,
-        dreg: NFT_REG_1,
-    });
-    exprs.push(NftExpr::PayloadLoad {
-        base: NFT_PAYLOAD_TRANSPORT_HEADER,
-        offset: 2,
-        len: 2,
-        dreg: NFT_REG32_01,
-    });
-    Ok(())
-}
-
-fn push_bitwise_or_mark(exprs: &mut Vec<NftExpr>, reg: u32, bits: u32) {
-    let (mask, xor) = nft_bitwise_or_params(bits);
-    exprs.push(NftExpr::MetaLoad {
-        key: NFT_META_MARK,
-        dreg: reg,
-    });
-    exprs.push(NftExpr::BitwiseMaskXor {
-        sreg: reg,
-        dreg: reg,
-        len: 4,
-        mask: mask.to_ne_bytes().to_vec(),
-        xor: xor.to_ne_bytes().to_vec(),
-    });
-    exprs.push(NftExpr::MetaSet {
-        key: NFT_META_MARK,
-        sreg: reg,
-    });
-}
-
-fn push_masked_mark_eq(exprs: &mut Vec<NftExpr>, reg: u32, mask: u32, expected: u32) {
-    let (m, x) = nft_bitwise_and_params(mask);
-    exprs.push(NftExpr::MetaLoad {
-        key: NFT_META_MARK,
-        dreg: reg,
-    });
-    exprs.push(NftExpr::BitwiseMaskXor {
-        sreg: reg,
-        dreg: reg,
-        len: 4,
-        mask: m.to_ne_bytes().to_vec(),
-        xor: x.to_ne_bytes().to_vec(),
-    });
-    exprs.push(NftExpr::Cmp {
-        sreg: reg,
-        op: NFT_CMP_EQ,
-        data: expected.to_ne_bytes().to_vec(),
-    });
-}
-
-fn push_dnat_from_reg1(exprs: &mut Vec<NftExpr>, family: IpFamily, mark: Option<u32>) {
-    let (nfproto, proto_reg, mark_reg) = match family {
-        IpFamily::V4 => (u32::from(NFPROTO_IPV4), NFT_REG32_01, NFT_REG32_02),
-        IpFamily::V6 => (u32::from(NFPROTO_IPV6), NFT_REG32_04, NFT_REG32_05),
-    };
-    if let Some(bits) = mark {
-        push_bitwise_or_mark(exprs, mark_reg, bits);
-    }
-    exprs.push(NftExpr::Counter);
-    exprs.push(NftExpr::Nat {
-        nat_type: NFT_NAT_DNAT,
-        family: nfproto,
-        addr_min_reg: NFT_REG_1,
-        proto_min_reg: Some(proto_reg),
-        flags: None,
-    });
-}
-
-fn build_vip_vmap_rule(family: IpFamily, gen_names: &GenerationNames) -> Vec<NftExpr> {
-    let set = match family {
-        IpFamily::V4 => gen_names.svc_vmap_v4.as_str(),
-        IpFamily::V6 => gen_names.svc_vmap_v6.as_str(),
-    };
-    let mut exprs = Vec::with_capacity(8);
-    push_vip_key_load(&mut exprs, family);
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: Some(NFT_REG_VERDICT),
-        flags: None,
-    });
-    exprs
-}
-
-fn build_vip_single_dnat_dispatch_rule(
-    family: IpFamily,
-    gen_names: &GenerationNames,
-    has_cluster_cidrs: bool,
-) -> Vec<NftExpr> {
-    if !has_cluster_cidrs {
-        return build_vip_single_dnat_rule(family, gen_names, None);
-    }
-    let (set, target_chain) = match family {
-        IpFamily::V4 => (
-            gen_names.svc_dnat_single_v4.as_str(),
-            gen_names.dnat_single_v4.as_str(),
-        ),
-        IpFamily::V6 => (
-            gen_names.svc_dnat_single_v6.as_str(),
-            gen_names.dnat_single_v6.as_str(),
-        ),
-    };
-    let mut exprs = Vec::with_capacity(8);
-    push_vip_key_load(&mut exprs, family);
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: None,
-        flags: None,
-    });
-    exprs.push(NftExpr::ImmediateVerdict {
-        code: NFT_GOTO,
-        chain: Some(target_chain.to_owned()),
-    });
-    exprs
-}
-
-fn build_vip_single_dnat_rule(
-    family: IpFamily,
-    gen_names: &GenerationNames,
-    mark: Option<u32>,
-) -> Vec<NftExpr> {
-    let set = gen_names.single_dnat_set_for(family);
-    let mut exprs = Vec::with_capacity(12);
-    push_vip_key_load(&mut exprs, family);
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: Some(NFT_REG_1),
-        flags: None,
-    });
-    push_dnat_from_reg1(&mut exprs, family, mark);
-    exprs
-}
-
-/// `meta l4proto tcp ip daddr 127.0.0.0/8 return` (`ip6 daddr ::1`): the
-/// userspace proxy's listener takes the connection, not the NodePort rules.
-fn build_localhost_tcp_return_rule(family: IpFamily) -> Vec<NftExpr> {
-    let mut exprs = Vec::with_capacity(8);
-    push_nfproto_match(&mut exprs, family);
-    exprs.push(NftExpr::MetaLoad {
-        key: NFT_META_L4PROTO,
-        dreg: NFT_REG_1,
-    });
-    exprs.push(NftExpr::Cmp {
-        sreg: NFT_REG_1,
-        op: NFT_CMP_EQ,
-        data: vec![Protocol::Tcp.number()],
-    });
-    let (offset, prefix) = match family {
-        IpFamily::V4 => (16, vec![127]),
-        IpFamily::V6 => (24, Ipv6Addr::LOCALHOST.octets().to_vec()),
-    };
-    exprs.push(NftExpr::PayloadLoad {
-        base: NFT_PAYLOAD_NETWORK_HEADER,
-        offset,
-        // 127.0.0.0/8 is the first address byte.
-        len: if family == IpFamily::V4 { 1 } else { 16 },
-        dreg: NFT_REG_1,
-    });
-    exprs.push(NftExpr::Cmp {
-        sreg: NFT_REG_1,
-        op: NFT_CMP_EQ,
-        data: prefix,
-    });
-    exprs.push(NftExpr::ImmediateVerdict {
-        code: NFT_RETURN,
-        chain: None,
-    });
-    exprs
-}
-
-fn build_nodeport_vmap_rule(
-    family: IpFamily,
-    gen_names: &GenerationNames,
-    tailscale: &TailscaleConfig,
-    has_explicit_np_addrs: bool,
-) -> Result<Vec<NftExpr>, NftError> {
-    let set = match family {
-        IpFamily::V4 => gen_names.nodeport_vmap_v4.as_str(),
-        IpFamily::V6 => gen_names.nodeport_vmap_v6.as_str(),
-    };
-    let mut exprs = Vec::with_capacity(16);
-    push_nodeport_match_prefix(
-        &mut exprs,
-        family,
-        gen_names,
-        tailscale,
-        has_explicit_np_addrs,
-    )?;
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: Some(NFT_REG_VERDICT),
-        flags: None,
-    });
-    Ok(exprs)
-}
-
-fn build_affinity_lookup_dnat_rule(
-    family: IpFamily,
-    aff_map: &str,
-    valid_ep_set: &str,
-    timeout_ms: u64,
-    mark: Option<u32>,
-) -> Vec<NftExpr> {
-    let mut exprs = Vec::with_capacity(12);
-    let (offset, len, key_reg) = match family {
-        IpFamily::V4 => (12, 4, NFT_REG_2),
-        IpFamily::V6 => (8, 16, NFT_REG32_05),
-    };
-    // 1. Load client source IP into `key_reg` (non-overlapping with backend in `REG_1`).
-    exprs.push(NftExpr::PayloadLoad {
-        base: NFT_PAYLOAD_NETWORK_HEADER,
-        offset,
-        len,
-        dreg: key_reg,
-    });
-    // 2. Look up sticky backend `(ip . port)` in stable `@aff_<short_id>` -> `REG_1`.
-    exprs.push(NftExpr::Lookup {
-        set: aff_map.to_owned(),
-        sreg: key_reg,
-        dreg: Some(NFT_REG_1),
-        flags: None,
-    });
-    // 3. Verify sticky backend is still an active endpoint in `@epv_<suffix>` (stale
-    //    entries fail here and fall through to Rule 2 to pick & record a healthy backend!).
-    exprs.push(NftExpr::Lookup {
-        set: valid_ep_set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: None,
-        flags: None,
-    });
-    // 4. Refresh sticky entry timeout on hit before DNAT!
-    exprs.push(NftExpr::Dynset {
-        set: aff_map.to_owned(),
-        op: NFT_DYNSET_OP_UPDATE,
-        sreg_key: key_reg,
-        sreg_data: Some(NFT_REG_1),
-        timeout_ms: Some(timeout_ms),
-    });
-    push_dnat_from_reg1(&mut exprs, family, mark);
-    exprs
-}
-
-fn build_multi_dnat_rule(
-    family: IpFamily,
-    ep_map: &str,
-    modulus: u32,
-    mark: Option<u32>,
-    affinity_update: Option<(&str, u64)>,
-) -> Vec<NftExpr> {
-    let mut exprs = Vec::with_capacity(12);
-    if modulus <= 1 {
-        exprs.push(NftExpr::ImmediateValue {
-            dreg: NFT_REG_1,
-            data: 0u32.to_ne_bytes().to_vec(),
-        });
-    } else {
-        exprs.push(NftExpr::Numgen {
-            dreg: NFT_REG_1,
-            modulus,
-            ng_type: NFT_NG_INCREMENTAL,
-            offset: 0,
-        });
-    }
-    exprs.push(NftExpr::Lookup {
-        set: ep_map.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: Some(NFT_REG_1),
-        flags: None,
-    });
-    if let Some((aff_map, timeout_ms)) = affinity_update {
-        let (offset, len, key_reg) = match family {
-            IpFamily::V4 => (12, 4, NFT_REG_2),
-            IpFamily::V6 => (8, 16, NFT_REG32_05),
-        };
-        exprs.push(NftExpr::PayloadLoad {
-            base: NFT_PAYLOAD_NETWORK_HEADER,
-            offset,
-            len,
-            dreg: key_reg,
-        });
-        exprs.push(NftExpr::Dynset {
-            set: aff_map.to_owned(),
-            op: NFT_DYNSET_OP_UPDATE,
-            sreg_key: key_reg,
-            sreg_data: Some(NFT_REG_1),
-            timeout_ms: Some(timeout_ms),
-        });
-    }
-    push_dnat_from_reg1(&mut exprs, family, mark);
-    exprs
-}
-
-fn build_saddr_cidr_match_exprs(family: IpFamily, cidr: IpCidr, op: u32) -> Option<Vec<NftExpr>> {
-    match (family, cidr) {
-        (IpFamily::V4, IpCidr::V4(c)) => Some(vec![
-            NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 12,
-                len: 4,
-                dreg: NFT_REG_1,
-            },
-            NftExpr::BitwiseMaskXor {
-                sreg: NFT_REG_1,
-                dreg: NFT_REG_1,
-                len: 4,
-                mask: c.mask().to_be_bytes().to_vec(),
-                xor: vec![0; 4],
-            },
-            NftExpr::Cmp {
-                sreg: NFT_REG_1,
-                op,
-                data: c.network().octets().to_vec(),
-            },
-        ]),
-        (IpFamily::V6, IpCidr::V6(c)) => Some(vec![
-            NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 8,
-                len: 16,
-                dreg: NFT_REG_1,
-            },
-            NftExpr::BitwiseMaskXor {
-                sreg: NFT_REG_1,
-                dreg: NFT_REG_1,
-                len: 16,
-                mask: c.mask().to_be_bytes().to_vec(),
-                xor: vec![0; 16],
-            },
-            NftExpr::Cmp {
-                sreg: NFT_REG_1,
-                op,
-                data: c.network().octets().to_vec(),
-            },
-        ]),
-        _ => None,
-    }
-}
-
-/// Emits union-semantics `loadBalancerSourceRanges` allowlist rules inside `fw_chain`:
-/// * Any packet matching ANY allowed CIDR executes `NFT_GOTO target_dnat_chain`.
-/// * Any packet matching NONE falls to the final rule and is explicitly DROPPED (`NF_DROP`).
-fn queue_source_range_allowlist_rules(
-    ops: &mut Vec<NftOp>,
-    table: &str,
-    fw_chain: &str,
-    target_dnat_chain: &str,
-    family: IpFamily,
-    source_ranges: &[IpCidr],
-) {
-    for &cidr in source_ranges {
-        if let Some(mut exprs) = build_saddr_cidr_match_exprs(family, cidr, NFT_CMP_EQ) {
-            exprs.push(NftExpr::ImmediateVerdict {
-                code: NFT_GOTO,
-                chain: Some(target_dnat_chain.to_owned()),
-            });
-            ops.push(NftOp::AddRule {
-                family: NFPROTO_INET,
-                table: table.to_owned(),
-                chain: fw_chain.to_owned(),
-                exprs,
-            });
-        }
-    }
-    ops.push(NftOp::AddRule {
-        family: NFPROTO_INET,
-        table: table.to_owned(),
-        chain: fw_chain.to_owned(),
-        exprs: vec![
-            NftExpr::Counter,
-            NftExpr::ImmediateVerdict {
-                code: NF_DROP,
-                chain: None,
-            },
-        ],
-    });
-}
-
-fn build_fwmark_masq_rule(mark: u32) -> Vec<NftExpr> {
-    let mut exprs = Vec::with_capacity(6);
-    push_masked_mark_eq(&mut exprs, NFT_REG_1, mark, mark);
-    exprs.push(NftExpr::Counter);
-    exprs.push(NftExpr::Masq { flags: None });
-    exprs
-}
-
-fn build_hairpin_masq_rule(family: IpFamily, gen_names: &GenerationNames) -> Vec<NftExpr> {
-    let (ct_mask, ct_xor) = nft_bitwise_and_params(IPS_DST_NAT);
-    let mut exprs = vec![
-        NftExpr::CtLoad {
-            key: NFT_CT_STATUS,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::BitwiseMaskXor {
-            sreg: NFT_REG_1,
-            dreg: NFT_REG_1,
-            len: 4,
-            mask: ct_mask.to_ne_bytes().to_vec(),
-            xor: ct_xor.to_ne_bytes().to_vec(),
-        },
-        NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_NEQ,
-            data: 0u32.to_ne_bytes().to_vec(),
-        },
-    ];
-    push_nfproto_match(&mut exprs, family);
-    match family {
-        IpFamily::V4 => {
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 12,
-                len: 4,
-                dreg: NFT_REG_1,
-            });
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 16,
-                len: 4,
-                dreg: NFT_REG32_01,
-            });
-            exprs.push(NftExpr::Lookup {
-                set: gen_names.hairpin_v4.clone(),
-                sreg: NFT_REG_1,
-                dreg: None,
-                flags: None,
-            });
-        }
-        IpFamily::V6 => {
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 8,
-                len: 16,
-                dreg: NFT_REG_1,
-            });
-            exprs.push(NftExpr::PayloadLoad {
-                base: NFT_PAYLOAD_NETWORK_HEADER,
-                offset: 24,
-                len: 16,
-                dreg: NFT_REG_2,
-            });
-            exprs.push(NftExpr::Lookup {
-                set: gen_names.hairpin_v6.clone(),
-                sreg: NFT_REG_1,
-                dreg: None,
-                flags: None,
-            });
-        }
-    }
-    exprs.push(NftExpr::Counter);
-    exprs.push(NftExpr::Masq { flags: None });
-    exprs
-}
-
-fn build_vip_drop_rule(family: IpFamily, gen_names: &GenerationNames) -> Vec<NftExpr> {
-    let set = match family {
-        IpFamily::V4 => gen_names.svc_drop_v4.as_str(),
-        IpFamily::V6 => gen_names.svc_drop_v6.as_str(),
-    };
-    let mut exprs = Vec::with_capacity(10);
-    push_vip_key_load(&mut exprs, family);
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: None,
-        flags: None,
-    });
-    exprs.push(NftExpr::Counter);
-    exprs.push(NftExpr::ImmediateVerdict {
-        code: NF_DROP,
-        chain: None,
-    });
-    exprs
-}
-
-fn build_nodeport_drop_rule(
-    family: IpFamily,
-    gen_names: &GenerationNames,
-    tailscale: &TailscaleConfig,
-    has_explicit_np_addrs: bool,
-) -> Result<Vec<NftExpr>, NftError> {
-    let set = match family {
-        IpFamily::V4 => gen_names.nodeport_drop_v4.as_str(),
-        IpFamily::V6 => gen_names.nodeport_drop_v6.as_str(),
-    };
-    let mut exprs = Vec::with_capacity(16);
-    push_nodeport_match_prefix(
-        &mut exprs,
-        family,
-        gen_names,
-        tailscale,
-        has_explicit_np_addrs,
-    )?;
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: None,
-        flags: None,
-    });
-    exprs.push(NftExpr::Counter);
-    exprs.push(NftExpr::ImmediateVerdict {
-        code: NF_DROP,
-        chain: None,
-    });
-    Ok(exprs)
-}
-
-fn build_vip_reject_rule(
-    family: IpFamily,
-    gen_names: &GenerationNames,
-    tcp_only: bool,
-) -> Vec<NftExpr> {
-    let set = match family {
-        IpFamily::V4 => gen_names.svc_reject_v4.as_str(),
-        IpFamily::V6 => gen_names.svc_reject_v6.as_str(),
-    };
-    let mut exprs = Vec::with_capacity(10);
-    push_vip_key_load(&mut exprs, family);
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: None,
-        flags: None,
-    });
-    push_reject_tail(&mut exprs, tcp_only);
-    exprs
-}
-
-fn build_nodeport_reject_rule(
-    family: IpFamily,
-    gen_names: &GenerationNames,
-    tailscale: &TailscaleConfig,
-    has_explicit_np_addrs: bool,
-    tcp_only: bool,
-) -> Result<Vec<NftExpr>, NftError> {
-    let set = match family {
-        IpFamily::V4 => gen_names.nodeport_reject_v4.as_str(),
-        IpFamily::V6 => gen_names.nodeport_reject_v6.as_str(),
-    };
-    let mut exprs = Vec::with_capacity(16);
-    push_nodeport_match_prefix(
-        &mut exprs,
-        family,
-        gen_names,
-        tailscale,
-        has_explicit_np_addrs,
-    )?;
-    exprs.push(NftExpr::Lookup {
-        set: set.to_owned(),
-        sreg: NFT_REG_1,
-        dreg: None,
-        flags: None,
-    });
-    push_reject_tail(&mut exprs, tcp_only);
-    Ok(exprs)
-}
-
-fn push_reject_tail(exprs: &mut Vec<NftExpr>, tcp_only: bool) {
-    if tcp_only {
-        exprs.push(NftExpr::MetaLoad {
-            key: NFT_META_L4PROTO,
-            dreg: NFT_REG_1,
-        });
-        exprs.push(NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: vec![Protocol::Tcp.number()],
-        });
-        exprs.push(NftExpr::Counter);
-        exprs.push(NftExpr::Reject {
-            reject_type: NFT_REJECT_TCP_RST,
-            icmp_code: None,
-        });
-    } else {
-        exprs.push(NftExpr::Counter);
-        exprs.push(NftExpr::Reject {
-            reject_type: NFT_REJECT_ICMPX_UNREACH,
-            icmp_code: Some(NFT_REJECT_ICMPX_PORT_UNREACH),
-        });
-    }
-}
-
-fn build_mss_clamp_oif_rt_mtu_rule(ifname: &str) -> Result<Vec<NftExpr>, NftError> {
-    Ok(vec![
-        NftExpr::MetaLoad {
-            key: NFT_META_OIFNAME,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: encode_ifname16(ifname)?,
-        },
-        NftExpr::MetaLoad {
-            key: NFT_META_L4PROTO,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: vec![Protocol::Tcp.number()],
-        },
-        NftExpr::PayloadLoad {
-            base: NFT_PAYLOAD_TRANSPORT_HEADER,
-            offset: 13,
-            len: 1,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::BitwiseMaskXor {
-            sreg: NFT_REG_1,
-            dreg: NFT_REG_1,
-            len: 1,
-            mask: vec![0x06],
-            xor: vec![0x00],
-        },
-        NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: vec![0x02],
-        },
-        NftExpr::Counter,
-        NftExpr::RtLoad {
-            key: NFT_RT_TCPMSS,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::Byteorder {
-            sreg: NFT_REG_1,
-            dreg: NFT_REG_1,
-            op: NFT_BYTEORDER_HTON,
-            len: 2,
-            size: 2,
-        },
-        NftExpr::ExthdrTcpOptSet {
-            opt_type: TCPOPT_MAXSEG,
-            offset: 2,
-            len: 2,
-            sreg: NFT_REG_1,
-        },
-    ])
-}
-
-fn build_mss_clamp_iif_fixed_rule(
-    ifname: &str,
-    family: IpFamily,
-    max_mss: u16,
-) -> Result<Vec<NftExpr>, NftError> {
-    let mut exprs = Vec::with_capacity(12);
-    push_nfproto_match(&mut exprs, family);
-    exprs.extend([
-        NftExpr::MetaLoad {
-            key: NFT_META_IIFNAME,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: encode_ifname16(ifname)?,
-        },
-        NftExpr::MetaLoad {
-            key: NFT_META_L4PROTO,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: vec![Protocol::Tcp.number()],
-        },
-        NftExpr::PayloadLoad {
-            base: NFT_PAYLOAD_TRANSPORT_HEADER,
-            offset: 13,
-            len: 1,
-            dreg: NFT_REG_1,
-        },
-        NftExpr::BitwiseMaskXor {
-            sreg: NFT_REG_1,
-            dreg: NFT_REG_1,
-            len: 1,
-            mask: vec![0x06],
-            xor: vec![0x00],
-        },
-        NftExpr::Cmp {
-            sreg: NFT_REG_1,
-            op: NFT_CMP_EQ,
-            data: vec![0x02],
-        },
-        NftExpr::Counter,
-        NftExpr::ImmediateValue {
-            dreg: NFT_REG_1,
-            data: max_mss.to_be_bytes().to_vec(),
-        },
-        NftExpr::ExthdrTcpOptSet {
-            opt_type: TCPOPT_MAXSEG,
-            offset: 2,
-            len: 2,
-            sreg: NFT_REG_1,
-        },
-    ]);
-    Ok(exprs)
-}
+#[path = "applier_rules.rs"]
+mod rules;
+use rules::{
+    build_affinity_lookup_dnat_rule, build_const_dnat_rule, build_fwmark_masq_rule,
+    build_hairpin_masq_rule, build_localhost_tcp_return_rule, build_mss_clamp_iif_fixed_rule,
+    build_mss_clamp_oif_rt_mtu_rule, build_multi_dnat_rule, build_nodeport_drop_rule,
+    build_nodeport_reject_rule, build_nodeport_vmap_rule, build_saddr_cidr_match_exprs,
+    build_vip_drop_rule, build_vip_reject_rule, build_vip_single_dnat_dispatch_rule,
+    build_vip_single_dnat_rule, build_vip_vmap_rule, push_bitwise_or_mark,
+    queue_source_range_allowlist_rules,
+};

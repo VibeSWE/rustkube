@@ -1550,3 +1550,268 @@ fn input_chain_enforces_pod_egress_policy_on_pod_to_own_node_traffic() {
         Out::Accept
     );
 }
+
+#[test]
+fn ipv4_only_kernel_enforces_ip_table_and_skips_ipv6_rules_without_widening() {
+    use rk_proxy_nft::{NFPROTO_IPV4, NftCapabilities};
+
+    let backend = Arc::new(FakeNftBackend::new().with_capabilities(NftCapabilities::ipv4_only()));
+    let mut ap = NetpolApplier::new(Arc::clone(&backend), marker()).unwrap();
+
+    // Dual-stack plan with both IPv4 and IPv6 pods, CIDRs, and ingress rules:
+    // IPv4 pod `10.244.0.1` allows only IPv4 `10.244.0.2/32` on TCP 80;
+    // an IPv6-only peer rule (`fd00::2/128`) must be skipped, NEVER widened to Any!
+    let a4 = IpAddr::from([10, 244, 0, 1]);
+    let peer4 = IpAddr::from([10, 244, 0, 2]);
+    let other4 = IpAddr::from([10, 244, 0, 3]);
+    let a6: IpAddr = "fd00::1".parse().unwrap();
+    let peer6: IpAddr = "fd00::2".parse().unwrap();
+
+    let rs = Ruleset {
+        pods: vec![rk_netpol::PodPlan {
+            namespace: "default".to_owned(),
+            name: "a".to_owned(),
+            ips: vec![a4, a6],
+            ingress: Some(rk_netpol::ChainPlan {
+                rules: vec![
+                    rk_netpol::RulePlan {
+                        addr: rk_netpol::AddrMatch::Prefixes {
+                            v6: true,
+                            len: 128,
+                            nets: vec![peer6],
+                        },
+                        ports: None,
+                    },
+                    rk_netpol::RulePlan {
+                        addr: rk_netpol::AddrMatch::Prefixes {
+                            v6: false,
+                            len: 32,
+                            nets: vec![peer4],
+                        },
+                        ports: Some(rk_netpol::PortRange {
+                            protocol: Protocol::Tcp,
+                            first: 80,
+                            last: 80,
+                        }),
+                    },
+                ],
+            }),
+            egress: None,
+        }],
+        known_ips: vec![a4, peer4, other4, a6, peer6],
+        gate_cidrs: vec![
+            rk_netpol::Cidr::parse("10.244.0.0/24").unwrap(),
+            rk_netpol::Cidr::parse("fd00::/64").unwrap(),
+        ],
+    };
+
+    ap.sync(&rs).expect("ipv4_only netpol sync");
+
+    let st = backend.state_snapshot();
+    assert!(
+        !st.tables
+            .contains_key(&(NFPROTO_INET, NETPOL_TABLE.to_owned()))
+    );
+    let table = st
+        .tables
+        .get(&(NFPROTO_IPV4, NETPOL_TABLE.to_owned()))
+        .expect("ip rustkube_netpol table");
+
+    // Only IPv4 stable sets exist; no IPv6 sets and no NFT_META_NFPROTO expressions.
+    assert!(table.sets.contains_key("known4"));
+    assert!(table.sets.contains_key("ing4"));
+    assert!(table.sets.contains_key("eg4"));
+    assert!(!table.sets.contains_key("known6"));
+    assert!(!table.sets.contains_key("ing6"));
+    assert!(!table.sets.contains_key("eg6"));
+    for ch in table.chains.values() {
+        for r in &ch.rules {
+            assert!(!r.iter().any(|e| matches!(
+                e,
+                NftExpr::MetaLoad {
+                    key: rk_proxy_nft::wire::NFT_META_NFPROTO,
+                    ..
+                }
+            )));
+        }
+    }
+
+    // Allowed IPv4 peer on TCP 80 -> Accept; disallowed IPv4 peer (even though IPv6-only rule
+    // existed) and unprogrammed pod IP in gate CIDR -> Drop.
+    let fwd = |src, dst| {
+        eval_chain(
+            table,
+            rk_netpol_nft::CHAIN_FORWARD,
+            Pkt {
+                src,
+                dst,
+                l4: Protocol::Tcp.number(),
+                dport: 80,
+                ct_state: NEW,
+            },
+            0,
+        )
+    };
+    assert_eq!(fwd(peer4, a4), Out::Accept);
+    assert_eq!(fwd(other4, a4), Out::Drop);
+    assert_eq!(fwd(IpAddr::from([10, 244, 0, 99]), peer4), Out::Drop);
+
+    // IPv6-only churn on an IPv4-only kernel hits the unchanged fast path (0 batches).
+    let mut rs_v6_only_change = rs.clone();
+    rs_v6_only_change
+        .known_ips
+        .push("fd00::99".parse().unwrap());
+    let rep_v6 = ap.sync(&rs_v6_only_change).expect("ipv6-only noop sync");
+    assert!(rep_v6.unchanged);
+    assert_eq!(rep_v6.batches, 0);
+
+    // Second generation cleanup + remove_table work cleanly on `ip rustkube_netpol`.
+    let rs2 = Ruleset::default();
+    ap.sync(&rs2).expect("second gen sync");
+    assert_eq!(ap.residue(), 0);
+    assert!(NetpolApplier::remove_table(&backend).expect("remove_table"));
+    assert!(
+        !backend
+            .state_snapshot()
+            .tables
+            .contains_key(&(NFPROTO_IPV4, NETPOL_TABLE.to_owned()))
+    );
+}
+
+#[test]
+fn ipv4_and_inet_input_rules_and_v6_only_pod_coverage() {
+    use rk_proxy_nft::{NFPROTO_IPV4, NftCapabilities};
+
+    // `stable_objects()` stays an exact alias for `stable_objects_for(NFPROTO_INET)`.
+    assert!(!rk_netpol_nft::render::stable_objects().is_empty());
+    assert_eq!(
+        rk_netpol_nft::render::stable_objects(),
+        rk_netpol_nft::stable_objects_for(NFPROTO_INET)
+    );
+
+    let pod4 = IpAddr::from([10, 244, 0, 10]);
+    let node4 = IpAddr::from([192, 168, 1, 1]);
+    let pod6: IpAddr = "fd00::10".parse().unwrap();
+    let node6: IpAddr = "fd00:1::1".parse().unwrap();
+    let deny_all = rk_netpol::ChainPlan { rules: vec![] };
+    let rs = Ruleset {
+        pods: vec![
+            rk_netpol::PodPlan {
+                namespace: "default".to_owned(),
+                name: "v4-pod".to_owned(),
+                ips: vec![pod4],
+                ingress: None,
+                egress: Some(deny_all.clone()),
+            },
+            // IPv6-only pod: MUST be programmed on `inet`, MUST be skipped on `ip`.
+            rk_netpol::PodPlan {
+                namespace: "default".to_owned(),
+                name: "v6-only-pod".to_owned(),
+                ips: vec![pod6],
+                ingress: None,
+                egress: Some(deny_all),
+            },
+        ],
+        known_ips: vec![pod4, pod6],
+        gate_cidrs: vec![
+            rk_netpol::Cidr::parse("10.244.0.0/24").unwrap(),
+            rk_netpol::Cidr::parse("fd00::/64").unwrap(),
+        ],
+    };
+
+    let inp = |table: &rk_proxy_nft::FakeTableState, src, dst| {
+        eval_chain(
+            table,
+            rk_netpol_nft::CHAIN_INPUT,
+            Pkt {
+                src,
+                dst,
+                l4: Protocol::Tcp.number(),
+                dport: 6443,
+                ct_state: NEW,
+            },
+            0,
+        )
+    };
+
+    // Dual-stack `inet`: CHAIN_INPUT enforces v4+v6 fail-closed gates AND v6-only pod egress.
+    let b_inet = Arc::new(FakeNftBackend::new());
+    let mut ap_inet = NetpolApplier::new(Arc::clone(&b_inet), marker()).unwrap();
+    ap_inet.sync(&rs).expect("inet sync");
+    let st_inet = b_inet.state_snapshot();
+    let t_inet = &st_inet.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    assert_eq!(
+        inp(t_inet, IpAddr::from([10, 244, 0, 99]), node4),
+        Out::Drop
+    );
+    assert_eq!(inp(t_inet, "fd00::99".parse().unwrap(), node6), Out::Drop);
+    assert_eq!(inp(t_inet, pod4, node4), Out::Drop);
+    assert_eq!(inp(t_inet, pod6, node6), Out::Drop);
+
+    // IPv4-only `ip`: CHAIN_INPUT enforces v4 gate + v4 egress, skips v6-only pod,
+    // and detects single-field IPv4 changes (`ips`, `ingress`, `egress`).
+    let b_v4 = Arc::new(FakeNftBackend::new().with_capabilities(NftCapabilities::ipv4_only()));
+    let mut ap_v4 = NetpolApplier::new(Arc::clone(&b_v4), marker()).unwrap();
+    ap_v4.sync(&rs).expect("ip sync");
+    let st_v4 = b_v4.state_snapshot();
+    let t_v4 = &st_v4.tables[&(NFPROTO_IPV4, NETPOL_TABLE.to_owned())];
+    assert_eq!(inp(t_v4, IpAddr::from([10, 244, 0, 99]), node4), Out::Drop);
+    assert_eq!(inp(t_v4, pod4, node4), Out::Drop);
+    assert_eq!(t_v4.sets["eg4"].elements.len(), 1);
+
+    let mut rs_ip_change = rs.clone();
+    rs_ip_change.pods[0].ips = vec![IpAddr::from([10, 244, 0, 11])];
+    assert!(!ap_v4.sync(&rs_ip_change).expect("ip change").unchanged);
+
+    let mut rs_ing_change = rs_ip_change.clone();
+    rs_ing_change.pods[0].ingress = Some(rk_netpol::ChainPlan { rules: vec![] });
+    assert!(
+        !ap_v4
+            .sync(&rs_ing_change)
+            .expect("ingress change")
+            .unchanged
+    );
+
+    let mut rs_eg_change = rs_ing_change.clone();
+    rs_eg_change.pods[0].egress = None;
+    assert!(!ap_v4.sync(&rs_eg_change).expect("egress change").unchanged);
+}
+
+#[test]
+fn existing_table_backfills_missing_stable_base_chain_or_set() {
+    use rk_proxy_nft::{NFPROTO_IPV4, NftCapabilities, NftOp, NftTransaction};
+
+    for drop_kind in ["input", "eg4"] {
+        let backend =
+            Arc::new(FakeNftBackend::new().with_capabilities(NftCapabilities::ipv4_only()));
+        let mut seed = NftTransaction::new();
+        seed.push(NftOp::CreateTableExclusive {
+            family: NFPROTO_IPV4,
+            name: NETPOL_TABLE.to_owned(),
+            owner: marker(),
+        });
+        for op in rk_netpol_nft::stable_objects_for(NFPROTO_IPV4) {
+            let skip = match &op {
+                NftOp::AddBaseChain { name, .. } => name == drop_kind,
+                NftOp::AddSet { spec, .. } => spec.name == drop_kind,
+                _ => false,
+            };
+            if !skip {
+                seed.push(op);
+            }
+        }
+        backend
+            .apply_transaction(&seed)
+            .expect("seed partial table");
+
+        let mut ap = NetpolApplier::new(Arc::clone(&backend), marker()).unwrap();
+        ap.sync(&Ruleset::default()).expect("backfill sync");
+        let st = backend.state_snapshot();
+        let tbl = &st.tables[&(NFPROTO_IPV4, NETPOL_TABLE.to_owned())];
+        assert!(tbl.chains.contains_key(rk_netpol_nft::CHAIN_FORWARD));
+        assert!(tbl.chains.contains_key(rk_netpol_nft::CHAIN_INPUT));
+        assert!(tbl.sets.contains_key("known4"));
+        assert!(tbl.sets.contains_key("ing4"));
+        assert!(tbl.sets.contains_key("eg4"));
+    }
+}

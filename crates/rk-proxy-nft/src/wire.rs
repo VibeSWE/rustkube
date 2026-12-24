@@ -271,11 +271,16 @@ pub const IPS_DST_NAT: u32 = 1 << 5;
 pub const NFT_NG_INCREMENTAL: u32 = 0;
 
 /// Reject types (`enum nft_reject_types`).
+/// ICMP unreachable (`NFT_REJECT_ICMP_UNREACH`, valid in `ip` / `ip6` tables).
+pub const NFT_REJECT_ICMP_UNREACH: u32 = 0;
+/// TCP RST (`NFT_REJECT_TCP_RST`).
 pub const NFT_REJECT_TCP_RST: u32 = 1;
-/// Abstracted ICMP unreachable (`NFT_REJECT_ICMPX_UNREACH`).
+/// Abstracted ICMP unreachable (`NFT_REJECT_ICMPX_UNREACH`, `inet` tables only).
 pub const NFT_REJECT_ICMPX_UNREACH: u32 = 2;
 /// Port unreachable code (`NFT_REJECT_ICMPX_PORT_UNREACH`).
 pub const NFT_REJECT_ICMPX_PORT_UNREACH: u8 = 1;
+/// IPv4 ICMP port unreachable code (`ICMP_PORT_UNREACH = 3`).
+pub const ICMP_PORT_UNREACH: u8 = 3;
 
 /// Routing expression key `NFT_RT_TCPMSS`.
 pub const NFT_RT_TCPMSS: u32 = 3;
@@ -2735,6 +2740,75 @@ pub fn parse_batch_commit_reply(
                         filter.end_seq,
                         labels,
                     ));
+                }
+            }
+        }
+        offset = offset.saturating_add(align4(nl_len));
+    }
+    Ok(saw_fence)
+}
+
+/// Parses one reply datagram of a non-destructive capability-probe batch,
+/// recording the first positive errno for each watched sequence number in
+/// `errs` and returning `Ok(true)` once the trailing
+/// `NFT_MSG_NEWGEN(filter.gen_seq)` fence arrives.
+#[cold]
+#[inline(never)]
+pub(crate) fn parse_batch_probe_reply(
+    buf: &[u8],
+    filter: BatchReplyFilter,
+    errs: &mut [(u32, Option<i32>)],
+) -> Result<bool, NftError> {
+    const CTX: &str = "nft capability probe reply";
+    let mut offset = 0usize;
+    let mut saw_fence = false;
+    while offset < buf.len() {
+        let Some(rest) = buf.get(offset..) else {
+            break;
+        };
+        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, p0, p1, p2, p3]) =
+            rest.first_chunk::<NLMSG_HDRLEN>()
+        else {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "truncated nlmsg header",
+            ));
+        };
+        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "malformed nlmsg length",
+            ));
+        }
+        let msg_type = u16::from_ne_bytes([t0, t1]);
+        let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
+        let msg_pid = u32::from_ne_bytes([p0, p1, p2, p3]);
+        if filter.expected_pid.is_none_or(|pid| pid == msg_pid) {
+            let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
+            if msg_seq == filter.gen_seq {
+                if msg_type == nft_msg_type(NFT_MSG_NEWGEN) {
+                    let _genid = parse_newgen_genid(payload, CTX)?;
+                    saw_fence = true;
+                } else if msg_type == NLMSG_ERROR {
+                    let errno = parse_nlmsg_error_code(payload, CTX)?;
+                    if errno != 0 {
+                        saw_fence = true;
+                    }
+                }
+            } else if msg_type == NLMSG_ERROR {
+                let errno = parse_nlmsg_error_code(payload, CTX)?;
+                if seq_in_range(msg_seq, filter.begin_seq, filter.end_seq) && errno != 0 {
+                    for (seq, slot) in errs.iter_mut() {
+                        if *seq == msg_seq {
+                            if slot.is_none() {
+                                *slot = Some(errno.saturating_abs());
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
