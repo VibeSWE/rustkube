@@ -1161,6 +1161,20 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 
+    #[test]
+    fn modulus_bits_counts_from_the_highest_set_bit() {
+        for (n, bits) in [
+            (&[][..], 0),
+            (&[0, 0][..], 0),
+            (&[1][..], 1),
+            (&[0, 1, 0][..], 9),
+            (&[0x7f, 0xff][..], 15),
+            (&[0x80, 0][..], 16),
+        ] {
+            assert_eq!(modulus_bits(n), bits, "{n:?}");
+        }
+    }
+
     fn make_es256_key() -> (EcdsaKeyPair, OidcJwk) {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();

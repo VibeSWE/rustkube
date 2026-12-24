@@ -9732,6 +9732,96 @@ struct Kill<'a> {
     mark_unready: bool,
 }
 
+/// Runs the `preStop` `hook` of a container and waits for it until `deadline`.
+/// Returns the guard of a hook that is still running then.
+///
+/// Three distinct budgets:
+///   1. wait_budget: `deadline - now`, how long termination waits for
+///      `preStop` before proceeding to `wait_for_turn` / `stop_container`.
+///   2. hook_lifetime: `wait_budget + MIN_SIDECAR_GRACE + PRESTOP_HOOK_SLACK`
+///      passed into `run_hook` so the inner exec/HTTP/TCP/sleep timeout does
+///      not abort a still-running hook at `deadline`; aborted via `HookGuard`
+///      once `stop_container` confirms exit (or on cancellation).
+///   3. stop grace: `(deadline - now).max(MIN_SIDECAR_GRACE)`.
+async fn run_pre_stop<E: KubeletEnv>(
+    sh: &Shared<E>,
+    target: &EventTarget,
+    info: &ContainerInfo,
+    (c, h): (&v1::Container, &v1::LifecycleHandler),
+    host: &str,
+    deadline: Instant,
+    marks: Option<&AttemptMarks>,
+) -> Option<HookGuard> {
+    let rt = &sh.deps.runtime;
+    let wait_budget = deadline.saturating_duration_since(Instant::now());
+    let hook_lifetime = wait_budget
+        .saturating_add(defaults::MIN_SIDECAR_GRACE)
+        .saturating_add(PRESTOP_HOOK_SLACK);
+    let rt_hook = Arc::clone(rt);
+    let cid = info.id.clone();
+    let handler = h.clone();
+    let container = c.clone();
+    let hook_host = host.to_owned();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_tx = Arc::clone(&started);
+    let hook_marks = marks.cloned();
+    let notified = started.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let mut guard = HookGuard(tokio::spawn(async move {
+        let mut fut = std::pin::pin!(run_hook(
+            &*rt_hook,
+            &cid,
+            &handler,
+            &container,
+            &hook_host,
+            hook_lifetime,
+        ));
+        // Poll once so the hook starts (and immediate hooks finish)
+        // even if this task's first poll arrived after `deadline`.
+        let first = std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            started_tx.notify_one();
+            std::task::Poll::Ready(poll)
+        })
+        .await;
+        let out = match first {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => fut.await,
+        };
+        if let Some(m) = hook_marks {
+            m.hook_finished(&cid);
+        }
+        out
+    }));
+    notified.await;
+    let finished = tokio::select! {
+        biased;
+        res = &mut guard.0 => Some(res),
+        () = tokio::time::sleep_until(deadline) => None,
+    };
+    match finished {
+        Some(Ok(out)) => {
+            if !out.ok {
+                // Generic message: never leak hook argv / output.
+                sh.recorder.enqueue(
+                    target,
+                    EventType::Warning,
+                    reason::FAILED_PRE_STOP_HOOK,
+                    HOOK_FAILED_PRE_STOP,
+                );
+            }
+            None
+        }
+        Some(Err(_)) => None,
+        // Wait budget expired while the hook is still running: keep
+        // it alive through the container stop window without
+        // emitting a spurious `FailedPreStopHook` (upstream
+        // `executePreStopHook` semantics).
+        None => Some(guard),
+    }
+}
+
 /// Stops one container (upstream `killContainer`): `Killing` event, then per
 /// `how.stop` either `preStop` (if `hooks`) bounded by `deadline`, optional
 /// KEP-753 `ordering` turn wait, and `SIGTERM` → `SIGKILL` after the
@@ -9768,99 +9858,19 @@ async fn kill_container<E: KubeletEnv>(
         Stop::Forced => (None, false),
     };
     // `preStop` needs a running container (never exec'd into an `Unknown` one).
-    // Three distinct budgets:
-    //   1. wait_budget: `deadline - now`, how long termination waits for
-    //      `preStop` before proceeding to `wait_for_turn` / `stop_container`.
-    //   2. hook_lifetime: `wait_budget + MIN_SIDECAR_GRACE + PRESTOP_HOOK_SLACK`
-    //      passed into `run_hook` so the inner exec/HTTP/TCP/sleep timeout does
-    //      not abort a still-running hook at `deadline`; aborted via `HookGuard`
-    //      once `stop_container` confirms exit (or on cancellation).
-    //   3. stop grace: `(deadline - now).max(MIN_SIDECAR_GRACE)`.
-    let mut hook_guard = if let (Some((c, _)), Some(deadline)) =
-        (spec.filter(|_| hooks && info.is_running()), deadline)
-    {
-        if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
-            let claim = marks.map_or(HookClaim::Run, |m| m.claim_hook(&info.id));
-            if claim == HookClaim::Superseded {
-                return false;
+    let hook = spec
+        .filter(|_| hooks && info.is_running())
+        .and_then(|(c, _)| Some((c, c.lifecycle.as_deref()?.pre_stop.as_deref()?)));
+    let mut hook_guard = None;
+    if let (Some(hook), Some(deadline)) = (hook, deadline) {
+        match marks.map_or(HookClaim::Run, |m| m.claim_hook(&info.id)) {
+            HookClaim::Superseded => return false,
+            HookClaim::AlreadyRun => {}
+            HookClaim::Run => {
+                hook_guard = run_pre_stop(sh, &target, info, hook, host, deadline, marks).await;
             }
-            if claim == HookClaim::Run {
-                let wait_budget = deadline.saturating_duration_since(Instant::now());
-                let hook_lifetime = wait_budget
-                    .saturating_add(defaults::MIN_SIDECAR_GRACE)
-                    .saturating_add(PRESTOP_HOOK_SLACK);
-                let rt_hook = Arc::clone(rt);
-                let cid = info.id.clone();
-                let handler = h.clone();
-                let container = c.clone();
-                let hook_host = host.to_owned();
-                let started = Arc::new(tokio::sync::Notify::new());
-                let started_tx = Arc::clone(&started);
-                let hook_marks = marks.cloned();
-                let notified = started.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let mut guard = HookGuard(tokio::spawn(async move {
-                    let mut fut = std::pin::pin!(run_hook(
-                        &*rt_hook,
-                        &cid,
-                        &handler,
-                        &container,
-                        &hook_host,
-                        hook_lifetime,
-                    ));
-                    // Poll once so the hook starts (and immediate hooks finish)
-                    // even if this task's first poll arrived after `deadline`.
-                    let first = std::future::poll_fn(|cx| {
-                        let poll = fut.as_mut().poll(cx);
-                        started_tx.notify_one();
-                        std::task::Poll::Ready(poll)
-                    })
-                    .await;
-                    let out = match first {
-                        std::task::Poll::Ready(out) => out,
-                        std::task::Poll::Pending => fut.await,
-                    };
-                    if let Some(m) = hook_marks {
-                        m.hook_finished(&cid);
-                    }
-                    out
-                }));
-                notified.await;
-                let finished = tokio::select! {
-                    biased;
-                    res = &mut guard.0 => Some(res),
-                    () = tokio::time::sleep_until(deadline) => None,
-                };
-                match finished {
-                    Some(Ok(out)) => {
-                        if !out.ok {
-                            // Generic message: never leak hook argv / output.
-                            sh.recorder.enqueue(
-                                &target,
-                                EventType::Warning,
-                                reason::FAILED_PRE_STOP_HOOK,
-                                HOOK_FAILED_PRE_STOP,
-                            );
-                        }
-                        None
-                    }
-                    Some(Err(_)) => None,
-                    // Wait budget expired while the hook is still running: keep
-                    // it alive through the container stop window without
-                    // emitting a spurious `FailedPreStopHook` (upstream
-                    // `executePreStopHook` semantics).
-                    None => Some(guard),
-                }
-            } else {
-                None
-            }
-        } else {
-            None
         }
-    } else {
-        None
-    };
+    }
     if let (Some(o), Some(deadline)) = (ordering, deadline) {
         o.wait_for_turn(&info.name, deadline).await;
     }
