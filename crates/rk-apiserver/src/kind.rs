@@ -932,9 +932,10 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
 
     fn adopt_status(&mut self, new: &Self) {
         self.status.clone_from(&new.status);
-        if self.status.qos_class.is_empty() {
-            self.status.qos_class = compute_pod_qos(&self.spec).to_owned();
-        }
+    }
+
+    fn finish_status_update(&mut self, old: &Self) {
+        rk_api_core::validation::prepare_pod_status_update(&mut self.status, &old.status);
     }
 
     /// `podEphemeralContainersStrategy` / `podResizeStrategy`
@@ -975,8 +976,8 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     /// `pkg/api/pod/util.go:498` compatibility for pre-existing invalid values,
     /// mirror-pod and legacy AppArmor annotation immutability), rejection of
     /// terminal-to-active phase transitions (`Succeeded`/`Failed` ->
-    /// non-terminal), and `validatePodResourceClaimStatuses`
-    /// (`pkg/apis/core/validation/validation.go:6279`).
+    /// non-terminal), `validatePodResourceClaimStatuses`, and the checks on
+    /// `observedGeneration` and `extraNodeAllocatableResources`.
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let mp = FieldPath::new("metadata");
         let mut errs = validate_object_meta_update(&self.metadata, &old.metadata, &mp);
@@ -1000,6 +1001,11 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
             &self.status.resource_claim_statuses,
             &self.spec.resource_claims,
             &FieldPath::new("status").child("resourceClaimStatuses"),
+        ));
+        errs.append(rk_api_core::validation::validate_pod_status(
+            &self.status,
+            &self.spec,
+            &FieldPath::new("status"),
         ));
         errs
     }

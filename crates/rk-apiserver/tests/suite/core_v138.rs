@@ -227,3 +227,55 @@ fn pod_update_does_not_default_pod_level_resources_again() {
     let (code, refused) = req(&a, Method::Put, &format!("{PODS}/p"), &shortened);
     assert_eq!(code, 422, "{refused}");
 }
+
+/// `podStatusStrategy`: `volumeStatuses` needs an alpha gate, a cleared
+/// `observedGeneration`, QoS class or DRA field keeps its stored value, and
+/// the new fields are validated.
+#[test]
+fn pod_status_update_follows_the_v138_strategy() {
+    let a = api();
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {
+        "containers": [{"name": "c", "image": "busybox"}]}});
+    let (code, mut stored) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{stored}");
+    let target = format!("{PODS}/p/status");
+    let extra = json!([{"requests": {"cpu": "1"}, "limits": {"cpu": "1"}}]);
+    stored["status"]["observedGeneration"] = json!(1);
+    stored["status"]["conditions"] =
+        json!([{"type": "Ready", "status": "True", "observedGeneration": 1}]);
+    stored["status"]["extraNodeAllocatableResources"] = extra.clone();
+    stored["status"]["volumeStatuses"] = json!([{"name": "v", "hostPhase": "Mounted"}]);
+    let (code, set) = req(&a, Method::Put, &target, &stored);
+    assert_eq!(code, 200, "{set}");
+    assert_eq!(set["status"].get("volumeStatuses"), None, "{set}");
+    assert_eq!(set["status"]["extraNodeAllocatableResources"], extra);
+
+    let mut cleared = set.clone();
+    cleared["status"] = json!({"conditions": [{"type": "Ready", "status": "False"}]});
+    let (code, kept) = req(&a, Method::Put, &target, &cleared);
+    assert_eq!(code, 200, "{kept}");
+    assert_eq!(kept["status"]["observedGeneration"], 1);
+    assert_eq!(kept["status"]["conditions"][0]["status"], "False");
+    assert_eq!(kept["status"]["conditions"][0]["observedGeneration"], 1);
+    assert_eq!(kept["status"]["qosClass"], "BestEffort");
+    assert_eq!(kept["status"]["extraNodeAllocatableResources"], extra);
+
+    let mut bad = kept;
+    bad["status"]["observedGeneration"] = json!(-1);
+    bad["status"]["extraNodeAllocatableResources"][0]["containerName"] = json!("c");
+    let (code, refused) = req(&a, Method::Put, &target, &bad);
+    assert_eq!(code, 422, "{refused}");
+    let causes = refused["details"]["causes"].as_array().unwrap();
+    let mut causes: Vec<&str> = causes
+        .iter()
+        .map(|c| c["field"].as_str().unwrap())
+        .collect();
+    causes.sort_unstable();
+    assert_eq!(
+        causes,
+        [
+            "status.extraNodeAllocatableResources",
+            "status.observedGeneration"
+        ]
+    );
+}

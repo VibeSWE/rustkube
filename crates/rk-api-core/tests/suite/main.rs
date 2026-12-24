@@ -9,6 +9,7 @@ pub mod wire;
 
 mod pod_resize_v138;
 mod pod_resources_v138;
+mod pod_status_v138;
 mod pod_v138;
 mod resource_rules_v138;
 mod roundtrip;

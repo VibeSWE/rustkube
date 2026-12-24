@@ -37,6 +37,7 @@ mod options;
 mod persistent_volume;
 mod pod;
 mod pod_resize;
+mod pod_status;
 mod pod_subresource;
 mod pv;
 mod rc;
@@ -70,6 +71,7 @@ pub use self::pod::{
 pub use self::pod_resize::{
     RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, drop_non_resize_updates, validate_pod_resize,
 };
+pub use self::pod_status::{prepare_pod_status_update, validate_pod_status};
 pub use self::pod_subresource::{
     compute_pod_qos, drop_non_ephemeral_container_updates, ephemeral_as_container, get_pod_qos,
 };
