@@ -170,3 +170,30 @@ pub(crate) fn pod_references_any_config_map(pod: &Pod) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use rk_api_core::{LocalObjectReference, Pod};
+
+    use super::pod_references_any_secret;
+
+    /// An empty `imagePullSecrets` name references nothing.
+    #[test]
+    fn only_a_named_pull_secret_is_a_reference() {
+        for (names, want) in [
+            (&[][..], false),
+            (&[""][..], false),
+            (&["registry"][..], true),
+            (&["", "registry"][..], true),
+        ] {
+            let mut pod = Pod::default();
+            pod.spec.image_pull_secrets = names
+                .iter()
+                .map(|n| LocalObjectReference {
+                    name: (*n).to_owned(),
+                })
+                .collect();
+            assert_eq!(pod_references_any_secret(&pod), want, "{names:?}");
+        }
+    }
+}

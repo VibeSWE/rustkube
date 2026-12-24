@@ -866,13 +866,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     use rk_api_core::{
-        Container, LimitRange, LimitRangeItem, LimitRangeSpec, Pod, PodSpec, ResourceRequirements,
+        Container, LimitRange, LimitRangeItem, LimitRangeSpec, PersistentVolumeClaim, Pod, PodSpec,
+        ResourceRequirements,
     };
     use rk_api_meta::Quantity;
 
     use super::{
-        LIMIT_TYPE_CONTAINER, LIMIT_TYPE_POD, collect_container_defaults,
+        LIMIT_TYPE_CONTAINER, LIMIT_TYPE_POD, LIMIT_TYPE_PVC, Usage, collect_container_defaults,
         compute_pod_resource_totals, mul_u128_wide, set_defaults_limit_range_item,
+        validate_pvc_against_item, verify_constraints,
     };
 
     fn qty(s: &str) -> Quantity {
@@ -979,6 +981,125 @@ mod tests {
         check(&lr_of(items.iter().rev().cloned().collect()));
         check(&lr_of(Vec::new()));
         check(&LimitRange::default());
+    }
+
+    /// Every branch and both sides of every bound of upstream
+    /// `minConstraint`, `maxConstraint` and `limitRequestRatioConstraint`.
+    #[test]
+    fn constraints_check_each_bound_inclusively() {
+        const NO_RATIO_REQUEST: &str = "max limit to request ratio per Container is 2, but no request is specified or request is 0";
+        const NO_RATIO_LIMIT: &str = "max limit to request ratio per Container is 2, but no limit is specified or limit is 0";
+        let item = LimitRangeItem {
+            type_: LIMIT_TYPE_CONTAINER.to_owned(),
+            min: Some(res_map(&[("min", "2")])),
+            max: Some(res_map(&[("max", "4")])),
+            max_limit_request_ratio: Some(res_map(&[("ratio", "2")])),
+            ..LimitRangeItem::default()
+        };
+        // (resource, request, limit, violation without its resource name)
+        let cases = [
+            (
+                "min",
+                None,
+                None,
+                "minimum min usage per Container is 2.  No request is specified",
+            ),
+            (
+                "min",
+                None,
+                Some("3"),
+                "minimum min usage per Container is 2.  No request is specified",
+            ),
+            (
+                "min",
+                Some("1"),
+                None,
+                "minimum min usage per Container is 2, but request is 1",
+            ),
+            (
+                "min",
+                Some("2"),
+                Some("1"),
+                "minimum min usage per Container is 2, but limit is 1",
+            ),
+            ("min", Some("2"), Some("2"), ""),
+            (
+                "max",
+                None,
+                None,
+                "maximum max usage per Container is 4.  No limit is specified",
+            ),
+            (
+                "max",
+                Some("3"),
+                None,
+                "maximum max usage per Container is 4.  No limit is specified",
+            ),
+            (
+                "max",
+                None,
+                Some("5"),
+                "maximum max usage per Container is 4, but limit is 5",
+            ),
+            (
+                "max",
+                Some("5"),
+                Some("4"),
+                "maximum max usage per Container is 4, but request is 5",
+            ),
+            ("max", Some("4"), Some("4"), ""),
+            ("ratio", None, Some("1"), NO_RATIO_REQUEST),
+            ("ratio", Some("0"), Some("1"), NO_RATIO_REQUEST),
+            ("ratio", Some("1"), None, NO_RATIO_LIMIT),
+            ("ratio", Some("1"), Some("0"), NO_RATIO_LIMIT),
+            ("ratio", Some("1"), Some("2"), ""),
+        ];
+        // The other two resources are always within their bounds.
+        let fine = [("min", "2"), ("max", "4"), ("ratio", "1")];
+        for (res, request, limit, want) in cases {
+            let usage = |value: Option<&str>| {
+                let mut m = res_map(&fine);
+                m.remove(res);
+                m.extend(value.map(|v| (res.to_owned(), qty(v))));
+                m
+            };
+            let (requests, limits) = (usage(request), usage(limit));
+            let usage = Usage {
+                requests: Some(&requests),
+                limits: Some(&limits),
+            };
+            let mut got = Vec::new();
+            verify_constraints(LIMIT_TYPE_CONTAINER, usage, None, &item, &mut got);
+            let want = match want {
+                "" => Vec::new(),
+                NO_RATIO_REQUEST | NO_RATIO_LIMIT => vec![format!("ratio {want}")],
+                _ => vec![want.to_owned()],
+            };
+            assert_eq!(got, want, "{res}: request {request:?}, limit {limit:?}");
+        }
+    }
+
+    #[test]
+    fn claim_bounds_are_inclusive() {
+        let item = LimitRangeItem {
+            type_: LIMIT_TYPE_PVC.to_owned(),
+            min: Some(res_map(&[("storage", "1Gi")])),
+            max: Some(res_map(&[("storage", "2Gi")])),
+            ..LimitRangeItem::default()
+        };
+        for (request, violations) in [
+            (None, 2),
+            (Some("1023Mi"), 1),
+            (Some("1Gi"), 0),
+            (Some("2Gi"), 0),
+            (Some("2049Mi"), 1),
+        ] {
+            let mut pvc = PersistentVolumeClaim::default();
+            pvc.spec.resources.requests = request.map(|r| res_map(&[("storage", r)]));
+            let mut got = Vec::new();
+            validate_pvc_against_item(&pvc, None, &item, &mut got);
+            assert_eq!(got.len(), violations, "{request:?}: {got:?}");
+        }
     }
 
     #[test]

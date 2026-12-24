@@ -142,9 +142,10 @@ class ListTest(unittest.TestCase):
         names = {x for sh in d["shards"] for x in sh["names"]}
         self.assertFalse(any("without AppArmor" in x for x in names))
         self.assertEqual(plan.excluded_summary(rows, registered)[plan.NOT_REGISTERED], 2)
-        # Empty-container double spaces in the list still match the host's names.
-        sigkill = next(n for n, _ in rows if "  " in n)
-        self.assertIsNone(plan.exclusion_reason(sigkill, (), {plan.norm(sigkill)}))
+        # The list has the names of the JUnit reports: no gap for an empty container text.
+        self.assertFalse([n for n, _ in rows if "  " in n])
+        spec = {"ContainerHierarchyTexts": ["[sig-node] x", "", ""], "LeafNodeText": "y"}
+        self.assertEqual(classify.spec_name(spec), "[sig-node] x y")
 
 
 class PlanTest(unittest.TestCase):

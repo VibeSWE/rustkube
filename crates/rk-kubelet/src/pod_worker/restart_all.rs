@@ -211,7 +211,8 @@ impl<E: KubeletEnv> Worker<E> {
                 Kill {
                     stop: Stop::Forced,
                     ordering: None,
-                    marks: Some(&self.st.kill_marks),
+                    // A forced stop runs no hook.
+                    marks: None,
                     mark_unready: true,
                 },
             )

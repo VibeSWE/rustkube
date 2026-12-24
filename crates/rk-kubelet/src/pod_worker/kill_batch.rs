@@ -39,7 +39,7 @@ impl<E: KubeletEnv> Worker<E> {
         for kill in kills {
             let sh = Arc::clone(&self.sh);
             let pod = Arc::clone(pod);
-            let marks = Arc::clone(&self.st.kill_marks);
+            let marks = self.st.kill_marks.attempt();
             let host = host.clone();
             // PERF-ALLOW(spawn-in-loop): bounded 1 task per container of the pod.
             set.spawn(async move {

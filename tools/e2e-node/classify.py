@@ -181,7 +181,8 @@ class Package:
 
 
 def spec_name(s):
-    return " ".join(s["ContainerHierarchyTexts"] + [s["LeafNodeText"]])
+    """The spec's full text. Ginkgo leaves out empty container texts, so its JUnit names do too."""
+    return " ".join(t for t in s["ContainerHierarchyTexts"] + [s["LeafNodeText"]] if t)
 
 
 def classify(report, pkg):

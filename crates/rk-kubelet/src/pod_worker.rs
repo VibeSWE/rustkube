@@ -26,10 +26,11 @@
 //! recreates a sandbox or reruns containers; it only cleans up and keeps the
 //! recorded terminal status (upstream `pod_workers.go`).
 
+use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use rk_api_core::core_v1 as v1;
@@ -946,19 +947,81 @@ struct RetryGate {
     reported: bool,
 }
 
-/// F-349: the `preStop` hooks this worker already dispatched, by runtime
-/// container ID, shared by every graceful kill of the worker: the
-/// termination's attempts (retries after a failed inventory or stop,
-/// replacements for a shorter grace), image / probe restarts,
-/// restart-required resizes and stale-sandbox teardown. A hook is claimed
-/// atomically (`compare_exchange`) right before it is dispatched, so it runs
-/// at most once per container incarnation, also against a dropped attempt's
-/// task still being polled and across a failed restart stop handed over to
-/// the termination. A new container ID gets its own hook; entries of
-/// incarnations a successful listing no longer shows are pruned
-/// ([`Self::retain`]).
+/// F-349: the `preStop` hooks this worker dispatched, by runtime container
+/// ID, shared by every graceful kill of the worker: the termination's
+/// attempts (retries after a failed inventory or stop, replacements for a
+/// shorter grace), image / probe restarts, restart-required resizes and
+/// stale-sandbox teardown. A hook is claimed right before it is dispatched
+/// and runs once per container incarnation, also across a failed restart
+/// stop handed over to the termination. The exception is upstream v1.38's
+/// (kubernetes#113883): a hook still running when a shorter grace replaces
+/// its attempt is cancelled and owed again ([`Self::supersede`]). A new
+/// container ID gets its own hook; entries of incarnations a successful
+/// listing no longer shows are pruned ([`Self::retain`]).
 #[derive(Debug, Default)]
-struct KillMarks(std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>);
+struct KillMarks(std::sync::Mutex<HookMarks>);
+
+#[derive(Debug, Default)]
+struct HookMarks {
+    /// Superseded attempts so far: the current attempt's number.
+    attempt: u64,
+    hooks: HashMap<String, HookMark>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookMark {
+    /// Dispatched, not known to have finished.
+    Running,
+    /// Ran to its end, whatever its result.
+    Finished,
+}
+
+/// Whether a kill runs the `preStop` hook of its container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookClaim {
+    Run,
+    /// An earlier kill ran it: go on to the stop.
+    AlreadyRun,
+    /// A shorter grace replaced this attempt: its task is being dropped and
+    /// must neither take the replacement's hook nor stop the container.
+    Superseded,
+}
+
+/// [`KillMarks`] as one kill attempt uses them.
+#[derive(Clone, Debug)]
+struct AttemptMarks {
+    marks: Arc<KillMarks>,
+    attempt: u64,
+}
+
+impl AttemptMarks {
+    /// Claims the `preStop` hook of container `id`.
+    fn claim_hook(&self, id: &str) -> HookClaim {
+        let mut marks = self.marks.lock();
+        if marks.attempt != self.attempt {
+            return HookClaim::Superseded;
+        }
+        match marks.hooks.entry(id.to_owned()) {
+            MapEntry::Occupied(_) => HookClaim::AlreadyRun,
+            MapEntry::Vacant(owed) => {
+                owed.insert(HookMark::Running);
+                HookClaim::Run
+            }
+        }
+    }
+
+    /// Records that the hook of `id` ran to its end, unless its attempt was
+    /// superseded meanwhile.
+    fn hook_finished(&self, id: &str) {
+        let mut marks = self.marks.lock();
+        if marks.attempt != self.attempt {
+            return;
+        }
+        if let Some(mark) = marks.hooks.get_mut(id) {
+            *mark = HookMark::Finished;
+        }
+    }
+}
 
 /// Upper bound of a kill grace measured on the monotonic clock (a larger
 /// API grace waits the same, practically forever, and `Instant` arithmetic
@@ -966,26 +1029,37 @@ struct KillMarks(std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>);
 const MAX_KILL_GRACE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
 impl KillMarks {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HookMarks> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Claims the `preStop` hook of `id`: `true` once per incarnation.
-    fn claim_hook(&self, id: &str) -> bool {
-        let claimed = Arc::clone(self.lock().entry(id.to_owned()).or_default());
-        claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    /// The marks for a kill dispatched now.
+    fn attempt(self: &Arc<Self>) -> AttemptMarks {
+        AttemptMarks {
+            attempt: self.lock().attempt,
+            marks: Arc::clone(self),
+        }
+    }
+
+    /// A shorter grace replaces the running attempt: every hook that did not
+    /// finish is owed again, and the old attempt's tasks claim none.
+    fn supersede(&self) {
+        let mut marks = self.lock();
+        marks.attempt += 1;
+        marks.hooks.retain(|_, m| *m == HookMark::Finished);
     }
 
     /// Forgets every incarnation a successful listing (`live`) no longer
     /// shows: it is gone and cannot run a hook again.
     fn retain(&self, live: &[ContainerInfo]) {
-        self.lock().retain(|id, _| live.iter().any(|c| c.id == *id));
+        self.lock()
+            .hooks
+            .retain(|id, _| live.iter().any(|c| c.id == *id));
     }
 }
+
 #[derive(Debug, Default)]
 struct PodState {
     /// F-340: the pod's container journal ([`crate::container_journal`]),
@@ -1794,7 +1868,8 @@ impl<E: KubeletEnv> Worker<E> {
     ///
     /// As upstream, every attempt gets the current full effective grace: a
     /// retry is not charged the time earlier attempts spent. A container's
-    /// `preStop` runs at most once ([`KillMarks`]); its hook, turn-wait and
+    /// `preStop` runs to its end at most once; one that a shorter grace cuts
+    /// off starts over ([`KillMarks`]). Its hook, turn-wait and
     /// stop budget starts when that container's kill task runs ([`Stop`];
     /// events are queued, never awaited), and the hook's time is deducted
     /// from its stop grace (`kuberuntime_container.go:889-915`).
@@ -1865,6 +1940,7 @@ impl<E: KubeletEnv> Worker<E> {
                     r = self.rx.changed(), if updates => updates = r.is_ok(),
                 }
                 if self.grace_shortened(grace) {
+                    marks.supersede();
                     break;
                 }
             }
@@ -9645,7 +9721,7 @@ struct Kill<'a> {
     ordering: Option<&'a TerminationOrdering>,
     /// F-349: the termination's per-container hook / stop state
     /// ([`KillMarks`]); `None` runs the hook whenever `hooks` says so.
-    marks: Option<&'a KillMarks>,
+    marks: Option<&'a AttemptMarks>,
     /// Mark the stopped container unready immediately in `StatusManager`
     /// (F-334 pod termination, while sibling containers may still drain).
     /// In-place restarts inside `sync_pod` pass `false` (matching upstream
@@ -9703,7 +9779,11 @@ async fn kill_container<E: KubeletEnv>(
         (spec.filter(|_| hooks && info.is_running()), deadline)
     {
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
-            if marks.is_none_or(|m| m.claim_hook(&info.id)) {
+            let claim = marks.map_or(HookClaim::Run, |m| m.claim_hook(&info.id));
+            if claim == HookClaim::Superseded {
+                return false;
+            }
+            if claim == HookClaim::Run {
                 let wait_budget = deadline.saturating_duration_since(Instant::now());
                 let hook_lifetime = wait_budget
                     .saturating_add(defaults::MIN_SIDECAR_GRACE)
@@ -9715,6 +9795,7 @@ async fn kill_container<E: KubeletEnv>(
                 let hook_host = host.to_owned();
                 let started = Arc::new(tokio::sync::Notify::new());
                 let started_tx = Arc::clone(&started);
+                let hook_marks = marks.cloned();
                 let notified = started.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -9735,10 +9816,14 @@ async fn kill_container<E: KubeletEnv>(
                         std::task::Poll::Ready(poll)
                     })
                     .await;
-                    match first {
+                    let out = match first {
                         std::task::Poll::Ready(out) => out,
                         std::task::Poll::Pending => fut.await,
+                    };
+                    if let Some(m) = hook_marks {
+                        m.hook_finished(&cid);
                     }
+                    out
                 }));
                 notified.await;
                 let finished = tokio::select! {
@@ -9854,18 +9939,19 @@ async fn kill_listed<E: KubeletEnv>(
         .flatten();
     let mut ok = true;
     let mut set = JoinSet::new();
+    let marks = marks.map(KillMarks::attempt);
     for info in running {
         let sh = Arc::clone(sh);
         let pod = Arc::clone(pod);
         let host = host.to_owned();
         let ordering = ordering.clone();
-        let marks = marks.cloned();
+        let marks = marks.clone();
         set.spawn(async move {
             let msg = format!("Stopping container {}", info.name);
             let how = Kill {
                 stop,
                 ordering: ordering.as_deref(),
-                marks: marks.as_deref(),
+                marks: marks.as_ref(),
                 mark_unready: true,
             };
             kill_container(&sh, &pod, &info, &msg, &host, how).await

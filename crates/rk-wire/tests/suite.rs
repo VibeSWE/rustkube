@@ -2212,7 +2212,7 @@ fn corpus_meta(name: &str, namespace: Option<&str>) -> ObjectMeta {
     }
 }
 
-/// Extended corpus round-trip across EVERY built-in Kubernetes v1.37.3 API
+/// Extended corpus round-trip across EVERY built-in Kubernetes API
 /// group-version (Phase-1 + Phase-2 `rk-api-groups-rest`): JSON (Strict) +
 /// `k8s\0` Protobuf round-trip + `Message::GVK` verification for representative
 /// objects from all 28 served group-versions.
@@ -2918,7 +2918,7 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
     };
     assert_object_roundtrip(&apisvc, "apiregistration.k8s.io", "v1", "APIService");
 
-    // 23-30. Remaining 8 group-versions from Kubernetes v1.37.3 discovery
+    // 23-30. Remaining 8 group-versions from Kubernetes v1.38.0 discovery
     // (complete 35/35 coverage).
     let ctb_beta = rk_api_certificates::certificates_v1beta1::ClusterTrustBundle {
         type_meta: rk_api_certificates::certificates_v1beta1::ClusterTrustBundle::type_meta(),

@@ -418,7 +418,7 @@ kubelet-config,kubelet-restart,podresources	[sig-node] POD Resources API [Featur
 -	[sig-node] Pod Extended (container restart policy) [FeatureGate:ContainerRestartRules] Container Restart Rules should restart container on pod-level restart policy Always when no container-level restart policy [Beta] [NodeConformance]
 -	[sig-node] Pod Extended (container restart policy) [FeatureGate:ContainerRestartRules] Container Restart Rules should restart container on rule match [Beta] [NodeConformance]
 -	[sig-node] Pod InPlace Resize Init Container [FeatureGate:InPlacePodVerticalScalingInitContainers] should support resizing a non-sidecar init container [FeatureGate:NodeDeclaredFeatures] [NodeConformance] [Slow]
--	[sig-node] Pod SIGKILL [LinuxOnly]  The containers terminated forcefully by Sigkill should have the correct exit code(137) and reason (Error) [NodeConformance]
+-	[sig-node] Pod SIGKILL [LinuxOnly] The containers terminated forcefully by Sigkill should have the correct exit code(137) and reason (Error) [NodeConformance]
 -	[sig-node] Pod conditions managed by Kubelet without PodReadyToStartContainersCondition condition a pod failing to mount volumes (ConfigMap) and with init containers should report just the scheduled condition set [NodeConformance]
 -	[sig-node] Pod conditions managed by Kubelet without PodReadyToStartContainersCondition condition a pod failing to mount volumes (ConfigMap) and without init containers should report scheduled and initialized conditions set [NodeConformance]
 -	[sig-node] Pod conditions managed by Kubelet without PodReadyToStartContainersCondition condition a pod failing to mount volumes (Secret) and with init containers should report just the scheduled condition set [NodeConformance]
