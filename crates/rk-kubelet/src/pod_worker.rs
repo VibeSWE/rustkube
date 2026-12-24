@@ -997,11 +997,12 @@ struct AttemptMarks {
 impl AttemptMarks {
     /// Claims the `preStop` hook of container `id`.
     fn claim_hook(&self, id: &str) -> HookClaim {
+        let id = id.to_owned();
         let mut marks = self.marks.lock();
         if marks.attempt != self.attempt {
             return HookClaim::Superseded;
         }
-        match marks.hooks.entry(id.to_owned()) {
+        match marks.hooks.entry(id) {
             MapEntry::Occupied(_) => HookClaim::AlreadyRun,
             MapEntry::Vacant(owed) => {
                 owed.insert(HookMark::Running);
