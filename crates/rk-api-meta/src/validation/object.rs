@@ -185,6 +185,19 @@ pub fn validate_immutable_field<T: PartialEq + ?Sized>(
     }
 }
 
+/// Declarative `validate.Immutable`
+/// (`apimachinery/pkg/api/validate/immutable.go`), which replaces
+/// [`validate_immutable_field`] once a type's `+k8s:immutable` tag is beta or
+/// stable: the same message, with `null` for the bad value.
+#[must_use]
+pub fn validate_declared_immutable<T: PartialEq + ?Sized>(
+    new: &T,
+    old: &T,
+    path: &FieldPath,
+) -> ErrorList {
+    validate_immutable_field(new, old, path, || BadValue::Null)
+}
+
 /// `ValidateImmutableField` with upstream's comparison,
 /// `apiequality.Semantic.DeepEqual` ([`crate::semantic::semantic_eq`]): a
 /// value that differs from the stored one only in nil-versus-empty slices

@@ -57,6 +57,20 @@ fn deployment() -> Deployment {
     d
 }
 
+fn replica_set() -> ReplicaSet {
+    let mut rs = ReplicaSet {
+        metadata: fixtures::meta("web-1", "default", &[]),
+        spec: ReplicaSetSpec {
+            selector: selector(),
+            template: fixtures::pod_template(),
+            ..ReplicaSetSpec::default()
+        },
+        ..ReplicaSet::default()
+    };
+    apply_defaults_replica_set(&mut rs);
+    rs
+}
+
 fn daemon_set() -> DaemonSet {
     let mut d = DaemonSet {
         metadata: fixtures::meta("agent", "kube-system", &[]),
@@ -205,16 +219,7 @@ fn valid_workloads_pass() {
         "{}",
         validate_daemon_set(&daemon_set())
     );
-    let mut rs = ReplicaSet {
-        metadata: fixtures::meta("web-1", "default", &[]),
-        spec: ReplicaSetSpec {
-            selector: selector(),
-            template: fixtures::pod_template(),
-            ..ReplicaSetSpec::default()
-        },
-        ..ReplicaSet::default()
-    };
-    apply_defaults_replica_set(&mut rs);
+    let rs = replica_set();
     assert!(
         validate_replica_set(&rs).is_empty(),
         "{}",
@@ -320,6 +325,58 @@ fn deployment_boundaries() {
         "spec.progressDeadlineSeconds",
     );
     assert!(with(|d| d.spec.min_ready_seconds = 599).is_empty());
+}
+
+/// `validateDelegationAnnotations(Update)` of v1.38
+/// (`TestValidateDelegationAnnotationsCreate` / `...Update`): ungated, on
+/// Deployments and ReplicaSets.
+#[test]
+fn delegation_annotations() {
+    const WORKLOAD: &str = "scheduling.k8s.io/workload-name";
+    const TEMPLATE: &str = "scheduling.k8s.io/group-template-name";
+    let bodies = |errs: ErrorList| -> Vec<String> {
+        errs.iter()
+            .map(|e| format!("{}: {}", e.field, e.body()))
+            .collect()
+    };
+    let with = |pairs: &[(&str, &str)]| {
+        let mut d = deployment();
+        d.metadata.annotations = Some(fixtures::map(pairs));
+        let mut rs = replica_set();
+        rs.metadata.annotations = Some(fixtures::map(pairs));
+        (d, rs)
+    };
+    for ok in [
+        &[][..],
+        &[(WORKLOAD, "w"), (TEMPLATE, "t")],
+        &[("scheduling.k8s.io/parent-compositepodgroup", "")],
+    ] {
+        let (d, rs) = with(ok);
+        assert_eq!(bodies(validate_deployment(&d)), Vec::<String>::new());
+        assert_eq!(bodies(validate_replica_set(&rs)), Vec::<String>::new());
+    }
+
+    let (half, half_rs) = with(&[(WORKLOAD, "w")]);
+    let want = [
+        "metadata.annotations[scheduling.k8s.io/group-template-name]: Required value: \
+         must be set to a non-empty value when scheduling.k8s.io/workload-name or \
+         scheduling.k8s.io/group-template-name is set",
+    ];
+    assert_eq!(bodies(validate_deployment(&half)), want);
+    assert_eq!(bodies(validate_replica_set(&half_rs)), want);
+
+    let (old, old_rs) = with(&[(WORKLOAD, "w"), (TEMPLATE, "t")]);
+    let want = [
+        "metadata.annotations[scheduling.k8s.io/group-template-name]: \
+         Invalid value: \"\": field is immutable",
+    ];
+    assert_eq!(bodies(validate_deployment_update(&half, &old)), want);
+    assert_eq!(bodies(validate_replica_set_update(&half_rs, &old_rs)), want);
+    // An already stored half pair is not checked again.
+    assert_eq!(
+        bodies(validate_deployment_update(&half, &half)),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -433,13 +490,27 @@ fn stateful_set_boundaries() {
         T::Invalid,
         "spec.podManagementPolicy",
     );
-    let errs = with(|s| s.spec.update_strategy.type_ = "Recreate".into());
+    // `StatefulSetRecreateStrategy` is on by default since v1.38
+    // (`pkg/features/kube_features.go`), so `Recreate` is a known type.
+    let errs = with(|s| s.spec.update_strategy.type_ = "Rolling".into());
     assert_only(&errs, T::Invalid, "spec.updateStrategy");
     assert_eq!(
         errs.as_slice().first().map(FieldError::body).as_deref(),
         Some(
-            r#"Invalid value: {"Type":"Recreate","RollingUpdate":{"Partition":0,"MaxUnavailable":1}}: must be 'RollingUpdate' or 'OnDelete'"#
+            r#"Invalid value: {"Type":"Rolling","RollingUpdate":{"Partition":0,"MaxUnavailable":1}}: must be 'RollingUpdate', 'OnDelete', or 'Recreate'"#
         )
+    );
+    assert!(
+        with(|s| s.spec.update_strategy = StatefulSetUpdateStrategy {
+            type_: "Recreate".into(),
+            ..Default::default()
+        })
+        .is_empty()
+    );
+    assert_only(
+        &with(|s| s.spec.update_strategy.type_ = "Recreate".into()),
+        T::Invalid,
+        "spec.updateStrategy.rollingUpdate",
     );
     assert_only(
         &with(|s| s.spec.update_strategy.type_ = "OnDelete".into()),
@@ -524,33 +595,29 @@ fn stateful_set_boundaries() {
 
 #[test]
 fn stateful_set_update_immutability() {
+    const NULL: &str = "Invalid value: null: field is immutable";
+    let body = |errs: &ErrorList| errs.as_slice().first().map(FieldError::body);
     let old = stateful_set();
     let mut scaled = old.clone();
     scaled.spec.replicas = Some(5);
     assert!(validate_stateful_set_update(&scaled, &old).is_empty());
     let mut new = old.clone();
     new.spec.service_name = "other".into();
-    assert_only(
-        &validate_stateful_set_update(&new, &old),
-        T::Immutable,
-        "spec.serviceName",
-    );
+    let errs = validate_stateful_set_update(&new, &old);
+    assert_only(&errs, T::Immutable, "spec.serviceName");
+    assert_eq!(body(&errs).as_deref(), Some(NULL));
     let mut new = old.clone();
     new.spec.pod_management_policy = "Parallel".into();
-    assert_only(
-        &validate_stateful_set_update(&new, &old),
-        T::Immutable,
-        "spec.podManagementPolicy",
-    );
+    let errs = validate_stateful_set_update(&new, &old);
+    assert_only(&errs, T::Immutable, "spec.podManagementPolicy");
+    assert_eq!(body(&errs).as_deref(), Some(NULL));
     let mut new = old.clone();
     new.spec.volume_claim_templates.iter_mut().for_each(|c| {
         c.spec.access_modes = vec!["ReadWriteMany".into()];
     });
-    assert_only(
-        &validate_stateful_set_update(&new, &old),
-        T::Immutable,
-        "spec.volumeClaimTemplates",
-    );
+    let errs = validate_stateful_set_update(&new, &old);
+    assert_only(&errs, T::Immutable, "spec.volumeClaimTemplates");
+    assert_eq!(body(&errs).as_deref(), Some(NULL));
 }
 
 #[test]

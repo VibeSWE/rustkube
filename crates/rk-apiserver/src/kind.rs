@@ -2380,6 +2380,12 @@ impl StatusRules {
         }
     }
 
+    /// Rules between the metadata and the status rules.
+    fn extra(&mut self, errs: ErrorList) -> &mut Self {
+        self.errs.append(errs);
+        self
+    }
+
     /// `ValidateNonnegativeField`.
     fn nonneg(&mut self, field: &str, v: i64) -> &mut Self {
         self.errs
@@ -2593,7 +2599,8 @@ api_kind!(Deployment, rk_api_apps::DeploymentList, DEPLOYMENTS {
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let st = &self.status;
         let mut r = StatusRules::new(&self.metadata, &old.metadata);
-        r.nonneg("observedGeneration", st.observed_generation)
+        r.extra(rk_api_apps::validation::delegation_immutable(&self.metadata, &old.metadata))
+            .nonneg("observedGeneration", st.observed_generation)
             .nonneg("replicas", st.replicas.into())
             .nonneg("updatedReplicas", st.updated_replicas.into())
             .nonneg("readyReplicas", st.ready_replicas.into())
@@ -2628,7 +2635,8 @@ api_kind!(ReplicaSet, rk_api_apps::ReplicaSetList, REPLICASETS {
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let st = &self.status;
         let mut r = StatusRules::new(&self.metadata, &old.metadata);
-        r.nonneg("replicas", st.replicas.into())
+        r.extra(rk_api_apps::validation::delegation_immutable(&self.metadata, &old.metadata))
+            .nonneg("replicas", st.replicas.into())
             .nonneg("fullyLabeledReplicas", st.fully_labeled_replicas.into())
             .nonneg("readyReplicas", st.ready_replicas.into())
             .nonneg("availableReplicas", st.available_replicas.into())
@@ -5751,6 +5759,9 @@ pub fn label_lookup<'a>(meta: &'a ObjectMeta) -> impl Fn(&str) -> Option<&'a str
     let labels: Option<&'a BTreeMap<String, String>> = meta.labels.as_ref();
     move |k| labels.and_then(|m| m.get(k)).map(String::as_str)
 }
+
+#[cfg(test)]
+mod v138_tests;
 
 #[cfg(test)]
 mod tests {

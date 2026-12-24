@@ -1,12 +1,12 @@
 //! `batch/v1` Job and CronJob validation: ports of
 //! `k8s.io/kubernetes/pkg/apis/batch/validation` and of the option /
 //! selector-generation logic of `pkg/registry/batch/job/strategy.go`
-//! (Kubernetes v1.37.3). CronJob create / update validation uses the
+//! (Kubernetes v1.38.0). CronJob create / update validation uses the
 //! `pkg/registry/batch/cronjob` strategy options.
 //!
 //! Like `rk_api_core::validation`, every function expects a **defaulted**
 //! object and returns upstream-exact paths, types and messages. Feature gates
-//! are fixed at their v1.37 defaults: `JobManagedBy` (GA),
+//! are fixed at their v1.38 defaults: `JobManagedBy` (GA),
 //! `MutablePodResourcesForSuspendedJobs` and
 //! `MutableSchedulingDirectivesForSuspendedJobs` (beta, on) and
 //! `WorkloadWithJob` (alpha, off: `spec.scheduling` is dropped by
@@ -417,8 +417,23 @@ pub fn validate_job(job: &Job) -> ErrorList {
             "forbidden when WorkloadWithJob feature gate is disabled",
         ));
     }
+    errs.append(validate_delegation_annotations(
+        &job.metadata,
+        None,
+        &metadata_path().child("annotations"),
+    ));
     errs.append(validate_name_allows_completions(job));
     errs
+}
+
+/// `validateDelegationAnnotationsUpdate` of a Job.
+fn delegation_immutable(new: &ObjectMeta, old: &ObjectMeta) -> ErrorList {
+    validate_delegation_annotations_update(
+        new,
+        old,
+        &IMMUTABLE_JOB_ANNOTATIONS,
+        &metadata_path().child("annotations"),
+    )
 }
 
 /// `ValidateJobUpdate` with the update options of the registry strategy.
@@ -432,6 +447,7 @@ pub fn validate_job_update(new: &Job, old: &Job) -> ErrorList {
         &FieldPath::new("spec"),
         opts,
     ));
+    errs.append(delegation_immutable(&new.metadata, &old.metadata));
     errs.append(validate_name_allows_completions(new));
     errs
 }
@@ -506,7 +522,7 @@ fn validate_job_spec_inner(
         if spec.backoff_limit_per_index.is_none() {
             errs.push(FieldError::required(
                 &path.child("backoffLimitPerIndex"),
-                "when maxFailedIndexes is specified",
+                "must be set when maxFailedIndexes is set",
             ));
         }
     }
@@ -694,13 +710,17 @@ fn validate_pod_failure_policy(spec: &JobSpec, path: &FieldPath) -> ErrorList {
         .chain(&pod.init_containers)
         .map(|c| c.name.as_str())
         .collect();
+    let mut rule_names = BTreeSet::new();
     for (i, rule) in rules.iter().enumerate() {
+        let rule_path = rules_path.index(i);
         errs.append(validate_pod_failure_policy_rule(
-            spec,
-            rule,
-            &rules_path.index(i),
-            &names,
+            spec, rule, &rule_path, &names,
         ));
+        if let Some(name) = rule.name.as_deref() {
+            if !rule_names.insert(name) {
+                errs.push(FieldError::duplicate(&rule_path.child("name"), name));
+            }
+        }
     }
     errs
 }
@@ -1407,6 +1427,7 @@ fn status_options(new: &Job, old: &Job) -> StatusOptions {
 pub fn validate_job_status_update(new: &Job, old: &Job) -> ErrorList {
     let opts = status_options(new, old);
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(delegation_immutable(&new.metadata, &old.metadata));
     let path = FieldPath::new("status");
     errs.append(validate_job_status(new, &path, opts));
     let cond_path = path.child("conditions");
@@ -1845,6 +1866,7 @@ fn validate_cron_job_spec(
     }
     errs.append(validate_job_template_spec(
         &spec.job_template,
+        old.map(|o| &o.job_template),
         &path.child("jobTemplate"),
         opts,
     ));
@@ -1941,11 +1963,17 @@ fn validate_time_zone(time_zone: Option<&str>, path: &FieldPath) -> ErrorList {
 /// always auto-generated.
 fn validate_job_template_spec(
     template: &JobTemplateSpec,
+    old: Option<&JobTemplateSpec>,
     path: &FieldPath,
     opts: PodValidationOptions,
 ) -> ErrorList {
     let sp = path.child("spec");
     let mut errs = validate_job_spec_inner(&template.spec, &sp, opts);
+    errs.append(validate_delegation_annotations(
+        &template.metadata,
+        old.map(|o| &o.metadata),
+        &path.child("metadata").child("annotations"),
+    ));
     if let Some(sel) = template.spec.selector.as_deref() {
         errs.push(FieldError::invalid(
             &sp.child("selector"),
@@ -1962,6 +1990,9 @@ fn validate_job_template_spec(
     }
     errs
 }
+
+#[cfg(test)]
+mod v138_tests;
 
 #[cfg(test)]
 mod tests {
