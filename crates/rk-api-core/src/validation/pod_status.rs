@@ -211,7 +211,7 @@ fn validate_covered_by_pod(
 ) -> ErrorList {
     // Upstream keeps the last of several Pod entries.
     let pod = |(_, e): &(usize, &ExtraNodeAllocatableResource)| e.container_name.is_empty();
-    let Some((pod_index, pod)) = entries.iter().enumerate().filter(pod).next_back() else {
+    let Some((pod_index, pod)) = entries.iter().enumerate().rfind(pod) else {
         return FieldError::required(path, "must have an entry with an empty containerName").into();
     };
     let mut errs = ErrorList::new();

@@ -41,7 +41,6 @@ use rk_api_meta::ObjectMeta;
 use rk_api_meta::semantic::semantic_eq;
 use rk_store_api::{BatchOp, ExpectRev, KvEntry, KvStore, Revision, WriteOp};
 
-use crate::erased::DynApiObj;
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{
@@ -209,8 +208,8 @@ const fn usage_on_update_def(def: &registry::ResourceDef) -> bool {
 pub(crate) fn enforce_on_update(
     def: &registry::ResourceDef,
     mode: UpdateMode,
-    new: &dyn DynApiObj,
-    old: &dyn DynApiObj,
+    new: &dyn crate::erased::DynApiObj,
+    old: &dyn crate::erased::DynApiObj,
 ) -> bool {
     if !matches!(def.id, ResourceId::Pods) {
         return true;
