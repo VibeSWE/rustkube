@@ -3,9 +3,11 @@
 //! exit status — never the argv, stdout or stderr, which routinely embed
 //! credentials and end up in `Unhealthy` Events), `httpGet` (HTTP/1.1 or HTTPS with
 //! certificate verification skipped like upstream, custom headers, same-host
-//! redirects followed up to 10 requests, final `200 <= code < 400`),
+//! redirects followed up to 10 requests, final `200 <= code < 400`; a probe
+//! with `protocol: HTTP2` uses HTTP/2 cleartext with prior knowledge),
 //! `tcpSocket` (connect) and `grpc` (`grpc.health.v1.Health/Check` over
-//! HTTP/2 cleartext; `SERVING` **and** a final `grpc-status: 0` = success).
+//! HTTP/2, cleartext or `mode: TLS`; `SERVING` **and** a final
+//! `grpc-status: 0` = success).
 //!
 //! One probe worker task per `(container id, probe kind)`, started with the
 //! container and aborted when it stops, honouring `initialDelaySeconds`,
@@ -35,6 +37,12 @@ use tokio::task::JoinHandle;
 use crate::runtime::PodRuntime;
 
 mod chunked;
+mod grpc;
+mod h2c;
+
+use grpc::{GrpcEndpoint, GrpcProbeConn, run_grpc, run_grpc_cached};
+pub use grpc::{grpc_health_check, grpc_health_decode, grpc_health_request, grpc_health_status};
+use h2c::run_h2c;
 
 /// Probe kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -322,7 +330,9 @@ fn build_request_with_connection(
         req.push_str("\r\n");
     }
     if !has_ua {
-        req.push_str("User-Agent: kube-probe/1.33\r\n");
+        req.push_str("User-Agent: ");
+        req.push_str(user_agent());
+        req.push_str("\r\n");
     }
     if !has_accept {
         req.push_str("Accept: */*\r\n");
@@ -669,6 +679,43 @@ impl ServerCertVerifier for SkipVerify {
     }
 }
 
+/// `kube-probe/<major>.<minor>` of the served Kubernetes version.
+fn user_agent() -> &'static str {
+    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        let version = rk_api_meta::generated::KUBERNETES_VERSION.trim_start_matches('v');
+        let minor = version
+            .rsplit_once('.')
+            .map_or(version, |(minor, _patch)| minor);
+        format!("kube-probe/{minor}")
+    })
+}
+
+/// A whole-second probe timeout as Go prints a `time.Duration`.
+fn go_seconds(d: Duration) -> String {
+    let (hours, rest) = (d.as_secs() / 3600, d.as_secs() % 3600);
+    let (minutes, seconds) = (rest / 60, rest % 60);
+    if hours > 0 {
+        format!("{hours}h{minutes}m{seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// [`tls_config`] offering only `h2` (gRPC over TLS).
+fn tls_config_h2() -> Result<Arc<ClientConfig>, String> {
+    static CFG: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let mut cfg = ClientConfig::clone(tls_config()?.as_ref());
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        cfg.resumption = rustls::client::Resumption::in_memory_sessions(64);
+        Ok(Arc::new(cfg))
+    })
+    .clone()
+}
+
 fn tls_config() -> Result<Arc<ClientConfig>, String> {
     static CFG: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
@@ -913,26 +960,13 @@ async fn run_http_cached(
     buf: &mut Vec<u8>,
     cached_conn: &mut Option<HttpProbeConn>,
 ) -> HandlerOutcome {
-    match tokio::time::timeout(
-        timeout,
-        http_get_cached_following(url, headers, req_bytes, allow_keep_alive, buf, cached_conn),
-    )
-    .await
-    {
-        Err(_) => {
-            *cached_conn = None;
-            HandlerOutcome::fail(format!("Get \"{shown}\": context deadline exceeded"))
-        }
-        Ok(Err(e)) => HandlerOutcome::fail(format!("Get \"{shown}\": {e}")),
-        // Upstream `DoHTTPProbe`: a final 3xx is `probe.Warning` (success,
-        // plus a `ProbeWarning` event carrying the body).
-        Ok(Ok(r)) if (300..400).contains(&r.code) => HandlerOutcome::warning(format!(
-            "Probe terminated redirects, Response body: {}",
-            r.body
-        )),
-        Ok(Ok(r)) if (200..300).contains(&r.code) => HandlerOutcome::ok(),
-        Ok(Ok(r)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {}", r.code)),
+    let get =
+        http_get_cached_following(url, headers, req_bytes, allow_keep_alive, buf, cached_conn);
+    let result = tokio::time::timeout(timeout, get).await;
+    if result.is_err() {
+        *cached_conn = None;
     }
+    http_outcome(shown, result)
 }
 
 async fn run_http_url(
@@ -942,11 +976,31 @@ async fn run_http_url(
     buf: &mut Vec<u8>,
 ) -> HandlerOutcome {
     let shown = url.to_string();
-    match tokio::time::timeout(timeout, http_get_following_with_buf(url, headers, buf)).await {
+    let result =
+        tokio::time::timeout(timeout, http_get_following_with_buf(url, headers, buf)).await;
+    http_outcome(&shown, result)
+}
+
+/// Polls `call` and the HTTP/2 connection that carries it until the call
+/// ends. A peer may answer and close at once, so a call whose connection
+/// finished first still reads what already arrived.
+async fn drive<T>(call: impl Future<Output = T>, connection: impl Future) -> T {
+    tokio::pin!(call);
+    tokio::select! {
+        biased;
+        result = &mut call => return result,
+        _closed = connection => {}
+    }
+    call.await
+}
+
+/// Upstream `DoHTTPProbe`: the outcome of a finished (or timed out) `GET`.
+fn http_outcome<E>(shown: &str, result: Result<Result<HttpResponse, String>, E>) -> HandlerOutcome {
+    match result {
         Err(_) => HandlerOutcome::fail(format!("Get \"{shown}\": context deadline exceeded")),
         Ok(Err(e)) => HandlerOutcome::fail(format!("Get \"{shown}\": {e}")),
-        // Upstream `DoHTTPProbe`: a final 3xx is `probe.Warning` (success,
-        // plus a `ProbeWarning` event carrying the body).
+        // A final 3xx is `probe.Warning` (success, plus a `ProbeWarning`
+        // event carrying the body).
         Ok(Ok(r)) if (300..400).contains(&r.code) => HandlerOutcome::warning(format!(
             "Probe terminated redirects, Response body: {}",
             r.body
@@ -968,383 +1022,6 @@ async fn run_http(
     };
     let mut buf = Vec::new();
     run_http_url(url, &a.http_headers, timeout, &mut buf).await
-}
-
-/// `grpc.health.v1.HealthCheckResponse.ServingStatus` names.
-fn serving_status_name(v: u64) -> &'static str {
-    match v {
-        1 => "SERVING",
-        2 => "NOT_SERVING",
-        3 => "SERVICE_UNKNOWN",
-        _ => "UNKNOWN",
-    }
-}
-
-fn read_varint(b: &[u8]) -> Option<(u64, usize)> {
-    let mut v = 0u64;
-    for (i, &x) in b.iter().enumerate().take(10) {
-        v |= u64::from(x & 0x7f) << (7 * i);
-        if x & 0x80 == 0 {
-            return Some((v, i + 1));
-        }
-    }
-    None
-}
-
-/// Encodes a length-prefixed `HealthCheckRequest { service }` gRPC message.
-#[must_use]
-pub fn grpc_health_request(service: &str) -> Vec<u8> {
-    let mut msg = Vec::new();
-    if !service.is_empty() {
-        msg.push(0x0a);
-        let mut n = service.len();
-        while n >= 0x80 {
-            msg.push(u8::try_from(n & 0x7f).unwrap_or(0) | 0x80);
-            n >>= 7;
-        }
-        msg.push(u8::try_from(n).unwrap_or(0));
-        msg.extend_from_slice(service.as_bytes());
-    }
-    let mut out = vec![0u8];
-    out.extend_from_slice(&u32::try_from(msg.len()).unwrap_or(0).to_be_bytes());
-    out.extend_from_slice(&msg);
-    out
-}
-
-/// Decodes the `status` of exactly one length-prefixed `HealthCheckResponse`
-/// (`None` for anything [`grpc_health_decode`] rejects).
-#[must_use]
-pub fn grpc_health_status(frame: &[u8]) -> Option<u64> {
-    grpc_health_decode(frame).ok()
-}
-
-/// Strictly decodes the unary `HealthCheckResponse` message of a gRPC
-/// response body: the 5-byte frame header (`compressed: u8`, `len: u32`
-/// big-endian) is validated — a compressed message (no `grpc-encoding` is
-/// ever negotiated), a body shorter than `5 + len` (truncated) or longer
-/// (trailing data / a second message) is rejected — and the protobuf is
-/// decoded from exactly `body[5..5 + len]`.
-///
-/// # Errors
-/// The reason the body is not exactly one well-formed response message.
-pub fn grpc_health_decode(body: &[u8]) -> Result<u64, String> {
-    let (header, msg) = body.split_first_chunk::<5>().ok_or_else(|| {
-        format!(
-            "truncated health response: {} byte frame header",
-            body.len()
-        )
-    })?;
-    let [compressed, len @ ..] = *header;
-    if compressed != 0 {
-        return Err("compressed health response is not supported".to_owned());
-    }
-    let len = usize::try_from(u32::from_be_bytes(len)).map_err(|e| e.to_string())?;
-    if msg.len() < len {
-        return Err(format!(
-            "truncated health response: declared {len} bytes, received {}",
-            msg.len()
-        ));
-    }
-    if msg.len() > len {
-        return Err(format!(
-            "malformed health response: {} bytes after the {len} byte message",
-            msg.len() - len
-        ));
-    }
-    let mut i = 0;
-    let mut status = 0;
-    let bad = || "malformed health response".to_owned();
-    while let Some(rest) = msg.get(i..).filter(|r| !r.is_empty()) {
-        let (tag, k) = read_varint(rest).ok_or_else(bad)?;
-        i += k;
-        match tag & 7 {
-            0 => {
-                let (v, k) = msg.get(i..).and_then(read_varint).ok_or_else(bad)?;
-                i += k;
-                if tag >> 3 == 1 {
-                    status = v;
-                }
-            }
-            2 => {
-                let (n, k) = msg.get(i..).and_then(read_varint).ok_or_else(bad)?;
-                i = usize::try_from(n)
-                    .ok()
-                    .and_then(|n| i.checked_add(k)?.checked_add(n))
-                    .filter(|end| *end <= msg.len())
-                    .ok_or_else(bad)?;
-            }
-            _ => return Err(bad()),
-        }
-    }
-    Ok(status)
-}
-
-fn grpc_status_of(h: &http::HeaderMap) -> Option<(String, String)> {
-    let code = h.get("grpc-status")?.to_str().ok()?.to_owned();
-    let msg = h
-        .get("grpc-message")
-        .and_then(|m| m.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    Some((code, msg))
-}
-
-enum GrpcCallErr {
-    /// Connection / HTTP2 transport failure (stale or reset connection).
-    Transport(String),
-    /// Application / gRPC protocol failure over a healthy HTTP2 connection.
-    Rpc(String),
-}
-
-impl GrpcCallErr {
-    fn into_message(self) -> String {
-        match self {
-            Self::Transport(m) | Self::Rpc(m) => m,
-        }
-    }
-}
-
-struct GrpcProbeConn {
-    client: h2::client::SendRequest<Bytes>,
-    driver: JoinHandle<()>,
-}
-
-impl Drop for GrpcProbeConn {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
-}
-
-impl GrpcProbeConn {
-    async fn connect(host: &str, port: u16, authority: &str) -> Result<Self, String> {
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;
-        drop(tcp.set_nodelay(true));
-        let (client, conn) = h2::client::handshake(tcp)
-            .await
-            .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;
-        let driver = tokio::spawn(async move {
-            drop(conn.await);
-        });
-        Ok(Self { client, driver })
-    }
-}
-
-async fn grpc_call_with_body(
-    client: h2::client::SendRequest<Bytes>,
-    authority: &str,
-    body_bytes: Bytes,
-) -> Result<u64, GrpcCallErr> {
-    let req = http::Request::builder()
-        .method("POST")
-        .uri(format!("http://{authority}/grpc.health.v1.Health/Check"))
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .header("user-agent", "kube-probe/1.33")
-        .body(())
-        .map_err(|e| GrpcCallErr::Rpc(e.to_string()))?;
-    let mut client = client
-        .ready()
-        .await
-        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
-    let (resp, mut stream) = client
-        .send_request(req, false)
-        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
-    stream
-        .send_data(body_bytes, true)
-        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
-    let resp = resp
-        .await
-        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
-    if resp.status() != http::StatusCode::OK {
-        return Err(GrpcCallErr::Rpc(format!(
-            "unexpected HTTP status {}",
-            resp.status()
-        )));
-    }
-    let head_status = grpc_status_of(resp.headers());
-    if let Some((code, msg)) = head_status.as_ref().filter(|(c, _)| c != "0") {
-        return Err(GrpcCallErr::Rpc(format!(
-            "rpc error: code = {code} desc = {msg}"
-        )));
-    }
-    let mut body = resp.into_body();
-    let mut buf = Vec::new();
-    let mut data_frames = 0usize;
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
-        data_frames = data_frames.saturating_add(1);
-        let _released = body.flow_control().release_capacity(chunk.len()).is_err();
-        buf.extend_from_slice(&chunk);
-        if buf.len() > MAX_HEAD {
-            return Err(GrpcCallErr::Rpc("health response too large".to_owned()));
-        }
-    }
-    let trailers = body
-        .trailers()
-        .await
-        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
-    // The RPC only completed if a final `grpc-status` arrived. Per gRPC over
-    // HTTP/2, only a *Trailers-Only* response (zero DATA frames) may carry
-    // it in the initial HEADERS; once any message was received it MUST come
-    // in the trailing HEADERS — a stream that carried a SERVING message and
-    // then ended without trailers is truncated, never healthy.
-    let trailer_status = trailers.as_ref().and_then(grpc_status_of);
-    let status = if data_frames == 0 {
-        trailer_status.or(head_status)
-    } else {
-        trailer_status
-    };
-    match status {
-        None => Err(GrpcCallErr::Rpc(
-            "rpc error: stream ended without grpc-status".to_owned(),
-        )),
-        Some((code, msg)) if code != "0" => Err(GrpcCallErr::Rpc(format!(
-            "rpc error: code = {code} desc = {msg}"
-        ))),
-        Some(_) => grpc_health_decode(&buf).map_err(GrpcCallErr::Rpc),
-    }
-}
-
-async fn grpc_call(
-    client: h2::client::SendRequest<Bytes>,
-    authority: &str,
-    service: &str,
-) -> Result<u64, String> {
-    grpc_call_with_body(client, authority, Bytes::from(grpc_health_request(service)))
-        .await
-        .map_err(GrpcCallErr::into_message)
-}
-
-async fn grpc_health_check_cached(
-    host: &str,
-    port: u16,
-    authority: &str,
-    body_bytes: &Bytes,
-    cached_conn: &mut Option<GrpcProbeConn>,
-) -> Result<u64, String> {
-    if let Some(conn) = cached_conn.take() {
-        if !conn.driver.is_finished() {
-            match grpc_call_with_body(conn.client.clone(), authority, body_bytes.clone()).await {
-                Ok(status) => {
-                    *cached_conn = Some(conn);
-                    return Ok(status);
-                }
-                Err(GrpcCallErr::Rpc(msg)) => {
-                    if !conn.driver.is_finished() {
-                        *cached_conn = Some(conn);
-                    }
-                    return Err(msg);
-                }
-                Err(GrpcCallErr::Transport(_)) => {
-                    // Stale / GOAWAY / closed h2 connection: drop (aborts driver)
-                    // and reconnect cleanly below.
-                    drop(conn);
-                }
-            }
-        }
-    }
-    let conn = GrpcProbeConn::connect(host, port, authority).await?;
-    match grpc_call_with_body(conn.client.clone(), authority, body_bytes.clone()).await {
-        Ok(status) => {
-            *cached_conn = Some(conn);
-            Ok(status)
-        }
-        Err(GrpcCallErr::Rpc(msg)) => {
-            if !conn.driver.is_finished() {
-                *cached_conn = Some(conn);
-            }
-            Err(msg)
-        }
-        Err(GrpcCallErr::Transport(msg)) => Err(msg),
-    }
-}
-
-async fn run_grpc_cached(
-    host: &str,
-    port: u16,
-    authority: &str,
-    body_bytes: &Bytes,
-    timeout: Duration,
-    cached_conn: &mut Option<GrpcProbeConn>,
-) -> HandlerOutcome {
-    match tokio::time::timeout(
-        timeout,
-        grpc_health_check_cached(host, port, authority, body_bytes, cached_conn),
-    )
-    .await
-    {
-        Err(_) => {
-            *cached_conn = None;
-            HandlerOutcome::fail(format!(
-                "timeout: health rpc did not complete within {}s",
-                timeout.as_secs()
-            ))
-        }
-        Ok(Err(e)) => HandlerOutcome::fail(e),
-        Ok(Ok(1)) => HandlerOutcome::ok(),
-        Ok(Ok(v)) => HandlerOutcome::fail(format!(
-            "service unhealthy (responded with {:?})",
-            serving_status_name(v)
-        )),
-    }
-}
-
-/// One `grpc.health.v1.Health/Check` over HTTP/2 cleartext; returns the
-/// serving status.
-///
-/// # Errors
-/// Connect / protocol / RPC failures as text.
-pub async fn grpc_health_check(host: &str, port: u16, service: &str) -> Result<u64, String> {
-    let url = ProbeUrl {
-        https: false,
-        host: host.to_owned(),
-        port,
-        path: String::new(),
-    };
-    let authority = url.authority();
-    let tcp = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;
-    drop(tcp.set_nodelay(true));
-    let (client, conn) = h2::client::handshake(tcp)
-        .await
-        .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;
-    // The connection is driven in this task and dropped with it: no
-    // detached tasks outlive the probe timeout.
-    tokio::select! {
-        r = grpc_call(client, &authority, service) => r,
-        c = conn => Err(c.map_or_else(|e| e.to_string(), |()| "connection closed".to_owned())),
-    }
-}
-
-async fn run_grpc_resolved(
-    host: &str,
-    port: u16,
-    service: &str,
-    timeout: Duration,
-) -> HandlerOutcome {
-    match tokio::time::timeout(timeout, grpc_health_check(host, port, service)).await {
-        Err(_) => HandlerOutcome::fail(format!(
-            "timeout: health rpc did not complete within {}s",
-            timeout.as_secs()
-        )),
-        Ok(Err(e)) => HandlerOutcome::fail(e),
-        Ok(Ok(1)) => HandlerOutcome::ok(),
-        Ok(Ok(v)) => HandlerOutcome::fail(format!(
-            "service unhealthy (responded with {:?})",
-            serving_status_name(v)
-        )),
-    }
-}
-
-async fn run_grpc(a: &v1::GRPCAction, default_host: &str, timeout: Duration) -> HandlerOutcome {
-    let Some(port) = u16::try_from(a.port).ok().filter(|p| *p > 0) else {
-        return HandlerOutcome::fail(format!("invalid port {}", a.port));
-    };
-    let service = a.service.as_deref().unwrap_or("");
-    run_grpc_resolved(default_host, port, service, timeout).await
 }
 
 async fn run_tcp_resolved(host: &str, port: u16, timeout: Duration) -> HandlerOutcome {
@@ -1410,6 +1087,13 @@ pub async fn run_probe<R: PodRuntime>(
     if let Some(e) = &p.exec {
         run_exec(rt, cid, &e.command, timeout).await
     } else if let Some(h) = &p.http_get {
+        // Probes only: a lifecycle `httpGet` hook is always HTTP/1.1.
+        if h2c::requested(h) {
+            return match build_http_url(h, c, default_host) {
+                Ok(url) => run_h2c(url, &h.http_headers, timeout).await,
+                Err(msg) => HandlerOutcome::fail(msg),
+            };
+        }
         run_http(h, c, default_host, timeout).await
     } else if let Some(t) = &p.tcp_socket {
         run_tcp(t, c, default_host, timeout).await
@@ -1511,10 +1195,13 @@ enum ResolvedHandler {
         host: String,
         port: u16,
     },
+    /// `httpGet` with `protocol: HTTP2`.
+    H2c {
+        url: ProbeUrl,
+        headers: Vec<v1::HTTPHeader>,
+    },
     Grpc {
-        host: String,
-        port: u16,
-        authority: Arc<str>,
+        endpoint: GrpcEndpoint,
         request_body: Bytes,
     },
     Invalid(String),
@@ -1526,6 +1213,10 @@ impl ResolvedHandler {
             Self::Exec(e.command.clone())
         } else if let Some(h) = &p.http_get {
             match build_http_url(h, c, default_host) {
+                Ok(url) if h2c::requested(h) => Self::H2c {
+                    url,
+                    headers: h.http_headers.clone(),
+                },
                 Ok(url) => {
                     let (req_str, allow_keep_alive) =
                         build_request_with_connection(&url, &h.http_headers, true);
@@ -1555,23 +1246,12 @@ impl ResolvedHandler {
             }
         } else if let Some(g) = &p.grpc {
             match u16::try_from(g.port).ok().filter(|p| *p > 0) {
-                Some(port) => {
-                    let url = ProbeUrl {
-                        https: false,
-                        host: default_host.to_owned(),
-                        port,
-                        path: String::new(),
-                    };
-                    let authority: Arc<str> = Arc::from(url.authority());
-                    let service = g.service.as_deref().unwrap_or("");
-                    let request_body = Bytes::from(grpc_health_request(service));
-                    Self::Grpc {
-                        host: default_host.to_owned(),
-                        port,
-                        authority,
-                        request_body,
-                    }
-                }
+                Some(port) => Self::Grpc {
+                    endpoint: GrpcEndpoint::new(default_host, port, grpc::uses_tls(g)),
+                    request_body: Bytes::from(grpc_health_request(
+                        g.service.as_deref().unwrap_or(""),
+                    )),
+                },
                 None => Self::Invalid(format!("invalid port {}", g.port)),
             }
         } else {
@@ -1608,22 +1288,11 @@ impl ResolvedHandler {
                 .await
             }
             Self::Tcp { host, port } => run_tcp_resolved(host, *port, timeout).await,
+            Self::H2c { url, headers } => run_h2c(url.clone(), headers, timeout).await,
             Self::Grpc {
-                host,
-                port,
-                authority,
+                endpoint,
                 request_body,
-            } => {
-                run_grpc_cached(
-                    host,
-                    *port,
-                    authority,
-                    request_body,
-                    timeout,
-                    &mut state.grpc_conn,
-                )
-                .await
-            }
+            } => run_grpc_cached(endpoint, request_body, timeout, &mut state.grpc_conn).await,
             Self::Invalid(msg) => HandlerOutcome::fail(msg.clone()),
         }
     }
@@ -1646,7 +1315,6 @@ pub enum ProbeState {
 #[derive(Debug)]
 struct Workers {
     pod_uid: String,
-    name: String,
     handles: Vec<(ProbeKind, JoinHandle<()>)>,
     revoked: Arc<Revocation>,
 }
@@ -1811,7 +1479,6 @@ impl ProbeManager {
         }
         let cid = target.container_id.clone();
         let pod_uid = target.pod_uid.clone();
-        let name = target.container_name.as_ref().to_owned();
         let worker_target = Arc::new(target);
         let mut handles = Vec::new();
         for (kind, p) in probes {
@@ -1838,7 +1505,6 @@ impl ProbeManager {
             cid,
             Workers {
                 pod_uid,
-                name,
                 handles,
                 revoked,
             },
@@ -1863,9 +1529,9 @@ impl ProbeManager {
 
     /// Upstream `prober_manager.StopLivenessAndStartup`, called by
     /// `SyncTerminatingPod` before `killPod` (`pkg/kubelet/kubelet.go:2374`):
-    /// the liveness and startup workers of every container of `pod_uid`
-    /// whose name `regular` accepts (upstream: `pod.Spec.Containers`,
-    /// `prober_manager.go:244-258`) stop (`worker.stop()`, quiet: their
+    /// the liveness and startup workers of every container of `pod_uid`,
+    /// restartable init containers included since 1.38
+    /// (`prober_manager.go:252-261`), stop (`worker.stop()`, quiet: their
     /// in-flight results are dropped, no further `Unhealthy` events), by
     /// pod identity — no runtime listing. Stored results are kept: a
     /// container that never passed its startup probe stays not started,
@@ -1873,12 +1539,9 @@ impl ProbeManager {
     /// reported `Started`, `worker.go:335-345`). Readiness keeps probing
     /// until the container is stopped (`RemovePod` only after `killPod`,
     /// `kubelet.go:2387`). Idempotent.
-    pub fn stop_liveness_and_startup(&self, pod_uid: &str, regular: impl Fn(&str) -> bool) {
+    pub fn stop_liveness_and_startup(&self, pod_uid: &str) {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        for w in workers
-            .values_mut()
-            .filter(|w| w.pod_uid == pod_uid && regular(&w.name))
-        {
+        for w in workers.values_mut().filter(|w| w.pod_uid == pod_uid) {
             self.halt_liveness_and_startup(w);
         }
     }
@@ -2430,20 +2093,12 @@ mod tests {
             }
         });
 
-        let authority = format!("127.0.0.1:{}", addr.port());
+        let endpoint = GrpcEndpoint::new("127.0.0.1", addr.port(), false);
         let body = Bytes::from(grpc_health_request(""));
         let mut cached = None;
 
         for _ in 0..3 {
-            let out = run_grpc_cached(
-                "127.0.0.1",
-                addr.port(),
-                &authority,
-                &body,
-                Duration::from_secs(2),
-                &mut cached,
-            )
-            .await;
+            let out = run_grpc_cached(&endpoint, &body, Duration::from_secs(2), &mut cached).await;
             assert!(out.ok, "{out:?}");
         }
         assert_eq!(
@@ -2454,15 +2109,7 @@ mod tests {
 
         // Server drops the h2 connection; probe must reconnect cleanly and succeed.
         close_after_next.store(true, Ordering::SeqCst);
-        let out = run_grpc_cached(
-            "127.0.0.1",
-            addr.port(),
-            &authority,
-            &body,
-            Duration::from_secs(2),
-            &mut cached,
-        )
-        .await;
+        let out = run_grpc_cached(&endpoint, &body, Duration::from_secs(2), &mut cached).await;
         assert!(out.ok, "gRPC reconnect must succeed: {out:?}");
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         drop(cached);
@@ -2626,7 +2273,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(m.state(&id, ProbeKind::Startup), Some(ProbeState::Pending));
 
-        m.stop_liveness_and_startup("uid-1", |n| n == "app");
+        m.stop_liveness_and_startup("uid-1");
         assert_eq!(m.running_kinds(&id), vec![ProbeKind::Readiness]);
         while rx.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -2688,7 +2335,7 @@ mod tests {
         wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Success).await;
         assert_eq!(m.pod_workers("uid-1"), 2);
 
-        m.stop_liveness_and_startup("uid-1", |n| n == "app");
+        m.stop_liveness_and_startup("uid-1");
         assert_eq!(m.running_kinds(&id), vec![ProbeKind::Readiness]);
         assert_eq!(m.state(&id, ProbeKind::Liveness), Some(ProbeState::Success));
         while rx.try_recv().is_ok() {}

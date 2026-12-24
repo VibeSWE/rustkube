@@ -9576,16 +9576,13 @@ impl<E: KubeletEnv> Worker<E> {
     async fn cleanup(&mut self) -> bool {
         let mut ok = true;
         // Upstream `SyncTerminatingPod` → `probeManager.StopLivenessAndStartup`
-        // before `killPod` (`kubelet.go:2374`, regular containers only:
-        // `prober_manager.go:249`), by pod identity, no listing. Readiness
+        // before `killPod` (`kubelet.go:2374`), restartable init containers
+        // included since 1.38 (`prober_manager.go:252`), no listing. Readiness
         // keeps probing; its updates reach the local status straight from the
         // probe pump (`StatusManager::set_container_readiness`) and are
         // delivered by the status publisher, so neither this kill nor its
         // node-shutdown cap ever waits on status I/O.
-        let apps = app_containers(&self.pod);
-        self.sh
-            .probes
-            .stop_liveness_and_startup(&self.uid, |n| apps.iter().any(|c| c.name == n));
+        self.sh.probes.stop_liveness_and_startup(&self.uid);
         // A container still running after the stop timeout keeps its
         // network and volumes: tearing down the netns / projected files
         // under a live workload is never done. Cleanup is retried (and the

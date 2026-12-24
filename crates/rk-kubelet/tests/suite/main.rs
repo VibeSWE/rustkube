@@ -46,6 +46,7 @@ mod pod_certificate;
 mod pod_os;
 mod pod_resources_api;
 mod probes;
+mod probes_h2;
 mod prop_cni_gate;
 mod prop_phase;
 mod regressions;
