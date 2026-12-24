@@ -408,12 +408,7 @@ impl Compiler<'_> {
                     }
                     // One evaluation of a failing rule also evaluates its
                     // `messageExpression`: both are charged per element.
-                    let per_eval = r.program.estimated_cost().max.saturating_add(
-                        r.message_program
-                            .as_ref()
-                            .map_or(0, |m| m.estimated_cost().max),
-                    );
-                    let cost = per_eval.saturating_mul(cardinality);
+                    let cost = r.static_cost.saturating_mul(cardinality);
                     if cost > PER_RULE_CARDINALITY_COST_LIMIT {
                         ok = false;
                         self.errs.push(CelCompileError {
@@ -1269,6 +1264,44 @@ mod tests {
             "items": {"type": "integer"},
             "x-kubernetes-validations": [{"rule": "self.all(x, self.all(y, x == y))"}]});
         assert!(cel_cost_at_root(&bounded) > 0);
+    }
+
+    /// `volumegroupsnapshotclasses.groupsnapshot.storage.k8s.io` marks an unbounded map
+    /// immutable, and many CRDs do so with their whole `spec`. Upstream accepts both.
+    #[test]
+    fn immutable_unbounded_values_are_accepted() {
+        let map = serde_json::json!({
+            "type": "object", "additionalProperties": {"type": "string"}
+        });
+        let spec = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "parameters": map,
+                "items": {"type": "array", "items": {
+                    "type": "object", "properties": {"labels": map}}}
+            }
+        });
+        for (mut node, unchanged, changed) in [
+            (map, r#"{"v":{"k":"a"}}"#, r#"{"v":{"k":"b"}}"#),
+            (
+                spec,
+                r#"{"v":{"parameters":{"k":"a"},"items":[]}}"#,
+                r#"{"v":{"parameters":{"k":"b"},"items":[]}}"#,
+            ),
+        ] {
+            node["x-kubernetes-validations"] = serde_json::json!([{"rule": "self == oldSelf"}]);
+            let s = serde_json::json!({"type": "object", "properties": {"v": node}});
+            let t = CelTree::compile(&s, &FieldPath::new("s")).unwrap();
+            assert!(t.total_cost() <= PER_RULE_CARDINALITY_COST_LIMIT);
+
+            let [old, same, changed] =
+                [unchanged, unchanged, changed].map(|doc| DynDoc::parse_str(doc).unwrap());
+            let mut out = Vec::new();
+            t.validate(same.root_ref(), Some(old.root_ref()), &mut out);
+            assert!(out.is_empty(), "{out:?}");
+            t.validate(changed.root_ref(), Some(old.root_ref()), &mut out);
+            assert_eq!(out.len(), 1, "{out:?}");
+        }
     }
 
     #[test]

@@ -22,14 +22,20 @@
 //! [`CelType::Dyn`] leaf is upstream's `any` attribute value, whose size
 //! bound the caller passes in.
 //!
+//! Admission of `x-kubernetes-validations` uses the same computation with the
+//! size estimator of `apiextensions-apiserver` (`schema/cel/compilation.go`),
+//! where a value without a declared bound is as large as one request allows
+//! ([`request_max_size`]).
+//!
 //! Cold path: runs once per admitted expression, never during evaluation.
 
 use crate::ast::{
     BinaryOp, CompKind, CompKind2, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY,
     TwoVarComp, UnaryOp,
 };
+use crate::cost::MAX_K8S_OBJECT_BYTES;
 use crate::error::{CelError, CelErrorKind, err_cold};
-use crate::schema::CelType;
+use crate::schema::{CelType, UNBOUNDED};
 use crate::typecheck::{CompileEnv, is_builtin_namespace};
 
 /// `common.ListCreateBaseCost`.
@@ -145,11 +151,66 @@ struct Local<'a> {
     entry: Option<Entry>,
 }
 
+/// Where the size of a declared value comes from.
+#[derive(Copy, Clone)]
+pub(crate) enum SizeModel {
+    /// The declared bounds; a [`CelType::Dyn`] value has the given size.
+    Declared { any_max: u64 },
+    /// The declared bounds, or what fits in one request (a CRD schema).
+    Request,
+}
+
+/// Upstream `DeclType.MinSerializedSize` of a schema: the fewest bytes a value
+/// takes in a request.
+fn request_min_size(ty: &CelType, depth: usize) -> u64 {
+    if depth > 128 {
+        return 1;
+    }
+    match ty {
+        CelType::String { .. } | CelType::Bytes { .. } | CelType::List(_) | CelType::Map(_) => 2,
+        CelType::Duration => 3,
+        // The shorter of the two formats: `date` and `date-time` are one type here.
+        CelType::Timestamp => 12,
+        CelType::Bool => 4,
+        CelType::Optional(inner) => request_min_size(inner, depth + 1),
+        CelType::Object(obj) => obj
+            .fields()
+            .iter()
+            .filter(|(name, _)| obj.is_field_required(name))
+            .fold(2, |sum, (name, field)| {
+                sum.saturating_add(name.len() as u64)
+                    .saturating_add(request_min_size(field, depth + 1))
+                    .saturating_add(4)
+            }),
+        _ => 1,
+    }
+}
+
+/// Upstream `DeclType.MaxElements` of a schema (`apiserver/pkg/cel/common/schemas.go`).
+/// It is 0 for objects and numbers, so comparing two objects is all but free.
+fn request_max_size(ty: &CelType) -> u64 {
+    // Without the two delimiters of a string, list or map.
+    const REQUEST: u64 = MAX_K8S_OBJECT_BYTES - 2;
+    match ty {
+        // `maxLength` counts characters, of up to four bytes each.
+        CelType::String { max_length } if *max_length != UNBOUNDED => max_length.saturating_mul(4),
+        CelType::Bytes { max_length } if *max_length != UNBOUNDED => *max_length,
+        CelType::List(list) if list.max_items != UNBOUNDED => list.max_items,
+        CelType::Map(map) if map.max_properties != UNBOUNDED => map.max_properties,
+        CelType::List(list) => REQUEST / request_min_size(&list.elem, 0).saturating_add(1),
+        CelType::Map(map) => REQUEST / request_min_size(&map.value, 0).saturating_add(6),
+        CelType::Duration | CelType::Timestamp => 32,
+        CelType::Optional(inner) => request_max_size(inner),
+        CelType::Object(_) | CelType::Bool | CelType::Int | CelType::Uint | CelType::Double => 0,
+        _ => REQUEST,
+    }
+}
+
 struct Coster<'a> {
     arena: &'a ExprArena,
     types: &'a [CelType],
     env: &'a CompileEnv,
-    any_max: u64,
+    sizes: SizeModel,
     info: Vec<NodeInfo<'a>>,
     locals: Vec<Local<'a>>,
 }
@@ -220,11 +281,20 @@ impl<'a> Coster<'a> {
 
     /// `sizeEstimator.EstimateSize` for a resolved path: the declared bound.
     fn decl_size(&self, decl: &CelType) -> Size {
+        let any_max = match self.sizes {
+            SizeModel::Declared { any_max } => any_max,
+            SizeModel::Request => {
+                return Size {
+                    min: 0,
+                    max: request_max_size(decl),
+                };
+            }
+        };
         let max = match decl {
             CelType::String { max_length } | CelType::Bytes { max_length } => *max_length,
             CelType::List(list) => list.max_items,
             CelType::Map(map) => map.max_properties,
-            CelType::Dyn => self.any_max,
+            CelType::Dyn => any_max,
             CelType::Bool => 1,
             _ => 0,
         };
@@ -338,7 +408,10 @@ impl<'a> Coster<'a> {
             Expr::Ident(name) => {
                 let decl = match self.local(name) {
                     Some(local) => local.decl,
-                    None => self.env.vars.get(arena.str_at(name)),
+                    None => match (self.sizes, arena.str_at(name)) {
+                        (SizeModel::Request, "self" | "oldSelf") => Some(&self.env.self_type),
+                        (_, name) => self.env.vars.get(name),
+                    },
                 };
                 self.set_decl(id, decl);
                 Ok(1)
@@ -423,7 +496,9 @@ impl<'a> Coster<'a> {
                     return Ok(sum.saturating_add(1));
                 }
                 let decl = match self.info(operand).decl {
-                    Some(CelType::Object(obj)) => obj.field(arena.str_at(field)),
+                    Some(CelType::Object(obj)) => {
+                        obj.lookup_cel_field(arena.str_at(field)).map(|(_, ty)| ty)
+                    }
                     // The DRA estimator: a name selected from a map of `any`
                     // values has the size bound of the value type.
                     Some(CelType::Map(map)) if is_dyn(&map.value) => Some(&map.value),
@@ -1215,20 +1290,19 @@ const fn compare_free_max(size_cost: u64) -> u64 {
 
 /// Worst-case cost of the expression in `arena`, as cel-go estimates it.
 ///
-/// `any_max_size` is the size bound of a declared [`CelType::Dyn`] value.
-/// Fails for a comprehension over such a value, which cel-go's type checker
-/// rejects.
+/// Fails for a comprehension over a declared [`CelType::Dyn`] value, which
+/// cel-go's type checker rejects.
 pub(crate) fn max_cost(
     arena: &ExprArena,
     types: &[CelType],
     env: &CompileEnv,
-    any_max_size: u64,
+    sizes: SizeModel,
 ) -> Result<u64, CelError> {
     let mut coster = Coster {
         arena,
         types,
         env,
-        any_max: any_max_size,
+        sizes,
         info: vec![NodeInfo::default(); arena.nodes.len()],
         locals: Vec::new(),
     };

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use rk_dyndoc::ValueRef;
 
 use crate::ast::{ExprArena, ExprId};
+use crate::celgo_cost::SizeModel;
 use crate::cost::{
     CostEstimate, CostTracker, DEFAULT_PER_CRD_COST_BUDGET, DEFAULT_PER_RULE_COST_BUDGET,
     DEFAULT_RUNTIME_COST_BUDGET, estimate_static_cost,
@@ -174,7 +175,31 @@ impl CompiledProgram {
     /// A comprehension whose range is such a declared value: cel-go's type
     /// checker rejects it, the engine's (which has no `any` type) does not.
     pub fn celgo_max_cost(&self, env: &CompileEnv, any_max_size: u64) -> Result<u64, CelError> {
-        crate::celgo_cost::max_cost(&self.arena, &self.node_types, env, any_max_size)
+        let sizes = SizeModel::Declared {
+            any_max: any_max_size,
+        };
+        crate::celgo_cost::max_cost(&self.arena, &self.node_types, env, sizes)
+    }
+
+    /// Worst-case cost of this `x-kubernetes-validations` expression in cel-go's cost
+    /// units (upstream `CompilationResult.MaxCost`). `env` must be the environment the
+    /// program was compiled in.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::celgo_max_cost`].
+    pub fn celgo_crd_cost(&self, env: &CompileEnv) -> Result<u64, CelError> {
+        crate::celgo_cost::max_cost(&self.arena, &self.node_types, env, SizeModel::Request)
+    }
+
+    /// The cost that decides whether a CRD may use this expression: the lower of the
+    /// engine's own worst case and upstream's. Upstream charges next to nothing for
+    /// comparing whole objects (`self == oldSelf`), where the engine's bound covers every
+    /// entry they can hold. The runtime budget limits what an evaluation really costs.
+    fn crd_admission_cost(&self, env: &CompileEnv) -> u64 {
+        let own = self.estimated_cost.max;
+        self.celgo_crd_cost(env)
+            .map_or(own, |upstream| upstream.min(own))
     }
 
     /// Original CEL source string.
@@ -470,6 +495,8 @@ pub struct CompiledValidationRule {
     pub reason: Option<String>,
     /// Custom field path.
     pub field_path: Option<String>,
+    /// Static cost of one evaluation of the rule and its `messageExpression`.
+    pub static_cost: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<CompiledValidationRule>() <= 96);
@@ -512,7 +539,20 @@ impl CompiledRuleSet {
         cache: &mut ProgramCache,
     ) -> Result<(CompiledValidationRule, u64), CelError> {
         let env = CompileEnv::new(self_type.clone()).with_optional_old_self(spec.optional_old_self);
-        let prog = cache.get_or_compile(&spec.rule, &env, config)?;
+        // The budget applies to the admission cost, not to the engine's own estimate.
+        let unlimited = CompileConfig {
+            static_cost_budget: u64::MAX,
+            ..*config
+        };
+        let compile = |cache: &mut ProgramCache, source: &str| {
+            let prog = cache.get_or_compile(source, &env, &unlimited)?;
+            let cost = prog.crd_admission_cost(&env);
+            if cost > config.static_cost_budget {
+                return Err(err_cost_budget(cost, config.static_cost_budget));
+            }
+            Ok((prog, cost))
+        };
+        let (prog, mut rule_cost) = compile(cache, &spec.rule)?;
         if !matches!(prog.result_type(), CelType::Bool | CelType::Dyn) {
             return Err(err_cold(
                 CelErrorKind::TypeError,
@@ -525,17 +565,16 @@ impl CompiledRuleSet {
                 "optionalOldSelf may not be set if oldSelf is not used in rule",
             ));
         }
-        let mut rule_cost = prog.estimated_cost().max;
 
         let msg_prog = if let Some(ref expr) = spec.message_expression {
-            let mp = cache.get_or_compile(expr, &env, config)?;
+            let (mp, cost) = compile(cache, expr)?;
             if !matches!(mp.result_type(), CelType::String { .. } | CelType::Dyn) {
                 return Err(err_cold(
                     CelErrorKind::TypeError,
                     "messageExpression must evaluate to string",
                 ));
             }
-            rule_cost = rule_cost.saturating_add(mp.estimated_cost().max);
+            rule_cost = rule_cost.saturating_add(cost);
             Some(mp)
         } else {
             None
@@ -552,6 +591,7 @@ impl CompiledRuleSet {
                 message: spec.message.clone(),
                 reason: spec.reason.clone(),
                 field_path: spec.field_path.clone(),
+                static_cost: rule_cost,
             },
             rule_cost,
         ))
