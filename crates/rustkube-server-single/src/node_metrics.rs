@@ -100,9 +100,23 @@ pub enum UsageMode {
     Cgroup {
         /// `rustkube-rt`'s `--cgroup-parent`.
         pod_parent: PathBuf,
+        /// The runtime's API socket: the process listening on it is the
+        /// runtime whose cgroup `/stats/summary` reports.
+        runtime_socket: PathBuf,
     },
     /// `--fake-runtime`: synthetic usage from container requests.
     Fake,
+}
+
+impl UsageMode {
+    /// [`Self::Cgroup`] of a runtime.
+    #[must_use]
+    pub fn cgroup(pod_parent: impl Into<PathBuf>, runtime_socket: impl Into<PathBuf>) -> Self {
+        Self::Cgroup {
+            pod_parent: pod_parent.into(),
+            runtime_socket: runtime_socket.into(),
+        }
+    }
 }
 
 /// Where the local node's container usage comes from:
@@ -116,17 +130,16 @@ pub enum UsageMode {
 pub fn usage_mode(config: &ServerConfig) -> UsageMode {
     match &config.runtime {
         RuntimeMode::Fake => UsageMode::Fake,
-        RuntimeMode::Rt { .. } => UsageMode::Cgroup {
-            pod_parent: config
+        RuntimeMode::Rt { socket } => UsageMode::cgroup(
+            config
                 .rt_pod_cgroup_parent
                 .clone()
                 .or_else(|| config.external_rt_cgroup_parent.clone())
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_RT_CGROUP_PARENT)),
-        },
+            socket,
+        ),
         #[cfg(feature = "cri")]
-        RuntimeMode::Cri { .. } => UsageMode::Cgroup {
-            pod_parent: PathBuf::from(DEFAULT_RT_CGROUP_PARENT),
-        },
+        RuntimeMode::Cri { socket, .. } => UsageMode::cgroup(DEFAULT_RT_CGROUP_PARENT, socket),
     }
 }
 
@@ -417,7 +430,7 @@ pub fn resource_snapshot(
     now_ms: u64,
 ) -> ResourceSnapshot {
     let mut snap = match mode {
-        UsageMode::Cgroup { pod_parent } => CgroupV2StatsSource::new(root)
+        UsageMode::Cgroup { pod_parent, .. } => CgroupV2StatsSource::new(root)
             .with_pods(cgroup_inventory(root, pod_parent, pods))
             .snapshot(),
         UsageMode::Fake => CgroupV2StatsSource::new(root).snapshot(),
@@ -617,11 +630,39 @@ pub struct SummaryLayout {
     pub pods_dir: PathBuf,
 }
 
+/// The pod's memory limit in bytes, as upstream writes it to the pod cgroup
+/// (`PodLimits`: none unless every container has one).
+fn pod_memory_limit(p: &Pod) -> Option<u64> {
+    rk_kubelet::pod_resources::pod_limits_list(p)
+        .get("memory")
+        .and_then(rk_api_meta::Quantity::as_bytes_i64)
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|v| *v > 0)
+}
+
+/// The volumes whose usage upstream reports: those of a plugin that has a
+/// metrics provider. `hostPath`, `image`, `gitRepo` and `fc` have none
+/// (`volume.MetricsNil`, `SupportsMetrics() == false`). A projected volume has
+/// one, so a service account token volume (`kube-api-access-*`) is reported
+/// like any other.
+fn metered_volumes(p: &Pod) -> Vec<String> {
+    p.spec
+        .volumes
+        .iter()
+        .filter(|v| {
+            let s = &v.volume_source;
+            s.host_path.is_none() && s.image.is_none() && s.git_repo.is_none() && s.fc.is_none()
+        })
+        .map(|v| v.name.clone())
+        .collect()
+}
+
 /// The `/stats/summary` inventory of `pods` at `now_ms`: every pod of `node`
 /// that is not terminal (`Succeeded` / `Failed`), with `status.startTime` and
 /// its running containers ([`UsageMode::Cgroup`]: `rustkube-rt`'s
 /// `pod-<uid>/ctr-<id>` leaves, the pod total from `pod-<uid>`;
-/// [`UsageMode::Fake`]: the synthetic request usage). Pure data: log and
+/// [`UsageMode::Fake`]: the synthetic request usage), its memory limit
+/// (upstream `PodLimits`) and the volumes upstream meters. Pure data: log and
 /// volume directories are found by the collector, fd-confined. The cgroup
 /// leaf resolution touches cgroupfs per container, so `ctx`'s request
 /// deadline is checked for every pod and every container.
@@ -646,7 +687,7 @@ pub fn summary_pods(
         let (ns, name, uid) = (&p.metadata.namespace, &p.metadata.name, &p.metadata.uid);
         let rt_uid = PodUid::new(uid);
         let parent = match mode {
-            UsageMode::Cgroup { pod_parent } => Some(pod_parent.as_path()),
+            UsageMode::Cgroup { pod_parent, .. } => Some(pod_parent.as_path()),
             UsageMode::Fake => None,
         };
         let pod_cgroup_rel = parent
@@ -694,7 +735,7 @@ pub fn summary_pods(
                         memory_bytes,
                     }
                 }
-                UsageMode::Cgroup { pod_parent } => rt_uid
+                UsageMode::Cgroup { pod_parent, .. } => rt_uid
                     .as_ref()
                     .zip(ContainerId::new(&c.runtime_id))
                     .and_then(|(u, id)| resolve_existing_leaf(pod_parent, u, &id).ok())
@@ -706,6 +747,8 @@ pub fn summary_pods(
                 start_time: Some(c.started_unix_s).filter(|s| *s > 0),
                 name: c.name,
                 usage,
+                // The fake runtime's containers have no writable layer.
+                runtime_id: parent.is_some().then_some(c.runtime_id),
             });
         }
         out.push(SummaryPod {
@@ -718,6 +761,8 @@ pub fn summary_pods(
                 .as_ref()
                 .map(rk_api_meta::Time::unix_seconds),
             cgroup_rel_path: pod_cgroup_rel,
+            memory_limit: pod_memory_limit(p),
+            metered_volumes: metered_volumes(p),
             containers,
         });
     }
@@ -754,7 +799,9 @@ fn first_existing(dirs: [PathBuf; 2]) -> Option<PathBuf> {
 impl KubeletSummaryStats {
     /// A source for `node` whose server keeps its state under `data_dir`
     /// (node `fs`: the kubelet root `<data-dir>/kubelet`; `imageFs`:
-    /// `<data-dir>/images`; both fall back to `data_dir` itself).
+    /// `<data-dir>/images`; both fall back to `data_dir` itself;
+    /// `containerFs` and the writable layers: `rustkube-rt`'s
+    /// `<data-dir>/kubelet-rt/containers`).
     #[must_use]
     pub fn new(
         node: impl Into<String>,
@@ -768,6 +815,15 @@ impl KubeletSummaryStats {
         paths.image_fs = first_existing([data_dir.join("images"), data_dir.to_path_buf()]);
         paths.log_root = Some(layout.log_root.clone());
         paths.pods_dir = Some(layout.pods_dir.clone());
+        if let UsageMode::Cgroup {
+            pod_parent,
+            runtime_socket,
+        } = &mode
+        {
+            paths.writable_layers = Some(data_dir.join("kubelet-rt").join("containers"));
+            paths.runtime_socket = Some(runtime_socket.clone());
+            paths.pods_cgroup = Some(rel_to(&layout.cgroup_root, pod_parent));
+        }
         Self {
             node: node.into(),
             mode,
@@ -803,7 +859,9 @@ pub fn metrics_api() -> Arc<MetricsApi> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rk_api_core::{ContainerState, ContainerStateRunning, ResourceRequirements};
+    use rk_api_core::{
+        ContainerState, ContainerStateRunning, ResourceRequirements, Volume, VolumeSource,
+    };
     use rk_api_meta::Quantity;
     use rk_metrics_api::{ParseLimits, parse_resource_metrics};
     use std::collections::BTreeMap;
@@ -1138,7 +1196,7 @@ mod tests {
     fn usage_mode_follows_the_runtime_cgroup_parent() {
         let mut cfg = ServerConfig::new("/var/lib/rk");
         let parent = |cfg: &ServerConfig| match usage_mode(cfg) {
-            UsageMode::Cgroup { pod_parent } => Some(pod_parent),
+            UsageMode::Cgroup { pod_parent, .. } => Some(pod_parent),
             UsageMode::Fake => None,
         };
         assert_eq!(parent(&cfg), Some(PathBuf::from(DEFAULT_RT_CGROUP_PARENT)));
@@ -1148,6 +1206,14 @@ mod tests {
         assert_eq!(
             parent(&cfg),
             Some(PathBuf::from("/sys/fs/cgroup/rustkube/rk-managed-1-a"))
+        );
+        cfg.runtime = RuntimeMode::Rt {
+            socket: PathBuf::from("/run/ext/rt.sock"),
+        };
+        assert_eq!(
+            usage_mode(&cfg),
+            UsageMode::cgroup("/sys/fs/cgroup/rustkube/rk-managed-1-a", "/run/ext/rt.sock"),
+            "the summary's `runtime` system container is found by the socket"
         );
         cfg.runtime = RuntimeMode::Fake;
         assert_eq!(usage_mode(&cfg), UsageMode::Fake);
@@ -1198,9 +1264,7 @@ mod tests {
         // are read there (the inventoried leaves do not exist).
         let text = render_exposition(
             &root,
-            &UsageMode::Cgroup {
-                pod_parent: root.join("rustkube"),
-            },
+            &UsageMode::cgroup(root.join("rustkube"), "rt.sock"),
             &pods,
         );
         let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
@@ -1240,7 +1304,7 @@ mod tests {
             "u1",
             &[("app", "k1-0", 0, 0), ("side", "k2-0", 0, 0)],
         )];
-        let text = render_exposition(&root, &UsageMode::Cgroup { pod_parent: parent }, &pods);
+        let text = render_exposition(&root, &UsageMode::cgroup(parent, "rt.sock"), &pods);
         let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
         assert!(!s.scrape_error, "{text}");
         assert_eq!(s.node.cpu_ns, Some(9 * NS));
@@ -1295,5 +1359,150 @@ mod tests {
             Err(SummaryError::DeadlineExceeded),
             "deadline passing mid container loop"
         );
+    }
+
+    fn summary_ctx() -> CollectCtx {
+        CollectCtx::new(
+            rk_kubelet_streaming::summary::SummaryOptions::default(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+    }
+
+    fn with_memory_limit(mut c: Container, limit: &str) -> Container {
+        c.resources.limits = Some(BTreeMap::from([(
+            "memory".to_owned(),
+            Quantity::parse(limit).unwrap(),
+        )]));
+        c
+    }
+
+    /// Upstream limits the pod only when every container is limited, and
+    /// meters volumes by their kind: a token volume is one of them, a
+    /// `hostPath` or `image` volume is not.
+    #[test]
+    fn summary_pods_carry_the_memory_limit_and_metered_volumes() {
+        let layout = SummaryLayout {
+            cgroup_root: PathBuf::from("/nonexistent-cg"),
+            log_root: PathBuf::from("/nonexistent-logs"),
+            pods_dir: PathBuf::from("/nonexistent-pods"),
+        };
+        let mode = UsageMode::cgroup("/nonexistent-cg/rk", "/nonexistent.sock");
+        let mut p = snap_pod();
+        let volume = |name: &str, volume_source: VolumeSource| Volume {
+            name: name.to_owned(),
+            volume_source,
+        };
+        p.spec.volumes = vec![
+            volume(
+                "host",
+                VolumeSource {
+                    host_path: Some(Box::default()),
+                    ..VolumeSource::default()
+                },
+            ),
+            volume(
+                "scratch",
+                VolumeSource {
+                    empty_dir: Some(Box::default()),
+                    ..VolumeSource::default()
+                },
+            ),
+            volume(
+                "oci",
+                VolumeSource {
+                    image: Some(Box::default()),
+                    ..VolumeSource::default()
+                },
+            ),
+            volume(
+                "kube-api-access-x2x4z",
+                VolumeSource {
+                    projected: Some(Box::default()),
+                    ..VolumeSource::default()
+                },
+            ),
+        ];
+        let inventory = |p: &Pod, mode: &UsageMode| {
+            let pods = [p.clone()];
+            let inv = summary_pods(&pods, "n1", mode, &layout, 2_000_000, &summary_ctx());
+            inv.unwrap().pop().unwrap()
+        };
+        let got = inventory(&p, &mode);
+        assert_eq!(got.metered_volumes, ["scratch", "kube-api-access-x2x4z"]);
+        assert_eq!(got.memory_limit, None, "no container is limited");
+        let ids: Vec<_> = got
+            .containers
+            .iter()
+            .map(|c| c.runtime_id.as_deref())
+            .collect();
+        assert_eq!(ids, [Some("k1-0"), Some("k2-0")]);
+
+        p.spec.containers = Some(vec![
+            with_memory_limit(container("app", None, None), "64Mi"),
+            container("side", None, None),
+        ]);
+        assert_eq!(inventory(&p, &mode).memory_limit, None, "one is not");
+        p.spec.containers = Some(vec![
+            with_memory_limit(container("app", None, None), "64Mi"),
+            with_memory_limit(container("side", None, None), "16Mi"),
+        ]);
+        assert_eq!(inventory(&p, &mode).memory_limit, Some(80 << 20));
+
+        let fake = inventory(&p, &UsageMode::Fake);
+        assert!(fake.containers.iter().all(|c| c.runtime_id.is_none()));
+    }
+
+    /// The whole node source over a `rustkube-rt` data directory: the layer
+    /// below `<data-dir>/kubelet-rt/containers/<id>/upper`, `containerFs`, the
+    /// `pods` cgroup and the pod's available memory all reach the summary.
+    #[test]
+    fn kubelet_summary_reads_rustkube_rts_layout() {
+        let td = tempfile::tempdir().unwrap();
+        let (cg, data) = (td.path().join("cg"), td.path().join("data"));
+        let write = |dir: &Path, file: &str, body: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(file), body).unwrap();
+        };
+        for dir in [
+            cg.clone(),
+            cg.join("rk"),
+            cg.join("rk/pod-uid-a"),
+            cg.join("rk/pod-uid-a/ctr-k1-0"),
+        ] {
+            write(&dir, "cpu.stat", "usage_usec 1000\n");
+            write(&dir, "memory.current", "4096\n");
+            write(&dir, "memory.stat", "anon 1\nfile 0\ninactive_file 0\n");
+            write(&dir, "memory.max", "max\n");
+        }
+        let layer = data.join("kubelet-rt/containers/k1-0/upper");
+        write(&layer, "out", &"w".repeat(32 * 1024));
+        let mut p = snap_pod();
+        p.spec.containers = Some(vec![with_memory_limit(
+            container("app", None, None),
+            "64Mi",
+        )]);
+        p.status.container_statuses.truncate(1);
+        let source = KubeletSummaryStats::new(
+            "n1",
+            UsageMode::cgroup(cg.join("rk"), td.path().join("no.sock")),
+            Arc::new(move || vec![p.clone()]),
+            &data,
+            SummaryLayout {
+                cgroup_root: cg,
+                log_root: td.path().join("logs"),
+                pods_dir: data.join("kubelet/pods"),
+            },
+        );
+        let s = source.summary("n1", &summary_ctx()).unwrap();
+        assert!(s.node.runtime.as_ref().unwrap().container_fs.is_some());
+        let system = |name| s.node.system_containers.iter().find(|c| c.name == name);
+        let pods = system("pods").unwrap();
+        assert!(pods.memory.unwrap().available_bytes.is_some());
+        assert!(system("runtime").is_none(), "nothing listens");
+        let pod = s.pods.first().unwrap();
+        assert_eq!(pod.memory.unwrap().available_bytes, Some((64 << 20) - 4096));
+        let rootfs = pod.containers.first().unwrap().rootfs.unwrap();
+        assert!(rootfs.used_bytes.unwrap() >= 32 * 1024, "{rootfs:?}");
+        assert_eq!(rootfs.inodes_used, Some(2), "upper + out");
     }
 }

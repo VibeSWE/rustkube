@@ -257,6 +257,17 @@ fn encode_container(out: &mut Capped, c: &ContainerStats, opts: SummaryOptions) 
     j.close();
 }
 
+fn encode_containers(out: &mut Capped, containers: &[ContainerStats], opts: SummaryOptions) {
+    out.push('[');
+    for (i, c) in containers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        encode_container(out, c, opts);
+    }
+    out.push(']');
+}
+
 pub(super) fn encode_pod(out: &mut Capped, p: &PodStats, opts: SummaryOptions) {
     let mut j = Obj::open(out);
     {
@@ -267,17 +278,7 @@ pub(super) fn encode_pod(out: &mut Capped, p: &PodStats, opts: SummaryOptions) {
         r.close();
     }
     j.time("startTime", p.start_time);
-    {
-        let out = j.key("containers");
-        out.push('[');
-        for (i, c) in p.containers.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            encode_container(out, c, opts);
-        }
-        out.push(']');
-    }
+    encode_containers(j.key("containers"), &p.containers, opts);
     encode_cpu(&mut j, "cpu", p.cpu.as_ref());
     encode_memory(&mut j, "memory", p.memory.as_ref());
     if !opts.only_cpu_and_memory {
@@ -310,6 +311,9 @@ pub(super) fn encode_pod(out: &mut Capped, p: &PodStats, opts: SummaryOptions) {
 fn encode_node(out: &mut Capped, n: &NodeStats, opts: SummaryOptions) {
     let mut j = Obj::open(out);
     j.string("nodeName", &n.node_name);
+    if !n.system_containers.is_empty() {
+        encode_containers(j.key("systemContainers"), &n.system_containers, opts);
+    }
     j.time("startTime", n.start_time);
     encode_cpu(&mut j, "cpu", n.cpu.as_ref());
     encode_memory(&mut j, "memory", n.memory.as_ref());
@@ -320,6 +324,7 @@ fn encode_node(out: &mut Capped, n: &NodeStats, opts: SummaryOptions) {
         if let Some(rt) = &n.runtime {
             let mut r = Obj::open(j.key("runtime"));
             encode_fs(&mut r, "imageFs", rt.image_fs.as_ref());
+            encode_fs(&mut r, "containerFs", rt.container_fs.as_ref());
             r.close();
         }
         if let Some(rl) = &n.rlimit {
