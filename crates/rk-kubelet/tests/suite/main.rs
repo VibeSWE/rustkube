@@ -77,4 +77,5 @@ mod static_pods;
 mod terminating_readiness;
 mod termination;
 mod volume_expansion;
+mod volume_ownership;
 mod volumes;

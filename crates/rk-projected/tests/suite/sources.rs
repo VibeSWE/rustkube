@@ -26,6 +26,7 @@ fn ktp(key: &str, path: &str, mode: Option<u32>) -> KeyToPath {
         key: key.into(),
         path: path.into(),
         mode,
+        user: None,
     }
 }
 
@@ -180,31 +181,37 @@ fn downward_api_formats_like_upstream() {
             path: "name".into(),
             field: DownwardApiField::Name,
             mode: None,
+            user: None,
         },
         DownwardApiItem {
             path: "ns".into(),
             field: DownwardApiField::Namespace,
             mode: Some(0o400),
+            user: None,
         },
         DownwardApiItem {
             path: "uid".into(),
             field: DownwardApiField::Uid,
             mode: None,
+            user: None,
         },
         DownwardApiItem {
             path: "labels".into(),
             field: DownwardApiField::Labels,
             mode: None,
+            user: None,
         },
         DownwardApiItem {
             path: "annotations".into(),
             field: DownwardApiField::Annotations,
             mode: None,
+            user: None,
         },
         DownwardApiItem {
             path: "cpu_limit".into(),
             field: DownwardApiField::Resolved(b"2".to_vec()),
             mode: None,
+            user: None,
         },
     ];
     let p = downward_api_payload(&items, &pod, DEFAULT_MODE, None).unwrap();
@@ -264,6 +271,7 @@ fn projected_merges_in_order_later_wins() {
         path: "namespace".into(),
         field: DownwardApiField::Namespace,
         mode: None,
+        user: None,
     }];
     let tok = ServiceAccountTokenProjection {
         path: "token".into(),
@@ -470,5 +478,80 @@ fn dot_slash_reserved_prefix_is_rejected_after_cleaning() {
     }
     for ok in ["a/..data", "./a/..b", "x..data", "./.data"] {
         assert!(validate_item_path(ok).is_ok(), "{ok:?}");
+    }
+}
+
+/// Upstream `ResolvesFsUser` (KEP-5936): an item's `user` beats the
+/// volume's `defaultUser`, and an item without one takes the default.
+#[test]
+fn item_user_overrides_the_default_user() {
+    let data = cm();
+    let secret = SecretData {
+        data: BTreeMap::from([("a".into(), b"1".to_vec()), ("b".into(), b"2".to_vec())]),
+    };
+    let own = KeyToPath {
+        user: Some(1001),
+        ..ktp("a", "own", None)
+    };
+    let inherit = ktp("b", "inherit", Some(0o400));
+    let items = [own, inherit];
+    let secret_src = |items| SecretProjection {
+        name: "s",
+        object: Some(&secret),
+        items,
+        optional: false,
+    };
+    let owners = |p: &rk_projected::Payload| -> Vec<(String, Option<u32>)> {
+        p.iter().map(|(k, f)| (k.clone(), f.fs_user)).collect()
+    };
+    for (default_user, want) in [(None, None), (Some(1000), Some(1000))] {
+        let p = secret_payload(&secret_src(&items), DEFAULT_MODE, default_user).unwrap();
+        assert_eq!(
+            owners(&p),
+            [("inherit".to_owned(), want), ("own".to_owned(), Some(1001))],
+            "secret items with defaultUser {default_user:?}"
+        );
+        // Every key: only the default applies.
+        let p = secret_payload(&secret_src(&[]), DEFAULT_MODE, default_user).unwrap();
+        assert_eq!(owners(&p), [("a".to_owned(), want), ("b".to_owned(), want)]);
+
+        let cm_items = [
+            KeyToPath {
+                user: Some(1001),
+                ..ktp("app.conf", "own", None)
+            },
+            ktp("log", "inherit", None),
+        ];
+        let src = ConfigMapProjection {
+            name: "cfg",
+            object: Some(&data),
+            items: &cm_items,
+            optional: false,
+        };
+        let p = configmap_payload(&src, DEFAULT_MODE, default_user).unwrap();
+        assert_eq!(
+            owners(&p),
+            [("inherit".to_owned(), want), ("own".to_owned(), Some(1001))],
+            "configMap items with defaultUser {default_user:?}"
+        );
+
+        let item = |path: &str, user| DownwardApiItem {
+            path: path.into(),
+            field: DownwardApiField::Name,
+            mode: None,
+            user,
+        };
+        let p = downward_api_payload(
+            &[item("own", Some(1001)), item("inherit", None)],
+            &PodMetadata::default(),
+            DEFAULT_MODE,
+            default_user,
+        )
+        .unwrap();
+        assert_eq!(
+            owners(&p),
+            [("inherit".to_owned(), want), ("own".to_owned(), Some(1001))],
+            "downwardAPI items with defaultUser {default_user:?}"
+        );
     }
 }

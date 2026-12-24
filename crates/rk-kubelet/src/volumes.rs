@@ -38,8 +38,8 @@ use rk_client_api::{
     RkClient, WatchOptions, WatchStream,
 };
 use rk_projected::{
-    ClusterTrustBundleProjection, ConfigMapData, ConfigMapProjection, DEFAULT_MODE,
-    DEFAULT_TOKEN_EXPIRATION_SECONDS, DownwardApiField, DownwardApiItem, KeyToPath, Payload,
+    ClusterTrustBundleProjection, ConfigMapData, ConfigMapProjection,
+    DEFAULT_TOKEN_EXPIRATION_SECONDS, DownwardApiItem, KeyToPath, Payload,
     PodCertificateProjection, PodMetadata, ProjectionSource, SecretData, SecretProjection,
     ServiceAccountTokenProjection,
 };
@@ -57,12 +57,13 @@ pub use crate::csi_claim::{
     operation_csi_volume, pv_volume_gid,
 };
 use crate::csi_claim::{check_claim_volume_mode, volume_used};
-use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
+use crate::downward::PodRuntimeFacts;
 use crate::error::{Error, ErrorKind, Result, err};
 pub use crate::image_volume::ImageVolume;
 #[cfg(target_os = "linux")]
 use crate::runtime::PrivateDir;
 use crate::runtime::{Mount, VolumeHandle};
+use crate::volumes_items::{default_mode, downward_items, file_owner, key_to_paths, uid};
 pub use crate::volumes_local::LocalVolume;
 #[cfg(target_os = "linux")]
 use crate::volumes_local::{LOCAL_MARKERS_DIR, LocalVolumes};
@@ -3921,61 +3922,6 @@ pub fn forced_read_only(pod: &v1::Pod) -> BTreeSet<String> {
         .collect()
 }
 
-fn mode_of(m: Option<i32>) -> Option<u32> {
-    m.and_then(|m| u32::try_from(m).ok())
-}
-
-fn default_mode(m: Option<i32>) -> u32 {
-    mode_of(m).unwrap_or(DEFAULT_MODE)
-}
-
-fn key_to_paths(items: &[v1::KeyToPath]) -> Vec<KeyToPath> {
-    items
-        .iter()
-        .map(|i| KeyToPath {
-            key: i.key.clone(),
-            path: i.path.clone(),
-            mode: mode_of(i.mode),
-        })
-        .collect()
-}
-
-fn downward_items(
-    pod: &v1::Pod,
-    files: &[v1::DownwardAPIVolumeFile],
-    facts: &PodRuntimeFacts,
-) -> Result<Vec<DownwardApiItem>> {
-    files
-        .iter()
-        .map(|f| {
-            let field = if let Some(fr) = &f.field_ref {
-                match fr.field_path.as_str() {
-                    "metadata.name" => DownwardApiField::Name,
-                    "metadata.namespace" => DownwardApiField::Namespace,
-                    "metadata.uid" => DownwardApiField::Uid,
-                    "metadata.labels" => DownwardApiField::Labels,
-                    "metadata.annotations" => DownwardApiField::Annotations,
-                    other => {
-                        DownwardApiField::Resolved(field_ref_value(pod, other, facts)?.into_bytes())
-                    }
-                }
-            } else if let Some(rf) = &f.resource_field_ref {
-                DownwardApiField::Resolved(resource_field_value(pod, "", rf, facts)?.into_bytes())
-            } else {
-                return Err(err(
-                    ErrorKind::Volume,
-                    format!("downwardAPI item {:?} has no source", f.path),
-                ));
-            };
-            Ok(DownwardApiItem {
-                path: f.path.clone(),
-                field,
-                mode: mode_of(f.mode),
-            })
-        })
-        .collect()
-}
-
 fn pod_metadata(pod: &v1::Pod) -> PodMetadata {
     PodMetadata {
         name: pod.metadata.name.clone(),
@@ -3988,14 +3934,6 @@ fn pod_metadata(pod: &v1::Pod) -> PodMetadata {
 
 fn vol_err(name: &str, e: &rk_projected::Error) -> Error {
     err(ErrorKind::Volume, format!("volume {name:?}: {e}"))
-}
-
-fn fs_user(pod: &v1::Pod) -> Option<u32> {
-    pod.spec
-        .security_context
-        .as_ref()
-        .and_then(|s| s.run_as_user)
-        .and_then(|u| u32::try_from(u).ok())
 }
 
 fn fs_group_change_policy(pod: &v1::Pod) -> String {
@@ -4145,7 +4083,8 @@ fn plan_projected(
         .iter()
         .map(|o| o.ctb_bundles.iter().map(String::as_str).collect())
         .collect();
-    let fsu = fs_user(pod);
+    // A source's own `user`, else the volume's `defaultUser`, else the pod's.
+    let fsu = file_owner(pod, p.default_user);
     let fsg = fs_group(pod);
     let mut srcs = Vec::new();
     for ((proj, o), ctb_slices) in p.sources.iter().flatten().zip(&owned).zip(&ctb_refs) {
@@ -4174,7 +4113,10 @@ fn plan_projected(
             srcs.push(ProjectionSource::ServiceAccountToken {
                 projection,
                 token,
-                fs_user: fsu,
+                fs_user: proj
+                    .service_account_token
+                    .as_ref()
+                    .and_then(|t| uid(t.user)),
                 fs_group: fsg,
             });
         } else if let Some(ctb) = proj.cluster_trust_bundle.as_deref() {
@@ -4184,7 +4126,7 @@ fn plan_projected(
                     path: &ctb.path,
                     bundles: ctb_slices,
                     optional: ctb.optional.unwrap_or(false),
-                    fs_user: ctb.user.and_then(|u| u32::try_from(u).ok()),
+                    fs_user: uid(ctb.user),
                 },
             ));
         } else if let Some(pc) = proj.pod_certificate.as_deref() {
@@ -4196,7 +4138,7 @@ fn plan_projected(
                     credential_bundle_path: &pc.credential_bundle_path,
                     key_path: &pc.key_path,
                     certificate_chain_path: &pc.certificate_chain_path,
-                    fs_user: pc.user.and_then(|u| u32::try_from(u).ok()),
+                    fs_user: uid(pc.user),
                 }));
             }
         }
@@ -4275,7 +4217,6 @@ pub fn plan_volumes(
     facts: &PodRuntimeFacts,
 ) -> Result<Vec<VolumePlan>> {
     let mut plans = Vec::with_capacity(pod.spec.volumes.len());
-    let fsu = fs_user(pod);
     let fsg = fs_group(pod);
     for vol in &pod.spec.volumes {
         let src = &vol.volume_source;
@@ -4299,7 +4240,7 @@ pub fn plan_volumes(
                     optional: cm.optional.unwrap_or(false),
                 },
                 default_mode(cm.default_mode),
-                fsu,
+                file_owner(pod, cm.default_user),
             )
             .map_err(|e| vol_err(name, &e))?;
             VolumeKind::Payload {
@@ -4318,7 +4259,7 @@ pub fn plan_volumes(
                     optional: s.optional.unwrap_or(false),
                 },
                 default_mode(s.default_mode),
-                fsu,
+                file_owner(pod, s.default_user),
             )
             .map_err(|e| vol_err(name, &e))?;
             VolumeKind::Payload {
@@ -4333,7 +4274,7 @@ pub fn plan_volumes(
                 &items,
                 &pod_metadata(pod),
                 default_mode(d.default_mode),
-                fsu,
+                file_owner(pod, d.default_user),
             )
             .map_err(|e| vol_err(name, &e))?;
             VolumeKind::Payload {
