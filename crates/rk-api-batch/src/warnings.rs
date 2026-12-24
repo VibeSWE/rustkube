@@ -1,6 +1,6 @@
 //! `batch/v1` Job strategy warnings: port of `jobStrategy.WarningsOnCreate` /
 //! `WarningsOnUpdate` (`pkg/registry/batch/job/strategy.go`) and
-//! `WarningsForJobSpec` (`pkg/api/job/warnings.go`, Kubernetes v1.37.3).
+//! `WarningsForJobSpec` (`pkg/api/job/warnings.go`, Kubernetes v1.38).
 
 use std::collections::BTreeSet;
 
@@ -419,7 +419,7 @@ fn warnings_for_fractional_byte_list(
     };
     for &key in keys {
         if let Some(q) = list.get(key) {
-            if q.as_milli_i64().is_some_and(|m| m % 1000 != 0) {
+            if !q.is_integer() {
                 warnings.push(format!(
                     "{}: fractional byte value {:?} is invalid, must be an integer",
                     path.key(key).as_str(),
@@ -621,6 +621,35 @@ mod tests {
                 "spec.template.spec.containers[0].resources.limits[ephemeral-storage]: fractional byte value \"512m\" is invalid, must be an integer",
             ]
         );
+    }
+
+    /// The large and very small byte values of upstream's `TestWarnings`.
+    #[test]
+    fn fractional_byte_warnings_are_exact() {
+        let of = |memory: &str| {
+            let quantity = Quantity::parse(memory).expect("quantity");
+            let mut job = Job::default();
+            job.spec.template.spec.containers = Some(vec![Container {
+                resources: ResourceRequirements {
+                    requests: Some([("memory".to_owned(), quantity)].into_iter().collect()),
+                    ..ResourceRequirements::default()
+                },
+                ..Container::default()
+            }]);
+            warnings_on_create_job(&job)
+        };
+        let fractional = |value: &str| {
+            [format!(
+                "spec.template.spec.containers[0].resources.requests[memory]: fractional byte value \"{value}\" is invalid, must be an integer"
+            )]
+        };
+        assert!(of("9223372036854775808").is_empty());
+        assert!(of("9223372036854776").is_empty());
+        assert_eq!(
+            of("9223372036854775808.001"),
+            fractional("9223372036854775808001m")
+        );
+        assert_eq!(of("1.9999"), fractional("1999900u"));
     }
 
     /// R5 served P2-2: parity with upstream `pkg/api/pod/warnings.go:214` —

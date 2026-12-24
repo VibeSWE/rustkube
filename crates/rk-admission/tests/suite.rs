@@ -2830,8 +2830,8 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
         .admit(&create_attrs, &mut reg_init_obj, None, &state)
         .expect("regular init 1 CPU + app 1 CPU = max(1,1) = 1 <= 1500m");
 
-    // 3. P1 & v1.37.3 alignment: Pod-level spec.resources overrides ONLY cpu & memory
-    //    (NOT hugepages-* per upstream limitranger/admission.go:677-689).
+    // 3. P1: Pod-level spec.resources overrides cpu, memory and, since v1.38,
+    //    hugepages-* (upstream limitranger/admission.go:743-748,797-802).
     let mut pod_level = make_pod("default", "pod-level", vec![app]);
     pod_level.spec.resources = Some(Box::new(ResourceRequirements {
         requests: Some(res_map(&[("cpu", "2"), ("memory", "256Mi")])),
@@ -2846,9 +2846,9 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
             .is_forbidden()
     );
 
-    // Verify pod-level `hugepages-2Mi` does NOT override container-summed hugepages (v1.37.3):
-    // (a) Container uses 2Mi (<= 4Mi max) while Pod-level specifies 8Mi -> ALLOWED.
-    // (b) Two containers sum to 6Mi (> 4Mi max) while Pod-level specifies 2Mi -> REJECTED.
+    // Pod-level `hugepages-2Mi` overrides container-summed hugepages (v1.38):
+    // (a) Container uses 2Mi (<= 4Mi max) while Pod-level specifies 8Mi -> REJECTED.
+    // (b) Two containers sum to 6Mi (> 4Mi max) while Pod-level specifies 2Mi -> ALLOWED.
     let mut hp_state = FakeClusterState::with_defaults();
     hp_state.add_limit_range(
         "default",
@@ -2874,16 +2874,19 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
         limits: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         ..ResourceRequirements::default()
     };
-    let mut hp_pod_allowed = make_pod("default", "hp-ok", vec![hp_c_small]);
-    hp_pod_allowed.spec.resources = Some(Box::new(ResourceRequirements {
+    let mut hp_pod_exceeded = make_pod("default", "hp-bad", vec![hp_c_small]);
+    hp_pod_exceeded.spec.resources = Some(Box::new(ResourceRequirements {
         requests: Some(res_map(&[("hugepages-2Mi", "8Mi")])),
         limits: Some(res_map(&[("hugepages-2Mi", "8Mi")])),
         ..ResourceRequirements::default()
     }));
-    let mut hp_ok_obj = AdmissionObject::pod(hp_pod_allowed);
-    chain
-        .admit(&create_attrs, &mut hp_ok_obj, None, &hp_state)
-        .expect("pod-level hugepages-2Mi must NOT override container-summed 2Mi <= 4Mi");
+    let mut hp_bad_obj = AdmissionObject::pod(hp_pod_exceeded);
+    assert!(
+        chain
+            .admit(&create_attrs, &mut hp_bad_obj, None, &hp_state)
+            .expect_err("pod-level hugepages-2Mi of 8Mi exceeds the 4Mi max")
+            .is_forbidden()
+    );
 
     let mut hp_c1 = simple_container("c1", "img:1");
     hp_c1.resources = ResourceRequirements {
@@ -2897,21 +2900,16 @@ fn limit_ranger_sidecars_pod_level_exact_ratio_pvc_resize_deletion_and_annotatio
         limits: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         ..ResourceRequirements::default()
     };
-    let mut hp_pod_exceeded = make_pod("default", "hp-bad", vec![hp_c1, hp_c2]);
-    hp_pod_exceeded.spec.resources = Some(Box::new(ResourceRequirements {
+    let mut hp_pod_allowed = make_pod("default", "hp-ok", vec![hp_c1, hp_c2]);
+    hp_pod_allowed.spec.resources = Some(Box::new(ResourceRequirements {
         requests: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         limits: Some(res_map(&[("hugepages-2Mi", "2Mi")])),
         ..ResourceRequirements::default()
     }));
-    let mut hp_bad_obj = AdmissionObject::pod(hp_pod_exceeded);
-    assert!(
-        chain
-            .admit(&create_attrs, &mut hp_bad_obj, None, &hp_state)
-            .expect_err(
-                "container-summed hugepages-2Mi (6Mi > 4Mi) must NOT be masked by pod-level 2Mi"
-            )
-            .is_forbidden()
-    );
+    let mut hp_ok_obj = AdmissionObject::pod(hp_pod_allowed);
+    chain
+        .admit(&create_attrs, &mut hp_ok_obj, None, &hp_state)
+        .expect("pod-level hugepages-2Mi of 2Mi replaces the container sum of 6Mi");
 
     // 4. P1: limit == 0 with request > 0 MUST be rejected for maxLimitRequestRatio!
     let mut zero_lim_c = simple_container("z", "img:1");

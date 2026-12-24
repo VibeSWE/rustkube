@@ -1,5 +1,5 @@
 //! Strategy warnings shared across API groups: ports of
-//! `k8s.io/kubernetes/pkg/api/node/util.go` (Kubernetes v1.37.3).
+//! `k8s.io/kubernetes/pkg/api/node/util.go` (Kubernetes v1.38).
 //!
 //! A warning never rejects a request; the API server returns it in the
 //! `Warning` response header of a successful (or dry-run) write.
@@ -38,7 +38,7 @@ const DEPRECATED_NODE_LABELS: [(&str, &str); 8] = [
     ),
     (
         "node-role.kubernetes.io/master",
-        "use \"node-role.kubernetes.io/control-plane\" instead",
+        "deprecated since v1.20; use \"node-role.kubernetes.io/control-plane\" instead",
     ),
 ];
 
@@ -150,6 +150,10 @@ mod tests {
         );
         assert!(warnings_for_node_selector(None, &FieldPath::new("x")).is_empty());
         assert_eq!(deprecated_node_label_message("kubernetes.io/os"), None);
+        assert_eq!(
+            deprecated_node_label_message("node-role.kubernetes.io/master"),
+            Some("deprecated since v1.20; use \"node-role.kubernetes.io/control-plane\" instead")
+        );
     }
 
     #[test]

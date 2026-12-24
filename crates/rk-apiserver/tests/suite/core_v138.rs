@@ -473,3 +473,53 @@ fn quota_constraints_apply_to_a_resize() {
     );
     assert_eq!(used_cpu(&a), "100m");
 }
+
+/// `dropDisabledRuntimeHandlerFeatures` and `DropDisabledFieldsFromStatus`:
+/// status fields of gates that are off are not stored.
+#[test]
+fn status_fields_of_disabled_gates_are_dropped() {
+    let a = api();
+    let handlers = json!([{"name": "", "features": {
+        "recursiveReadOnlyMounts": true, "cgroupNamespaces": true}}]);
+    let stored = json!([{"name": "", "features": {"recursiveReadOnlyMounts": true}}]);
+    let node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n"},
+                      "status": {"runtimeHandlers": handlers}});
+    let (code, mut node) = req(&a, Method::Post, "/api/v1/nodes", &node);
+    assert_eq!(code, 201, "{node}");
+    assert_eq!(node["status"]["runtimeHandlers"], stored);
+    node["status"]["runtimeHandlers"] = handlers;
+    let (code, node) = req(&a, Method::Put, "/api/v1/nodes/n/status", &node);
+    assert_eq!(code, 200, "{node}");
+    assert_eq!(node["status"]["runtimeHandlers"], stored);
+
+    let claims = "/api/v1/namespaces/default/persistentvolumeclaims";
+    let claim = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "c"}, "spec": {"accessModes": ["ReadWriteOnce"],
+        "resources": {"requests": {"storage": "1Gi"}}}});
+    let (code, mut claim) = req(&a, Method::Post, claims, &claim);
+    assert_eq!(code, 201, "{claim}");
+    claim["status"] = json!({"phase": "Lost", "healthStatus": {}});
+    let (code, claim) = req(&a, Method::Put, &format!("{claims}/c/status"), &claim);
+    assert_eq!(code, 200, "{claim}");
+    assert_eq!(claim["status"], json!({"phase": "Lost"}));
+}
+
+/// `pods/dynamic` needs the alpha gate `DynamicContainers`.
+#[test]
+fn pods_dynamic_is_not_served() {
+    let a = api();
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "spec": {
+        "containers": [{"name": "c", "image": "busybox"}]}});
+    let (code, stored) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{stored}");
+    for method in [Method::Get, Method::Put] {
+        let (code, body) = req(&a, method, &format!("{PODS}/p/dynamic"), &stored);
+        assert_eq!(code, 404, "{body}");
+    }
+    let (code, served) = req(&a, Method::Get, "/api/v1", &Value::Null);
+    assert_eq!(code, 200, "{served}");
+    let served = served["resources"].as_array().unwrap();
+    let names = || served.iter().map(|r| r["name"].as_str().unwrap());
+    assert!(names().any(|n| n == "pods/resize"));
+    assert!(!names().any(|n| n == "pods/dynamic"));
+}

@@ -1756,7 +1756,20 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
     defaults!(rk_api_core::defaults::apply_defaults_persistent_volume_claim);
     printer_table!();
     admission_variant!(PersistentVolumeClaim);
-    status_kind!();
+
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+    }
+
+    /// `DropDisabledFieldsFromStatus`: `healthStatus` is dropped
+    /// (`CSIVolumeHealth` is off) unless the stored claim has one.
+    fn adopt_status(&mut self, new: &Self) {
+        let in_use = self.status.health_status.is_some();
+        self.status.clone_from(&new.status);
+        if !in_use {
+            self.status.health_status = None;
+        }
+    }
 
     /// `persistentvolumeclaimStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
