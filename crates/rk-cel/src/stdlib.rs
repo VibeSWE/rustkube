@@ -6,7 +6,7 @@
 //! * Kubernetes Quantity library (`quantity`, `isQuantity`, `isGreaterThan`, `isLessThan`, `compareTo`, `add`, `sub`, `asInteger`, `asApproximateFloat`, `isInteger`, `sign`) backed by [`rk_api_meta::Quantity`]
 //! * Kubernetes URL library (`url`, `isURL`, `getScheme`, `getHost`, `getHostname`, `getPort`, `getEscapedPath`, `getQuery`)
 //! * Kubernetes IP & CIDR library (`ip`, `isIP`, `ip.isCanonical`, `cidr`, `isCIDR`, `containsIP`, `containsCIDR`, `prefixLength`, `family`, `isCanonical`, `masked`, `ip`)
-//! * Kubernetes Lists & Sets library (`lists.range`, `sets.contains`, `sets.equivalent`, `sets.intersects`, `isSorted`, `min`, `max`, `sum`, `distinct`, `flatten`, `reverse`, `slice`)
+//! * Kubernetes Lists & Sets library (`lists.range`, `sets.contains`, `sets.equivalent`, `sets.intersects`, `isSorted`, `min`, `max`, `sum`, `distinct`, `flatten`, `reverse`, `slice`, `includes`)
 //! * Kubernetes Format library (`format.dns1123Label`, `format.dns1123Subdomain`, `format.dns1035Label`, `format.qualifiedName`, `format.uuid`, `format.uri`, `format.date`, `format.datetime`, `format.named`, `.validate`)
 
 use std::borrow::Cow;
@@ -33,6 +33,10 @@ use crate::value::{
     CelValue, F64_2_POW_63, F64_2_POW_64, F64_NEG_2_POW_63, FormatValidatorKind, ParsedCidr,
     ParsedUrl, cel_cmp, cel_eq_metered, is_visible_object_entry, parse_strict_ip,
 };
+
+mod includes;
+
+use self::includes::eval_includes;
 
 pub(crate) const MAX_FLATTEN_DEPTH: i64 = 32;
 #[allow(clippy::cast_possible_truncation)]
@@ -243,6 +247,9 @@ pub(crate) fn eval_method<'a>(
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
     cost.charge(1)?;
+    if func == "includes" {
+        return eval_includes(recv, args, &mut scratch.bytes_buf, cost);
+    }
     match recv {
         CelValue::Str(_) | CelValue::OwnedStr(_) => eval_string_method(
             recv.as_str().unwrap_or(""),
