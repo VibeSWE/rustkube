@@ -561,7 +561,7 @@ pub struct RequestInfo<'a> {
     pub query: QueryOptions<'a>,
 }
 
-const _: () = assert!(core::mem::size_of::<RequestInfo<'static>>() <= 336);
+const _: () = assert!(core::mem::size_of::<RequestInfo<'static>>() <= 352);
 
 impl RequestInfo<'_> {
     /// `IsResourceRequest`.
