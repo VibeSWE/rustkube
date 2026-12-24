@@ -36,8 +36,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_api_core::core_v1::{
-    Container, ContainerExtendedResourceRequest, NodeSelector, NodeSelectorRequirement,
-    NodeSelectorTerm, Pod, PodExtendedResourceClaimStatus,
+    Container, ContainerExtendedResourceRequest, ExtraNodeAllocatableResource, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, Pod, PodExtendedResourceClaimStatus,
 };
 use rk_api_meta::{ObjectMeta, OwnerReference, Preconditions, Quantity, Time, write_json_string};
 use rk_api_resource::{
@@ -68,7 +68,7 @@ use rk_scheduler_core::{
     DraValidRange, EXTENDED_RESOURCE_CLAIM_ANNOTATION, Error, ErrorKind, ExtVerdict, FailReason,
     NANO, NodeExtension, NodeId, NodeSelectorTermInput, PodDraClaimRef,
     RESOURCE_DEVICE_CLASS_PREFIX, RequirementInput, ResourceClaimInput, ResourceSliceInput,
-    claim_binding_state,
+    ResourceVec, claim_binding_state,
 };
 use tokio::sync::watch;
 
@@ -644,6 +644,7 @@ pub struct DraControllerState {
     /// the current [`Self::taint_rules`] whenever a rule selecting them
     /// changes.
     raw_slices: HashMap<String, Arc<ResourceSlice>>,
+    node_allocatable: NodeAllocatableSlices,
     /// `DeviceTaintRule`s by name (ordered, so patched taints are stable).
     taint_rules: BTreeMap<String, Arc<DeviceTaintRule>>,
     rv: DraRv,
@@ -671,6 +672,12 @@ fn claim_rv(c: &ResourceClaim) -> u64 {
 }
 
 impl DraControllerState {
+    /// `true` when a `DeviceClass` provides the extended resource `name`.
+    #[must_use]
+    pub fn provides_extended_resource(&self, name: &str) -> bool {
+        self.core.is_dra_extended_resource(name)
+    }
+
     /// Empty state.
     #[must_use]
     pub fn new(options: DraOptions) -> Self {
@@ -681,6 +688,7 @@ impl DraControllerState {
             raw_claims: HashMap::new(),
             templates: HashMap::new(),
             raw_slices: HashMap::new(),
+            node_allocatable: NodeAllocatableSlices::default(),
             taint_rules: BTreeMap::new(),
             rv: DraRv::default(),
             recoveries: Vec::new(),
@@ -755,10 +763,12 @@ impl DraControllerState {
                 let (o, del) = split_event_owned(e);
                 if del {
                     self.raw_slices.remove(&o.0.metadata.name);
+                    self.node_allocatable.remove(&o.0.metadata.name);
                     self.core.remove_resource_slice(&o.0.metadata.name);
                 } else {
                     let slice = Arc::new(Arc::unwrap_or_clone(o).0);
                     self.upsert_slice(&slice);
+                    self.node_allocatable.upsert(&slice);
                     self.raw_slices.insert(slice.metadata.name.clone(), slice);
                 }
                 ClusterEvent::RESOURCE_SLICE_CHANGE
@@ -1326,6 +1336,7 @@ impl DraControllerState {
             updates,
             planned_slots,
             extended,
+            extra_node_allocatable: None,
         })
     }
 
@@ -2512,6 +2523,10 @@ pub struct DraWriteLog {
     /// reach the API server after claims were written (forces `Unknown`
     /// outcome so `establish_bind` reconciles instead of rolling back blindly).
     pub pod_reconcile_unknown: bool,
+    /// `true` once this attempt sent a patch of the pod status
+    /// (`extraNodeAllocatableResources`, `extendedResourceClaimStatus`): the
+    /// pod has another version than the one that was scheduled.
+    pub pod_status_patched: bool,
     /// The Pod as the pre-rollback fence ([`fence_observed_pod_unbound`])
     /// patched it: the failed attempt's own later status writes (failure
     /// report, nomination clear) build on this version instead of the
@@ -2569,6 +2584,10 @@ pub struct DraPreBindPlan {
     pub planned_slots: Vec<PodDraClaimRef>,
     /// Optional implicit extended-resource claim to create and allocate in PreBind.
     pub extended: Option<DraExtendedPreBind>,
+    /// `pod.status.extraNodeAllocatableResources` to record in PreBind: empty
+    /// clears the stale entries of an earlier attempt, `None` leaves the field
+    /// alone.
+    pub extra_node_allocatable: Option<Vec<ExtraNodeAllocatableResource>>,
     /// Shared write log (outlives the cancellable PreBind future).
     pub log: Arc<Mutex<DraWriteLog>>,
 }
@@ -2649,6 +2668,7 @@ pub struct DraFilter<'a> {
     /// Allocated claims whose `nodeSelector` rejected a node this cycle
     /// (upstream Filter `unavailableClaims`).
     off_node: Vec<String>,
+    node_allocatable: Option<NodeAllocatableFilter<'a>>,
 }
 
 impl<'a> DraFilter<'a> {
@@ -2671,6 +2691,7 @@ impl<'a> DraFilter<'a> {
             max_rank: 0,
             error: None,
             off_node: Vec::new(),
+            node_allocatable: None,
         }
     }
 
@@ -2754,7 +2775,7 @@ impl NodeExtension for DraFilter<'_> {
             &mut self.res.scratch,
         );
         let entry = match self.verdict(res) {
-            Ok(rank) => Ok(self.res.scratch.solution(rank)),
+            Ok(rank) => self.admit_node_allocatable(node, self.res.scratch.solution(rank)),
             Err(r) => Err(r),
         };
         if matches!(entry, Err(FailReason::DraNodeMismatch)) {
@@ -2790,8 +2811,16 @@ impl NodeExtension for DraFilter<'_> {
         self.filter_late(node, name)
     }
 
+    fn extra_requests(&self, node: NodeId) -> Option<&ResourceVec> {
+        self.node_allocatable_requests(node)
+    }
+
     fn is_dra_extended_resource(&self, name: &str) -> bool {
         self.state.core.is_dra_extended_resource(name)
+    }
+
+    fn take_failure_detail(&mut self, node: NodeId, _name: &str) -> Option<String> {
+        self.node_allocatable_failure(node)
     }
 
     fn prepare_score(&mut self, feasible_node_indices: &[u32]) {
@@ -2868,11 +2897,24 @@ where
         .checked_add(options.prebind_timeout)
         .unwrap_or_else(tokio::time::Instant::now);
     let work = async {
+        let mut created = None;
+        if let Some(entries) = plan.extra_node_allocatable.as_deref() {
+            // A ResourceQuota can reject the entries: record them before any
+            // claim is allocated. They come in one patch with the name of the
+            // extended resource claim, so that is created first.
+            if let Some(ext) = plan.extended.as_ref().filter(|_| !entries.is_empty()) {
+                created = Some(Box::pin(create_extended_claim(client, ctx, plan, ext)).await?);
+            }
+            let named = created.as_ref().zip(plan.extended.as_ref());
+            let named =
+                named.map(|(c, ext)| (c.metadata.name.as_str(), ext.request_mappings.as_slice()));
+            Box::pin(patch_pod_status(client, ctx, plan, named, Some(entries))).await?;
+        }
         for u in &plan.updates {
             Box::pin(write_claim(client, ctx, plan, u)).await?;
         }
         if let Some(ext) = plan.extended.as_ref() {
-            Box::pin(write_extended_claim(client, ctx, plan, ext)).await?;
+            Box::pin(write_extended_claim(client, ctx, plan, ext, created)).await?;
         }
         Ok::<(), String>(())
     };
@@ -2894,16 +2936,34 @@ where
     .await
 }
 
-/// Creates the implicit extended-resource `ResourceClaim` in the API server,
-/// updates its status with `allocation` + `reservedFor`, and patches
-/// `pod.status.extendedResourceClaimStatus` (recording the patched pod RV in
-/// `plan.log.live_pod_rv`).
+/// Creates the implicit extended-resource `ResourceClaim` in the API server
+/// (unless `created` already), updates its status with `allocation` +
+/// `reservedFor`, and patches `pod.status.extendedResourceClaimStatus`
+/// (recording the patched pod RV in `plan.log.live_pod_rv`; it was patched
+/// already for a claim `created` before).
 async fn write_extended_claim<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &DraPreBindPlan,
     ext: &DraExtendedPreBind,
+    created: Option<ResourceClaim>,
 ) -> Result<(), String> {
+    if let Some(created) = created {
+        return update_extended_claim_status(client, ctx, plan, ext, created).await;
+    }
+    let created = create_extended_claim(client, ctx, plan, ext).await?;
+    let name = created.metadata.name.clone();
+    update_extended_claim_status(client, ctx, plan, ext, created).await?;
+    let named = Some((name.as_str(), ext.request_mappings.as_slice()));
+    patch_pod_status(client, ctx, plan, named, None).await
+}
+
+async fn create_extended_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &DraPreBindPlan,
+    ext: &DraExtendedPreBind,
+) -> Result<ResourceClaim, String> {
     let created = client
         .create_typed(
             ctx,
@@ -2919,14 +2979,12 @@ async fn write_extended_claim<C: RkClient>(
             )
         })?
         .0;
-    let name = created.metadata.name.clone();
     record_written(plan, &created, |e| {
         e.added_finalizer = has_finalizer(&created);
         e.delete_extended = true;
         e.is_extended = true;
     });
-    update_extended_claim_status(client, ctx, plan, ext, created).await?;
-    patch_pod_extended_status(client, ctx, plan, &name, &ext.request_mappings).await
+    Ok(created)
 }
 
 async fn update_extended_claim_status<C: RkClient>(
@@ -3028,14 +3086,22 @@ async fn update_extended_claim_status<C: RkClient>(
     ))
 }
 
-async fn patch_pod_extended_status<C: RkClient>(
+/// Records the extended resource claim (`extendedResourceClaimStatus`: name
+/// and request mappings) and/or `extraNodeAllocatableResources` in the pod
+/// status, in one patch.
+async fn patch_pod_status<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &DraPreBindPlan,
-    claim_name: &str,
-    mappings: &[ContainerExtendedResourceRequest],
+    extended: Option<(&str, &[ContainerExtendedResourceRequest])>,
+    entries: Option<&[ExtraNodeAllocatableResource]>,
 ) -> Result<(), String> {
-    {
+    let field = if extended.is_some() {
+        "extendedResourceClaimStatus"
+    } else {
+        "extraNodeAllocatableResources"
+    };
+    if let Some((claim_name, _)) = extended {
         let mut log = plan.lock_log();
         log.extended_status_claim = Some(claim_name.to_owned());
         if let Some(e) = log
@@ -3046,10 +3112,11 @@ async fn patch_pod_extended_status<C: RkClient>(
             e.clear_pod_extended_status = true;
         }
     }
+    plan.lock_log().pod_status_patched = true;
     let target = ObjectRef::namespaced(PodObject::gvr(), &plan.namespace, &plan.consumer.name);
     let patch_err = |e: &ClientError| {
         format!(
-            "updating pod {}/{} extendedResourceClaimStatus: {}",
+            "updating pod {}/{} {field}: {}",
             plan.namespace,
             plan.consumer.name,
             e.message()
@@ -3089,7 +3156,9 @@ async fn patch_pod_extended_status<C: RkClient>(
         // attempt observed (Reserve time) — checked before every attempt,
         // including each `409` retry: a newer selection another writer made
         // meanwhile (another claim) is never overwritten.
-        if live.status.extended_resource_claim_status != plan.planned_extended_status {
+        if extended.is_some()
+            && live.status.extended_resource_claim_status != plan.planned_extended_status
+        {
             return Err(format!(
                 "Pod {}/{} extendedResourceClaimStatus changed concurrently before binding",
                 plan.namespace, plan.consumer.name
@@ -3098,12 +3167,11 @@ async fn patch_pod_extended_status<C: RkClient>(
         let live_rv = live.metadata.resource_version.as_str();
         if live_rv.is_empty() {
             return Err(format!(
-                "updating pod {}/{} extendedResourceClaimStatus: live Pod has no resourceVersion",
+                "updating pod {}/{} {field}: live Pod has no resourceVersion",
                 plan.namespace, plan.consumer.name
             ));
         }
-        let body =
-            extended_resource_claim_status_patch(&plan.consumer.uid, live_rv, claim_name, mappings);
+        let body = pod_status_patch(&plan.consumer.uid, live_rv, extended, entries);
         match client
             .patch_subresource(
                 ctx,
@@ -3128,40 +3196,52 @@ async fn patch_pod_extended_status<C: RkClient>(
         }
     }
     Err(format!(
-        "updating pod {}/{} extendedResourceClaimStatus: too many conflicts",
+        "updating pod {}/{} {field}: too many conflicts",
         plan.namespace, plan.consumer.name
     ))
 }
 
-fn extended_resource_claim_status_patch(
+fn pod_status_patch(
     uid: &str,
     resource_version: &str,
-    claim_name: &str,
-    mappings: &[ContainerExtendedResourceRequest],
+    extended: Option<(&str, &[ContainerExtendedResourceRequest])>,
+    entries: Option<&[ExtraNodeAllocatableResource]>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        192 + uid.len() + resource_version.len() + claim_name.len() + mappings.len() * 96,
+        192 + uid.len()
+            + resource_version.len()
+            + extended.map_or(0, |(name, mappings)| name.len() + mappings.len() * 96),
     );
     out.extend_from_slice(br#"{"metadata":{"uid":"#);
     write_json_string(uid, &mut out);
     out.extend_from_slice(br#","resourceVersion":"#);
     write_json_string(resource_version, &mut out);
-    out.extend_from_slice(br#"},"status":{"extendedResourceClaimStatus":{"resourceClaimName":"#);
-    write_json_string(claim_name, &mut out);
-    out.extend_from_slice(br#","requestMappings":["#);
-    for (i, m) in mappings.iter().enumerate() {
-        if i > 0 {
+    out.extend_from_slice(br#"},"status":{"#);
+    if let Some(entries) = entries {
+        write_entries_json(entries, &mut out);
+        if extended.is_some() {
             out.push(b',');
         }
-        out.extend_from_slice(br#"{"containerName":"#);
-        write_json_string(&m.container_name, &mut out);
-        out.extend_from_slice(br#","resourceName":"#);
-        write_json_string(&m.resource_name, &mut out);
-        out.extend_from_slice(br#","requestName":"#);
-        write_json_string(&m.request_name, &mut out);
-        out.push(b'}');
     }
-    out.extend_from_slice(br#"]}}}"#);
+    if let Some((claim_name, mappings)) = extended {
+        out.extend_from_slice(br#""extendedResourceClaimStatus":{"resourceClaimName":"#);
+        write_json_string(claim_name, &mut out);
+        out.extend_from_slice(br#","requestMappings":["#);
+        for (i, m) in mappings.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(br#"{"containerName":"#);
+            write_json_string(&m.container_name, &mut out);
+            out.extend_from_slice(br#","resourceName":"#);
+            write_json_string(&m.resource_name, &mut out);
+            out.extend_from_slice(br#","requestName":"#);
+            write_json_string(&m.request_name, &mut out);
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"]}");
+    }
+    out.extend_from_slice(b"}}");
     out
 }
 
@@ -5677,7 +5757,9 @@ pub async fn recover_claim<C: RkClient>(
 }
 
 mod convert;
+mod node_allocatable;
 pub use convert::*;
+use node_allocatable::{NodeAllocatableFilter, NodeAllocatableSlices, write_entries_json};
 
 fn opt_string_map_eq(
     a: Option<&BTreeMap<String, String>>,

@@ -151,8 +151,11 @@ impl ClusterEvent {
     pub const RESOURCE_CLAIM_TEMPLATE_CHANGE: Self = Self(1 << 20);
     /// `PodDisruptionBudget/Add|Update|Delete`: PDB disruption budget changed.
     pub const PDB_CHANGE: Self = Self(1 << 21);
+    /// `Node/UpdateNodeDeclaredFeature` (`status.declaredFeatures`), or a
+    /// changed `spec.podPreemptionPolicy`.
+    pub const NODE_FEATURE: Self = Self(1 << 22);
     /// Every event (`UnschedulableTimeout` / explicit flush).
-    pub const ALL: Self = Self((1 << 22) - 1);
+    pub const ALL: Self = Self((1 << 23) - 1);
 
     /// Union.
     #[must_use]
@@ -196,9 +199,11 @@ pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
                 | ClusterEvent::POD_DELETE.0
                 | ClusterEvent::NOMINATED_POD_REMOVED.0
         }
+        // `NODE_FEATURE`: a deferred resize may be allowed to preempt now.
         Plugin::NodeResourcesFit => {
             ClusterEvent::NODE_ADD.0
                 | ClusterEvent::NODE_ALLOCATABLE.0
+                | ClusterEvent::NODE_FEATURE.0
                 | ClusterEvent::POD_UPDATE.0
                 | ClusterEvent::POD_DELETE.0
                 | ClusterEvent::NOMINATED_POD_REMOVED.0
@@ -249,10 +254,15 @@ pub const fn plugin_interest(plugin: Plugin) -> ClusterEvent {
                 | ClusterEvent::CSI_NODE_CHANGE.0
                 | ClusterEvent::VOLUME_ATTACHMENT_DELETE.0
         }
-        // `dynamicresources.EventsToRegister`.
+        // `dynamicresources.EventsToRegister`. Devices with
+        // `nodeAllocatableResources` take part in the node's resource
+        // accounting, so whatever frees node resources can help, too.
         Plugin::DynamicResources => {
             ClusterEvent::NODE_ADD.0
                 | ClusterEvent::NODE_LABEL.0
+                | ClusterEvent::NODE_ALLOCATABLE.0
+                | ClusterEvent::NODE_FEATURE.0
+                | ClusterEvent::POD_UPDATE.0
                 | ClusterEvent::POD_DELETE.0
                 | ClusterEvent::NOMINATED_POD_REMOVED.0
                 | ClusterEvent::RESOURCE_SLICE_CHANGE.0
