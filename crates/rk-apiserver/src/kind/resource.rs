@@ -6,7 +6,7 @@ use super::*;
 // resource.k8s.io/v1 (opt-in)
 // ---------------------------------------------------------------------------
 //
-// Validation ported from upstream v1.37.3
+// Validation ported from upstream v1.38.0
 // `pkg/apis/resource/validation/validation.go`; field paths, error types and
 // details follow it so clients see the same `Status` causes. As upstream,
 // the validators see DEFAULTED objects (`allocationMode: ExactCount`,
@@ -16,12 +16,11 @@ use super::*;
 //
 // Not ported (every validator below shares these omissions):
 //
-// * the value rules of fields whose feature gate is off by default in v1.37
-//   (`derivedAttributes`, `nodeAllocatableResources`,
-//   `partitionTypeAttribute`, `compatibilityGroups`, list-type attribute
-//   values beyond their size bounds): the strategy drops those fields before
-//   validation, so the rules are only reachable through an object that was
-//   stored while the gate was on, which RustKube never does;
+// * the value rules of fields whose feature gate is off by default in v1.38
+//   (`derivedAttributes`, `partitionTypeAttribute`, `compatibilityGroups`):
+//   the strategy drops those fields before validation, so the rules are only
+//   reachable through an object that was stored while the gate was on, which
+//   RustKube never does;
 // * distinctions between an absent and an empty list (`sharedCounters: []`
 //   next to `devices`, an explicitly empty attribute list): the generated
 //   types fold both into an empty `Vec`.
@@ -306,7 +305,63 @@ fn dra_qualified_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
                 dra_c_identifier(id, path, errs);
             }
         }
-        _ => {}
+        _ => {
+            errs.push(FieldError::invalid(
+                path,
+                name,
+                "must not contain more than one slash",
+            ));
+        }
+    }
+}
+
+/// `validateCapacityNames`: only the keys. A key is reported at the map.
+fn dra_capacity_names(
+    capacities: Option<&BTreeMap<String, Quantity>>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    for name in capacities.into_iter().flat_map(BTreeMap::keys) {
+        dra_qualified_name(name, path, errs);
+    }
+}
+
+/// `validateCapacityRequirements` plus the generated rules of `requests` (at
+/// most 32 entries, none negative). Unchanged requests stay valid.
+fn dra_capacity_requirements(
+    capacity: Option<&rk_api_resource::CapacityRequirements>,
+    old: Option<&rk_api_resource::CapacityRequirements>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let Some(capacity) = capacity else { return };
+    if old.is_some_and(|o| o.requests == capacity.requests) {
+        return;
+    }
+    let path = path.child("requests");
+    let requests = capacity.requests.as_ref();
+    if !dra_fits(
+        requests.map_or(0, BTreeMap::len),
+        Some(DRA_DEVICE_ATTRIBUTES_AND_CAPACITIES_MAX),
+        &path,
+        errs,
+    ) {
+        return;
+    }
+    dra_capacity_names(requests, &path, errs);
+    for (name, quantity) in requests.into_iter().flatten() {
+        dra_min_zero(quantity, &path.key(&dra_map_key(name)), errs);
+    }
+}
+
+/// The generated `+k8s:minimum=0` rule of a quantity.
+fn dra_min_zero(quantity: &Quantity, path: &FieldPath, errs: &mut ErrorList) {
+    if dra_quantity_sign(quantity).is_lt() {
+        errs.push(FieldError::invalid(
+            path,
+            quantity.as_str(),
+            "must be greater than or equal to 0",
+        ));
     }
 }
 
@@ -538,6 +593,7 @@ fn dra_request_body(
 /// a bounded set of uniquely named `firstAvailable` alternatives.
 fn dra_device_request(
     request: &rk_api_resource::DeviceRequest,
+    old: Option<&rk_api_resource::DeviceRequest>,
     path: &FieldPath,
     errs: &mut ErrorList,
 ) {
@@ -574,6 +630,13 @@ fn dra_device_request(
                         &sub_path,
                         errs,
                     );
+                    dra_capacity_requirements(
+                        sub.capacity.as_deref(),
+                        old.and_then(|o| o.first_available.iter().find(|s| s.name == sub.name))
+                            .and_then(|s| s.capacity.as_deref()),
+                        &sub_path.child("capacity"),
+                        errs,
+                    );
                 }
                 dra_unique(subs.iter().map(|s| s.name.as_str()), &subs_path, errs);
             }
@@ -586,6 +649,13 @@ fn dra_device_request(
                 exactly.count,
                 &exactly.tolerations,
                 &path.child("exactly"),
+                errs,
+            );
+            dra_capacity_requirements(
+                exactly.capacity.as_deref(),
+                old.and_then(|o| o.exactly.as_deref())
+                    .and_then(|e| e.capacity.as_deref()),
+                &path.child("exactly").child("capacity"),
                 errs,
             );
         }
@@ -674,7 +744,15 @@ fn dra_device_configuration(
 /// `validateDeviceClaim` at `path` (`spec.devices`, or `spec.spec.devices`
 /// of a template): bounded, uniquely named requests, constraints and
 /// configuration whose request references name declared (sub)requests.
-fn dra_device_claim(claim: &rk_api_resource::DeviceClaim, path: &FieldPath, errs: &mut ErrorList) {
+///
+/// `old` is only given when a `ResourceClaimTemplate` is updated: rules added
+/// after a spec could be stored must accept its unchanged values.
+fn dra_device_claim(
+    claim: &rk_api_resource::DeviceClaim,
+    old: Option<&rk_api_resource::DeviceClaim>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
     let names = DraRequestNames::gather(claim);
     let requests = claim.requests.as_deref().unwrap_or_default();
     let requests_path = path.child("requests");
@@ -685,7 +763,10 @@ fn dra_device_claim(claim: &rk_api_resource::DeviceClaim, path: &FieldPath, errs
         errs,
     ) {
         for (i, request) in requests.iter().enumerate() {
-            dra_device_request(request, &requests_path.index(i), errs);
+            let old_request = old
+                .and_then(|o| o.requests.as_ref())
+                .and_then(|r| r.iter().find(|r| r.name == request.name));
+            dra_device_request(request, old_request, &requests_path.index(i), errs);
         }
         dra_unique(
             requests.iter().map(|r| r.name.as_str()),
@@ -820,6 +901,11 @@ fn dra_allocation_result(
             for (ti, toleration) in result.tolerations.iter().enumerate() {
                 dra_toleration(toleration, &tolerations_path.index(ti), errs);
             }
+            dra_capacity_names(
+                result.consumed_capacity.as_ref(),
+                &item_path.child("consumedCapacity"),
+                errs,
+            );
             if let Some(share_id) = result.share_id.as_deref() {
                 dra_share_id(share_id, &item_path.child("shareID"), errs);
             }
@@ -1144,6 +1230,7 @@ pub fn validate_resource_claim(claim: &ResourceClaim) -> ErrorList {
     );
     dra_device_claim(
         &claim.spec.devices,
+        None,
         &FieldPath::new("spec").child("devices"),
         &mut errs,
     );
@@ -1325,6 +1412,14 @@ fn dra_template_object_meta(meta: &ObjectMeta, path: &FieldPath, errs: &mut Erro
 /// metadata allow-list ([`dra_template_object_meta`]) and the embedded claim
 /// spec at `spec.spec`.
 pub fn validate_resource_claim_template(template: &ResourceClaimTemplate) -> ErrorList {
+    dra_claim_template(template, None)
+}
+
+/// `validateResourceClaimTemplate`; `old` is the stored template on update.
+fn dra_claim_template(
+    template: &ResourceClaimTemplate,
+    old: Option<&ResourceClaimTemplate>,
+) -> ErrorList {
     let mut errs = validate_object_meta(
         &template.metadata,
         true,
@@ -1339,6 +1434,7 @@ pub fn validate_resource_claim_template(template: &ResourceClaimTemplate) -> Err
     );
     dra_device_claim(
         &template.spec.spec.devices,
+        old.map(|o| &o.spec.spec.devices),
         &spec_path.child("spec").child("devices"),
         &mut errs,
     );
@@ -1352,7 +1448,7 @@ pub fn validate_resource_claim_template_update(
     new: &ResourceClaimTemplate,
     old: &ResourceClaimTemplate,
 ) -> ErrorList {
-    let mut errs = validate_resource_claim_template(new);
+    let mut errs = dra_claim_template(new, Some(old));
     errs.append(validate_object_meta_update(
         &new.metadata,
         &old.metadata,
@@ -1414,6 +1510,15 @@ fn dra_device_class_spec(
             ));
         }
     }
+    dra_capacity_requirements(
+        spec.extended_resource_request
+            .as_deref()
+            .and_then(|r| r.capacity.as_deref()),
+        old.and_then(|o| o.extended_resource_request.as_deref())
+            .and_then(|r| r.capacity.as_deref()),
+        &path.child("extendedResourceRequest").child("capacity"),
+        errs,
+    );
 }
 
 /// `ValidateDeviceClass` (create).
@@ -1457,6 +1562,28 @@ fn dra_device_taint_selector(
     let Some(selector) = selector else {
         return;
     };
+    // `all` is unset or true, and forbids every other member.
+    if let Some(all) = selector.all {
+        for (name, set) in [
+            ("driver", selector.driver.is_some()),
+            ("pool", selector.pool.is_some()),
+            ("device", selector.device.is_some()),
+        ] {
+            if set {
+                errs.push(FieldError::forbidden(
+                    &path.child(name),
+                    "may not be set when all is set",
+                ));
+            }
+        }
+        if !all {
+            errs.push(FieldError::invalid(
+                &path.child("all"),
+                all,
+                "must not be equal to false",
+            ));
+        }
+    }
     if let Some(driver) = selector.driver.as_deref() {
         dra_driver_name(driver, &path.child("driver"), errs);
     }
@@ -1548,3 +1675,11 @@ pub fn validate_device_taint_rule_status_update(
 
 mod slice;
 pub use slice::*;
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::needless_pass_by_value
+)]
+mod tests;

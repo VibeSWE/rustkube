@@ -3,7 +3,8 @@
 use super::*;
 
 /// Upstream `semverRe`: the semver.org 2.0.0 grammar (no `v` prefix, no
-/// leading zeros in numeric identifiers).
+/// leading zeros in numeric identifiers), with numbers of at most 18 digits so
+/// that they fit an `int64`.
 fn dra_is_semver(version: &str) -> bool {
     let (rest, build) = match version.split_once('+') {
         Some((rest, build)) => (rest, Some(build)),
@@ -14,7 +15,9 @@ fn dra_is_semver(version: &str) -> bool {
         None => (rest, None),
     };
     let numeric = |s: &str| {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+        (1..=18).contains(&s.len())
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s == "0" || !s.starts_with('0'))
     };
     let identifier =
         |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
@@ -131,6 +134,7 @@ fn dra_counters<C>(
     counters: Option<&BTreeMap<String, C>>,
     max: usize,
     path: &FieldPath,
+    check: impl Fn(&C, &FieldPath, &mut ErrorList),
     errs: &mut ErrorList,
 ) {
     let name_path = path.child(name_field);
@@ -145,14 +149,183 @@ fn dra_counters<C>(
         return;
     };
     if dra_fits(counters.len(), Some(max), &counters_path, errs) {
-        for key in counters.keys() {
+        for (key, counter) in counters {
             errs.append(validate_dns1123_label(key, &counters_path));
+            check(counter, &counters_path.key(&dra_map_key(key)), errs);
         }
     }
 }
 
+/// `validateDeviceCounterRequirement` and the generated rules: exactly one of
+/// `value` (not negative) and `valueFrom` (a device capacity).
+fn dra_counter_requirement(
+    counter: &rk_api_resource::CounterRequirement,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    dra_exactly_one(
+        &[
+            ("value", counter.value.is_some()),
+            ("valueFrom", counter.value_from.is_some()),
+        ],
+        path,
+        errs,
+    );
+    if let Some(value) = &counter.value {
+        dra_min_zero(value, &path.child("value"), errs);
+    }
+    if let Some(from) = counter.value_from.as_deref() {
+        let name_path = path.child("valueFrom").child("capacityName");
+        if from.capacity_name.is_empty() {
+            errs.push(FieldError::required(&name_path, ""));
+        } else {
+            dra_qualified_name(&from.capacity_name, &name_path, errs);
+        }
+    }
+}
+
+/// The generated `validate.Union`: exactly one member is set.
+fn dra_exactly_one(members: &[(&str, bool)], path: &FieldPath, errs: &mut ErrorList) {
+    let names = |only_set: bool| {
+        members
+            .iter()
+            .filter(|(_, set)| *set || !only_set)
+            .map(|(name, _)| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match members.iter().filter(|(_, set)| *set).count() {
+        0 => errs.push(FieldError::invalid(
+            path,
+            "",
+            format!("must specify one of: {}", names(false)),
+        )),
+        1 => {}
+        _ => errs.push(FieldError::invalid(
+            path,
+            format!("{{{}}}", names(true)),
+            format!("must specify exactly one of: {}", names(false)),
+        )),
+    }
+}
+
+/// `validateNodeAllocatableResources`: node resources a device consumes, each
+/// mapped from the device (or one of its capacities) or added as overhead.
+fn dra_node_allocatable_resources(
+    device: &rk_api_resource::Device,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    for (name, item) in device.node_allocatable_resources.iter().flatten() {
+        let item_path = path.key(name);
+        if !(matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage")
+            || name.starts_with("hugepages-"))
+        {
+            errs.push(FieldError::invalid(
+                &item_path,
+                name.as_str(),
+                "must be a node allocatable resource name",
+            ));
+        }
+        if item.mapping.is_none() && item.overhead.is_none() {
+            errs.push(FieldError::required(
+                &item_path,
+                "at least one of mapping or overhead must be set",
+            ));
+        }
+        if let Some(mapping) = item.mapping.as_deref() {
+            dra_node_allocatable_mapping(
+                mapping,
+                device.capacity.as_ref(),
+                &item_path.child("mapping"),
+                errs,
+            );
+        }
+        let Some(overhead) = item.overhead.as_deref() else {
+            continue;
+        };
+        let overhead_path = item_path.child("overhead");
+        if overhead.per_pod.is_none() && overhead.per_container.is_none() {
+            errs.push(FieldError::invalid(
+                &overhead_path,
+                "",
+                "at least one of perPod or perContainer must be set",
+            ));
+        }
+        for (field, quantity) in [
+            ("perPod", &overhead.per_pod),
+            ("perContainer", &overhead.per_container),
+        ] {
+            if let Some(q) = quantity.as_ref().filter(|q| dra_quantity_sign(q).is_lt()) {
+                errs.push(FieldError::invalid(
+                    &overhead_path.child(field),
+                    q.as_str(),
+                    "must be non-negative",
+                ));
+            }
+        }
+    }
+}
+
+/// `validateNodeAllocatableMapping`.
+fn dra_node_allocatable_mapping(
+    mapping: &rk_api_resource::NodeAllocatableMapping,
+    capacities: Option<&BTreeMap<String, rk_api_resource::DeviceCapacity>>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    dra_exactly_one(
+        &[
+            ("capacityKey", mapping.capacity_key.is_some()),
+            ("deviceMultiplier", mapping.device_multiplier.is_some()),
+        ],
+        path,
+        errs,
+    );
+    let positive = |quantity: &Quantity, field: &str, errs: &mut ErrorList| {
+        if dra_quantity_sign(quantity).is_le() {
+            errs.push(FieldError::invalid(
+                &path.child(field),
+                quantity.as_str(),
+                "must be positive",
+            ));
+        }
+    };
+    if let Some(key) = mapping.capacity_key.as_deref() {
+        let key_path = path.child("capacityKey");
+        let before = errs.len();
+        if key.is_empty() {
+            errs.push(FieldError::invalid(
+                &key_path,
+                "",
+                "capacityKey must not be an empty string",
+            ));
+        } else {
+            dra_qualified_name(key, &key_path, errs);
+        }
+        if errs.len() == before && !capacities.is_some_and(|c| c.contains_key(key)) {
+            errs.push(FieldError::not_found(&key_path, key));
+        }
+        match &mapping.capacity_multiplier {
+            None => errs.push(FieldError::required(
+                &path.child("capacityMultiplier"),
+                "capacityMultiplier is required when capacityKey is set",
+            )),
+            Some(multiplier) => positive(multiplier, "capacityMultiplier", errs),
+        }
+    } else if mapping.capacity_multiplier.is_some() {
+        errs.push(FieldError::required(
+            &path.child("capacityKey"),
+            "capacityKey is required when capacityMultiplier is set",
+        ));
+    }
+    if let Some(multiplier) = &mapping.device_multiplier {
+        positive(multiplier, "deviceMultiplier", errs);
+    }
+}
+
 /// `Quantity.Sign()`.
-fn dra_quantity_sign(q: &Quantity) -> core::cmp::Ordering {
+pub(in crate::kind) fn dra_quantity_sign(q: &Quantity) -> core::cmp::Ordering {
     q.cmp(&Quantity::default())
 }
 
@@ -201,7 +374,7 @@ impl DraQuantityKey {
     /// switching to compact scientific notation so error strings stay bounded.
     const MAX_PLAIN_DISPLAY_LEN: usize = 64;
 
-    fn from_quantity(q: &Quantity) -> Self {
+    pub(in crate::kind) fn from_quantity(q: &Quantity) -> Self {
         if let Some(nanos) = q.as_nanos_i128() {
             if nanos == 0 {
                 return Self {
@@ -299,7 +472,7 @@ impl DraQuantityKey {
     /// emits plain decimal for ordinary values (matching upstream `1073741824`,
     /// `1000`, `1.5`, `-2`, `0`) and compact scientific notation when expanding
     /// zeros would exceed [`Self::MAX_PLAIN_DISPLAY_LEN`].
-    fn display_bounded(&self, original: &Quantity) -> String {
+    pub(in crate::kind) fn display_bounded(&self, original: &Quantity) -> String {
         if self.opaque.is_some() {
             return original.as_str().to_owned();
         }
@@ -595,12 +768,7 @@ pub(in crate::kind) fn dra_map_key(key: &str) -> Cow<'_, str> {
 /// and a `requestPolicy` only on a device that allows multiple allocations,
 /// where it must be consistent ([`dra_request_policy`]). Capacities an update
 /// leaves untouched are not validated again.
-fn dra_device_attributes(
-    device: &rk_api_resource::Device,
-    old: Option<&rk_api_resource::Device>,
-    path: &FieldPath,
-    errs: &mut ErrorList,
-) {
+fn dra_device_attributes(device: &rk_api_resource::Device, path: &FieldPath, errs: &mut ErrorList) {
     let attributes = device.attributes.as_ref();
     let capacity = device.capacity.as_ref();
     let entries = attributes.map_or(0, BTreeMap::len) + capacity.map_or(0, BTreeMap::len);
@@ -634,24 +802,39 @@ fn dra_device_attributes(
         dra_device_attribute(attribute, &attributes_path.key(&dra_map_key(name)), errs);
     }
 
-    if !old.is_some_and(|o| o.capacity == device.capacity) {
-        let capacity_path = path.child("capacity");
-        let multi_allocatable = device.allow_multiple_allocations == Some(true);
-        for (name, item) in capacity.into_iter().flatten() {
-            dra_qualified_name(name, &capacity_path, errs);
-            let Some(policy) = item.request_policy.as_deref() else {
-                continue;
-            };
-            let policy_path = capacity_path.key(&dra_map_key(name)).child("requestPolicy");
-            if multi_allocatable {
-                dra_request_policy(&item.value, policy, &policy_path, errs);
-            } else {
-                errs.push(FieldError::forbidden(
-                    &policy_path,
-                    "allowMultipleAllocations must be true",
-                ));
-            }
+    let capacity_path = path.child("capacity");
+    let multi_allocatable = device.allow_multiple_allocations == Some(true);
+    for (name, item) in capacity.into_iter().flatten() {
+        dra_qualified_name(name, &capacity_path, errs);
+        let Some(policy) = item.request_policy.as_deref() else {
+            continue;
+        };
+        let policy_path = capacity_path.key(&dra_map_key(name)).child("requestPolicy");
+        if multi_allocatable {
+            dra_request_policy(&item.value, policy, &policy_path, errs);
+        } else {
+            errs.push(FieldError::forbidden(
+                &policy_path,
+                "allowMultipleAllocations must be true",
+            ));
         }
+    }
+}
+
+/// The single-term rule simplifies merging the selectors of devices that are
+/// allocated from different slices.
+fn dra_single_node_selector_term(
+    selector: &rk_api_core::NodeSelector,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) {
+    let terms = selector.node_selector_terms.as_deref().unwrap_or_default();
+    if terms.len() != 1 {
+        errs.push(FieldError::invalid(
+            &path.child("nodeSelectorTerms"),
+            BadValue::GoSyntax(format!("<{} terms>", terms.len())),
+            "must have exactly one node selector term",
+        ));
     }
 }
 
@@ -683,7 +866,9 @@ fn dra_device_node_selection(
         }
         if let Some(selector) = device.node_selector.as_deref() {
             set.push("`nodeSelector`");
-            errs.append(dra_node_selector(selector, &path.child("nodeSelector")));
+            let selector_path = path.child("nodeSelector");
+            errs.append(dra_node_selector(selector, &selector_path));
+            dra_single_node_selector_term(selector, &selector_path, errs);
         }
         if let Some(all_nodes) = device.all_nodes {
             if all_nodes {
@@ -721,28 +906,20 @@ fn dra_device_node_selection(
 /// capacities (validated again only when changed), taints (ditto) and counter
 /// consumption, node selection consistent with `perDeviceNodeSelection`, and
 /// binding conditions.
-fn dra_device(
-    device: &rk_api_resource::Device,
-    old: Option<&rk_api_resource::Device>,
-    per_device_node_selection: bool,
-    path: &FieldPath,
-    errs: &mut ErrorList,
-) {
+fn dra_device(device: &rk_api_resource::Device, path: &FieldPath, errs: &mut ErrorList) {
     errs.append(validate_dns1123_label(&device.name, &path.child("name")));
 
-    dra_device_attributes(device, old, path, errs);
+    dra_device_attributes(device, path, errs);
 
-    if !old.is_some_and(|o| o.taints == device.taints) {
-        let taints_path = path.child("taints");
-        if dra_fits(
-            device.taints.len(),
-            Some(DRA_DEVICE_TAINTS_MAX),
-            &taints_path,
-            errs,
-        ) {
-            for (i, taint) in device.taints.iter().enumerate() {
-                dra_device_taint(taint, &taints_path.index(i), errs);
-            }
+    let taints_path = path.child("taints");
+    if dra_fits(
+        device.taints.len(),
+        Some(DRA_DEVICE_TAINTS_MAX),
+        &taints_path,
+        errs,
+    ) {
+        for (i, taint) in device.taints.iter().enumerate() {
+            dra_device_taint(taint, &taints_path.index(i), errs);
         }
     }
 
@@ -760,6 +937,7 @@ fn dra_device(
                 consumption.counters.as_ref(),
                 DRA_SLICE_COUNTERS_PER_CONSUMPTION_MAX,
                 &consumes_path.index(i),
+                dra_counter_requirement,
                 errs,
             );
         }
@@ -773,13 +951,13 @@ fn dra_device(
         );
     }
 
-    dra_device_node_selection(device, per_device_node_selection, path, errs);
     dra_binding_conditions(
         &device.binding_conditions,
         &device.binding_failure_conditions,
         path,
         errs,
     );
+    dra_node_allocatable_resources(device, &path.child("nodeAllocatableResources"), errs);
 }
 
 /// The node-selection half of `validateResourceSliceSpec`: exactly one of
@@ -807,17 +985,9 @@ fn dra_slice_node_selection(
     }
     if let Some(selector) = spec.node_selector.as_deref() {
         set.push("`nodeSelector`");
-        errs.append(dra_node_selector(selector, &path.child("nodeSelector")));
-        // The single-term rule simplifies merging the selectors of devices
-        // that are allocated from different slices.
-        let terms = selector.node_selector_terms.as_deref().unwrap_or_default();
-        if terms.len() != 1 {
-            errs.push(FieldError::invalid(
-                &path.child("nodeSelector").child("nodeSelectorTerms"),
-                BadValue::GoSyntax(format!("<{} terms>", terms.len())),
-                "must have exactly one node selector term",
-            ));
-        }
+        let selector_path = path.child("nodeSelector");
+        errs.append(dra_node_selector(selector, &selector_path));
+        dra_single_node_selector_term(selector, &selector_path, errs);
     }
     if let Some(all_nodes) = spec.all_nodes {
         if all_nodes {
@@ -849,6 +1019,26 @@ fn dra_slice_node_selection(
             format!("{{{}}}", set.join(", ")),
             format!("{ONE_OF}, but multiple fields are set"),
         ));
+    }
+}
+
+/// `maxDevicesFor`: device taints, counter consumption and list attributes
+/// halve the limit.
+fn dra_max_devices(devices: &[rk_api_resource::Device]) -> usize {
+    let advanced = devices.iter().any(|d| {
+        !d.taints.is_empty()
+            || !d.consumes_counters.is_empty()
+            || d.attributes.iter().flat_map(BTreeMap::values).any(|a| {
+                !(a.bools.is_empty()
+                    && a.ints.is_empty()
+                    && a.strings.is_empty()
+                    && a.versions.is_empty())
+            })
+    });
+    if advanced {
+        DRA_SLICE_DEVICES_ADVANCED_MAX
+    } else {
+        DRA_SLICE_DEVICES_MAX
     }
 }
 
@@ -912,28 +1102,21 @@ fn dra_resource_slice_spec(
         ));
     }
 
-    // Device taints, counter consumption and list attributes halve the limit.
-    let advanced = spec.devices.iter().any(|d| {
-        !d.taints.is_empty()
-            || !d.consumes_counters.is_empty()
-            || d.attributes.iter().flat_map(BTreeMap::values).any(|a| {
-                !(a.bools.is_empty()
-                    && a.ints.is_empty()
-                    && a.strings.is_empty()
-                    && a.versions.is_empty())
-            })
-    });
-    let max_devices = if advanced {
-        DRA_SLICE_DEVICES_ADVANCED_MAX
-    } else {
-        DRA_SLICE_DEVICES_MAX
-    };
+    // An unchanged device list is accepted as stored: rules added after the
+    // object was written need not hold for it. The list is atomic, so any
+    // change validates every device.
     let devices_path = path.child("devices");
-    if dra_fits(spec.devices.len(), Some(max_devices), &devices_path, errs) {
-        let per_device = spec.per_device_node_selection == Some(true);
+    let devices_changed = old.is_none_or(|o| o.devices != spec.devices);
+    if devices_changed
+        && dra_fits(
+            spec.devices.len(),
+            Some(dra_max_devices(&spec.devices)),
+            &devices_path,
+            errs,
+        )
+    {
         for (i, device) in spec.devices.iter().enumerate() {
-            let old_device = old.and_then(|o| o.devices.iter().find(|d| d.name == device.name));
-            dra_device(device, old_device, per_device, &devices_path.index(i), errs);
+            dra_device(device, &devices_path.index(i), errs);
         }
         dra_unique(
             spec.devices.iter().map(|d| d.name.as_str()),
@@ -941,14 +1124,25 @@ fn dra_resource_slice_spec(
             errs,
         );
     }
+    // Depends on `perDeviceNodeSelection` too, but on nothing else.
+    if devices_changed
+        || old.is_some_and(|o| o.per_device_node_selection != spec.per_device_node_selection)
+    {
+        let per_device = spec.per_device_node_selection == Some(true);
+        for (i, device) in spec.devices.iter().enumerate() {
+            dra_device_node_selection(device, per_device, &devices_path.index(i), errs);
+        }
+    }
 
     let counter_sets_path = path.child("sharedCounters");
-    if dra_fits(
-        spec.shared_counters.len(),
-        Some(DRA_SLICE_COUNTER_SETS_MAX),
-        &counter_sets_path,
-        errs,
-    ) {
+    if old.is_none_or(|o| o.shared_counters != spec.shared_counters)
+        && dra_fits(
+            spec.shared_counters.len(),
+            Some(DRA_SLICE_COUNTER_SETS_MAX),
+            &counter_sets_path,
+            errs,
+        )
+    {
         for (i, counter_set) in spec.shared_counters.iter().enumerate() {
             dra_counters(
                 &counter_set.name,
@@ -956,6 +1150,9 @@ fn dra_resource_slice_spec(
                 counter_set.counters.as_ref(),
                 DRA_SLICE_COUNTERS_PER_SET_MAX,
                 &counter_sets_path.index(i),
+                |counter: &rk_api_resource::Counter, path, errs| {
+                    dra_min_zero(&counter.value, &path.child("value"), errs);
+                },
                 errs,
             );
         }

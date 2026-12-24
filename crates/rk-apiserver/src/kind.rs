@@ -5961,10 +5961,8 @@ mod tests {
         errs.iter().map(ToString::to_string).collect()
     }
 
-    /// `rk-scheduler-preemption-dra` R5-20: under the default gates a write
-    /// cannot carry list-type attribute values (they are dropped unless the
-    /// stored slice has some), so the rules about them are only reachable
-    /// for such a stored slice. They are checked here on the validator.
+    /// `rk-scheduler-preemption-dra` R5-20: the rules of list-type attribute
+    /// values, which any write can carry since v1.38 (`DRAListTypeAttributes`).
     #[test]
     fn dra_list_attribute_rules_guard_slices_that_already_have_list_values() {
         let slice = |devices: serde_json::Value| {
