@@ -3130,7 +3130,7 @@ fn extract_golden_step_stdout_object<'a>(doc: &'a str, step_id: &str) -> &'a str
 ///    pinned Kubernetes v1.37.3 `api/discovery/apis.json`, with exact upstream
 ///    version priority order and `preferredVersion` per group; AND
 /// 2. The exact K3s v1.37.3 default-served `/apis` `APIGroupList` golden
-///    (`tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json`),
+///    (`tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster/discovery/kubectl-1.37.json`),
 ///    group list, group order, version order (including `autoscaling/v2` before
 ///    `autoscaling/v1`), and `preferredVersion` per group.
 #[test]
@@ -3457,7 +3457,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     // K3s v1.37.3 `kubectl get --raw /apis` golden verbatim (group list,
     // group order, version order, AND preferredVersion per group!).
     let k3s_golden_file = include_str!(
-        "../../../tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json"
+        "../../../tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster/discovery/kubectl-1.37.json"
     );
     let raw_apis_json = extract_golden_step_stdout_object(k3s_golden_file, "raw-apis");
     let mut gw = Vec::new();
