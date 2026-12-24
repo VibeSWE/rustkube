@@ -253,6 +253,7 @@ fn cycle(c: &mut Core) -> Option<String> {
         CycleOutcome::Preempt(_)
         | CycleOutcome::Unschedulable(_)
         | CycleOutcome::Error(_)
+        | CycleOutcome::Resize(_)
         | CycleOutcome::Skipped(_) => None,
     }
 }
@@ -10755,6 +10756,8 @@ mod preemption_dra_integration {
         use rk_scheduler_core::DELETE_PROTECTION_FINALIZER;
         use std::collections::VecDeque;
         use std::sync::Mutex;
+
+        mod k138_resize;
 
         type Api = rk_apiserver::LoopbackClient<rk_mvcc_cacher::MvccCacher>;
 
