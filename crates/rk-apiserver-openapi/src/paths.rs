@@ -1149,12 +1149,12 @@ const LOG_PARAMS: [Param; 10] = [
     p(
         "container",
         "string",
-        "The container for which to stream logs. Defaults to only container if there is one container in the pod.",
+        "container is the container for which to stream logs. Defaults to only container if there is one container in the pod.",
     ),
     p(
         "follow",
         "boolean",
-        "Follow the log stream of the pod. Defaults to false.",
+        "follow indicates whether to follow the log stream of the pod. Defaults to false.",
     ),
     p(
         "insecureSkipTLSVerifyBackend",
@@ -1164,17 +1164,17 @@ const LOG_PARAMS: [Param; 10] = [
     p(
         "limitBytes",
         "integer",
-        "If set, the number of bytes to read from the server before terminating the log output. This may not display a complete final line of logging, and may return slightly more or slightly less than the specified limit.",
+        "limitBytes is the number of bytes to read from the server before terminating the log output. This may not display a complete final line of logging, and may return slightly more or slightly less than the specified limit.",
     ),
     p(
         "previous",
         "boolean",
-        "Return previous terminated container logs. Defaults to false.",
+        "previous indicates whether to return previous terminated container logs. Defaults to false.",
     ),
     p(
         "sinceSeconds",
         "integer",
-        "A relative time in seconds before the current time from which to show logs. If this value precedes the time a pod was started, only logs since the pod start will be returned. If this value is in the future, no logs will be returned. Only one of sinceSeconds or sinceTime may be specified.",
+        "sinceSeconds is a relative time in seconds before the current time from which to show logs. If this value precedes the time a pod was started, only logs since the pod start will be returned. If this value is in the future, no logs will be returned. Only one of sinceSeconds or sinceTime may be specified.",
     ),
     p(
         "sinceTime",
@@ -1189,12 +1189,12 @@ const LOG_PARAMS: [Param; 10] = [
     p(
         "tailLines",
         "integer",
-        "If set, the number of lines from the end of the logs to show. If not specified, logs are shown from the creation of the container or sinceSeconds or sinceTime. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\".",
+        "tailLines is the number of lines from the end of the logs to show. If not specified, logs are shown from the creation of the container or sinceSeconds or sinceTime. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\".",
     ),
     p(
         "timestamps",
         "boolean",
-        "If true, add an RFC3339 or RFC3339Nano timestamp at the beginning of every line of log output. Defaults to false.",
+        "timestamps indicates whether to add an RFC3339 or RFC3339Nano timestamp at the beginning of every line of log output. Defaults to false.",
     ),
 ];
 /// `pods/exec` query parameters.
@@ -1202,32 +1202,32 @@ const EXEC_PARAMS: [Param; 6] = [
     p(
         "command",
         "string",
-        "Command is the remote command to execute. argv array. Not executed within a shell.",
+        "command is the remote command to execute. argv array. Not executed within a shell.",
     ),
     p(
         "container",
         "string",
-        "Container in which to execute the command. Defaults to only container if there is only one container in the pod.",
+        "container in which to execute the command. Defaults to only container if there is only one container in the pod.",
     ),
     p(
         "stderr",
         "boolean",
-        "Redirect the standard error stream of the pod for this call.",
+        "stderr redirects the standard error stream of the pod for this call.",
     ),
     p(
         "stdin",
         "boolean",
-        "Redirect the standard input stream of the pod for this call. Defaults to false.",
+        "stdin redirects the standard input stream of the pod for this call. Defaults to false.",
     ),
     p(
         "stdout",
         "boolean",
-        "Redirect the standard output stream of the pod for this call.",
+        "stdout redirects the standard output stream of the pod for this call.",
     ),
     p(
         "tty",
         "boolean",
-        "TTY if true indicates that a tty will be allocated for the exec call. Defaults to false.",
+        "tty if true indicates that a tty will be allocated for the exec call. Defaults to false.",
     ),
 ];
 /// `pods/attach` query parameters.
@@ -1235,34 +1235,34 @@ const ATTACH_PARAMS: [Param; 5] = [
     p(
         "container",
         "string",
-        "The container in which to execute the command. Defaults to only container if there is only one container in the pod.",
+        "container is the container in which to execute the command. Defaults to only container if there is only one container in the pod.",
     ),
     p(
         "stderr",
         "boolean",
-        "Stderr if true indicates that stderr is to be redirected for the attach call. Defaults to true.",
+        "stderr if true indicates that stderr is to be redirected for the attach call. Defaults to true.",
     ),
     p(
         "stdin",
         "boolean",
-        "Stdin if true, redirects the standard input stream of the pod for this call. Defaults to false.",
+        "stdin if true, redirects the standard input stream of the pod for this call. Defaults to false.",
     ),
     p(
         "stdout",
         "boolean",
-        "Stdout if true indicates that stdout is to be redirected for the attach call. Defaults to true.",
+        "stdout if true indicates that stdout is to be redirected for the attach call. Defaults to true.",
     ),
     p(
         "tty",
         "boolean",
-        "TTY if true indicates that a tty will be allocated for the attach call. This is passed through the container runtime so the tty is allocated on the worker node by the container runtime. Defaults to false.",
+        "tty if true indicates that a tty will be allocated for the attach call. This is passed through the container runtime so the tty is allocated on the worker node by the container runtime. Defaults to false.",
     ),
 ];
 /// `pods/portforward` query parameters.
 const PORT_FORWARD_PARAMS: [Param; 1] = [p(
     "ports",
     "integer",
-    "List of ports to forward Required when using WebSockets",
+    "ports is the list of ports to forward Required when using WebSockets",
 )];
 /// `*/proxy` (no `{path}`) query parameters.
 const PROXY_PARAMS: [Param; 1] = [p(
