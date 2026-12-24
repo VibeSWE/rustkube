@@ -119,14 +119,16 @@ fn ours() -> Objects {
         out.insert(key, rules(r.rules.as_ref()));
     }
     for b in bootstrap::cluster_role_bindings() {
-        let key = head("ClusterRoleBinding", &b.metadata) + &role_ref(&b.role_ref);
+        let mut key = head("ClusterRoleBinding", &b.metadata);
+        key.push_str(&role_ref(&b.role_ref));
         out.insert(key, subjects(&b.subjects));
     }
     for r in bootstrap::roles() {
         out.insert(head("Role", &r.metadata), rules(r.rules.as_ref()));
     }
     for b in bootstrap::role_bindings() {
-        let key = head("RoleBinding", &b.metadata) + &role_ref(&b.role_ref);
+        let mut key = head("RoleBinding", &b.metadata);
+        key.push_str(&role_ref(&b.role_ref));
         out.insert(key, subjects(&b.subjects));
     }
     out
