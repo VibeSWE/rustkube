@@ -2,7 +2,7 @@
 # RustKube `rk-scheduler-preemption-dra` DeviceTaintRules (KEP-5055) release
 # gate: the shipped release `rustkube-server-single` (`server --single-node
 # --fake-runtime`, embedded scheduler + in-process device-taint-eviction
-# controller) driven by the real sha256-pinned upstream `kubectl v1.37.3`,
+# controller) driven by the real sha256-pinned upstream `kubectl v1.37.4`,
 # proving
 #   * discovery of `resource.k8s.io/v1` `devicetaintrules` (+ `/status`);
 #   * CRUD, patch, validation (`422`), `--subresource=status` writes and
@@ -15,7 +15,7 @@
 #   RK_PROFILE=gate|release|debug     build profile (default: gate -> target/gate/; release only
 #                                     for qualifying/measured runs); RK_BUILD_PROFILE overrides it
 #   RK_SERVER_SINGLE_BIN=<path>       prebuilt rustkube-server-single (skips cargo)
-#   KUBECTL=<path>                    kubectl v1.37.3 (default: pinned from
+#   KUBECTL=<path>                    kubectl v1.37.4 (default: pinned from
 #                                     tools/kubectl-skew-harness/versions.json, sha256-verified)
 #   SKEW_HARNESS_CACHE=<dir>          pinned binary cache directory
 #

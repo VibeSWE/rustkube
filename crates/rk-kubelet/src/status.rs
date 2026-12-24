@@ -1750,14 +1750,10 @@ fn same_quantities(
 }
 
 /// Byte-level identity of two quantities (`Quantity`'s `==` is numeric:
-/// `"1"` equals `"1000m"`): same text, format, cached-input flag, exactness
-/// and numeric value.
+/// `"1"` equals `"1000m"`): same text and format. The text encodes the exact
+/// value.
 fn same_quantity(a: &rk_api_meta::Quantity, b: &rk_api_meta::Quantity) -> bool {
-    a.as_str() == b.as_str()
-        && a.format() == b.format()
-        && a.is_cached_input() == b.is_cached_input()
-        && a.display_is_exact() == b.display_is_exact()
-        && a == b
+    a.as_str() == b.as_str() && a.format() == b.format()
 }
 
 /// `true` if `a` and `b` differ beyond `lastProbeTime` (allocation-free: the

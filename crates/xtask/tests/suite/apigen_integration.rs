@@ -586,7 +586,7 @@ fn every_per_group_crate_compiles_independently() {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
     assert_eq!(m.crates.len(), 25);
-    assert_eq!(m.groups.len(), 37);
+    assert_eq!(m.groups.len(), 36);
     for c in &m.crates {
         assert!(
             !c.groups.is_empty(),

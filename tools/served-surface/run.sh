@@ -2,7 +2,7 @@
 # Gate `served-surface` (definition of done, rule 1: "shipped is done"):
 # every API resource owned by a `done` build-graph node is served by the
 # RELEASE `rustkube-server-single` binary exactly as a stock kube-apiserver
-# v1.37.3 serves it, nothing owned by an unfinished node is served, and the
+# v1.38.0 serves it, nothing owned by an unfinished node is served, and the
 # newly served groups work with the real pinned kubectl v1.37 (see
 # test_served_surface.py for the checks and the JSON report).
 #

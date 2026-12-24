@@ -1841,7 +1841,7 @@ fn service_columns_use_upstream_swagger_docs() {
     );
     assert_eq!(
         cols[4].description,
-        "The list of ports that are exposed by this service. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies"
+        "ports is the list of ports that are exposed by this service. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies"
     );
     assert_eq!((cols[6].name, cols[6].priority), ("Selector", 1));
     assert!(

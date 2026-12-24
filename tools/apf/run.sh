@@ -3,7 +3,7 @@
 #
 # Builds (unless RK_SERVER_BIN is set) the shipped `rustkube` executable
 # (tools/lib/build-rk.sh, gate profile by default) and runs `test_apf.py`
-# against it with the real pinned kubectl v1.37.3 (slot 1.37 of
+# against it with the real pinned kubectl v1.37.4 (slot 1.37 of
 # tools/kubectl-skew-harness/versions.json), proving:
 #   1. bootstrap FlowSchemas / PriorityLevelConfigurations are served
 #      (flowcontrol.apiserver.k8s.io/v1) and admin edits are honoured upstream-style;

@@ -23,6 +23,6 @@
   "kubectl": {
     "pin_file": "tools/kubectl-skew-harness/versions.json",
     "slot": "1.37",
-    "version": "v1.37.3"
+    "version": "v1.37.4"
   }
 }

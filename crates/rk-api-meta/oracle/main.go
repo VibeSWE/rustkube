@@ -1,7 +1,7 @@
 // Command oracle emits the rk-api-meta well-known differential golden file
-// from the real k8s.io/apimachinery v0.37.3 codecs.
+// from the real k8s.io/apimachinery v0.38.0 codecs.
 //
-//	go run . > ../testdata/wellknown-v0.37.3.tsv
+//	go run . > ../testdata/wellknown-v0.38.0.tsv
 //
 // The corpus is generated from a fixed seed, so the output is byte-for-byte
 // deterministic; `tests/go_differential.rs` replays every line against the
@@ -260,8 +260,9 @@ func randQty() string {
 	return s
 }
 
-// tameExp rejects inputs with exponents beyond 3 digits: upstream
-// ParseQuantity materialises 10^exp with math/big and effectively hangs.
+// tameExp rejects inputs with exponents beyond 3 digits: Value() and
+// MilliValue() materialise 10^exp with math/big (genRegressions covers the
+// large exponents).
 func tameExp(s string) bool {
 	run := 0
 	for i := 0; i < len(s); i++ {
@@ -338,9 +339,8 @@ func emitQty(s string) {
 	if q.IsZero() {
 		zero = "1"
 	}
-	// A few inputs (e.g. 99-digit integers) keep a numeric value that their
-	// own String() does not reparse to; flag them ("0") so the replay pins
-	// the wire form only.
+	// Whether String() reparses to the same value ("0" up to v1.37 for a
+	// dropped exponent; "-" when comparing would be too slow).
 	stable := "0"
 	if tame(q) {
 		if back, err := resource.ParseQuantity(q.String()); err == nil && back.Cmp(q) == 0 {
@@ -405,12 +405,14 @@ func genQuantity() {
 		}
 		line("qtyproto", x(body), x([]byte(q.String())), encOr(q), pbOr(&q))
 	}
-	// Arithmetic and ordering over valid values.
+	// Arithmetic and ordering over valid values, as read back from their
+	// canonical text (Add and Sub round by the operands' internal scales, which
+	// writing a quantity out may change: "10e40" is "100e39").
 	var valid []resource.Quantity
 	var validS []string
 	for _, s := range corpus {
 		if q, err := resource.ParseQuantity(s); err == nil && len(s) < 40 && tame(q) {
-			valid = append(valid, q)
+			valid = append(valid, resource.MustParse(q.String()))
 			validS = append(validS, s)
 		}
 	}
@@ -979,13 +981,26 @@ func decodeInto[T any](raw []byte, v *T) error {
 // ---- targeted regressions (audit findings) ----------------------------------------------
 
 func genRegressions() {
-	// Quantity: magnitudes String() cannot show, 4096-digit results.
-	for _, s := range []string{"1000E", "1e21", "100000E", "3000000000000000000000000000000E", "-1000E", "1e4095"} {
+	// Quantity: magnitudes without an SI suffix, the int64 fast path at 19
+	// digits, 29/70 significant digits, saturated and rejected exponents.
+	for _, s := range []string{"1000E", "1e21", "100000E", "3000000000000000000000000000000E", "-1000E", "1e4095",
+		"999999999999999999", "1000000000000000000", "1234567890123456789", "9223372036854775807", "9223372036854775808",
+		"-9223372036854775807", "-9223372036854775808", "-9223372036854775809", "1.234567890123456789", "12345678901234567890",
+		"99999999999999999999999999999", "999999999999999999999999999991", "123456789012345678901234567890123",
+		"-123456789012345678901234567890123", "0.123456789012345678901234567890123", "12345678901234567890.1234567891",
+		"9007199254740992.00000000001Ki", "9223372036854775807.9", "0.00000000000000000000000000000000000000000000000000000000000000000000000000000001Ei",
+		"1e2147483647", "10e2147483647", "1.25e2147483648", "1.25e-2147483648", "1.2345678901234567891e2147483648", "1e2147483648",
+		"1e-2147483648", "1e4294967297", "1e-4294967297", "1e99999999999", "1e9223372036854775807", "1e9223372036854775808",
+		"0e4294967297", "0e2147483648", "0.0e2147483648"} {
 		emitQty(s)
 	}
 	for _, p := range [][2]string{{"1000E", "1"}, {"1", "1000E"}, {"1000E", "1000E"}, {"1000E", "1e21"},
-		{"1e4095", "1"}, {"1e4095", "-1"}, {"-1e4095", "1"}, {"1e4095", "1e4095"}, {"100000E", "-1"}} {
+		{"1e4095", "1"}, {"1e4095", "-1"}, {"-1e4095", "1"}, {"1e4095", "1e4095"}, {"100000E", "-1"},
+		{"1e20", "1n"}, {"1e21", "1n"}, {"1e29", "1n"}, {"1n", "1e29"}, {"1e28", "1"}, {"1e29", "1"}, {"1e30", "1"}, {"1", "-1e30"},
+		{"1e1000000", "1n"}, {"-1", "1e4096"}, {"1e2147483647", "1e2147483647"}, {"9e2147483647", "1e2147483647"}, {"1Ei", "1e30"}, {"8Ei", "8Ei"},
+		{"12345678901234567890123456789", "1n"}, {"9223372036854775807", "9223372036854775807"}, {"-9223372036854775808", "-1"}} {
 		qa, qb := resource.MustParse(p[0]), resource.MustParse(p[1])
+		qa, qb = resource.MustParse(qa.String()), resource.MustParse(qb.String())
 		sum := qa.DeepCopy()
 		sum.Add(qb)
 		diff := qa.DeepCopy()
@@ -993,8 +1008,7 @@ func genRegressions() {
 		line("qtyarith", x([]byte(p[0])), x([]byte(p[1])),
 			x([]byte(sum.String())), qtyFormat(sum.Format), x([]byte(diff.String())), qtyFormat(diff.Format), d(qa.Cmp(qb)))
 	}
-	// Quantity: JSON null decoded over a parsed value (String() never called
-	// first, so only ParseQuantity's own cache survives).
+	// Quantity: JSON null decoded over a parsed value.
 	for _, s := range []string{"1m", "0.5", "1000E", "100m", "+1", "1Gi", "1024Mi", "0", "1.5Gi", "12e6", "-1"} {
 		q := resource.MustParse(s)
 		if err := decodeInto([]byte("null"), &q); err != nil {

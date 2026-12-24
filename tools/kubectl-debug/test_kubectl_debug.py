@@ -3,7 +3,7 @@
 container, `--copy-to`, `node/<name>`), docs/build-graph/graph.yaml.
 
 Unmodified pinned `kubectl` binaries (default: the v1.36 / v1.37 / v1.38
-slots of `tools/kubectl-skew-harness/versions.json`, v1.37 = v1.37.3) drive
+slots of `tools/kubectl-skew-harness/versions.json`, v1.37 = v1.37.4) drive
 the shipped release `rustkube-server-single server --single-node` binary:
 
 1. Discovery serves `pods/ephemeralcontainers` (kind `Pod`, verbs

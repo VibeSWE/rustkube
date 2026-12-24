@@ -540,7 +540,7 @@ def frame_payloads(raw: bytes) -> list[bytes]:
 KLOG_WS = (
     'I1205 10:00:00.000001   4242 round_trippers.go:527] "Request" verb="GET" url="https://127.0.0.1:6443/api/v1/namespaces/x/pods/p/exec" headers=<\n'
     "\tSec-Websocket-Protocol: v5.channel.k8s.io,v4.channel.k8s.io,v3.channel.k8s.io,v2.channel.k8s.io,channel.k8s.io\n"
-    "\tUser-Agent: kubectl/v1.37.3\n"
+    "\tUser-Agent: kubectl/v1.37.4\n"
     " >\n"
 )
 KLOG_SPDY = (

@@ -89,7 +89,7 @@ def main() -> int:
     args = ap.parse_args()
 
     cache = install.default_cache_dir()
-    kubectl = install.resolve(cache, "kubectl", "1.37")
+    kubectl = install.resolve(cache, "kubectl", "1.38")
     started: Path | None = None
     try:
         if args.kubeconfig is None:

@@ -878,7 +878,7 @@ class TestPinsAndManifests(unittest.TestCase):
 
     def test_kubectl_pin_comes_from_skew_pins(self) -> None:
         pin = h.kubectl_pin(h.load_json(h.VERSIONS_FILE), h.load_json(h.SKEW_VERSIONS), "linux/amd64")
-        self.assertEqual(pin.version, "v1.37.3")
+        self.assertEqual(pin.version, "v1.37.4")
         self.assertTrue(pin.url.startswith("https://dl.k8s.io/"))
         with self.assertRaises(h.GateError):
             h.kubectl_pin({"kubectl": {"slot": "1.37", "version": "v1.37.9"}}, h.load_json(h.SKEW_VERSIONS), "linux/amd64")

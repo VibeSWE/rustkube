@@ -3,39 +3,28 @@
 //! (`ParseQuantity`, `CanonicalizeBytes`, `String`, `Cmp`, `Add`, `Sub`,
 //! `Value`, `MilliValue`).
 //!
-//! The parser and formatter are the `rk-apigen-spike` port verified against
-//! 1,254/1,254 Go fixtures. Upstream keeps a parsed amount (`int64Amount`
-//! fast path or `inf.Dec` slow path) plus an optional cached string `s`.
-//! `ParseQuantity` caches the *input* verbatim when it is already in
-//! "canonical form" by its own (quirky) test, so `"+1"`, `"010"` and `"1.G"`
-//! round-trip unchanged while `"0.5"` becomes `"500m"` and `"1024Mi"` becomes
-//! `"1Gi"`. Both wire encoders emit `String()`.
+//! This is the Kubernetes v1.38 behaviour (`k8s.io/apimachinery` v0.38.0).
+//! Upstream keeps a parsed amount (`int64Amount` fast path or `inf.Dec` slow
+//! path) plus its string. `ParseQuantity` keeps the *input* verbatim when it
+//! is already in "canonical form" by its own (quirky) test, so `"+1"`,
+//! `"010"` and `"1.G"` round-trip unchanged while `"0.5"` becomes `"500m"`
+//! and `"1024Mi"` becomes `"1Gi"`. Both wire encoders emit `String()`.
 //!
-//! The display text and the numeric value are tracked **separately**, because
-//! upstream's `String()` does not always describe its amount:
+//! The text always describes the value: an exponent without a suffix in the
+//! quantity's format (`"1000E"` = `10^21`, or `1024Ei` = `2^70` from
+//! arithmetic) is written in exponent notation (`"1e21"`). Up to v1.37 it was
+//! silently dropped.
 //!
-//! * a `DecimalSI` exponent without an SI suffix (`>= 21`) is silently dropped
-//!   by `CanonicalizeBytes`, so `"1000E"` (`10^21`) displays as `"1"` yet
-//!   compares `>` `"1"`;
-//! * likewise a `BinarySI` power of 1024 beyond `Ei` has no suffix, so the
-//!   arithmetic result `1024Ei` (`2^70`, e.g. `1Ei` doubled ten times)
-//!   displays as `"1"` yet compares `>` `"1Ei"`;
-//! * JSON `null` decoded into an existing value zeroes the amount but keeps a
-//!   cached display string (`"1m"` then `null` displays `"1m"` and is zero).
-//!
-//! Every quantity is an exact multiple of `1n` (parsing rounds up to nano), so
-//! comparisons and the integer accessors run on an allocation-free `i128`
-//! count of nano-units for every value below ~1.7e29; only astronomically large
-//! values fall back to a symbolic big decimal (`digits × 10^exp`), which also
-//! keeps `"1e400"` at O(input) instead of upstream's `big.Int` exponentiation.
+//! Every quantity is an exact multiple of `1n` (parsing rounds up to nano) with
+//! at most 29 parsed significant digits, so comparisons and the integer
+//! accessors run on an allocation-free `i128` count of nano-units for every
+//! value below ~1.7e29; only astronomically large values fall back to a
+//! symbolic big decimal (`digits × 10^exp`), which also keeps `"1e400"` at
+//! O(input).
 //!
 //! [`Quantity::as_milli_i64`] / [`Quantity::as_bytes_i64`] round away from
-//! zero and return `None` when the result does not fit `i64`. Upstream's
-//! `MilliValue()` / `Value()` agree on the `int64Amount` path, but on the
-//! `inf.Dec` slow path (`scaledValue`) they compute *truncate-toward-zero
-//! plus one* for any inexact result, which is wrong for negatives: `"-1.1n"`
-//! (rounded to `-2n`) gives `Value() == 1` upstream and `Some(-1)` here.
-//! The differential replay counts every such case.
+//! zero like upstream, and return `None` where upstream saturates because the
+//! result does not fit `i64`.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -49,11 +38,9 @@ use super::error::Error;
 pub enum QuantityError {
     /// `ErrFormatWrong`: does not match `^([+-]?[0-9.]+)([eEinumkKMGTP]*[-+]?[0-9]*)$`.
     FormatWrong,
-    /// `ErrNumeric`: numeric part unusable. Also returned (as a documented divergence) for
-    /// slow-path exponents beyond ±2^30, where upstream wraps `int32` scales and tries to
-    /// materialise a gigabyte-sized `big.Int`.
+    /// `ErrNumeric`: numeric part unusable.
     Numeric,
-    /// `ErrSuffix`: unknown suffix.
+    /// `ErrSuffix`: unknown suffix or unusable exponent.
     Suffix,
 }
 
@@ -87,14 +74,10 @@ pub enum Format {
     DecimalSI,
 }
 
-/// Result of [`parse`]: the `String()` output, the stored format, whether
-/// the output is the cached input, and the decimal exponent `String()`
-/// silently dropped (non-zero only for `DecimalSI` exponents without a suffix).
+/// Result of [`parse`]: the `String()` output and the stored format.
 struct Parsed {
     repr: String,
     format: Format,
-    cached: bool,
-    lost: i64,
 }
 
 struct Parts<'a> {
@@ -103,6 +86,8 @@ struct Parts<'a> {
     num: &'a [u8],
     denom: &'a [u8],
     suffix: &'a [u8],
+    /// `num` has no digit in the input and was defaulted to `"0"`.
+    defaulted_num: bool,
 }
 
 #[inline]
@@ -131,6 +116,7 @@ fn split(s: &[u8]) -> Result<Parts<'_>, QuantityError> {
         _ => {}
     }
     // Strip leading zeros.
+    let first = pos;
     loop {
         match s.get(pos) {
             None => {
@@ -140,12 +126,14 @@ fn split(s: &[u8]) -> Result<Parts<'_>, QuantityError> {
                     num: b"0",
                     denom: b"",
                     suffix: b"",
+                    defaulted_num: pos == first,
                 });
             }
             Some(b'0') => pos += 1,
             Some(_) => break,
         }
     }
+    let saw_zeros = pos > first;
     // Numerator.
     let i = digits_end(s, pos);
     if i >= end {
@@ -155,9 +143,11 @@ fn split(s: &[u8]) -> Result<Parts<'_>, QuantityError> {
             num: sub(s, pos, end),
             denom: b"",
             suffix: b"",
+            defaulted_num: false,
         });
     }
     let num: &[u8] = if i == pos { b"0" } else { sub(s, pos, i) };
+    let defaulted_num = i == pos && !saw_zeros;
     pos = i;
     // Denominator.
     let mut denom: &[u8] = b"";
@@ -171,6 +161,7 @@ fn split(s: &[u8]) -> Result<Parts<'_>, QuantityError> {
                 num,
                 denom: sub(s, pos, end),
                 suffix: b"",
+                defaulted_num,
             });
         }
         denom = sub(s, pos, i);
@@ -196,6 +187,7 @@ fn split(s: &[u8]) -> Result<Parts<'_>, QuantityError> {
         num,
         denom,
         suffix: sub(s, suffix_start, end),
+        defaulted_num,
     })
 }
 
@@ -227,7 +219,7 @@ fn go_parse_i64(s: &[u8]) -> Option<i64> {
 }
 
 /// `quantitySuffixer.interpret`: `(base, exponent, format)`.
-fn interpret(suffix: &[u8]) -> Option<(u32, i32, Format)> {
+fn interpret(suffix: &[u8]) -> Option<(u32, i64, Format)> {
     use Format::{BinarySI, DecimalExponent, DecimalSI};
     Some(match suffix {
         b"" => (10, 0, DecimalSI),
@@ -246,64 +238,80 @@ fn interpret(suffix: &[u8]) -> Option<(u32, i32, Format)> {
         b"Ti" => (2, 40, BinarySI),
         b"Pi" => (2, 50, BinarySI),
         b"Ei" => (2, 60, BinarySI),
-        // Upstream `quantitySuffixer.interpret` parses `int64` and keeps its low 32 bits as `int32`.
-        [b'e' | b'E', rest @ ..] if !rest.is_empty() => {
-            let [b0, b1, b2, b3, ..] = go_parse_i64(rest)?.to_le_bytes();
-            (10, i32::from_le_bytes([b0, b1, b2, b3]), DecimalExponent)
-        }
+        [b'e' | b'E', rest @ ..] => (10, go_parse_i64(rest)?, DecimalExponent),
         _ => return None,
     })
 }
 
-/// `quantitySuffixer.constructBytes` for base 10; returns the exponent that
-/// had no suffix and was therefore silently dropped from the text (0 if none).
-fn push_decimal_suffix(out: &mut String, exponent: i32, format: Format) -> i64 {
-    match format {
-        Format::DecimalExponent => {
-            if exponent != 0 {
-                out.push('e');
-                out.push_str(&exponent.to_string());
-            }
-            0
-        }
-        _ => {
-            let suffix = match exponent {
-                -9 => "n",
-                -6 => "u",
-                -3 => "m",
-                0 => "",
-                3 => "k",
-                6 => "M",
-                9 => "G",
-                12 => "T",
-                15 => "P",
-                18 => "E",
-                // An exponent with no DecimalSI suffix silently gets none.
-                _ => return i64::from(exponent),
-            };
-            out.push_str(suffix);
-            0
-        }
+/// `quantitySuffixer.constructBytes` for base 10. `DecimalSI` has suffixes
+/// from `n` to `E` only; any other exponent falls back to `e<exponent>`.
+fn push_decimal_suffix(out: &mut String, exponent: i32, format: Format) {
+    if exponent == 0 {
+        return;
+    }
+    let si = match exponent {
+        -9 => "n",
+        -6 => "u",
+        -3 => "m",
+        3 => "k",
+        6 => "M",
+        9 => "G",
+        12 => "T",
+        15 => "P",
+        18 => "E",
+        _ => "",
+    };
+    if format == Format::DecimalExponent || si.is_empty() {
+        out.push('e');
+        out.push_str(&exponent.to_string());
+    } else {
+        out.push_str(si);
     }
 }
 
-/// `binSuffixes.constructBytes(2, exponent*10)`; anything outside `Ki..Ei` has no suffix.
-fn binary_suffix(e: i32) -> &'static str {
-    match e {
+/// The largest multiple of three not above `e`, within a `Scale` (`int32`),
+/// as `AsCanonicalBytes` picks it. Exponents next to `i32::MIN` that have no
+/// such multiple stay as they are.
+fn si_exponent(e: i64) -> i32 {
+    i32::try_from(e - e.rem_euclid(3)).unwrap_or(if e > 0 {
+        i32::MAX - 1
+    } else {
+        i32::try_from(e).unwrap_or(i32::MIN)
+    })
+}
+
+/// `AsCanonicalBytes` plus suffix: `±digits × 10^e`, where `digits` (non-empty
+/// values `0..=9`) has no trailing zero.
+fn canonical_decimal(negative: bool, digits: &[u8], e: i64, format: Format) -> String {
+    let exponent = si_exponent(e);
+    let zeros = usize::try_from(e - i64::from(exponent)).unwrap_or(0);
+    let mut s = String::with_capacity(digits.len() + zeros + 8);
+    if negative {
+        s.push('-');
+    }
+    s.extend(digits.iter().map(|&d| char::from(b'0' + d)));
+    s.extend(std::iter::repeat_n('0', zeros));
+    push_decimal_suffix(&mut s, exponent, format);
+    s
+}
+
+/// `binSuffixes.constructBytes(2, exponent*10)`: `None` past `Ei`.
+fn binary_suffix(e: u32) -> Option<&'static str> {
+    Some(match e {
+        0 => "",
         1 => "Ki",
         2 => "Mi",
         3 => "Gi",
         4 => "Ti",
         5 => "Pi",
         6 => "Ei",
-        _ => "",
-    }
+        _ => return None,
+    })
 }
 
-/// Base-1024 canonical form of a non-zero integer (`AsCanonicalBase1024Bytes`)
-/// and whether the text dropped a power of 1024 beyond `Ei` (so no longer
-/// describes `v`).
-fn base1024(v: i128) -> (String, bool) {
+/// Base-1024 canonical form of a non-zero integer (`AsCanonicalBase1024Bytes`),
+/// or `None` when its power of 1024 is past `Ei` and has no suffix.
+fn base1024(v: i128) -> Option<String> {
     let mut a = v.unsigned_abs();
     let mut e = 0;
     while a >= 1024 && a.is_multiple_of(1024) {
@@ -315,51 +323,35 @@ fn base1024(v: i128) -> (String, bool) {
         s.push('-');
     }
     s.push_str(&a.to_string());
-    s.push_str(binary_suffix(e));
-    (s, e > 6)
+    s.push_str(binary_suffix(e)?);
+    Some(s)
 }
 
-/// `CanonicalizeBytes` for the `int64Amount` fast path (text, dropped exponent).
-fn canonical_i64(value: i64, scale: i32, format: Format) -> (String, i64) {
+/// `CanonicalizeBytes` for the `int64Amount` fast path.
+fn canonical_i64(value: i64, scale: i32, format: Format) -> String {
     if value == 0 {
-        return ("0".to_owned(), 0);
+        return "0".to_owned();
     }
     let mut format = format;
     if format == Format::BinarySI {
         // The fast path only produces BinarySI with scale 0.
         let v = i128::from(value);
         if scale == 0 && !(-1024 < v && v < 1024) {
-            // |v| < 2^63, so the power of 1024 is at most `Ei`: never dropped.
-            return (base1024(v).0, 0);
+            // |v| <= 2^63, so the power of 1024 is at most `Ei`.
+            if let Some(s) = base1024(v) {
+                return s;
+            }
         }
         format = Format::DecimalSI;
     }
-    // `int64Amount.AsCanonicalBytes` (int32 exponent arithmetic wraps exactly like Go's).
-    let mut amount = u128::from(value.unsigned_abs());
-    let mut times = 0i32;
-    while amount >= 10 && amount % 10 == 0 {
+    let mut amount = value.unsigned_abs();
+    let mut e = i64::from(scale);
+    while amount.is_multiple_of(10) {
         amount /= 10;
-        times += 1;
+        e += 1;
     }
-    let mut exponent = scale.wrapping_add(times);
-    match exponent % 3 {
-        1 | -2 => {
-            amount *= 10;
-            exponent = exponent.wrapping_sub(1);
-        }
-        2 | -1 => {
-            amount *= 100;
-            exponent = exponent.wrapping_sub(2);
-        }
-        _ => {}
-    }
-    let mut s = String::new();
-    if value < 0 {
-        s.push('-');
-    }
-    s.push_str(&amount.to_string());
-    let lost = push_decimal_suffix(&mut s, exponent, format);
-    (s, lost)
+    let digits: Vec<u8> = amount.to_string().bytes().map(|c| c - b'0').collect();
+    canonical_decimal(value < 0, &digits, e, format)
 }
 
 /// Magnitude `digits × 10^-scale` (`digits` most significant first, no leading zeros;
@@ -369,8 +361,12 @@ struct BigDec {
     scale: i64,
 }
 
-/// Bound on slow-path scales (see [`QuantityError::Numeric`]).
-const MAX_SLOW_SCALE: i64 = 1 << 30;
+/// `maxSignificantDigits`: what `ParseQuantity` keeps of a `DecimalSI` or
+/// `DecimalExponent` quantity. Also `maxScaleGap`: how many orders of magnitude
+/// apart two operands of an addition may be.
+const MAX_SIGNIFICANT_DIGITS: usize = 29;
+/// `maxBinarySISignificantDigits`.
+const MAX_BINARY_SIGNIFICANT_DIGITS: usize = 70;
 
 impl BigDec {
     /// `inf.Dec.SetString` on `[sign]digits[.digits]` (the sign is handled by the caller).
@@ -398,8 +394,45 @@ impl BigDec {
         }
     }
 
+    /// `decFromDigits`: at most `max` significant digits, rounded away from
+    /// zero.
+    fn from_digits(num: &[u8], denom: &[u8], max: usize) -> Self {
+        let digits: Vec<u8> = num
+            .iter()
+            .chain(denom)
+            .map(|c| c - b'0')
+            .skip_while(|&d| d == 0)
+            .collect();
+        let mut d = Self {
+            scale: i64::try_from(denom.len()).unwrap_or(i64::MAX),
+            digits,
+        };
+        if let Some(dropped) = d.digits.len().checked_sub(max) {
+            let dropped = i64::try_from(dropped).unwrap_or(i64::MAX);
+            d.round_up_to(d.scale.saturating_sub(dropped));
+        }
+        d
+    }
+
     fn is_zero(&self) -> bool {
         self.digits.is_empty()
+    }
+
+    /// Whether the unscaled magnitude (with its sign) fits an `int64`.
+    fn unscaled_fits_i64(&self, negative: bool) -> bool {
+        let mut v: i64 = 0;
+        for &d in &self.digits {
+            let d = i64::from(if negative {
+                -i8::try_from(d).unwrap_or(0)
+            } else {
+                i8::try_from(d).unwrap_or(0)
+            });
+            match v.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                Some(n) => v = n,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Multiplies by `2^e`.
@@ -427,19 +460,19 @@ impl BigDec {
         }
     }
 
-    /// `Round(x, 9, inf.RoundUp)` on a non-negative non-zero value.
-    fn round_up_nano(&mut self) {
-        if self.scale <= 9 {
+    /// `Round(x, scale, inf.RoundUp)` on a non-zero magnitude: away from zero.
+    fn round_up_to(&mut self, scale: i64) {
+        if self.scale <= scale {
             return;
         }
-        let drop = self.scale - 9;
-        self.scale = 9;
+        let drop = self.scale.saturating_sub(scale);
+        self.scale = scale;
         let keep = usize::try_from(drop)
             .ok()
             .and_then(|d| self.digits.len().checked_sub(d))
             .unwrap_or(0);
         if keep == 0 {
-            // Every digit is below 1n: RoundUp makes it exactly 1n.
+            // Every digit is below one unit: RoundUp makes it exactly one.
             self.digits = vec![1];
             return;
         }
@@ -472,7 +505,7 @@ impl BigDec {
     /// Integer part (when it fits `u128`) and whether a non-zero fraction exists.
     fn split_int(&self) -> Option<(u128, bool)> {
         let len = i64::try_from(self.digits.len()).ok()?;
-        let int_len = len.checked_sub(self.scale)?;
+        let int_len = len.saturating_sub(self.scale);
         if int_len > 30 {
             return None;
         }
@@ -505,52 +538,27 @@ impl BigDec {
 }
 
 /// `CanonicalizeBytes` for the `inf.Dec` slow path (`d` non-zero, rounded to
-/// nano): text and dropped exponent.
-fn canonical_dec(
-    mut d: BigDec,
-    negative: bool,
-    format: Format,
-) -> Result<(String, i64), QuantityError> {
+/// nano; a `BinarySI` magnitude is capped at `i64::MAX`).
+fn canonical_dec(mut d: BigDec, negative: bool, format: Format) -> String {
     let mut format = format;
     if format == Format::BinarySI {
-        if d.cmp_u64(1024) == Ordering::Less {
-            format = Format::DecimalSI;
-        } else {
-            match d.split_int() {
-                // Capped at MaxInt64, so the integer always fits.
-                Some((int, false)) => {
-                    let Ok(v) = i128::try_from(int) else {
-                        return Err(QuantityError::Numeric);
-                    };
-                    // At most MaxInt64 < 2^63: the suffix is at most `Ei`.
-                    return Ok((base1024(if negative { -v } else { v }).0, 0));
+        if d.cmp_u64(1024) != Ordering::Less {
+            if let Some((int, false)) = d.split_int() {
+                let v = i128::try_from(int).unwrap_or(i128::MAX);
+                if let Some(s) = base1024(if negative { -v } else { v }) {
+                    return s;
                 }
-                // Not an integer: "don't lose precision", show as DecimalSI.
-                _ => format = Format::DecimalSI,
             }
         }
+        // Below 1024, or not an integer ("don't lose precision").
+        format = Format::DecimalSI;
     }
-    // `infDecAmount.AsCanonicalBytes`: move factors of ten into the exponent, then make the
-    // exponent a multiple of three.
-    let mut exponent = -d.scale;
+    let mut e = -d.scale;
     while d.digits.len() > 1 && d.digits.last() == Some(&0) {
         d.digits.pop();
-        exponent += 1;
+        e += 1;
     }
-    while exponent % 3 != 0 {
-        d.digits.push(0);
-        exponent -= 1;
-    }
-    let Ok(exponent) = i32::try_from(exponent) else {
-        return Err(QuantityError::Numeric);
-    };
-    let mut s = String::with_capacity(d.digits.len() + 8);
-    if negative {
-        s.push('-');
-    }
-    s.extend(d.digits.iter().map(|&c| char::from(b'0' + c)));
-    let lost = push_decimal_suffix(&mut s, exponent, format);
-    Ok((s, lost))
+    canonical_decimal(negative, &d.digits, e, format)
 }
 
 /// `ParseQuantity(s)` followed by `String()`.
@@ -562,88 +570,102 @@ fn parse(s: &[u8]) -> Result<Parsed, QuantityError> {
         return Ok(Parsed {
             repr: "0".to_owned(),
             format: Format::DecimalSI,
-            cached: true,
-            lost: 0,
         });
     }
     let p = split(s)?;
-    let (base, exponent, format) = interpret(p.suffix).ok_or(QuantityError::Suffix)?;
+    let (base, parsed_exponent, format) = interpret(p.suffix).ok_or(QuantityError::Suffix)?;
+    // Releases before v1.38 narrowed the exponent to its low 32 bits; what they
+    // rejected (`math.MinInt32`) is still rejected, and a zero keeps the
+    // narrowed exponent.
+    let [b0, b1, b2, b3, ..] = parsed_exponent.to_le_bytes();
+    let narrowed = i32::from_le_bytes([b0, b1, b2, b3]);
+    let zero = p.num == b"0" && p.denom.iter().all(|&c| c == b'0');
+    let exponent = if zero {
+        i64::from(narrowed)
+    } else {
+        parsed_exponent.clamp(i64::from(i32::MIN), 2 * i64::from(i32::MAX))
+    };
+    let digits = i64::try_from(p.num.len() + p.denom.len()).unwrap_or(i64::MAX);
+    let denom_len = i64::try_from(p.denom.len()).unwrap_or(i64::MAX);
 
-    let (precision, mut scale, mantissa): (i64, i32, i64) = match format {
-        Format::DecimalExponent | Format::DecimalSI => (
-            i64::try_from(p.num.len() + p.denom.len()).map_or(-1, |n| 18 - n),
-            exponent,
-            1,
-        ),
-        // Only non-negative binary exponents without a fraction take the fast path; the
-        // precision is `15 - len(num) - int32(float32(exponent)*3/10) - 1` (exponents 10..60).
-        Format::BinarySI if exponent >= 0 && p.denom.is_empty() => (
-            i64::try_from(p.num.len()).map_or(-1, |n| 15 - n - (i64::from(exponent) * 3 / 10) - 1),
-            0,
-            1i64 << exponent,
-        ),
+    let (precision, scale, mantissa): (i64, i32, i64) = match format {
+        // `maxInt64Factors` is 19.
+        Format::DecimalExponent | Format::DecimalSI => {
+            (19 - digits, saturate_i32(exponent - denom_len), 1)
+        }
+        // Only binary quantities without a fraction take the fast path; the precision is
+        // `15 - len(num) - int32(float32(exponent)*3/10) - 1` (exponents 10..60).
+        Format::BinarySI if p.denom.is_empty() => {
+            (15 - digits - exponent * 3 / 10 - 1, 0, 1i64 << exponent)
+        }
         Format::BinarySI => (-1, 0, 1),
     };
 
-    if let (true, Ok(denom_len)) = (precision >= 0, i32::try_from(p.denom.len())) {
-        scale = scale.wrapping_sub(denom_len);
-        if scale >= -9 {
-            let mut shifted = Vec::with_capacity(p.num.len() + p.denom.len());
-            shifted.extend_from_slice(p.num);
-            shifted.extend_from_slice(p.denom);
-            let value = go_parse_i64(&shifted).ok_or(QuantityError::Numeric)?;
-            if let Some(result) = value.checked_mul(mantissa) {
-                let result = if p.positive { result } else { -result };
-                let cached = match format {
-                    Format::BinarySI => exponent % 10 == 0 && value & 0x07 != 0,
-                    _ => {
-                        scale % 3 == 0
-                            && !shifted.ends_with(b"000")
-                            && shifted.first() != Some(&b'0')
-                    }
-                };
-                let (repr, lost) = if cached {
-                    // Only ASCII bytes survive `split`.
-                    (String::from_utf8_lossy(s).into_owned(), 0)
-                } else {
-                    canonical_i64(result, scale, format)
-                };
-                return Ok(Parsed {
-                    repr,
-                    format,
-                    cached,
-                    lost,
-                });
-            }
+    if precision >= 0 && scale >= -9 {
+        if narrowed == i32::MIN && p.denom.is_empty() {
+            return Err(QuantityError::Suffix);
+        }
+        let mut shifted = Vec::with_capacity(p.num.len() + p.denom.len() + 1);
+        if !p.positive {
+            shifted.push(b'-');
+        }
+        shifted.extend_from_slice(p.num);
+        shifted.extend_from_slice(p.denom);
+        if let Some((value, result)) =
+            go_parse_i64(&shifted).and_then(|v| Some((v, v.checked_mul(mantissa)?)))
+        {
+            let verbatim = match format {
+                Format::BinarySI => value & 0x07 != 0,
+                // Integers with more than 18 digits are always written again.
+                _ => {
+                    precision > 0
+                        && scale % 3 == 0
+                        && !shifted.ends_with(b"000")
+                        && shifted.get(usize::from(!p.positive)) != Some(&b'0')
+                }
+            };
+            let repr = if verbatim {
+                // Only ASCII bytes survive `split`.
+                String::from_utf8_lossy(s).into_owned()
+            } else {
+                canonical_i64(result, scale, format)
+            };
+            return Ok(Parsed { repr, format });
         }
     }
 
-    // Slow path (`inf.Dec`). `inf.Dec.SetString(value)` fails ("no digits read") when the
-    // numeric part has no digit at all: `"Ei"`, `"+Pi"`, `".Ei"`, `"e-20"`. (The fast path
-    // above already accepted digit-less inputs it can handle, e.g. `"m"`, `"Ki"`, `"-"` and
-    // `"+"`, as zero: `strconv.ParseInt("0")` succeeds there, exactly like upstream.)
-    if !p.value.iter().any(u8::is_ascii_digit) {
+    // Slow path (`inf.Dec`), which rejects a number without any digit: `"Ei"`, `"+Pi"`,
+    // `".Ei"`, `"e-20"`. (The fast path above accepts those it can handle, e.g. `"m"`, `"Ki"`,
+    // `"-"` and `"+"`, as zero.)
+    if p.denom.is_empty() && p.defaulted_num {
         return Err(QuantityError::Numeric);
     }
-    let mut d = BigDec::parse(p.value);
+    let max_digits = if base == 2 {
+        MAX_BINARY_SIGNIFICANT_DIGITS
+    } else {
+        MAX_SIGNIFICANT_DIGITS
+    };
+    let mut d = BigDec::from_digits(p.num, p.denom, max_digits);
+    if base == 10
+        && narrowed == i32::MIN
+        && !zero
+        && (p.denom.is_empty() || precision < 0 || !d.unscaled_fits_i64(!p.positive))
+    {
+        return Err(QuantityError::Suffix);
+    }
     if d.is_zero() {
-        // Upstream skips rounding for zero, and `String()` of any zero is "0".
+        // Zero is not rounded, and `String()` of any zero is "0".
         return Ok(Parsed {
             repr: "0".to_owned(),
             format,
-            cached: false,
-            lost: 0,
         });
     }
     if base == 10 {
-        d.scale -= i64::from(exponent);
-        if !(-MAX_SLOW_SCALE..=MAX_SLOW_SCALE).contains(&d.scale) {
-            return Err(QuantityError::Numeric);
-        }
+        d.scale = -i64::from(saturate_i32(exponent - d.scale));
     } else {
-        d.shl(exponent.unsigned_abs());
+        d.shl(u32::try_from(exponent).unwrap_or(0));
     }
-    d.round_up_nano();
+    d.round_up_to(9);
     let mut format = format;
     if format == Format::BinarySI && d.cmp_u64(i64::MAX as u64) == Ordering::Greater {
         d = BigDec {
@@ -654,13 +676,15 @@ fn parse(s: &[u8]) -> Result<Parsed, QuantityError> {
     if format == Format::BinarySI && d.cmp_u64(1) == Ordering::Less {
         format = Format::DecimalSI;
     }
-    let (repr, lost) = canonical_dec(d, !p.positive, format)?;
     Ok(Parsed {
-        repr,
+        repr: canonical_dec(d, !p.positive, format),
         format,
-        cached: false,
-        lost,
     })
+}
+
+/// `narrowScale`.
+fn saturate_i32(v: i64) -> i32 {
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
 }
 
 // ---------------------------------------------------------------------------
@@ -720,31 +744,6 @@ impl Num {
         .normalise()
     }
 
-    /// Exact number of nano-units, when it is an integer that fits `i128`.
-    fn to_nanos(&self) -> Option<i128> {
-        if self.digits.is_empty() {
-            return Some(0);
-        }
-        if self.magnitude() > 30 {
-            return None;
-        }
-        let mut v: i128 = 0;
-        for &d in &self.digits {
-            v = v.checked_mul(10)?.checked_add(i128::from(d))?;
-        }
-        let e = self.exp + 9;
-        if e >= 0 {
-            v = v.checked_mul(10i128.checked_pow(u32::try_from(e).ok()?)?)?;
-        } else {
-            let p = 10i128.checked_pow(u32::try_from(-e).ok()?)?;
-            if v % p != 0 {
-                return None;
-            }
-            v /= p;
-        }
-        Some(if self.neg { -v } else { v })
-    }
-
     /// Position of the most significant digit (`len + exp`).
     fn magnitude(&self) -> i64 {
         i64::try_from(self.digits.len())
@@ -781,9 +780,33 @@ impl Num {
         if a < 0 { mag.reverse() } else { mag }
     }
 
-    /// `self + (-1)^negate_o × o`, or `None` when the exact result has more
-    /// than [`MAX_BIG_DIGITS`] significant digits.
-    fn add(&self, o: &Self, negate_o: bool) -> Option<Self> {
+    /// `boundScaleGap`: `self` rounded away from zero to a multiple of
+    /// `10^floor`; `None` when it already is one.
+    fn bounded(&self, floor: i64) -> Option<Self> {
+        if self.exp >= floor {
+            return None;
+        }
+        let mut d = BigDec {
+            digits: self.digits.clone(),
+            scale: -self.exp,
+        };
+        d.round_up_to(-floor);
+        Some(Self {
+            neg: self.neg,
+            digits: d.digits,
+            exp: -d.scale,
+        })
+    }
+
+    /// `self + (-1)^negate_o × o` (`addDecBoundedScale`): when the operands'
+    /// scales are more than 29 orders of magnitude apart, the finer operand is
+    /// first rounded away from zero. `None` when the result has more than
+    /// [`MAX_BIG_DIGITS`] significant digits.
+    ///
+    /// `scales` are those of the operands' texts ([`text_scale`]), as upstream
+    /// has them after reading the canonical text. (An upstream value that was
+    /// never written out keeps the scale of its input, `40` for `"10e40"`.)
+    fn add(&self, o: &Self, negate_o: bool, scales: (i64, i64)) -> Option<Self> {
         let o_neg = o.neg != negate_o;
         if o.digits.is_empty() {
             return Some(Self {
@@ -799,17 +822,19 @@ impl Num {
                 exp: o.exp,
             });
         }
-        let exp = self.exp.min(o.exp);
-        let top = self.magnitude().max(o.magnitude());
-        // The limit is on the *result*, checked after normalisation below:
-        // `1e4096 - 1` spans 4 098 columns (with the carry column) yet has
-        // exactly 4 096 significant digits (all nines), and leading or
-        // trailing cancellation can shrink a result further. This cap only
-        // bounds the work: when both operands have at most MAX_BIG_DIGITS
-        // digits and the columns exceed 2 × MAX_BIG_DIGITS + 2, their digit
-        // ranges are disjoint, so the exact result spans at least
-        // `width - 3 > MAX_BIG_DIGITS` significant digits and is rejected
-        // anyway.
+        let gap = i64::try_from(MAX_SIGNIFICANT_DIGITS).unwrap_or(0);
+        let (low_self, low_o) = (
+            self.bounded(scales.1.saturating_sub(gap)),
+            o.bounded(scales.0.saturating_sub(gap)),
+        );
+        let (this, o) = (
+            low_self.as_ref().unwrap_or(self),
+            low_o.as_ref().unwrap_or(o),
+        );
+        let exp = this.exp.min(o.exp);
+        let top = this.magnitude().max(o.magnitude());
+        // Bounds the work: the operands' lowest digits are at most 29 columns
+        // apart here.
         let span = top.checked_sub(exp)?.checked_add(1)?;
         if span > 2 * MAX_BIG_DIGITS + 2 {
             return None;
@@ -826,11 +851,11 @@ impl Num {
             }
             v
         };
-        let (a, b) = (aligned(self), aligned(o));
-        let same = self.neg == o_neg;
+        let (a, b) = (aligned(this), aligned(o));
+        let same = this.neg == o_neg;
         // Opposite signs: subtract the smaller magnitude from the larger.
-        let (x, y, neg) = if same || self.cmp_abs(o) != Ordering::Less {
-            (a, b, self.neg)
+        let (x, y, neg) = if same || this.cmp_abs(o) != Ordering::Less {
+            (a, b, this.neg)
         } else {
             (b, a, o_neg)
         };
@@ -886,17 +911,17 @@ fn nanos_of(repr: &[u8]) -> Option<i128> {
         return Some(0);
     }
     let (e10, bin) = if base == 10 {
-        (i64::from(exponent) + 9 - frac, 0)
+        (exponent.saturating_add(9 - frac), 0)
     } else {
         (9 - frac, exponent)
     };
     if bin > 0 {
-        mant = mant.checked_mul(1i128.checked_shl(bin.unsigned_abs())?)?;
+        mant = mant.checked_mul(1i128.checked_shl(u32::try_from(bin).ok()?)?)?;
     }
     let mut v = if e10 >= 0 {
         mant.checked_mul(10i128.checked_pow(u32::try_from(e10).ok()?)?)?
     } else {
-        let d = 10i128.checked_pow(u32::try_from(-e10).ok()?)?;
+        let d = 10i128.checked_pow(u32::try_from(e10.unsigned_abs()).ok()?)?;
         if mant % d != 0 {
             return None;
         }
@@ -906,6 +931,28 @@ fn nanos_of(repr: &[u8]) -> Option<i128> {
         v = -v;
     }
     Some(v)
+}
+
+/// The scale upstream gives the amount it parses from a canonical `String()`:
+/// the power of ten its (up to 29 digit) mantissa is multiplied with.
+fn text_scale(repr: &[u8]) -> i64 {
+    let Ok(p) = split(repr) else {
+        return 0;
+    };
+    let Some((base, exponent, _)) = interpret(p.suffix) else {
+        return 0;
+    };
+    let len = |s: &[u8]| i64::try_from(s.len()).unwrap_or(i64::MAX);
+    let fraction = len(p.denom);
+    if base != 10 {
+        return -fraction;
+    }
+    let zeros = p.num.iter().chain(p.denom).take_while(|&&c| c == b'0');
+    let significant = len(p.num) + fraction - i64::try_from(zeros.count()).unwrap_or(i64::MAX);
+    let dropped = significant - i64::try_from(MAX_SIGNIFICANT_DIGITS).unwrap_or(0);
+    exponent
+        .saturating_sub(fraction)
+        .saturating_add(dropped.max(0))
 }
 
 /// Exact symbolic value of a canonical `String()` (or cached input).
@@ -918,9 +965,9 @@ fn num_of(repr: &[u8]) -> Num {
     };
     let mut d = BigDec::parse(p.value);
     let exp = if base == 10 {
-        i64::from(exponent) - d.scale
+        exponent.saturating_sub(d.scale)
     } else {
-        d.shl(exponent.unsigned_abs());
+        d.shl(u32::try_from(exponent).unwrap_or(0));
         -d.scale
     };
     Num {
@@ -931,58 +978,54 @@ fn num_of(repr: &[u8]) -> Num {
     .normalise()
 }
 
-/// `CanonicalizeBytes` for an arbitrary exact value (arithmetic results):
-/// the text and whether it dropped part of the value (a `DecimalSI` exponent
-/// or a `BinarySI` power of 1024 without a suffix), so the caller must keep
-/// `n` alongside it.
-fn canonical_num(n: &Num, format: Format) -> Option<(String, bool)> {
+/// `CanonicalizeBytes` for an arbitrary exact value (arithmetic results).
+fn canonical_num(n: &Num, format: Format) -> Option<String> {
     if n.digits.is_empty() {
-        return Some(("0".to_owned(), false));
+        return Some("0".to_owned());
     }
-    let mut format = format;
-    if format == Format::BinarySI {
-        if n.cmp_abs(&Num::from_i128(1024, 0)) == Ordering::Less {
-            format = Format::DecimalSI;
-        } else if n.exp >= 0 {
-            // Exact integer: `AsCanonicalBase1024Bytes` on it.
-            return base1024_num(n);
-        } else {
-            // Not an integer: "don't lose precision", show as DecimalSI.
-            format = Format::DecimalSI;
+    let format = match format {
+        Format::BinarySI if n.cmp_abs(&Num::from_i128(1024, 0)) == Ordering::Less => {
+            Format::DecimalSI
         }
-    }
-    let mut digits = n.digits.clone();
-    let mut exponent = n.exp;
-    while exponent % 3 != 0 {
-        digits.push(0);
-        exponent -= 1;
-    }
-    let exponent = i32::try_from(exponent).ok()?;
-    let mut s = String::with_capacity(digits.len() + 8);
-    if n.neg {
-        s.push('-');
-    }
-    s.extend(digits.iter().map(|&c| char::from(b'0' + c)));
-    let lost = push_decimal_suffix(&mut s, exponent, format);
-    Some((s, lost != 0))
-}
-
-/// Base-1024 canonical form of a non-zero integer `Num` (`removeBigIntFactors`)
-/// and whether a power of 1024 beyond `Ei` was dropped from the text.
-fn base1024_num(n: &Num) -> Option<(String, bool)> {
-    if n.magnitude() <= 38 {
-        let mut v: i128 = 0;
-        for &d in &n.digits {
-            v = v.checked_mul(10)?.checked_add(i128::from(d))?;
+        Format::BinarySI if n.exp >= 0 => {
+            if let Some(s) = base1024_num(n) {
+                return Some(s);
+            }
+            // A power of 1024 past `Ei` has no suffix.
+            Format::DecimalExponent
         }
-        v = v.checked_mul(10i128.checked_pow(u32::try_from(n.exp).ok()?)?)?;
-        return Some(base1024(if n.neg { -v } else { v }));
-    }
-    if n.magnitude() > MAX_BIG_DIGITS {
+        // Not an integer: "don't lose precision", show as DecimalSI.
+        Format::BinarySI => Format::DecimalSI,
+        f => f,
+    };
+    // `canonical_decimal` writes exponents past `i32` out as zeros, which only
+    // sums of the largest quantities need.
+    if n.exp > i64::from(i32::MAX) + MAX_BIG_DIGITS {
         return None;
     }
+    Some(canonical_decimal(n.neg, &n.digits, n.exp, format))
+}
+
+/// Base-1024 canonical form of a non-zero integer `Num`
+/// (`removeBigIntFactors`), or `None` when its power of 1024 is past `Ei`.
+fn base1024_num(n: &Num) -> Option<String> {
+    // `exponentNotationBinarySIShortCircuitThreshold`.
+    if n.exp >= 70 {
+        return None;
+    }
+    let zeros = usize::try_from(n.exp).ok()?;
+    let int = |digits: &[u8]| {
+        let mut v: i128 = 0;
+        for &d in digits {
+            v = v.checked_mul(10)?.checked_add(i128::from(d))?;
+        }
+        Some(v)
+    };
     let mut digits = n.digits.clone();
-    digits.resize(digits.len() + usize::try_from(n.exp).ok()?, 0);
+    digits.resize(digits.len() + zeros, 0);
+    if let Some(v) = int(&digits) {
+        return base1024(if n.neg { -v } else { v });
+    }
     let mut e = 0;
     loop {
         // Long division by 1024; stop at the first non-zero remainder.
@@ -1004,13 +1047,14 @@ fn base1024_num(n: &Num) -> Option<(String, bool)> {
         digits = q;
         e += 1;
     }
+    let suffix = binary_suffix(e)?;
     let mut s = String::with_capacity(digits.len() + 3);
     if n.neg {
         s.push('-');
     }
     s.extend(digits.iter().map(|&c| char::from(b'0' + c)));
-    s.push_str(binary_suffix(e));
-    Some((s, e > 6))
+    s.push_str(suffix);
+    Some(s)
 }
 
 /// Rounds `nanos / unit` away from zero (Go `ScaledValue` on the int64 path).
@@ -1027,29 +1071,22 @@ fn scaled_away_from_zero(nanos: i128, unit: i128) -> Option<i64> {
 }
 
 /// `resource.Quantity`: a fixed-point number kept as its canonical `String()`
-/// (what both Go encoders emit), its [`Format`], whether that string is the
-/// verbatim input upstream cached during `ParseQuantity`, and — only when the
-/// text does not describe it — the exact numeric value (see the module docs:
-/// `"1000E"` displays as `"1"`, `null` over a cached `"1m"` keeps `"1m"` but
-/// is zero).
+/// (what both Go encoders emit), which always encodes its exact value, and its
+/// [`Format`].
 ///
 /// Equality, ordering and hashing are by **numeric value** (upstream `Cmp`,
-/// as used by `equality.Semantic`), so `"1"`, `"+1"` and `"1000m"` are equal
-/// while `"1000E"` is greater than `"1"`; compare [`Quantity::as_str`] for
-/// byte-level identity.
+/// as used by `equality.Semantic`), so `"1"`, `"+1"` and `"1000m"` are equal;
+/// compare [`Quantity::as_str`] for byte-level identity.
 ///
 /// The default value is the zero quantity and encodes as `"0"`.
 #[derive(Clone, Default)]
 pub struct Quantity {
     /// `String()` (empty = `"0"`).
     repr: Box<str>,
-    /// The exact value when `repr` does not encode it (rare, boxed).
-    exact: Option<Box<Num>>,
     format: Format,
-    cached: bool,
 }
 
-const _: () = assert!(core::mem::size_of::<Quantity>() <= 32);
+const _: () = assert!(core::mem::size_of::<Quantity>() <= 24);
 
 impl Quantity {
     /// `resource.ParseQuantity(s)` (no whitespace trimming: that is `UnmarshalJSON`'s job).
@@ -1060,16 +1097,9 @@ impl Quantity {
     /// [`Quantity::parse`] over raw bytes (anything non-ASCII is a format error, as upstream).
     pub fn parse_bytes(s: &[u8]) -> Result<Self, QuantityError> {
         let p = parse(s)?;
-        let exact = (p.lost != 0).then(|| {
-            let mut n = num_of(p.repr.as_bytes());
-            n.exp += p.lost;
-            Box::new(n)
-        });
         Ok(Self {
             repr: p.repr.into_boxed_str(),
-            exact,
             format: p.format,
-            cached: p.cached,
         })
     }
 
@@ -1077,23 +1107,19 @@ impl Quantity {
     #[must_use]
     pub fn new(value: i64, format: Format) -> Self {
         // Every `i64 × 10^-3` value has a canonical form.
-        Self::from_num(Num::from_i128(i128::from(value), 0), format).unwrap_or_default()
+        Self::from_num(&Num::from_i128(i128::from(value), 0), format).unwrap_or_default()
     }
 
     /// `resource.NewMilliQuantity(milli, format)`.
     #[must_use]
     pub fn new_milli(milli: i64, format: Format) -> Self {
-        Self::from_num(Num::from_i128(i128::from(milli), -3), format).unwrap_or_default()
+        Self::from_num(&Num::from_i128(i128::from(milli), -3), format).unwrap_or_default()
     }
 
-    fn from_num(n: Num, format: Format) -> Option<Self> {
-        let (repr, lossy) = canonical_num(&n, format)?;
+    fn from_num(n: &Num, format: Format) -> Option<Self> {
         Some(Self {
-            repr: repr.into_boxed_str(),
-            // The display text dropped part of the value: keep it exactly.
-            exact: lossy.then(|| Box::new(n)),
+            repr: canonical_num(n, format)?.into_boxed_str(),
             format,
-            cached: false,
         })
     }
 
@@ -1115,13 +1141,10 @@ impl Quantity {
         self.format
     }
 
-    /// `Quantity.IsZero()` (of the numeric value, not the display text).
+    /// `Quantity.IsZero()`.
     #[must_use]
     pub fn is_zero(&self) -> bool {
-        match &self.exact {
-            Some(n) => n.digits.is_empty(),
-            None => self.repr.is_empty() || nanos_of(self.repr.as_bytes()) == Some(0),
-        }
+        self.as_nanos_i128() == Some(0)
     }
 
     /// `ParseQuantity` acceptance check.
@@ -1133,10 +1156,10 @@ impl Quantity {
     /// Exact value in nano-units (`1n`), when it fits `i128` (|value| < ~1.7e29).
     #[must_use]
     pub fn as_nanos_i128(&self) -> Option<i128> {
-        match &self.exact {
-            Some(n) => n.to_nanos(),
-            None if self.repr.is_empty() => Some(0),
-            None => nanos_of(self.repr.as_bytes()),
+        if self.repr.is_empty() {
+            Some(0)
+        } else {
+            nanos_of(self.repr.as_bytes())
         }
     }
 
@@ -1155,10 +1178,7 @@ impl Quantity {
     }
 
     fn num(&self) -> Num {
-        match &self.exact {
-            Some(n) => Num::clone(n),
-            None => num_of(self.as_str().as_bytes()),
-        }
+        num_of(self.as_str().as_bytes())
     }
 
     fn combine(&self, other: &Self, negate: bool) -> Option<Self> {
@@ -1168,70 +1188,48 @@ impl Quantity {
         } else {
             self.format
         };
-        if let (Some(a), Some(b)) = (self.as_nanos_i128(), other.as_nanos_i128()) {
+        // Below 10^20 no two scales are more than 29 orders of magnitude apart,
+        // so the sum is exact ([`Num::add`]).
+        let small = |q: &Self| {
+            q.as_nanos_i128()
+                .filter(|n| n.unsigned_abs() < 10u128.pow(29))
+        };
+        if let (Some(a), Some(b)) = (small(self), small(other)) {
             let r = if negate {
                 a.checked_sub(b)
             } else {
                 a.checked_add(b)
             };
             if let Some(r) = r {
-                return Self::from_num(Num::from_i128(r, -9), format);
+                return Self::from_num(&Num::from_i128(r, -9), format);
             }
         }
-        Self::from_num(self.num().add(&other.num(), negate)?, format)
+        let scales = (
+            text_scale(self.as_str().as_bytes()),
+            text_scale(other.as_str().as_bytes()),
+        );
+        Self::from_num(&self.num().add(&other.num(), negate, scales)?, format)
     }
 
-    /// `q.Add(y)` as a new value; `None` when the exact sum would need more
-    /// than 4096 significant digits (upstream would allocate without bound).
+    /// `q.Add(y)` as a new value. Operands more than 29 orders of magnitude
+    /// apart are rounded as upstream, so the sum of two parsed quantities always
+    /// fits. `None` only when repeated sums need more than 4096 significant
+    /// digits.
     #[must_use]
     pub fn checked_add(&self, other: &Self) -> Option<Self> {
         self.combine(other, false)
     }
 
-    /// `q.Sub(y)` as a new value; `None` when the exact difference would need
-    /// more than 4096 significant digits.
+    /// `q.Sub(y)` as a new value, with the limits of [`Quantity::checked_add`].
     #[must_use]
     pub fn checked_sub(&self, other: &Self) -> Option<Self> {
         self.combine(other, true)
     }
 
-    /// `Quantity.UnmarshalJSON(null)` on a non-pointer field: upstream zeroes the
-    /// amount but keeps the cached string `s` and the format. So a previously
-    /// parsed canonical input keeps its text while becoming numerically zero
-    /// (`"1m"` then `null`: `as_str() == "1m"`, `is_zero()`, `as_milli_i64() ==
-    /// Some(0)`), and a re-canonicalised one (`"0.5"` then `null`, no cached
-    /// string) becomes `"0"`.
+    /// `Quantity.UnmarshalJSON(null)` on a non-pointer field (`q.Set(0)`): zero,
+    /// in the same format.
     pub fn unmarshal_json_null(&mut self) {
-        if self.cached {
-            if !self.is_zero() {
-                self.exact = Some(Box::new(Num::zero()));
-            }
-        } else {
-            *self = Self {
-                format: self.format,
-                ..Self::default()
-            };
-        }
-    }
-
-    /// Whether [`Quantity::as_str`] is the verbatim input upstream cached.
-    #[must_use]
-    pub fn is_cached_input(&self) -> bool {
-        self.cached
-    }
-
-    /// Whether [`Quantity::as_str`] accurately encodes the numeric value (i.e.
-    /// `Quantity::parse(self.as_str()) == Ok(self.clone())`).
-    ///
-    /// Upstream `k8s.io/apimachinery` v0.37.3 `CanonicalizeBytes` silently drops
-    /// `DecimalSI` exponents `>= 21` (past `E`, so `"1000E"` displays as `"1"`
-    /// while remaining `10^21`) and `BinarySI` powers of `1024` past `Ei`
-    /// (`>= 2^70`), and JSON `null` over a cached non-zero input keeps the
-    /// cached text while zeroing the amount. In those cases this returns
-    /// `false` while [`Quantity`] still preserves the exact numeric value.
-    #[must_use]
-    pub fn display_is_exact(&self) -> bool {
-        self.exact.is_none()
+        self.repr = Box::default();
     }
 }
 
@@ -1276,26 +1274,7 @@ impl Hash for Quantity {
 
 impl fmt::Debug for Quantity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.exact {
-            None => write!(f, "Quantity({:?}, {:?})", self.as_str(), self.format),
-            Some(n) => {
-                write!(f, "Quantity({:?}, {:?}, exact=", self.as_str(), self.format)?;
-                if n.digits.is_empty() {
-                    f.write_str("0")?;
-                } else {
-                    if n.neg {
-                        f.write_str("-")?;
-                    }
-                    for &d in &n.digits {
-                        write!(f, "{}", char::from(b'0' + d))?;
-                    }
-                    if n.exp != 0 {
-                        write!(f, "e{}", n.exp)?;
-                    }
-                }
-                f.write_str(")")
-            }
-        }
+        write!(f, "Quantity({:?}, {:?})", self.as_str(), self.format)
     }
 }
 
@@ -1389,178 +1368,169 @@ mod tests {
         parse(s.as_bytes()).map(|p| p.repr)
     }
 
-    /// `"1000E"` is `10^21`: upstream prints `"1"` (no SI suffix for 21) but
-    /// compares by amount.
+    /// `"1000E"` is `10^21`, which has no SI suffix: the text falls back to
+    /// exponent notation while the format stays `DecimalSI`.
     #[test]
-    fn magnitude_is_independent_of_display() {
-        let big = q("1000E");
-        assert_eq!(big.as_str(), "1");
-        assert!(!big.display_is_exact());
-        assert!(big > q("1"));
-        assert_ne!(big, q("1"));
-        assert_eq!(big, q("1e21"));
-        assert_eq!(big.as_bytes_i64(), None);
-        assert_eq!(q("100000000000000000000").as_str(), "100E");
-        let huge = q("3000000000000000000000000000000E");
-        assert_eq!(huge.as_str(), "3");
-        assert!(!huge.display_is_exact());
-        assert!(huge > q("1e48") && huge < q("4e48"));
-        let sum = big.checked_add(&big).unwrap();
-        assert_eq!(sum.as_str(), "2");
-        assert!(!sum.display_is_exact());
-        assert_eq!(sum, q("2e21"));
-        let diff = big.checked_sub(&big).unwrap();
-        assert_eq!(diff.as_str(), "0");
-        assert!(diff.display_is_exact());
-    }
-
-    /// Regression coverage for `DecimalSI` magnitudes past `E` (`>= 10^21`) vs
-    /// `DecimalExponent` inputs matching upstream Go `k8s.io/apimachinery` v0.37.3.
-    #[test]
-    fn decimal_si_beyond_exa_and_exponent_regressions() {
-        for (input, want_str, want_fmt, want_exact) in [
-            ("1000E", "1", Format::DecimalSI, false),
-            ("-1000E", "-1", Format::DecimalSI, false),
-            ("1000000E", "1", Format::DecimalSI, false),
-            ("1000000000000000000000", "1", Format::DecimalSI, false),
-            ("1001E", "1001E", Format::DecimalSI, true),
-            ("1e21", "1e21", Format::DecimalExponent, true),
-            ("-1e21", "-1e21", Format::DecimalExponent, true),
-            ("1e24", "1e24", Format::DecimalExponent, true),
+    fn decimal_si_beyond_exa_uses_exponent_notation() {
+        for (input, want, format) in [
+            ("1000E", "1e21", Format::DecimalSI),
+            ("-1000E", "-1e21", Format::DecimalSI),
+            ("1000000E", "1e24", Format::DecimalSI),
+            ("1000000000000000000000", "1e21", Format::DecimalSI),
+            ("1001E", "1001E", Format::DecimalSI),
+            ("100000000000000000000", "100E", Format::DecimalSI),
+            (
+                "3000000000000000000000000000000E",
+                "3e48",
+                Format::DecimalSI,
+            ),
+            ("1e21", "1e21", Format::DecimalExponent),
+            ("-1e21", "-1e21", Format::DecimalExponent),
+            ("1e24", "1e24", Format::DecimalExponent),
         ] {
             let v = q(input);
-            assert_eq!(v.as_str(), want_str, "{input}");
-            assert_eq!(v.format(), want_fmt, "{input}");
-            assert_eq!(v.display_is_exact(), want_exact, "{input}");
-            let reparsed = Quantity::parse(v.as_str()).unwrap();
-            assert_eq!(reparsed.as_str(), v.as_str(), "{input}");
-            if want_exact {
-                assert_eq!(reparsed, v, "{input}");
-            } else {
-                assert_ne!(reparsed, v, "{input}");
-            }
+            assert_eq!((v.as_str(), v.format()), (want, format), "{input}");
+            let reparsed = q(v.as_str());
+            assert_eq!(reparsed.as_str(), want, "{input}");
+            assert_eq!(reparsed, v, "{input}");
         }
-        assert_eq!(q("1000E"), q("1e21"));
-        assert_eq!(q("-1000E"), q("-1e21"));
-        assert_eq!(q("1000000E"), q("1e24"));
-        assert_eq!(q("1000000000000000000000"), q("1e21"));
-        assert!(q("1000000E") > q("1000E"));
-        assert!(q("1001E") > q("1000E"));
-        assert!(q("-1000E") < q("-1"));
-        assert_eq!(
-            format!("{:?}", q("1000E")),
-            "Quantity(\"1\", DecimalSI, exact=1e21)"
-        );
-        assert_eq!(
-            format!("{:?}", q("1e21")),
-            "Quantity(\"1e21\", DecimalExponent)"
-        );
+        let big = q("1000E");
+        assert!(big > q("1") && big < q("1001E") && q("-1000E") < q("-1"));
+        assert_eq!(big, q("1e21"));
+        assert_eq!(big.as_bytes_i64(), None);
+        assert_eq!(big.checked_add(&big).unwrap().as_str(), "2e21");
+        assert_eq!(big.checked_sub(&big).unwrap().as_str(), "0");
+        assert_eq!(format!("{big:?}"), "Quantity(\"1e21\", DecimalSI)");
     }
 
+    /// `UnmarshalJSON(null)` is `q.Set(0)`: the old text goes, the format stays.
     #[test]
-    fn null_over_cached_input_keeps_text_and_zeroes_value() {
-        let mut v = q("1m");
-        v.read_json(b"null").unwrap();
-        assert_eq!(v.as_str(), "1m");
-        assert!(v.is_zero());
-        assert!(!v.display_is_exact());
-        assert_eq!(v.as_milli_i64(), Some(0));
-        assert_eq!(v, Quantity::default());
-        let mut out = Vec::new();
-        v.write_json(&mut out);
-        assert_eq!(out, br#""1m""#);
-        let mut z = q("0");
-        z.read_json(b"null").unwrap();
-        assert_eq!(
-            (z.as_str(), z.is_zero(), z.display_is_exact()),
-            ("0", true, true)
-        );
-        let mut w = q("0.5");
-        w.read_json(b"null").unwrap();
-        assert_eq!(
-            (w.as_str(), w.is_zero(), w.display_is_exact()),
-            ("0", true, true)
-        );
+    fn null_zeroes_the_value_and_keeps_the_format() {
+        for (input, format) in [
+            ("1m", Format::DecimalSI),
+            ("0", Format::DecimalSI),
+            ("0.5", Format::DecimalSI),
+            ("1Gi", Format::BinarySI),
+        ] {
+            let mut v = q(input);
+            v.read_json(b"null").unwrap();
+            assert_eq!((v.as_str(), v.format()), ("0", format), "{input}");
+            assert!(v.is_zero(), "{input}");
+            assert_eq!(v, Quantity::default(), "{input}");
+        }
     }
 
+    /// Operands whose lowest digits are more than 29 orders of magnitude apart
+    /// round the finer one away from zero (`boundScaleGap`), so a sum never
+    /// writes out a huge exponent. Expected texts from upstream v1.38.0.
     #[test]
-    fn four_thousand_ninety_six_digit_results_are_allowed() {
-        let a = q("1e4095");
-        let s = a.checked_add(&q("1")).unwrap();
-        assert_eq!(s.as_str().len(), 4096);
-        assert!(s.as_str().starts_with("1000") && s.as_str().ends_with("0001"));
-        let d = a.checked_sub(&q("1")).unwrap();
-        assert_eq!(d.as_str(), "9".repeat(4095));
-        assert!(q("1e4096").checked_add(&q("1")).is_none());
-    }
-
-    /// The digit limit applies to the exact result, not to the operands'
-    /// column span: `1e4096 - 1` is 4 096 nines and must succeed, while
-    /// `1e4096 + 1` (4 097 digits) is rejected.
-    #[test]
-    fn digit_limit_is_checked_after_subtraction() {
-        let big = q("1e4096");
-        let d = big
-            .checked_sub(&q("1"))
-            .expect("1e4096 - 1 has 4096 digits");
-        assert_eq!(d.as_str(), "9".repeat(4096));
-        assert!(d < big && d > q("1e4095"));
-        assert_eq!(d.checked_add(&q("1")).unwrap(), big);
-        // Same magnitude via `-1 + 1e4096` and a negated difference.
-        assert_eq!(q("-1").checked_add(&big).unwrap(), d);
-        assert_eq!(
-            q("1").checked_sub(&big).unwrap().as_str(),
-            format!("-{}", "9".repeat(4096))
-        );
-        assert!(big.checked_add(&q("1")).is_none());
-        assert!(q("-1e4096").checked_sub(&q("1")).is_none());
-        // Massive cancellation of long operands is fine; disjoint far-apart
-        // operands are still rejected without materialising the columns.
+    fn far_apart_operands_are_rounded_like_upstream() {
+        // Upstream's results for operands read back from their canonical text.
+        for (a, b, sum, difference) in [
+            (
+                "1e4095",
+                "1",
+                "1000000000000000000000000000010e4065",
+                "999999999999999999999999999990e4065",
+            ),
+            (
+                "1e1000000",
+                "1n",
+                "10000000000000000000000000000010e999969",
+                "9999999999999999999999999999990e999969",
+            ),
+            (
+                "-1",
+                "1e4096",
+                "9999999999999999999999999999990e4065",
+                "-10000000000000000000000000000010e4065",
+            ),
+            (
+                "1e29",
+                "1n",
+                "100000000000000000000000000000010e-3",
+                "99999999999999999999999999999990e-3",
+            ),
+            (
+                "1e30",
+                "1",
+                "1000000000000000000000000000010",
+                "999999999999999999999999999990",
+            ),
+            // 29 orders of magnitude are still exact.
+            (
+                "1e20",
+                "1n",
+                "100000000000000000000000000001e-9",
+                "99999999999999999999999999999e-9",
+            ),
+            ("1e2147483647", "1e2147483647", "20e2147483646", "0"),
+            // The sum's own exponent (`2^31`) does not fit `i32`.
+            (
+                "9e2147483647",
+                "1e2147483647",
+                "100e2147483646",
+                "80e2147483646",
+            ),
+        ] {
+            let (x, y) = (q(a), q(b));
+            assert_eq!(x.checked_add(&y).unwrap().as_str(), sum, "{a} + {b}");
+            assert_eq!(x.checked_sub(&y).unwrap().as_str(), difference, "{a} - {b}");
+        }
+        // Parsing keeps 29 significant digits, so these two are equal.
         let a = q(&format!("1{}", "0".repeat(4095)));
-        assert_eq!(a.checked_sub(&q(&"9".repeat(4095))).unwrap().as_str(), "1");
-        assert!(q("1e1000000").checked_sub(&q("1")).is_none());
+        assert_eq!(a.checked_sub(&q(&"9".repeat(4095))).unwrap().as_str(), "0");
     }
 
-    /// `BinarySI` arithmetic past `Ei` drops the suffix from the text (as
-    /// upstream) but must keep the exact magnitude: `1Ei` doubled ten times is
-    /// `2^70`, displayed as `"1"`.
+    /// `BinarySI` arithmetic past `Ei` has no suffix left: the text is the plain
+    /// number and still encodes the exact magnitude.
     #[test]
-    fn binary_si_overflowing_ei_keeps_its_magnitude() {
-        let ei = q("1Ei");
-        let mut x = ei.clone();
-        for _ in 0..10 {
-            x = x.checked_add(&x).unwrap();
+    fn binary_si_past_ei_is_written_without_a_suffix() {
+        let doubled = |n: usize| {
+            let mut x = q("1Ei");
+            for _ in 0..n {
+                x = x.checked_add(&x).unwrap();
+            }
+            x
+        };
+        for (n, want) in [
+            (9, "512Ei"),
+            (10, "1180591620717411303424"),
+            (11, "2361183241434822606848"),
+            (70, "1361129467683753853853498429727072845824"),
+            (80, "1393796574908163946345982392040522594123776"),
+        ] {
+            let x = doubled(n);
+            assert_eq!((x.as_str(), x.format()), (want, Format::BinarySI), "{n}");
         }
-        assert_eq!(x.format(), Format::BinarySI);
-        assert_eq!(x.as_str(), "1");
-        assert!(x > ei);
-        assert!(x > q("1"));
-        assert_ne!(x, q("1"));
-        assert_eq!(x, q("1180591620717411303424"));
+        let (x, y) = (doubled(10), doubled(11));
         // Parsing caps BinarySI at MaxInt64, arithmetic does not.
-        assert!(x > q("1024Ei"));
-        assert_eq!(x.as_bytes_i64(), None);
-        // One more doubling keeps going (`2^71` displays `"2"`), and
-        // subtracting back down lands exactly on `2^70` and then `512Ei`.
-        let y = x.checked_add(&x).unwrap();
-        assert_eq!((y.as_str(), y > x), ("2", true));
+        assert!(x > q("1024Ei") && x.as_bytes_i64().is_none());
         let back = y.checked_sub(&x).unwrap();
-        assert_eq!((back.as_str(), &back), ("1", &x));
-        let mut w = q("1Ei");
-        for _ in 0..9 {
-            w = w.checked_add(&w).unwrap();
+        assert_eq!(back, x);
+        assert_eq!(back.checked_sub(&doubled(9)).unwrap().as_str(), "512Ei");
+    }
+
+    /// Exponents outside `int32` saturate instead of wrapping, except for the
+    /// inputs earlier releases rejected. Expected values from upstream v1.38.0.
+    #[test]
+    fn huge_exponents_match_upstream() {
+        for (input, want) in [
+            ("1.25e2147483648", "1.25e2147483648"),
+            ("1e2147483647", "10e2147483646"),
+            ("10e2147483647", "100e2147483646"),
+            ("1e4294967297", "10e2147483646"),
+            ("1e99999999999", "10e2147483646"),
+            ("1e9223372036854775807", "10e2147483646"),
+            ("1e-4294967297", "1e-9"),
+            ("1.25e-2147483648", "1e-9"),
+            ("0e4294967297", "0"),
+        ] {
+            assert_eq!(canon(input).as_deref(), Ok(want), "{input}");
         }
-        assert_eq!(w.as_str(), "512Ei");
-        let half = back.checked_sub(&w).unwrap();
-        assert_eq!(half.as_str(), "512Ei");
-        assert_eq!(half, w);
-        // Far beyond the i128 fast path (`2^130` = `1024^13`).
-        let mut z = ei;
-        for _ in 0..70 {
-            z = z.checked_add(&z).unwrap();
+        for bad in ["1e2147483648", "1e-2147483648", "1e9223372036854775808"] {
+            assert_eq!(canon(bad), Err(QuantityError::Suffix), "{bad}");
         }
-        assert_eq!(z.as_str(), "1");
-        assert!(z > x && z > q("1e39"));
     }
 
     #[test]
@@ -1580,7 +1550,7 @@ mod tests {
     }
 
     /// Every pair below was produced by `resource.MustParse(in)` + `json.Marshal` with
-    /// k8s.io/apimachinery v0.37.3 (the spike's fixture corpus re-checks them end to end).
+    /// k8s.io/apimachinery v0.38.0 (the spike's fixture corpus re-checks them end to end).
     #[test]
     fn matches_upstream_string() {
         for (input, want) in [
@@ -1618,7 +1588,14 @@ mod tests {
             ("1e2", "100"),
             ("010", "010"),
             ("1.000", "1"),
-            ("3000000000000000000000000000000E", "3"),
+            ("3000000000000000000000000000000E", "3e48"),
+            ("9223372036854775808", "9223372036854775808"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            ("1234567890123456789", "1234567890123456789"),
+            (
+                "123456789012345678901234567890123",
+                "123456789012345678901234567900k",
+            ),
             ("0.0000000001", "1n"),
             ("-0.0000000001", "-1n"),
         ] {
@@ -1662,11 +1639,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_flag_and_format() {
-        assert!(q("100m").cached);
-        assert!(!q("1032Mi").cached);
-        assert!(!q("0.5").cached);
-        assert!(q("0").cached);
+    fn stored_format() {
         assert_eq!(q("1Ki").format(), Format::BinarySI);
         assert_eq!(q("0.5Ki").format(), Format::BinarySI);
         assert_eq!(q("0.0001Ki").format(), Format::DecimalSI);
@@ -1709,7 +1682,6 @@ mod tests {
         assert_eq!(add("1e3", "1"), "1001");
         assert_eq!(add("1e400", "1e400"), "20e399");
         assert_eq!(sub("1e400", "1e400"), "0");
-        assert!(q("1e1000000").checked_add(&q("1n")).is_none());
         assert_eq!(Quantity::new(1536, Format::BinarySI).as_str(), "1536");
         assert_eq!(Quantity::new(2048, Format::BinarySI).as_str(), "2Ki");
         assert_eq!(
@@ -1727,10 +1699,10 @@ mod tests {
         v.read_json(b"5").unwrap();
         assert_eq!(v.as_str(), "5");
         v.read_json(b"null").unwrap();
-        assert_eq!(v.as_str(), "5");
+        assert_eq!(v.as_str(), "0");
         let mut out = Vec::new();
         v.write_json(&mut out);
-        assert_eq!(out, br#""5""#);
+        assert_eq!(out, br#""0""#);
         assert!(v.read_json(br#""1Kb""#).is_err());
         let mut pb = Vec::new();
         q("100m").write_proto(&mut pb);

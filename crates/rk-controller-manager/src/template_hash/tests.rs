@@ -334,13 +334,13 @@ fn non_null_creation_timestamp_uses_initialized_utc_location() {
         ),
         "unexpected CreationTimestamp dump: {dump}"
     );
-    assert_eq!(compute_hash(&with_ts, None), "6c4468fc75");
+    assert_eq!(compute_hash(&with_ts, None), "597c44989c");
 
     // Protobuf `Time.Unmarshal` drops sub-second nanos (`time_proto.go:74`).
     let mut with_nanos = base;
     with_nanos.metadata.creation_timestamp =
         rk_api_meta::Time::parse("2020-01-01T00:00:00.123456Z").unwrap();
-    assert_eq!(compute_hash(&with_nanos, None), "6c4468fc75");
+    assert_eq!(compute_hash(&with_nanos, None), "597c44989c");
 }
 
 /// W2-8 P2: `FieldsV1` preserves verbatim `FieldsV1::raw()` bytes rather than
@@ -829,7 +829,7 @@ impl apigen::ValueVisitorMut for Fill {
             Some(WellKnownMut::Quantity(q)) => {
                 let mut x = Quantity::parse(self.pick(FILL_QTYS)).unwrap_or_default();
                 if self.below(16) == 0 {
-                    // Cached non-zero text over a zero amount (`omitzero`).
+                    // `null` over a set value: zero in the old format.
                     x = Quantity::parse("1m").unwrap();
                     x.unmarshal_json_null();
                 }

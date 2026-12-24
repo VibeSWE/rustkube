@@ -55,10 +55,10 @@ from urllib.parse import parse_qs, urlsplit
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
 GOLDEN_CONTROL_PLANE_LOGS_DIR = (
-    SKEW_DIR / "golden" / "kube-apiserver-v1.37.3" / "control-plane" / "logs"
+    SKEW_DIR / "golden" / "kube-apiserver-v1.38.0" / "control-plane" / "logs"
 )
 GOLDEN_FULL_CLUSTER_LOGS_DIR = (
-    SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster" / "logs"
+    SKEW_DIR / "golden" / "k3s-v1.38.0" / "full-cluster" / "logs"
 )
 
 sys.path.insert(0, str(SKEW_DIR))
