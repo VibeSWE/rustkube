@@ -3,11 +3,16 @@
 
 use std::collections::BTreeMap;
 
-use rk_api_core::ResourceQuota;
+use rk_api_core::{
+    Container, ExtraNodeAllocatableResource, Node, Pod, ResourceQuota, ResourceRequirements,
+};
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::ErrorList;
 use rk_apiserver::ApiPipeline;
 use rk_apiserver::kind::quota_validation;
+use rk_apiserver::pod_resize_admission::{
+    validate_pod_resize_against_node, validate_requests_within_allocatable,
+};
 use rk_mvcc_cacher::MvccCacher;
 use rk_wire::Method;
 use serde_json::{Value, json};
@@ -278,4 +283,113 @@ fn pod_status_update_follows_the_v138_strategy() {
             "status.observedGeneration"
         ]
     );
+}
+
+fn reqs(requests: List<'_>, limits: List<'_>) -> ResourceRequirements {
+    ResourceRequirements {
+        requests: list(requests),
+        limits: list(limits),
+        ..ResourceRequirements::default()
+    }
+}
+
+/// A Pod of `generation` on a node, with one container per item.
+fn bound_pod(generation: i64, containers: &[(&str, ResourceRequirements)]) -> Pod {
+    let mut pod = Pod::default();
+    pod.metadata.name = "test-pod".to_owned();
+    pod.metadata.generation = generation;
+    pod.spec.node_name = "node".to_owned();
+    let containers = containers.iter().map(|(name, resources)| Container {
+        name: (*name).to_owned(),
+        resources: resources.clone(),
+        ..Container::default()
+    });
+    pod.spec.containers = Some(containers.collect());
+    pod
+}
+
+/// `TestValidate` of the `PodResizeValidator` plugin: only changed requests
+/// are compared with the node, which may have shrunk.
+#[test]
+fn pod_resize_admission_checks_changed_requests() {
+    let mut node = Node::default();
+    node.metadata.name = "node".to_owned();
+    node.status.allocatable = list(&[("cpu", "4"), ("memory", "8Gi")]);
+    let message = |old: &Pod, new: &Pod| {
+        let result = validate_pod_resize_against_node(new, old, Some(&node));
+        result.err().map(|e| e.into_status().message)
+    };
+    let too_big: List<'_> = &[("cpu", "10"), ("memory", "1Gi")];
+    let one: List<'_> = &[("cpu", "1"), ("memory", "1Gi")];
+    let refused = |cpu: &str| {
+        Some(format!(
+            "pods \"test-pod\" is forbidden: node didn't have enough allocatable resources: cpu, requested: {cpu}, allocatable: 4000"
+        ))
+    };
+    let stored = bound_pod(1, &[("main", reqs(too_big, &[]))]);
+
+    let limits_only = bound_pod(2, &[("main", reqs(too_big, &[("memory", "2Gi")]))]);
+    assert_eq!(message(&stored, &limits_only), None, "limits-only resize");
+    let respelled: List<'_> = &[("cpu", "10000m"), ("memory", "1024Mi")];
+    let same = bound_pod(2, &[("main", reqs(respelled, &[("memory", "2Gi")]))]);
+    assert_eq!(message(&stored, &same), None, "the same requests respelled");
+
+    let small = bound_pod(1, &[("main", reqs(one, &[]))]);
+    let grown = bound_pod(2, &[("main", reqs(too_big, &[]))]);
+    assert_eq!(message(&small, &grown), refused("10000"), "changed request");
+    let mut pod_level = limits_only;
+    pod_level.spec.resources = Some(Box::new(reqs(&[("cpu", "11")], &[])));
+    assert_eq!(
+        message(&stored, &pod_level),
+        refused("11000"),
+        "changed pod-level request"
+    );
+    let two = bound_pod(2, &[("main", reqs(too_big, &[])), ("new", reqs(one, &[]))]);
+    assert_eq!(message(&stored, &two), refused("11000"), "added container");
+    assert_eq!(
+        message(&two, &bound_pod(3, &[("main", reqs(too_big, &[]))])),
+        refused("10000"),
+        "removed container"
+    );
+}
+
+/// `TestValidateRequestsWithinAllocatable`.
+#[test]
+fn pod_resize_admission_counts_all_requests() {
+    let check = |pod: &Pod, allocatable: List<'_>, want: &str| {
+        let got = validate_requests_within_allocatable(pod, list(allocatable).as_ref());
+        let want = match want {
+            "" => Ok(()),
+            want => Err(format!(
+                "node didn't have enough allocatable resources: {want}"
+            )),
+        };
+        assert_eq!(got, want);
+    };
+    let one = |requests: List<'_>| bound_pod(1, &[("c1", reqs(requests, &[]))]);
+    let both: List<'_> = &[("cpu", "200m"), ("memory", "200Mi")];
+    // cpu and mem requests within allocatable
+    check(&one(&[("cpu", "100m"), ("memory", "100Mi")]), both, "");
+    // both exceed allocatable
+    check(
+        &one(&[("cpu", "500m"), ("memory", "500Mi")]),
+        both,
+        "cpu, requested: 500, allocatable: 200; memory, requested: 524288000, allocatable: 209715200",
+    );
+    // cpu and mem alone are within allocatable, but overhead causes failure
+    let mut pod = one(&[("cpu", "150m"), ("memory", "150Mi")]);
+    pod.spec.overhead = list(&[("cpu", "100m")]);
+    check(&pod, both, "cpu, requested: 250, allocatable: 200");
+    // ..., but extra node allocatable resources cause failure
+    pod.spec.overhead = None;
+    pod.status.extra_node_allocatable_resources = vec![ExtraNodeAllocatableResource {
+        requests: list(&[("cpu", "100m")]),
+        limits: list(&[("cpu", "100m")]),
+        ..ExtraNodeAllocatableResource::default()
+    }];
+    check(&pod, both, "cpu, requested: 250, allocatable: 200");
+    // pod level resources override container requests and fit
+    let mut pod = one(&[("cpu", "1")]);
+    pod.spec.resources = Some(Box::new(reqs(&[("cpu", "100m")], &[])));
+    check(&pod, &[("cpu", "200m")], "");
 }

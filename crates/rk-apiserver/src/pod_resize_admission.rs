@@ -5,9 +5,13 @@
 //! the bound `Node`'s total `status.allocatable` (and that the node exists and
 //! runs Linux). Resizes that fit the node's total allocatable still pass
 //! admission so the kubelet can legitimately `Defer` them when other pods
-//! currently occupy node capacity.
+//! currently occupy node capacity, and so does one that changes no request
+//! (only limits).
 
-use rk_api_core::{Container, Node, Pod};
+use std::collections::BTreeMap;
+
+use rk_api_core::resource::{PodResourcesOptions, pod_requests};
+use rk_api_core::{Container, Node, Pod, ResourceRequirements};
 use rk_api_meta::{Quantity, Status, StatusCause, StatusDetails};
 
 use crate::error::{ApiError, ApiResult, gr};
@@ -37,115 +41,76 @@ fn forbidden_resize(pod_name: &str, message: &str, cause: Option<&str>) -> ApiEr
     ApiError::from_status(status)
 }
 
-fn try_milli(pod_name: &str, field: &str, q: Option<&Quantity>) -> ApiResult<i64> {
-    let Some(q) = q else {
-        return Ok(0);
-    };
-    q.as_milli_i64().filter(|v| *v >= 0).ok_or_else(|| {
-        forbidden_resize(
-            pod_name,
-            &format!("unrepresentable {field} quantity {:?}", q.as_str()),
-            Some(REASON_NODE_CAPACITY),
-        )
-    })
+/// The requests that count for [`requests_changed`]: none and empty are equal.
+fn requests(r: &ResourceRequirements) -> Option<&BTreeMap<String, Quantity>> {
+    r.requests.as_ref().filter(|r| !r.is_empty())
 }
 
-fn try_bytes(pod_name: &str, field: &str, q: Option<&Quantity>) -> ApiResult<i64> {
-    let Some(q) = q else {
-        return Ok(0);
-    };
-    q.as_bytes_i64().filter(|v| *v >= 0).ok_or_else(|| {
-        forbidden_resize(
-            pod_name,
-            &format!("unrepresentable {field} quantity {:?}", q.as_str()),
-            Some(REASON_NODE_CAPACITY),
-        )
-    })
-}
-
-fn checked_add(pod_name: &str, resource: &str, a: i64, b: i64) -> ApiResult<i64> {
-    a.checked_add(b).ok_or_else(|| {
-        forbidden_resize(
-            pod_name,
-            &format!("aggregate {resource} request overflows i64"),
-            Some(REASON_NODE_CAPACITY),
-        )
-    })
-}
-
-fn is_sidecar(c: &Container) -> bool {
-    c.restart_policy.as_deref() == Some("Always")
-}
-
-/// Upstream `resource.PodRequests` for `(cpu_milli, memory_bytes)`, rejecting
-/// unrepresentable or overflowing quantities.
-fn pod_requests(pod: &Pod) -> ApiResult<(i64, i64)> {
-    let name = pod.metadata.name.as_str();
-    let req = |prefix: &str, c: &Container| -> ApiResult<(i64, i64)> {
-        let r = c.resources.requests.as_ref();
-        Ok((
-            try_milli(
-                name,
-                &format!("{prefix}[{}].requests.cpu", c.name),
-                r.and_then(|m| m.get("cpu")),
-            )?,
-            try_bytes(
-                name,
-                &format!("{prefix}[{}].requests.memory", c.name),
-                r.and_then(|m| m.get("memory")),
-            )?,
-        ))
-    };
-    let (mut cpu, mut mem) = (0i64, 0i64);
-    for c in pod.spec.containers.iter().flatten() {
-        let (c_cpu, c_mem) = req("containers", c)?;
-        cpu = checked_add(name, "cpu", cpu, c_cpu)?;
-        mem = checked_add(name, "memory", mem, c_mem)?;
+/// `requestsChanged`: whether the pod-level requests or the requests of a
+/// container differ, or a container with requests was added or removed.
+fn requests_changed(old: &Pod, new: &Pod) -> bool {
+    fn pod_level(pod: &Pod) -> Option<&BTreeMap<String, Quantity>> {
+        pod.spec.resources.as_deref().and_then(requests)
     }
-    let (mut side_cpu, mut side_mem) = (0i64, 0i64);
-    let (mut init_cpu, mut init_mem) = (0i64, 0i64);
-    for c in &pod.spec.init_containers {
-        let (c_cpu, c_mem) = req("initContainers", c)?;
-        if is_sidecar(c) {
-            side_cpu = checked_add(name, "cpu", side_cpu, c_cpu)?;
-            side_mem = checked_add(name, "memory", side_mem, c_mem)?;
-            init_cpu = init_cpu.max(side_cpu);
-            init_mem = init_mem.max(side_mem);
-        } else {
-            init_cpu = init_cpu.max(checked_add(name, "cpu", c_cpu, side_cpu)?);
-            init_mem = init_mem.max(checked_add(name, "memory", c_mem, side_mem)?);
+    fn of_any_container(old: &[Container], new: &[Container]) -> bool {
+        let stored = |name: &str| old.iter().find(|c| c.name == name);
+        let kept = |name: &str| new.iter().any(|c| c.name == name);
+        new.iter().any(|c| {
+            let stored = stored(&c.name).and_then(|c| requests(&c.resources));
+            requests(&c.resources) != stored
+        }) || old
+            .iter()
+            .any(|c| !kept(&c.name) && requests(&c.resources).is_some())
+    }
+    pod_level(old) != pod_level(new)
+        || of_any_container(&old.spec.init_containers, &new.spec.init_containers)
+        || of_any_container(
+            old.spec.containers.as_deref().unwrap_or_default(),
+            new.spec.containers.as_deref().unwrap_or_default(),
+        )
+}
+
+/// `validateRequestsWithinAllocatable`: the message for the CPU and memory
+/// requests of `pod`, counting what its DRA drivers added, that exceed
+/// `allocatable`.
+///
+/// # Errors
+/// The message, also when the requests do not add up to a [`Quantity`].
+pub fn validate_requests_within_allocatable(
+    pod: &Pod,
+    allocatable: Option<&BTreeMap<String, Quantity>>,
+) -> Result<(), String> {
+    let requests = pod_requests(
+        pod,
+        PodResourcesOptions {
+            use_extra_node_allocatable_resources: true,
+            ..PodResourcesOptions::default()
+        },
+    )?;
+    let value: [(&str, fn(&Quantity) -> Option<i64>); 2] = [
+        ("cpu", Quantity::as_milli_i64),
+        ("memory", Quantity::as_bytes_i64),
+    ];
+    let zero = Quantity::default();
+    let mut exceeded = Vec::new();
+    for (name, value) in value {
+        let requested = requests.get(name).unwrap_or(&zero);
+        let allocatable = allocatable.and_then(|m| m.get(name)).unwrap_or(&zero);
+        if requested > allocatable {
+            exceeded.push(format!(
+                "{name}, requested: {}, allocatable: {}",
+                value(requested).unwrap_or(i64::MAX),
+                value(allocatable).unwrap_or(i64::MAX)
+            ));
         }
     }
-    cpu = checked_add(name, "cpu", cpu, side_cpu)?.max(init_cpu);
-    mem = checked_add(name, "memory", mem, side_mem)?.max(init_mem);
-    if let Some(r) = pod
-        .spec
-        .resources
-        .as_deref()
-        .and_then(|r| r.requests.as_ref())
-    {
-        if let Some(q) = r.get("cpu") {
-            cpu = try_milli(name, "spec.resources.requests.cpu", Some(q))?;
-        }
-        if let Some(q) = r.get("memory") {
-            mem = try_bytes(name, "spec.resources.requests.memory", Some(q))?;
-        }
+    if exceeded.is_empty() {
+        return Ok(());
     }
-    if let Some(o) = pod.spec.overhead.as_ref() {
-        cpu = checked_add(
-            name,
-            "cpu",
-            cpu,
-            try_milli(name, "spec.overhead.cpu", o.get("cpu"))?,
-        )?;
-        mem = checked_add(
-            name,
-            "memory",
-            mem,
-            try_bytes(name, "spec.overhead.memory", o.get("memory"))?,
-        )?;
-    }
-    Ok((cpu, mem))
+    Err(format!(
+        "node didn't have enough allocatable resources: {}",
+        exceeded.join("; ")
+    ))
 }
 
 /// Validates a bound `pods/resize` update against its target `Node`
@@ -154,7 +119,7 @@ fn pod_requests(pod: &Pod) -> ApiResult<(i64, i64)> {
 /// # Errors
 /// `403 Forbidden` when the bound node is missing, non-Linux
 /// ([`REASON_UNSUPPORTED_PLATFORM`]), or has less total `status.allocatable`
-/// CPU/memory than the pod's resized requests ([`REASON_NODE_CAPACITY`]).
+/// CPU/memory than the pod's changed requests ([`REASON_NODE_CAPACITY`]).
 pub fn validate_pod_resize_against_node(
     pod: &Pod,
     old_pod: &Pod,
@@ -191,38 +156,9 @@ pub fn validate_pod_resize_against_node(
             ));
         }
     }
-    let (req_cpu, req_mem) = pod_requests(pod)?;
-    let alloc = node.status.allocatable.as_ref();
-    let alloc_cpu = try_milli(
-        pod_name,
-        "node.status.allocatable.cpu",
-        alloc.and_then(|m| m.get("cpu")),
-    )?;
-    let alloc_mem = try_bytes(
-        pod_name,
-        "node.status.allocatable.memory",
-        alloc.and_then(|m| m.get("memory")),
-    )?;
-    let mut exceeded = Vec::new();
-    if req_cpu > alloc_cpu {
-        exceeded.push(format!(
-            "cpu, requested: {req_cpu}, allocatable: {alloc_cpu}"
-        ));
-    }
-    if req_mem > alloc_mem {
-        exceeded.push(format!(
-            "memory, requested: {req_mem}, allocatable: {alloc_mem}"
-        ));
-    }
-    if !exceeded.is_empty() {
-        return Err(forbidden_resize(
-            pod_name,
-            &format!(
-                "node didn't have enough allocatable resources: {}",
-                exceeded.join("; ")
-            ),
-            Some(REASON_NODE_CAPACITY),
-        ));
+    if requests_changed(old_pod, pod) {
+        validate_requests_within_allocatable(pod, node.status.allocatable.as_ref())
+            .map_err(|message| forbidden_resize(pod_name, &message, Some(REASON_NODE_CAPACITY)))?;
     }
     Ok(())
 }
