@@ -66,6 +66,24 @@ type Fixture = (&'static str, fn(&mut Value), &'static str, &'static str);
 
 const FIXTURES: &[Fixture] = &[
     (
+        "hostCgroupNamespace",
+        |s| {
+            s["hostPID"] = json!(true);
+            s["containers"][0]["hostCgroupNamespace"] = json!(true);
+        },
+        "host namespaces (hostPID=true, container \"c\" must not set hostCgroupNamespace=true)",
+        "host namespaces (hostPID=true, container \"c\" must not set hostCgroupNamespace=true)",
+    ),
+    (
+        "cgroupOptions",
+        |s| {
+            s["containers"][0]["securityContext"]["cgroupOptions"] =
+                json!({"mountMode": "ReadWrite"});
+        },
+        "",
+        "cgroupOptions (container \"c\" must not set securityContext.cgroupOptions.mountMode to \"ReadWrite\")",
+    ),
+    (
         "hostNamespaces",
         |s| {
             s["hostPID"] = json!(true);

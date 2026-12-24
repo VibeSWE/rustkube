@@ -319,7 +319,7 @@ fn non_null_creation_timestamp_uses_initialized_utc_location() {
         })
         .expect("d1 V=v2 case in golden corpus");
     let base = decode(&d1_v2["template"]);
-    assert_eq!(compute_hash(&base, None), "c9458ddd9");
+    assert_eq!(compute_hash(&base, None), "7dd5dd5fd7");
 
     let mut with_ts = base.clone();
     with_ts.metadata.creation_timestamp = rk_api_meta::Time::parse("2020-01-01T00:00:00Z").unwrap();
@@ -334,13 +334,13 @@ fn non_null_creation_timestamp_uses_initialized_utc_location() {
         ),
         "unexpected CreationTimestamp dump: {dump}"
     );
-    assert_eq!(compute_hash(&with_ts, None), "78cb76687f");
+    assert_eq!(compute_hash(&with_ts, None), "6c4468fc75");
 
     // Protobuf `Time.Unmarshal` drops sub-second nanos (`time_proto.go:74`).
     let mut with_nanos = base;
     with_nanos.metadata.creation_timestamp =
         rk_api_meta::Time::parse("2020-01-01T00:00:00.123456Z").unwrap();
-    assert_eq!(compute_hash(&with_nanos, None), "78cb76687f");
+    assert_eq!(compute_hash(&with_nanos, None), "6c4468fc75");
 }
 
 /// W2-8 P2: `FieldsV1` preserves verbatim `FieldsV1::raw()` bytes rather than
