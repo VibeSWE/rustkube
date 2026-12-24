@@ -101,6 +101,13 @@ impl HealthCheckServerManager {
             .collect();
         for port in stale_ports {
             if let Some(active) = self.listeners.remove(&port) {
+                // A probe accepted before the Service was deleted is answered
+                // as for one without endpoints (upstream v1.38
+                // service_health.go:241-252).
+                active.state_tx.send_modify(|(target, rendered)| {
+                    target.local_endpoints = 0;
+                    *rendered = render_health_response(target);
+                });
                 active.shutdown_tx.send_replace(true);
                 drop(active.task.await);
             }
@@ -296,10 +303,10 @@ async fn run_health_listener(
                 match accepted {
                     Ok((stream, _peer)) => {
                         if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
-                            let response = Arc::clone(&state_rx.borrow().1);
+                            let state = state_rx.clone();
                             // PERF-ALLOW(spawn-in-loop): TCP accept loop bounded by MAX_CONCURRENT_HEALTH_CONNS semaphore.
                             tokio::spawn(async move {
-                                handle_health_connection(stream, response).await;
+                                handle_health_connection(stream, state).await;
                                 drop(permit);
                             });
                         }
@@ -317,7 +324,12 @@ fn render_health_response(target: &ServiceHealthTarget) -> Arc<[u8]> {
     Arc::from(format_health_http_response(target).into_bytes())
 }
 
-async fn handle_health_connection(mut stream: TcpStream, response: Arc<[u8]>) {
+/// Reads one probe request and answers it with the status at that time, not
+/// the one at accept.
+async fn handle_health_connection(
+    mut stream: TcpStream,
+    state: watch::Receiver<(ServiceHealthTarget, Arc<[u8]>)>,
+) {
     let mut req_buf = [0u8; 256];
     let mut carry = 0usize;
     let mut total_read = 0usize;
@@ -349,6 +361,7 @@ async fn handle_health_connection(mut stream: TcpStream, response: Arc<[u8]>) {
     };
     drop(tokio::time::timeout(HEALTH_CONN_TIMEOUT, read_fut).await);
 
+    let response = Arc::clone(&state.borrow().1);
     drop(tokio::time::timeout(HEALTH_CONN_TIMEOUT, stream.write_all(&response)).await);
     drop(tokio::time::timeout(HEALTH_CONN_TIMEOUT, stream.shutdown()).await);
 }
@@ -439,5 +452,55 @@ mod tests {
         assert!(resp_str.contains("\"localEndpoints\":2"), "{resp_str}");
 
         mgr.shutdown().await;
+    }
+
+    /// Upstream `TestHealthcheckDeletedServiceResponse`: a probe accepted
+    /// before its Service is deleted, and answered after, gets a 503.
+    #[tokio::test]
+    async fn probe_of_a_service_deleted_meanwhile_gets_503() {
+        let mut mgr = HealthCheckServerManager::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let target = ServiceHealthTarget {
+            namespace: "ns1".to_owned(),
+            name: "svc".to_owned(),
+            local_endpoints: 3,
+        };
+        mgr.sync_targets(&BTreeMap::from([(0u16, target)]))
+            .await
+            .expect("bind");
+        let state = mgr
+            .listeners
+            .get(&0)
+            .expect("listener")
+            .state_tx
+            .subscribe();
+
+        // The accepted connection, without racing the listener's own accept.
+        let accept = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let addr = accept.local_addr().expect("addr");
+        let mut probe = TcpStream::connect(addr).await.expect("connect");
+        let (accepted, _) = accept.accept().await.expect("accept");
+        let handler = tokio::spawn(handle_health_connection(accepted, state));
+
+        mgr.sync_targets(&BTreeMap::new()).await.expect("deleted");
+        assert!(mgr.active_ports().is_empty());
+        probe
+            .write_all(b"GET / HTTP/1.1\r\n\r\n")
+            .await
+            .expect("write");
+        let mut resp = String::new();
+        probe.read_to_string(&mut resp).await.expect("read");
+        handler.await.expect("handler");
+        assert!(
+            resp.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{resp}"
+        );
+        assert!(
+            resp.ends_with(
+                "{\"service\":{\"namespace\":\"ns1\",\"name\":\"svc\"},\"localEndpoints\":0}\n"
+            ),
+            "{resp}"
+        );
     }
 }
