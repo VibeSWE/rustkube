@@ -263,7 +263,7 @@ fn push_decimal_suffix(out: &mut String, exponent: i32, format: Format) {
     };
     if format == Format::DecimalExponent || si.is_empty() {
         out.push('e');
-        out.push_str(&exponent.to_string());
+        let _ = fmt::Write::write_fmt(out, format_args!("{exponent}"));
     } else {
         out.push_str(si);
     }
@@ -295,6 +295,16 @@ fn canonical_decimal(negative: bool, digits: &[u8], e: i64, format: Format) -> S
     s
 }
 
+/// Holds most quantity texts (`"1500m"`, `"15828Ki"`) without growing.
+const SHORT_TEXT: usize = 8;
+
+/// Appends `v` without a temporary string: usage metrics format two
+/// quantities per container on every request.
+fn push_integer(out: &mut String, v: u128) {
+    // Writing to a `String` cannot fail.
+    let _ = fmt::Write::write_fmt(out, format_args!("{v}"));
+}
+
 /// `binSuffixes.constructBytes(2, exponent*10)`: `None` past `Ei`.
 fn binary_suffix(e: u32) -> Option<&'static str> {
     Some(match e {
@@ -318,12 +328,13 @@ fn base1024(v: i128) -> Option<String> {
         a /= 1024;
         e += 1;
     }
-    let mut s = String::new();
+    let suffix = binary_suffix(e)?;
+    let mut s = String::with_capacity(SHORT_TEXT);
     if v < 0 {
         s.push('-');
     }
-    s.push_str(&a.to_string());
-    s.push_str(binary_suffix(e)?);
+    push_integer(&mut s, a);
+    s.push_str(suffix);
     Some(s)
 }
 
@@ -350,8 +361,17 @@ fn canonical_i64(value: i64, scale: i32, format: Format) -> String {
         amount /= 10;
         e += 1;
     }
-    let digits: Vec<u8> = amount.to_string().bytes().map(|c| c - b'0').collect();
-    canonical_decimal(value < 0, &digits, e, format)
+    let exponent = si_exponent(e);
+    let mut s = String::with_capacity(SHORT_TEXT);
+    if value < 0 {
+        s.push('-');
+    }
+    push_integer(&mut s, u128::from(amount));
+    for _ in i64::from(exponent)..e {
+        s.push('0');
+    }
+    push_decimal_suffix(&mut s, exponent, format);
+    s
 }
 
 /// Magnitude `digits × 10^-scale` (`digits` most significant first, no leading zeros;
