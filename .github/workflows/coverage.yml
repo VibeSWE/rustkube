@@ -64,7 +64,10 @@ jobs:
           else
             for p in $PACKAGES; do args+=(-p "$p"); done
           fi
-          cargo llvm-cov "${args[@]}" --lcov --output-path lcov.info --html
+          # One report format per call: --lcov and --html exclude each other.
+          cargo llvm-cov "${args[@]}" --no-report
+          cargo llvm-cov report --profile "$PROFILE" --lcov --output-path lcov.info
+          cargo llvm-cov report --profile "$PROFILE" --html
           cargo llvm-cov report --profile "$PROFILE" --summary-only | tee summary.txt || true
 
       - name: Job summary
