@@ -2251,7 +2251,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             vol_dir.join("config.env"),
-            "# comment\nFOO=bar\nQUOTED=\"baz\"\n",
+            "# comment\nFOO='bar'\nQUOTED='baz'\n",
         )
         .unwrap();
 

@@ -847,3 +847,60 @@ async fn extended_resource_claim_is_reported_like_it_is_injected() {
             .is_empty()
     );
 }
+
+/// Upstream `TestUpdateAllocatedResourcesStatus` "deterministic ordering"
+/// (v1.38): claims by name and devices by ID, however the container and the
+/// drivers order them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_health_is_reported_in_a_stable_order() {
+    let env = Env::new();
+    let mgr = env.manager();
+    let pod_uid = "pod-h";
+    let device = |cdi: &str| dev(&[], cdi, cdi);
+    {
+        let mut st = lock(&mgr.state);
+        let prepared = |ids: [&str; 2]| {
+            prepared_claim(BTreeMap::from([(
+                "gpu.example.com".to_owned(),
+                ids.map(device).to_vec(),
+            )]))
+        };
+        st.claims
+            .insert("claim-1".to_owned(), prepared(["d/x=2", "d/x=1"]));
+        st.claims
+            .insert("claim-2".to_owned(), prepared(["d/x=4", "d/x=3"]));
+        st.pod_claims.insert(
+            pod_uid.to_owned(),
+            BTreeMap::from([
+                ("zeta".to_owned(), "claim-1".to_owned()),
+                ("alpha".to_owned(), "claim-2".to_owned()),
+            ]),
+        );
+    }
+    let mut pod = v1::Pod::default();
+    pod.metadata.uid = pod_uid.to_owned();
+    let mut container = claim_container("zeta");
+    if let Some(claims) = container.resources.claims.as_mut() {
+        claims.push(v1::ResourceClaim {
+            name: "alpha".to_owned(),
+            request: String::new(),
+        });
+    }
+
+    let reported: Vec<(String, Vec<String>)> = mgr
+        .resource_health(&pod, &container)
+        .into_iter()
+        .map(|s| {
+            let ids = s.resources.into_iter().map(|r| r.resource_id);
+            (s.name, ids.collect())
+        })
+        .collect();
+    let want = |name: &str, ids: [&str; 2]| (name.to_owned(), ids.map(str::to_owned).to_vec());
+    assert_eq!(
+        reported,
+        [
+            want("claim:alpha", ["d/x=3", "d/x=4"]),
+            want("claim:zeta", ["d/x=1", "d/x=2"]),
+        ]
+    );
+}

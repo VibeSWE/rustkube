@@ -769,11 +769,12 @@ fn r9_drained_then_removed_endpoints_leave_only_node_port_flows() {
     assert!(cleaner.entries().is_empty(), "{:?}", cleaner.entries());
 }
 
-/// Upstream-equivalent (formerly R6-1, the upstream limit of R5-7): a
-/// deleted Service has no frontend left to judge its flows, so they survive
-/// (cleanup.go:67-123 only builds current Services).
+/// Upstream v1.38 (cleanup.go:70-84, kubernetes#141371; until v1.37 every one
+/// of these flows survived): a deleted Service's `ip:port` frontends have no
+/// serving endpoint left, so the flows to them are stale. Its NodePort stays
+/// unjudged (cleanup.go:130-141).
 #[test]
-fn r9_deleted_service_flows_are_not_judged() {
+fn r9_deleted_service_keeps_only_its_node_port_flows() {
     let svcs = [svc(
         "del",
         "10.96.97.2",
@@ -797,7 +798,7 @@ fn r9_deleted_service_flows_are_not_judged() {
     applier
         .apply_diff(&diff(&ready, &deleted), &deleted)
         .unwrap();
-    assert_eq!(cleaner.entries(), flows.to_vec());
+    assert_eq!(cleaner.entries(), [flows[1]]);
 }
 
 /// Upstream-equivalent (formerly R6-1, R6-3): `loadBalancerSourceRanges`

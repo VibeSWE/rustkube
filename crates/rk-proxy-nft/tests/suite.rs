@@ -8030,6 +8030,8 @@ fn ipv4_only_degraded_kernel_programs_and_updates_without_inet_numgen_fib_or_rej
 
 #[path = "suite/localhost_np.rs"]
 mod localhost_np;
+#[path = "suite/udp_deleted.rs"]
+mod udp_deleted;
 #[path = "suite/udp_r10.rs"]
 mod udp_r10;
 #[path = "suite/udp_r11.rs"]

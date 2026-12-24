@@ -149,9 +149,11 @@ pub fn setup_volume_dir(
     medium: EmptyDirMedium,
     mode: u32,
 ) -> Result<EmptyDirVolume> {
-    setup_volume_dir_with(parent, name, medium, mode, NoSwap::IfSupported)
+    setup_volume_dir_with(parent, name, medium, mode, NoSwap::IfSupported, false)
 }
 
+/// `resize_adopted`: an existing tmpfs of another size is adopted and resized
+/// to the cap (as far as its contents allow) instead of refused.
 #[cfg(target_os = "linux")]
 fn setup_volume_dir_with(
     parent: impl AsFd,
@@ -159,6 +161,7 @@ fn setup_volume_dir_with(
     medium: EmptyDirMedium,
     mode: u32,
     noswap: NoSwap,
+    resize_adopted: bool,
 ) -> Result<EmptyDirVolume> {
     validate_volume_name(name)?;
     let parent = parent.as_fd();
@@ -184,7 +187,15 @@ fn setup_volume_dir_with(
     };
     // Already set up (retry / restart): reuse, never stack a second tmpfs —
     // but only if it satisfies `opts` (size cap, hardening, noswap).
-    if let Some(existing) = TmpfsMount::adopt(parent, &dir, &opts)? {
+    let mut want = opts;
+    if resize_adopted {
+        want.size_bytes = None;
+    }
+    if let Some(existing) = TmpfsMount::adopt(parent, &dir, &want)? {
+        if let (true, Some(cap)) = (resize_adopted, opts.size_bytes) {
+            // Refused while more than `cap` is in use: the pod keeps its data.
+            drop(existing.resize(cap));
+        }
         return Ok(EmptyDirVolume {
             dir,
             mount: Some(existing),
@@ -223,6 +234,55 @@ pub fn setup_empty_dir(
     setup_volume_dir(parent, name, medium, empty_dir_mode(medium))
 }
 
+/// Like [`setup_empty_dir`] for a volume whose size may change while it is in
+/// use, with an optional `emptyDir.mode`:
+///
+/// * `mode` replaces the root mode of a disk volume. Like upstream v1.38
+///   (which applies it to the directory the tmpfs is mounted over), it does
+///   not change the root of a memory-backed one.
+/// * an existing tmpfs is adopted whatever its size, and resized to the
+///   requested cap unless more than that is in use.
+///
+/// # Errors
+/// As [`setup_volume_dir`].
+#[cfg(target_os = "linux")]
+pub fn setup_resizable_empty_dir(
+    parent: impl AsFd,
+    name: &str,
+    medium: EmptyDirMedium,
+    mode: Option<u32>,
+) -> Result<EmptyDirVolume> {
+    let root_mode = match medium {
+        EmptyDirMedium::Disk => mode.map_or(EMPTY_DIR_MODE, |m| m & 0o7777),
+        EmptyDirMedium::Memory { .. } => EMPTY_DIR_TMPFS_MODE,
+    };
+    setup_volume_dir_with(parent, name, medium, root_mode, NoSwap::IfSupported, true)
+}
+
+/// Changes the size cap of the memory-backed `emptyDir` `parent/name` in
+/// place (in-place pod resize). `false` when it is not a tmpfs mount.
+///
+/// # Errors
+/// [`Error::InvalidVolumeName`], or [`Error::Mount`] when the kernel refuses
+/// (more than `bytes` in use): the volume keeps its size.
+#[cfg(target_os = "linux")]
+pub fn resize_memory_empty_dir(parent: impl AsFd, name: &str, bytes: u64) -> Result<bool> {
+    validate_volume_name(name)?;
+    let parent = parent.as_fd();
+    let dir = open_dir(parent, name)?;
+    let any = TmpfsOptions {
+        size_bytes: None,
+        noswap: NoSwap::IfSupported,
+        attrs: MountAttrs::hardened(),
+        ..TmpfsOptions::default()
+    };
+    let Some(mount) = TmpfsMount::adopt(parent, &dir, &any)? else {
+        return Ok(false);
+    };
+    mount.resize(bytes)?;
+    Ok(true)
+}
+
 /// Sets up the memory-backed directory for a Secret / bound-token /
 /// projected volume (`tmpfs`, `0755`), ready for [`crate::AtomicWriter`].
 ///
@@ -246,5 +306,6 @@ pub fn setup_memory_backed_dir(
         EmptyDirMedium::Memory { size_limit_bytes },
         0o755,
         NoSwap::Required,
+        false,
     )
 }

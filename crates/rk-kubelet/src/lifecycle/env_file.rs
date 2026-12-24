@@ -8,6 +8,9 @@ use rk_api_core::core_v1 as v1;
 
 use crate::error::{ErrorKind, Result, err};
 
+mod parse;
+use parse::parse_env;
+
 /// Maximum envfile size (1 MiB, matching upstream kubelet bounds).
 const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -180,78 +183,21 @@ pub(super) fn resolve_file_key_ref(
             format!("fileKeyRef {:?}/{:?}: {e}", fkr.volume_name, fkr.path),
         )
     })?;
-    let mut lines = text.lines();
-    while let Some(raw_line) = lines.next() {
-        let line = raw_line
-            .trim_end_matches('\r')
-            .trim_start_matches([' ', '\t']);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key_trimmed = k.trim();
-        let val_trimmed = v.trim_start_matches([' ', '\t']);
-        // Upstream KEP-3721 single-quoted values (multi-line + inline `# comment`).
-        if let Some(after_open) = val_trimmed.strip_prefix('\'') {
-            let mut val_buf = String::new();
-            let mut rest = after_open;
-            let closed = loop {
-                if let Some((before_close, after_close)) = rest.split_once('\'') {
-                    val_buf.push_str(before_close);
-                    let trailing = after_close.trim_start_matches([' ', '\t']);
-                    if !trailing.is_empty() && !trailing.starts_with('#') {
-                        return Err(err(
-                            ErrorKind::Config,
-                            format!(
-                                "fileKeyRef {:?}/{:?}: unexpected trailing content after closing quote",
-                                fkr.volume_name, fkr.path
-                            ),
-                        ));
-                    }
-                    break true;
-                }
-                val_buf.push_str(rest);
-                val_buf.push('\n');
-                match lines.next() {
-                    Some(next_line) => rest = next_line.trim_end_matches('\r'),
-                    None => break false,
-                }
-            };
-            if !closed {
-                return Err(err(
-                    ErrorKind::Config,
-                    format!(
-                        "fileKeyRef {:?}/{:?}: unclosed single quote",
-                        fkr.volume_name, fkr.path
-                    ),
-                ));
-            }
-            if key_trimmed == fkr.key {
-                return Ok(Some(val_buf));
-            }
-            continue;
-        }
-        if key_trimmed == fkr.key {
-            let trimmed = v.trim();
-            let val = trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(trimmed);
-            return Ok(Some(val.to_owned()));
-        }
-    }
-    if opt {
-        Ok(None)
-    } else {
-        Err(err(
+    match parse_env(&text, &fkr.key) {
+        Ok(Some(value)) => Ok(Some(value)),
+        Ok(None) if opt => Ok(None),
+        Ok(None) => Err(err(
             ErrorKind::Config,
             format!(
-                "couldn't find key {} in file {:?} of volume {:?}",
+                "environment variable key {:?} not found in file {:?} of volume {:?}",
                 fkr.key, fkr.path, fkr.volume_name
             ),
-        ))
+        )),
+        // `optional` never hides a malformed file.
+        Err(e) => Err(err(
+            ErrorKind::Config,
+            format!("couldn't parse env file: {e}"),
+        )),
     }
 }
 
@@ -259,6 +205,7 @@ pub(super) fn resolve_file_key_ref(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::super::*;
+    use super::resolve_file_key_ref;
 
     #[test]
     fn file_key_ref_supports_single_quoted_multiline_and_inline_comments() {
@@ -365,6 +312,42 @@ mod tests {
                 .is_err(),
                 "symlinked parent directory escaping volume root must fail"
             );
+        }
+    }
+
+    /// Upstream `TestMakeEnvironmentVariables` `fileKeyRef` cases: a missing
+    /// file or key is skipped only when optional, a key with an empty value
+    /// is published, and a malformed file fails even an optional reference.
+    #[test]
+    fn file_key_ref_missing_empty_and_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok.env"), "EMPTY=''\nBLANK= # none\n").unwrap();
+        std::fs::write(dir.path().join("bad.env"), "KEY=unquoted\n").unwrap();
+        let mut vols = crate::volumes::PodVolumes::default();
+        vols.paths
+            .insert("config".to_owned(), dir.path().to_path_buf());
+        let resolve = |path: &str, key: &str, optional: bool| {
+            let selector = v1::FileKeySelector {
+                volume_name: "config".to_owned(),
+                path: path.to_owned(),
+                key: key.to_owned(),
+                optional: Some(optional),
+            };
+            resolve_file_key_ref(&selector, Some(&vols)).map_err(|e| e.to_string())
+        };
+        assert_eq!(resolve("ok.env", "EMPTY", false), Ok(Some(String::new())));
+        assert_eq!(resolve("ok.env", "BLANK", false), Ok(Some(String::new())));
+        assert_eq!(resolve("ok.env", "OTHER", true), Ok(None));
+        assert!(
+            resolve("ok.env", "OTHER", false)
+                .unwrap_err()
+                .contains("\"OTHER\" not found")
+        );
+        assert_eq!(resolve("none.env", "KEY", true), Ok(None));
+        assert!(resolve("none.env", "KEY", false).is_err());
+        for optional in [false, true] {
+            let e = resolve("bad.env", "KEY", optional).unwrap_err();
+            assert!(e.contains("couldn't parse env file"), "{e}");
         }
     }
 }

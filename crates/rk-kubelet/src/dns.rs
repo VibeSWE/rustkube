@@ -90,8 +90,28 @@ struct ParsedResolv {
     options: Vec<String>,
 }
 
-fn is_loopback_ip(s: &str) -> bool {
-    s.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+/// `true` for an IPv6 address scoped to a host interface (`fe80::1%eth0`),
+/// which only resolves in the host network namespace.
+fn is_zoned_ip(s: &str) -> bool {
+    s.split_once('%').is_some_and(|(addr, zone)| {
+        addr.parse::<std::net::Ipv6Addr>().is_ok()
+            && !zone.is_empty()
+            && zone.bytes().all(|b| b.is_ascii_graphic() && b != b'%')
+    })
+}
+
+/// Upstream `Configurer.loopbackNameservers`: localhost per node IP family,
+/// `127.0.0.1` without node IPs.
+fn loopback_nameservers(node_ips: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for ip in node_ips.iter().filter_map(|ip| ip.parse::<IpAddr>().ok()) {
+        let server = if ip.is_ipv6() { "::1" } else { "127.0.0.1" };
+        push_unique(&mut out, server.to_owned());
+    }
+    if out.is_empty() {
+        out.push("127.0.0.1".to_owned());
+    }
+    out
 }
 
 fn push_unique(dst: &mut Vec<String>, item: String) {
@@ -100,7 +120,9 @@ fn push_unique(dst: &mut Vec<String>, item: String) {
     }
 }
 
-fn parse_resolv_conf(raw: &str, filter_loopback: bool) -> ParsedResolv {
+/// `pod_network`: drop the nameservers a pod network namespace cannot reach
+/// (loopback stubs and interface-scoped addresses).
+fn parse_resolv_conf(raw: &str, pod_network: bool) -> ParsedResolv {
     let mut out = ParsedResolv::default();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -116,7 +138,12 @@ fn parse_resolv_conf(raw: &str, filter_loopback: bool) -> ParsedResolv {
             // IP / domain / option token is dropped, never rendered.
             "nameserver" => {
                 if let Some(ns) = parts.next() {
-                    if ns.parse::<IpAddr>().is_ok() && (!filter_loopback || !is_loopback_ip(ns)) {
+                    let usable = if pod_network {
+                        ns.parse::<IpAddr>().is_ok_and(|ip| !ip.is_loopback())
+                    } else {
+                        ns.parse::<IpAddr>().is_ok() || is_zoned_ip(ns)
+                    };
+                    if usable {
                         push_unique(&mut out.nameservers, ns.to_owned());
                     }
                 }
@@ -364,7 +391,13 @@ pub fn resolve_pod_dns_config(
         }
         push_unique(&mut out.options, "ndots:5".to_owned());
     } else if let Some(host) = host_resolv {
-        out = parse_resolv_conf(host, !pod.spec.host_network);
+        let pod_network = !pod.spec.host_network;
+        out = parse_resolv_conf(host, pod_network);
+        // Upstream `GetPodDNS` (1.38): localhost when no inherited nameserver
+        // is usable from the pod network.
+        if pod_network && out.nameservers.is_empty() {
+            out.nameservers = loopback_nameservers(&cfg.internal_ips);
+        }
     }
 
     if let Some(dns_cfg) = pod.spec.dns_config.as_deref() {
@@ -838,14 +871,65 @@ mod tests {
                 "nameserver 127.0.0.53\nsearch example.net\noptions edns0 trust-ad\n"
             );
         }
-        // Not hostNetwork: the unreachable stub is dropped.
+        // Not hostNetwork: the unreachable stub is dropped, which leaves no
+        // inherited nameserver, so localhost is named (upstream v1.38
+        // `GetPodDNS`, dns.go:477-481; a resolver without any uses it too).
         let r = render_pod_resolv_conf(&pod_in("default", "Default"), &kubelet_cfg(), Some(host));
         assert_eq!(
             r,
             Ok(Some(
-                "search example.net\noptions edns0 trust-ad\n".to_owned()
+                "nameserver 127.0.0.1\nsearch example.net\noptions edns0 trust-ad\n".to_owned()
             ))
         );
+    }
+
+    /// Upstream `TestGetPodDNSFiltersUnusableInheritedNameservers`.
+    #[test]
+    fn inherited_nameservers_unusable_from_the_pod_network_are_filtered() {
+        const HOST: &str =
+            "nameserver 1.1.1.1\nnameserver fe80::1%3\nnameserver 2001:4860:4860::8888\n";
+        let servers = |policy: &str, host_network: bool, host: &str, node_ips: &[&str]| {
+            let mut pod = v1::Pod::default();
+            policy.clone_into(&mut pod.spec.dns_policy);
+            pod.spec.host_network = host_network;
+            let mut cfg = kubelet_cfg();
+            cfg.internal_ips = node_ips.iter().map(|ip| (*ip).to_owned()).collect();
+            resolve_pod_dns_config(&pod, &cfg, Some(host))
+                .expect("resolves")
+                .expect("config")
+                .servers
+        };
+        assert_eq!(
+            servers("Default", false, HOST, &[]),
+            ["1.1.1.1", "2001:4860:4860::8888"]
+        );
+        assert_eq!(
+            servers("Default", true, HOST, &[]),
+            ["1.1.1.1", "fe80::1%3", "2001:4860:4860::8888"]
+        );
+        let zoned = "nameserver fe80::1%3\nnameserver 2001:db8::1%eth0\nnameserver not-an-ip\n";
+        assert_eq!(servers("Default", false, zoned, &[]), ["127.0.0.1"]);
+        assert_eq!(servers("Default", false, zoned, &["2001:db8::1"]), ["::1"]);
+        assert_eq!(
+            servers("Default", false, zoned, &["10.0.0.1", "2001:db8::1"]),
+            ["127.0.0.1", "::1"]
+        );
+
+        // An explicit nameserver is appended to the localhost fallback.
+        let mut pod = v1::Pod::default();
+        "Default".clone_into(&mut pod.spec.dns_policy);
+        pod.spec.dns_config = Some(Box::new(v1::PodDNSConfig {
+            nameservers: vec!["9.9.9.9".to_owned()],
+            ..v1::PodDNSConfig::default()
+        }));
+        let cfg = KubeletConfig {
+            internal_ips: Vec::new(),
+            ..kubelet_cfg()
+        };
+        let got = resolve_pod_dns_config(&pod, &cfg, Some(zoned))
+            .expect("resolves")
+            .expect("config");
+        assert_eq!(got.servers, ["127.0.0.1", "9.9.9.9"]);
     }
 
     /// Host files are parsed leniently: garbage tokens are dropped, never rendered.

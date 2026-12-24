@@ -104,36 +104,89 @@ pub fn aggregate_container_memory_requests(pod: &v1::Pod) -> i64 {
     mem.saturating_add(side).max(init_max)
 }
 
-/// Upstream `component-helpers/resource.PodRequests` as a `ResourceList`
-/// (`Pod.status.allocatedResources` under
-/// `InPlacePodLevelResourcesVerticalScaling`, preserving exact pod-level
-/// `Quantity` formatting and `omitempty` → `None` when empty).
-#[must_use]
-pub fn pod_requests_list(pod: &v1::Pod) -> Option<BTreeMap<String, Quantity>> {
-    let mut reqs: BTreeMap<String, Quantity> = BTreeMap::new();
+/// The containers' `of` lists combined for the pod (KEP-753: sidecars run
+/// next to everything started after them).
+fn aggregate_containers(
+    pod: &v1::Pod,
+    of: fn(&v1::ResourceRequirements) -> Option<&BTreeMap<String, Quantity>>,
+) -> BTreeMap<String, Quantity> {
+    let mut sum: BTreeMap<String, Quantity> = BTreeMap::new();
     for c in pod.spec.containers.iter().flatten() {
-        if let Some(m) = c.resources.requests.as_ref() {
-            add_qty_map(&mut reqs, m);
+        if let Some(m) = of(&c.resources) {
+            add_qty_map(&mut sum, m);
         }
     }
     let mut sidecars: BTreeMap<String, Quantity> = BTreeMap::new();
     let mut init_max: BTreeMap<String, Quantity> = BTreeMap::new();
     for c in &pod.spec.init_containers {
         if is_sidecar(c) {
-            if let Some(m) = c.resources.requests.as_ref() {
-                add_qty_map(&mut reqs, m);
+            if let Some(m) = of(&c.resources) {
+                add_qty_map(&mut sum, m);
                 add_qty_map(&mut sidecars, m);
             }
             max_qty_map(&mut init_max, &sidecars);
         } else {
             let mut combined = sidecars.clone();
-            if let Some(m) = c.resources.requests.as_ref() {
+            if let Some(m) = of(&c.resources) {
                 add_qty_map(&mut combined, m);
             }
             max_qty_map(&mut init_max, &combined);
         }
     }
-    max_qty_map(&mut reqs, &init_max);
+    max_qty_map(&mut sum, &init_max);
+    sum
+}
+
+/// Upstream v1.38 `component-helpers/resource.PodLimits`: cpu / memory are
+/// left out unless every init and app container sets a non-zero limit (one
+/// without is unlimited, and so is the pod); `spec.resources.limits` replace
+/// the containers' ones; overhead is added to every non-zero limit.
+#[must_use]
+pub fn pod_limits_list(pod: &v1::Pod) -> BTreeMap<String, Quantity> {
+    let mut limits = aggregate_containers(pod, |r| r.limits.as_ref());
+    for name in ["cpu", "memory"] {
+        let all_set = pod
+            .spec
+            .init_containers
+            .iter()
+            .chain(pod.spec.containers.iter().flatten())
+            .all(|c| {
+                let limit = c.resources.limits.as_ref().and_then(|m| m.get(name));
+                limit.is_some_and(|q| !q.is_zero())
+            });
+        if !all_set {
+            limits.remove(name);
+        }
+    }
+    let pod_level = pod.spec.resources.as_deref();
+    for (k, v) in pod_level
+        .and_then(|r| r.limits.as_ref())
+        .into_iter()
+        .flatten()
+    {
+        if is_supported_pod_level_resource(k) {
+            limits.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in pod.spec.overhead.iter().flatten() {
+        if let Some(sum) = limits
+            .get(k)
+            .filter(|cur| !cur.is_zero())
+            .and_then(|cur| cur.checked_add(v))
+        {
+            limits.insert(k.clone(), sum);
+        }
+    }
+    limits
+}
+
+/// Upstream `component-helpers/resource.PodRequests` as a `ResourceList`
+/// (`Pod.status.allocatedResources` under
+/// `InPlacePodLevelResourcesVerticalScaling`, preserving exact pod-level
+/// `Quantity` formatting and `omitempty` → `None` when empty).
+#[must_use]
+pub fn pod_requests_list(pod: &v1::Pod) -> Option<BTreeMap<String, Quantity>> {
+    let mut reqs = aggregate_containers(pod, |r| r.requests.as_ref());
     if is_pod_level_requests_set(pod) {
         if let Some(m) = pod
             .spec
@@ -152,6 +205,39 @@ pub fn pod_requests_list(pod: &v1::Pod) -> Option<BTreeMap<String, Quantity>> {
         add_qty_map(&mut reqs, o);
     }
     (!reqs.is_empty()).then_some(reqs)
+}
+
+/// `Pod.status.resources` of a pod with `spec.resources` (upstream v1.38
+/// `getEffectiveAllocatedResources`): what the whole pod may use, i.e. the
+/// containers' aggregate where `spec.resources` is silent, overhead included.
+/// `actuated` are the pod-level resources its cgroup has now: those that
+/// differ from the `allocated` ones (a resize in progress) are reported as
+/// they are. `None` for a pod that has no cgroup (any more).
+#[must_use]
+pub fn effective_pod_resources(
+    pod: &v1::Pod,
+    allocated: Option<&ContainerAlloc>,
+    actuated: Option<&ContainerAlloc>,
+) -> v1::ResourceRequirements {
+    let limits = pod_limits_list(pod);
+    let mut r = v1::ResourceRequirements {
+        requests: pod_requests_list(pod),
+        limits: (!limits.is_empty()).then_some(limits),
+        ..v1::ResourceRequirements::default()
+    };
+    if let (Some(want), Some(now)) = (allocated, actuated) {
+        let mut shown = ContainerAlloc::of(&r);
+        if !want.same_cpu(now) {
+            shown.cpu_request.clone_from(&now.cpu_request);
+            shown.cpu_limit.clone_from(&now.cpu_limit);
+        }
+        if !want.same_memory(now) {
+            shown.memory_request.clone_from(&now.memory_request);
+            shown.memory_limit.clone_from(&now.memory_limit);
+        }
+        shown.apply(&mut r);
+    }
+    r
 }
 
 /// cgroup limits for one container, inheriting `pod_resources.limits.{cpu,memory}`
@@ -198,30 +284,7 @@ pub fn guaranteed_pod_cgroup_alloc(pod: &v1::Pod) -> Option<ContainerAlloc> {
     if is_pod_level_resources_set(pod) || qos_class(pod) != "Guaranteed" {
         return None;
     }
-    let mut lims: BTreeMap<String, Quantity> = BTreeMap::new();
-    for c in pod.spec.containers.iter().flatten() {
-        if let Some(m) = c.resources.limits.as_ref() {
-            add_qty_map(&mut lims, m);
-        }
-    }
-    let mut sidecars: BTreeMap<String, Quantity> = BTreeMap::new();
-    let mut init_max: BTreeMap<String, Quantity> = BTreeMap::new();
-    for c in &pod.spec.init_containers {
-        if is_sidecar(c) {
-            if let Some(m) = c.resources.limits.as_ref() {
-                add_qty_map(&mut lims, m);
-                add_qty_map(&mut sidecars, m);
-            }
-            max_qty_map(&mut init_max, &sidecars);
-        } else {
-            let mut combined = sidecars.clone();
-            if let Some(m) = c.resources.limits.as_ref() {
-                add_qty_map(&mut combined, m);
-            }
-            max_qty_map(&mut init_max, &combined);
-        }
-    }
-    max_qty_map(&mut lims, &init_max);
+    let mut lims = aggregate_containers(pod, |r| r.limits.as_ref());
     if let Some(o) = pod.spec.overhead.as_ref() {
         add_qty_map(&mut lims, o);
     }
@@ -376,6 +439,73 @@ mod tests {
             },
             ..v1::Container::default()
         }
+    }
+
+    /// Upstream v1.38 `TestPodLimits` (`PodLevelResourcesFixInitContainerLimits`).
+    #[test]
+    fn pod_limits_list_omits_a_limit_some_container_does_not_set() {
+        let mut p = v1::Pod::default();
+        p.spec.containers = Some(vec![ctr("a", "1", "100Mi"), ctr("b", "2", "50Mi")]);
+        p.spec.init_containers = vec![ctr("init", "4", "20Mi")];
+        let limits = |p: &v1::Pod| -> Vec<(String, String)> {
+            pod_limits_list(p)
+                .into_iter()
+                .map(|(k, v)| (k, v.as_str().to_owned()))
+                .collect()
+        };
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        assert_eq!(limits(&p), [pair("cpu", "4"), pair("memory", "150Mi")]);
+
+        p.spec.overhead = Some(BTreeMap::from([
+            ("cpu".to_owned(), q("1")),
+            ("memory".to_owned(), q("50Mi")),
+        ]));
+        assert_eq!(limits(&p), [pair("cpu", "5"), pair("memory", "200Mi")]);
+
+        // An init container without a cpu limit and one with `0` memory.
+        p.spec.init_containers = vec![ctr("init", "4", "0")];
+        if let Some(l) = p.spec.init_containers[0].resources.limits.as_mut() {
+            l.remove("cpu");
+        }
+        assert_eq!(limits(&p), []);
+
+        p.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            limits: Some(BTreeMap::from([("memory".to_owned(), q("1Gi"))])),
+            ..v1::ResourceRequirements::default()
+        }));
+        assert_eq!(limits(&p), [pair("memory", "1074Mi")]);
+    }
+
+    /// Upstream v1.38 `TestConvertToAPIPodLevelResourcesStatus`.
+    #[test]
+    fn effective_pod_resources_fill_in_the_containers_and_show_a_resize() {
+        let mut p = v1::Pod::default();
+        p.spec.containers = Some(vec![ctr("a", "1", "100Mi")]);
+        p.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            limits: Some(BTreeMap::from([("cpu".to_owned(), q("3"))])),
+            ..v1::ResourceRequirements::default()
+        }));
+        let show = |r: &v1::ResourceRequirements| {
+            let a = ContainerAlloc::of(r);
+            [a.cpu_request, a.cpu_limit, a.memory_request, a.memory_limit]
+                .map(|x| x.map(|x| x.as_str().to_owned()).unwrap_or_default())
+        };
+        let allocated = ContainerAlloc {
+            cpu_limit: Some(q("3")),
+            ..ContainerAlloc::default()
+        };
+        let settled = ["1", "3", "100Mi", "100Mi"];
+        for actuated in [None, Some(&allocated)] {
+            let r = effective_pod_resources(&p, Some(&allocated), actuated);
+            assert_eq!(show(&r), settled);
+        }
+        let before = ContainerAlloc {
+            cpu_request: Some(q("1")),
+            cpu_limit: Some(q("2")),
+            ..ContainerAlloc::default()
+        };
+        let r = effective_pod_resources(&p, Some(&allocated), Some(&before));
+        assert_eq!(show(&r), ["1", "2", "100Mi", "100Mi"]);
     }
 
     #[test]

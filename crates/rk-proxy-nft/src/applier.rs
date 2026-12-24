@@ -36,6 +36,7 @@ use crate::transaction::{
     encode_endpoint_small_key, encode_hairpin_v4, encode_hairpin_v6, fits_in_single_batch,
     normalize_ops_into_single_txn, pack_op_groups_into_batches, pack_ops_into_batches,
 };
+use crate::udp_committed::UdpCommitted;
 use crate::wire::{
     BaseChainHook, ICMP_PORT_UNREACH, IPS_DST_NAT, NF_ACCEPT, NF_DROP, NF_INET_FORWARD,
     NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING, NFPROTO_IPV4, NFPROTO_IPV6,
@@ -741,12 +742,17 @@ pub struct ProxyNftApplier<B> {
     localhost_node_ports: bool,
     conntrack_cleaner: Option<Box<dyn ConntrackCleaner>>,
     /// RC16FC-07: the upstream cleanup filter of the last committed state
-    /// ([`UdpStaleFilter::for_state`]), `None` before this applier's first
+    /// ([`UdpCommitted::for_state`]), `None` before this applier's first
     /// commit. R5-1: an apply that fails keeps it (a definite failure leaves
     /// the old generation live; an uncertain or partial one sets
     /// `needs_full_resync`, and no cleanup runs until a full sync commits and
     /// replaces it).
-    udp_committed: Option<UdpStaleFilter>,
+    udp_committed: Option<UdpCommitted>,
+    /// Frontends of the UDP Service ports deleted since the last completed
+    /// cleanup of their family ([`UdpCommitted::deleted_frontends`]). Upstream
+    /// hands each sync's deleted ports to that sync's cleanup only; here they
+    /// wait until a cleanup completes, so a deferred or failed one loses none.
+    udp_deleted: BTreeSet<(IpAddr, u16)>,
     /// RC16FC-07-R9: the UDP EndpointSlice digest of the last apply attempt,
     /// `None` before the first. Upstream compares each sync's EndpointSlices
     /// with the previous sync's, whether that one succeeded or not (the
@@ -759,7 +765,8 @@ pub struct ProxyNftApplier<B> {
     /// (`true` in a new applier), and when an apply attempt sees a UDP
     /// EndpointSlice change of that family ([`UdpSliceDigest`]: upstream's
     /// `ConntrackCleanupRequired`, endpointschangetracker.go:211-229, run by
-    /// `nftables/proxier.go:1916-1919`). It stays set after a failed sync or
+    /// `nftables/proxier.go:1916-1919`), or when a commit drops a UDP Service
+    /// port ([`Self::adopt_udp`]). It stays set after a failed sync or
     /// cleanup, and only a completed cleanup of that family clears it.
     ///
     /// The retry after a failure is a deliberate closure of upstream's
@@ -917,6 +924,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             localhost_node_ports: false,
             conntrack_cleaner,
             udp_committed: None,
+            udp_deleted: BTreeSet::new(),
             udp_slices_seen: None,
             udp_reconcile_due: [true, true],
             udp_last_reconcile: None,
@@ -1320,7 +1328,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     pub fn sync_full(&mut self, state: &ProxyState) -> Result<ApplyReport, NftError> {
         validate_ifname(&state.config.tailscale.interface)?;
         self.note_udp_slices(state);
-        let udp_target = UdpStaleFilter::for_state(state);
+        let udp_target = UdpCommitted::for_state(state);
 
         // Probe kernel `nf_tables` availability via the fixed `NFT_MSG_GETGEN` request on
         // startup so missing nftables (`EINVAL` -> `Unsupported`) aborts immediately!
@@ -1507,7 +1515,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // IMMEDIATELY adopt the committed new generation/tracker/config right after cutover!
         self.adopt_state_config(&state.config);
         self.tracker = next_tracker;
-        self.udp_committed = Some(udp_target);
+        self.adopt_udp(udp_target);
         self.pending_cleanup.verify_active_gen = false;
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
@@ -1585,7 +1593,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         };
         let caps = self.backend.capabilities();
         let ipv6 = caps.supports_ipv6();
-        let udp_target = UdpStaleFilter::for_state(target_state);
+        let udp_target = UdpCommitted::for_state(target_state);
 
         let mut staged = StagedPlan::default();
         let mut patch = StagedTrackerPatch::new(self.tracker.gen_counter);
@@ -1684,7 +1692,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
 
         if staged.is_empty() {
-            self.udp_committed = Some(udp_target);
+            self.adopt_udp(udp_target);
             let mut commit = CommitStats::default();
             if let Err(cleanup_err) = self.flush_pending_cleanup(&mut commit) {
                 if self.tracker.needs_full_resync {
@@ -1722,7 +1730,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // IMMEDIATELY commit the staged O(Δ) tracker patch right after cutover!
         patch.commit(&mut self.tracker, diff, ipv6);
-        self.udp_committed = Some(udp_target);
+        self.adopt_udp(udp_target);
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
@@ -2099,7 +2107,32 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.udp_slices_seen = Some(target.udp_slices);
     }
 
-    /// RC16FC-07-R9: upstream `CleanStaleEntries` (v1.37.3
+    /// `target` is live. The frontends of every UDP Service port it dropped
+    /// are due for a cleanup of their family (upstream v1.38
+    /// `ServicePortMap.Update`, servicechangetracker.go:193-210, and
+    /// `nftables/proxier.go:1872-1875`).
+    fn adopt_udp(&mut self, target: UdpCommitted) {
+        let previous = self.udp_committed.replace(target);
+        let (Some(previous), Some(next)) = (previous, &self.udp_committed) else {
+            return;
+        };
+        // What no cleanup will ever run for is not collected.
+        if self.conntrack_cleaner.is_none() {
+            return;
+        }
+        let ipv6 = self.backend.capabilities().supports_ipv6();
+        for (ip, port) in previous.deleted_frontends(next) {
+            if ip.is_ipv6() && !ipv6 {
+                continue;
+            }
+            self.udp_deleted.insert((ip, port));
+            if let Some(due) = self.udp_reconcile_due.get_mut(family_index(ip.is_ipv6())) {
+                *due = true;
+            }
+        }
+    }
+
+    /// RC16FC-07-R9: upstream `CleanStaleEntries` (v1.38
     /// `pkg/proxy/conntrack/cleanup.go`) for each family whose cleanup is due
     /// ([`Self::udp_reconcile_due`]): one dump, deleting every UDP entry the
     /// committed state's [`UdpStaleFilter`] finds stale. A family without
@@ -2145,7 +2178,15 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 continue;
             }
             // R6-2: only the triggered family is dumped.
-            let filter = committed.for_family(is_ipv6);
+            let mut filter = committed.filter.for_family(is_ipv6);
+            // Upstream reads the deleted ports before the live ones
+            // (cleanup.go:70-84): each maps to no serving endpoint, whatever
+            // EndpointSlices linger, unless a live Service took the address.
+            for &(ip, port) in &self.udp_deleted {
+                if ip.is_ipv6() == is_ipv6 {
+                    filter.add_ip_frontend(ip, port, []);
+                }
+            }
             if !filter.is_empty() {
                 self.udp_last_reconcile = Some(now);
                 if let Err(err) = cleaner.reconcile_udp(&filter) {
@@ -2153,6 +2194,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     continue;
                 }
             }
+            self.udp_deleted.retain(|(ip, _)| ip.is_ipv6() != is_ipv6);
             if let Some(due) = self.udp_reconcile_due.get_mut(i) {
                 *due = false;
             }
