@@ -5,10 +5,12 @@
 use crate::fixtures;
 
 use rk_api_core::core_v1::{
-    Container, ExecAction, GRPCAction, HTTPGetAction, HTTPHeader, Lifecycle, LifecycleHandler, Pod,
-    PodOS, Probe, ProbeHandler, SleepAction, TCPSocketAction,
+    ConfigMapVolumeSource, Container, EmptyDirVolumeSource, ExecAction, GRPCAction, HTTPGetAction,
+    HTTPHeader, Lifecycle, LifecycleHandler, Pod, PodOS, PodSecurityContext, Probe, ProbeHandler,
+    SeccompProfile, SecretVolumeSource, SecurityContext, SleepAction, TCPSocketAction, Volume,
+    VolumeSource,
 };
-use rk_api_core::validation::{ErrorList, validate_pod, validate_probe};
+use rk_api_core::validation::{ErrorList, validate_pod, validate_pod_update, validate_probe};
 use rk_api_meta::IntOrString;
 use rk_api_meta::validation::FieldPath;
 
@@ -298,5 +300,163 @@ fn lifecycle_hooks_are_validated() {
             ..LifecycleHandler::default()
         }),
         ".httpGet.port: Invalid value: 0: must be between 1 and 65535, inclusive",
+    );
+}
+
+fn volume_errs(source: VolumeSource) -> ErrorList {
+    validate_pod(&pod_with(|p| {
+        p.spec.volumes.push(Volume {
+            name: "extra".to_owned(),
+            volume_source: source,
+        });
+    }))
+}
+
+/// `TestValidateEmptyDirVolumeMode`.
+#[test]
+fn empty_dir_volume_mode() {
+    let set = |mode: Option<i32>| {
+        volume_errs(VolumeSource {
+            empty_dir: Some(Box::new(EmptyDirVolumeSource {
+                mode,
+                ..EmptyDirVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        })
+    };
+    for (case, ok) in [
+        ("nil mode (unset)", None),
+        ("valid mode 0", Some(0)),
+        ("valid mode 0750", Some(0o750)),
+        ("valid mode 0777", Some(0o777)),
+        ("valid mode 01000 (sticky only)", Some(0o1000)),
+        ("valid mode 01777 (max)", Some(0o1777)),
+    ] {
+        assert_msgs(case, &set(ok), &[]);
+    }
+    for (case, bad) in [
+        ("invalid mode negative", -1),
+        ("invalid mode 02000", 0o2000),
+    ] {
+        assert_msgs(
+            case,
+            &set(Some(bad)),
+            &[&format!(
+                "spec.volumes[1].emptyDir.mode: Invalid value: {bad}: must be a number between 0 and 01777 (octal), both inclusive"
+            )],
+        );
+    }
+}
+
+/// `defaultUser` of Secret and ConfigMap volumes.
+#[test]
+fn atomic_write_volume_default_user() {
+    let secret = |user| {
+        volume_errs(VolumeSource {
+            secret: Some(Box::new(SecretVolumeSource {
+                secret_name: "s".to_owned(),
+                default_user: Some(user),
+                ..SecretVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        })
+    };
+    let config_map = |user| {
+        let mut cm = ConfigMapVolumeSource {
+            default_user: Some(user),
+            ..ConfigMapVolumeSource::default()
+        };
+        "c".clone_into(&mut cm.local_object_reference.name);
+        volume_errs(VolumeSource {
+            config_map: Some(Box::new(cm)),
+            ..VolumeSource::default()
+        })
+    };
+    for ok in [0, 1001, 2_147_483_647] {
+        assert_msgs("valid defaultUser", &secret(ok), &[]);
+        assert_msgs("valid defaultUser", &config_map(ok), &[]);
+    }
+    for bad in [2_147_483_648, -1] {
+        let body = format!(
+            "defaultUser: Invalid value: {bad}: must be between 0 and 2147483647, inclusive"
+        );
+        assert_msgs(
+            "secret",
+            &secret(bad),
+            &[&format!("spec.volumes[1].secret.{body}")],
+        );
+        assert_msgs(
+            "configMap",
+            &config_map(bad),
+            &[&format!("spec.volumes[1].configMap.{body}")],
+        );
+    }
+}
+
+/// `TestValidateSeccompProfileFieldOCI` with the `SecurityProfileOCI` gate off.
+#[test]
+fn seccomp_oci_is_refused() {
+    let oci = || {
+        Some(Box::new(SeccompProfile {
+            type_: "OCI".to_owned(),
+            ..SeccompProfile::default()
+        }))
+    };
+    let errs = validate_pod(&pod_with(|p| {
+        p.spec.security_context = Some(Box::new(PodSecurityContext {
+            seccomp_profile: oci(),
+            ..PodSecurityContext::default()
+        }));
+        main_container(p).security_context = Some(Box::new(SecurityContext {
+            seccomp_profile: oci(),
+            ..SecurityContext::default()
+        }));
+    }));
+    let body = "securityContext.seccompProfile.type: Unsupported value: \"OCI\": supported values: \"Localhost\", \"RuntimeDefault\", \"Unconfined\"";
+    assert_msgs(
+        "type OCI with the feature disabled",
+        &errs,
+        &[
+            &format!("spec.containers[0].{body}"),
+            &format!("spec.{body}"),
+        ],
+    );
+}
+
+/// `TestValidatePodNetwork` with the `NetworkIsolatedPods` gate off.
+#[test]
+fn isolated_pod_network_is_refused() {
+    let gate = "spec.podNetwork: Forbidden: the NetworkIsolatedPods feature gate is disabled";
+    let isolated = |host_network| {
+        validate_pod(&pod_with(|p| {
+            p.spec.pod_network = Some("Isolated".to_owned());
+            p.spec.host_network = host_network;
+            if host_network {
+                main_container(p).ports[0].host_port = 8080;
+            }
+        }))
+    };
+    assert_msgs("gate disabled", &isolated(false), &[gate]);
+    assert_msgs(
+        "gate disabled, host network",
+        &isolated(true),
+        &[
+            gate,
+            "spec.podNetwork: Forbidden: may not be set when hostNetwork is true",
+        ],
+    );
+}
+
+/// `updatablePodSpecFields` names the fields a gated Pod may still change.
+#[test]
+fn pod_update_message_lists_every_updatable_field() {
+    let old = fixtures::pod();
+    let new = pod_with(|p| p.spec.hostname = "other".to_owned());
+    assert_msgs(
+        "immutable field",
+        &validate_pod_update(&new, &old),
+        &[
+            "spec: Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),`spec.schedulingGates` (only deletions of existing scheduling gates),`spec.nodeSelector` (only additions, and only while the pod has scheduling gates),`spec.affinity.nodeAffinity` (only while the pod has scheduling gates)",
+        ],
     );
 }

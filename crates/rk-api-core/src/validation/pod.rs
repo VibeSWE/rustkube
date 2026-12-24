@@ -21,7 +21,7 @@ use super::misc::validate_tolerations;
 use super::options::{
     PodValidationOptions, has_invalid_pod_deletion_cost, is_valid_pod_deletion_cost,
 };
-use super::{FILE_MODE_ERROR_MSG, validate_protocol};
+use super::{EMPTY_DIR_MODE_ERROR_MSG, FILE_MODE_ERROR_MSG, validate_protocol};
 use crate::core_v1::{
     Affinity, AppArmorProfile, ClusterTrustBundleProjection, ConfigMapKeySelector, Container,
     ContainerPort, ContainerResizePolicy, ContainerRestartRule, DownwardAPIVolumeFile,
@@ -30,8 +30,9 @@ use crate::core_v1::{
     ObjectFieldSelector, Pod, PodCertificateProjection, PodDNSConfig, PodOS, PodSecurityContext,
     PodSpec, PodTemplate, PodTemplateSpec, PreferredSchedulingTerm, ProjectedVolumeSource,
     ResourceClaim, ResourceFieldSelector, ResourceRequirements, SeccompProfile, SecretKeySelector,
-    SecurityContext, ServiceAccountTokenProjection, Toleration, TopologySpreadConstraint, Volume,
-    VolumeDevice, VolumeMount, VolumeSource, WindowsSecurityContextOptions,
+    SecurityContext, SecurityProfileOCI, ServiceAccountTokenProjection, Toleration,
+    TopologySpreadConstraint, Volume, VolumeDevice, VolumeMount, VolumeSource,
+    WindowsSecurityContextOptions,
 };
 use crate::semantic_eq;
 
@@ -1158,6 +1159,24 @@ fn validate_id(id: Option<i64>, path: &FieldPath) -> ErrorList {
     }
 }
 
+/// `json.Marshal(*core.SecurityProfileOCI)` (internal type: Go field names).
+fn oci_profile_json(o: &SecurityProfileOCI) -> String {
+    let base = o.base_profile.as_deref().map_or_else(
+        || "null".to_owned(),
+        |b| {
+            let lp = b
+                .localhost_profile
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), json_quote);
+            format!(
+                "{{\"Type\":{},\"LocalhostProfile\":{lp}}}",
+                json_quote(&b.type_)
+            )
+        },
+    );
+    format!("{{\"Ref\":{},\"BaseProfile\":{base}}}", json_quote(&o.ref_))
+}
+
 /// `json.Marshal(*core.SeccompProfile)` (internal type: Go field names).
 fn seccomp_profile_json(sp: &SeccompProfile) -> String {
     let lp = sp
@@ -1165,12 +1184,17 @@ fn seccomp_profile_json(sp: &SeccompProfile) -> String {
         .as_deref()
         .map_or_else(|| "null".to_owned(), json_quote);
     format!(
-        "{{\"Type\":{},\"LocalhostProfile\":{lp}}}",
-        json_quote(&sp.type_)
+        "{{\"Type\":{},\"LocalhostProfile\":{lp},\"OCI\":{}}}",
+        json_quote(&sp.type_),
+        sp.oci
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), oci_profile_json),
     )
 }
 
-/// `validateSeccompProfileField`.
+/// `validateSeccompProfileField`. `type: OCI` needs the `SecurityProfileOCI`
+/// gate (alpha, off in v1.38), so no stored object uses it and it is refused
+/// like any unknown type.
 fn validate_seccomp_profile(sp: Option<&SeccompProfile>, path: &FieldPath) -> ErrorList {
     const TYPES: [&str; 3] = ["Localhost", "RuntimeDefault", "Unconfined"];
     let mut errs = ErrorList::new();
@@ -2849,6 +2873,13 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
                 "SizeLimit field must be a valid resource quantity",
             ));
         }
+        if let Some(m) = e.mode.filter(|m| !(0..=0o1777).contains(m)) {
+            errs.push(FieldError::invalid(
+                &path.child("emptyDir").child("mode"),
+                m,
+                EMPTY_DIR_MODE_ERROR_MSG,
+            ));
+        }
     }
     if let Some(x) = s.secret.as_deref() {
         let p = path.child("secret");
@@ -2856,6 +2887,7 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
             errs.push(FieldError::required(&p.child("secretName"), ""));
         }
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
+        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
         errs.append(validate_items(&x.items, &p.child("items")));
     }
     if let Some(x) = s.config_map.as_deref() {
@@ -2864,6 +2896,7 @@ fn validate_volume_source_fields(s: &VolumeSource, path: &FieldPath) -> ErrorLis
             errs.push(FieldError::required(&p.child("name"), ""));
         }
         errs.append(validate_mode(x.default_mode, &p.child("defaultMode")));
+        errs.append(validate_id(x.default_user, &p.child("defaultUser")));
         errs.append(validate_items(&x.items, &p.child("items")));
     }
     errs.append(validate_other_sources(s, path));
@@ -3978,6 +4011,29 @@ pub fn validate_host_users(
     errs
 }
 
+/// `validatePodNetwork` with the `NetworkIsolatedPods` gate off (alpha in
+/// v1.38). `podNetwork: Default` never gets here (it is dropped like any
+/// gated-off field), but `Isolated` is refused rather than dropped: a silent
+/// drop would attach a Pod that asked for isolation to the Pod network.
+fn validate_pod_network(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if spec.pod_network.is_none() {
+        return errs;
+    }
+    let p = path.child("podNetwork");
+    errs.push(FieldError::forbidden(
+        &p,
+        "the NetworkIsolatedPods feature gate is disabled",
+    ));
+    if spec.host_network {
+        errs.push(FieldError::forbidden(
+            &p,
+            "may not be set when hostNetwork is true",
+        ));
+    }
+    errs
+}
+
 /// `validateFileKeyRefVolumes` (`pkg/apis/core/validation/validation.go:4082-4117`):
 /// every `env[*].valueFrom.fileKeyRef.volumeName` across `initContainers`,
 /// `containers`, and `ephemeralContainers` must name an existing `emptyDir`
@@ -4143,6 +4199,7 @@ pub fn validate_pod_spec_with_options(
     errs.append(validate_windows_host_process_pod(spec, path));
     errs.append(validate_host_users(spec, opts, path));
     errs.append(validate_pod_host_name(spec, path));
+    errs.append(validate_pod_network(spec, path));
     errs.append(validate_pod_spec_scalars(spec, path));
     if !spec.host_aliases.is_empty() {
         errs.append(validate_host_aliases(
@@ -4444,8 +4501,18 @@ pub fn validate_pod(pod: &Pod) -> ErrorList {
 // Pod update.
 // ---------------------------------------------------------------------------
 
-/// The updatable-field list of upstream's generic spec-change message.
-const POD_UPDATE_FORBIDDEN: &str = "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)";
+/// Upstream's generic spec-change message with `updatablePodSpecFields`.
+const POD_UPDATE_FORBIDDEN: &str = concat!(
+    "pod updates may not change fields other than ",
+    "`spec.containers[*].image`,",
+    "`spec.initContainers[*].image`,",
+    "`spec.activeDeadlineSeconds`,",
+    "`spec.tolerations` (only additions to existing tolerations),",
+    "`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),",
+    "`spec.schedulingGates` (only deletions of existing scheduling gates),",
+    "`spec.nodeSelector` (only additions, and only while the pod has scheduling gates),",
+    "`spec.affinity.nodeAffinity` (only while the pod has scheduling gates)",
+);
 
 /// `ValidateContainerUpdates`: same count; images non-empty and trimmed.
 /// Returns `true` when validation must stop (containers added / removed).

@@ -3433,11 +3433,15 @@ fn resource_specific_immutable_diagnostic(
 
 /// Pod-only update-immutability diagnostics (`ValidatePodUpdate`, R9 P1-5,
 /// R10 P1-5), each restricted to its validator field path.
-const POD_UPDATE_SPEC_DIAGNOSTIC: &str = "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)";
+///
+/// v1.38 lists three more updatable fields than v1.37; a mirror target may be
+/// either version.
+const POD_UPDATE_SPEC_DIAGNOSTIC: &str = "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),`spec.schedulingGates` (only deletions of existing scheduling gates),`spec.nodeSelector` (only additions, and only while the pod has scheduling gates),`spec.affinity.nodeAffinity` (only while the pod has scheduling gates)";
+const POD_UPDATE_SPEC_DIAGNOSTIC_V137: &str = "pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative)";
 
 fn pod_immutable_diagnostic(field: &str, detail: &str) -> bool {
     match detail {
-        POD_UPDATE_SPEC_DIAGNOSTIC => field == "spec",
+        POD_UPDATE_SPEC_DIAGNOSTIC | POD_UPDATE_SPEC_DIAGNOSTIC_V137 => field == "spec",
         "pod updates may not add or remove containers" => {
             matches!(field, "spec.containers" | "spec.initContainers")
         }
@@ -3476,7 +3480,7 @@ fn node_immutable_diagnostic(field: &str, detail: &str) -> bool {
             matches!(field, "spec.podCIDRs" | "spec.podCIDR")
         }
         "field cannot be modified once set" | "field cannot be cleared once set" => {
-            field == "spec.providerID"
+            matches!(field, "spec.providerID" | "spec.podCIDRs")
         }
         "may not be updated" => field == "spec.externalID",
         _ => false,
@@ -4578,6 +4582,12 @@ mod tests {
             (
                 &pod,
                 "FieldValueForbidden",
+                "spec",
+                "Forbidden: pod updates may not change fields other than `spec.containers[*].image`,`spec.initContainers[*].image`,`spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),`spec.terminationGracePeriodSeconds` (allow it to be set to 1 if it was previously negative),`spec.schedulingGates` (only deletions of existing scheduling gates),`spec.nodeSelector` (only additions, and only while the pod has scheduling gates),`spec.affinity.nodeAffinity` (only while the pod has scheduling gates)",
+            ),
+            (
+                &pod,
+                "FieldValueForbidden",
                 "spec.tolerations",
                 "Forbidden: existing toleration can not be modified except its tolerationSeconds",
             ),
@@ -4592,6 +4602,12 @@ mod tests {
                 "FieldValueForbidden",
                 "spec.podCIDRs",
                 "Forbidden: node updates may not change podCIDR except from \"\" to valid",
+            ),
+            (
+                &node,
+                "FieldValueInvalid",
+                "spec.podCIDRs",
+                "Invalid value: null: field cannot be cleared once set",
             ),
             (
                 &node,
