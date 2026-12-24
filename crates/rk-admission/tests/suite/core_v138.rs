@@ -473,38 +473,43 @@ fn limit_ranger_validate_persistent_volume_claim_update() {
     // Both quantities round to 1073741824001m; compared exactly the request
     // is above the max.
     let fractional_max = item(LIMIT_TYPE_PVC, &[], &[("storage", "1073741824.0001")], &[]);
+    let both: &[&LimitRangeItem] = &[&one_to_ten, &at_least_one_ti];
+    let one_to_ten: &[&LimitRangeItem] = &[&one_to_ten];
+    let at_least_one_ti: &[&LimitRangeItem] = &[&at_least_one_ti];
+    let with_foo: &[&LimitRangeItem] = &[&with_foo];
+    let fractional_max: &[&LimitRangeItem] = &[&fractional_max];
     let cases = [
         case(
             "create above max",
-            &[&one_to_ten],
+            one_to_ten,
             None,
             &[("storage", "100Gi")],
             Some("maximum storage usage per PersistentVolumeClaim is 10Gi, but request is 100Gi"),
         ),
         case(
             "create below min",
-            &[&one_to_ten],
+            one_to_ten,
             None,
             &[("storage", "500Mi")],
             Some("minimum storage usage per PersistentVolumeClaim is 1Gi, but request is 500Mi"),
         ),
         case(
             "create within range",
-            &[&one_to_ten],
+            one_to_ten,
             None,
             &[("storage", "5Gi")],
             None,
         ),
         case(
             "update keeps a stored request above max",
-            &[&one_to_ten],
+            one_to_ten,
             Some(&[("storage", "100Gi")]),
             &[("storage", "100Gi")],
             None,
         ),
         case(
             "create at a fractional request above a fractional max",
-            &[&fractional_max],
+            fractional_max,
             None,
             &[("storage", "1073741824.0009")],
             Some(
@@ -513,14 +518,14 @@ fn limit_ranger_validate_persistent_volume_claim_update() {
         ),
         case(
             "update keeps a stored fractional request above a fractional max",
-            &[&fractional_max],
+            fractional_max,
             Some(&[("storage", "1073741824.0009")]),
             &[("storage", "1073741824.0009")],
             None,
         ),
         case(
             "update moves a stored fractional request to another value above the max",
-            &[&fractional_max],
+            fractional_max,
             Some(&[("storage", "1073741824.0009")]),
             &[("storage", "1073741824.0010")],
             Some(
@@ -529,35 +534,35 @@ fn limit_ranger_validate_persistent_volume_claim_update() {
         ),
         case(
             "update keeps a stored request below min",
-            &[&one_to_ten],
+            one_to_ten,
             Some(&[("storage", "500Mi")]),
             &[("storage", "500Mi")],
             None,
         ),
         case(
             "update spells the same stored request differently",
-            &[&one_to_ten],
+            one_to_ten,
             Some(&[("storage", "20Gi")]),
             &[("storage", "20480Mi")],
             None,
         ),
         case(
             "update changes the request to another value above max",
-            &[&one_to_ten],
+            one_to_ten,
             Some(&[("storage", "100Gi")]),
             &[("storage", "200Gi")],
             Some("maximum storage usage per PersistentVolumeClaim is 10Gi, but request is 200Gi"),
         ),
         case(
             "update changes the request to a value within range",
-            &[&one_to_ten],
+            one_to_ten,
             Some(&[("storage", "100Gi")]),
             &[("storage", "5Gi")],
             None,
         ),
         case(
             "update removes the request",
-            &[&at_least_one_ti],
+            at_least_one_ti,
             Some(&[("storage", "100Gi")]),
             &[],
             Some(
@@ -566,28 +571,28 @@ fn limit_ranger_validate_persistent_volume_claim_update() {
         ),
         case(
             "update adds a request above max",
-            &[&one_to_ten],
+            one_to_ten,
             Some(&[]),
             &[("storage", "100Gi")],
             Some("maximum storage usage per PersistentVolumeClaim is 10Gi, but request is 100Gi"),
         ),
         case(
             "update adds another limited resource next to an unchanged one",
-            &[&with_foo],
+            with_foo,
             Some(&[("storage", "100Gi")]),
             &[("storage", "100Gi"), ("example.com/foo", "2")],
             Some("maximum example.com/foo usage per PersistentVolumeClaim is 1, but request is 2"),
         ),
         case(
             "update keeps a stored request outside two limit ranges",
-            &[&one_to_ten, &at_least_one_ti],
+            both,
             Some(&[("storage", "100Gi")]),
             &[("storage", "100Gi")],
             None,
         ),
         case(
             "update changes a request under two limit ranges",
-            &[&one_to_ten, &at_least_one_ti],
+            both,
             Some(&[("storage", "100Gi")]),
             &[("storage", "2Ti")],
             Some("maximum storage usage per PersistentVolumeClaim is 10Gi, but request is 2Ti"),

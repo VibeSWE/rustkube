@@ -209,7 +209,7 @@ fn pod_resize_changes_memory_backed_volumes_and_pod_level_resources() {
         "volumes": [{"name": "cache", "emptyDir": {"medium": "Memory", "sizeLimit": "32Mi"}}]}});
     let (code, stored) = req(&a, Method::Post, PODS, &pod);
     assert_eq!(code, 201, "{stored}");
-    let mut new = stored.clone();
+    let mut new = stored;
     new["spec"]["volumes"][0]["emptyDir"]["sizeLimit"] = json!("64Mi");
     new["spec"]["resources"] = json!({"requests": {"cpu": "200m"}});
     let (code, resized) = req(&a, Method::Put, &format!("{PODS}/p/resize"), &new);
@@ -240,7 +240,7 @@ fn pod_update_does_not_default_pod_level_resources_again() {
                           "limits": {"cpu": "1", "memory": "128Mi"}});
     assert_eq!(stored["spec"]["resources"], complete);
 
-    let mut dropped = stored.clone();
+    let mut dropped = stored;
     dropped["spec"].as_object_mut().unwrap().remove("resources");
     dropped["metadata"]["labels"] = json!({"a": "b"});
     let (code, updated) = req(&a, Method::Put, &format!("{PODS}/p"), &dropped);
