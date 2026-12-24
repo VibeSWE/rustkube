@@ -8,8 +8,8 @@
  "messages": [
   {"name":"CSIDriver","object":true,"fields": [
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
-   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true},
-   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSIDriverSpec"},"go_type":"v1.CSIDriverSpec"}
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSIDriverSpec"},"go_type":"v1.CSIDriverSpec","optional":true}
   ]},
   {"name":"CSIDriverList","object":true,"fields": [
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
@@ -31,8 +31,8 @@
   ]},
   {"name":"CSINode","object":true,"fields": [
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
-   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true},
-   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSINodeSpec"},"go_type":"v1.CSINodeSpec"},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSINodeSpec"},"go_type":"v1.CSINodeSpec","optional":true},
    {"go":"Status","json":"status","tag":3,"proto_name":"status","type":{"shape":"value","kind":"msg","msg":"storage/v1.CSINodeStatus"},"go_type":"v1.CSINodeStatus","omit_empty":true,"optional":true}
   ]},
   {"name":"CSINodeDriver","fields": [
@@ -41,13 +41,18 @@
    {"go":"TopologyKeys","json":"topologyKeys","tag":3,"proto_name":"topologyKeys","type":{"shape":"list","kind":"str"},"go_type":"[]string","nullable":true,"optional":true,"list_type":"atomic"},
    {"go":"Allocatable","json":"allocatable","tag":4,"proto_name":"allocatable","type":{"shape":"ptr","kind":"msg","msg":"storage/v1.VolumeNodeResources"},"go_type":"*v1.VolumeNodeResources","omit_empty":true,"optional":true}
   ]},
+  {"name":"CSINodeDriverRegistration","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"NodeID","json":"nodeID","tag":2,"proto_name":"nodeID","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]},
   {"name":"CSINodeList","object":true,"fields": [
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
    {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
    {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSINode"},"go_type":"[]v1.CSINode","nullable":true}
   ]},
   {"name":"CSINodeSpec","fields": [
-   {"go":"Drivers","json":"drivers","tag":1,"proto_name":"drivers","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSINodeDriver"},"go_type":"[]v1.CSINodeDriver","nullable":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
+   {"go":"Drivers","json":"drivers","tag":1,"proto_name":"drivers","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSINodeDriver"},"go_type":"[]v1.CSINodeDriver","nullable":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]},
+   {"go":"DriverRegistrations","json":"driverRegistrations","tag":2,"proto_name":"driverRegistrations","type":{"shape":"list","kind":"msg","msg":"storage/v1.CSINodeDriverRegistration"},"go_type":"[]v1.CSINodeDriverRegistration","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
   ]},
   {"name":"CSINodeStatus","fields": [
    {"go":"StorageHealth","json":"storageHealth","tag":1,"proto_name":"storageHealth","type":{"shape":"list","kind":"msg","msg":"storage/v1.StorageHealth"},"go_type":"[]v1.StorageHealth","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
@@ -94,7 +99,7 @@
    {"go":"LastTransitionTime","json":"lastTransitionTime","tag":6,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time","omit_empty":true,"optional":true}
   ]},
   {"name":"TokenRequest","fields": [
-   {"go":"Audience","json":"audience","tag":1,"proto_name":"audience","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Audience","json":"audience","tag":1,"proto_name":"audience","type":{"shape":"value","kind":"str"},"go_type":"string","optional":true},
    {"go":"ExpirationSeconds","json":"expirationSeconds","tag":2,"proto_name":"expirationSeconds","type":{"shape":"ptr","kind":"i64"},"go_type":"*int64","omit_empty":true,"optional":true}
   ]},
   {"name":"VolumeAttachment","object":true,"fields": [
@@ -118,7 +123,7 @@
    {"go":"NodeName","json":"nodeName","tag":3,"proto_name":"nodeName","type":{"shape":"value","kind":"str"},"go_type":"string"}
   ]},
   {"name":"VolumeAttachmentStatus","fields": [
-   {"go":"Attached","json":"attached","tag":1,"proto_name":"attached","type":{"shape":"value","kind":"bool"},"go_type":"bool"},
+   {"go":"Attached","json":"attached","tag":1,"proto_name":"attached","type":{"shape":"value","kind":"bool"},"go_type":"bool","optional":true},
    {"go":"AttachmentMetadata","json":"attachmentMetadata","tag":2,"proto_name":"attachmentMetadata","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true},
    {"go":"AttachError","json":"attachError","tag":3,"proto_name":"attachError","type":{"shape":"ptr","kind":"msg","msg":"storage/v1.VolumeError"},"go_type":"*v1.VolumeError","omit_empty":true,"optional":true},
    {"go":"DetachError","json":"detachError","tag":4,"proto_name":"detachError","type":{"shape":"ptr","kind":"msg","msg":"storage/v1.VolumeError"},"go_type":"*v1.VolumeError","omit_empty":true,"optional":true}

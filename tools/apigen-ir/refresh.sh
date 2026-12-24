@@ -4,7 +4,7 @@
 #   tools/apigen-ir/refresh.sh [--check]
 #
 # Environment:
-#   K8S_TAG      Kubernetes release tag (default: v1.37.4). Must match
+#   K8S_TAG      Kubernetes release tag (default: v1.38.0). Must match
 #                ^v[0-9]+\.[0-9]+\.[0-9]+$ and the k8s.io/api +
 #                k8s.io/apimachinery versions pinned in go.mod (v1.X.Y <-> v0.X.Y);
 #                checked before anything is downloaded or removed.
@@ -15,7 +15,7 @@
 # symlinks) physically inside the repository; this is checked before anything
 # is read, downloaded, removed or written.
 #
-# The 11 upstream OpenAPI v3 documents are verified against the SHA-256 pins in
+# The upstream OpenAPI v3 documents are verified against the SHA-256 pins in
 # apigen/ir/$K8S_TAG/index.json when that index exists (a new release prints
 # fresh digests instead). The extractor runs with GOFLAGS=-mod=readonly, so the
 # Go module graph is exactly go.mod/go.sum. After a refresh, run
@@ -31,7 +31,7 @@ esac
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$here/../.." && pwd)
-tag=${K8S_TAG:-v1.37.4}
+tag=${K8S_TAG:-v1.38.0}
 
 # K8S_TAG becomes a path component (and `rm -rf` target) below: accept only a
 # plain release tag, never `../..` or an absolute path.
@@ -50,10 +50,10 @@ mod_version() {
 }
 api_v=$(mod_version k8s.io/api)
 machinery_v=$(mod_version k8s.io/apimachinery)
-apiext_v=$(mod_version k8s.io/apiextensions-apiserver)
+apiext_v=$(mod_version k8s.io/apiextensions-api)
 agg_v=$(mod_version k8s.io/kube-aggregator)
 if [[ -z "$api_v" || -z "$machinery_v" || -z "$apiext_v" || -z "$agg_v" ]]; then
-    echo "ERROR: go.mod must pin k8s.io/api, k8s.io/apimachinery, k8s.io/apiextensions-apiserver, and k8s.io/kube-aggregator" >&2
+    echo "ERROR: go.mod must pin k8s.io/api, k8s.io/apimachinery, k8s.io/apiextensions-api, and k8s.io/kube-aggregator" >&2
     exit 2
 fi
 if [[ "$api_v" != "$machinery_v" || "$api_v" != "$apiext_v" || "$api_v" != "$agg_v" ]]; then
@@ -138,7 +138,6 @@ files=(
     apis__rbac.authorization.k8s.io__v1_openapi.json
     apis__resource.k8s.io__v1_openapi.json
     apis__resource.k8s.io__v1alpha3_openapi.json
-    apis__resource.k8s.io__v1beta1_openapi.json
     apis__resource.k8s.io__v1beta2_openapi.json
     apis__scheduling.k8s.io__v1_openapi.json
     apis__scheduling.k8s.io__v1alpha3_openapi.json

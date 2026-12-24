@@ -29,7 +29,6 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	resourcev1alpha3 "k8s.io/api/resource/v1alpha3"
-	resourcev1beta1 "k8s.io/api/resource/v1beta1"
 	resourcev1beta2 "k8s.io/api/resource/v1beta2"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
@@ -37,7 +36,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	storagemigrationv1 "k8s.io/api/storagemigration/v1"
 	storagemigrationv1beta1 "k8s.io/api/storagemigration/v1beta1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -67,11 +66,14 @@ type groupSpec struct {
 
 // phase1Groups is the fixed, ordered list of generated groups. meta/v1 comes
 // first so that its message ids (and NAMES) are stable across the others.
-// Dependencies come before dependents (e.g. scheduling/v1alpha3 before batch/v1,
+// Dependencies come before dependents (e.g. scheduling/v1 before apps/v1 and batch/v1,
 // admissionregistration/v1 before admissionregistration/v1beta1 & v1alpha1).
 var phase1Groups = []groupSpec{
 	{"meta/v1", "meta_v1", "meta.k8s.io", "v1", metaPkg, nil, ""},
 	{"core/v1", "core_v1", "", "v1", "k8s.io/api/core/v1", corev1.AddToScheme, "api__v1_openapi.json"},
+	{"scheduling/v1", "scheduling_v1", "scheduling.k8s.io", "v1", "k8s.io/api/scheduling/v1", schedulingv1.AddToScheme, "apis__scheduling.k8s.io__v1_openapi.json"},
+	{"scheduling/v1beta1", "scheduling_v1beta1", "scheduling.k8s.io", "v1beta1", "k8s.io/api/scheduling/v1beta1", schedulingv1beta1.AddToScheme, "apis__scheduling.k8s.io__v1beta1_openapi.json"},
+	{"scheduling/v1alpha3", "scheduling_v1alpha3", "scheduling.k8s.io", "v1alpha3", "k8s.io/api/scheduling/v1alpha3", schedulingv1alpha3.AddToScheme, "apis__scheduling.k8s.io__v1alpha3_openapi.json"},
 	{"apps/v1", "apps_v1", "apps", "v1", "k8s.io/api/apps/v1", appsv1.AddToScheme, "apis__apps__v1_openapi.json"},
 	{"authentication/v1", "authentication_v1", "authentication.k8s.io", "v1", "k8s.io/api/authentication/v1", authenticationv1.AddToScheme, "apis__authentication.k8s.io__v1_openapi.json"},
 	{"authorization/v1", "authorization_v1", "authorization.k8s.io", "v1", "k8s.io/api/authorization/v1", authorizationv1.AddToScheme, "apis__authorization.k8s.io__v1_openapi.json"},
@@ -88,11 +90,7 @@ var phase1Groups = []groupSpec{
 	{"networking/v1", "networking_v1", "networking.k8s.io", "v1", "k8s.io/api/networking/v1", networkingv1.AddToScheme, "apis__networking.k8s.io__v1_openapi.json"},
 	{"policy/v1", "policy_v1", "policy", "v1", "k8s.io/api/policy/v1", policyv1.AddToScheme, "apis__policy__v1_openapi.json"},
 	{"rbac/v1", "rbac_v1", "rbac.authorization.k8s.io", "v1", "k8s.io/api/rbac/v1", rbacv1.AddToScheme, "apis__rbac.authorization.k8s.io__v1_openapi.json"},
-	// Phase-2 remaining built-in Kubernetes v1.37 API groups.
-	// scheduling/v1alpha3 precedes batch/v1 because JobSpec.Scheduling references it.
-	{"scheduling/v1", "scheduling_v1", "scheduling.k8s.io", "v1", "k8s.io/api/scheduling/v1", schedulingv1.AddToScheme, "apis__scheduling.k8s.io__v1_openapi.json"},
-	{"scheduling/v1beta1", "scheduling_v1beta1", "scheduling.k8s.io", "v1beta1", "k8s.io/api/scheduling/v1beta1", schedulingv1beta1.AddToScheme, "apis__scheduling.k8s.io__v1beta1_openapi.json"},
-	{"scheduling/v1alpha3", "scheduling_v1alpha3", "scheduling.k8s.io", "v1alpha3", "k8s.io/api/scheduling/v1alpha3", schedulingv1alpha3.AddToScheme, "apis__scheduling.k8s.io__v1alpha3_openapi.json"},
+	// Phase-2 remaining built-in Kubernetes v1.38 API groups.
 	{"batch/v1", "batch_v1", "batch", "v1", "k8s.io/api/batch/v1", batchv1.AddToScheme, "apis__batch__v1_openapi.json"},
 	{"storage/v1", "storage_v1", "storage.k8s.io", "v1", "k8s.io/api/storage/v1", storagev1.AddToScheme, "apis__storage.k8s.io__v1_openapi.json"},
 	{"node/v1", "node_v1", "node.k8s.io", "v1", "k8s.io/api/node/v1", nodev1.AddToScheme, "apis__node.k8s.io__v1_openapi.json"},
@@ -106,11 +104,10 @@ var phase1Groups = []groupSpec{
 	{"lifecycle/v1alpha1", "lifecycle_v1alpha1", "lifecycle.k8s.io", "v1alpha1", "k8s.io/api/lifecycle/v1alpha1", lifecyclev1alpha1.AddToScheme, "apis__lifecycle.k8s.io__v1alpha1_openapi.json"},
 	{"resource/v1", "resource_v1", "resource.k8s.io", "v1", "k8s.io/api/resource/v1", resourcev1.AddToScheme, "apis__resource.k8s.io__v1_openapi.json"},
 	{"resource/v1beta2", "resource_v1beta2", "resource.k8s.io", "v1beta2", "k8s.io/api/resource/v1beta2", resourcev1beta2.AddToScheme, "apis__resource.k8s.io__v1beta2_openapi.json"},
-	{"resource/v1beta1", "resource_v1beta1", "resource.k8s.io", "v1beta1", "k8s.io/api/resource/v1beta1", resourcev1beta1.AddToScheme, "apis__resource.k8s.io__v1beta1_openapi.json"},
 	{"resource/v1alpha3", "resource_v1alpha3", "resource.k8s.io", "v1alpha3", "k8s.io/api/resource/v1alpha3", resourcev1alpha3.AddToScheme, "apis__resource.k8s.io__v1alpha3_openapi.json"},
 	{"storagemigration/v1", "storagemigration_v1", "storagemigration.k8s.io", "v1", "k8s.io/api/storagemigration/v1", storagemigrationv1.AddToScheme, "apis__storagemigration.k8s.io__v1_openapi.json"},
 	{"storagemigration/v1beta1", "storagemigration_v1beta1", "storagemigration.k8s.io", "v1beta1", "k8s.io/api/storagemigration/v1beta1", storagemigrationv1beta1.AddToScheme, "apis__storagemigration.k8s.io__v1beta1_openapi.json"},
-	{"apiextensions/v1", "apiextensions_v1", "apiextensions.k8s.io", "v1", "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1", apiextensionsv1.AddToScheme, "apis__apiextensions.k8s.io__v1_openapi.json"},
+	{"apiextensions/v1", "apiextensions_v1", "apiextensions.k8s.io", "v1", "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1", apiextensionsv1.AddToScheme, "apis__apiextensions.k8s.io__v1_openapi.json"},
 	{"apiregistration/v1", "apiregistration_v1", "apiregistration.k8s.io", "v1", "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1", apiregistrationv1.AddToScheme, "apis__apiregistration.k8s.io__v1_openapi.json"},
 }
 
@@ -175,7 +172,7 @@ func wellKnownTypes() []wellKnown {
 		{reflect.TypeOf(resource.Quantity{}), "quantity", "k8s.io.apimachinery.pkg.api.resource.Quantity", "canonical quantity string"},
 		{reflect.TypeOf(intstr.IntOrString{}), "int_or_string", "k8s.io.apimachinery.pkg.util.intstr.IntOrString", "JSON number or string"},
 		{reflect.TypeOf(runtime.RawExtension{}), "raw_extension", "k8s.io.apimachinery.pkg.runtime.RawExtension", "embedded raw JSON object"},
-		{reflect.TypeOf(apiextensionsv1.JSON{}), "json", "k8s.io.apiextensions_apiserver.pkg.apis.apiextensions.v1.JSON", "arbitrary raw JSON value or null"},
+		{reflect.TypeOf(apiextensionsv1.JSON{}), "json", "k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.JSON", "arbitrary raw JSON value or null"},
 		{reflect.TypeOf(runtime.Unknown{}), "unknown", "k8s.io.apimachinery.pkg.runtime.Unknown", "k8s\\0 protobuf envelope (never a field)"},
 	}
 }

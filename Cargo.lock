@@ -1605,6 +1605,7 @@ dependencies = [
  "proptest",
  "rk-api-core",
  "rk-api-meta",
+ "rk-api-scheduling",
 ]
 
 [[package]]

@@ -481,12 +481,12 @@ func refreshSandbox(t *testing.T) string {
 }
 
 // victimIR is a directory outside the sandbox repository that looks like an
-// IR tree (`<dir>/ir/v1.37.4/{index.json,keep.json}`); refresh.sh must never
+// IR tree (`<dir>/ir/v1.38.0/{index.json,keep.json}`); refresh.sh must never
 // delete or rewrite it through a symlink.
 func victimIR(t *testing.T) (string, []string) {
 	t.Helper()
 	dir := t.TempDir()
-	tagDir := filepath.Join(dir, "ir", "v1.37.4")
+	tagDir := filepath.Join(dir, "ir", "v1.38.0")
 	if err := os.MkdirAll(tagDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -504,7 +504,7 @@ func victimIR(t *testing.T) (string, []string) {
 func runRefresh(t *testing.T, root string) (string, error) {
 	t.Helper()
 	cmd := exec.Command("bash", filepath.Join(root, "tools", "apigen-ir", "refresh.sh"))
-	cmd.Env = append(os.Environ(), "K8S_TAG=v1.37.4", "OPENAPI_DIR="+filepath.Join(root, "no-openapi"))
+	cmd.Env = append(os.Environ(), "K8S_TAG=v1.38.0", "OPENAPI_DIR="+filepath.Join(root, "no-openapi"))
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -527,11 +527,11 @@ func TestRefreshRefusesSymlinkedIRDirs(t *testing.T) {
 			}
 			return os.Symlink(filepath.Join(victim, "ir"), filepath.Join(root, "apigen", "ir"))
 		}},
-		{"apigen/ir/v1.37.4", func(root, victim string) error {
+		{"apigen/ir/v1.38.0", func(root, victim string) error {
 			if err := os.MkdirAll(filepath.Join(root, "apigen", "ir"), 0o755); err != nil {
 				return err
 			}
-			return os.Symlink(filepath.Join(victim, "ir", "v1.37.4"), filepath.Join(root, "apigen", "ir", "v1.37.4"))
+			return os.Symlink(filepath.Join(victim, "ir", "v1.38.0"), filepath.Join(root, "apigen", "ir", "v1.38.0"))
 		}},
 	}
 	for _, c := range cases {
@@ -554,7 +554,7 @@ func TestRefreshRefusesSymlinkedIRDirs(t *testing.T) {
 					t.Errorf("%s was deleted or rewritten through the symlink (%v)", f, err)
 				}
 			}
-			entries, err := os.ReadDir(filepath.Join(victim, "ir", "v1.37.4"))
+			entries, err := os.ReadDir(filepath.Join(victim, "ir", "v1.38.0"))
 			if err != nil || len(entries) != len(files) {
 				t.Errorf("victim IR dir changed: %d entries (%v)", len(entries), err)
 			}

@@ -29,7 +29,7 @@
    {"go":"Request","json":"request","tag":1,"proto_name":"request","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","nullable":true},
    {"go":"SignerName","json":"signerName","tag":7,"proto_name":"signerName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
    {"go":"ExpirationSeconds","json":"expirationSeconds","tag":8,"proto_name":"expirationSeconds","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
-   {"go":"Usages","json":"usages","tag":5,"proto_name":"usages","type":{"shape":"list","kind":"str"},"go_type":"[]v1beta1.KeyUsage","omit_empty":true,"list_type":"atomic"},
+   {"go":"Usages","json":"usages","tag":5,"proto_name":"usages","type":{"shape":"list","kind":"str"},"go_type":"[]v1beta1.KeyUsage","omit_empty":true,"optional":true,"list_type":"atomic"},
    {"go":"Username","json":"username","tag":2,"proto_name":"username","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
    {"go":"UID","json":"uid","tag":3,"proto_name":"uid","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
    {"go":"Groups","json":"groups","tag":4,"proto_name":"groups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
@@ -75,8 +75,8 @@
    {"go":"MaxExpirationSeconds","json":"maxExpirationSeconds","tag":8,"proto_name":"maxExpirationSeconds","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
    {"go":"PKIXPublicKey","json":"pkixPublicKey","tag":9,"proto_name":"pkixPublicKey","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","nullable":true,"optional":true},
    {"go":"ProofOfPossession","json":"proofOfPossession","tag":10,"proto_name":"proofOfPossession","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","nullable":true,"optional":true},
-   {"go":"StubPKCS10Request","json":"stubPKCS10Request","tag":12,"proto_name":"stubPKCS10Request","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","nullable":true},
-   {"go":"UnverifiedUserAnnotations","json":"unverifiedUserAnnotations","tag":11,"proto_name":"unverifiedUserAnnotations","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true}
+   {"go":"StubPKCS10Request","json":"stubPKCS10Request","tag":12,"proto_name":"stubPKCS10Request","type":{"shape":"value","kind":"bytes"},"go_type":"[]uint8","nullable":true,"optional":true},
+   {"go":"UnverifiedUserAnnotations","json":"unverifiedUserAnnotations","tag":11,"proto_name":"unverifiedUserAnnotations","type":{"shape":"map","kind":"str"},"go_type":"map[string]string","omit_empty":true,"nullable":true,"optional":true}
   ]},
   {"name":"PodCertificateRequestStatus","fields": [
    {"go":"Conditions","json":"conditions","tag":1,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"meta/v1.Condition"},"go_type":"[]v1.Condition","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]},

@@ -51,7 +51,7 @@
    {"go":"ObservedGeneration","json":"observedGeneration","tag":3,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
    {"go":"LastTransitionTime","json":"lastTransitionTime","tag":4,"proto_name":"lastTransitionTime","type":{"shape":"value","kind":"time"},"go_type":"v1.Time"},
    {"go":"Reason","json":"reason","tag":5,"proto_name":"reason","type":{"shape":"value","kind":"str"},"go_type":"string"},
-   {"go":"Message","json":"message","tag":6,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string"}
+   {"go":"Message","json":"message","tag":6,"proto_name":"message","type":{"shape":"value","kind":"str"},"go_type":"string","optional":true}
   ]},
   {"name":"CreateOptions","object":true,"fields": [
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
@@ -250,5 +250,7 @@
   ]}
  ],
  "kinds": [],
- "defaults": []
+ "defaults": [
+  {"msg":"meta/v1.Condition","field":"message","op":"set_if_empty","value":"\"\"","source":"marker","func":"+default"}
+ ]
 }

@@ -45,7 +45,12 @@ type oaOp struct {
 
 // openAPIName maps a Go package + type to its OpenAPI definition name
 // ("k8s.io/api/core/v1" + "Pod" -> "io.k8s.api.core.v1.Pod").
+// Kubernetes 1.38 moved the CRD types to k8s.io/apiextensions-api but kept
+// publishing them under the k8s.io/apiextensions-apiserver definition names.
 func openAPIName(pkg, name string) string {
+	if rest, ok := strings.CutPrefix(pkg, "k8s.io/apiextensions-api/"); ok {
+		pkg = "k8s.io/apiextensions-apiserver/" + rest
+	}
 	parts := strings.Split(pkg, "/")
 	dom := strings.Split(parts[0], ".")
 	slices.Reverse(dom)

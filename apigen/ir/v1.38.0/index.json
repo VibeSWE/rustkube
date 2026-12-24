@@ -1,56 +1,56 @@
 {
  "schema": "rustkube.apigen.ir/v1",
- "kubernetes": "v1.37.4",
+ "kubernetes": "v1.38.0",
  "modules": [
   {
    "path": "k8s.io/api",
-   "version": "v0.37.4",
-   "sum": "h1:nsUhFkIZbo2sAv1lssWDFpB340LFBkdHbYrkvDBTD50="
+   "version": "v0.38.0",
+   "sum": "h1:fExTVbaCwiszifvdBkSVSkuiri3Hz8bxy4oQMmJ1hRo="
   },
   {
    "path": "k8s.io/apimachinery",
-   "version": "v0.37.4",
-   "sum": "h1:3Rljh1RoRMWTDya7/vk7vK/7zlpatNpppTJxqktk6gs="
+   "version": "v0.38.0",
+   "sum": "h1:X3Uwhd8mbdR71km4PoGATRMs++/DvLC/xtwaQnyiByM="
   },
   {
-   "path": "k8s.io/apiextensions-apiserver",
-   "version": "v0.37.4",
-   "sum": "h1:hEf2Z3uoEycl6g+eSRmh9cx+z+S71HSVfzQRmgko48c="
+   "path": "k8s.io/apiextensions-api",
+   "version": "v0.38.0",
+   "sum": "h1:ZQkWMfFJlLM+RVe/D2iqw5WL4Dp2hV2xuH6NFdrLBT4="
   },
   {
    "path": "k8s.io/kube-aggregator",
-   "version": "v0.37.4",
-   "sum": "h1:iJ6TffDq1eC9tT/ZBh3Eudp5NIC60ZyLckM4lvzcFys="
+   "version": "v0.38.0",
+   "sum": "h1:9kEsy0DpLiAjmz0hEYGH0T8zIzKJ5eMahrmU7gq0370="
   }
  ],
  "openapi_v3": [
   {
    "file": "api__v1_openapi.json",
-   "sha256": "d09ab224a98fb9c0e7fd128b6f395f66b23d43b6635272109dcaaafc4a3dd9c9"
+   "sha256": "ce6d013164ff142312b1bb1117d4671c18ce66b87be7940abcd636f4a165603c"
   },
   {
    "file": "apis__admissionregistration.k8s.io__v1_openapi.json",
-   "sha256": "4a54b50b7562d3b220cd2e7fd9547bac9585982968f692bc96e99fdcca42dbc3"
+   "sha256": "d7d940cd73473b669a2e84238f200958f7fb56374aea7895e474b62d4b986fda"
   },
   {
    "file": "apis__admissionregistration.k8s.io__v1alpha1_openapi.json",
-   "sha256": "7d41dcbcf2de444ad4d1d0feaee329aaa8d7a6ac53242e996fdab0e376660222"
+   "sha256": "30992d30386d9e6982a620939a611c1ce638263d2412542615c4d82d7bb79f93"
   },
   {
    "file": "apis__admissionregistration.k8s.io__v1beta1_openapi.json",
-   "sha256": "9109b819da37019a7c83d957029dbacbf8e34b5c2902e2f97c0f5ce80a38e421"
+   "sha256": "16b9f06ac80870b9b8867e64e74449ec75f8dd9f8c4ea5ef237d2c5b350abdfe"
   },
   {
    "file": "apis__apiextensions.k8s.io__v1_openapi.json",
-   "sha256": "41d85b9f6f2757d35b6645086d5bcadf4904a8f0133b00d77e2576b3feb47d56"
+   "sha256": "d12a971f7d1da940f80b21e1450d610189c3888ec3f1bb39a3e50d54920e62d2"
   },
   {
    "file": "apis__apiregistration.k8s.io__v1_openapi.json",
-   "sha256": "a8e1310237c1b7a484ab98cd594f1d98e46e6d4c6ae7d7c9fd2c86f4cd91a19c"
+   "sha256": "d1ef47f663c699b5ce974746737741168e674008e41e30f5c46559b6e1da1e0a"
   },
   {
    "file": "apis__apps__v1_openapi.json",
-   "sha256": "e1326db2904fd6356d2f16e6179f8ad8e4800c0112cb74ab3b21da7286df4dbe"
+   "sha256": "5eee593af88e1a712290902258432861e27d009a7f36fc3033ac5b121d3ec55f"
   },
   {
    "file": "apis__authentication.k8s.io__v1_openapi.json",
@@ -58,115 +58,111 @@
   },
   {
    "file": "apis__authorization.k8s.io__v1_openapi.json",
-   "sha256": "520953628cb42765e372fe5d616421e3743f42bd236bf0b12cfd37781aa37b0f"
+   "sha256": "4af5e18876ba51d4dffbc4bd020237c4e9d07a1a1059a16f1d2fd43ef4f8bd13"
   },
   {
    "file": "apis__autoscaling__v1_openapi.json",
-   "sha256": "424e756aa03460e09e39ead79c767dcb0450d0647dd1a4302598d3961c159898"
+   "sha256": "2963eb89763887b131ebc53072f5dcaae6bb0b8495be9b2af0d876292305bcad"
   },
   {
    "file": "apis__autoscaling__v2_openapi.json",
-   "sha256": "9c0e4bd6cb82e135feddc7c36459d6bebcdd166409e1df64782582420d2db062"
+   "sha256": "7ceb86ecf5b070634996f39f9870c1cc4e4aa3eb9cbc85be8e509a498a7fb53d"
   },
   {
    "file": "apis__batch__v1_openapi.json",
-   "sha256": "39e41a47689d58ed0ba29c7e576fd88a47917b5c00dd2efaab71c9cf90a6b5f7"
+   "sha256": "718989488dda4f4cf0c7bbe9e7357eec5667f97e9a10e004f0e49b13d5205467"
   },
   {
    "file": "apis__certificates.k8s.io__v1_openapi.json",
-   "sha256": "ec9984a600f4e8116faa04e64980bfda39ae4ec30333324900c59e0a8b43b4f8"
+   "sha256": "dd837a5ee218827bda06f351d4a656dd504575992955277370bcfa149d1b8131"
   },
   {
    "file": "apis__certificates.k8s.io__v1beta1_openapi.json",
-   "sha256": "862c93b791e05332c611c53d6e5ad9aca897e948f268053d0a92d608160567dd"
+   "sha256": "f0d0d819777d7b9fab60c9d12ef0be2f556ffbc49475bd0940c1c3bbe8fc45b2"
   },
   {
    "file": "apis__coordination.k8s.io__v1_openapi.json",
-   "sha256": "7799819c8dcc9d851cf8ba6150a8e5d4769299391bf7c04b61fe434533b0a2b3"
+   "sha256": "f3b59bb548c4a8bc2170c1f3380713aefec173758369492df24c978d34ddbe8b"
   },
   {
    "file": "apis__coordination.k8s.io__v1alpha2_openapi.json",
-   "sha256": "ac7ddea6f340e6b15dc9a64a71b66f9cb8ede1915fc21374425b43fc13d27915"
+   "sha256": "2af634ffafc4ffa89d888ae26740384368d9ec9bae9f6ae8fa5178bf583e61a4"
   },
   {
    "file": "apis__coordination.k8s.io__v1beta1_openapi.json",
-   "sha256": "2b24466baffd395c0a88a6e655c2574277c7dc3ffabadbe3ea3480a02f3f8be8"
+   "sha256": "fe8d3987cea2fea4adcdfb69d2e0f7a83a3eb55469a46b6e27bf0ae8f5c9d8ae"
   },
   {
    "file": "apis__discovery.k8s.io__v1_openapi.json",
-   "sha256": "ec495888f7179b410d365dca5491d3d928028330ace1337c507c29e800303155"
+   "sha256": "5d39fbf2d8c3994f8f76b304326258050171833e2df9fa6cfaf9c97837e7090b"
   },
   {
    "file": "apis__events.k8s.io__v1_openapi.json",
-   "sha256": "d987e47b95996c84d6bd05a30e7064e377793641a442d28f884324d6e2e71693"
+   "sha256": "81200d3afcd34b28bcfc65d853f2aab1530b04af29a0ed93b4e5d6aa1ef1cb37"
   },
   {
    "file": "apis__flowcontrol.apiserver.k8s.io__v1_openapi.json",
-   "sha256": "39016db91b91e617f59cd40e8e8c96b657b583e142c92843f0b603fc99661e27"
+   "sha256": "6593ab7e97e88c5d57c39a469fd4db8df708cb3316e01654b86e44d0ba8c14eb"
   },
   {
    "file": "apis__internal.apiserver.k8s.io__v1alpha1_openapi.json",
-   "sha256": "a8cfae049ce35813a609c15a043850af2f38d458d96f45ca3e6749ce8d945fea"
+   "sha256": "30f63fc7673ccfbc293125bf69f7c2aaf7aada36c63e9921e0fb34b78accf642"
   },
   {
    "file": "apis__lifecycle.k8s.io__v1alpha1_openapi.json",
-   "sha256": "affaa294525704e113d4e059eb298cb328bd6c2c46e518fcc270ff11845b030f"
+   "sha256": "c5e6176498db9d56ec782f77fad046656344b6690f09ffb9f52eb67ee4fd61d5"
   },
   {
    "file": "apis__networking.k8s.io__v1_openapi.json",
-   "sha256": "253b343c3cae24b9c42df30842b55f54d0aed3b30d91c35aa25bf0511f6c7848"
+   "sha256": "82d5bfec502e731609fc00439124ac952870efd578b08224b7d4d2c7491799e9"
   },
   {
    "file": "apis__node.k8s.io__v1_openapi.json",
-   "sha256": "d36da40a20d350140016227fe371b3b87dcb8493cd0e56ee3b6e5c14680f0d24"
+   "sha256": "fba690a3f84da0f0cef31985ea392dc3c6709b96e46897e3c0e05c0363d3adbd"
   },
   {
    "file": "apis__policy__v1_openapi.json",
-   "sha256": "21d1bc36490cee723d1785f265de69d98228f1c51522b10f5c6e4c7d213ebb0b"
+   "sha256": "6b67440bb23a9f2bf41dcef1f2ea6aebd44e3a079b9e8dc9ea7269bf2a0695f7"
   },
   {
    "file": "apis__rbac.authorization.k8s.io__v1_openapi.json",
-   "sha256": "58efa60097c0c4bfbde12e27bc14c00bbfd86e927feea109e5e368baee5c6fc0"
+   "sha256": "8610bf4724fed5077f7915c6e90b684da7d00eb987813ee1402ed660b98330d7"
   },
   {
    "file": "apis__resource.k8s.io__v1_openapi.json",
-   "sha256": "743996fbedf996cea03b243e83e23b2d254b80d4a0cdcbf8ed8e9874bc449ab6"
+   "sha256": "3782d71bac318e6cf77b5532a5f4e07c9b65e0b562c9bd2fb526a968a1ef1875"
   },
   {
    "file": "apis__resource.k8s.io__v1alpha3_openapi.json",
-   "sha256": "9d1665130f5a036c0a2075d89ba08d5500330b23ae27ca3cafda5f0aafeb8fed"
-  },
-  {
-   "file": "apis__resource.k8s.io__v1beta1_openapi.json",
-   "sha256": "c43f1056ca52f2a8d9c7b0c1123315c7863bf4c797ff8461cbdb0963f0080fd0"
+   "sha256": "5c11c62ba6ba1f9f0bd7cf174fb7a0990980418d23e40a8967c849a7555c19f8"
   },
   {
    "file": "apis__resource.k8s.io__v1beta2_openapi.json",
-   "sha256": "5b8bbb8c7a14ab015145739dab1486572dc41571c8bd4490dc4f0d9417b7411a"
+   "sha256": "f97c63d3ba09f833e69542e39e9196ccf7a9e1330aea36012b8977bf4c973a27"
   },
   {
    "file": "apis__scheduling.k8s.io__v1_openapi.json",
-   "sha256": "c95d06aaea2dbf186b67bd7d1854ee7d06b0be37a8441eb264c6d5db05c33259"
+   "sha256": "b38cd29fcb1209e23deed993f97c61709bd76744fb3b542dd948789a659008fa"
   },
   {
    "file": "apis__scheduling.k8s.io__v1alpha3_openapi.json",
-   "sha256": "f82d942f2614cfd2a5e93f331b2f3bdc84205de7a93dda801aee813f886f39fc"
+   "sha256": "0b5017182507d36a70a029592f16a7cf430ca2e146788ba7a00ec94cb56d4afa"
   },
   {
    "file": "apis__scheduling.k8s.io__v1beta1_openapi.json",
-   "sha256": "9a63eba6a0a0bf0bd6111c0d909a5079c663899783a89d4beaff996db5aa544b"
+   "sha256": "b1be0ef26c3f23c3c48255f3e03a05ddb4d22bf666e409cd7740e392cc93d85a"
   },
   {
    "file": "apis__storage.k8s.io__v1_openapi.json",
-   "sha256": "96c4f09112d51adc3d64c73f782927e88956ba6db4fa74b12fff2cf23ea7e5fe"
+   "sha256": "0d0a46d415289a22dee155fc8dc4190c20a17e3234a0ed2c99f2f0ecb307bad8"
   },
   {
    "file": "apis__storagemigration.k8s.io__v1_openapi.json",
-   "sha256": "65b0af315e396248fc1b88ac7b9c852f8e4c60350acb95ca1e2eaec4b04d19c7"
+   "sha256": "da23b20b25d95d261b62bdaccb28f5acea512a59b1541269089a6e8a7f856922"
   },
   {
    "file": "apis__storagemigration.k8s.io__v1beta1_openapi.json",
-   "sha256": "cdd86caa43e1f1095240ff429bf8cc34bad101155a57ee8f16739ab452703819"
+   "sha256": "dd54ff7973ecb356f4b0cb711006652ede47cb380c451333c9b9392bfd49e6b0"
   }
  ],
  "well_known": [
@@ -216,8 +212,8 @@
   },
   {
    "kind": "json",
-   "go": "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1.JSON",
-   "proto": "k8s.io.apiextensions_apiserver.pkg.apis.apiextensions.v1.JSON",
+   "go": "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1.JSON",
+   "proto": "k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.JSON",
    "json": "arbitrary raw JSON value or null",
    "methods": [
     "MarshalCBOR@marshal.go",
@@ -321,23 +317,44 @@
   {
    "key": "meta/v1",
    "file": "meta_v1.json",
-   "sha256": "c42b149361ac7b2518ed082902d241ed8e30bbc390ded7258982577c58cf0fbf",
+   "sha256": "13124fe8da496734ce7bb57d0a4190666f781f8a625d70ad534694063ad87fc7",
    "messages": 39,
    "fields": 164
   },
   {
    "key": "core/v1",
    "file": "core_v1.json",
-   "sha256": "f5a3352faf39fe7797cdba54a7be218a92b8ed55993ef5f6f3d2b98a39795d8f",
-   "messages": 243,
-   "fields": 1069
+   "sha256": "ce1d6ba9609082084ce3eb4565afa783cc2d68c85bd4a5b5103d3a78501f7139",
+   "messages": 244,
+   "fields": 1074
+  },
+  {
+   "key": "scheduling/v1",
+   "file": "scheduling_v1.json",
+   "sha256": "38f95d746e7a190fb4a71f330a9a3978bbdbe3c67880877f3928dbf200eb3190",
+   "messages": 11,
+   "fields": 19
+  },
+  {
+   "key": "scheduling/v1beta1",
+   "file": "scheduling_v1beta1.json",
+   "sha256": "3fa4cff905a6176d7ed0c4548fc0b1878f2af9a5658c7d98cbf11742aa72a856",
+   "messages": 34,
+   "fields": 92
+  },
+  {
+   "key": "scheduling/v1alpha3",
+   "file": "scheduling_v1alpha3.json",
+   "sha256": "8e849c355d2715c96c3ff5cfd9b1aac0687f52c93a37f44150284fada2f052c1",
+   "messages": 32,
+   "fields": 83
   },
   {
    "key": "apps/v1",
    "file": "apps_v1.json",
-   "sha256": "3ddad1a3fea6ccb326a4d82ba47e2e1d539fb6235ce2935c893b77d20f66786a",
-   "messages": 30,
-   "fields": 135
+   "sha256": "b61087ac9eccbc8d9451689169ae937826d6a460dc0f98fe66ba8dd8163377db",
+   "messages": 31,
+   "fields": 140
   },
   {
    "key": "authentication/v1",
@@ -349,21 +366,21 @@
   {
    "key": "authorization/v1",
    "file": "authorization_v1.json",
-   "sha256": "76414c5e214498ef83dafa1ea1d3fbafa79519c13b0ad94c50ee8b2e7c1f892a",
-   "messages": 15,
-   "fields": 54
+   "sha256": "d1cdc9393bba920e5b7901f48d282d1fbc5915bdf1ca30ea9a19888881f31672",
+   "messages": 21,
+   "fields": 75
   },
   {
    "key": "autoscaling/v1",
    "file": "autoscaling_v1.json",
-   "sha256": "f112c33f4eaf2d90aad9631b64a3c81826f9e9266180c1f2f74a5ce522bd8e8f",
+   "sha256": "3f045fe3b8d8e3ef9b4e45dfafffe415c6cd25d383ddc1f2fbc6ee2eff8c2e3c",
    "messages": 8,
    "fields": 26
   },
   {
    "key": "autoscaling/v2",
    "file": "autoscaling_v2.json",
-   "sha256": "145e44001230f4ae5b19d51657d6da61f77c9eacf0aaa9a0b6c468cf2a093055",
+   "sha256": "df2b3eee6d4efa135e31eae2eeda8be89951a59ad8d25216834da70118a42352",
    "messages": 24,
    "fields": 81
   },
@@ -391,21 +408,21 @@
   {
    "key": "discovery/v1",
    "file": "discovery_v1.json",
-   "sha256": "1d625e0f44a3383cba6ded7e236b6951c83fafb046050d83ddffffbb4e228273",
+   "sha256": "284f60d2ecfe5e575f1f26feb03827cbac9a227aceb5b2b9652b309226b60666",
    "messages": 8,
    "fields": 27
   },
   {
    "key": "events/v1",
    "file": "events_v1.json",
-   "sha256": "c2808c8c70b726658554594824b8ecbd3dabb7683fada6821dc069110d01daa0",
+   "sha256": "65f843c7b32c67cd44490655112af6a6463c4eabefb7b4080a1c17cab95aa4f2",
    "messages": 3,
    "fields": 21
   },
   {
    "key": "networking/v1",
    "file": "networking_v1.json",
-   "sha256": "f6f27455ccedfecf1d5d75f3f818e77d0ae1bf6318bdae0c462ce999deeafbe6",
+   "sha256": "439b6eeba3b5f21ac2a8ae0e7c493b8ede5f2413341190e12ab34c95c6307d60",
    "messages": 35,
    "fields": 89
   },
@@ -424,39 +441,18 @@
    "fields": 40
   },
   {
-   "key": "scheduling/v1",
-   "file": "scheduling_v1.json",
-   "sha256": "f8d8a29188d89d8765014bce093338611e2b4a8183e9a295a04b93dfbb222c96",
-   "messages": 2,
-   "fields": 9
-  },
-  {
-   "key": "scheduling/v1beta1",
-   "file": "scheduling_v1beta1.json",
-   "sha256": "5682ea8d51106b0ba88e95d50278c6d6fd414a5e2cd0c8415b67de9b6d501d8e",
-   "messages": 30,
-   "fields": 76
-  },
-  {
-   "key": "scheduling/v1alpha3",
-   "file": "scheduling_v1alpha3.json",
-   "sha256": "1326ae39e7ac46eca6774004ccf1b424e3b05dc3bb399db93226aa2a066ce89a",
-   "messages": 40,
-   "fields": 92
-  },
-  {
    "key": "batch/v1",
    "file": "batch_v1.json",
-   "sha256": "76d4d8e5f11b3d04b85cea1e8c1d684fa9cd2a0fb3bee90adda1d542d8584b9d",
+   "sha256": "52f4bf1e135d554d8613d96e23c6941fbc8b5b8cb545fd08e5bd850a8587f04c",
    "messages": 18,
-   "fields": 79
+   "fields": 80
   },
   {
    "key": "storage/v1",
    "file": "storage_v1.json",
-   "sha256": "bf3affe13658de4977b3325cca6832212e722a7b5a6094f0e7a4bbab3afac599",
-   "messages": 24,
-   "fields": 88
+   "sha256": "c62274e649c0ce0e26e7124dc419559ed60589698c94d178a577c2a48dbe6acc",
+   "messages": 25,
+   "fields": 91
   },
   {
    "key": "node/v1",
@@ -475,7 +471,7 @@
   {
    "key": "certificates/v1beta1",
    "file": "certificates_v1beta1.json",
-   "sha256": "e7e490ff019db43610525a5439798c3580869b2b2a78e1441987d0694f7c34a2",
+   "sha256": "1922b013f63c41df7f380de73f202fe9a233a007aa35a70216371d9c9825a59a",
    "messages": 12,
    "fields": 55
   },
@@ -524,49 +520,42 @@
   {
    "key": "resource/v1",
    "file": "resource_v1.json",
-   "sha256": "9328ce389b748e2082a8ad1808aa80469b6b86246e22dbbdcfdbf20832ad0070",
-   "messages": 52,
-   "fields": 180
+   "sha256": "ccf0bbeb0b2762ccbd89f3bd233d50d9ba5fb2aa9de7fe8e5e59650a58eac4a4",
+   "messages": 56,
+   "fields": 190
   },
   {
    "key": "resource/v1beta2",
    "file": "resource_v1beta2.json",
-   "sha256": "49e2786be5e6f4efc02e514c16356a42736bf0aefb406464b83716b4848d55b5",
-   "messages": 52,
-   "fields": 180
-  },
-  {
-   "key": "resource/v1beta1",
-   "file": "resource_v1beta1.json",
-   "sha256": "96a2ffbe87da6d031955395847927b699ec0bca5bd4e38244d910ba794fbf16f",
-   "messages": 47,
-   "fields": 167
+   "sha256": "1b17734e443d59d5d90b3b2502e6c222152cfb40e2b4dff183af2d9f2a70e0d2",
+   "messages": 56,
+   "fields": 190
   },
   {
    "key": "resource/v1alpha3",
    "file": "resource_v1alpha3.json",
-   "sha256": "817f2ca990307434d8be30e8379bb7c26de336844dcf043752c34e092f130f14",
+   "sha256": "08532aed38b644ac892abb5ee42b664222e182810c7e15e7ca1c969c569a704d",
    "messages": 14,
-   "fields": 54
+   "fields": 55
   },
   {
    "key": "storagemigration/v1",
    "file": "storagemigration_v1.json",
-   "sha256": "bb5e6dee74acb304ab2f139f30741e2ec339af07c791922a329428a07cef9d70",
+   "sha256": "49f573c9a538910291aef0d86ac0ccf0b0b2f805b31492725ab8cb61bd27d884",
    "messages": 4,
    "fields": 10
   },
   {
    "key": "storagemigration/v1beta1",
    "file": "storagemigration_v1beta1.json",
-   "sha256": "13bad7f059ff48d23c4a53e98a0d66256e20eb4982e7b0245d4acd9be23e0db5",
+   "sha256": "022a4c96e1b9d74b29b523180fb7069e2dd332df5e529e2ffcd987d93b15f064",
    "messages": 4,
    "fields": 10
   },
   {
    "key": "apiextensions/v1",
    "file": "apiextensions_v1.json",
-   "sha256": "b04c3a90e562f9002b1fba29e1209d3e8ee3bd90fc4b77ef2e40e86311523bac",
+   "sha256": "5172696a35bef822246ed144f5d521b8170afc9fe6ee8ca794bd2cc0985ef2e2",
    "messages": 26,
    "fields": 129
   },

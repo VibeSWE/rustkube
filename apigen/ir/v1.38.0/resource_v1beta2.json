@@ -37,11 +37,23 @@
    {"go":"Requests","json":"requests","tag":1,"proto_name":"requests","type":{"shape":"map","kind":"quantity"},"go_type":"map[v1beta2.QualifiedName]resource.Quantity","omit_empty":true,"nullable":true,"optional":true}
   ]},
   {"name":"Counter","fields": [
-   {"go":"Value","json":"value","tag":1,"proto_name":"value","type":{"shape":"value","kind":"quantity"},"go_type":"resource.Quantity"}
+   {"go":"Value","json":"value","tag":1,"proto_name":"value","type":{"shape":"value","kind":"quantity"},"go_type":"resource.Quantity"},
+   {"go":"ConsumptionPolicy","json":"consumptionPolicy","tag":2,"proto_name":"consumptionPolicy","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta2.CapacityRequestPolicy"},"go_type":"*v1beta2.CapacityRequestPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"CounterRequirement","fields": [
+   {"go":"Value","json":"value","tag":1,"proto_name":"value","type":{"shape":"ptr","kind":"quantity"},"go_type":"*resource.Quantity","omit_empty":true,"optional":true},
+   {"go":"ValueFrom","json":"valueFrom","tag":2,"proto_name":"valueFrom","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta2.CounterValueFrom"},"go_type":"*v1beta2.CounterValueFrom","omit_empty":true,"optional":true}
   ]},
   {"name":"CounterSet","fields": [
    {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
    {"go":"Counters","json":"counters","tag":2,"proto_name":"counters","type":{"shape":"map","kind":"msg","msg":"resource/v1beta2.Counter"},"go_type":"map[string]v1beta2.Counter","omit_empty":true,"nullable":true}
+  ]},
+  {"name":"CounterSetConsumption","fields": [
+   {"go":"CounterSet","json":"counterSet","tag":1,"proto_name":"counterSet","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"Counters","json":"counters","tag":2,"proto_name":"counters","type":{"shape":"map","kind":"quantity"},"go_type":"map[string]resource.Quantity","nullable":true}
+  ]},
+  {"name":"CounterValueFrom","fields": [
+   {"go":"CapacityName","json":"capacityName","tag":1,"proto_name":"capacityName","type":{"shape":"value","kind":"str"},"go_type":"v1beta2.QualifiedName"}
   ]},
   {"name":"Device","fields": [
    {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
@@ -106,7 +118,8 @@
   {"name":"DeviceClassSpec","fields": [
    {"go":"Selectors","json":"selectors","tag":1,"proto_name":"selectors","type":{"shape":"list","kind":"msg","msg":"resource/v1beta2.DeviceSelector"},"go_type":"[]v1beta2.DeviceSelector","omit_empty":true,"optional":true,"list_type":"atomic"},
    {"go":"Config","json":"config","tag":2,"proto_name":"config","type":{"shape":"list","kind":"msg","msg":"resource/v1beta2.DeviceClassConfiguration"},"go_type":"[]v1beta2.DeviceClassConfiguration","omit_empty":true,"optional":true,"list_type":"atomic"},
-   {"go":"ExtendedResourceName","json":"extendedResourceName","tag":4,"proto_name":"extendedResourceName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+   {"go":"ExtendedResourceName","json":"extendedResourceName","tag":4,"proto_name":"extendedResourceName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"ExtendedResourceRequest","json":"extendedResourceRequest","tag":5,"proto_name":"extendedResourceRequest","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta2.ExtendedResourceRequest"},"go_type":"*v1beta2.ExtendedResourceRequest","omit_empty":true,"optional":true}
   ]},
   {"name":"DeviceConfiguration","fields": [
    {"go":"Opaque","json":"opaque","tag":1,"proto_name":"opaque","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta2.OpaqueDeviceConfiguration"},"go_type":"*v1beta2.OpaqueDeviceConfiguration","omit_empty":true,"optional":true}
@@ -118,7 +131,7 @@
   ]},
   {"name":"DeviceCounterConsumption","fields": [
    {"go":"CounterSet","json":"counterSet","tag":1,"proto_name":"counterSet","type":{"shape":"value","kind":"str"},"go_type":"string"},
-   {"go":"Counters","json":"counters","tag":2,"proto_name":"counters","type":{"shape":"map","kind":"msg","msg":"resource/v1beta2.Counter"},"go_type":"map[string]v1beta2.Counter","omit_empty":true,"nullable":true},
+   {"go":"Counters","json":"counters","tag":2,"proto_name":"counters","type":{"shape":"map","kind":"msg","msg":"resource/v1beta2.CounterRequirement"},"go_type":"map[string]v1beta2.CounterRequirement","omit_empty":true,"nullable":true},
    {"go":"CompatibilityGroups","json":"compatibilityGroups","tag":3,"proto_name":"compatibilityGroups","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"}
   ]},
   {"name":"DeviceDerivedAttribute","fields": [
@@ -141,7 +154,8 @@
    {"go":"BindingFailureConditions","json":"bindingFailureConditions","tag":8,"proto_name":"bindingFailureConditions","type":{"shape":"list","kind":"str"},"go_type":"[]string","omit_empty":true,"optional":true,"list_type":"atomic"},
    {"go":"ShareID","json":"shareID","tag":9,"proto_name":"shareID","type":{"shape":"ptr","kind":"str"},"go_type":"*types.UID","omit_empty":true,"optional":true},
    {"go":"ConsumedCapacity","json":"consumedCapacity","tag":10,"proto_name":"consumedCapacity","type":{"shape":"map","kind":"quantity"},"go_type":"map[v1beta2.QualifiedName]resource.Quantity","omit_empty":true,"nullable":true,"optional":true},
-   {"go":"SkipNodeOperations","json":"skipNodeOperations","tag":11,"proto_name":"skipNodeOperations","type":{"shape":"list","kind":"str"},"go_type":"[]v1beta2.SkipNodeOperation","omit_empty":true,"optional":true,"list_type":"set"}
+   {"go":"SkipNodeOperations","json":"skipNodeOperations","tag":11,"proto_name":"skipNodeOperations","type":{"shape":"list","kind":"str"},"go_type":"[]v1beta2.SkipNodeOperation","omit_empty":true,"optional":true,"list_type":"set"},
+   {"go":"ConsumedCounters","json":"consumedCounters","tag":12,"proto_name":"consumedCounters","type":{"shape":"list","kind":"msg","msg":"resource/v1beta2.CounterSetConsumption"},"go_type":"[]v1beta2.CounterSetConsumption","omit_empty":true,"optional":true,"list_type":"map","list_map_keys":["counterSet"]}
   ]},
   {"name":"DeviceSelector","fields": [
    {"go":"CEL","json":"cel","tag":1,"proto_name":"cel","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta2.CELDeviceSelector"},"go_type":"*v1beta2.CELDeviceSelector","omit_empty":true,"optional":true}
@@ -183,7 +197,8 @@
   {"name":"DeviceTaintSelector","fields": [
    {"go":"Driver","json":"driver","tag":2,"proto_name":"driver","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
    {"go":"Pool","json":"pool","tag":3,"proto_name":"pool","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
-   {"go":"Device","json":"device","tag":4,"proto_name":"device","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+   {"go":"Device","json":"device","tag":4,"proto_name":"device","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"All","json":"all","tag":6,"proto_name":"all","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true}
   ]},
   {"name":"DeviceToleration","fields": [
    {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
@@ -201,6 +216,9 @@
    {"go":"Tolerations","json":"tolerations","tag":6,"proto_name":"tolerations","type":{"shape":"list","kind":"msg","msg":"resource/v1beta2.DeviceToleration"},"go_type":"[]v1beta2.DeviceToleration","omit_empty":true,"optional":true,"list_type":"atomic"},
    {"go":"Capacity","json":"capacity","tag":7,"proto_name":"capacity","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta2.CapacityRequirements"},"go_type":"*v1beta2.CapacityRequirements","omit_empty":true,"optional":true},
    {"go":"DerivedAttributes","json":"derivedAttributes","tag":8,"proto_name":"derivedAttributes","type":{"shape":"list","kind":"msg","msg":"resource/v1beta2.DeviceDerivedAttribute"},"go_type":"[]v1beta2.DeviceDerivedAttribute","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"ExtendedResourceRequest","fields": [
+   {"go":"Capacity","json":"capacity","tag":1,"proto_name":"capacity","type":{"shape":"ptr","kind":"msg","msg":"resource/v1beta2.CapacityRequirements"},"go_type":"*v1beta2.CapacityRequirements","omit_empty":true,"optional":true}
   ]},
   {"name":"NetworkDeviceData","fields": [
    {"go":"InterfaceName","json":"interfaceName","tag":1,"proto_name":"interfaceName","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},

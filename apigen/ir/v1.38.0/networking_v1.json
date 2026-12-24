@@ -44,7 +44,7 @@
   {"name":"IngressClass","object":true,"fields": [
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
    {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
-   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressClassSpec"},"go_type":"v1.IngressClassSpec","omit_empty":true,"optional":true}
+   {"go":"Spec","json":"spec","tag":2,"proto_name":"spec","type":{"shape":"value","kind":"msg","msg":"networking/v1.IngressClassSpec"},"go_type":"v1.IngressClassSpec","omit_empty":true}
   ]},
   {"name":"IngressClassList","object":true,"fields": [
    {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
@@ -76,8 +76,8 @@
    {"go":"Ingress","json":"ingress","tag":1,"proto_name":"ingress","type":{"shape":"list","kind":"msg","msg":"networking/v1.IngressLoadBalancerIngress"},"go_type":"[]v1.IngressLoadBalancerIngress","omit_empty":true,"optional":true,"list_type":"atomic"}
   ]},
   {"name":"IngressPortStatus","fields": [
-   {"go":"Port","json":"port","tag":1,"proto_name":"port","type":{"shape":"value","kind":"i32"},"go_type":"int32"},
-   {"go":"Protocol","json":"protocol","tag":2,"proto_name":"protocol","type":{"shape":"value","kind":"str"},"go_type":"v1.Protocol"},
+   {"go":"Port","json":"port","tag":1,"proto_name":"port","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"Protocol","json":"protocol","tag":2,"proto_name":"protocol","type":{"shape":"value","kind":"str"},"go_type":"v1.Protocol","optional":true},
    {"go":"Error","json":"error","tag":3,"proto_name":"error","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
   ]},
   {"name":"IngressRule","fields": [

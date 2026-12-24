@@ -77,6 +77,12 @@
    {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
    {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"apps/v1.Deployment"},"go_type":"[]v1.Deployment","nullable":true}
   ]},
+  {"name":"DeploymentSchedulingConfiguration","fields": [
+   {"go":"SchedulingPolicy","json":"schedulingPolicy","tag":1,"proto_name":"schedulingPolicy","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupSchedulingPolicy"},"go_type":"*v1.WorkloadPodGroupSchedulingPolicy","omit_empty":true,"optional":true},
+   {"go":"SchedulingConstraints","json":"schedulingConstraints","tag":2,"proto_name":"schedulingConstraints","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupSchedulingConstraints"},"go_type":"*v1.WorkloadPodGroupSchedulingConstraints","omit_empty":true,"optional":true},
+   {"go":"DisruptionMode","json":"disruptionMode","tag":3,"proto_name":"disruptionMode","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupDisruptionMode"},"go_type":"*v1.WorkloadPodGroupDisruptionMode","omit_empty":true,"optional":true},
+   {"go":"ResourceClaims","json":"resourceClaims","tag":4,"proto_name":"resourceClaims","type":{"shape":"list","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupResourceClaim"},"go_type":"[]v1.WorkloadPodGroupResourceClaim","omit_empty":true,"optional":true,"patch_strategy":"merge","patch_merge_key":"name","list_type":"map","list_map_keys":["name"]}
+  ]},
   {"name":"DeploymentSpec","fields": [
    {"go":"Replicas","json":"replicas","tag":1,"proto_name":"replicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
    {"go":"Selector","json":"selector","tag":2,"proto_name":"selector","type":{"shape":"ptr","kind":"msg","msg":"meta/v1.LabelSelector"},"go_type":"*v1.LabelSelector"},
@@ -85,7 +91,8 @@
    {"go":"MinReadySeconds","json":"minReadySeconds","tag":5,"proto_name":"minReadySeconds","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
    {"go":"RevisionHistoryLimit","json":"revisionHistoryLimit","tag":6,"proto_name":"revisionHistoryLimit","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
    {"go":"Paused","json":"paused","tag":7,"proto_name":"paused","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
-   {"go":"ProgressDeadlineSeconds","json":"progressDeadlineSeconds","tag":9,"proto_name":"progressDeadlineSeconds","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+   {"go":"ProgressDeadlineSeconds","json":"progressDeadlineSeconds","tag":9,"proto_name":"progressDeadlineSeconds","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"Scheduling","json":"scheduling","tag":10,"proto_name":"scheduling","type":{"shape":"ptr","kind":"msg","msg":"apps/v1.DeploymentSchedulingConfiguration"},"go_type":"*v1.DeploymentSchedulingConfiguration","omit_empty":true,"optional":true}
   ]},
   {"name":"DeploymentStatus","fields": [
    {"go":"ObservedGeneration","json":"observedGeneration","tag":1,"proto_name":"observedGeneration","type":{"shape":"value","kind":"i64"},"go_type":"int64","omit_empty":true,"optional":true},
@@ -94,7 +101,7 @@
    {"go":"ReadyReplicas","json":"readyReplicas","tag":7,"proto_name":"readyReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
    {"go":"AvailableReplicas","json":"availableReplicas","tag":4,"proto_name":"availableReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
    {"go":"UnavailableReplicas","json":"unavailableReplicas","tag":5,"proto_name":"unavailableReplicas","type":{"shape":"value","kind":"i32"},"go_type":"int32","omit_empty":true,"optional":true},
-   {"go":"TerminatingReplicas","json":"terminatingReplicas","tag":9,"proto_name":"terminatingReplicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true},
+   {"go":"TerminatingReplicas","json":"terminatingReplicas","tag":9,"proto_name":"terminatingReplicas","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true},
    {"go":"Conditions","json":"conditions","tag":6,"proto_name":"conditions","type":{"shape":"list","kind":"msg","msg":"apps/v1.DeploymentCondition"},"go_type":"[]v1.DeploymentCondition","omit_empty":true,"patch_strategy":"merge","patch_merge_key":"type","list_type":"map","list_map_keys":["type"]},
    {"go":"CollisionCount","json":"collisionCount","tag":8,"proto_name":"collisionCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
   ]},

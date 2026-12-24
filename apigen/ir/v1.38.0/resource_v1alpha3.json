@@ -33,7 +33,8 @@
   {"name":"DeviceTaintSelector","fields": [
    {"go":"Driver","json":"driver","tag":2,"proto_name":"driver","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
    {"go":"Pool","json":"pool","tag":3,"proto_name":"pool","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
-   {"go":"Device","json":"device","tag":4,"proto_name":"device","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+   {"go":"Device","json":"device","tag":4,"proto_name":"device","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"All","json":"all","tag":6,"proto_name":"all","type":{"shape":"ptr","kind":"bool"},"go_type":"*bool","omit_empty":true,"optional":true}
   ]},
   {"name":"PartitionTypeStatus","fields": [
    {"go":"Attribute","json":"attribute","tag":4,"proto_name":"attribute","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true},

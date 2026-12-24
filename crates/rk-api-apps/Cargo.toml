@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 rk-api-meta = { workspace = true }
 rk-api-core = { workspace = true }
+rk-api-scheduling = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

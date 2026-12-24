@@ -100,7 +100,7 @@ func (x *extractor) emit(out string, oa *openAPIReport) (string, error) {
 	for _, p := range []string{
 		"k8s.io/api",
 		"k8s.io/apimachinery",
-		"k8s.io/apiextensions-apiserver",
+		"k8s.io/apiextensions-api",
 		"k8s.io/kube-aggregator",
 	} {
 		mi, err := moduleInfo(p)

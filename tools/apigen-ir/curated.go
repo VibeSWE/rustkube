@@ -10,7 +10,7 @@ import (
 
 // kindSpec is one served resource. Plural, scope and subresources are
 // cross-checked against the upstream OpenAPI v3 paths (openapi.go); short
-// names and categories come from the apiserver REST storage of v1.37
+// names and categories come from the apiserver REST storage of v1.38
 // (`kubectl api-resources`), which OpenAPI does not carry.
 type kindSpec struct {
 	group        string
@@ -40,7 +40,7 @@ var curatedKinds = []kindSpec{
 	{"core/v1", "Node", "nodes", false, true, []string{"no"}, nil, []string{"proxy", "status"}},
 	{"core/v1", "PersistentVolume", "persistentvolumes", false, true, []string{"pv"}, nil, []string{"status"}},
 	{"core/v1", "PersistentVolumeClaim", "persistentvolumeclaims", true, true, []string{"pvc"}, nil, []string{"status"}},
-	{"core/v1", "Pod", "pods", true, true, []string{"po"}, all, []string{"attach", "binding", "ephemeralcontainers", "eviction", "exec", "log", "portforward", "proxy", "resize", "status"}},
+	{"core/v1", "Pod", "pods", true, true, []string{"po"}, all, []string{"attach", "binding", "dynamic", "ephemeralcontainers", "eviction", "exec", "log", "portforward", "proxy", "resize", "status"}},
 	{"core/v1", "PodTemplate", "podtemplates", true, true, nil, nil, nil},
 	{"core/v1", "ReplicationController", "replicationcontrollers", true, true, []string{"rc"}, all, []string{"scale", "status"}},
 	{"core/v1", "ResourceQuota", "resourcequotas", true, true, []string{"quota"}, nil, []string{"status"}},
@@ -91,6 +91,7 @@ var curatedKinds = []kindSpec{
 	// scheduling.k8s.io/v1.
 	{"scheduling/v1", "PriorityClass", "priorityclasses", false, true, []string{"pc"}, nil, nil},
 	// scheduling.k8s.io/v1beta1.
+	{"scheduling/v1beta1", "CompositePodGroup", "compositepodgroups", true, true, nil, nil, []string{"status"}},
 	{"scheduling/v1beta1", "PodGroup", "podgroups", true, true, nil, nil, []string{"status"}},
 	{"scheduling/v1beta1", "Workload", "workloads", true, true, nil, nil, nil},
 	// scheduling.k8s.io/v1alpha3.
@@ -149,11 +150,6 @@ var curatedKinds = []kindSpec{
 	{"resource/v1beta2", "ResourceClaim", "resourceclaims", true, true, nil, nil, []string{"status"}},
 	{"resource/v1beta2", "ResourceClaimTemplate", "resourceclaimtemplates", true, true, nil, nil, nil},
 	{"resource/v1beta2", "ResourceSlice", "resourceslices", false, true, nil, nil, nil},
-	// resource.k8s.io/v1beta1.
-	{"resource/v1beta1", "DeviceClass", "deviceclasses", false, true, nil, nil, nil},
-	{"resource/v1beta1", "ResourceClaim", "resourceclaims", true, true, nil, nil, []string{"status"}},
-	{"resource/v1beta1", "ResourceClaimTemplate", "resourceclaimtemplates", true, true, nil, nil, nil},
-	{"resource/v1beta1", "ResourceSlice", "resourceslices", false, true, nil, nil, nil},
 	// resource.k8s.io/v1alpha3.
 	{"resource/v1alpha3", "DeviceTaintRule", "devicetaintrules", false, true, nil, nil, []string{"status"}},
 	{"resource/v1alpha3", "ResourcePoolStatusRequest", "resourcepoolstatusrequests", false, true, nil, nil, []string{"status"}},
@@ -239,7 +235,7 @@ func checkGate(gate string) error {
 }
 
 // defaultSpec ports one effect of an upstream `SetDefaults_*` function
-// (kubernetes v1.37.4, pkg/apis/<group>/v1/defaults.go). Literal effects are
+// (kubernetes v1.38.0, pkg/apis/<group>/v1/defaults.go). Literal effects are
 // emitted as data; conditional or derived effects are `computed` with a stable
 // rule name that the hand-written defaulting stage implements.
 type defaultSpec struct {
@@ -372,10 +368,6 @@ var curatedDefaults = []defaultSpec{
 	{"scheduling/v1", "SetDefaults_PriorityClass", "", "scheduling/v1.PriorityClass", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", ""},
 	// scheduling.k8s.io/v1beta1.
 	{"scheduling/v1beta1", "SetDefaults_PriorityClass", "", "scheduling/v1beta1.PriorityClass", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", ""},
-	{"scheduling/v1beta1", "SetDefaults_PodGroup", "", "scheduling/v1beta1.PodGroupSpec", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", "PodGroupPreemptionPolicy"},
-	// scheduling.k8s.io/v1alpha3.
-	{"scheduling/v1alpha3", "SetDefaults_PodGroup", "", "scheduling/v1alpha3.PodGroupSpec", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", "PodGroupPreemptionPolicy"},
-	{"scheduling/v1alpha3", "SetDefaults_CompositePodGroup", "", "scheduling/v1alpha3.CompositePodGroupSpec", "preemptionPolicy", "set_if_nil", `"PreemptLowerPriority"`, "", "PodGroupPreemptionPolicy"},
 	// batch/v1.
 	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "completions", "computed", "1", "job.completionsWhenBothNil", ""},
 	{"batch/v1", "SetDefaults_Job", "batch/v1.Job", "batch/v1.JobSpec", "parallelism", "set_if_nil", "1", "", ""},
@@ -452,12 +444,6 @@ var curatedDefaults = []defaultSpec{
 	{"resource/v1beta2", "SetDefaults_DeviceSubRequest", "", "resource/v1beta2.DeviceSubRequest", "allocationMode", "set_if_empty", `"ExactCount"`, "", ""},
 	{"resource/v1beta2", "SetDefaults_DeviceSubRequest", "", "resource/v1beta2.DeviceSubRequest", "count", "computed", "1", "resource.exactCountDefault", ""},
 	{"resource/v1beta2", "SetDefaults_DeviceTaint", "", "resource/v1beta2.DeviceTaint", "timeAdded", "computed", "", "resource.deviceTaintTimeAdded", ""},
-	// resource.k8s.io/v1beta1.
-	{"resource/v1beta1", "SetDefaults_DeviceRequest", "", "resource/v1beta1.DeviceRequest", "allocationMode", "computed", `"ExactCount"`, "resourceV1beta1.deviceRequestAllocationMode", ""},
-	{"resource/v1beta1", "SetDefaults_DeviceRequest", "", "resource/v1beta1.DeviceRequest", "count", "computed", "1", "resourceV1beta1.deviceRequestCount", ""},
-	{"resource/v1beta1", "SetDefaults_DeviceSubRequest", "", "resource/v1beta1.DeviceSubRequest", "allocationMode", "set_if_empty", `"ExactCount"`, "", ""},
-	{"resource/v1beta1", "SetDefaults_DeviceSubRequest", "", "resource/v1beta1.DeviceSubRequest", "count", "computed", "1", "resource.exactCountDefault", ""},
-	{"resource/v1beta1", "SetDefaults_DeviceTaint", "", "resource/v1beta1.DeviceTaint", "timeAdded", "computed", "", "resource.deviceTaintTimeAdded", ""},
 	// resource.k8s.io/v1alpha3.
 	{"resource/v1alpha3", "SetDefaults_DeviceTaint", "", "resource/v1alpha3.DeviceTaint", "timeAdded", "computed", "", "resource.deviceTaintTimeAdded", ""},
 	{"resource/v1alpha3", "SetDefaults_ResourcePoolStatusRequestSpec", "", "resource/v1alpha3.ResourcePoolStatusRequestSpec", "limit", "set_if_nil", "100", "", ""},

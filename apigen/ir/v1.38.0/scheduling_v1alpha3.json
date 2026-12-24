@@ -138,28 +138,6 @@
    {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
    {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"scheduling/v1alpha3.Workload"},"go_type":"[]v1alpha3.Workload","nullable":true}
   ]},
-  {"name":"WorkloadPodGroupAllDisruptionMode","fields": []},
-  {"name":"WorkloadPodGroupBasicSchedulingPolicy","fields": []},
-  {"name":"WorkloadPodGroupDisruptionMode","fields": [
-   {"go":"Single","json":"single","tag":1,"proto_name":"single","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupSingleDisruptionMode"},"go_type":"*v1alpha3.WorkloadPodGroupSingleDisruptionMode","omit_empty":true,"optional":true},
-   {"go":"All","json":"all","tag":2,"proto_name":"all","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupAllDisruptionMode"},"go_type":"*v1alpha3.WorkloadPodGroupAllDisruptionMode","omit_empty":true,"optional":true}
-  ]},
-  {"name":"WorkloadPodGroupGangSchedulingPolicy","fields": [
-   {"go":"MinCount","json":"minCount","tag":1,"proto_name":"minCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
-  ]},
-  {"name":"WorkloadPodGroupResourceClaim","fields": [
-   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
-   {"go":"ResourceClaimName","json":"resourceClaimName","tag":2,"proto_name":"resourceClaimName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
-   {"go":"ResourceClaimTemplateName","json":"resourceClaimTemplateName","tag":3,"proto_name":"resourceClaimTemplateName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
-  ]},
-  {"name":"WorkloadPodGroupSchedulingConstraints","fields": [
-   {"go":"Topology","json":"topology","tag":1,"proto_name":"topology","type":{"shape":"list","kind":"msg","msg":"scheduling/v1alpha3.TopologyConstraint"},"go_type":"[]v1alpha3.TopologyConstraint","omit_empty":true,"optional":true,"list_type":"atomic"}
-  ]},
-  {"name":"WorkloadPodGroupSchedulingPolicy","fields": [
-   {"go":"Basic","json":"basic","tag":1,"proto_name":"basic","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupBasicSchedulingPolicy"},"go_type":"*v1alpha3.WorkloadPodGroupBasicSchedulingPolicy","omit_empty":true,"optional":true},
-   {"go":"Gang","json":"gang","tag":2,"proto_name":"gang","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1alpha3.WorkloadPodGroupGangSchedulingPolicy"},"go_type":"*v1alpha3.WorkloadPodGroupGangSchedulingPolicy","omit_empty":true,"optional":true}
-  ]},
-  {"name":"WorkloadPodGroupSingleDisruptionMode","fields": []},
   {"name":"WorkloadReference","fields": [
    {"go":"WorkloadName","json":"workloadName","tag":1,"proto_name":"workloadName","type":{"shape":"value","kind":"str"},"go_type":"string"},
    {"go":"TemplateName","json":"templateName","tag":2,"proto_name":"templateName","type":{"shape":"value","kind":"str"},"go_type":"string"}
@@ -177,8 +155,6 @@
  ],
  "defaults": [
   {"msg":"scheduling/v1alpha3.CompositePodGroupSpec","field":"disruptionMode","op":"set_if_nil","value":"{\"single\":{}}","source":"marker","func":"+default"},
-  {"msg":"scheduling/v1alpha3.CompositePodGroupSpec","field":"preemptionPolicy","op":"set_if_nil","value":"\"PreemptLowerPriority\"","source":"set_defaults","func":"SetDefaults_CompositePodGroup","gate":"PodGroupPreemptionPolicy"},
-  {"msg":"scheduling/v1alpha3.PodGroupSpec","field":"disruptionMode","op":"set_if_nil","value":"{\"single\":{}}","source":"marker","func":"+default"},
-  {"msg":"scheduling/v1alpha3.PodGroupSpec","field":"preemptionPolicy","op":"set_if_nil","value":"\"PreemptLowerPriority\"","source":"set_defaults","func":"SetDefaults_PodGroup","gate":"PodGroupPreemptionPolicy"}
+  {"msg":"scheduling/v1alpha3.PodGroupSpec","field":"disruptionMode","op":"set_if_nil","value":"{\"single\":{}}","source":"marker","func":"+default"}
  ]
 }
