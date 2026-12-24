@@ -90,7 +90,7 @@ class PlanTest(unittest.TestCase):
         for feat in ("InPlacePodVerticalScaling", "VolumeAttributesClass",
                      "UserNamespacesSupport",
                      "EnvFiles", "SCTPConnectivity", "StorageCapacityScoring",
-                     "LocalhostNodePorts"):
+                     "LocalhostNodePorts", "VolumeSnapshotDataSource", "VolumeGroupSnapshotDataSource"):
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in a), f"missing graduated Feature:{feat}")
         self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in (a | f)))
         self.assertFalse(any("[Alpha]" in n or "[Feature:OffByDefault]" in n or "[Feature:SELinux]" in n for n in f))
@@ -299,6 +299,24 @@ class PinsTest(unittest.TestCase):
         # the focus is read once, before the run cds into --out (a relative path would read nothing)
         self.assertEqual(body.count('$(cat "$FOCUS_FILE")'), 1)
         self.assertLess(body.index('FOCUS=$(cat "$FOCUS_FILE")'), body.index('cd "$OUT"'))
+
+    def test_both_sides_install_the_snapshot_add_on(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertIn("RK_2N_SETUP_CMD: bash tools/e2e-extended/install-snapshots.sh", wf)
+        self.assertIn('--setup-cmd "bash tools/e2e-extended/install-snapshots.sh"', wf)
+        with open(os.path.join(HERE, "install-snapshots.sh")) as f:
+            body = f.read()
+        self.assertEqual(len(re.findall(r"^(?:CRDS=\"|CONTROLLER=\")?[\w./-]+\.yaml:[0-9a-f]{64}\"?$", body, re.M)), 8)
+        self.assertIn("kubernetes/kubernetes/v1.38.0/", body)
+
+    def test_setup_cmd_is_refused_on_a_qualifying_run(self):
+        import subprocess
+        env = dict(os.environ, RK_2N_SETUP_CMD="true", RK_RC_MANIFEST="/nonexistent")
+        r = subprocess.run(["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"),
+                            "--server-node", "a", "--agent-node", "b"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("RK_2N_SETUP_CMD is refused", r.stdout)
 
     def test_workflow_wires_the_tools(self):
         with open(WORKFLOW) as f:

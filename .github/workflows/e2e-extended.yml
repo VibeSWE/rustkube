@@ -84,7 +84,8 @@ jobs:
           set -euo pipefail
           need="tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh
                 conformance/ledger.toml tools/e2e-extended/plan.py tools/e2e-extended/compare.py
-                tools/e2e-extended/run-upstream-kind.sh tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt"
+                tools/e2e-extended/run-upstream-kind.sh tools/e2e-extended/install-snapshots.sh
+                tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
           want=$IN_REF
           if [ -z "$want" ]; then
@@ -191,6 +192,7 @@ jobs:
       RK_2N_DEBUG_CAPTURE: "1"
       RK_2N_LOCAL_CSI: "1"      # keep built-in local.csi.rustkube.io + default StorageClass (like kind's standard)
       RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"  # match upstream kube-aggregator for e2e APIServices using insecureSkipTLSVerify: true
+      RK_2N_SETUP_CMD: bash tools/e2e-extended/install-snapshots.sh  # the add-on the snapshot specs need
       RK_2N_LB_MODE: ${{ needs.resolve.outputs.tier == 'features' && 'l2' || '' }}
       RK_2N_LB_POOL: ${{ needs.resolve.outputs.tier == 'features' && '10.77.0.240-10.77.0.250' || '' }}
     steps:
@@ -306,7 +308,9 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ inputs.procs || '4' }}
-        run: bash tools/e2e-extended/run-upstream-kind.sh --focus-file "plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS"
+        run: >-
+          bash tools/e2e-extended/run-upstream-kind.sh --focus-file "plan/$SHARD.focus" --out "results/$SHARD"
+          --procs "$PROCS" --setup-cmd "bash tools/e2e-extended/install-snapshots.sh"
 
       - name: Upload results
         if: always()

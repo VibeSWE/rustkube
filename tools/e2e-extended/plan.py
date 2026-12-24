@@ -38,6 +38,7 @@ FEATURE_ALLOW = frozenset({
     "NetworkPolicy",
     "HPA",
     "VolumeSnapshotDataSource",
+    "VolumeGroupSnapshotDataSource",
     "Volumes",
     "PodPriority",
     "NodeAuthorizer",
