@@ -21,7 +21,7 @@ use rk_api_core::core_v1 as v1;
 use crate::runtime::PodRuntime;
 
 /// Upstream `lifecycle.PodFeatureUnsupported`.
-pub const POD_FEATURE_UNSUPPORTED: &str = "PodFeatureUnsupported";
+pub(crate) const POD_FEATURE_UNSUPPORTED: &str = "PodFeatureUnsupported";
 
 /// Features this kubelet always has, sorted.
 const ALWAYS: [&str; 2] = [
@@ -39,7 +39,7 @@ const RESIZE: [&str; 3] = [
 /// `status.declaredFeatures` of a node running `rt`, sorted (upstream
 /// `Framework.DiscoverNodeFeatures`).
 #[must_use]
-pub fn features<R: PodRuntime + ?Sized>(rt: &R) -> Vec<String> {
+pub(crate) fn features<R: PodRuntime + ?Sized>(rt: &R) -> Vec<String> {
     declared(rt.supports_resource_update())
 }
 
@@ -164,7 +164,7 @@ fn missing(pod: &v1::Pod) -> Vec<&'static str> {
 /// # Errors
 /// `(`[`POD_FEATURE_UNSUPPORTED`]`, "Pod requires node features that are not
 /// available: <features>")`.
-pub fn admit(pod: &v1::Pod) -> std::result::Result<(), (String, String)> {
+pub(crate) fn admit(pod: &v1::Pod) -> std::result::Result<(), (String, String)> {
     let missing = missing(pod);
     if missing.is_empty() {
         return Ok(());

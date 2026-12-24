@@ -1139,7 +1139,7 @@ impl NodeStatusReporter {
     }
 
     /// Reports `features` as `status.declaredFeatures` from the next sync on
-    /// ([`declared::features`]).
+    /// (upstream `DiscoverNodeFeatures`).
     pub fn set_declared_features(&mut self, features: Vec<String>) {
         self.declared_features = Some(features);
     }
