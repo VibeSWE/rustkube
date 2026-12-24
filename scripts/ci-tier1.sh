@@ -308,8 +308,8 @@ if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     # budget. Forge builds and runs the package's tests bounded by RUST_TEST_THREADS.
     pkg=${tier1_part#test-}
     resolve_forge_cmd
-    run_step "compile $pkg tests" "${forge_cmd[@]}" test --fast --no-fail-fast --locked -p "$pkg" --no-run
-    run_step "run $pkg tests (forge test --fast)" "${forge_cmd[@]}" test --fast --no-fail-fast --locked -p "$pkg" -j "${RUST_TEST_THREADS:-2}"
+    run_step "compile $pkg tests" "${forge_cmd[@]}" test --fast --locked -p "$pkg" --no-run
+    run_step "run $pkg tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked -p "$pkg" -j "${RUST_TEST_THREADS:-2}"
     run_step "run $pkg doctests" "${forge_cmd[@]}" test --doc --locked -p "$pkg"
 elif want test || [[ "$tier1_part" == test-rest ]]; then
     if [[ "$tier1_part" == test-rest ]]; then
@@ -351,12 +351,12 @@ elif want test || [[ "$tier1_part" == test-rest ]]; then
             done
         fi
         run_step "rustkube-server-single tests (${server_single_split} half)" \
-            "${forge_cmd[@]}" test --fast --no-fail-fast --locked -p rustkube-server-single "${split_args[@]}"
+            "${forge_cmd[@]}" test --fast --locked -p rustkube-server-single "${split_args[@]}"
     fi
     if (( ${#shard_pkg_flags[@]} > 0 )); then
-        run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --no-fail-fast --locked "${shard_pkg_flags[@]}"
+        run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked "${shard_pkg_flags[@]}"
     elif [[ -z "$server_single_split" ]]; then
-        run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --no-fail-fast --locked --workspace "${workspace_excludes[@]}"
+        run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked --workspace "${workspace_excludes[@]}"
     fi
     discover_doctest_pkg_flags
     if [[ -n "${CI_TIER1_SHARD:-}" ]]; then
