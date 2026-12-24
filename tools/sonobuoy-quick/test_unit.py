@@ -664,7 +664,7 @@ class PinFileTests(unittest.TestCase):
         self.assertEqual(self.versions["kubernetes_version"], sq.K8S_VERSION)
         for plat in ("linux/amd64", "linux/arm64"):
             pin = sq.kubectl_pin(self.versions, self.skew, plat)
-            self.assertEqual(pin.version, "v1.37.3")
+            self.assertEqual(pin.version, "v1.37.4")
             self.assertIsNone(pin.member)
             self.assertEqual(pin.sha256, pin.binary_sha256)
 

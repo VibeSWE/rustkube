@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Reproducible real stock kube-apiserver v1.37.3 + etcd control verification for
+# Reproducible real stock kube-apiserver v1.38.0 + etcd control verification for
 # rk-linearizability (Porcupine KvModel + WatchValidator) over authenticated mTLS
 # in JSON, Protobuf, and Mixed wire formats.
 #
 # Reuses tools/kubectl-skew-harness/skewharness/controlplane.py + versions.json
-# (pinned SHA-256 artifacts for etcd v3.7.3, kube-apiserver v1.37.3, kubectl v1.37.3).
+# (pinned SHA-256 artifacts for etcd v3.7.3, kube-apiserver v1.38.0, kubectl v1.37.4).
 #
 # Run inside an ephemeral sandbox (e.g. gboat):
 #   SKEW_HARNESS_SANDBOX=1 ./tools/apiserver-linearizability/run-stock-control.sh
@@ -50,7 +50,7 @@ if [[ -z "$BIN" ]]; then
     BIN="$REPO_ROOT/target/debug/rk-linearizability"
 fi
 
-echo "[stock-control] starting pinned etcd + kube-apiserver v1.37.3 (mTLS)..." >&2
+echo "[stock-control] starting pinned etcd + kube-apiserver v1.38.0 (mTLS)..." >&2
 KUBECONFIG_PATH="$(python3 "$SKEW_RUN" control-plane up --dir "$CP_DIR" --no-controllers | tail -n 1)"
 echo "[stock-control] kubeconfig: $KUBECONFIG_PATH" >&2
 
@@ -66,8 +66,8 @@ echo "[stock-control] verifying /version over mTLS..." >&2
 VERSION_JSON="$("$KUBECTL_BIN" --kubeconfig="$KUBECONFIG_PATH" get --raw /version)"
 echo "$VERSION_JSON"
 GIT_VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["gitVersion"])' <<<"$VERSION_JSON")"
-if [[ "$GIT_VERSION" != "v1.37.3" ]]; then
-    echo "error: expected kube-apiserver gitVersion=v1.37.3, got $GIT_VERSION" >&2
+if [[ "$GIT_VERSION" != "v1.38.0" ]]; then
+    echo "error: expected kube-apiserver gitVersion=v1.38.0, got $GIT_VERSION" >&2
     exit 1
 fi
 echo "[stock-control] verified /version gitVersion=$GIT_VERSION" >&2
@@ -128,4 +128,4 @@ print(json.dumps(summary, indent=2))
 PY
 done
 
-echo "[stock-control] ALL stock kube-apiserver v1.37.3 mTLS control runs (json, protobuf, mixed) PASSED!" >&2
+echo "[stock-control] ALL stock kube-apiserver v1.38.0 mTLS control runs (json, protobuf, mixed) PASSED!" >&2

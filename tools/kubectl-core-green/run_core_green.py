@@ -6,7 +6,7 @@ builds `rk-apiserver --example client_go_harness` ONCE (or reuses
      v1.37, and v1.38 (`tools/kubectl-skew-harness/versions.json`), failing
      closed if any group fails, omits a slot, or lacks per-slot passing proof.
   2. Live normalized transcript verification against the checked-in K3s
-     v1.37.3 golden corpus (`tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster`),
+     v1.37.4 golden corpus (`tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster`),
      confirming 0 unexpected diffs after deterministic projection/normalization.
 
 Design invariants:
@@ -45,7 +45,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
-DEFAULT_K3S_GOLDEN_DIR = SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster"
+DEFAULT_K3S_GOLDEN_DIR = SKEW_DIR / "golden" / "k3s-v1.38.0" / "full-cluster"
 
 if str(SKEW_DIR) not in sys.path:
     sys.path.insert(0, str(SKEW_DIR))
@@ -224,7 +224,7 @@ _KNOWN_STEP_DIFF_RULES: dict[tuple[str, str], tuple[str, ...]] = {
 }
 
 # Phase-1 `client_go_harness` (with RBAC + CRDs enabled) served API surface used
-# to deterministically project K3s v1.37.3 discovery goldens for byte-exact diffing.
+# to deterministically project K3s v1.38.0 discovery goldens for byte-exact diffing.
 DISCOVERY_SERVED_API_VERSIONS: frozenset[str] = frozenset(
     {
         "admissionregistration.k8s.io/v1",
@@ -288,7 +288,7 @@ DISCOVERY_PROJECTED_STEP_IDS: frozenset[str] = (
 _EXPLAIN_FIELD_K3S_ENUM_BLOCK = (
     "  type\t<string>\n"
     "  enum: Recreate, RollingUpdate\n"
-    '    Type of deployment. Can be "Recreate" or "RollingUpdate". Default is\n'
+    '    type of deployment. Can be "Recreate" or "RollingUpdate". Default is\n'
     "    RollingUpdate.\n"
     "    \n"
     "    Possible enum values:\n"
@@ -299,11 +299,11 @@ _EXPLAIN_FIELD_K3S_ENUM_BLOCK = (
 )
 _EXPLAIN_FIELD_PHASE1_BLOCK = (
     "  type\t<string>\n"
-    '    Type of deployment. Can be "Recreate" or "RollingUpdate". Default is\n'
+    '    type of deployment. Can be "Recreate" or "RollingUpdate". Default is\n'
     "    RollingUpdate.\n"
 )
 
-# `batch/v1` resources K3s v1.37.3 serves and the harness does not yet
+# `batch/v1` resources K3s v1.38.0 serves and the harness does not yet
 # (`cronjobs`: owning build-graph node `rk-controllers-rest` is not done).
 DISCOVERY_UNSERVED_BATCH_RESOURCES: frozenset[str] = frozenset({"cronjobs"})
 
@@ -1163,7 +1163,7 @@ def run_group_runner(
     )
 
 
-# ---- K3s v1.37.3 normalized golden diff ------------------------------------
+# ---- K3s v1.38.0 normalized golden diff ------------------------------------
 
 
 def _validate_transcript_metadata(
@@ -1225,7 +1225,7 @@ def validate_k3s_golden_corpus(
     slots: list[str],
     versions: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Fail-closed check that the checked-in K3s v1.37.3 golden corpus is complete and PASS."""
+    """Fail-closed check that the checked-in K3s v1.38.0 golden corpus is complete and PASS."""
     errors: list[str] = []
     if not golden_dir.is_dir():
         return [f"K3s golden directory does not exist: {golden_dir}"]
@@ -1341,7 +1341,7 @@ def _diff_lines_allowed(group: str, step_id: str, diff_lines: list[str]) -> bool
 
 
 def _project_k3s_discovery_stdout(step_id: str, exp_stdout: Any) -> tuple[Any, str | None]:
-    """Deterministically project a K3s v1.37.3 discovery step stdout onto the Phase-1 served surface."""
+    """Deterministically project a K3s v1.38.0 discovery step stdout onto the Phase-1 served surface."""
     if step_id == "api-versions":
         if not isinstance(exp_stdout, str):
             return None, "golden api-versions stdout is not a string"
@@ -1624,7 +1624,7 @@ def compare_transcript_against_k3s(
     expected_version: str | None = None,
     profile: str | None = None,
 ) -> GoldenGroupResult:
-    """Compare one normalized actual transcript against its K3s v1.37.3 golden transcript."""
+    """Compare one normalized actual transcript against its K3s v1.38.0 golden transcript."""
     unexpected_diffs: list[str] = []
     unexpected_diff_steps = 0
 
@@ -2255,7 +2255,7 @@ def run_k3s_golden_diff(
     errors: list[str] = []
 
     print(
-        f"==> [kubectl-core-green] running K3s v1.37.3 normalized golden diff "
+        f"==> [kubectl-core-green] running K3s v1.38.0 normalized golden diff "
         f"({len(groups)} group(s) x {len(slots)} slot(s), batches={len(batches)})",
         flush=True,
     )
@@ -2559,7 +2559,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--golden-dir",
         default=str(DEFAULT_K3S_GOLDEN_DIR),
-        help="K3s v1.37.3 golden transcript directory (default: %(default)s).",
+        help="K3s v1.38.0 golden transcript directory (default: %(default)s).",
     )
     ap.add_argument(
         "--skip-golden-diff",

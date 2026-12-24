@@ -8,7 +8,7 @@ Exit criteria (graph.yaml) and how this harness proves each one:
     metrics-server, i.e. OUR deployment and not a local built-in) reaches
     condition `Available=True`.
   * "kubectl top nodes/pods served via the aggregated path" -- check 2:
-    pinned kubectl v1.37.3 `top nodes` / `top pods -A` succeed with positive
+    pinned kubectl v1.37.4 `top nodes` / `top pods -A` succeed with positive
     CPU and memory (every Ready node; metrics-server's own pod), cross-checked
     against raw `metrics.k8s.io/v1beta1` lists; check 4 then proves the path
     really is the aggregated one: scaling metrics-server to 0 flips the

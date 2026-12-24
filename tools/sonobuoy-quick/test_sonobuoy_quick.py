@@ -9,7 +9,7 @@ Pins (`versions.json`, never edited at run time):
     + SHA-256 of the extracted `sonobuoy` binary, per platform.
   * Digest-pinned images: Kubernetes conformance image `v1.38.0`, Sonobuoy
     aggregator/worker image, systemd-logs DaemonSet plugin image.
-  * kubectl v1.37.3 comes from `tools/kubectl-skew-harness/versions.json`.
+  * kubectl v1.37.4 comes from `tools/kubectl-skew-harness/versions.json`.
 Pinned archives are downloaded into `--cache-dir`, but nothing is ever
 executed from the cache: each artifact is copied into a private 0700 stage
 directory, re-hashed THERE against the pin, and only the staged, verified
