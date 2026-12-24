@@ -457,6 +457,13 @@ fn stateful_set_defaults_claim_templates() {
     assert!(audit.mismatches.is_empty(), "{:#?}", audit.mismatches);
 }
 
+/// The errors of the valid StatefulSet after `f` changed it.
+fn changed_stateful_set(f: fn(&mut StatefulSet)) -> ErrorList {
+    let mut s = stateful_set();
+    f(&mut s);
+    validate_stateful_set(&s)
+}
+
 #[test]
 fn stateful_set_boundaries() {
     let ok = stateful_set();
@@ -465,11 +472,7 @@ fn stateful_set_boundaries() {
         "{}",
         validate_stateful_set(&ok)
     );
-    let with = |f: fn(&mut StatefulSet)| {
-        let mut s = stateful_set();
-        f(&mut s);
-        validate_stateful_set(&s)
-    };
+    let with = changed_stateful_set;
     assert_only(
         &with(|s| s.metadata.name = "web.v1".into()),
         T::Invalid,
@@ -489,57 +492,6 @@ fn stateful_set_boundaries() {
         &with(|s| s.spec.pod_management_policy = "Eager".into()),
         T::Invalid,
         "spec.podManagementPolicy",
-    );
-    // `StatefulSetRecreateStrategy` is on by default since v1.38
-    // (`pkg/features/kube_features.go`), so `Recreate` is a known type.
-    let errs = with(|s| s.spec.update_strategy.type_ = "Rolling".into());
-    assert_only(&errs, T::Invalid, "spec.updateStrategy");
-    assert_eq!(
-        errs.as_slice().first().map(FieldError::body).as_deref(),
-        Some(
-            r#"Invalid value: {"Type":"Rolling","RollingUpdate":{"Partition":0,"MaxUnavailable":1}}: must be 'RollingUpdate', 'OnDelete', or 'Recreate'"#
-        )
-    );
-    assert!(
-        with(|s| s.spec.update_strategy = StatefulSetUpdateStrategy {
-            type_: "Recreate".into(),
-            ..Default::default()
-        })
-        .is_empty()
-    );
-    assert_only(
-        &with(|s| s.spec.update_strategy.type_ = "Recreate".into()),
-        T::Invalid,
-        "spec.updateStrategy.rollingUpdate",
-    );
-    assert_only(
-        &with(|s| s.spec.update_strategy.type_ = "OnDelete".into()),
-        T::Invalid,
-        "spec.updateStrategy.rollingUpdate",
-    );
-    assert!(
-        with(|s| s.spec.update_strategy = StatefulSetUpdateStrategy {
-            type_: "OnDelete".into(),
-            rolling_update: None,
-        })
-        .is_empty()
-    );
-    let errs = with(|s| {
-        s.spec.update_strategy.rolling_update = Some(Box::new(RollingUpdateStatefulSetStrategy {
-            partition: Some(-1),
-            max_unavailable: Some(IntOrString::from(0)),
-        }));
-    });
-    assert!(
-        errs.contains(T::Invalid, "spec.updateStrategy.rollingUpdate.partition"),
-        "{errs}"
-    );
-    assert!(
-        errs.contains(
-            T::Invalid,
-            "spec.updateStrategy.rollingUpdate.maxUnavailable"
-        ),
-        "{errs}"
     );
     assert_only(
         &with(|s| s.spec.template.metadata.labels = Some(fixtures::map(&[("app", "db")]))),
@@ -590,6 +542,62 @@ fn stateful_set_boundaries() {
         &with(|s| s.spec.volume_claim_templates.clear()),
         T::NotFound,
         "spec.template.spec.containers[0].volumeMounts[1].name",
+    );
+}
+
+#[test]
+fn stateful_set_update_strategy_boundaries() {
+    let with = changed_stateful_set;
+    // `StatefulSetRecreateStrategy` is on by default since v1.38
+    // (`pkg/features/kube_features.go`), so `Recreate` is a known type.
+    let errs = with(|s| s.spec.update_strategy.type_ = "Rolling".into());
+    assert_only(&errs, T::Invalid, "spec.updateStrategy");
+    assert_eq!(
+        errs.as_slice().first().map(FieldError::body).as_deref(),
+        Some(
+            r#"Invalid value: {"Type":"Rolling","RollingUpdate":{"Partition":0,"MaxUnavailable":1}}: must be 'RollingUpdate', 'OnDelete', or 'Recreate'"#
+        )
+    );
+    assert!(
+        with(|s| s.spec.update_strategy = StatefulSetUpdateStrategy {
+            type_: "Recreate".into(),
+            ..Default::default()
+        })
+        .is_empty()
+    );
+    assert_only(
+        &with(|s| s.spec.update_strategy.type_ = "Recreate".into()),
+        T::Invalid,
+        "spec.updateStrategy.rollingUpdate",
+    );
+    assert_only(
+        &with(|s| s.spec.update_strategy.type_ = "OnDelete".into()),
+        T::Invalid,
+        "spec.updateStrategy.rollingUpdate",
+    );
+    assert!(
+        with(|s| s.spec.update_strategy = StatefulSetUpdateStrategy {
+            type_: "OnDelete".into(),
+            rolling_update: None,
+        })
+        .is_empty()
+    );
+    let errs = with(|s| {
+        s.spec.update_strategy.rolling_update = Some(Box::new(RollingUpdateStatefulSetStrategy {
+            partition: Some(-1),
+            max_unavailable: Some(IntOrString::from(0)),
+        }));
+    });
+    assert!(
+        errs.contains(T::Invalid, "spec.updateStrategy.rollingUpdate.partition"),
+        "{errs}"
+    );
+    assert!(
+        errs.contains(
+            T::Invalid,
+            "spec.updateStrategy.rollingUpdate.maxUnavailable"
+        ),
+        "{errs}"
     );
 }
 
