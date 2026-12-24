@@ -375,17 +375,6 @@ where
 
 /// Slow safety net for deferred in-place resizes: resource release, shrink
 /// acceptance and termination already trigger an immediate retry.
-fn install_resize_waker<E: KubeletEnv>(shared: &Arc<Shared<E>>) {
-    let weak = Arc::downgrade(shared);
-    shared.alloc.set_resize_waker(Arc::new(move |uid: &str| {
-        if let Some(sh) = weak.upgrade() {
-            if let Some(w) = sh.registry.waker(uid) {
-                w.notify_one();
-            }
-        }
-    }));
-}
-
 async fn pending_resize_retry_loop<E: KubeletEnv>(sh: Arc<Shared<E>>) {
     let mut stop = sh.shutdown.clone();
     loop {
@@ -669,7 +658,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             config,
             ctx,
         });
-        install_resize_waker(&shared);
+        crate::pod_worker::install_resize_callbacks(&shared);
         Ok(Self {
             shared,
             shutdown_tx,
@@ -2269,6 +2258,7 @@ async fn node_status_loop<E: KubeletEnv>(
         }
         holds = snap.pod_network_holds;
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
+        reporter.set_declared_features(crate::node::declared::features(&*sh.deps.runtime));
         let device_resources = if sh.devices.is_some() {
             sh.blocking(|sh| {
                 sh.devices.as_ref().map_or_else(

@@ -9,7 +9,8 @@ use crate::common::{self, TempDir, privileged};
 use rk_mount::rustix::fs as rfs;
 use rk_projected::{
     AtomicWriter, EmptyDirMedium, Error, FileProjection, HostPathType, Payload, empty_dir_mode,
-    host_path_mount_attrs, prepare_host_path, setup_empty_dir, setup_memory_backed_dir,
+    host_path_mount_attrs, prepare_host_path, resize_memory_empty_dir, setup_empty_dir,
+    setup_memory_backed_dir, setup_resizable_empty_dir,
 };
 
 const TMPFS_MAGIC: i64 = 0x0102_1994;
@@ -477,6 +478,70 @@ fn adopt_refuses_larger_or_unhardened_tmpfs_and_keeps_contents() {
     for m in [big, unlimited, weak, no_nodev] {
         m.mount.unmount().unwrap();
     }
+}
+
+/// Upstream v1.38 `EmptyDirVolumeMode`: `mode` is the root mode of a disk
+/// `emptyDir`, exactly (whatever the umask), sticky / setgid bits included.
+#[test]
+fn a_disk_empty_dir_takes_the_requested_mode() {
+    let t = TempDir::new("ed-mode");
+    for (name, want, expect) in [
+        ("unset", None, 0o777),
+        ("private", Some(0o750), 0o750),
+        ("sticky", Some(0o1777), 0o1777),
+        ("read-only", Some(0o555), 0o555),
+    ] {
+        let v = setup_resizable_empty_dir(t.open(""), name, EmptyDirMedium::Disk, want).unwrap();
+        assert!(!v.is_memory_backed());
+        assert_eq!(mode(&t.join(name)), expect, "{name}");
+    }
+}
+
+/// Upstream v1.38 `InPlacePodVerticalScalingMemoryBackedVolumes`: a live
+/// tmpfs grows and shrinks in place, keeps its data, its root mode and
+/// `noswap`, and stays as it is when more than the new size is in use.
+#[test]
+fn a_memory_empty_dir_is_resized_in_place() {
+    if !privileged("a_memory_empty_dir_is_resized_in_place") {
+        return;
+    }
+    let t = TempDir::new("ed-resize");
+    let memory = |bytes: u64| EmptyDirMedium::Memory {
+        size_limit_bytes: Some(bytes),
+    };
+    let size = || {
+        let v = rfs::statvfs(t.join("m")).unwrap();
+        v.f_blocks * v.f_frsize
+    };
+    let v = setup_resizable_empty_dir(t.open(""), "m", memory(4 << 20), Some(0o700)).unwrap();
+    assert_eq!(mode(&t.join("m")), 0o1777, "like upstream's tmpfs root");
+    let noswap = v.noswap();
+    std::fs::write(t.join("m/data"), vec![7_u8; 2 << 20]).unwrap();
+
+    for (bytes, fits) in [(8_u64 << 20, true), (3 << 20, true), (1 << 20, false)] {
+        let before = size();
+        let res = resize_memory_empty_dir(t.open(""), "m", bytes);
+        assert_eq!(res.is_ok(), fits, "{bytes}: {res:?}");
+        assert_eq!(size(), if fits { bytes } else { before });
+    }
+    assert_eq!(std::fs::read(t.join("m/data")).unwrap().len(), 2 << 20);
+
+    // Setting it up again follows the cap as far as the contents allow.
+    for (bytes, want) in [(6_u64 << 20, 6 << 20), (1 << 20, 6 << 20)] {
+        let again = setup_resizable_empty_dir(t.open(""), "m", memory(bytes), None).unwrap();
+        assert!(again.adopted());
+        assert_eq!(again.noswap(), noswap);
+        assert_eq!(size(), want);
+    }
+    assert_eq!(mount_count(&t.join("m")), 1);
+
+    std::fs::create_dir(t.join("disk")).unwrap();
+    assert!(!resize_memory_empty_dir(t.open(""), "disk", 1 << 20).unwrap());
+    assert!(matches!(
+        resize_memory_empty_dir(t.open(""), "../m", 1 << 20),
+        Err(Error::InvalidVolumeName(_))
+    ));
+    v.teardown(t.open(""), "m").unwrap();
 }
 
 /// `sizeLimit: 0` means "unset" (kernel default cap), never tmpfs

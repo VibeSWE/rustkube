@@ -29,6 +29,8 @@ use crate::api::{PodObj, ns_to_time, to_time};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::runtime::{ContainerInfo, ContainerRunState};
 
+mod scheduler_evaluation;
+
 #[cfg(test)]
 thread_local! {
     /// Test-only probe: entries of the previous `pod.status.conditions`
@@ -1937,12 +1939,12 @@ fn scheduled_generation(status: &v1::PodStatus) -> i64 {
 /// F-330 r4 (R3-1): upstream `isPodStatusByKubeletEqual`
 /// (`status/status_manager.go:236-271`): `api` and `local` agree on every
 /// field the kubelet writes — the kubelet-owned conditions by type, status,
-/// reason and message (plus `DisruptionTarget` when the kubelet claims it),
+/// reason, message and observed generation (plus `DisruptionTarget` when the kubelet claims it),
 /// everything else but the foreign conditions and the claim statuses
 /// (owned by other writers) exactly ([`status_differs`]).
 fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: bool) -> bool {
-    fn key(s: &v1::PodStatus, owns_dt: bool) -> Vec<(&str, &str, &str, &str)> {
-        let mut v: Vec<(&str, &str, &str, &str)> = s
+    fn key(s: &v1::PodStatus, owns_dt: bool) -> Vec<(&str, &str, &str, &str, i64)> {
+        let mut v: Vec<(&str, &str, &str, &str, i64)> = s
             .conditions
             .iter()
             .filter(|c| {
@@ -1954,6 +1956,7 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
                     c.status.as_str(),
                     c.reason.as_str(),
                     c.message.as_str(),
+                    c.observed_generation,
                 )
             })
             .collect();
@@ -2110,8 +2113,11 @@ fn merge_foreign_conditions(
     status
         .conditions
         .retain(|c| is_owned_condition(&c.type_, owns_dt));
+    let deferred = scheduler_evaluation::resize_deferred(status);
     for c in foreign {
-        if !is_owned_condition(&c.type_, owns_dt) {
+        if !is_owned_condition(&c.type_, owns_dt)
+            && (deferred || !scheduler_evaluation::is_evaluation(c))
+        {
             let mut next = c.clone();
             if next.type_ == "PodScheduled" {
                 next.observed_generation = next.observed_generation.max(generation);
@@ -2158,6 +2164,9 @@ struct LocalStatus {
     /// acknowledged version: deliver again (live GET and merge), bypassing
     /// both unchanged shortcuts.
     reconcile: bool,
+    /// The next delivery removes the scheduler's result about a deferred
+    /// resize ([`StatusManager::clear_scheduler_evaluation`]).
+    drop_evaluation: bool,
     /// `resourceVersion` of the last API pod checked for drift, and of the
     /// object the last delivery wrote (its echo is no drift).
     checked_rv: String,
@@ -2422,6 +2431,7 @@ impl<C: RkClient> StatusManager<C> {
                         failures: 0,
                         retry_at: None,
                         reconcile: false,
+                        drop_evaluation: false,
                         checked_rv: String::new(),
                         written_rv: String::new(),
                     },
@@ -2551,6 +2561,7 @@ impl<C: RkClient> StatusManager<C> {
     ///   `resourceVersion`), a strictly older object, or one already checked
     ///   is never drift.
     pub fn observe_api(&self, pod: &v1::Pod) {
+        use scheduler_evaluation::api_equal;
         let uid_cow = self.mirrors.runtime_uid_for_api(&pod.metadata.uid);
         let uid = uid_cow.as_ref();
         let rv = pod.metadata.resource_version.as_str();
@@ -2586,15 +2597,15 @@ impl<C: RkClient> StatusManager<C> {
                     // Pending delivery: if the observed API object differs on
                     // kubelet-owned fields, drop `last` so the delivery cannot
                     // short-circuit on a stale write cache.
-                    if !status_by_kubelet_equal(&pod.status, &e.status, owns) {
+                    if !api_equal(&pod.status, &e.status, owns) {
                         clear_last = true;
                     }
                 } else if rv != e.checked_rv {
                     rv.clone_into(&mut e.checked_rv);
-                    if !status_by_kubelet_equal(&pod.status, &e.status, owns)
-                        && !last.as_ref().is_some_and(|l| {
-                            status_by_kubelet_equal(&pod.status, l.status.as_ref(), owns)
-                        })
+                    if !api_equal(&pod.status, &e.status, owns)
+                        && !last
+                            .as_ref()
+                            .is_some_and(|l| api_equal(&pod.status, l.status.as_ref(), owns))
                     {
                         e.reconcile = true;
                         e.failures = 0;
@@ -3211,7 +3222,11 @@ impl<C: RkClient> StatusManager<C> {
             // in decides `Ready` of what is written now, not only at the
             // next pod sync.
             reevaluate_ready_gates(&gates, &mut next, now);
+            let dropping = self.drop_evaluation(uid, &mut next);
             if !status_differs(&base_status, &next) {
+                if dropping {
+                    self.evaluation_dropped(uid);
+                }
                 self.adopt_foreign(uid, &base_status, &base_rv);
                 let stored = match &shared_arc {
                     Some(s) if **s == next => Arc::clone(s),
@@ -3233,6 +3248,9 @@ impl<C: RkClient> StatusManager<C> {
                 Ok(written) => {
                     self.writes
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if dropping {
+                        self.evaluation_dropped(uid);
+                    }
                     self.adopt_foreign(
                         uid,
                         &written.0.status,

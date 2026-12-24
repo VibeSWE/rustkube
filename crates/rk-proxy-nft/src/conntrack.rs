@@ -328,10 +328,13 @@ pub struct CtEntry {
 /// else the first claimant in `ServicePortId` order: one of upstream's
 /// possible outcomes, deterministically.
 ///
-/// The upstream limit is kept: only CURRENT frontends are judged. A Service
-/// deleted while no proxy ran, or a NodePort whose Service has no serving
-/// endpoints, has no entry, so a sustained flow to it survives a restart, as
-/// with upstream (cleanup.go:67-123). A host reboot clears it.
+/// [`Self::for_state`] judges CURRENT frontends only. The applier adds those of
+/// the UDP Service ports deleted since its last cleanup, with an empty set
+/// (upstream v1.38 `deletedServices`, cleanup.go:70-84), so every flow to them
+/// is stale unless a live Service took the address over. The upstream limit is
+/// kept: a Service deleted while no proxy ran, or a NodePort whose Service has
+/// no serving endpoints or is deleted, has no entry, so a sustained flow to it
+/// survives, as with upstream. A host reboot clears it.
 ///
 /// `rustkube uninstall` (RC16FC-07-R4-5, unchanged) builds its own filter
 /// from the kept table: [`Self::retire_node_port`] adds a NodePort with no

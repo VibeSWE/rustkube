@@ -375,6 +375,10 @@ impl VolumeManager for NodeVolumeManager {
         dispatch_vol!(self, v => v.release_memory_volumes(pod_uid, trusted_memory_empty_dirs))
     }
 
+    fn resize_memory_volume(&self, pod_uid: &str, name: &str, bytes: u64) -> Result<()> {
+        dispatch_vol!(self, v => v.resize_memory_volume(pod_uid, name, bytes))
+    }
+
     fn write_pod_file(
         &self,
         pod_uid: &str,

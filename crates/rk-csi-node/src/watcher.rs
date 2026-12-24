@@ -198,6 +198,27 @@ enum Refusal {
     Failed(Status, String),
 }
 
+/// Upstream `validateDriverName` (`pkg/kubelet/cm/dra/plugin`): a DRA driver
+/// name follows the rules of a CSI driver name.
+fn validate_dra_driver_name(name: &str) -> Result<(), Status> {
+    const MAX_LEN: usize = 63;
+    let why = if name.is_empty() {
+        "Required value".to_owned()
+    } else if name.len() > MAX_LEN {
+        format!("Too long: may not be more than {MAX_LEN} bytes")
+    } else {
+        let errors = rk_api_meta::validation::is_dns1123_subdomain(&name.to_ascii_lowercase());
+        if errors.is_empty() {
+            return Ok(());
+        }
+        format!("Invalid value: {name:?}: {}", errors.join("; "))
+    };
+    Err(Status::new(
+        Code::InvalidArgument,
+        format!("invalid DRA driver name: driverName: {why}"),
+    ))
+}
+
 /// Capped exponential backoff after `failures` consecutive failures.
 fn retry_delay(config: &PluginWatcherConfig, failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(20);
@@ -931,8 +952,12 @@ impl PluginWatcher {
     ) -> Result<crate::registration::PluginInfo, Status> {
         let info = self.get_info_with_retry(reg).await?;
         if info.r#type == DRA_PLUGIN_TYPE && self.dra_registry.is_some() {
-            if info.name.is_empty() {
-                return Err(Status::new(Code::InvalidArgument, "plugin name is empty"));
+            validate_dra_driver_name(&info.name)?;
+            if info.endpoint.is_empty() {
+                return Err(Status::new(
+                    Code::InvalidArgument,
+                    "empty DRA plugin endpoint",
+                ));
             }
             if negotiate_dra_version(&info.supported_versions).is_none() {
                 return Err(Status::new(
@@ -973,16 +998,11 @@ impl PluginWatcher {
     ) -> Result<RegisteredDraPlugin, Status> {
         let api_version = negotiate_dra_version(&info.supported_versions)
             .ok_or_else(|| Status::new(Code::InvalidArgument, "unsupported DRA version"))?;
-        let endpoint = if info.endpoint.is_empty() {
-            socket.to_owned()
-        } else {
-            let (ep, _) = translate_registration_endpoint(
-                &self.config.dir,
-                info.endpoint.trim_start_matches("unix://"),
-            )?;
-            verify_endpoint_on_disk_confinement(&self.config.dir, &ep)?;
-            ep
-        };
+        let (endpoint, _) = translate_registration_endpoint(
+            &self.config.dir,
+            info.endpoint.trim_start_matches("unix://"),
+        )?;
+        verify_endpoint_on_disk_confinement(&self.config.dir, &endpoint)?;
         let client = DraPluginClient::new(endpoint.clone(), api_version, DEFAULT_DRA_RPC_TIMEOUT);
         Ok(RegisteredDraPlugin {
             name: info.name,

@@ -204,21 +204,21 @@ fn allocated_ids(allocation: Option<&AllocationResult>) -> BTreeSet<SharedDevice
 /// stored one (`old`):
 ///
 /// * `dropDisabledStatusFields`: under the default gates only
-///   `DRAOptionalNodeOperations` is off, so `skipNodeOperations` of every
+///   `DRASharedConsumableCapacity` is off, so `consumedCounters` of every
 ///   allocation result is dropped unless a stored result already uses it;
 /// * `dropDeallocatedStatusDevices`: the status of a device that was
 ///   allocated before and no longer is goes away with the allocation.
 pub fn prepare_claim_status(new: &mut ResourceClaimStatus, old: &ResourceClaimStatus) {
-    let skip_in_use = old
+    let counters_in_use = old
         .allocation
         .as_deref()
         .into_iter()
         .flat_map(|a| &a.devices.results)
-        .any(|r| !r.skip_node_operations.is_empty());
-    if !skip_in_use {
+        .any(|r| !r.consumed_counters.is_empty());
+    if !counters_in_use {
         if let Some(allocation) = new.allocation.as_deref_mut() {
             for result in &mut allocation.devices.results {
-                result.skip_node_operations = Vec::new();
+                result.consumed_counters = Vec::new();
             }
         }
     }
@@ -954,12 +954,18 @@ mod tests {
         assert_eq!(new, with);
     }
 
+    /// Every result names its device and the counter sets it consumes.
     fn claim_status(results: &[(&str, &[&str])], devices: &[&str]) -> ResourceClaimStatus {
         let results: Vec<_> = results
             .iter()
-            .map(|(device, skip)| {
+            .map(|(device, sets)| {
+                let counters: Vec<_> = sets
+                    .iter()
+                    .map(|set| json!({"counterSet": set, "counters": {"mem": "1Gi"}}))
+                    .collect();
                 json!({"request": "r", "driver": "gpu.example.com", "pool": "p",
-                       "device": device, "skipNodeOperations": skip})
+                       "device": device, "skipNodeOperations": ["*"],
+                       "consumedCounters": counters})
             })
             .collect();
         let devices: Vec<_> = devices
@@ -974,37 +980,39 @@ mod tests {
         typed(&json!({"allocation": allocation, "devices": devices}))
     }
 
-    fn skips(status: &ResourceClaimStatus) -> Vec<Vec<String>> {
-        status
+    /// The number of counter sets each result consumes. A result keeps its
+    /// `skipNodeOperations`, whose gate is on.
+    fn consumed(status: &ResourceClaimStatus) -> Vec<usize> {
+        let results = status
             .allocation
             .iter()
             .flat_map(|a| &a.devices.results)
-            .map(|r| r.skip_node_operations.clone())
-            .collect()
+            .inspect(|r| assert_eq!(r.skip_node_operations, ["*"]));
+        results.map(|r| r.consumed_counters.len()).collect()
     }
 
     fn status_devices(status: &ResourceClaimStatus) -> Vec<&str> {
         status.devices.iter().map(|d| d.device.as_str()).collect()
     }
 
-    /// R5-20, `dropDisabledStatusFields`: `skipNodeOperations` of a result is
+    /// R5-20, `dropDisabledStatusFields`: `consumedCounters` of a result is
     /// dropped unless a stored result has it.
     #[test]
-    fn dra_claim_status_drops_skip_node_operations_unless_stored() {
-        let written = claim_status(&[("g0", &["*"]), ("g1", &[])], &[]);
-        assert_eq!(skips(&written), [vec!["*".to_owned()], vec![]]);
+    fn dra_claim_status_drops_consumed_counters_unless_stored() {
+        let written = claim_status(&[("g0", &["cs"]), ("g1", &[])], &[]);
+        assert_eq!(consumed(&written), [1, 0]);
 
         let mut new = written.clone();
         prepare_claim_status(&mut new, &ResourceClaimStatus::default());
-        assert_eq!(skips(&new), [Vec::<String>::new(), vec![]]);
+        assert_eq!(consumed(&new), [0, 0]);
 
         let mut new = written.clone();
         prepare_claim_status(&mut new, &claim_status(&[("g0", &[])], &[]));
-        assert_eq!(skips(&new), [Vec::<String>::new(), vec![]]);
+        assert_eq!(consumed(&new), [0, 0]);
 
         // Any stored result using the field keeps it everywhere.
         let mut new = written.clone();
-        prepare_claim_status(&mut new, &claim_status(&[("g7", &["*"])], &[]));
+        prepare_claim_status(&mut new, &claim_status(&[("g7", &["cs"])], &[]));
         assert_eq!(new.allocation, written.allocation);
     }
 

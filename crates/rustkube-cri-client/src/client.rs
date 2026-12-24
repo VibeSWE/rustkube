@@ -46,6 +46,8 @@ use crate::proto::{
     VersionResponse, image_service, runtime_service,
 };
 
+mod list;
+
 /// CRI API version this client speaks.
 pub const CRI_API_VERSION: &str = "v1";
 
@@ -171,6 +173,7 @@ pub struct CriClient {
     grpc: Grpc<Channel>,
     endpoint: Arc<CriEndpoint>,
     timeouts: CriTimeouts,
+    streaming_lists: Arc<list::StreamingLists>,
     #[cfg(unix)]
     vm_socket_hardening: bool,
 }
@@ -232,6 +235,7 @@ impl CriClient {
             grpc,
             endpoint,
             timeouts,
+            streaming_lists: Arc::default(),
             #[cfg(unix)]
             vm_socket_hardening,
         })
@@ -310,13 +314,7 @@ impl CriClient {
         let mut grpc = self.grpc.clone();
         let started = std::time::Instant::now();
         let call = Box::pin(async move {
-            grpc.ready().await.map_err(|e| {
-                CriError::new(
-                    tonic::Code::Unavailable,
-                    method,
-                    format!("connection error: {e}"),
-                )
-            })?;
+            grpc.ready().await.map_err(|e| unavailable(method, &e))?;
             let mut request = tonic::Request::new(req);
             request.set_timeout(deadline);
             grpc.unary(
@@ -326,16 +324,7 @@ impl CriClient {
             )
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|s| {
-                if s.code() == tonic::Code::Cancelled
-                    && s.message() == "Timeout expired"
-                    && started.elapsed() >= deadline.saturating_sub(Duration::from_millis(50))
-                {
-                    CriError::timeout(method, deadline)
-                } else {
-                    CriError::status(method, &s)
-                }
-            })
+            .map_err(|s| received(method, &s, started, deadline))
         });
         tokio::time::timeout(deadline, call)
             .await
@@ -456,7 +445,7 @@ impl CriClient {
         Ok(())
     }
 
-    /// `ListPodSandbox`.
+    /// `StreamPodSandboxes`, or `ListPodSandbox` for a runtime without it.
     ///
     /// # Errors
     /// See [`Self::unary`].
@@ -464,10 +453,16 @@ impl CriClient {
         &self,
         filter: Option<PodSandboxFilter>,
     ) -> Result<Vec<PodSandbox>, CriError> {
-        let req = ListPodSandboxRequest { filter };
-        let resp: ListPodSandboxResponse =
-            self.call(runtime_service::LIST_POD_SANDBOX, req).await?;
-        Ok(resp.items)
+        self.list(
+            &self.streaming_lists.runtime,
+            list::ListRpc {
+                stream: runtime_service::STREAM_POD_SANDBOXES,
+                unary: runtime_service::LIST_POD_SANDBOX,
+            },
+            ListPodSandboxRequest { filter },
+            |r: ListPodSandboxResponse| r.items,
+        )
+        .await
     }
 
     /// `CreateContainer`: returns the runtime's container id.
@@ -521,7 +516,7 @@ impl CriClient {
         Ok(())
     }
 
-    /// `ListContainers`.
+    /// `StreamContainers`, or `ListContainers` for a runtime without it.
     ///
     /// # Errors
     /// See [`Self::unary`].
@@ -529,9 +524,16 @@ impl CriClient {
         &self,
         filter: Option<ContainerFilter>,
     ) -> Result<Vec<Container>, CriError> {
-        let req = ListContainersRequest { filter };
-        let resp: ListContainersResponse = self.call(runtime_service::LIST_CONTAINERS, req).await?;
-        Ok(resp.containers)
+        self.list(
+            &self.streaming_lists.runtime,
+            list::ListRpc {
+                stream: runtime_service::STREAM_CONTAINERS,
+                unary: runtime_service::LIST_CONTAINERS,
+            },
+            ListContainersRequest { filter },
+            |r: ListContainersResponse| r.containers,
+        )
+        .await
     }
 
     /// `ContainerStatus` (`NotFound` when the runtime has no such container).
@@ -629,8 +631,8 @@ impl CriClient {
         Ok(resp.image)
     }
 
-    /// `ListImages`: every image, or only those matching `filter` (an image
-    /// reference or id) when given.
+    /// `StreamImages`, or `ListImages` for a runtime without it: every image,
+    /// or only those matching `filter` (an image reference or id) when given.
     ///
     /// # Errors
     /// See [`Self::unary`].
@@ -640,8 +642,16 @@ impl CriClient {
                 image: Some(self.image_spec(f)),
             }),
         };
-        let resp: ListImagesResponse = self.call(image_service::LIST_IMAGES, req).await?;
-        Ok(resp.images)
+        self.list(
+            &self.streaming_lists.image,
+            list::ListRpc {
+                stream: image_service::STREAM_IMAGES,
+                unary: image_service::LIST_IMAGES,
+            },
+            req,
+            |r: ListImagesResponse| r.images,
+        )
+        .await
     }
 
     /// `RemoveImage` (an image reference or id). Upstream runtimes treat an
@@ -682,6 +692,37 @@ impl CriClient {
             .await
             .map_err(|e| e.redacted(scrub.as_ref()))?;
         Ok(resp.image_ref)
+    }
+}
+
+/// The socket could not be dialled.
+#[cold]
+#[inline(never)]
+fn unavailable(method: &'static str, e: &tonic::transport::Error) -> CriError {
+    CriError::new(
+        tonic::Code::Unavailable,
+        method,
+        format!("connection error: {e}"),
+    )
+}
+
+/// The error for a received status; the client's own `grpc-timeout` expiry
+/// is `DeadlineExceeded`.
+#[cold]
+#[inline(never)]
+fn received(
+    method: &'static str,
+    s: &tonic::Status,
+    started: std::time::Instant,
+    deadline: Duration,
+) -> CriError {
+    if s.code() == tonic::Code::Cancelled
+        && s.message() == "Timeout expired"
+        && started.elapsed() >= deadline.saturating_sub(Duration::from_millis(50))
+    {
+        CriError::timeout(method, deadline)
+    } else {
+        CriError::status(method, s)
     }
 }
 

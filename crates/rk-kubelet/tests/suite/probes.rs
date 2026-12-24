@@ -435,15 +435,24 @@ ORsc+neWyMiUBbef6IfseK1aTXehRANCAARIf5F9O1MOAJaflXQEiLdi4CNGtdfg
 -----END PRIVATE KEY-----
 ";
 
-/// HTTPS server with a redirect graph: `/start` → `/mid?x=1` →
-/// absolute same-host `/ok` (200); `/loop` → itself; `/away` → another
-/// host; `/fail` → `/bad` (503). Counts requests.
-async fn https_server(hits: Arc<AtomicU32>) -> (u16, tokio::task::JoinHandle<()>) {
+/// The [`TEST_CERT_PEM`] server identity.
+pub(crate) fn test_identity() -> (
+    rustls::pki_types::CertificateDer<'static>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+) {
     use rustls::pki_types::pem::PemObject;
     let cert =
         rustls::pki_types::CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).expect("cert");
     let key =
         rustls::pki_types::PrivateKeyDer::from_pem_slice(TEST_KEY_PEM.as_bytes()).expect("key");
+    (cert, key)
+}
+
+/// HTTPS server with a redirect graph: `/start` → `/mid?x=1` →
+/// absolute same-host `/ok` (200); `/loop` → itself; `/away` → another
+/// host; `/fail` → `/bad` (503). Counts requests.
+async fn https_server(hits: Arc<AtomicU32>) -> (u16, tokio::task::JoinHandle<()>) {
+    let (cert, key) = test_identity();
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = rustls::ServerConfig::builder_with_provider(provider)

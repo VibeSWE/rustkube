@@ -29,6 +29,8 @@ pub mod runtime_service {
     pub const POD_SANDBOX_STATUS: &str = "/runtime.v1.RuntimeService/PodSandboxStatus";
     /// `ListPodSandbox`.
     pub const LIST_POD_SANDBOX: &str = "/runtime.v1.RuntimeService/ListPodSandbox";
+    /// `StreamPodSandboxes`: `ListPodSandbox` as a stream.
+    pub const STREAM_POD_SANDBOXES: &str = "/runtime.v1.RuntimeService/StreamPodSandboxes";
     /// `CreateContainer`.
     pub const CREATE_CONTAINER: &str = "/runtime.v1.RuntimeService/CreateContainer";
     /// `StartContainer`.
@@ -39,6 +41,8 @@ pub mod runtime_service {
     pub const REMOVE_CONTAINER: &str = "/runtime.v1.RuntimeService/RemoveContainer";
     /// `ListContainers`.
     pub const LIST_CONTAINERS: &str = "/runtime.v1.RuntimeService/ListContainers";
+    /// `StreamContainers`: `ListContainers` as a stream.
+    pub const STREAM_CONTAINERS: &str = "/runtime.v1.RuntimeService/StreamContainers";
     /// `ContainerStatus`.
     pub const CONTAINER_STATUS: &str = "/runtime.v1.RuntimeService/ContainerStatus";
     /// `UpdateContainerResources`.
@@ -65,6 +69,8 @@ pub mod image_service {
     pub const PULL_IMAGE: &str = "/runtime.v1.ImageService/PullImage";
     /// `ListImages`.
     pub const LIST_IMAGES: &str = "/runtime.v1.ImageService/ListImages";
+    /// `StreamImages`: `ListImages` as a stream.
+    pub const STREAM_IMAGES: &str = "/runtime.v1.ImageService/StreamImages";
     /// `RemoveImage`.
     pub const REMOVE_IMAGE: &str = "/runtime.v1.ImageService/RemoveImage";
 }

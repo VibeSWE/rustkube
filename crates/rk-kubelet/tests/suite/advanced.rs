@@ -509,7 +509,7 @@ async fn resize_that_does_not_fit_is_deferred_until_the_node_has_room() {
     assert_eq!(allocated_cpu(&p, "c1").as_deref(), Some("500m"));
     assert_eq!(limits_of(&p, "c1"), Some(("500m".into(), "100Mi".into())));
     assert!(h.ops_matching("update c1#0").is_empty());
-    assert!(h.has_event("ResizeDeferred", "Pod resize Deferred: {"));
+    assert!(h.has_event("ResizeDeferred", "Pod resize OutOfcpu: {"));
     assert_eq!(h.kubelet.allocation().admitted_total().0, 1500);
 
     // Room appears: the deferred resize is retried and goes through.
@@ -631,7 +631,7 @@ async fn deferred_resize_retry_queue_orders_priority_qos_and_wakes_workers() {
     assert!(cond(&h.pod("pod4").unwrap(), "PodResizePending").is_some());
     assert!(cond(&h.pod("pod5").unwrap(), "PodResizePending").is_some());
     assert_eq!(h.kubelet.allocation().pending_resize_count(), 3);
-    assert!(h.has_event("ResizeDeferred", "Pod resize Deferred: {"));
+    assert!(h.has_event("ResizeDeferred", "Pod resize OutOfcpu: {"));
     assert!(h.has_event("ResizeCompleted", "Pod resize completed: {"));
 
     // Deleting pod5 frees 200m: Guaranteed pod3 must be admitted ahead of
