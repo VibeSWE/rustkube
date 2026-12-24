@@ -50,7 +50,7 @@ pub use applier::{
 pub use backend::{
     CommitStats, DEFAULT_MAX_GENID_RETRIES, FakeBatchRecord, FakeChainState, FakeNftBackend,
     FakeNftState, FakeSetState, FakeTableState, NFNETLINK_RECV_TIMEOUT, NetlinkNftBackend,
-    NftBackend, TableInventory,
+    NftBackend, NftCapabilities, TableInventory,
 };
 pub use conntrack::{
     CT_DUMP_MAX_ATTEMPTS, CT_PASS_DEADLINE, ConntrackCleaner, CtEntry, CtTuple,
@@ -80,7 +80,7 @@ pub use transaction::{
 };
 pub use wire::{
     AF_UNSPEC, BaseChainHook, BatchAckOutcome, BatchReplyFilter, ChainInfo,
-    DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, DecodedFrameHeader, FinalizedBatch,
+    DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, DecodedFrameHeader, FinalizedBatch, ICMP_PORT_UNREACH,
     MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG, NF_ACCEPT, NF_DROP, NF_INET_FORWARD,
     NF_INET_LOCAL_IN, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING,
     NFNL_BATCH_END_LEN, NFNL_BATCH_GENID, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END,
@@ -88,14 +88,14 @@ pub use wire::{
     NFT_MSG_DELRULE, NFT_MSG_DELSET, NFT_MSG_DELSETELEM, NFT_MSG_DELTABLE, NFT_MSG_GETCHAIN,
     NFT_MSG_GETGEN, NFT_MSG_GETSET, NFT_MSG_GETSETELEM, NFT_MSG_GETTABLE, NFT_MSG_NEWCHAIN,
     NFT_MSG_NEWGEN, NFT_MSG_NEWRULE, NFT_MSG_NEWSET, NFT_MSG_NEWSETELEM, NFT_MSG_NEWTABLE,
-    NFT_RETURN, NFT_USERDATA_MAXLEN, NFTA_FIB_F_DADDR, NFTA_FIB_F_SADDR, NFTA_TABLE_USERDATA,
-    NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL, NLM_F_REQUEST, NLMSG_ERROR,
-    NLMSG_HDRLEN, NftBatch, NftExpr, RTN_LOCAL, SetElem, SetElemData, SetSpec, SmallKey,
-    TableOwnerProbe, align4, decode_batch_headers, encode_getchain_dump_all_request,
-    encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
-    encode_getsetelem_dump_request, encode_gettable_dump_request, encode_ifname16, nft_msg_type,
-    nla_iter, parse_batch_ack, parse_batch_commit_reply, parse_chain_dump_datagram,
-    parse_chain_info_dump_datagram, parse_genid_reply, parse_genid_reply_for_pid,
-    parse_set_dump_datagram, parse_setelem_dump_datagram, parse_table_dump_datagram,
-    validate_ifname, validate_nft_name,
+    NFT_REJECT_ICMP_UNREACH, NFT_RETURN, NFT_USERDATA_MAXLEN, NFTA_FIB_F_DADDR, NFTA_FIB_F_SADDR,
+    NFTA_TABLE_USERDATA, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_EXCL,
+    NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN, NftBatch, NftExpr, RTN_LOCAL, SetElem, SetElemData,
+    SetSpec, SmallKey, TableOwnerProbe, align4, decode_batch_headers,
+    encode_getchain_dump_all_request, encode_getchain_dump_request, encode_getgen_request,
+    encode_getset_dump_request, encode_getsetelem_dump_request, encode_gettable_dump_request,
+    encode_ifname16, nft_msg_type, nla_iter, parse_batch_ack, parse_batch_commit_reply,
+    parse_chain_dump_datagram, parse_chain_info_dump_datagram, parse_genid_reply,
+    parse_genid_reply_for_pid, parse_set_dump_datagram, parse_setelem_dump_datagram,
+    parse_table_dump_datagram, validate_ifname, validate_nft_name,
 };

@@ -7751,6 +7751,283 @@ fn dual_stack_load_balancer_source_ranges_fail_closed_for_omitted_family() {
     );
 }
 
+#[test]
+fn ipv4_only_degraded_kernel_programs_and_updates_without_inet_numgen_fib_or_reject() {
+    use rk_proxy_model::{IpCidr, Ipv4Cidr};
+    use rk_proxy_nft::{
+        CHAIN_MARK_MASQ_V6, ICMP_PORT_UNREACH, NFPROTO_IPV4, NFT_REJECT_ICMP_UNREACH,
+        NftCapabilities, NftExpr, OwnedTeardown, SET_NODEPORT_ADDRS_V4, SET_NODEPORT_ADDRS_V6,
+        SET_NODEPORT_REJECT_V4, SET_SVC_DROP_V4, SET_SVC_VMAP_V6,
+    };
+
+    let mk_svc = |name: &str,
+                  ip: &str,
+                  node_port: Option<i32>,
+                  ext_policy: Option<&str>,
+                  affinity: bool|
+     -> Service {
+        Service {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: name.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: ServiceSpec {
+                cluster_ip: ip.to_owned(),
+                cluster_ips: vec![ip.to_owned()],
+                type_: if node_port.is_some() {
+                    "NodePort".to_owned()
+                } else {
+                    "ClusterIP".to_owned()
+                },
+                external_traffic_policy: ext_policy.unwrap_or_default().to_owned(),
+                session_affinity: if affinity {
+                    "ClientIP".to_owned()
+                } else {
+                    "None".to_owned()
+                },
+                ports: vec![ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    target_port: IntOrString::from_int(8080),
+                    node_port: node_port.unwrap_or(0),
+                    app_protocol: None,
+                }],
+                ..ServiceSpec::default()
+            },
+            ..Service::default()
+        }
+    };
+
+    let mk_slice = |svc_name: &str,
+                    slice_name: &str,
+                    addr_type: &str,
+                    addrs: &[&str],
+                    port: i32|
+     -> EndpointSlice {
+        let mut labels = BTreeMap::new();
+        labels.insert(LABEL_SERVICE_NAME.to_owned(), svc_name.to_owned());
+        EndpointSlice {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: slice_name.to_owned(),
+                labels: Some(labels),
+                ..ObjectMeta::default()
+            },
+            address_type: addr_type.to_owned(),
+            ports: Some(vec![EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(port),
+                app_protocol: None,
+            }]),
+            endpoints: Some(
+                addrs
+                    .iter()
+                    .map(|&a| Endpoint {
+                        addresses: Some(vec![a.to_owned()]),
+                        conditions: EndpointConditions {
+                            ready: Some(true),
+                            serving: Some(true),
+                            terminating: Some(false),
+                        },
+                        node_name: Some("unkernel".to_owned()),
+                        ..Endpoint::default()
+                    })
+                    .collect(),
+            ),
+            ..EndpointSlice::default()
+        }
+    };
+
+    let mut cfg = ProxyConfig::for_node("unkernel");
+    cfg.cluster_cidrs = vec![IpCidr::V4(
+        Ipv4Cidr::new("10.244.0.0".parse().unwrap(), 16).unwrap(),
+    )];
+
+    // Service 1: multi-endpoint ClusterIP with ClientIP affinity + NodePort (exercises numgen & fib fallback).
+    let svc_multi = mk_svc("web", "10.96.0.20", Some(30080), Some("Cluster"), true);
+    let slice_multi = mk_slice(
+        "web",
+        "web-s1",
+        "IPv4",
+        &["10.244.0.10", "10.244.0.11"],
+        8080,
+    );
+
+    // Service 2: zero-endpoint ClusterIP (exercises reject -> drop fallback).
+    let svc_empty = mk_svc("empty", "10.96.0.21", None, Some("Cluster"), false);
+
+    // Service 3: externalTrafficPolicy=Local NodePort (exercises fib saddr -> @nodeport_addrs_v4 fallback).
+    let svc_local = mk_svc("local-np", "10.96.0.22", Some(30081), Some("Local"), false);
+    let slice_local = mk_slice("local-np", "local-np-s1", "IPv4", &["10.244.0.12"], 8081);
+
+    // Service 4: IPv6 service (ignored cleanly in IPv4-only table).
+    let svc_v6 = mk_svc("v6-only", "fd00::10", None, Some("Cluster"), false);
+    let slice_v6 = mk_slice("v6-only", "v6-only-s1", "IPv6", &["fd00:1::2"], 8080);
+
+    let state1 = ProxyState::from_snapshots(
+        &cfg,
+        &[
+            svc_multi.clone(),
+            svc_empty,
+            svc_local.clone(),
+            svc_v6.clone(),
+        ],
+        &[slice_multi, slice_local.clone(), slice_v6.clone()],
+    );
+
+    let backend = Arc::new(
+        FakeNftBackend::new()
+            .with_capabilities(NftCapabilities::ipv4_only())
+            .with_local_ipv4_addrs(vec![
+                "10.0.2.15".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+                // Tailscale CGNAT address must still be filtered out by exclude_cgnat_from_nodeport.
+                "100.64.0.5".parse().unwrap(),
+            ]),
+    );
+    let ownership = backend
+        .acquire_table_ownership(RUSTKUBE_TABLE)
+        .expect("ownership");
+    let mut applier =
+        ProxyNftApplier::with_proxy_config(Arc::clone(&backend), RUSTKUBE_TABLE, &cfg)
+            .expect("applier");
+
+    // FakeNftBackend enforces NftCapabilities::ipv4_only(): any NFPROTO_INET op or
+    // Numgen/Fib/Reject expression would fail this sync_full with EOPNOTSUPP / ENOENT!
+    applier.sync_full(&state1).expect("ipv4_only sync_full");
+
+    let snap = backend.state_snapshot();
+    assert!(
+        !snap
+            .tables
+            .contains_key(&(NFPROTO_INET, RUSTKUBE_TABLE.to_owned())),
+        "must not create inet table on IPv4-only kernel"
+    );
+    let tbl = snap
+        .tables
+        .get(&(NFPROTO_IPV4, RUSTKUBE_TABLE.to_owned()))
+        .expect("ip rustkube_proxy table");
+
+    // No IPv6 sets/helper chains created, no `ep_*` maps when `!caps.numgen`,
+    // and no `*_reject_*` sets when `!caps.reject` (zero-endpoint keys route to drop).
+    assert!(!tbl.sets.contains_key(SET_SVC_VMAP_V6));
+    assert!(!tbl.sets.contains_key(SET_NODEPORT_ADDRS_V6));
+    assert!(!tbl.sets.contains_key(SET_SVC_REJECT_V4));
+    assert!(!tbl.sets.contains_key(SET_NODEPORT_REJECT_V4));
+    assert!(
+        !tbl.sets.keys().any(|k| k.starts_with("ep_")),
+        "must skip ep_* maps when !caps.numgen"
+    );
+    assert!(!tbl.chains.contains_key(CHAIN_MARK_MASQ_V6));
+    assert!(
+        !tbl.sets[SET_SVC_DROP_V4].elements.is_empty(),
+        "zero-endpoint service must route directly to svc_drop_v4 when !caps.reject"
+    );
+    let disp_filter_name = tbl.chains["filter_prerouting"]
+        .rules
+        .first()
+        .and_then(|r| {
+            r.iter().find_map(|e| match e {
+                NftExpr::ImmediateVerdict { chain: Some(c), .. } => Some(c.clone()),
+                _ => None,
+            })
+        })
+        .expect("filter_prerouting jump");
+    assert_eq!(
+        tbl.chains[&disp_filter_name].rules.len(),
+        2,
+        "IPv4-only without reject must emit only 2 disp_filter rules (vip drop + nodeport drop)"
+    );
+
+    // Local NodePort addresses populated from fallback_local_ipv4_addrs (excluding CGNAT).
+    let np_addrs = &tbl.sets[SET_NODEPORT_ADDRS_V4].elements;
+    assert!(np_addrs.contains_key(&[10, 0, 2, 15][..]));
+    assert!(np_addrs.contains_key(&[127, 0, 0, 1][..]));
+    assert!(!np_addrs.contains_key(&[100, 64, 0, 5][..]));
+
+    // Verify no rule anywhere uses Numgen, Fib, Reject, or NFT_META_NFPROTO.
+    for (cname, ch) in &tbl.chains {
+        for rule in &ch.rules {
+            for expr in rule {
+                assert!(
+                    !matches!(
+                        expr,
+                        NftExpr::Numgen { .. }
+                            | NftExpr::Fib { .. }
+                            | NftExpr::Reject { .. }
+                            | NftExpr::MetaLoad {
+                                key: rk_proxy_nft::wire::NFT_META_NFPROTO,
+                                ..
+                            }
+                    ),
+                    "unexpected unsupported expr {expr:?} in ip chain {cname}"
+                );
+            }
+        }
+    }
+
+    // Incremental diff: drop one endpoint from svc_multi and delete svc_empty.
+    let slice_multi_one = mk_slice("web", "web-s1", "IPv4", &["10.244.0.11"], 8080);
+    let state2 = ProxyState::from_snapshots(
+        &cfg,
+        &[svc_multi, svc_local, svc_v6],
+        &[slice_multi_one, slice_local, slice_v6],
+    );
+    let d12 = diff(&state1, &state2);
+    applier
+        .apply_diff(&d12, &state2)
+        .expect("ipv4_only apply_diff");
+
+    // Owned teardown removes `ip rustkube_proxy` cleanly.
+    let td = applier
+        .teardown_owned_outcome(&ownership)
+        .expect("teardown");
+    assert!(matches!(td, OwnedTeardown::Deleted(_)));
+    assert!(
+        !backend
+            .state_snapshot()
+            .tables
+            .contains_key(&(NFPROTO_IPV4, RUSTKUBE_TABLE.to_owned()))
+    );
+
+    // Also verify IPv4-only WITH reject enabled emits NFT_REJECT_ICMP_UNREACH (not ICMPX).
+    let caps_v4_with_reject = NftCapabilities {
+        table_family: NFPROTO_IPV4,
+        numgen: false,
+        fib: false,
+        reject: true,
+    };
+    let backend2 = Arc::new(FakeNftBackend::new().with_capabilities(caps_v4_with_reject));
+    let mut applier2 =
+        ProxyNftApplier::with_proxy_config(Arc::clone(&backend2), RUSTKUBE_TABLE, &cfg)
+            .expect("applier2");
+    applier2
+        .sync_full(&state1)
+        .expect("ipv4_only with reject sync_full");
+    let snap2 = backend2.state_snapshot();
+    let tbl2 = &snap2.tables[&(NFPROTO_IPV4, RUSTKUBE_TABLE.to_owned())];
+    let has_icmp_unreach = tbl2.chains.values().any(|ch| {
+        ch.rules.iter().any(|r| {
+            r.iter().any(|e| {
+                matches!(
+                    e,
+                    NftExpr::Reject {
+                        reject_type,
+                        icmp_code: Some(code)
+                    } if *reject_type == NFT_REJECT_ICMP_UNREACH && *code == ICMP_PORT_UNREACH
+                )
+            })
+        })
+    });
+    assert!(
+        has_icmp_unreach,
+        "IPv4-only table with reject must emit NFT_REJECT_ICMP_UNREACH/ICMP_PORT_UNREACH"
+    );
+}
+
 #[path = "suite/localhost_np.rs"]
 mod localhost_np;
 #[path = "suite/udp_r10.rs"]

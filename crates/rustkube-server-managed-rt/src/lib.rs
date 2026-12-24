@@ -1647,6 +1647,44 @@ impl OwnedCgroup {
         Self::create_with(parent, &mut |_, _| {})
     }
 
+    #[cold]
+    #[inline(never)]
+    fn delegate_missing_mem_pids(parent: &Path, parent_fd: &OwnedFd) -> bool {
+        let Some(grandparent) = parent.parent() else {
+            return false;
+        };
+        let mut offered = String::new();
+        if let Ok(c_fd) = rustix::fs::openat(
+            parent_fd,
+            "cgroup.controllers",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            use std::io::Read as _;
+            drop(File::from(c_fd).read_to_string(&mut offered));
+        }
+        let need_mem = !rustkube_rt::cgroup::has_controller(&offered, "memory");
+        let need_pids = !rustkube_rt::cgroup::has_controller(&offered, "pids");
+        if !need_mem && !need_pids {
+            return false;
+        }
+        let Ok(gp_ctl) = rustix::fs::open(
+            grandparent.join("cgroup.subtree_control"),
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        let mut gp_ctl = File::from(gp_ctl);
+        let req = match (need_mem, need_pids) {
+            (true, true) => "+memory +pids",
+            (true, false) => "+memory",
+            (false, true) => "+pids",
+            (false, false) => "",
+        };
+        gp_ctl.write_all(req.as_bytes()).is_ok()
+    }
+
     /// [`Self::create`] with a hook run between `mkdirat` and `openat`
     /// (tests use it to swap the entry in that window).
     fn create_with(
@@ -1671,12 +1709,27 @@ impl OwnedCgroup {
         ) {
             Ok(ctl) => {
                 let mut ctl = File::from(ctl);
-                ctl.write_all(b"+memory +pids").map_err(|e| {
-                    err_server(format!(
-                        "enable memory+pids controllers in {}: {e}",
-                        parent.join("cgroup.subtree_control").display()
-                    ))
-                })?;
+                if let Err(e) = ctl.write_all(b"+memory +pids") {
+                    // Fast path above avoids extra syscalls on systemd hosts where
+                    // `memory` and `pids` are already delegated. On non-systemd hosts
+                    // (e.g. minimal Alpine / unkernel), `ENOENT` means `parent.parent()`
+                    // hasn't delegated them yet: delegate missing controllers and retry once.
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && Self::delegate_missing_mem_pids(parent, &parent_fd)
+                    {
+                        ctl.write_all(b"+memory +pids").map_err(|e2| {
+                            err_server(format!(
+                                "enable memory+pids controllers in {}: {e2}",
+                                parent.join("cgroup.subtree_control").display()
+                            ))
+                        })?;
+                    } else {
+                        return Err(err_server(format!(
+                            "enable memory+pids controllers in {}: {e}",
+                            parent.join("cgroup.subtree_control").display()
+                        )));
+                    }
+                }
                 // `cpu` is NOT best effort: [`delegate_cpu_controller`]
                 // enables and verifies it right after this subtree exists.
             }

@@ -41,4 +41,5 @@ pub use applier::{
 };
 pub use render::{
     CHAIN_FORWARD, CHAIN_INPUT, MAP_EGRESS, MAP_INGRESS, NETPOL_TABLE, Rendered, SET_KNOWN, render,
+    render_for, stable_objects_for,
 };

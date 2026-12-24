@@ -33,7 +33,7 @@ pub fn execute(
     err: &mut dyn Write,
     quiet: bool,
 ) -> Vec<Result<(), String>> {
-    execute_with(layout, steps, err, quiet, &mut HostNftCleanup)
+    execute_with(layout, steps, err, quiet, &mut HostNftCleanup::default())
 }
 
 /// [`execute`] with the nf_tables / conntrack side of the
@@ -72,8 +72,25 @@ pub trait NftCleanup {
 /// it reports the flush as failed.
 const UDP_FLUSH_ATTEMPTS: u32 = 3;
 
-/// [`NftCleanup`] on this host's nf_tables and conntrack.
-pub struct HostNftCleanup;
+/// [`NftCleanup`] on this host's nf_tables and conntrack, reusing one lazy
+/// netlink backend across frontend inspection and UDP conntrack flushing.
+#[derive(Default)]
+pub struct HostNftCleanup {
+    backend: Option<rk_proxy::rk_proxy_nft::NetlinkNftBackend>,
+}
+
+impl HostNftCleanup {
+    fn backend(&mut self) -> Result<&rk_proxy::rk_proxy_nft::NetlinkNftBackend, String> {
+        if self.backend.is_none() {
+            let b = rk_proxy::rk_proxy_nft::NetlinkNftBackend::open()
+                .map_err(|e| format!("nf_tables netlink: {e}"))?;
+            self.backend = Some(b);
+        }
+        self.backend
+            .as_ref()
+            .ok_or_else(|| "nf_tables netlink: unavailable".to_owned())
+    }
+}
 
 impl NftCleanup for HostNftCleanup {
     fn delete_table(&mut self, family: &str, name: &str) -> Result<(), String> {
@@ -82,18 +99,19 @@ impl NftCleanup for HostNftCleanup {
 
     fn read_proxy_frontends(&mut self, name: &str) -> Result<UdpStaleFilter, String> {
         use rk_proxy::rk_proxy_nft::{
-            NetlinkNftBackend, discover_local_route_prefixes, kept_table_udp_frontends,
+            NftBackend as _, discover_local_route_prefixes, kept_table_udp_frontends,
         };
         let local =
             discover_local_route_prefixes().map_err(|e| format!("read the local routes: {e}"))?;
-        let backend = NetlinkNftBackend::open().map_err(|e| format!("nf_tables netlink: {e}"))?;
-        kept_table_udp_frontends(&backend, name, &local)
-            .map_err(|e| format!("read the UDP frontends of inet {name}: {e}"))
+        let backend = self.backend()?;
+        let family_name = backend.capabilities().table_family_name();
+        kept_table_udp_frontends(backend, name, &local)
+            .map_err(|e| format!("read the UDP frontends of {family_name} {name}: {e}"))
     }
 
     fn flush_udp(&mut self, frontends: &UdpStaleFilter) -> Result<(), String> {
-        use rk_proxy::rk_proxy_nft::{ConntrackCleaner, NetlinkNftBackend, NftBackend as _};
-        let backend = NetlinkNftBackend::open().map_err(|e| format!("nf_tables netlink: {e}"))?;
+        use rk_proxy::rk_proxy_nft::{ConntrackCleaner, NftBackend as _};
+        let backend = self.backend()?;
         let mut cleaner = backend
             .default_conntrack_cleaner()
             .map_err(|e| format!("conntrack netlink: {e}"))?
@@ -140,8 +158,10 @@ fn run_step(layout: &Layout, st: &Step, nft: &mut dyn NftCleanup) -> Result<(), 
         }
         Step::DeleteOverlayDevice { name, .. } => delete_overlay_device(name),
         Step::DeleteNftTable { family, name } => {
-            if family == "inet" && name == rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE {
-                retire_proxy_table(nft, name)
+            if matches!(family.as_str(), "inet" | "ip")
+                && name == rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE
+            {
+                retire_proxy_table_in(nft, family, name)
             } else {
                 nft.delete_table(family, name)
             }
@@ -400,14 +420,18 @@ fn delete_hostport(h: &HostportRules) -> Result<(), String> {
 /// frontends is deleted. The table is deleted even when the read fails; the
 /// step then fails (and the report requires a reboot, R5-4).
 pub fn retire_proxy_table(nft: &mut dyn NftCleanup, name: &str) -> Result<(), String> {
+    retire_proxy_table_in(nft, "inet", name)
+}
+
+fn retire_proxy_table_in(nft: &mut dyn NftCleanup, family: &str, name: &str) -> Result<(), String> {
     let read = nft.read_proxy_frontends(name);
-    let deleted = nft.delete_table("inet", name);
+    let deleted = nft.delete_table(family, name);
     let flushed = read.and_then(|frontends| {
         if frontends.is_empty() {
             return Ok(());
         }
         nft.flush_udp(&frontends)
-            .map_err(|e| format!("inet {name}: {e}"))
+            .map_err(|e| format!("{family} {name}: {e}"))
     });
     match (deleted, flushed) {
         (Ok(()), flushed) => flushed,
