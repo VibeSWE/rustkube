@@ -1839,7 +1839,7 @@ fn builtin_schemas_carry_upstream_required_descriptions_defaults() {
         // A live 1.38 server (OpenAPIEnums on) appends the `+enum` values.
         assert_eq!(
             p["description"],
-            "Protocol for port. Must be UDP, TCP, or SCTP. Defaults to \"TCP\".\n\n\
+            "protocol is the protocol for port. Must be UDP, TCP, or SCTP. Defaults to \"TCP\".\n\n\
              Possible enum values:\n \
              - `\"SCTP\"` is the SCTP protocol.\n \
              - `\"TCP\"` is the TCP protocol.\n \
