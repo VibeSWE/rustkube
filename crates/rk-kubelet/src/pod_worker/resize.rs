@@ -159,7 +159,8 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// The API pod's resize cannot be allocated now (`reason`): sets
     /// `PodResizePending`, with an event unless this was already reported.
-    async fn mark_resize_pending(&mut self, reason: &str, message: &str) {
+    /// The event names what rejected it (`Pod resize OutOfcpu`).
+    async fn mark_resize_pending(&mut self, reason: &str, rejection: &str, message: &str) {
         let generation = self.api_pod.metadata.generation;
         let prev = self.st.resize_pending.take();
         let cond = self.resize_condition(PENDING, prev.as_ref(), reason, message, generation);
@@ -175,7 +176,7 @@ impl<E: KubeletEnv> Worker<E> {
             self.sh.status.clear_scheduler_evaluation(&self.uid);
             "ResizeDeferred"
         };
-        let prefix = format!("Pod resize {reason}");
+        let prefix = format!("Pod resize {rejection}");
         let msg = resize_message(&prefix, &self.api_pod, generation, message);
         self.record("", EventType::Warning, ev, &msg).await;
     }
@@ -207,8 +208,13 @@ impl<E: KubeletEnv> Worker<E> {
         if accepted {
             self.mark_resize_accepted().await;
         }
-        if let ResizeDecision::Pending { reason, message } = decision {
-            self.mark_resize_pending(reason, &message).await;
+        if let ResizeDecision::Pending {
+            reason,
+            rejection,
+            message,
+        } = decision
+        {
+            self.mark_resize_pending(reason, &rejection, &message).await;
         } else {
             self.st.resize_pending = None;
         }

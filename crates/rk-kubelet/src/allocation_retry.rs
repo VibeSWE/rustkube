@@ -297,6 +297,7 @@ impl AllocationManager {
         let infeasible = |message: String| {
             let decision = ResizeDecision::Pending {
                 reason: REASON_INFEASIBLE,
+                rejection: REASON_INFEASIBLE.to_owned(),
                 message,
             };
             (decision, Vec::new())
@@ -318,6 +319,7 @@ impl AllocationManager {
             record_pending(&mut st, uid, pod, desired, non_increasing);
             let decision = ResizeDecision::Pending {
                 reason: REASON_DEFERRED,
+                rejection: r.reason,
                 message: r.message,
             };
             return (decision, Vec::new());

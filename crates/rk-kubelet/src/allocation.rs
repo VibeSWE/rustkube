@@ -495,6 +495,8 @@ pub enum ResizeDecision {
     Pending {
         /// [`REASON_DEFERRED`] or [`REASON_INFEASIBLE`].
         reason: &'static str,
+        /// What rejected it ([`Rejection::reason`]), named in the event.
+        rejection: String,
         /// Human readable cause.
         message: String,
     },
@@ -2618,6 +2620,7 @@ mod tests {
             m.resize(&too_much_cpu, true),
             ResizeDecision::Pending {
                 reason: REASON_DEFERRED,
+                rejection: "OutOfcpu".to_owned(),
                 message: "Node didn't have enough resource: cpu, requested: 2500, used: 2000, \
                           capacity: 4000"
                     .to_owned(),
@@ -2627,10 +2630,18 @@ mod tests {
         assert_eq!(m.allocated("p").unwrap(), pod_alloc_of(&mixed));
 
         let too_much_mem = pod("p", vec![container("c1", "1500m", "8Gi")]);
-        let ResizeDecision::Pending { reason, message } = m.resize(&too_much_mem, true) else {
+        let ResizeDecision::Pending {
+            reason,
+            rejection,
+            message,
+        } = m.resize(&too_much_mem, true)
+        else {
             panic!("expected pending");
         };
-        assert_eq!(reason, REASON_DEFERRED);
+        assert_eq!(
+            (reason, rejection.as_str()),
+            (REASON_DEFERRED, "OutOfmemory")
+        );
         assert!(message.contains("memory, requested: 8589934592, used: 1073741824"));
 
         // The deferred resize is admitted once the other pod is gone.
@@ -2648,6 +2659,7 @@ mod tests {
             m.resize(&up, false),
             ResizeDecision::Pending {
                 reason: REASON_INFEASIBLE,
+                rejection: REASON_INFEASIBLE.to_owned(),
                 message: UNSUPPORTED_MESSAGE.to_owned(),
             }
         );
