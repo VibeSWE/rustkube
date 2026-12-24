@@ -1326,7 +1326,7 @@ where
         let Some(mut new_rs) = new_rs else {
             return Box::pin(self.sync_rollout_status(d, &old, None)).await;
         };
-        let reconciled = Box::pin(self.reconcile_rolling(d, &mut old, &mut new_rs)).await;
+        let reconciled = self.reconcile_rolling(d, &mut old, &mut new_rs).await;
         self.sync_rollout_status_after(reconciled, d, &old, Some(&*new_rs))
             .await
     }
@@ -1387,7 +1387,7 @@ where
     ) -> Result<ReconcileAction, ControllerError> {
         let (mut new_rs, mut old) =
             Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, false)).await?;
-        let scaled_down = Box::pin(self.scale_down_old_for_recreate(&mut old, d)).await;
+        let scaled_down = self.scale_down_old_for_recreate(&mut old, d).await;
         // Old Pods must be gone before the new ReplicaSet is scaled up.
         if !matches!(scaled_down, Ok(false))
             || self.old_pods_running(d, new_rs.as_deref(), &old, &rs_list)
