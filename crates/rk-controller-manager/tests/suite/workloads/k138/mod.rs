@@ -2,3 +2,4 @@
 //! names the upstream test (or function) it follows.
 
 mod deployment;
+mod statefulset;

@@ -23,14 +23,17 @@
 //!   `minReadySeconds` availability wakeups are scheduled in BOTH modes.
 //! * `ControllerRevision` history (`currentRevision` / `updateRevision`,
 //!   `collisionCount`, rollback, `revisionHistoryLimit`), `RollingUpdate`
-//!   (v1.37 `MaxUnavailableStatefulSet`, two passes: outdated pods at or
+//!   (`MaxUnavailableStatefulSet`, two passes: outdated pods at or
 //!   above `partition` that are ALREADY unavailable are replaced first —
 //!   deleting them costs no availability, and an unready old pod must not
-//!   block its own repair — then every unavailable replica (missing,
-//!   unhealthy or Ready-not-yet-available, at ANY ordinal) consumes
+//!   block its own repair — then every unavailable replica in that same
+//!   range (missing, unhealthy or Ready-not-yet-available) consumes
 //!   `maxUnavailable` (default 1) and up to the remaining budget of
-//!   available outdated pods are deleted, highest ordinal first) and
-//!   `OnDelete`. With EITHER strategy `currentRevision` advances to
+//!   available outdated pods are deleted, highest ordinal first),
+//!   `OnDelete` and `Recreate` (v1.38 `StatefulSetRecreateStrategy`: every
+//!   pod of another revision is deleted at once and must be GONE before
+//!   the first new pod is created, reported by the `Progressing`
+//!   condition). With EVERY strategy `currentRevision` advances to
 //!   `updateRevision` once `updatedReplicas`, `readyReplicas` and
 //!   `replicas` all equal `spec.replicas`.
 //! * Status (`replicas`, `readyReplicas`, `availableReplicas`,
@@ -41,12 +44,12 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
-use rk_api_apps::{ControllerRevision, StatefulSet, StatefulSetStatus};
+use rk_api_apps::{ControllerRevision, StatefulSet, StatefulSetCondition, StatefulSetStatus};
 use rk_api_core::{
     PersistentVolumeClaim, PersistentVolumeClaimVolumeSource, Pod, PodTemplateSpec, Volume,
     VolumeSource,
 };
-use rk_api_meta::OwnerReference;
+use rk_api_meta::{OwnerReference, Time};
 use rk_client_api::{CreateOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -82,6 +85,17 @@ pub const ORDERED_READY: &str = "OrderedReady";
 pub const PARALLEL: &str = "Parallel";
 /// `OnDelete` update strategy.
 pub const ON_DELETE: &str = "OnDelete";
+/// `Recreate` update strategy.
+pub const RECREATE: &str = "Recreate";
+/// Condition type `Progressing`.
+pub const PROGRESSING: &str = "Progressing";
+/// `Progressing` reason while a `Recreate` update runs.
+pub const RECREATE_IN_PROGRESS: &str = "RecreateInProgress";
+/// `Progressing` reason once a `Recreate` update is done.
+pub const RECREATE_COMPLETED: &str = "RecreateCompleted";
+const DELETING_OLD_PODS: &str = "Deleting old revision pods";
+const WAITING_FOR_NEW_PODS: &str = "Waiting for new-revision pods to be created";
+const ALL_PODS_RECREATED: &str = "All pods recreated successfully";
 /// `Retain` PVC retention.
 pub const RETAIN: &str = "Retain";
 /// `Delete` PVC retention.
@@ -101,10 +115,12 @@ pub fn parent_and_ordinal(name: &str) -> Option<(&str, i32)> {
     ord.parse::<i32>().ok().map(|o| (parent, o))
 }
 
-/// Upstream `isMemberOf`.
+/// Upstream `isMemberOf`: the name must be exactly `<set>-<ordinal>`, so
+/// `web-01` is not ordinal 1 of `web`.
 #[must_use]
 pub fn is_member_of(set: &StatefulSet, pod: &Pod) -> bool {
-    parent_and_ordinal(&pod.metadata.name).is_some_and(|(p, _)| p == set.metadata.name)
+    parent_and_ordinal(&pod.metadata.name)
+        .is_some_and(|(p, ord)| p == set.metadata.name && pod.metadata.name == format!("{p}-{ord}"))
 }
 
 fn ordinal_of(pod: &Pod) -> i32 {
@@ -391,20 +407,46 @@ fn claim_owner_keys(lister: &Lister<SetObj>, pvc: &PersistentVolumeClaim) -> Vec
         .collect()
 }
 
-/// Upstream `getStatefulSetMaxUnavailable`: rounded DOWN against
-/// `replicas`, at least 1 (default 1).
+/// Upstream `getStatefulSetMaxUnavailable`: a percentage is rounded DOWN
+/// against the update range (`replicas - partition`), at least 1 (default 1).
 #[must_use]
 pub fn max_unavailable(set: &StatefulSet, replicas: i32) -> usize {
-    let mu = set
-        .spec
-        .update_strategy
-        .rolling_update
-        .as_deref()
-        .and_then(|r| r.max_unavailable.as_ref());
+    let rolling = set.spec.update_strategy.rolling_update.as_deref();
+    let partition = rolling.and_then(|r| r.partition).unwrap_or(0);
+    let range = replicas.saturating_sub(partition).max(0);
+    let mu = rolling.and_then(|r| r.max_unavailable.as_ref());
     let n = mu.map_or(Ok(1), |v| {
-        scaled_value_from_int_or_percent(Some(v), replicas, false)
+        scaled_value_from_int_or_percent(Some(v), range, false)
     });
     usize::try_from(n.unwrap_or(1).max(1)).unwrap_or(1)
+}
+
+/// Upstream `setProgressingCondition` / `setStatefulSetCondition`: an
+/// identical condition is kept, and `lastTransitionTime` moves only when the
+/// condition's status does.
+fn set_progressing(
+    conditions: &mut Vec<StatefulSetCondition>,
+    status: &str,
+    reason: &str,
+    message: &str,
+    now: Time,
+) {
+    let Some(cur) = conditions.iter_mut().find(|c| c.type_ == PROGRESSING) else {
+        conditions.push(StatefulSetCondition {
+            type_: PROGRESSING.to_owned(),
+            status: status.to_owned(),
+            last_transition_time: now,
+            reason: reason.to_owned(),
+            message: message.to_owned(),
+        });
+        return;
+    };
+    if cur.status != status {
+        status.clone_into(&mut cur.status);
+        cur.last_transition_time = now;
+    }
+    reason.clone_into(&mut cur.reason);
+    message.clone_into(&mut cur.message);
 }
 
 /// Informers the StatefulSet controller watches.
@@ -725,18 +767,69 @@ where
         Ok(Step::Next)
     }
 
-    /// Upstream `updateStatefulSet` pod passes.
-    async fn update_pods(&self, v: &View) -> Result<(), ControllerError> {
+    /// Upstream `updateStatefulSet` pod passes. `progress` receives the
+    /// message of a `Recreate` update still in progress.
+    async fn update_pods(
+        &self,
+        v: &View,
+        progress: &mut Option<&'static str>,
+    ) -> Result<(), ControllerError> {
+        let recreate = v.set.spec.update_strategy.type_ == RECREATE;
+        if recreate {
+            if self.delete_old_revision(v).await? {
+                *progress = Some(DELETING_OLD_PODS);
+                return Ok(());
+            }
+            if v.current.metadata.name != v.update.metadata.name {
+                *progress = Some(WAITING_FOR_NEW_PODS);
+            }
+        }
+        // `Parallel` scales down first: the resources condemned pods hold
+        // (quota) may be what the missing replicas need (v1.38).
+        if !v.monotonic {
+            self.process_condemned(v).await?;
+        }
         for i in 0..v.replicas.len() {
             if let Step::Wait = self.process_replica(v, i).await? {
                 return Ok(());
             }
         }
-        // Upstream `updateStatefulSet` (`pkg/controller/statefulset/stateful_set_control.go:633-650`)
-        // and `processCondemned` (`:523-533`): compute the first unavailable
-        // pod (considering `minReadySeconds`) in ascending ordinal order, and
-        // in monotonic `OrderedReady` mode block scale-down if the condemned
-        // pod is not yet Ready & Available and is not that first unavailable pod.
+        if v.monotonic {
+            if let Step::Wait = self.process_condemned(v).await? {
+                return Ok(());
+            }
+        }
+        if recreate {
+            return Ok(());
+        }
+        self.rolling_update(v).await
+    }
+
+    /// Upstream `recreateDeleteAndWait`: deletes every pod of another
+    /// revision at once, whatever its ordinal or health. `true` while any such
+    /// pod still exists, terminating ones included: no pod of the new
+    /// revision may be created before the last old one is gone.
+    async fn delete_old_revision(&self, v: &View) -> Result<bool, ControllerError> {
+        let mut in_progress = false;
+        for pod in v.replicas.iter().flatten().chain(v.condemned.iter()) {
+            if revision_of(pod) == v.update.metadata.name {
+                continue;
+            }
+            in_progress = true;
+            if !is_terminating(pod) {
+                delete_with_uid::<C, S, Pod>(&self.ctx, &pod.metadata).await?;
+            }
+        }
+        Ok(in_progress)
+    }
+
+    /// Upstream `processCondemnedPods`: scale-down, highest ordinal first.
+    /// [`Step::Wait`] ends an `OrderedReady` sync (one pod at a time).
+    async fn process_condemned(&self, v: &View) -> Result<Step, ControllerError> {
+        // The first unavailable pod (considering `minReadySeconds`) in
+        // ascending ordinal order: in `OrderedReady` mode a condemned pod
+        // that is not Ready & Available blocks the scale-down unless it is
+        // that pod.
         let now = self.ctx.now();
         let min_ready = v.set.spec.min_ready_seconds;
         let is_unavailable = |p: &Pod| !is_healthy(p) || !is_pod_available(p, min_ready, now);
@@ -750,7 +843,7 @@ where
         for pod in v.condemned.iter().rev() {
             if is_terminating(pod) {
                 if v.monotonic {
-                    return Ok(());
+                    return Ok(Step::Wait);
                 }
                 continue;
             }
@@ -758,26 +851,26 @@ where
                 && (!is_running_and_ready(pod) || !is_pod_available(pod, min_ready, now))
                 && first_unavailable.as_deref() != Some(pod.metadata.uid.as_str())
             {
-                return Ok(());
+                return Ok(Step::Wait);
             }
             self.sync_claim_owners(&v.set, pod, true).await?;
             delete_with_uid::<C, S, Pod>(&self.ctx, &pod.metadata).await?;
             if v.monotonic {
-                return Ok(());
+                return Ok(Step::Wait);
             }
         }
-        self.rolling_update(v).await
+        Ok(Step::Next)
     }
 
-    /// Upstream `updateStatefulSetAfterInvariantEstablished` (v1.37,
-    /// `MaxUnavailableStatefulSet`), two passes over the ordinals at or
+    /// Upstream `updateStatefulSetAfterInvariantEstablished`
+    /// (`MaxUnavailableStatefulSet`), two passes over the ordinals at or
     /// above `partition`, highest first: (1) outdated pods that are already
     /// unavailable are deleted outright (their replacement costs no
     /// availability — a broken old pod never blocks its own repair); (2)
-    /// every unavailable replica (missing, unhealthy, or Ready but not yet
-    /// `minReadySeconds`-available — at ANY ordinal) consumes
-    /// `maxUnavailable`, and the remaining budget deletes available
-    /// outdated pods.
+    /// every unavailable replica in that range (missing, unhealthy, or Ready
+    /// but not yet `minReadySeconds`-available) consumes `maxUnavailable`,
+    /// and the remaining budget deletes available outdated pods. Pods below
+    /// `partition` are no update candidates and cost no budget (v1.38).
     async fn rolling_update(&self, v: &View) -> Result<(), ControllerError> {
         let s = &v.set.spec.update_strategy;
         if s.type_ == ON_DELETE {
@@ -795,6 +888,7 @@ where
         let unavailable = v
             .replicas
             .iter()
+            .skip(min)
             .filter(|p| p.as_deref().is_none_or(|p| is_unavailable(p)))
             .count();
         let outdated = |p: &Pod| revision_of(p) != v.update.metadata.name && !is_terminating(p);
@@ -856,9 +950,15 @@ where
         }
     }
 
-    /// Upstream `computeReplicaStatus` + `completeRollingUpdate`, plus the
-    /// earliest `minReadySeconds` availability wakeup (any mode).
-    fn status(&self, v: &View, collision_count: i32) -> (StatefulSetStatus, Option<Duration>) {
+    /// Upstream `computeReplicaStatus` + `completeUpdate`, plus the earliest
+    /// `minReadySeconds` availability wakeup (any mode). `progress` is the
+    /// message of a `Recreate` update still in progress.
+    fn status(
+        &self,
+        v: &View,
+        collision_count: i32,
+        progress: Option<&str>,
+    ) -> (StatefulSetStatus, Option<Duration>) {
         let now = self.ctx.now();
         let set = &v.set;
         let min_ready = set.spec.min_ready_seconds;
@@ -897,14 +997,34 @@ where
         st.current_revision.clone_from(&v.current.metadata.name);
         st.update_revision.clone_from(&v.update.metadata.name);
         st.collision_count = Some(collision_count);
-        // Upstream v1.37 `completeRollingUpdate` (RollingUpdate AND
-        // OnDelete): complete only against the DESIRED scale — `0 == 0`
-        // while the first pods of a `spec.replicas > 0` set are still
-        // missing must not promote the update revision.
+        if let Some(message) = progress {
+            set_progressing(
+                &mut st.conditions,
+                "True",
+                RECREATE_IN_PROGRESS,
+                message,
+                now,
+            );
+        }
+        // Upstream `completeUpdate` (every strategy): complete only against
+        // the DESIRED scale — `0 == 0` while the first pods of a
+        // `spec.replicas > 0` set are still missing must not promote the
+        // update revision.
         let want = set_replicas(set);
         if updated == want && ready == want && replicas == want {
             st.current_replicas = updated;
             st.current_revision.clone_from(&st.update_revision);
+            if set.spec.update_strategy.type_ == RECREATE
+                && st.conditions.iter().any(|c| c.type_ == PROGRESSING)
+            {
+                set_progressing(
+                    &mut st.conditions,
+                    "False",
+                    RECREATE_COMPLETED,
+                    ALL_PODS_RECREATED,
+                    now,
+                );
+            }
         }
         (st, wake)
     }
@@ -955,8 +1075,9 @@ where
             .cloned()
             .unwrap_or_else(|| Arc::clone(&history.update));
         let view = self.view(Arc::clone(&set), pods, current, Arc::clone(&history.update));
-        let result = self.update_pods(&view).await;
-        let (status, wake) = self.status(&view, history.collision_count);
+        let mut progress = None;
+        let result = self.update_pods(&view, &mut progress).await;
+        let (status, wake) = self.status(&view, history.collision_count, progress);
         if status != set.status {
             let bytes = status_diff_patch_bytes(&set.metadata, &set.status, &status, None)?;
             self.ctx
@@ -1022,6 +1143,43 @@ mod tests {
         // never a member of `web`.
         assert_eq!(parent_and_ordinal("web--1"), Some(("web-", 1)));
         assert_eq!(parent_and_ordinal("web-+1"), None);
+    }
+
+    /// Upstream v1.38 `isMemberOf`: the pod name is exactly
+    /// `getPodName(set, ordinal)`.
+    #[test]
+    fn k138_padded_ordinals_are_no_members() {
+        let mut set = StatefulSet::default();
+        set.metadata.name = "web".to_owned();
+        let member = |name: &str| {
+            let mut pod = Pod::default();
+            pod.metadata.name = name.to_owned();
+            is_member_of(&set, &pod)
+        };
+        assert!(member("web-0"));
+        assert!(member("web-10"));
+        assert!(!member("web-01"));
+        assert!(!member("web-00"));
+        assert!(!member("other-1"));
+    }
+
+    /// `setStatefulSetCondition`: the transition time follows the status.
+    #[test]
+    fn k138_progressing_condition_transition_time() {
+        let at = Time::from_unix_seconds;
+        let mut conds = Vec::new();
+        set_progressing(&mut conds, "True", RECREATE_IN_PROGRESS, "a", at(1));
+        let first = conds.clone();
+        set_progressing(&mut conds, "True", RECREATE_IN_PROGRESS, "a", at(2));
+        assert_eq!(conds, first);
+        set_progressing(&mut conds, "True", RECREATE_IN_PROGRESS, "b", at(3));
+        assert!(
+            matches!(conds.as_slice(), [c] if c.message == "b" && c.last_transition_time == at(1))
+        );
+        set_progressing(&mut conds, "False", RECREATE_COMPLETED, "c", at(4));
+        assert!(
+            matches!(conds.as_slice(), [c] if c.status == "False" && c.last_transition_time == at(4))
+        );
     }
 
     fn set_with_policy(deleted: &str, scaled: &str) -> StatefulSet {
