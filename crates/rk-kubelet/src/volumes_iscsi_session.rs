@@ -120,7 +120,7 @@ pub(crate) trait Node {
     fn dev(&self) -> &Path;
     /// Runs `iscsiadm`.
     fn iscsiadm(&self, args: &[&str]) -> io::Result<Ran>;
-    /// Whether `path` is a block device node.
+    /// Whether `path` is a disk that can be opened.
     fn is_disk(&self, path: &Path) -> bool;
     /// Writes a sysfs attribute.
     fn write(&self, path: &Path, value: &str) -> io::Result<()>;
@@ -159,7 +159,9 @@ impl Node for KernelNode {
 
     fn is_disk(&self, path: &Path) -> bool {
         use std::os::unix::fs::FileTypeExt as _;
+        // The node of a new disk appears before the kernel lets it be opened.
         fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
+            && fs::File::open(path).is_ok()
     }
 
     fn write(&self, path: &Path, value: &str) -> io::Result<()> {

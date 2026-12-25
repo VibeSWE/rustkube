@@ -599,14 +599,51 @@ pub(crate) fn command_output_with_timeout(
     })
 }
 
-/// The filesystem on `device`; `None` only when `blkid` is certain that there
-/// is nothing, because the caller then formats the device (upstream
-/// `GetDiskFormat`).
+/// How much of each end of a device must be readable before it may count as
+/// empty: every signature `blkid` looks for is inside.
+const PROBE_SPAN: u64 = 2 * 1024 * 1024;
+
+/// Reads both ends of `device`, and returns it open: while it is, `blkid`
+/// sees the device just read.
+fn open_readable(device: &str) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(device)?;
+    let size = file.seek(SeekFrom::End(0))?;
+    if size == 0 {
+        return Err(Error::other("the device has no size"));
+    }
+    for start in [0, size.saturating_sub(PROBE_SPAN)] {
+        file.seek(SeekFrom::Start(start))?;
+        let want = PROBE_SPAN.min(size);
+        let got = std::io::copy(&mut (&file).take(want), &mut std::io::sink())?;
+        if got != want {
+            return Err(Error::other(format!("read {got} of {want} bytes")));
+        }
+    }
+    Ok(file)
+}
+
+/// The filesystem on `device`; `None` only when it is certain that there is
+/// nothing, because the caller then formats the device.
+///
+/// `blkid` alone (upstream `GetDiskFormat`) cannot tell: it also exits with 2
+/// for a device it could not open or read, and a disk that was just attached
+/// has a device node some milliseconds before the kernel lets it be opened.
 pub(crate) fn probe_block_fs(device: &str) -> Result<Option<String>> {
+    let readable =
+        open_readable(device).map_err(|e| local_err(format!("probe filesystem {device}: {e}")))?;
     let mut cmd = Command::new("blkid");
     cmd.args(["-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", device]);
     let output = command_output_with_timeout(&mut cmd, PROBE_FS_TIMEOUT)
         .map_err(|e| local_err(format!("probe filesystem {device}: run blkid: {e}")))?;
+    drop(readable);
+    let said = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(2) && !said.trim().is_empty() {
+        return Err(local_err(format!(
+            "probe filesystem {device}: {}",
+            said.trim()
+        )));
+    }
     read_blkid(
         output.status.code(),
         &String::from_utf8_lossy(&output.stdout),
@@ -1281,6 +1318,27 @@ mod tests {
             select_block_fs(Some("ext4"), "xfs"),
             ("xfs".to_owned(), false)
         );
+    }
+
+    /// `blkid` exits with 2 ("nothing found") for these too, and the caller
+    /// would format a disk that holds data.
+    #[test]
+    fn a_device_that_cannot_be_read_is_never_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = dir.path().join("no-size");
+        std::fs::write(&empty, "").expect("write");
+        let unreadable = dir.path().to_path_buf();
+        for device in [dir.path().join("missing"), empty, unreadable] {
+            let device = device.to_str().expect("utf-8");
+            assert!(probe_block_fs(device).is_err(), "{device}");
+        }
+        for len in [512, PROBE_SPAN + 512, 3 * PROBE_SPAN] {
+            let disk = dir.path().join("disk");
+            std::fs::File::create(&disk)
+                .and_then(|f| f.set_len(len))
+                .expect("disk");
+            open_readable(disk.to_str().expect("utf-8")).expect("a readable disk");
+        }
     }
 
     /// Only a device `blkid` found empty may be formatted.
