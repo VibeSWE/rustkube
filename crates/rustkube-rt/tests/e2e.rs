@@ -3736,7 +3736,8 @@ fn cgroup2_view_and_live_resize() {
 
 /// What a container engine or a kubelet in a privileged container does (as the
 /// `docker:dind` entrypoint): `/sys` and its cgroup are writable, it moves
-/// itself into a sub-cgroup and hands controllers down. `exec` still works
+/// itself into a sub-cgroup and hands controllers down, `cpuset` and `io`
+/// included, and pins the CPUs of what it runs. `exec` still works
 /// (the kernel refuses new processes in the divided leaf itself), the view
 /// still begins at the container's own leaf, and removing the pod leaves none
 /// of the cgroups behind.
@@ -3744,11 +3745,17 @@ fn privileged_divides_its_cgroup() {
     let mut s = stack("cgdiv", &[]);
     let mut c = s.client();
     let root = make_rootfs(&s.dir);
+    // As the server does for `--rt-cgroup-parent` before it starts the runtime.
+    rustkube_rt::cgroup::delegate_optional(
+        &rustkube_rt::cgroup::CgroupFs,
+        s.cgroup.as_ref().unwrap(),
+    );
     let pod = Stack::sandbox(&mut c, "p10d", "cgdiv-host");
     let script = "cd /sys/fs/cgroup; mkdir init; mkdir -p work/deep/deeper; \
          sleep 1000 & echo $! > work/deep/cgroup.procs; \
          for p in $(cat cgroup.procs); do echo $p > init/cgroup.procs; done 2>/dev/null; \
-         echo +memory > cgroup.subtree_control && echo divided; \
+         echo '+memory +cpuset +io' > cgroup.subtree_control && test -e work/io.max && \
+         echo 0 > work/cpuset.cpus && echo divided; \
          while :; do sleep 0.2; done";
     let id = s.run_sh(&mut c, &pod, "a", script, |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
@@ -3769,6 +3776,8 @@ fn privileged_divides_its_cgroup() {
     }
     let a = leaf(&s, "p10d", "a");
     assert!(a.join("work/deep/deeper").is_dir(), "made in its own leaf");
+    let cpus = std::fs::read_to_string(a.join("work/cpuset.cpus.effective")).unwrap();
+    assert_eq!(cpus.trim(), "0", "pinned to CPU 0");
     assert_eq!(
         exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
         (64u64 << 20).to_string()
