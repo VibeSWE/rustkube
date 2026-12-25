@@ -930,9 +930,8 @@ mod tests {
         let mut b = a.clone();
         b.iqn = "iqn.2003-01.io.k8s:..-x_y".to_owned();
         assert_ne!(key, disk_key(&b));
-        b = a.clone();
-        b.portals = vec!["10.0.0.2:3260".to_owned()];
-        assert_ne!(key, disk_key(&b));
+        a.portals = vec!["10.0.0.2:3260".to_owned()];
+        assert_ne!(key, disk_key(&a));
     }
 
     #[test]
