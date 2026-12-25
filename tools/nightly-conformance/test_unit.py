@@ -574,6 +574,16 @@ class AnalyzeTest(unittest.TestCase):
             self._analyze(nb, tools, out)
             self.assertEqual(self._statuses(out)[self.IDS[3]], "failed")
 
+    def test_the_two_node_run_writes_the_topology_the_analysis_counts(self) -> None:
+        sh = (HERE / "nightly-2n.sh").read_text()
+        lines = [ln for ln in sh.splitlines() if ln.startswith(("TOPO=", '[ ${#NODES[@]} != 2 ] || TOPO=', "meta TOPOLOGY "))]
+        self.assertEqual(len(lines), 3)
+        self.assertIn('two_node = "two-node" in meta.get("TOPOLOGY", "")', (HERE / "nightly-analyze.py").read_text())
+        for nodes, two in (("a b", True), ("a b c", False)):
+            r = run(["bash", "-c", f"NODES=({nodes}); meta() {{ echo \"$1=$2\"; }}\n" + "\n".join(lines)])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual("two-node" in r.stdout.decode(), two, r.stdout)
+
     def test_regressions_and_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)

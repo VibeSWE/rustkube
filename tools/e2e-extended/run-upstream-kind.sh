@@ -80,6 +80,10 @@ nodes:
 - role: control-plane
 EOF
 for _ in $(seq 2 "$NODES"); do echo "- role: worker" >> "$W/kind.yaml"; done
+# A node container has only the device nodes the host had when it started, and the nodes share the host's loop
+# devices, so `losetup -f` in a node needs them made now (setup-nspawn.sh RK_NSPAWN_LOOP on the RustKube side).
+sudo modprobe loop 2>/dev/null || true
+for i in $(seq 0 63); do [ -b "/dev/loop$i" ] || sudo mknod -m 0660 "/dev/loop$i" b 7 "$i"; done
 kind delete cluster --name "$NAME" >/dev/null 2>&1 || true
 say "creating $NODES-node kind cluster"
 kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kubeconfig "$KC" --wait 5m \
