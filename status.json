@@ -1,45 +1,53 @@
 {
  "gates": {
-  "iteration": "conformance-70: READY | conformance-100: not yet (latest full run 466/467, best 466/467; needs 2 consecutive 467/467 full runs on the same build; 467 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
+  "iteration": "conformance-70: not yet (97 full run(s); need the last 2 with regressions=0, pass>=327) | conformance-100: not yet (latest full run 464/467, best 466/467; needs 2 consecutive 467/467 full runs on the same build; 467 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
   "policy": "conformance-70: not yet (0 full run(s); need the last 2 with regressions=0, pass>=327) | conformance-100: not yet (latest full run 0/467, best 0/467; needs 2 consecutive 467/467 full runs on the same build; 467 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)"
  },
  "last_complete": {
   "counts": {
-   "passed": 466,
+   "multinode": 2,
+   "passed": 464,
    "timing-parallel": 1
   },
   "date": "2026-12-25",
   "flaky": [],
   "mode": "full",
   "newly_passing": 0,
-  "pass": 466,
-  "regressed_specs": [],
-  "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51714242093",
-  "sha": "868fdceb9ac402219646e57ad7d2dac78a0af004",
-  "sha8": "868fdceb",
+  "pass": 464,
+  "regressed_specs": [
+   "[sig-apps] Daemon set should rollback without unnecessary restarts [Conformance] [Serial]",
+   "[sig-architecture] Conformance Tests should have at least two untainted nodes [Conformance]"
+  ],
+  "regressions": 2,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51738236985",
+  "sha": "0cbc0e72c35a5aba6f4304366d069935872da8b8",
+  "sha8": "0cbc0e72",
   "status": "complete",
   "total": 467
  },
  "latest": {
   "counts": {
-   "passed": 466,
+   "multinode": 2,
+   "passed": 464,
    "timing-parallel": 1
   },
   "date": "2026-12-25",
   "flaky": [],
   "mode": "full",
   "newly_passing": 0,
-  "pass": 466,
-  "regressed_specs": [],
-  "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51714242093",
-  "sha": "868fdceb9ac402219646e57ad7d2dac78a0af004",
-  "sha8": "868fdceb",
+  "pass": 464,
+  "regressed_specs": [
+   "[sig-apps] Daemon set should rollback without unnecessary restarts [Conformance] [Serial]",
+   "[sig-architecture] Conformance Tests should have at least two untainted nodes [Conformance]"
+  ],
+  "regressions": 2,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51738236985",
+  "sha": "0cbc0e72c35a5aba6f4304366d069935872da8b8",
+  "sha8": "0cbc0e72",
   "status": "complete",
   "total": 467
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-25T03:54:59Z"
+ "updated": "2026-12-25T07:12:44Z"
 }
