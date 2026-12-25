@@ -308,6 +308,7 @@ jobs:
           cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
 
       - name: Boot the two nspawn nodes (rkA server, rkB agent) with loop devices
+        timeout-minutes: 20    # a stalled package mirror fails here, not at the job limit
         env:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
           RK_NSPAWN_LOOP: "16"      # local block / blockfs in-tree volumes need losetup inside the nodes
