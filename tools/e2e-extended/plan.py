@@ -18,7 +18,10 @@ Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list
             different nodes. They also run on two nodes in their own tier
   disruptive  the [Disruptive] specs and those limited to providers with SSH: they stop kubelets and
             network services under running pods. Three nodes, one of them a dedicated control plane,
-            and one spec at a time. Not iSCSI: RustKube has no iSCSI volumes yet
+            and one spec at a time. Not iSCSI, which needs another venue
+  iscsi     the default/slow (and XFS) specs of the in-tree iSCSI driver. A node can log in only from the
+            host's own network namespace, so they run on one-node clusters made on the runner itself
+            (run-rustkube-host.sh, run-upstream-host.sh) and are in no other tier
   all       default + slow
 Always excluded: [Conformance], [Disruptive], [Flaky], [Alpha], [Feature:OffByDefault],
 [Provider:*] (cloud-provider bound; they skip under --provider=skeleton anyway), Windows, and every
@@ -66,7 +69,7 @@ FEATURE_PROBES = frozenset({
     "VolumeSourceXFS",
 })
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
-TIERS = ("default", "slow", "features", "zones", "disruptive", "all")
+TIERS = ("default", "slow", "features", "zones", "disruptive", "iscsi", "all")
 # upstream framework.ProvidersWithSSH: --provider=local is one of them
 _SSH_TAG = "Provider:gce,aws,local,azure"
 _DISRUPTIVE_FEATURES = frozenset({"Feature:DownwardAPIHugePages", "Feature:EphemeralStorage"})
@@ -74,6 +77,7 @@ ZONES_SIGS = frozenset({"sig-network", "sig-scheduling", "sig-apps"})
 _ZONES_STORAGE = re.compile(r"topolog|different node")
 # Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN); the focus travels as one argument.
 MAX_FOCUS_BYTES = 120_000
+_ISCSI = "Driver: iscsi"
 _TAG = re.compile(r"\[([^\]]+)\]")
 _META = re.compile(r"([\\.+*?()|\[\]{}^$])")
 _RAN = re.compile(r"Ran (\d+) of (\d+) Specs")
@@ -102,6 +106,8 @@ def exclusion_reason(name):
     base = _base_exclusion(tg)
     if base is not None:
         return base
+    if _ISCSI in tg:
+        return _ISCSI
     for t in tg:
         if t.startswith("Feature:") and t[len("Feature:"):] not in FEATURE_ALLOW:
             return t
@@ -111,7 +117,7 @@ def exclusion_reason(name):
 def in_features_tier(name):
     """True when a spec belongs to the opt-in FEATURE_PROBES tier (disjoint from default/slow)."""
     tg = tags(name)
-    if _base_exclusion(tg) is not None:
+    if _base_exclusion(tg) is not None or _ISCSI in tg:
         return False
     feats = [t[len("Feature:"):] for t in tg if t.startswith("Feature:")]
     if not feats:
@@ -135,10 +141,18 @@ def in_zones_tier(name):
     return bool(ZONES_SIGS.intersection(tg)) or ("sig-storage" in tg and _ZONES_STORAGE.search(name) is not None)
 
 
+def in_iscsi_tier(name):
+    """True for an iSCSI spec that is not excluded for another reason."""
+    tg = tags(name)
+    if _ISCSI not in tg or _base_exclusion(tg) is not None:
+        return False
+    return all(t[len("Feature:"):] in FEATURE_ALLOW | {"VolumeSourceXFS"} for t in tg if t.startswith("Feature:"))
+
+
 def in_disruptive_tier(name):
     """True for a spec that only its disruption or its need for SSH keeps out of default/slow."""
     tg = tags(name)
-    if not {"Disruptive", _SSH_TAG}.intersection(tg) or "Driver: iscsi" in tg:
+    if not {"Disruptive", _SSH_TAG}.intersection(tg) or _ISCSI in tg:
         return False
     rest = [t for t in tg if t not in _DISRUPTIVE_FEATURES and t not in ("Disruptive", _SSH_TAG)]
     return exclusion_reason("".join(f"[{t}]" for t in rest)) is None
@@ -151,6 +165,8 @@ def in_tier(name, tier):
         return in_features_tier(name)
     if tier == "zones":
         return in_zones_tier(name)
+    if tier == "iscsi":
+        return in_iscsi_tier(name)
     c = classify(name)
     if c is None:
         return False
