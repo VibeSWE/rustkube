@@ -807,7 +807,7 @@ fn warn_already_mounted(
     );
 }
 
-fn rollback_failure(rollback: Result<()>, cause: Error) -> Error {
+pub(crate) fn rollback_failure(rollback: Result<()>, cause: Error) -> Error {
     match rollback {
         Ok(()) => cause,
         Err(rb) => local_err(format!("{cause}; rollback failed: {rb}")),

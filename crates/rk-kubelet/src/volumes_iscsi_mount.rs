@@ -27,8 +27,8 @@ use crate::volumes_iscsi_session::{Chap, KernelNode, Node, Sessions, Target};
 use crate::volumes_local::{
     LocalTeardown, command_output_with_timeout, detach_staging_if_mounted, ensure_staging_dir,
     format_block_device, fs_group_policy, open_dir_at, open_dir_path, pin_staging, probe_block_fs,
-    proc_fd_path, read_marker_bytes, read_marker_names, remove_marker_file, scan_marker_files,
-    select_block_fs, write_marker_bytes,
+    proc_fd_path, read_marker_bytes, read_marker_names, remove_marker_file, rollback_failure,
+    scan_marker_files, select_block_fs, write_marker_bytes,
 };
 
 /// Kubelet-owned sibling of `<pod>/volumes` with one marker per `iscsi`
@@ -475,13 +475,12 @@ impl<N: Node, M: Mounter> Plugin<'_, N, M> {
         }
         write_marker_bytes(markers, ctx.name, &marker.encode())?;
         let out = match self.attach(ctx, iv, &marker.target) {
-            Err(cause) => detach_staging_if_mounted(ctx.parent, ctx.name)
-                .and_then(|()| self.release(ctx.pod_uid, ctx.name, &marker))
-                .and_then(|()| remove_marker_file(markers, ctx.name))
-                .map_or_else(
-                    |e| Err(iscsi_err(format!("{cause}; undoing it failed: {e}"))),
-                    |()| Err(cause),
-                ),
+            Err(cause) => {
+                let undone = detach_staging_if_mounted(ctx.parent, ctx.name)
+                    .and_then(|()| self.release(ctx.pod_uid, ctx.name, &marker))
+                    .and_then(|()| remove_marker_file(markers, ctx.name));
+                Err(rollback_failure(undone, cause))
+            }
             done => done,
         };
         drop(target);
