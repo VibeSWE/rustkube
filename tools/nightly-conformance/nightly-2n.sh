@@ -9,6 +9,7 @@
 #                 [--focus <ginkgo-regex>]   (rehearsal: MODE=partial, never updates the ledger or gates)
 #                 [--on-trip-cmd <local shell command>]   (run once when the pre-emptive guard trips)
 #                 [--cap-cmd <cmd>] [--uncap-cmd <cmd>] [--node-start-cmd <cmd>]
+#                 [--extra-agent <ssh-host>]...   (more workers, set up like --agent-node; needs --focus, never an RC run)
 #   nightly-2n.sh --server-node A --agent-node B --cleanup-run <run-id> [--cap-cmd ...] [--node-start-cmd ...]
 #                 (guarded teardown of a run left behind, e.g. after a guard trip; no binaries needed)
 #   nightly-2n.sh -h | --help
@@ -70,6 +71,9 @@
 # with KUBECTL set to a wrapper that runs kubectl on the server node as admin (stdin is passed through).
 # Output goes to <out>/setup.log; a failure ends the run (exit 4). Refused with an RC manifest: a qualifying
 # run uses the cluster exactly as RustKube starts it.
+# RK_2N_E2E_SSH=1 (throwaway nodes only): the specs that stop a node's kubelet over SSH. The workers' agent is
+# also kubelet.service (two-node-cluster --kubelet-service) and e2e.test gets --provider=local and the server
+# node's key to every node, which setup-nspawn.sh made (RK_NSPAWN_NODE_SSH=1). Refused with an RC manifest.
 # Triage (opt-in): RK_2N_E2E_EXTRA_ARGS: extra e2e.test flags (whitespace-split, e.g.
 # --delete-namespace-on-failure=false); RK_2N_DEBUG_CAPTURE=1: before teardown, save each node's RustKube
 # unit journals + log files, nft ruleset, iptables-save, conntrack and routes, plus the server's Services /
@@ -100,19 +104,24 @@ ALLOW_INSECURE_APISERVICE_TLS=${RK_2N_ALLOW_INSECURE_APISERVICE_TLS:-}
 [ -z "$ALLOW_INSECURE_APISERVICE_TLS" ] || [ "$ALLOW_INSECURE_APISERVICE_TLS" = 1 ] || { echo "bad RK_2N_ALLOW_INSECURE_APISERVICE_TLS '$ALLOW_INSECURE_APISERVICE_TLS' (1 or unset)"; exit 2; }
 SETUP_CMD=${RK_2N_SETUP_CMD:-}
 [ -z "$SETUP_CMD" ] || [ -z "${RK_RC_MANIFEST:-}" ] || { echo "RK_2N_SETUP_CMD is refused with RK_RC_MANIFEST"; exit 2; }
+E2E_SSH=${RK_2N_E2E_SSH:-}
+[ -z "$E2E_SSH" ] || [ "$E2E_SSH" = 1 ] || { echo "bad RK_2N_E2E_SSH '$E2E_SSH' (1 or unset)"; exit 2; }
+[ -z "$E2E_SSH" ] || [ -z "${RK_RC_MANIFEST:-}" ] || { echo "RK_2N_E2E_SSH is refused with RK_RC_MANIFEST"; exit 2; }
+E2E_KEYS=/var/lib/rk-e2e-ssh # on the server node: key, user
 LB_MODE=${RK_2N_LB_MODE:-}
 [ -z "$LB_MODE" ] || [[ "$LB_MODE" =~ ^(off|l2|node-ip)$ ]] || { echo "bad RK_2N_LB_MODE '$LB_MODE'"; exit 2; }
 LB_POOL=${RK_2N_LB_POOL:-}
 [ -z "$LB_POOL" ] || [[ "$LB_POOL" =~ ^[0-9a-zA-Z.:,/=-]+$ ]] || { echo "bad RK_2N_LB_POOL '$LB_POOL'"; exit 2; }
 MSS=${RK_2N_MVCC_STATS_SECS:-}
 [ -z "$MSS" ] || { [[ "$MSS" =~ ^[0-9]{1,4}$ ]] && [ "$MSS" -le 3600 ]; } || { echo "bad RK_2N_MVCC_STATS_SECS '$MSS' (0..3600)"; exit 2; }
-SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
+SN=""; AN=""; XN=(); REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
 show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --server-node) need "$1" $#; SN=$2; shift 2 ;;
     --agent-node) need "$1" $#; AN=$2; shift 2 ;;
+    --extra-agent) need "$1" $#; XN+=("$2"); shift 2 ;;
     --bin-dir) need "$1" $#; BIN_DIRS+=("$2"); shift 2 ;;
     --sha) need "$1" $#; REV=$2; shift 2 ;;
     --branch) need "$1" $#; BRANCH=$2; shift 2 ;;
@@ -132,9 +141,12 @@ done
 [ -n "$REV" ] || REV=$BRANCH
 [ -n "$SN" ] && [ -n "$AN" ] || { echo "need --server-node and --agent-node"; exit 2; }
 [ "$SN" != "$AN" ] || { echo "--server-node and --agent-node must differ"; exit 2; }
-for n in "$SN" "$AN"; do [[ "$n" =~ ^[A-Za-z0-9_.@:-]+$ ]] || { echo "bad node name '$n'"; exit 2; }; done
+NODES=("$SN" "$AN" ${XN[@]+"${XN[@]}"})
+[ "$(printf '%s\n' "${NODES[@]}" | sort -u | wc -l)" = ${#NODES[@]} ] || { echo "every node must be a host of its own"; exit 2; }
+[ ${#XN[@]} = 0 ] || [ -z "${RK_RC_MANIFEST:-}" ] || { echo "--extra-agent is refused with RK_RC_MANIFEST: a qualifying run has two nodes"; exit 2; }
+for n in "${NODES[@]}"; do [[ "$n" =~ ^[A-Za-z0-9_.@:-]+$ ]] || { echo "bad node name '$n'"; exit 2; }; done
 for r in ${RK_NIGHTLY_REFUSE_NODES:-}; do
-  [ "$SN" = "$r" ] || [ "$AN" = "$r" ] && { echo "refusing $r: listed in RK_NIGHTLY_REFUSE_NODES"; exit 2; }
+  for n in "${NODES[@]}"; do [ "$n" != "$r" ] || { echo "refusing $r: listed in RK_NIGHTLY_REFUSE_NODES"; exit 2; }; done
 done
 [[ "$PROCS" =~ ^[1-9][0-9]?$ ]] || { echo "bad --procs '$PROCS'"; exit 2; }
 [[ "$WAIT_MIN" =~ ^[0-9]+$ ]] || { echo "bad --bin-wait-min '$WAIT_MIN'"; exit 2; }
@@ -153,6 +165,8 @@ fi
 [ -n "$H" ] && [ -x "$H/run.sh" ] || { echo "tools/two-node-cluster not found next to $T"; exit 2; }
 [ -n "$REPO" ] && [ -d "$REPO" ] || { echo "no RustKube checkout: set RK_REPO"; exit 2; }
 [ "$FOCUS" = "$FULL_FOCUS" ] && MODE=full || MODE=partial
+[ ${#XN[@]} = 0 ] || [ "$MODE" = partial ] || [ -n "$CLEANUP_RID" ] || { echo "--extra-agent needs --focus"; exit 2; }
+XARGS=(); for n in ${XN[@]+"${XN[@]}"}; do XARGS+=(--extra-agent-host "$n"); done
 mkdir -p "$NB"
 exec 9>"$NB/.lock"
 flock -n 9 || { echo "another nightly holds $NB/.lock"; exit 75; }
@@ -167,14 +181,14 @@ START=$(date +%s)
 say() { echo "[$(date +%FT%T)] $*"; }
 meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOLVED_AT "$(date +%FT%T)"
-meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "two-node (server + agent), one cluster for the whole suite"
-meta NODE "$SN (control plane) + $AN (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
+meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "${#NODES[@]} nodes (server + $((${#NODES[@]} - 1)) agent), one cluster for the whole suite"
+meta NODE "$SN (control plane) + $AN${XN[*]:+ ${XN[*]}} (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
 meta SETUP_CMD "$SETUP_CMD"; meta E2E_EXTRA_ARGS "${RK_2N_E2E_EXTRA_ARGS:-}"; meta LOCAL_CSI "${LOCAL_CSI:-0}"; meta ALLOW_INSECURE_APISERVICE_TLS "${ALLOW_INSECURE_APISERVICE_TLS:-0}"; QUAL=0
 # F-178: upstream e2e sets framework NumNodes only in ginkgo proc 1 when --num-nodes is unset (-1), so with
 # --procs>1 node-count-gated specs ("Requires at least 2 nodes (not -1)") skip at random on procs 2..N. The
-# topology is always exactly two nodes, so run-2n-e2e.sh passes --num-nodes=2 by default (an RK_2N_E2E_EXTRA_ARGS
-# --num-nodes=N still wins: it comes later on the command line).
-meta E2E_NUM_NODES 2
+# topology is two nodes, so run-2n-e2e.sh passes --num-nodes=2 by default (a later --num-nodes=N wins: --extra-agent
+# adds the real count, then RK_2N_E2E_EXTRA_ARGS).
+meta E2E_NUM_NODES "${#NODES[@]}"
 meta VENUE_DESC "two-node cluster (tools/two-node-cluster, --cni-profile conformance): ONE cluster for all specs, [Serial] specs alone at the end"
 meta BINARIES_DESC "${RK_2N_BINARIES_DESC:-release (profile as built), --locked}"
 [ -n "$CLEANUP_RID" ] || git -C "$REPO" show "$SHA:conformance/ledger.toml" > "$OUT/ledger.toml" 2>/dev/null || { say "no conformance/ledger.toml at $S8"; exit 2; }
@@ -206,8 +220,9 @@ rc_qualify() { # <bin-dir>: policy 19/R3. No manifest: iteration run. Manifest: 
 debug_capture() { # read-only snapshot of both nodes while the cluster is still up
   local dd=$OUT/debug role node k first
   mkdir -p "$dd"; say "debug capture -> $dd"
-  for role in server agent; do
-    node=$SN; [ $role = agent ] && node=$AN
+  local i
+  for i in "${!NODES[@]}"; do # roles as two_node_cluster.py names them: server, agent, agent2, ...
+    node=${NODES[$i]}; role=agent$i; [ "$i" -gt 1 ] || role=agent; [ "$i" -gt 0 ] || role=server
     ssh "${SSHO[@]}" "$node" "sudo -n journalctl --no-pager -o short-iso -u 'rk2n-$RID-$role-*' | tail -n 50000" > "$dd/$role-journal.txt" 2>&1
     # The units log to files in the run workdir (StandardOutput=append:), not the journal: keep the
     # last 256 MiB of each (server.log / agent.log / rt.log), compressed on the node. A missing run dir or
@@ -269,7 +284,7 @@ teardown() {
     RID=""; return 0
   fi
   say "teardown run $RID"
-  "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
+  "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
   TD_RC=$?
   say "teardown rc=$TD_RC $(grep -E 'teardown (server|agent):' "$OUT/cluster-teardown.log" | tr '\n' ' ')"
   RID=""
@@ -469,7 +484,7 @@ preguard_start
 nodes_start
 [ -n "$START_CMD" ] || caps_on || finish caps-failed 4
 require_guard preflight
-for n in "$SN" "$AN"; do
+for n in "${NODES[@]}"; do
   pre=$(ssh "${SSHO[@]}" "$n" "uname -r; (. /etc/os-release && echo \"\$PRETTY_NAME\"); pgrep -x rustkube-server >/dev/null && echo BUSY_RK; pgrep -x e2e.test >/dev/null && echo BUSY_E2E; systemctl is-active -q k3s && echo K3S_ACTIVE; systemctl list-units --no-legend 'rk2n-*' | grep -q . && echo BUSY_RK2N; true" 2>&1) \
     || { say "node $n unreachable: $pre"; finish node-unreachable 4; }
   echo "$pre" | grep -qE 'BUSY_|K3S_ACTIVE' && { say "node $n not idle: $(echo "$pre" | tr '\n' ' ')"; finish node-busy 4; }
@@ -479,7 +494,7 @@ require_guard stage
 TB=$OUT/.rkbin-$S8.tar.xz
 (cd "$BIN" && ionice -c3 tar -cJf "$TB" $BINS SHA256SUMS)
 P=/opt/rk-2n-$S8/bin
-for n in "$SN" "$AN"; do
+for n in "${NODES[@]}"; do
   if ! ssh "${SSHO[@]}" "$n" "cd $P 2>/dev/null && sha256sum -c --quiet SHA256SUMS" >/dev/null 2>&1; then
     ionice -c3 scp -q -l 20000 "${SSHO[@]}" -o ServerAliveCountMax=6 "$TB" "$n:/var/tmp/rkbin-2n-$S8.tar.xz" || finish stage-failed 4
     ssh "${SSHO[@]}" "$n" "set -e; sudo -n rm -rf $P; sudo -n mkdir -p $P; sudo -n tar -xJf /var/tmp/rkbin-2n-$S8.tar.xz -C $P; sudo -n chown -R root:root /opt/rk-2n-$S8; cd $P; sha256sum -c --quiet SHA256SUMS; rm -f /var/tmp/rkbin-2n-$S8.tar.xz; if [ -e /sys/fs/selinux/enforce ]; then sudo -n chcon -R -t bin_t $P; fi" \
@@ -490,7 +505,7 @@ for n in "$SN" "$AN"; do
 done
 rm -f "$TB"
 tripped && finish stopped 20
-say "staged $S8 on both nodes"
+say "staged $S8 on ${#NODES[@]} nodes"
 DNS_IP=$(python3 -I -c "import sys; sys.path.insert(0, '$H'); import two_node_cluster as t; print(t.DEFAULT_CLUSTER_DNS)")
 sed "s/\"clusterIP\": \"[0-9.]*\"/\"clusterIP\": \"$DNS_IP\"/" "$T/coredns.json" > "$OUT/coredns-2n.json"
 grep -q "\"clusterIP\": \"$DNS_IP\"" "$OUT/coredns-2n.json" || { say "coredns.json has no clusterIP to rewrite"; finish setup-failed 4; }
@@ -505,6 +520,10 @@ rm -rf "$O"; mkdir -p "$O"; echo $$ > "$O.pid"
 T=$C/kt/kubernetes/test/bin
 cd "$O"
 export PATH=$C/upstream/bin:$PATH HOME=/root
+K=/var/lib/rk-e2e-ssh
+if [ -s $K/user ]; then # setup-nspawn.sh RK_NSPAWN_NODE_SSH=1
+  KUBE_SSH_USER=$(cat $K/user); export KUBE_SSH_USER KUBE_SSH_KEY_PATH=$K/key KUBE_SSH_BASTION=127.0.0.1:22
+fi
 timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$N" --timeout="${TM}m" --no-color --poll-progress-after=20m \
   --focus="$F" "$T/e2e.test" -- \
   --kubeconfig="$KC" --provider=skeleton --kubectl-path="$C/upstream/bin/kubectl" \
@@ -514,6 +533,11 @@ touch "$O.done"
 EOS
 ionice -c3 scp -q "${SSHO[@]}" "$OUT/run-2n-e2e.sh" "$SN:$C/run-2n-e2e.sh" || finish stage-failed 4
 
+if [ -n "$E2E_SSH" ]; then
+  ssn "sudo -n test -s $E2E_KEYS/key && sudo -n test -s $E2E_KEYS/user" \
+    || { say "RK_2N_E2E_SSH=1 but the server node has no node key (setup-nspawn.sh RK_NSPAWN_NODE_SSH=1)"; finish setup-failed 4; }
+fi
+
 # --- (d) cluster up, CoreDNS, main run
 RCONF=${RK_2N_RESOLV_CONF:-}
 [ -n "$RCONF" ] || { ssn "test -s /run/systemd/resolve/resolv.conf" && RCONF=/run/systemd/resolve/resolv.conf; }
@@ -522,11 +546,11 @@ require_guard cluster-up
 # a guard trip mid-bring-up SIGKILLs it at once (SIGTERM would make it tear down = more I/O on a stressed
 # host); the half-built cluster is left as PENDING_CLEANUP for a guarded --cleanup-run.
 RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string.digits; print("".join(secrets.choice(a) for _ in range(8)))')
-"$H/run.sh" up --server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir "$P" \
+"$H/run.sh" up --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --server-bin-dir "$P" --agent-bin-dir "$P" \
   --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
   --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} ${MSS:+--mvcc-stats-secs "$MSS"} \
   ${LOCAL_CSI:+--local-csi} ${ALLOW_INSECURE_APISERVICE_TLS:+--allow-insecure-apiservice-tls} \
-  ${LB_MODE:+--lb-mode "$LB_MODE"} ${LB_POOL:+--lb-pool "$LB_POOL"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
+  ${E2E_SSH:+--kubelet-service} ${LB_MODE:+--lb-mode "$LB_MODE"} ${LB_POOL:+--lb-pool "$LB_POOL"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
 UP_PID=$!
 while kill -0 "$UP_PID" 2>/dev/null; do
   tripped && { say "guard trip during cluster up: killing it (no teardown I/O now)"; kill -KILL "$UP_PID" 2>/dev/null; wait "$UP_PID"; finish stopped 20; }
@@ -557,7 +581,9 @@ run_e2e() { # main|rerun focus timeout-min procs max-polls
   require_guard "e2e-$1"
   # The focus travels as a file: spec names contain quotes.
   printf '%s' "$2" > "$OUT/focus-$1.txt"
-  printf '%s\n' "${RK_2N_E2E_EXTRA_ARGS:-}" > "$OUT/e2e-extra-args.txt"
+  local nn=; [ ${#XN[@]} = 0 ] || nn="--num-nodes=${#NODES[@]} "
+  [ -z "$E2E_SSH" ] || nn="$nn--provider=local "
+  printf '%s\n' "$nn${RK_2N_E2E_EXTRA_ARGS:-}" > "$OUT/e2e-extra-args.txt"
   ionice -c3 scp -q "${SSHO[@]}" "$OUT/focus-$1.txt" "$SN:$C/focus-2n-$S8-$1.txt" || { say "$1 focus stage failed"; return 1; }
   ionice -c3 scp -q "${SSHO[@]}" "$OUT/e2e-extra-args.txt" "$SN:$C/e2e-extra-2n-$S8.txt" || { say "$1 args stage failed"; return 1; }
   ssn "sudo -n mkdir -p $C/2n-$S8 && sudo -n rm -f $d.pid $d.done && sudo -n setsid -f nohup bash $C/run-2n-e2e.sh $d $KC $4 $C/focus-2n-$S8-$1.txt $3 $C/e2e-extra-2n-$S8.txt >/dev/null 2>&1 </dev/null; for i in \$(seq 1 15); do [ -s $d.pid ] && exit 0; sleep 1; done; exit 1" \

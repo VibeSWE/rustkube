@@ -72,6 +72,7 @@ pub mod history;
 pub mod host_shutdown;
 mod hpa_metrics;
 mod https;
+pub mod iptables_hint;
 pub mod kube_proxy_urls;
 pub mod kubelet_configz;
 pub mod kubelet_env;

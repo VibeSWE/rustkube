@@ -1540,6 +1540,7 @@ class TestCrashGateAndFailurePropagation(unittest.TestCase):
     def test_phase_a_stalled_writer_outliving_join_deadline_fails(self) -> None:
         """P1-3 (Phase A): Any writer thread still alive after the join deadline MUST fail the cycle."""
         release_stalled = threading.Event()
+        stalled = threading.Event()  # the gate needs a PUT ack: held back until a POST writer hangs
         stalled_thread: list[threading.Thread | None] = [None]
         lock = threading.Lock()
         post_calls = [0]
@@ -1552,6 +1553,7 @@ class TestCrashGateAndFailurePropagation(unittest.TestCase):
                     n = post_calls[0]
                 if n == 3:
                     stalled_thread[0] = threading.current_thread()
+                    stalled.set()
                     # Stall beyond writer_join_timeout_s even after SIGKILL is fired!
                     release_stalled.wait(timeout=5.0)
                     raise ConnectionResetError("late unblock")
@@ -1566,6 +1568,7 @@ class TestCrashGateAndFailurePropagation(unittest.TestCase):
                 if n >= 2:
                     self.kill_ev.wait(timeout=5.0)
                     raise ConnectionResetError("sigkill")
+                stalled.wait(timeout=5.0)
                 return super().put_configmap_raw(name, data, cycle, rv=rv, timeout=timeout)
 
         client = StalledPostClient()
@@ -1594,6 +1597,7 @@ class TestCrashGateAndFailurePropagation(unittest.TestCase):
     def test_phase_b_stalled_writer_outliving_join_deadline_fails(self) -> None:
         """P1-3 (Phase B): Any writer thread still alive after the join deadline MUST fail the cycle."""
         release_stalled = threading.Event()
+        stalled = threading.Event()  # the gate needs a PUT ack: held back until a POST writer hangs
         stalled_thread: list[threading.Thread | None] = [None]
         lock = threading.Lock()
         post_calls = [0]
@@ -1606,6 +1610,7 @@ class TestCrashGateAndFailurePropagation(unittest.TestCase):
                     n = post_calls[0]
                 if n == 3:
                     stalled_thread[0] = threading.current_thread()
+                    stalled.set()
                     # Stall beyond writer_join_timeout_s even after power cut!
                     release_stalled.wait(timeout=5.0)
                     raise ConnectionResetError("late unblock")
@@ -1620,6 +1625,7 @@ class TestCrashGateAndFailurePropagation(unittest.TestCase):
                 if n >= 2:
                     self.kill_ev.wait(timeout=5.0)
                     raise ConnectionResetError("powercut")
+                stalled.wait(timeout=5.0)
                 return super().put_configmap_raw(name, data, cycle, rv=rv, timeout=timeout)
 
         client = StalledPhaseBClient()

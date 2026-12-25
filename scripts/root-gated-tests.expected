@@ -7,6 +7,7 @@
 # starts seeing) must be recorded here in the same change.
 rustkube-rt-lib host_network_proc_sys_net_is_read_only
 rustkube-rt-lib host_root_volume_devtmpfs_is_hardened_read_only
+rustkube-rt-lib idmapped_non_recursive_ro_vs_recursive_ro
 rustkube-rt-lib idmapped_volumes_nested_in_a_read_only_volume_end_up_read_only
 rustkube-rt-lib memory_emptydir_volume_mounts_writable_with_requested_propagation
 rustkube-rt-lib non_root_identity_plan_rejects_unapplicable_supplementary_groups
@@ -39,6 +40,7 @@ rustkube-rt-e2e host_pid_and_ipc_sandbox
 rustkube-rt-e2e hostpath_device_nodes_devcg
 rustkube-rt-e2e journal_rollback_quarantine
 rustkube-rt-e2e log_incomplete_survives_restart
+rustkube-rt-e2e nonroot_reopen_dev_stdout_stderr
 rustkube-rt-e2e orphan_pod_cgroup_and_legacy_leaf
 rustkube-rt-e2e privileged_host_dev_volume
 rustkube-rt-e2e privileged_host_devices
@@ -58,6 +60,8 @@ rk-csi-local bind_retry_never_downgrades_read_only_and_teardown_is_owned
 rk-csi-local foreign_mount_covering_the_target_parent_keeps_the_record
 rk-csi-local foreign_mount_covering_the_target_root_keeps_the_record
 rk-csi-local foreign_mount_stacked_over_a_publication_keeps_the_record
+rk-csi-local renamed_publish_moved_onto_unmounted_stage_fails_closed
 rk-csi-local renamed_target_parent_keeps_the_record
 rk-csi-local retargeted_symlinked_target_root_keeps_the_record
 rk-csi-local targets_inside_another_bind_publication_are_refused
+rk-csi-local unmounted_and_removed_parent_clears_stale_publication_even_while_staged

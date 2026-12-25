@@ -601,20 +601,25 @@ fn bind_target_on_kernel_interface_fs_is_refused() {
     );
 
     // Privileged allows sysfs subpaths outside the cgroup view (e.g. /sys/kernel,
-    // /sys/fs/bpf, iSCSI /sys/devices), while STILL failing closed on cgroup2.
+    // /sys/fs/bpf, iSCSI /sys/devices) and a volume in place of the whole cgroup
+    // view, while STILL failing closed on any other cgroup2 target.
     check_bind_target_fs_for_mode(SYSFS_MAGIC, Path::new("/sys/kernel"), priv_harden)
         .expect("privileged container may bind-mount /sys/kernel");
     check_bind_target_fs_for_mode(SYSFS_MAGIC, Path::new("/sys/fs/bpf"), priv_harden)
         .expect("privileged container may bind-mount /sys/fs/bpf");
-    assert!(
-        check_bind_target_fs_for_mode(
-            CGROUP2_SUPER_MAGIC,
-            Path::new("/sys/fs/cgroup"),
-            priv_harden
-        )
-        .is_err(),
-        "privileged container must still refuse cgroup2 targets"
-    );
+    check_bind_target_fs_for_mode(
+        CGROUP2_SUPER_MAGIC,
+        Path::new("/sys/fs/cgroup"),
+        priv_harden,
+    )
+    .expect("privileged container may replace its cgroup view");
+    for below in ["/sys/fs/cgroup/cpu.max", "/alias"] {
+        assert!(
+            check_bind_target_fs_for_mode(CGROUP2_SUPER_MAGIC, Path::new(below), priv_harden)
+                .is_err(),
+            "privileged container must still refuse other cgroup2 targets: {below}"
+        );
+    }
     assert!(!is_cgroup_view_path(Path::new("/sys/kernel")));
     assert!(!is_cgroup_view_path(Path::new("/sys/fs/bpf")));
     assert!(is_cgroup_view_path(Path::new("/sys/fs/cgroup")));

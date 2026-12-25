@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -97,6 +98,25 @@ class PlanTest(unittest.TestCase):
         for feat in plan.FEATURE_PROBES:
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
 
+    def test_zones_tier(self):
+        z = {n for n in self.names if plan.in_tier(n, "zones")}
+        self.assertLess(z, {n for n in self.names if plan.in_tier(n, "all")})
+        self.assertTrue(200 < len(z) < 400, len(z))
+        for part in ("Traffic Distribution should", "Topology Hints should", "Multi-AZ Clusters should",
+                     "PodTopologySpread", "on different node"):
+            self.assertTrue(any(part in n for n in z), part)
+        self.assertFalse(any("[sig-node]" in n for n in z))
+
+    def test_disruptive_tier(self):
+        d = {n for n in self.names if plan.in_tier(n, "disruptive")}
+        self.assertTrue(60 < len(d) < 110, len(d))
+        self.assertFalse(d & {n for n in self.names if plan.in_tier(n, "all")})
+        self.assertTrue(all("[Disruptive]" in n or "[Provider:gce,aws,local,azure]" in n for n in d))
+        for part in ("Kubelet should not restart containers across restart", "SSH to all nodes", "after restarting apiserver",
+                     "is force deleted while the kubelet is down", "Host cleanup after disrupting NFS"):
+            self.assertTrue(any(part in n for n in d), part)
+        self.assertFalse(any("iscsi" in n or "[Alpha]" in n or "[Provider:gce,aws]" in n for n in d))
+
     def test_shards_partition_and_balance(self):
         p = plan.build_plan(self.names, "default", 6)
         got = [n for s in p["shards"] for n in s["names"]]
@@ -117,6 +137,39 @@ class PlanTest(unittest.TestCase):
         mine = set(p["shards"][0]["names"])
         stray = [n for n in self.names if n not in mine and rx.search("Kubernetes e2e suite " + n)]
         self.assertEqual(stray, [])
+
+    def test_by_design_needs_the_exact_check(self):
+        sub = next(n for n in self.names if "subPath should unmount if pod is force deleted while kubelet is down" in n)
+        nfs = next(n for n in self.names if "deleting the (active) client pod" in n)
+        blk = next(n for n in self.names if "(block volmode)] disruptive" in n and "force deleted" in n)
+        for rx, _, _ in compare.BY_DESIGN:
+            self.assertTrue(any(rx.search(n) and plan.in_tier(n, "disruptive") for n in self.names), rx.pattern)
+        at = "[FAILED] Expected grep exit code of 0, got 1\nIn [It] at: k8s.io/kubernetes/test/e2e/storage/utils/utils.go:%d @ 12/25/26"
+        stuck = "[FAILED] Expected an error to have occurred.  Got:\n    nil\nIn [It] at: k8s.io/kubernetes/test/e2e/node/kubelet.go:%d @ x"
+        for name, msg, want in ((sub, at % 149, True), (sub, at % 192, False), (blk, at % 263, True), (blk, at % 149, False),
+                                (nfs, stuck % 424, True), (nfs, stuck % 434, False)):
+            with tempfile.TemporaryDirectory() as d:
+                case = ET.Element("testcase", name="[It] " + name, status="failed")
+                ET.SubElement(case, "failure", message=msg)
+                suite = ET.Element("testsuites")
+                suite.append(case)
+                os.mkdir(os.path.join(d, "s00"))
+                ET.ElementTree(suite).write(os.path.join(d, "s00", "junit_01.xml"))
+                owners = {name: "s00"}
+                why = compare.by_design(d, owners)
+                self.assertEqual(name in why, want, msg)
+                rows, counts, _ = compare.compare([name], {name: "fail"}, {name: "pass"}, None, why)
+                self.assertEqual(rows[0][3], "by-design" if want else "gap")
+                text = compare.render(rows, counts, [], {}, True, False, (), why)
+                self.assertEqual("### Deliberate differences (1;" in text, want)
+
+    def test_only_picks_matching_specs_of_the_tier(self):
+        p = plan.build_plan(self.names, "default", 1, only=r"AppArmor load")
+        got = p["shards"][0]["names"]
+        self.assertTrue(got and all("AppArmor load" in n for n in got))
+        for bad in ("no such spec", "("):
+            with self.assertRaises(ValueError):
+                plan.build_plan(self.names, "default", 1, only=bad)
 
     def test_limit_and_guards(self):
         p = plan.build_plan(self.names, "default", 2, limit=12)
@@ -275,15 +328,19 @@ class PinsTest(unittest.TestCase):
     def test_both_two_node_paths_pass_num_nodes_2(self):
         # F-178: with --num-nodes unset, upstream sets NumNodes only in ginkgo proc 1, so on procs 2..N
         # node-count-gated specs skip ("Requires at least 2 nodes (not -1)"). Both the RustKube harness and
-        # the kind reference are exactly two nodes and must pass the same e2e.test flags.
+        # the kind reference have two nodes by default and must pass the same e2e.test flags.
         with open(os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh")) as f:
             rk = f.read()
         with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
             kind = f.read()
-        flags = "--allowed-not-ready-nodes=0 --num-nodes=2"
-        self.assertEqual(rk.count(flags + ' "${X[@]}"'), 1)  # before the opt-in extras, so they can override
-        self.assertEqual(kind.count(flags + ' ${E2E_EXTRA[@]+"${E2E_EXTRA[@]}"} )'), 1)  # same order
-        self.assertIn("meta E2E_NUM_NODES 2", rk)
+        flags = "--allowed-not-ready-nodes=0 --num-nodes="
+        self.assertEqual(rk.count(flags + '2 "${X[@]}"'), 1)  # before the opt-in extras, so they can override
+        self.assertEqual(kind.count(flags + '"$NODES" ${E2E_EXTRA[@]+"${E2E_EXTRA[@]}"} )'), 1)  # same order
+        self.assertIn("NODES=2;", kind)
+        self.assertIn('meta E2E_NUM_NODES "${#NODES[@]}"', rk)
+        # more workers: the real count goes first among the extras, so RK_2N_E2E_EXTRA_ARGS still wins
+        self.assertIn('nn="--num-nodes=${#NODES[@]} "', rk)
+        self.assertIn('"$nn${RK_2N_E2E_EXTRA_ARGS:-}"', rk)
 
     def test_kind_script_refuses_an_empty_focus(self):
         # An empty ginkgo --focus selects all 3,206 specs (the first smoke run did exactly that).
@@ -303,12 +360,84 @@ class PinsTest(unittest.TestCase):
     def test_both_sides_install_the_snapshot_add_on(self):
         with open(WORKFLOW) as f:
             wf = f.read()
-        self.assertIn("RK_2N_SETUP_CMD: bash tools/e2e-extended/install-snapshots.sh", wf)
-        self.assertIn('--setup-cmd "bash tools/e2e-extended/install-snapshots.sh"', wf)
+        for var in ("RK_2N_SETUP_CMD", "SETUP"):
+            self.assertRegex(wf, rf"\b{var}: \$\{{\{{ [^\n]* \|\| 'bash tools/e2e-extended/install-snapshots\.sh' \}}\}}")
+        self.assertIn('--setup-cmd "$SETUP"', wf)
         with open(os.path.join(HERE, "install-snapshots.sh")) as f:
             body = f.read()
         self.assertEqual(len(re.findall(r"^(?:CRDS=\"|CONTROLLER=\")?[\w./-]+\.yaml:[0-9a-f]{64}\"?$", body, re.M)), 8)
         self.assertIn("kubernetes/kubernetes/v1.38.0/", body)
+
+    def test_zones_tier_has_six_labelled_nodes_on_both_sides(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertEqual(wf.count("== 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || ''"), 2)
+        self.assertIn("== 'zones' && 'rkA rkB rkC rkD rkE rkF' || ", wf)
+        self.assertIn("== 'zones' && '6' || ", wf)
+
+    def test_disruptive_tier_is_the_same_on_both_sides(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertEqual(wf.count("== 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || "), 2)
+        self.assertEqual(wf.count("== 'disruptive' && '1' || inputs.procs"), 2)
+        for part in ("'rkA rkB rkC' || 'rkA rkB'", "'3' || '2'", "${SSH:+--ssh}", "RK_2N_E2E_SSH: ", 'RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH"'):
+            self.assertIn(part, wf)
+
+    def test_dedicate_control_plane_taints_only_that_node(self):
+        import subprocess
+        for nodes, want in (("node/c-control-plane node/c-worker", "c-control-plane"),
+                            ("node/rk2n-ab-cp node/rk2n-ab-wk", "rk2n-ab-cp"), ("node/a node/b", None)):
+            with tempfile.TemporaryDirectory() as d:
+                fake, calls = os.path.join(d, "kubectl"), os.path.join(d, "calls")
+                with open(fake, "w") as f:
+                    f.write(f'#!/bin/sh\n[ "$1" != get ] || printf "%s\\n" {nodes}\n[ "$1" != taint ] || [ "$3" = nodes ] || exit 1\n[ "$1" != taint ] || echo "$*" >> {calls}\n')
+                os.chmod(fake, 0o755)
+                r = subprocess.run(["bash", os.path.join(HERE, "dedicate-control-plane.sh")],
+                                   env=dict(os.environ, KUBECTL=fake), capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0 if want else 4, r.stdout + r.stderr)
+                self.assertEqual(os.path.exists(calls), want is not None)
+                if want:
+                    with open(calls) as f:
+                        self.assertEqual(f.read(), f"taint --overwrite nodes {want} node-role.kubernetes.io/control-plane=:NoSchedule\n")
+
+    def test_e2e_ssh_is_refused_on_a_qualifying_run(self):
+        import subprocess
+        env = dict(os.environ, RK_2N_E2E_SSH="1", RK_RC_MANIFEST="/nonexistent")
+        r = subprocess.run(["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"),
+                            "--server-node", "a", "--agent-node", "b"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("RK_2N_E2E_SSH is refused", r.stdout)
+
+    def test_label_zones_puts_two_nodes_in_each_zone(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            fake, calls = os.path.join(d, "kubectl"), os.path.join(d, "calls")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\n[ "$1 $3" != "get -o" ] || for i in $(seq "$N"); do echo "node/n$i"; done\n'
+                        f'[ "$1" != label ] || echo "$*" >> {calls}\n')
+            os.chmod(fake, 0o755)
+            run = lambda n: subprocess.run(  # noqa: E731
+                ["bash", os.path.join(HERE, "label-zones.sh")], env=dict(os.environ, KUBECTL=fake, N=str(n)),
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(run(2).returncode, 4)
+            r = run(6)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(calls) as f:
+                zones = re.findall(r"(node/n\d) .*topology\.kubernetes\.io/zone=(\S+)", f.read())
+        self.assertEqual(len({n for n, _ in zones}), 6)
+        self.assertEqual(sorted(z for _, z in zones), ["zone-a", "zone-a", "zone-b", "zone-b", "zone-c", "zone-c"])
+
+    def test_extra_agents_are_refused_on_a_qualifying_run(self):
+        import subprocess
+        sh = ["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"),
+              "--server-node", "a", "--agent-node", "b"]
+        for extra, env, why in (
+            (["--extra-agent", "c", "--focus", "x"], {"RK_RC_MANIFEST": "/nonexistent"}, "refused with RK_RC_MANIFEST"),
+            (["--extra-agent", "b", "--focus", "x"], {}, "a host of its own"),
+        ):
+            r = subprocess.run(sh + extra, env=dict(os.environ, **env), capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stdout)
 
     def test_setup_cmd_is_refused_on_a_qualifying_run(self):
         import subprocess

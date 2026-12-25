@@ -68,6 +68,11 @@ def plan(**kw) -> t.Plan:
     return t.Plan(**base)
 
 
+def plan6(**kw) -> t.Plan:
+    """node A + node B + 4 more workers."""
+    return plan(extra_agents=[{"host": f"node-{c}.test", "ip": f"192.0.2.{12 + i}", "pod_cidr": f"10.247.{2 + i}.0/24"} for i, c in enumerate("cdef")], **kw)
+
+
 def parse(argv: list[str]):
     a = t.build_parser().parse_args(argv)
     return a, t.plan_from_args(a)
@@ -633,6 +638,39 @@ class Rendering(unittest.TestCase):
                 self.assertIn("unit file removed", t._stop_unit(u))
                 self.assertFalse(os.path.exists(os.path.join(d, u)))
                 self.assertIn(["systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", u], calls)
+            finally:
+                t.sh, t.UNIT_FILE_DIR, t.unit_state = orig
+
+    def test_kubelet_service_names_the_worker_agent_kubelet(self):
+        self.assertNotIn("--healthz-port", t.agent_argv(plan(cni_profile="conformance")))
+        p = plan(cni_profile="conformance", kubelet_service=True)
+        argv = t.agent_argv(p)
+        self.assertEqual(argv[argv.index("--healthz-port") + 1], "10248")
+        self.assertNotIn("--healthz-port", t.server_argv(p))
+        self.assertFalse(any("--kubelet-service" in v for v in t.plan_violations(p)))
+        self.assertTrue(any("--kubelet-service" in v for v in t.plan_violations(plan(kubelet_service=True))))
+        self.assertTrue(t.Plan(**json.loads(json.dumps(p.__dict__))).kubelet_service)  # reaches the node side
+        orig = (t.sh, t.UNIT_FILE_DIR, t.unit_state)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                t.sh = lambda argv, timeout=None: (0, "", "")
+                t.UNIT_FILE_DIR = d
+                t.unit_state = lambda unit: ("loaded", "inactive")
+                u, alias = "rk2n-abcd1234-agent-agent.service", os.path.join(d, "kubelet.service")
+                for _ in range(2):  # a second start keeps the alias
+                    t._start_unit(u, argv, "/w/l", "/w", "desc", argv0="kubelet", alias=t.KUBELET_ALIAS)
+                    self.assertEqual(os.readlink(alias), os.path.join(d, u))
+                with open(alias) as f:
+                    self.assertIn("Restart=always\n", f.read())
+                t._stop_unit(u)
+                self.assertFalse(os.path.lexists(alias))
+                os.symlink("/lib/systemd/system/other.service", alias)  # somebody else's kubelet stays
+                with self.assertRaises(OSError):
+                    t._start_unit(u, argv, "/w/l", "/w", "desc", argv0="kubelet", alias=t.KUBELET_ALIAS)
+                t._stop_unit(u)
+                self.assertTrue(os.path.lexists(alias))
+                with self.assertRaises(t.HarnessError):
+                    t._start_unit(u, argv, "/w/l", "/w", "desc", alias=t.KUBELET_ALIAS)
             finally:
                 t.sh, t.UNIT_FILE_DIR, t.unit_state = orig
 
@@ -1237,6 +1275,7 @@ class FakeNodes(t.Runner):
         self.agent_streaming = agent_streaming
         # UID+RV-bound `/approval` PUT of node B's serving CSR happened.
         self.serving_approved = False
+        self.extra_approved: list[str] = []  # roles of the extra workers whose serving CSR was approved
         self.approve_conflicts = approve_conflicts
         self.replacement_bad_after_conflict = replacement_bad_after_conflict
         self.csr_generation = 0
@@ -1257,7 +1296,8 @@ class FakeNodes(t.Runner):
 
     def run(self, argv, *, input_text=None, timeout=300, capture=True):
         self.argvs.append(list(argv))
-        role = "server" if self.host_of(argv) == A else "agent"
+        host = self.host_of(argv)
+        role = {A: "server", B: "agent"}.get(host, host)
         if not capture:
             self.passthrough.append(argv)
             return 0, "", ""
@@ -1269,12 +1309,16 @@ class FakeNodes(t.Runner):
         if self.fail_op == (role, op):
             return 1, t.RESULT_MARK + json.dumps({"ok": False, "error": "boom"}) + "\n", ""
         p = t.Plan.from_dict(pl["plan"])
+        if role not in t.ROLES:  # an extra worker's host
+            role = next(r for r in p.workers() if p.host(r) == host)
+            self.calls[-1] = (role, op)
+        assert pl.get("role", role) == role, (pl["role"], role)
         res = self.answer(role, op, pl, p)
         return 0, "log line\n" + t.RESULT_MARK + json.dumps({"ok": True, "result": res}) + "\n", ""
 
     def answer(self, role, op, pl, p):
         if op == "facts":
-            return {"role": role, "ip": "192.0.2.10" if role == "server" else "192.0.2.11"}
+            return {"role": role, "ip": f"192.0.2.{10 + p.roles().index(role)}"}
         if op == "preflight":
             return {"ok": True, "violations": [], "warnings": [], "facts": {"role": role}}
         if op == "up-server":
@@ -1302,7 +1346,11 @@ class FakeNodes(t.Runner):
             items = [serving_csr_item("csr-b", p.node_name("agent"), p.agent_ip, uid=uid, rv=rv, **kw)]
             if self.serving_approved:
                 items[0]["status"] = {"conditions": [{"type": "Approved", "status": "True"}]}
+            items += [serving_csr_item(f"csr-{r}", p.node_name(r), p.ip(r)) for r in p.workers()[1:] if r not in self.extra_approved]
             return ok(json.dumps({"items": items}))
+        if a[:2] == ["replace", "--raw"] and a != t.serving_approve_args("csr-b"):
+            self.extra_approved.append(next(r for r in p.workers() if a == t.serving_approve_args(f"csr-{r}")))
+            return ok()
         if a[:2] == ["replace", "--raw"]:
             assert a == t.serving_approve_args("csr-b"), a
             body = json.loads(stdin)
@@ -1322,7 +1370,7 @@ class FakeNodes(t.Runner):
             return ok(resource_metrics_text(p.namespace(), "sleep-b"))
         if a[:2] == ["get", "nodes"]:
             rc = ReadinessChecks()
-            return ok(json.dumps({"items": [rc.node(p.node_name("server"), p.server_ip, p.server_pod_cidr), rc.node(p.node_name("agent"), p.agent_ip, p.agent_pod_cidr)]}))
+            return ok(json.dumps({"items": [rc.node(p.node_name(r), p.ip(r), p.pod_cidr(r)) for r in p.roles()]}))
         if a[0] == "apply":
             doc = json.loads(stdin)
             for item in doc.get("items", [doc]):
@@ -1349,6 +1397,58 @@ class FakeNodes(t.Runner):
         if a[0] == "delete":
             return ok()
         raise AssertionError(a)
+
+
+class ExtraAgents(unittest.TestCase):
+    """More workers than node B: each is a full node of its own, and no --extra-agent-host changes nothing."""
+
+    def test_default_is_the_two_node_plan(self):
+        self.assertEqual(plan().roles(), t.ROLES)
+        self.assertEqual(plan().peers("agent"), ["server"])
+
+    def test_every_node_routes_to_every_other(self):
+        p = plan6()
+        self.assertEqual(t.plan_violations(p), [])
+        self.assertEqual(t.Plan.from_dict(json.loads(json.dumps(p.to_dict()))), p)
+        routes = t.render_plan(p, None, None)["routes"]
+        self.assertEqual(len(routes), 6)
+        for role, argvs in routes.items():
+            text = [" ".join(a) for a in argvs]
+            self.assertEqual(len(text), 5, role)
+            for other in p.peers(role):
+                self.assertTrue(any(p.pod_cidr(other) in x and p.ip(other) in x for x in text), (role, other))
+            self.assertFalse(any(p.pod_cidr(role) in x for x in text), role)
+
+    def test_names_and_argv_are_per_worker(self):
+        p = plan6()
+        for of in (p.node_name, p.workdir, p.cgroup, p.anchor_name, p.host, p.ip, p.pod_cidr):
+            self.assertEqual(len({of(r) for r in p.roles()}), 6, of)
+        argv = t.agent_argv(p, "agent3")
+        self.assertEqual(argv[argv.index("--node-name") + 1], "rk2n-abcd1234-wk3")
+        self.assertEqual(argv[argv.index("--node-ip") + 1], "192.0.2.13")
+        self.assertEqual(argv[argv.index("--pod-cidr") + 1], "10.247.3.0/24")
+        for a in argv + t.rt_argv(p, "agent3"):
+            self.assertNotIn(p.workdir("agent") + "/", a)
+            self.assertNotIn(p.workdir("agent2") + "/", a)
+        with self.assertRaises(t.HarnessError):
+            p.host("agent7")
+
+    def test_cli_and_violations(self):
+        _, p = parse(args("run", "--extra-agent-host", "c.test", "--extra-agent-host", "d.test"))
+        self.assertEqual([(e["host"], e["pod_cidr"]) for e in p.extra_agents], [("c.test", "10.247.2.0/24"), ("d.test", "10.247.3.0/24")])
+        self.assertEqual(t.plan_violations(p), [])
+        extra = {"host": "node-c.test", "ip": "192.0.2.12", "pod_cidr": "10.247.2.0/24"}
+        for change in ({"host": B}, {"host": "-x"}, {"ip": "192.0.2.11"}, {"pod_cidr": "10.247.1.0/24"}, {"pod_cidr": "198.51.100.0/24"}, {"pod_cidr": ""}):
+            self.assertTrue(t.plan_violations(plan(extra_agents=[{**extra, **change}])), change)
+        many = [f"--extra-agent-host=n{i}.test" for i in range(t.MAX_EXTRA_AGENTS + 1)]
+        self.assertTrue(t.plan_violations(parse(args("run", *many))[1]))
+
+    def test_nodes_check_covers_the_extra_workers(self):
+        p, node = plan6(), ReadinessChecks().node
+        items = [node(p.node_name(r), p.ip(r), p.pod_cidr(r)) for r in p.roles()]
+        self.assertIn("wk5", t.check_nodes({"items": items}, p))
+        with self.assertRaises(t.HarnessError):
+            t.check_nodes({"items": items[:-1]}, p)
 
 
 class DriverEndToEnd(unittest.TestCase):
@@ -1409,6 +1509,19 @@ class DriverEndToEnd(unittest.TestCase):
         self.assertEqual(fr.applied["net-b-to-a"]["spec"]["nodeName"], "rk2n-abcd1234-wk")
         self.assertNotIn(A, json.dumps(rep))
         self.assertEqual(rep["teardown_ok"], True)
+
+    def test_extra_workers_join_and_are_torn_down_first(self):
+        fr = FakeNodes()
+        rc, rep, _ = self.go(fr, "--extra-agent-host", "node-c.test", "--extra-agent-host", "node-d.test")
+        self.assertEqual((rc, rep["verdict"]), (0, "pass"), rep)
+        st = {c["name"]: c["status"] for c in rep["checks"]}
+        for role in ("agent", "agent2", "agent3"):
+            for need in (f"preflight-{role}", f"{role}-started", f"{role}-serving-approval"):
+                self.assertEqual(st.get(need), "pass", need)
+        self.assertEqual(fr.extra_approved, ["agent2", "agent3"])
+        self.assertEqual([r for r, op in fr.calls if op == "teardown"], ["agent3", "agent2", "agent", "server"])
+        self.assertEqual([e["ip"] for e in rep["plan"]["extra_agents"]], ["192.0.2.12", "192.0.2.13"])
+        self.assertNotIn("node-c.test", json.dumps(rep))
 
     def test_first_agent_logs_wait_is_bounded_and_retried(self):
         fr = FakeNodes(logs_failures=2)
