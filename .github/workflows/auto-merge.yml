@@ -3,7 +3,7 @@
 #
 # Uses workflow_run + full check inspection instead of a static branch-protection list so
 # path-filtered workflows (Console, Supply chain, Dashboard, Mutation testing, Fuzz,
-# Conformance smoke) are always waited on when triggered without blocking PRs that skip them.
+# Conformance smoke, LB proof) are always waited on when triggered without blocking PRs that skip them.
 #
 # Opt out on any PR by keeping it Draft or adding the `do-not-merge` / `no-auto-merge` label.
 # Note: merges made with the default `github.token` do not trigger downstream `on: push`
@@ -22,6 +22,7 @@ on:
       - Mutation testing
       - Fuzz
       - Conformance smoke (PR, 2 slices, opt-in)
+      - LB proof
     types: [completed]
   pull_request:
     branches: [main]
