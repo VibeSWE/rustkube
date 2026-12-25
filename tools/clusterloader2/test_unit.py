@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,16 @@ class WaitReadyTest(unittest.TestCase):
             ok, secs, ready = c.wait_ready(4, 1.5)
         self.assertEqual((ok, ready), (False, 1))
         self.assertGreaterEqual(secs, 1.5)
+
+
+class OverridesTest(unittest.TestCase):
+    def test_latency_pods_fit_on_fifty_kubemark_nodes(self) -> None:
+        text = (HERE / "overrides" / "gha.yaml").read_text()
+        v = {k: int(n) for k, n in re.findall(r"^([A-Z_]+): (\d+)$", text, re.M)}
+        # kubemark's fixed node size (cadvisor_fake.go) less density's 30 saturation pods of 1m and 10M.
+        cpu, memory = 1000 - 30 * 1, 4026531840 - 30 * 10_000_000
+        per_node = min(cpu // v["LATENCY_POD_CPU"], memory // (v["LATENCY_POD_MEMORY"] * 1_000_000))
+        self.assertGreaterEqual(50 * per_node, v["MIN_LATENCY_PODS"])
 
 
 class ScrapeTest(unittest.TestCase):
