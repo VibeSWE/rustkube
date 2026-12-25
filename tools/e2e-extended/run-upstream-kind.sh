@@ -6,8 +6,10 @@
 # (run-2n-e2e.sh), so a spec that passes here and fails on RustKube is a RustKube gap, not the venue.
 #
 # Usage: run-upstream-kind.sh --focus-file <shard.focus> --out <dir> [--procs N] [--timeout-min M]
-#          [--nodes N] [--setup-cmd <cmd>] [--e2e-arg <arg>]...
+#          [--nodes N] [--ssh] [--setup-cmd <cmd>] [--e2e-arg <arg>]...
 # --nodes: the control plane + N-1 workers (default 2), all of them schedulable.
+# --ssh: run an SSH server (and sudo) on every node and give e2e.test a key with --provider=local, for the specs that
+# stop a node's kubelet.
 # --setup-cmd runs once the cluster is Ready (bash -c, KUBECONFIG + kubectl on PATH), e.g. a driver
 # install; --e2e-arg appends one e2e.test flag (repeatable), e.g. --storage.testdriver=<file>.
 # Needs docker and sudo-less access to it (GitHub-hosted ubuntu runners). Pinned, sha256-verified
@@ -20,7 +22,7 @@ KIND_VER=v0.33.0
 KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
 KT_SHA256=89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29
 KUBECTL_SHA256=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
-FOCUS_FILE=""; OUT=""; PROCS=4; TM=225; NODES=2; SETUP_CMD=""; E2E_EXTRA=()
+FOCUS_FILE=""; OUT=""; PROCS=4; TM=225; NODES=2; SSH=0; SETUP_CMD=""; E2E_EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --focus-file) FOCUS_FILE=$2; shift 2 ;;
@@ -28,9 +30,10 @@ while [ $# -gt 0 ]; do
     --procs) PROCS=$2; shift 2 ;;
     --timeout-min) TM=$2; shift 2 ;;
     --nodes) NODES=$2; shift 2 ;;
+    --ssh) SSH=1; shift ;;
     --setup-cmd) SETUP_CMD=$2; shift 2 ;;
     --e2e-arg) E2E_EXTRA+=("$2"); shift 2 ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
 done
@@ -84,6 +87,20 @@ kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kube
 k() { kubectl --kubeconfig "$KC" "$@"; }
 k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
 k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+if [ "$SSH" = 1 ]; then
+  say "SSH server on every node"
+  rm -f "$W/node-key" "$W/node-key.pub"; ssh-keygen -q -t ed25519 -N '' -f "$W/node-key"
+  for n in $(kind get nodes --name "$NAME"); do
+    docker exec -i "$n" sh -ec 'export DEBIAN_FRONTEND=noninteractive
+      { apt-get update -q && apt-get install -y -q --no-install-recommends openssh-server sudo; } >/dev/null
+      install -d -m 0700 /root/.ssh; cat > /root/.ssh/authorized_keys; systemctl start ssh' < "$W/node-key.pub" \
+      || { echo "no SSH server on $n"; kind delete cluster --name "$NAME" >/dev/null 2>&1 || true; exit 4; }
+  done
+  export KUBE_SSH_USER=root KUBE_SSH_KEY_PATH=$W/node-key
+  KUBE_SSH_BASTION=$(k get node "$NAME-control-plane" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'):22
+  export KUBE_SSH_BASTION
+  E2E_EXTRA+=(--provider=local)
+fi
 if [ -n "$SETUP_CMD" ]; then
   say "setup: $SETUP_CMD"
   KUBECONFIG=$KC bash -c "$SETUP_CMD" > "$OUT/setup.log" 2>&1 \

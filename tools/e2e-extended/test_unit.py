@@ -106,6 +106,16 @@ class PlanTest(unittest.TestCase):
             self.assertTrue(any(part in n for n in z), part)
         self.assertFalse(any("[sig-node]" in n for n in z))
 
+    def test_disruptive_tier(self):
+        d = {n for n in self.names if plan.in_tier(n, "disruptive")}
+        self.assertTrue(60 < len(d) < 110, len(d))
+        self.assertFalse(d & {n for n in self.names if plan.in_tier(n, "all")})
+        self.assertTrue(all("[Disruptive]" in n or "[Provider:gce,aws,local,azure]" in n for n in d))
+        for part in ("Kubelet should not restart containers across restart", "SSH to all nodes", "after restarting apiserver",
+                     "is force deleted while the kubelet is down", "Host cleanup after disrupting NFS"):
+            self.assertTrue(any(part in n for n in d), part)
+        self.assertFalse(any("iscsi" in n or "[Alpha]" in n or "[Provider:gce,aws]" in n for n in d))
+
     def test_shards_partition_and_balance(self):
         p = plan.build_plan(self.names, "default", 6)
         got = [n for s in p["shards"] for n in s["names"]]
@@ -316,8 +326,8 @@ class PinsTest(unittest.TestCase):
     def test_both_sides_install_the_snapshot_add_on(self):
         with open(WORKFLOW) as f:
             wf = f.read()
-        self.assertIn("RK_2N_SETUP_CMD: bash tools/e2e-extended/install-snapshots.sh", wf)
-        self.assertIn("SETUP: bash tools/e2e-extended/install-snapshots.sh", wf)
+        for var in ("RK_2N_SETUP_CMD", "SETUP"):
+            self.assertRegex(wf, rf"\b{var}: \$\{{\{{ [^\n]* \|\| 'bash tools/e2e-extended/install-snapshots\.sh' \}}\}}")
         self.assertIn('--setup-cmd "$SETUP"', wf)
         with open(os.path.join(HERE, "install-snapshots.sh")) as f:
             body = f.read()
@@ -328,8 +338,41 @@ class PinsTest(unittest.TestCase):
         with open(WORKFLOW) as f:
             wf = f.read()
         self.assertEqual(wf.count("== 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || ''"), 2)
-        self.assertIn("== 'zones' && 'rkA rkB rkC rkD rkE rkF' || 'rkA rkB'", wf)
-        self.assertIn("== 'zones' && '6' || '2'", wf)
+        self.assertIn("== 'zones' && 'rkA rkB rkC rkD rkE rkF' || ", wf)
+        self.assertIn("== 'zones' && '6' || ", wf)
+
+    def test_disruptive_tier_is_the_same_on_both_sides(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertEqual(wf.count("== 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || "), 2)
+        self.assertEqual(wf.count("== 'disruptive' && '1' || inputs.procs"), 2)
+        for part in ("'rkA rkB rkC' || 'rkA rkB'", "'3' || '2'", "${SSH:+--ssh}", "RK_2N_E2E_SSH: ", 'RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH"'):
+            self.assertIn(part, wf)
+
+    def test_dedicate_control_plane_taints_only_that_node(self):
+        import subprocess
+        for nodes, want in (("node/c-control-plane node/c-worker", "node/c-control-plane"),
+                            ("node/rk2n-ab-cp node/rk2n-ab-wk", "node/rk2n-ab-cp"), ("node/a node/b", None)):
+            with tempfile.TemporaryDirectory() as d:
+                fake, calls = os.path.join(d, "kubectl"), os.path.join(d, "calls")
+                with open(fake, "w") as f:
+                    f.write(f'#!/bin/sh\n[ "$1" != get ] || printf "%s\\n" {nodes}\n[ "$1" != taint ] || echo "$*" >> {calls}\n')
+                os.chmod(fake, 0o755)
+                r = subprocess.run(["bash", os.path.join(HERE, "dedicate-control-plane.sh")],
+                                   env=dict(os.environ, KUBECTL=fake), capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0 if want else 4, r.stdout + r.stderr)
+                self.assertEqual(os.path.exists(calls), want is not None)
+                if want:
+                    with open(calls) as f:
+                        self.assertEqual(f.read(), f"taint --overwrite {want} node-role.kubernetes.io/control-plane=:NoSchedule\n")
+
+    def test_e2e_ssh_is_refused_on_a_qualifying_run(self):
+        import subprocess
+        env = dict(os.environ, RK_2N_E2E_SSH="1", RK_RC_MANIFEST="/nonexistent")
+        r = subprocess.run(["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"),
+                            "--server-node", "a", "--agent-node", "b"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("RK_2N_E2E_SSH is refused", r.stdout)
 
     def test_label_zones_puts_two_nodes_in_each_zone(self):
         import subprocess

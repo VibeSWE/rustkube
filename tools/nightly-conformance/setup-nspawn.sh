@@ -12,6 +12,8 @@
 # RK_NSPAWN_NODES (default "rkA rkB": the nodes to boot, rkA .11 up to rkH .18; more than two for the zones e2e tier),
 # RK_NSPAWN_SECURITY (default 0: set to 1 for nodes with AppArmor (securityfs, the parser and its includes) and
 # subordinate IDs for user `kubelet`, as an Ubuntu server has them, for the AppArmor and user namespace specs),
+# RK_NSPAWN_NODE_SSH (default 0: set to 1 to give root on the first node a key to every node, for the specs that
+# stop a node's kubelet over SSH; nightly-2n.sh RK_2N_E2E_SSH=1 uses it),
 # RK_NSPAWN_XFS (default 0: set to 1 to install xfsprogs and load xfs module for VolumeSourceXFS tests).
 set -euo pipefail
 exec 9>/var/tmp/setup-nspawn.lock; flock -n 9 || { echo "another setup-nspawn.sh is running"; exit 75; }
@@ -36,6 +38,8 @@ XFS=${RK_NSPAWN_XFS:-0}
 [[ "$XFS" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_XFS '$XFS' (0 or 1)"; exit 2; }
 SEC=${RK_NSPAWN_SECURITY:-0}
 [[ "$SEC" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_SECURITY '$SEC' (0 or 1)"; exit 2; }
+NSSH=${RK_NSPAWN_NODE_SSH:-0}
+[[ "$NSSH" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_NODE_SSH '$NSSH' (0 or 1)"; exit 2; }
 NODES=${RK_NSPAWN_NODES:-rkA rkB}
 [[ "$NODES" =~ ^rk[A-H](\ rk[A-H])*$ ]] || { echo "bad RK_NSPAWN_NODES '$NODES' (rkA .. rkH, space-separated)"; exit 2; }
 NET=${RK_NSPAWN_NET:-10.77.0}
@@ -124,6 +128,8 @@ else
   rm -f /etc/systemd/system/systemd-nspawn@.service.d/20-rk-loop.conf
 fi
 systemctl daemon-reload
+NK=$(mktemp -d); trap 'rm -rf "$NK"' EXIT
+[ "$NSSH" = 0 ] || { ssh-keygen -q -t ed25519 -N '' -f "$NK/key"; echo rk > "$NK/user"; }
 for M in $NODES; do
   R=/var/lib/machines/$M; IP=$(node_ip "$M")
   machinectl terminate "$M" 2>/dev/null || true
@@ -141,6 +147,10 @@ for M in $NODES; do
   ssh-keygen -q -t ed25519 -N '' -f "$R/etc/ssh/ssh_host_ed25519_key" -C "$M"
   RKH=$(chroot "$R" getent passwd rk | cut -d: -f6)/.ssh   # the node user's ssh dir, inside the node root
   install -d -m 0700 "$R$RKH"; cp "$S/id_ed25519.pub" "$R$RKH/authorized_keys"
+  if [ "$NSSH" = 1 ]; then
+    cat "$NK/key.pub" >> "$R$RKH/authorized_keys"
+    [ "$M" != "${NODES%% *}" ] || { install -d -m 0700 "$R/var/lib/rk-e2e-ssh"; install -m 0600 "$NK/key" "$NK/user" "$R/var/lib/rk-e2e-ssh/"; }
+  fi
   chroot "$R" chown -R rk:rk "$RKH"
   echo "$IP $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
   echo "$M $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"

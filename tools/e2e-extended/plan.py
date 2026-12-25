@@ -16,6 +16,9 @@ Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list
   zones     the default/slow specs that say more on a larger cluster (six nodes, two in each of three
             zones): every network, scheduling and apps spec, and the storage specs about topology or
             different nodes. They also run on two nodes in their own tier
+  disruptive  the [Disruptive] specs and those limited to providers with SSH: they stop kubelets and
+            network services under running pods. Three nodes, one of them a dedicated control plane,
+            and one spec at a time. Not iSCSI: RustKube has no iSCSI volumes yet
   all       default + slow
 Always excluded: [Conformance], [Disruptive], [Flaky], [Alpha], [Feature:OffByDefault],
 [Provider:*] (cloud-provider bound; they skip under --provider=skeleton anyway), Windows, and every
@@ -63,7 +66,10 @@ FEATURE_PROBES = frozenset({
     "VolumeSourceXFS",
 })
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
-TIERS = ("default", "slow", "features", "zones", "all")
+TIERS = ("default", "slow", "features", "zones", "disruptive", "all")
+# upstream framework.ProvidersWithSSH: --provider=local is one of them
+_SSH_TAG = "Provider:gce,aws,local,azure"
+_DISRUPTIVE_FEATURES = frozenset({"Feature:DownwardAPIHugePages", "Feature:EphemeralStorage"})
 ZONES_SIGS = frozenset({"sig-network", "sig-scheduling", "sig-apps"})
 _ZONES_STORAGE = re.compile(r"topolog|different node")
 # Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN); the focus travels as one argument.
@@ -129,7 +135,18 @@ def in_zones_tier(name):
     return bool(ZONES_SIGS.intersection(tg)) or ("sig-storage" in tg and _ZONES_STORAGE.search(name) is not None)
 
 
+def in_disruptive_tier(name):
+    """True for a spec that only its disruption or its need for SSH keeps out of default/slow."""
+    tg = tags(name)
+    if not {"Disruptive", _SSH_TAG}.intersection(tg) or "Driver: iscsi" in tg:
+        return False
+    rest = [t for t in tg if t not in _DISRUPTIVE_FEATURES and t not in ("Disruptive", _SSH_TAG)]
+    return exclusion_reason("".join(f"[{t}]" for t in rest)) is None
+
+
 def in_tier(name, tier):
+    if tier == "disruptive":
+        return in_disruptive_tier(name)
     if tier == "features":
         return in_features_tier(name)
     if tier == "zones":

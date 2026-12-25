@@ -302,6 +302,9 @@ class Plan:
     # Workers beyond node B (roles agent2, agent3, ...), each {"host", "ip", "pod_cidr"}; they share
     # node B's bin dirs, ports and flags. Default none: the two-node cluster.
     extra_agents: list[dict] = field(default_factory=list)
+    # Workers answer to `systemctl <verb> kubelet` as an installed node does (KUBELET_ALIAS, restarted
+    # when killed, `/healthz` on 10248), for the upstream specs that stop a node's kubelet over SSH.
+    kubelet_service: bool = False
 
     # ---- roles -----------------------------------------------------------
     def roles(self) -> tuple[str, ...]:
@@ -520,6 +523,8 @@ def plan_violations(p: Plan) -> list[str]:
     v.extend(check_base_path(p.remote_base))
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", p.iface):
         v.append(f"invalid --iface {p.iface!r}")
+    if p.kubelet_service and p.cni_profile != "conformance":
+        v.append("--kubelet-service needs --cni-profile conformance (never next to K3s)")
     if not (isinstance(p.mvcc_stats_secs, int) and 0 <= p.mvcc_stats_secs <= 3600):
         v.append(f"--mvcc-stats-secs {p.mvcc_stats_secs!r} must be an integer 0..3600")
     # ---- ports ----
@@ -856,6 +861,8 @@ def agent_argv(p: Plan, role: str = "agent") -> list[str]:
         argv += ["--resolv-conf", p.resolv_conf]
     if p.lb_mode == "l2" and p.iface:
         argv += ["--lb-interface", p.iface]
+    if p.kubelet_service:
+        argv += ["--healthz-port", str(KUBELET_HEALTHZ_PORT)]
     return argv
 
 
@@ -1323,7 +1330,7 @@ def node_preflight(plan: Plan, role: str) -> dict:
                     f"nft table {' '.join(table)} already exists (another RustKube on this node, or one an earlier "
                     f"run left: `nft delete table {' '.join(table)}` once no RustKube runs here)"
                 )
-    for unit in plan.units(role):
+    for unit in plan.units(role) + ([KUBELET_ALIAS] if plan.kubelet_service else []):
         load, active = unit_state(unit)
         if load not in ("not-found", "unknown") or active not in ("inactive", "unknown"):
             viol.append(f"unit {unit} already exists ({load}/{active})")
@@ -1366,6 +1373,8 @@ def _write_state(path: str, state: dict) -> None:
     os.replace(tmp, path)
 
 
+KUBELET_ALIAS = "kubelet.service"
+KUBELET_HEALTHZ_PORT = 10248  # upstream ports.KubeletHealthzPort
 UNIT_FILE_DIR = "/run/systemd/system"  # runtime units: gone at reboot, removed by teardown
 
 
@@ -1385,6 +1394,7 @@ def unit_file_text(
     env: dict[str, str] | None,
     kill_mode: str,
     argv0: str | None = None,
+    restart: bool = False,
 ) -> str:
     """A persistent unit equivalent to systemd_run_argv's transient one, with KillMode `kill_mode`.
     A transient unit whose stop leaves processes behind (KillMode=process) stays loaded and cannot be
@@ -1411,6 +1421,7 @@ def unit_file_text(
     return "".join([
         "[Unit]\n", f"Description={description}\n", "\n[Service]\n", "Type=simple\n",
         f"ExecStart={' '.join(exec_tokens)}\n", f"KillMode={kill_mode}\n", "TimeoutStopSec=60\n",
+        *(["Restart=always\n", "RestartSec=1\n"] if restart else []),
         f"WorkingDirectory={workdir}\n", f"StandardOutput=append:{log_path}\n", f"StandardError=append:{log_path}\n",
         *[f"Environment={e}\n" for e in envs],
     ])
@@ -1429,19 +1440,26 @@ def _start_unit(
     desc: str,
     env: dict[str, str] | None = None,
     argv0: str | None = None,
+    alias: str | None = None,
 ) -> None:
     """Start `unit`: a transient systemd-run unit (KillMode=control-group), except a server whose
     stop detaches its managed runtime (server_kill_mode == process), a unit needing a custom
     `ExecStart=@` `argv0`, or whose unit file a previous start already wrote, which runs from a
-    unit file (the default isolated harness argv keeps the transient path)."""
+    unit file (the default isolated harness argv keeps the transient path). `alias` is a second name
+    for a unit that runs from a file; such a unit is also restarted when it exits by itself."""
     kill = server_kill_mode(argv)
     path = _unit_file(unit)
+    expect(alias is None or argv0 is not None, "a unit alias needs a unit file")
     if kill == "process" or argv0 is not None or os.path.exists(path):
         tmp = path + ".tmp"
         if os.path.lexists(tmp):
             os.unlink(tmp)
-        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0), 0o644)
+        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0, restart=alias is not None), 0o644)
         os.replace(tmp, path)
+        if alias is not None:
+            link = os.path.join(UNIT_FILE_DIR, alias)
+            if not (os.path.islink(link) and os.readlink(link) == path):  # an earlier start of this unit made it
+                os.symlink(path, link)
         rc, out, err = sh(["systemctl", "daemon-reload"], timeout=60)
         expect(rc == 0, f"systemctl daemon-reload failed: {(out + err).strip()[-400:]}")
         rc, out, err = sh(["systemctl", "start", unit], timeout=60)
@@ -1561,13 +1579,21 @@ def node_up_agent(plan: Plan, role: str, token: str, ca_pem: bytes) -> dict:
         expect(time.monotonic() < deadline, f"rustkube-rt socket not ready in 60s: {_tail(paths['rt_log'])}")
         time.sleep(0.2)
     kubelet_argv0 = "kubelet" if plan.cni_profile == "conformance" else None
+    argv = agent_argv(plan, role)
+    if plan.kubelet_service:
+        # `pgrep kubelet` matches the process name, which is the name the file was started under.
+        link = os.path.join(paths["workdir"], "kubelet")
+        if not os.path.lexists(link):
+            os.symlink(argv[0], link)
+        argv[0] = link
     _start_unit(
         plan.unit(role, "agent"),
-        agent_argv(plan, role),
+        argv,
         paths["log"],
         paths["workdir"],
         f"rk two-node {plan.run_id} agent",
         argv0=kubelet_argv0,
+        alias=KUBELET_ALIAS if plan.kubelet_service else None,
     )
     time.sleep(2)
     _, active = unit_state(plan.unit(role, "agent"))
@@ -1649,6 +1675,9 @@ def _stop_unit(unit: str) -> str:
     if os.path.exists(path):  # a KillMode=process server unit: kill what its stop left, drop the file
         sh(["systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", unit], timeout=30)
         time.sleep(1)
+        alias = os.path.join(UNIT_FILE_DIR, KUBELET_ALIAS)
+        if os.path.islink(alias) and os.readlink(alias) == path:
+            os.unlink(alias)
         os.unlink(path)
         sh(["systemctl", "daemon-reload"], timeout=60)
         sh(["systemctl", "reset-failed", unit], timeout=30)
@@ -2562,6 +2591,11 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help="pass --lb-pool to node A's server when --lb-mode=l2",
         )
+        sp.add_argument(
+            "--kubelet-service",
+            action="store_true",
+            help=f"workers: name the agent unit {KUBELET_ALIAS} too, restart it when killed, serve /healthz on {KUBELET_HEALTHZ_PORT}",
+        )
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
         sp.add_argument(
@@ -2646,6 +2680,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         cni_profile=profile,
         mvcc_stats_secs=getattr(a, "mvcc_stats_secs", 0),
         extra_agents=extra_agents_from_args(a),
+        kubelet_service=getattr(a, "kubelet_service", False),
     )
 
 

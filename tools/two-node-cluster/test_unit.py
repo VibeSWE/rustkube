@@ -641,6 +641,39 @@ class Rendering(unittest.TestCase):
             finally:
                 t.sh, t.UNIT_FILE_DIR, t.unit_state = orig
 
+    def test_kubelet_service_names_the_worker_agent_kubelet(self):
+        self.assertNotIn("--healthz-port", t.agent_argv(plan(cni_profile="conformance")))
+        p = plan(cni_profile="conformance", kubelet_service=True)
+        argv = t.agent_argv(p)
+        self.assertEqual(argv[argv.index("--healthz-port") + 1], "10248")
+        self.assertNotIn("--healthz-port", t.server_argv(p))
+        self.assertFalse(any("--kubelet-service" in v for v in t.plan_violations(p)))
+        self.assertTrue(any("--kubelet-service" in v for v in t.plan_violations(plan(kubelet_service=True))))
+        self.assertTrue(t.Plan(**json.loads(json.dumps(p.__dict__))).kubelet_service)  # reaches the node side
+        orig = (t.sh, t.UNIT_FILE_DIR, t.unit_state)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                t.sh = lambda argv, timeout=None: (0, "", "")
+                t.UNIT_FILE_DIR = d
+                t.unit_state = lambda unit: ("loaded", "inactive")
+                u, alias = "rk2n-abcd1234-agent-agent.service", os.path.join(d, "kubelet.service")
+                for _ in range(2):  # a second start keeps the alias
+                    t._start_unit(u, argv, "/w/l", "/w", "desc", argv0="kubelet", alias=t.KUBELET_ALIAS)
+                    self.assertEqual(os.readlink(alias), os.path.join(d, u))
+                with open(alias) as f:
+                    self.assertIn("Restart=always\n", f.read())
+                t._stop_unit(u)
+                self.assertFalse(os.path.lexists(alias))
+                os.symlink("/lib/systemd/system/other.service", alias)  # somebody else's kubelet stays
+                with self.assertRaises(OSError):
+                    t._start_unit(u, argv, "/w/l", "/w", "desc", argv0="kubelet", alias=t.KUBELET_ALIAS)
+                t._stop_unit(u)
+                self.assertTrue(os.path.lexists(alias))
+                with self.assertRaises(t.HarnessError):
+                    t._start_unit(u, argv, "/w/l", "/w", "desc", alias=t.KUBELET_ALIAS)
+            finally:
+                t.sh, t.UNIT_FILE_DIR, t.unit_state = orig
+
     def test_mvcc_stats_env_is_opt_in_and_server_only(self):
         u = "rk2n-abcd1234-server-server.service"
         self.assertEqual(t.server_env(plan()), {})
