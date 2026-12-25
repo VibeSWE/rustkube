@@ -1280,13 +1280,7 @@ impl Rt {
         drop(crate::cgroup::kill_all(
             &path.join(crate::ids::PIDNS_INIT_LEAF),
         ));
-        if let Ok(rd) = std::fs::read_dir(&path) {
-            for e in rd.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    drop(std::fs::remove_dir(e.path()));
-                }
-            }
-        }
+        crate::cgroup::remove_children(&path);
         match crate::cgroup::try_remove(&path) {
             Ok(crate::cgroup::Removal::Removed) => {
                 self.busy_pods.remove(&pod);
