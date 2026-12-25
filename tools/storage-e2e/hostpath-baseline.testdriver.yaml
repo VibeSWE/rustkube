@@ -29,7 +29,7 @@ DriverInfo:
     topology: true
     readWriteOncePod: true
     block: false
-    fsGroup: false
+    fsGroup: true
     snapshotDataSource: false
     pvcDataSource: true
     capacity: false

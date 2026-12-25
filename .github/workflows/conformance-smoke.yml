@@ -126,6 +126,7 @@ jobs:
           df -h /; nproc; free -g
 
       - name: Boot the two nspawn nodes (rkA server, rkB agent)
+        timeout-minutes: 20    # a stalled package mirror fails here, not at the job limit
         env:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
         run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"

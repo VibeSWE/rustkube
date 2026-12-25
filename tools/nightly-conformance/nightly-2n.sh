@@ -66,6 +66,10 @@
 # storage e2e venue only, never on a K3s host).
 # RK_2N_ALLOW_INSECURE_APISERVICE_TLS=1: pass --allow-insecure-apiservice-tls to the server so upstream e2e
 # APIServices with insecureSkipTLSVerify: true (e.g. external-metrics-server) match upstream kube-aggregator.
+# RK_2N_SETUP_CMD: a local shell command run once CoreDNS is ready and before ginkgo (e.g. an add-on install),
+# with KUBECTL set to a wrapper that runs kubectl on the server node as admin (stdin is passed through).
+# Output goes to <out>/setup.log; a failure ends the run (exit 4). Refused with an RC manifest: a qualifying
+# run uses the cluster exactly as RustKube starts it.
 # Triage (opt-in): RK_2N_E2E_EXTRA_ARGS: extra e2e.test flags (whitespace-split, e.g.
 # --delete-namespace-on-failure=false); RK_2N_DEBUG_CAPTURE=1: before teardown, save each node's RustKube
 # unit journals + log files, nft ruleset, iptables-save, conntrack and routes, plus the server's Services /
@@ -94,6 +98,8 @@ LOCAL_CSI=${RK_2N_LOCAL_CSI:-}
 [ -z "$LOCAL_CSI" ] || [ "$LOCAL_CSI" = 1 ] || { echo "bad RK_2N_LOCAL_CSI '$LOCAL_CSI' (1 or unset)"; exit 2; }
 ALLOW_INSECURE_APISERVICE_TLS=${RK_2N_ALLOW_INSECURE_APISERVICE_TLS:-}
 [ -z "$ALLOW_INSECURE_APISERVICE_TLS" ] || [ "$ALLOW_INSECURE_APISERVICE_TLS" = 1 ] || { echo "bad RK_2N_ALLOW_INSECURE_APISERVICE_TLS '$ALLOW_INSECURE_APISERVICE_TLS' (1 or unset)"; exit 2; }
+SETUP_CMD=${RK_2N_SETUP_CMD:-}
+[ -z "$SETUP_CMD" ] || [ -z "${RK_RC_MANIFEST:-}" ] || { echo "RK_2N_SETUP_CMD is refused with RK_RC_MANIFEST"; exit 2; }
 LB_MODE=${RK_2N_LB_MODE:-}
 [ -z "$LB_MODE" ] || [[ "$LB_MODE" =~ ^(off|l2|node-ip)$ ]] || { echo "bad RK_2N_LB_MODE '$LB_MODE'"; exit 2; }
 LB_POOL=${RK_2N_LB_POOL:-}
@@ -163,7 +169,7 @@ meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOLVED_AT "$(date +%FT%T)"
 meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "two-node (server + agent), one cluster for the whole suite"
 meta NODE "$SN (control plane) + $AN (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
-meta E2E_EXTRA_ARGS "${RK_2N_E2E_EXTRA_ARGS:-}"; meta LOCAL_CSI "${LOCAL_CSI:-0}"; meta ALLOW_INSECURE_APISERVICE_TLS "${ALLOW_INSECURE_APISERVICE_TLS:-0}"; QUAL=0
+meta SETUP_CMD "$SETUP_CMD"; meta E2E_EXTRA_ARGS "${RK_2N_E2E_EXTRA_ARGS:-}"; meta LOCAL_CSI "${LOCAL_CSI:-0}"; meta ALLOW_INSECURE_APISERVICE_TLS "${ALLOW_INSECURE_APISERVICE_TLS:-0}"; QUAL=0
 # F-178: upstream e2e sets framework NumNodes only in ginkgo proc 1 when --num-nodes is unset (-1), so with
 # --procs>1 node-count-gated specs ("Requires at least 2 nodes (not -1)") skip at random on procs 2..N. The
 # topology is always exactly two nodes, so run-2n-e2e.sh passes --num-nodes=2 by default (an RK_2N_E2E_EXTRA_ARGS
@@ -534,6 +540,15 @@ KC=/var/lib/rk-two-node/rk2n-$RID-server/server-data/admin.kubeconfig
 K="sudo -n $C/upstream/bin/kubectl --kubeconfig $KC"
 ssn "$K apply -f $C/coredns-2n.json >/dev/null && for i in \$(seq 1 90); do [ \"\$($K get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[*].status.containerStatuses[*].ready}' 2>/dev/null)\" = true ] && exit 0; sleep 2; done; exit 1" \
   || { say "CoreDNS not Ready"; finish coredns-failed 4; }
+if [ -n "$SETUP_CMD" ]; then
+  require_guard setup-cmd
+  # ssh joins its arguments into one remote command line, so quote each kubectl argument for that shell.
+  { echo '#!/usr/bin/env bash'; echo "exec ssh ${SSHO[*]} $SN \"$K \${*@Q}\""; } > "$OUT/kubectl-server"
+  chmod 0755 "$OUT/kubectl-server"
+  say "setup: $SETUP_CMD"
+  KUBECTL=$OUT/kubectl-server bash -c "$SETUP_CMD" > "$OUT/setup.log" 2>&1 \
+    || { tail -40 "$OUT/setup.log"; say "setup command failed"; finish setup-failed 4; }
+fi
 ssn "$K get nodes -o wide; $K get pods -A -o wide" > "$OUT/cluster.txt" 2>&1
 say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
 guard; tripped && finish stopped 20
