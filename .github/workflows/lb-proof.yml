@@ -6,9 +6,23 @@
 #                (tools/lb-proof/proof.sh), then tools/lb-proof/scenario.sh
 #   metallb      kind + MetalLB (pinned) running the same scenario.sh
 #   differential RESULT lines must match, except tools/lb-proof/known-differences.txt
-name: LB proof (l2 + MetalLB differential)
+#
+# Runs on every PR that touches the load balancer: no other test has a client outside the cluster, so
+# nothing else notices when nobody answers ARP for an address (#237). Takes about 10 minutes.
+# auto-merge.yml lists this workflow by name.
+name: LB proof
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/rk-lb/**"
+      - "crates/rk-controller-manager/src/servicelb.rs"
+      - "crates/rustkube-server-single/src/lb.rs"
+      - "crates/rustkube-server-single/src/lb/**"
+      - "tools/lb-proof/**"
+      - "tools/multinode-quickstart/setup-nodes.sh"
+      - ".github/workflows/lb-proof.yml"
   push:
     branches: ["t3/lb-proof*"]
 
