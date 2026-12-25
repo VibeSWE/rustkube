@@ -204,8 +204,14 @@ for M in $NODES; do
       echo "VENUE_BROKEN $M: RK_NSPAWN_XFS=1 but /sbin/mkfs.xfs is missing"
       exit 1; }
   fi
-  if [ "$SEC" = "1" ]; then # nspawn leaves securityfs out, so the node would look like one without AppArmor
-    sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'sudo -n mount -t securityfs securityfs /sys/kernel/security && sudo -n test -d /sys/kernel/security/apparmor && test -x /sbin/apparmor_parser && getsubids kubelet' || {
+  if [ "$SEC" = "1" ]; then
+    # nspawn leaves securityfs and /sys/module out (it mounts six directories of sysfs), so the node would look
+    # like one without AppArmor: a kubelet reads both, and `enabled` below is what it reads.
+    sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'sudo -n mount -t securityfs securityfs /sys/kernel/security &&
+      T=$(mktemp -d) && sudo -n mount -t sysfs sysfs "$T" && sudo -n mkdir -p /sys/module &&
+      sudo -n mount --bind "$T/module" /sys/module && sudo -n umount "$T" && rmdir "$T" &&
+      sudo -n test -d /sys/kernel/security/apparmor && [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ] &&
+      test -x /sbin/apparmor_parser && getsubids kubelet' || {
       echo "VENUE_BROKEN $M: RK_NSPAWN_SECURITY=1 but AppArmor or the subordinate IDs of user kubelet are missing"
       exit 1; }
   fi
