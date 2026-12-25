@@ -1,7 +1,8 @@
-//! Host pod-network firewall helpers (`pod_masq` nftables masquerade and
-//! `forward_accept` host `FORWARD` chain inspection/reconciliation), split out
-//! of `rustkube-server-single` so they compile early in parallel with
-//! `rk-apiserver`, `rk-kubelet`, and `rk-proxy`.
+//! Host pod-network firewall helpers (`pod_masq` nftables masquerade,
+//! `forward_accept` host `FORWARD` chain inspection/reconciliation and
+//! `iptables_hint`, the kubelet's marker of the host's iptables backend),
+//! split out of `rustkube-server-single` so they compile early in parallel
+//! with `rk-apiserver`, `rk-kubelet`, and `rk-proxy`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -16,4 +17,5 @@
 )]
 
 pub mod forward_accept;
+pub mod iptables_hint;
 pub mod pod_masq;

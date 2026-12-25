@@ -14,7 +14,7 @@ use super::overlay::is_overlay_rule;
 use super::{
     BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
     OWNED_ROUTE_PROTOCOL, Scan, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER, has_forward_accept,
-    parse_hostport,
+    has_own_iptables_hint, parse_hostport,
 };
 use crate::service;
 
@@ -49,6 +49,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
     }
     s.hostport = hostport_rules();
     s.forward_accept = forward_accept_tools();
+    s.iptables_hint = iptables_hint_tools();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         s.links = rd
             .filter_map(Result::ok)
@@ -284,22 +285,38 @@ pub fn iptables_save(tool: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// IPv4 iptables backends whose `filter` table holds the server's FORWARD
-/// accept chain or a jump to it.
-fn forward_accept_tools() -> Vec<String> {
-    let Some((plain, variants)) = IPTABLES_FAMILIES.first() else {
-        return Vec::new();
-    };
+/// `(tool, dump)` of one [`IPTABLES_FAMILIES`] entry's installed backends.
+fn backend_dumps(
+    (plain, variants): (&'static str, [&'static str; 2]),
+) -> Vec<(&'static str, String)> {
     let mut dumps: Vec<(&str, String)> = variants
         .iter()
         .filter_map(|t| iptables_save(t).map(|s| (*t, s)))
         .collect();
     if dumps.is_empty() {
-        dumps.extend(iptables_save(plain).map(|s| (*plain, s)));
+        dumps.extend(iptables_save(plain).map(|s| (plain, s)));
     }
     dumps
+}
+
+/// IPv4 iptables backends whose `filter` table holds the server's FORWARD
+/// accept chain or a jump to it.
+fn forward_accept_tools() -> Vec<String> {
+    IPTABLES_FAMILIES
         .into_iter()
+        .take(1)
+        .flat_map(backend_dumps)
         .filter(|(_, dump)| has_forward_accept(dump))
+        .map(|(tool, _)| tool.to_owned())
+        .collect()
+}
+
+/// Backends of either family holding only our marker chain.
+fn iptables_hint_tools() -> Vec<String> {
+    IPTABLES_FAMILIES
+        .into_iter()
+        .flat_map(backend_dumps)
+        .filter(|(_, dump)| has_own_iptables_hint(dump))
         .map(|(tool, _)| tool.to_owned())
         .collect()
 }
@@ -307,19 +324,10 @@ fn forward_accept_tools() -> Vec<String> {
 /// Leftover hostport rules of [`CNI_NETWORK`] in every iptables backend.
 fn hostport_rules() -> Vec<HostportRules> {
     let mut out = Vec::new();
-    for (plain, variants) in IPTABLES_FAMILIES {
-        let mut dumps: Vec<(&str, String)> = variants
-            .iter()
-            .filter_map(|t| iptables_save(t).map(|s| (*t, s)))
-            .collect();
-        if dumps.is_empty() {
-            dumps.extend(iptables_save(plain).map(|s| (plain, s)));
-        }
-        for (tool, dump) in dumps {
-            let h = parse_hostport(tool, &dump, CNI_NETWORK);
-            if !h.is_empty() {
-                out.push(h);
-            }
+    for (tool, dump) in IPTABLES_FAMILIES.into_iter().flat_map(backend_dumps) {
+        let h = parse_hostport(tool, &dump, CNI_NETWORK);
+        if !h.is_empty() {
+            out.push(h);
         }
     }
     out

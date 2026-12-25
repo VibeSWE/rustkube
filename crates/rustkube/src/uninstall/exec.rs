@@ -141,6 +141,7 @@ fn run_step(layout: &Layout, st: &Step, nft: &mut dyn NftCleanup) -> Result<(), 
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
         }
+        Step::DeleteIptablesHint(tool) => rustkube_server_single::iptables_hint::remove(tool),
         Step::Unmount(m) => unmount(m),
         Step::RemoveCgroup(c) => remove_cgroup(c),
         Step::DeleteLink(l) => delete_link(l),

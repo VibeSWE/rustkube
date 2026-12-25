@@ -66,6 +66,7 @@ fn busy_host() -> (Layout, Scan) {
         owned_routes: vec![],
         hostport: vec![],
         forward_accept: vec![],
+        iptables_hint: vec![],
         vxlan_links: vec![],
         vxlan_fdb: vec![],
         overlay_rules: vec![],
@@ -368,6 +369,37 @@ fn f270_forward_accept_chain_is_found_only_in_filter_and_removed() {
     assert_eq!(
         rendered(&p),
         ["delete-forward-accept iptables-nft filter: FORWARD jumps + RUSTKUBE-FORWARD"]
+    );
+}
+
+#[test]
+fn the_iptables_hint_is_removed_unless_another_kubernetes_made_chains() {
+    let ours = "*mangle\n:PREROUTING ACCEPT [0:0]\n:KUBE-IPTABLES-HINT - [0:0]\nCOMMIT\n\
+                *filter\n:FORWARD DROP [0:0]\n:DOCKER-USER - [0:0]\nCOMMIT\n";
+    assert!(has_own_iptables_hint(ours));
+    for theirs in [
+        // Upstream's kubelet: its canary, and the KUBE-FIREWALL chain.
+        ours.replace(
+            "COMMIT\n*filter",
+            ":KUBE-KUBELET-CANARY - [0:0]\nCOMMIT\n*filter",
+        ),
+        ours.replace(":DOCKER-USER", ":KUBE-FIREWALL - [0:0]\n:DOCKER-USER"),
+        ours.replace(":KUBE-IPTABLES-HINT - [0:0]\n", ""),
+        ours.replace("*mangle", "*nat"),
+    ] {
+        assert!(!has_own_iptables_hint(&theirs), "{theirs}");
+    }
+    let scan = Scan {
+        iptables_hint: vec!["iptables-nft".to_owned(), "ip6tables-nft".to_owned()],
+        ..Scan::default()
+    };
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        [
+            "delete-iptables-hint iptables-nft mangle: KUBE-IPTABLES-HINT",
+            "delete-iptables-hint ip6tables-nft mangle: KUBE-IPTABLES-HINT",
+        ]
     );
 }
 

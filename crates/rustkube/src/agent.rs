@@ -4622,6 +4622,9 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     // table goes, or the agent does not start.
     retire_disabled_proxy_table(&cfg).await?;
     kubelet.start().await?;
+    if !kubelet.is_fake {
+        drop(rustkube_server_single::iptables_hint::spawn(bg.signal()));
+    }
     let loopback_ports = loopback.start_or_rollback(&cfg, &kubelet, &bg).await?;
     if let Some(r) = &route {
         r.learn_from(client.clone(), bg.signal());

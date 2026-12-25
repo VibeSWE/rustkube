@@ -119,6 +119,35 @@ pub fn has_forward_accept(save: &str) -> bool {
     false
 }
 
+/// The kubelet's empty backend marker
+/// ([`rustkube_server_single::iptables_hint::HINT_CHAIN`]).
+pub const HINT_CHAIN: &str = rustkube_server_single::iptables_hint::HINT_CHAIN;
+
+/// `true` when a `<tool>-save` dump holds [`HINT_CHAIN`] in `mangle` and no
+/// other `KUBE-*` chain. RustKube makes only that one; upstream's kubelet and
+/// `kube-proxy` always make more, so beside others it is (also) theirs, and
+/// another Kubernetes on this host still needs it.
+#[must_use]
+pub fn has_own_iptables_hint(save: &str) -> bool {
+    let mut table = "";
+    let mut found = false;
+    for line in save.lines() {
+        if let Some(t) = line.strip_prefix('*') {
+            table = t.trim();
+        } else if let Some(chain) = line
+            .strip_prefix(':')
+            .and_then(|l| l.split_whitespace().next())
+            .filter(|c| c.starts_with("KUBE-"))
+        {
+            if table != "mangle" || chain != HINT_CHAIN {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 /// The hostport rules of CNI network `network` in a `<tool>-save` dump
 /// (`nat` table only). A rule is ours only when its comment carries
 /// `name: "<network>"` (the closing quote included, so `rustkube-x` never
@@ -358,6 +387,9 @@ pub enum Step {
     /// FORWARD chain, then flush and delete the chain, through this
     /// iptables tool (backend).
     DeleteForwardAccept(String),
+    /// Delete the empty [`HINT_CHAIN`] from the `mangle` table through this
+    /// iptables tool (backend).
+    DeleteIptablesHint(String),
     /// Lazy (`MNT_DETACH`) unmount of one mount point.
     Unmount(PathBuf),
     /// `rmdir` of one cgroup (children first).
@@ -417,6 +449,7 @@ impl Step {
             Self::CniDel(_) => "cni-del",
             Self::DeleteHostportRules(_) => "delete-hostport-rules",
             Self::DeleteForwardAccept(_) => "delete-forward-accept",
+            Self::DeleteIptablesHint(_) => "delete-iptables-hint",
             Self::Unmount(_) => "unmount",
             Self::RemoveCgroup(_) => "remove-cgroup",
             Self::DeleteLink(_) => "delete-link",
@@ -450,6 +483,7 @@ impl Step {
             Self::DeleteForwardAccept(tool) => {
                 format!("{tool} filter: FORWARD jumps + {FORWARD_ACCEPT_CHAIN}")
             }
+            Self::DeleteIptablesHint(tool) => format!("{tool} mangle: {HINT_CHAIN}"),
             Self::DeleteHostportRules(h) => format!(
                 "{} nat: {} rule(s), chains [{}]",
                 h.tool,
@@ -686,6 +720,9 @@ fn plan_runtime(layout: &Layout, scan: &Scan, p: &mut Plan) {
     for tool in &scan.forward_accept {
         p.steps.push(Step::DeleteForwardAccept(tool.clone()));
     }
+    for tool in &scan.iptables_hint {
+        p.steps.push(Step::DeleteIptablesHint(tool.clone()));
+    }
     // Mounts strictly below the data / run dirs, deepest first; stacked
     // mounts on one path are unmounted once per layer (last mounted first).
     let roots: Vec<&PathBuf> = layout.data_dirs.iter().chain(&layout.run_dirs).collect();
@@ -865,6 +902,9 @@ pub struct Scan {
     /// IPv4 iptables tools (backends) whose `filter` table holds
     /// [`FORWARD_ACCEPT_CHAIN`] or a jump to it.
     pub forward_accept: Vec<String>,
+    /// iptables / ip6tables tools (backends) holding only our
+    /// [`HINT_CHAIN`] ([`has_own_iptables_hint`]).
+    pub iptables_hint: Vec<String>,
     /// `vxlan` links (any name, ours or not).
     pub vxlan_links: Vec<LinkDetails>,
     /// Bridge FDB entries on those links.
