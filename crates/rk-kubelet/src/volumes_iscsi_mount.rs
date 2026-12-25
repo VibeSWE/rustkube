@@ -28,7 +28,7 @@ use rk_mount::{FsGroupOptions, MountAttrs};
 
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::volumes_iscsi::{IscsiVolume, validate};
-use crate::volumes_iscsi_session::{Chap, KernelNode, Node, Sessions, Target};
+use crate::volumes_iscsi_session::{Chap, KernelNode, Node, Sessions, Target, warn_not_flushed};
 use crate::volumes_local::{
     LocalTeardown, command_output_with_timeout, detach_staging_if_mounted, ensure_staging_dir,
     format_block_device, fs_group_policy, open_dir_at, open_dir_path, pin_staging, probe_block_fs,
@@ -398,7 +398,9 @@ impl Mounter for KernelMounter {
         if let Some(mounted) = mount_at(dir)? {
             // The unmount is lazy, and the disk is removed right after it. A
             // failure is the server's, and must not keep the mount.
-            let _ = syncfs(&mounted);
+            if let Err(e) = syncfs(&mounted) {
+                warn_not_flushed(dir, &e.into());
+            }
             crate::image_volume::detach_fd(mounted.as_fd())
                 .map_err(|e| iscsi_err(format!("unmount {}: {e}", dir.display())))?;
         }

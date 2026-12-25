@@ -201,7 +201,7 @@ impl Node for KernelNode {
 
 #[cold]
 #[allow(clippy::print_stderr)]
-fn warn_not_flushed(disk: &Path, e: &io::Error) {
+pub(crate) fn warn_not_flushed(disk: &Path, e: &io::Error) {
     eprintln!(
         "iscsi_disk_not_flushed disk={} error={e:?} note=\"the disk is removed anyway\"",
         disk.display()

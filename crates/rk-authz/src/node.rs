@@ -1799,23 +1799,26 @@ mod tests {
             pv
         };
         let mut p = pod("ns", "p", "a", "s", "claim");
-        p.spec.volumes.push(rk_api_core::Volume {
-            name: "inline".to_owned(),
-            volume_source: rk_api_core::VolumeSource {
-                iscsi: Some(Box::new(rk_api_core::ISCSIVolumeSource {
-                    secret_ref: Some(Box::new(rk_api_core::LocalObjectReference {
-                        name: "inline-chap".to_owned(),
+        for secret in ["inline-chap", "second-chap"] {
+            p.spec.volumes.push(rk_api_core::Volume {
+                name: secret.to_owned(),
+                volume_source: rk_api_core::VolumeSource {
+                    iscsi: Some(Box::new(rk_api_core::ISCSIVolumeSource {
+                        secret_ref: Some(Box::new(rk_api_core::LocalObjectReference {
+                            name: secret.to_owned(),
+                        })),
+                        ..rk_api_core::ISCSIVolumeSource::default()
                     })),
-                    ..rk_api_core::ISCSIVolumeSource::default()
-                })),
-                ..rk_api_core::VolumeSource::default()
-            },
-        });
+                    ..rk_api_core::VolumeSource::default()
+                },
+            });
+        }
         graph.upsert_pod(&p);
         graph.upsert_pvc(&bound_pvc("ns", "claim", "u1", "pv1", "Bound"));
         graph.upsert_pv(&iscsi_pv(""));
         assert!(has_secret(&graph, "a", "ns", "chap"));
         assert!(has_secret(&graph, "a", "ns", "inline-chap"));
+        assert!(has_secret(&graph, "a", "ns", "second-chap"));
         assert!(!has_secret(&graph, "b", "ns", "chap"));
         graph.upsert_pv(&iscsi_pv("storage"));
         assert!(has_secret(&graph, "a", "storage", "chap"));
