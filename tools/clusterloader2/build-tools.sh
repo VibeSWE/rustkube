@@ -4,7 +4,7 @@
 #   clusterloader      kubernetes/perf-tests clusterloader2 at PERF_TESTS_SHA (go build ./cmd)
 #   testing/           that commit's clusterloader2/testing tree (the upstream load/density configs)
 #   prometheus-rules.yaml  that commit's recording rules (cl2report.py checks its own rules against it)
-#   kubemark           kubernetes/kubernetes cmd/kubemark at K8S_VERSION (hollow nodes, upstream side)
+#   kubemark           kubernetes/kubernetes cmd/kubemark at KUBEMARK_VERSION (hollow nodes, upstream side)
 #   prometheus         prometheus PROMETHEUS_VERSION (sha256-pinned release tarball)
 #   kind, kubectl      sha256-pinned, the same pins as tools/e2e-extended/run-upstream-kind.sh
 #
@@ -64,12 +64,12 @@ if [ ! -x "$OUT/clusterloader" ]; then
 fi
 
 if [ "$SKIP_KUBEMARK" = 0 ] && [ ! -x "$OUT/kubemark" ]; then
-  say "kubemark @ kubernetes $K8S_VERSION"
-  git clone -q --depth 1 --branch "$K8S_VERSION" https://github.com/kubernetes/kubernetes "$W/k8s"
-  # The release's own version stamp, so the hollow nodes report v1.38.0 like the kind node image.
-  ldf="-X k8s.io/component-base/version.gitVersion=$K8S_VERSION -X k8s.io/client-go/pkg/version.gitVersion=$K8S_VERSION"
+  say "kubemark @ kubernetes $KUBEMARK_VERSION"
+  git clone -q --depth 1 --branch "$KUBEMARK_VERSION" https://github.com/kubernetes/kubernetes "$W/k8s"
+  # The release's own version stamp, so the hollow nodes report the version they were built from.
+  ldf="-X k8s.io/component-base/version.gitVersion=$KUBEMARK_VERSION -X k8s.io/client-go/pkg/version.gitVersion=$KUBEMARK_VERSION"
   ( cd "$W/k8s" && go build -ldflags "$ldf" -o "$OUT/kubemark" ./cmd/kubemark ) || { echo "kubemark build failed"; exit 4; }
-  echo "kubernetes $K8S_VERSION $(git -C "$W/k8s" rev-parse HEAD)" > "$OUT/kubemark.version"
+  echo "kubemark $KUBEMARK_VERSION $(git -C "$W/k8s" rev-parse HEAD)" > "$OUT/kubemark.version"
 fi
 
 { echo "perf-tests $PERF_TESTS_SHA"; echo "kubernetes $K8S_VERSION"; echo "kind $KIND_VERSION"

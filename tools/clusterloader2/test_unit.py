@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -85,6 +88,48 @@ class ClusterTest(unittest.TestCase):
                         {"metadata": {"name": "cl2-node-0002"}}]}
         self.assertEqual(rk_cluster.ready_nodes(nl), (1, 3))
         self.assertEqual(rk_cluster.ready_nodes({}), (0, 0))
+
+
+class WaitReadyTest(unittest.TestCase):
+    def cluster(self, d: str, ready: list[int], returncode: int) -> tuple[rk_cluster.Cluster, list[tuple[str, ...]]]:
+        """A cluster whose `kubectl wait` always exits at once and whose node list steps through `ready`."""
+        c = rk_cluster.Cluster(pathlib.Path(d), None, None)
+        waits: list[tuple[str, ...]] = []
+
+        def k(*args: str, timeout: float = 60) -> subprocess.CompletedProcess[str]:
+            waits.append(args)
+            return subprocess.CompletedProcess(args, returncode, "", "error: boom")
+
+        c.k = k  # type: ignore[method-assign]
+        c.node_counts = lambda: (ready.pop(0) if len(ready) > 1 else ready[0], 4)  # type: ignore[method-assign]
+        return c, waits
+
+    def test_an_early_kubectl_error_is_not_a_timeout(self) -> None:
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(rk_cluster.time, "sleep"), \
+                contextlib.redirect_stderr(err):
+            c, waits = self.cluster(d, [2, 3, 4], 1)
+            ok, _, ready = c.wait_ready(4, 300, first=2)
+        self.assertEqual((ok, ready, len(waits)), (True, 4, 3))
+        self.assertIn("2/4 nodes Ready, waiting on: error: boom", err.getvalue())
+        self.assertEqual(waits[0][-2:], ("node/" + rk_cluster.node_name(2), "node/" + rk_cluster.node_name(3)))
+
+    def test_nodes_that_never_get_ready_use_the_whole_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+            c, _ = self.cluster(d, [1], 1)
+            ok, secs, ready = c.wait_ready(4, 1.5)
+        self.assertEqual((ok, ready), (False, 1))
+        self.assertGreaterEqual(secs, 1.5)
+
+
+class OverridesTest(unittest.TestCase):
+    def test_latency_pods_fit_on_fifty_kubemark_nodes(self) -> None:
+        text = (HERE / "overrides" / "gha.yaml").read_text()
+        v = {k: int(n) for k, n in re.findall(r"^([A-Z_]+): (\d+)$", text, re.M)}
+        # kubemark's fixed node size (cadvisor_fake.go) less density's 30 saturation pods of 1m and 10M.
+        cpu, memory = 1000 - 30 * 1, 4026531840 - 30 * 10_000_000
+        per_node = min(cpu // v["LATENCY_POD_CPU"], memory // (v["LATENCY_POD_MEMORY"] * 1_000_000))
+        self.assertGreaterEqual(50 * per_node, v["MIN_LATENCY_PODS"])
 
 
 class ScrapeTest(unittest.TestCase):

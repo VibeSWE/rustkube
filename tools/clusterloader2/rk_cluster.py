@@ -268,14 +268,23 @@ class Cluster:
     def wait_ready(self, want: int, timeout: float, first: int = 0) -> tuple[bool, float, int]:
         t0 = time.monotonic()
         names = [f"node/{node_name(i)}" for i in range(first, want)]
-        # Wait for the new batch, then verify the entire cluster in one list.
-        try:
-            self.k("wait", "--for=create", "--for=condition=Ready",
-                   f"--timeout={math.ceil(timeout)}s", *names, timeout=timeout + 5)
-        except subprocess.TimeoutExpired:
-            pass
-        ready, _ = self.node_counts()
-        return ready >= want, time.monotonic() - t0, ready
+        # Wait for the new batch, then verify the entire cluster in one list. `kubectl wait` also exits
+        # early on an error, so go on until every node is Ready or the timeout has really passed.
+        while True:
+            left = timeout - (time.monotonic() - t0)
+            try:
+                r = self.k("wait", "--for=create", "--for=condition=Ready",
+                           f"--timeout={max(1, math.ceil(left))}s", *names, timeout=max(1.0, left) + 5)
+                error = r.stderr.strip() if r.returncode != 0 else ""
+            except subprocess.TimeoutExpired:
+                error = "kubectl wait did not exit in time"
+            ready, _ = self.node_counts()
+            secs = time.monotonic() - t0
+            if ready >= want or secs >= timeout:
+                return ready >= want, secs, ready
+            print(f"kubectl wait ended after {secs:.1f}s with {ready}/{want} nodes Ready, waiting on: "
+                  f"{error[-600:] or 'no error'}", file=sys.stderr, flush=True)
+            time.sleep(1)
 
     def usage(self) -> dict[str, Any]:
         srv = proc_sample(int(self.state["server"])) if self.state.get("server") else None
