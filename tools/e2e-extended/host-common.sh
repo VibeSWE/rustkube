@@ -10,7 +10,7 @@ pin() {
 }
 say() { echo "[$(date +%FT%T)] $*"; }
 fetch() { # url sha256 dest
-  curl -fsSL --retry 3 -o "$3" "$1"
+  curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 -o "$3" "$1"
   echo "$2  $3" | sha256sum -c --quiet - || { echo "sha256 mismatch for $1"; exit 4; }
 }
 

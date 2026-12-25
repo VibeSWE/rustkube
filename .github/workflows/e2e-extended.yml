@@ -90,6 +90,7 @@ jobs:
           need="tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh
                 conformance/ledger.toml tools/e2e-extended/plan.py tools/e2e-extended/compare.py
                 tools/e2e-extended/run-upstream-kind.sh tools/e2e-extended/install-snapshots.sh
+                tools/e2e-extended/install-metrics-server.sh
                 tools/e2e-extended/label-zones.sh tools/e2e-extended/dedicate-control-plane.sh
                 tools/e2e-extended/run-rustkube-host.sh tools/e2e-extended/run-upstream-host.sh
                 tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt"
@@ -112,7 +113,7 @@ jobs:
         if: steps.ref.outputs.ok == 'true'
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.38.0/kubernetes-test-linux-amd64.tar.gz
+          curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 -o kt.tgz https://dl.k8s.io/v1.38.0/kubernetes-test-linux-amd64.tar.gz
           echo "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29  kt.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/kt" && tar -xzf kt.tgz -C "$RUNNER_TEMP/kt" kubernetes/test/bin/e2e.test && rm kt.tgz
 
@@ -258,7 +259,7 @@ jobs:
         timeout-minutes: 20    # a stalled package mirror fails here, not at the job limit
         env:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
-          RK_NSPAWN_LOOP: "16"      # csi-hostpath block / local blockfs tests need losetup inside the nodes
+          RK_NSPAWN_LOOP: "64"      # csi-hostpath block / local blockfs tests need losetup inside the nodes, which share them
           RK_NSPAWN_NFS: "1"        # in-tree NFS / NFSv3 volume tests need mount.nfs (nfs-common) inside the nodes
           RK_NSPAWN_SECURITY: "1"   # AppArmor + subordinate IDs, as on an Ubuntu server
           RK_NSPAWN_NODE_SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '0' }}
@@ -362,7 +363,8 @@ jobs:
           PROCS: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || inputs.procs || '4' }}
           NODES: ${{ needs.resolve.outputs.tier == 'zones' && '6' || needs.resolve.outputs.tier == 'disruptive' && '3' || '2' }}
           SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '' }}
-          SETUP: ${{ needs.resolve.outputs.tier == 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || 'bash tools/e2e-extended/install-snapshots.sh' }}${{ needs.resolve.outputs.tier == 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || '' }}
+          # RustKube serves metrics.k8s.io itself; kind needs metrics-server for the HPA specs.
+          SETUP: ${{ needs.resolve.outputs.tier == 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || 'bash tools/e2e-extended/install-snapshots.sh && bash tools/e2e-extended/install-metrics-server.sh' }}${{ needs.resolve.outputs.tier == 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || '' }}
         run: >-
           bash tools/e2e-extended/run-upstream-kind.sh --focus-file "plan/$SHARD.focus" --out "results/$SHARD"
           --procs "$PROCS" --nodes "$NODES" ${SSH:+--ssh} --setup-cmd "$SETUP"

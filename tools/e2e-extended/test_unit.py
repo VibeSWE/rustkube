@@ -368,13 +368,32 @@ class PinsTest(unittest.TestCase):
     def test_both_sides_install_the_snapshot_add_on(self):
         with open(WORKFLOW) as f:
             wf = f.read()
-        for var in ("RK_2N_SETUP_CMD", "SETUP"):
-            self.assertRegex(wf, rf"\b{var}: \$\{{\{{ [^\n]* \|\| 'bash tools/e2e-extended/install-snapshots\.sh' \}}\}}")
+        # RustKube serves metrics.k8s.io itself, so only kind gets metrics-server.
+        for var, more in (("RK_2N_SETUP_CMD", ""), ("SETUP", r" && bash tools/e2e-extended/install-metrics-server\.sh")):
+            self.assertRegex(wf, rf"\b{var}: \$\{{\{{ [^\n]* \|\| 'bash tools/e2e-extended/install-snapshots\.sh{more}' \}}\}}")
         self.assertIn('--setup-cmd "$SETUP"', wf)
         with open(os.path.join(HERE, "install-snapshots.sh")) as f:
             body = f.read()
         self.assertEqual(len(re.findall(r"^(?:CRDS=\"|CONTROLLER=\")?[\w./-]+\.yaml:[0-9a-f]{64}\"?$", body, re.M)), 8)
         self.assertIn("kubernetes/kubernetes/v1.38.0/", body)
+
+    def test_both_sides_have_the_same_loop_devices(self):
+        with open(WORKFLOW) as f:
+            n = int(re.search(r'RK_NSPAWN_LOOP: "(\d+)"', f.read()).group(1))
+        with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
+            body = f.read()
+        self.assertIn(f"for i in $(seq 0 {n - 1}); do", body)
+        # A container gets the device nodes that exist when it starts.
+        self.assertLess(body.index("mknod"), body.index("kind create cluster"))
+
+    def test_downloads_outlast_a_short_outage(self):
+        # curl waits 1, 2, 4, ... seconds between tries: 3 tries gave up on a 503 after 7 s and lost a whole shard,
+        # 8 tries last about 4 minutes.
+        for name in [WORKFLOW] + [os.path.join(HERE, f) for f in sorted(os.listdir(HERE)) if f.endswith(".sh")]:
+            with open(name) as f:
+                for line in f:
+                    if "curl " in line and "https://" in line or "curl -fsSL" in line:
+                        self.assertIn("--retry 8 --retry-all-errors", line, name)
 
     def test_zones_tier_has_six_labelled_nodes_on_both_sides(self):
         with open(WORKFLOW) as f:

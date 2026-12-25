@@ -52,7 +52,7 @@ KC=$W/kubeconfig
 say() { echo "[$(date +%FT%T)] $*"; }
 fetch() { # url sha256 dest
   [ -s "$3" ] && echo "$2  $3" | sha256sum -c --quiet - 2>/dev/null && return 0
-  curl -fsSL --retry 3 -o "$3.part" "$1"
+  curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 -o "$3.part" "$1"
   echo "$2  $3.part" | sha256sum -c --quiet - || { echo "sha256 mismatch for $1"; exit 4; }
   mv "$3.part" "$3"
 }
@@ -80,6 +80,10 @@ nodes:
 - role: control-plane
 EOF
 for _ in $(seq 2 "$NODES"); do echo "- role: worker" >> "$W/kind.yaml"; done
+# A node container has only the device nodes the host had when it started, and the nodes share the host's loop
+# devices, so `losetup -f` in a node needs them made now (setup-nspawn.sh RK_NSPAWN_LOOP on the RustKube side).
+sudo modprobe loop 2>/dev/null || true
+for i in $(seq 0 63); do [ -b "/dev/loop$i" ] || sudo mknod -m 0660 "/dev/loop$i" b 7 "$i"; done
 kind delete cluster --name "$NAME" >/dev/null 2>&1 || true
 say "creating $NODES-node kind cluster"
 kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kubeconfig "$KC" --wait 5m \

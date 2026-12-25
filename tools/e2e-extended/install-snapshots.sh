@@ -29,7 +29,7 @@ apply() { # <path>:<sha256> lines
   local path sum f
   while IFS=: read -r path sum; do
     f=$W/${path##*/}
-    curl -fsSL --retry 3 -o "$f" "$BASE/$path" || die "download of $path failed"
+    curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 -o "$f" "$BASE/$path" || die "download of $path failed"
     echo "$sum  $f" | sha256sum -c --quiet - || die "sha256 mismatch for $path"
     k apply -f - < "$f" || die "apply of $path failed"
   done <<< "$1"

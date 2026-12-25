@@ -45,8 +45,8 @@ NODES=${RK_NSPAWN_NODES:-rkA rkB}
 NET=${RK_NSPAWN_NET:-10.77.0}
 [[ "$NET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "bad RK_NSPAWN_NET '$NET'"; exit 2; }
 node_ip() { echo "$NET.$(($(printf '%d' "'${1#rk}") - 54))"; } # rkA .11, rkB .12, ... ("A" is 65)
-apt-get update -q >/dev/null
-apt-get install -y -q systemd-container debootstrap >/dev/null
+apt-get -o Acquire::Retries=5 update -q >/dev/null
+apt-get -o Acquire::Retries=5 install -y -q systemd-container debootstrap >/dev/null
 modprobe -a overlay br_netfilter nf_tables nf_conntrack veth ip_tables iptable_nat iptable_filter xt_MASQUERADE \
   xt_conntrack xt_comment xt_mark nft_chain_nat nft_masq nft_ct nft_compat sctp 2>/dev/null || true
 if [ "$NFS" = "1" ]; then
