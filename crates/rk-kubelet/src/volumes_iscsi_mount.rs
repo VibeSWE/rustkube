@@ -8,7 +8,12 @@
 //! state: whoever removes the last one that names a disk (or a target)
 //! unmounts the disk (or logs out), also after a kubelet restart. One lock
 //! per target keeps a login and a logout apart.
+//!
+//! A single-node volume is only logged in to once the attach/detach controller
+//! gave it to this node (`IscsiVolume::not_attached`). [`InUse`] is what the
+//! node tells the controller in return.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -57,6 +62,65 @@ fn iscsi_err(what: impl Into<String>) -> Error {
     err(ErrorKind::Volume, what.into())
 }
 
+/// The volumes in `Node.status.volumesInUse`, by pod: from before a volume may
+/// be attached until its disk is gone from the node.
+#[derive(Debug, Default)]
+pub(crate) struct InUse(Mutex<InUseState>);
+
+#[derive(Debug, Default)]
+struct InUseState {
+    /// The markers a previous kubelet left were read.
+    loaded: bool,
+    pods: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl InUse {
+    fn state(&self) -> MutexGuard<'_, InUseState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn insert(&self, pod_uid: &str, unique_name: &str) {
+        let mut st = self.state();
+        let volumes = st.pods.entry(pod_uid.to_owned()).or_default();
+        volumes.insert(unique_name.to_owned());
+    }
+
+    fn remove(&self, pod_uid: &str) {
+        self.state().pods.remove(pod_uid);
+    }
+
+    fn load(&self, pods: &Path) -> Result<MutexGuard<'_, InUseState>> {
+        let mut st = self.state();
+        if !st.loaded {
+            // `others` of no pod: every volume.
+            for v in others(pods, "", "")? {
+                st.pods
+                    .entry(v.pod)
+                    .or_default()
+                    .insert(v.marker.unique_name);
+            }
+            st.loaded = true;
+        }
+        Ok(st)
+    }
+
+    /// Whether [`Self::add_to`] is complete.
+    ///
+    /// # Errors
+    /// The markers of a previous kubelet cannot be read.
+    pub(crate) fn synced(&self, pods: &Path) -> std::result::Result<(), String> {
+        self.load(pods).map(drop).map_err(|e| e.detail().to_owned())
+    }
+
+    /// Adds the volumes to `names`.
+    pub(crate) fn add_to(&self, mut names: Vec<String>, pods: &Path) -> Vec<String> {
+        let st = self.load(pods).unwrap_or_else(|_| self.state());
+        let mine: BTreeSet<&String> = st.pods.values().flatten().collect();
+        names.extend(mine.into_iter().cloned());
+        names
+    }
+}
+
 /// The volume to set up, under the pod's stripe lock.
 #[derive(Clone, Copy)]
 pub(crate) struct SetupCtx<'a> {
@@ -66,6 +130,7 @@ pub(crate) struct SetupCtx<'a> {
     pub(crate) marker_dir: Option<&'a File>,
     pub(crate) pod_uid: &'a str,
     pub(crate) name: &'a str,
+    pub(crate) in_use: &'a InUse,
 }
 
 /// What one pod volume uses.
@@ -73,6 +138,7 @@ pub(crate) struct SetupCtx<'a> {
 struct Marker {
     target: Target,
     block: bool,
+    unique_name: String,
     /// How it is mounted; only compared, to notice a changed volume.
     how: String,
 }
@@ -82,6 +148,7 @@ impl Marker {
         Self {
             target: Target::of(iv),
             block: iv.block,
+            unique_name: iv.unique_name.clone(),
             how: format!(
                 "{};{};{};{:?};{:?};{}",
                 iv.fs_type,
@@ -104,6 +171,7 @@ impl Marker {
             &t.iface,
             &t.initiator,
             if self.block { "block" } else { "fs" },
+            &self.unique_name,
             &self.how,
         ]
         .join("\0")
@@ -113,7 +181,18 @@ impl Marker {
     fn parse(bytes: &[u8]) -> Option<Self> {
         let text = core::str::from_utf8(bytes).ok()?;
         let fields: Vec<&str> = text.split('\0').collect();
-        let ["v1", portals, iqn, lun, iface, initiator, mode, how] = fields.as_slice() else {
+        let [
+            "v1",
+            portals,
+            iqn,
+            lun,
+            iface,
+            initiator,
+            mode,
+            unique_name,
+            how,
+        ] = fields.as_slice()
+        else {
             return None;
         };
         Some(Self {
@@ -129,6 +208,7 @@ impl Marker {
                 "fs" => false,
                 _ => return None,
             },
+            unique_name: (*unique_name).to_owned(),
             how: (*how).to_owned(),
         })
     }
@@ -318,7 +398,7 @@ impl Mounter for KernelMounter {
         if let Some(mounted) = mount_at(dir)? {
             // The unmount is lazy, and the disk is removed right after it. A
             // failure is the server's, and must not keep the mount.
-            drop(syncfs(&mounted));
+            let _ = syncfs(&mounted);
             crate::image_volume::detach_fd(mounted.as_fd())
                 .map_err(|e| iscsi_err(format!("unmount {}: {e}", dir.display())))?;
         }
@@ -391,6 +471,7 @@ struct Plugin<'a, N, M> {
     mounter: &'a M,
     pods: &'a Path,
     kubelet_root: &'a Path,
+    in_use: &'a InUse,
 }
 
 impl<N: Node, M: Mounter> Plugin<'_, N, M> {
@@ -456,6 +537,7 @@ impl<N: Node, M: Mounter> Plugin<'_, N, M> {
 
     fn setup(&self, ctx: &SetupCtx<'_>, iv: &IscsiVolume) -> Result<Option<OwnedFd>> {
         validate(iv, ctx.name)?;
+        self.in_use.insert(ctx.pod_uid, &iv.unique_name);
         let markers = ctx
             .marker_dir
             .ok_or_else(|| iscsi_err("iSCSI volume marker directory missing"))?;
@@ -472,6 +554,20 @@ impl<N: Node, M: Mounter> Plugin<'_, N, M> {
         if !iv.block && old.as_ref() == Some(&marker) && self.mounter.is_bound(ctx.parent, ctx.name)
         {
             return pin_staging(ctx.parent, ctx.name).map(Some);
+        }
+        // Of a pod that has the volume, only what the node already is logged in
+        // to is used: after a reboot, another node may have it.
+        if !iv.not_attached.is_empty()
+            && !(old.as_ref() == Some(&marker)
+                && sessions(self.node, self.kubelet_root).logged_in(&marker.target))
+        {
+            return Err(err(
+                ErrorKind::VolumeNotAttached,
+                format!(
+                    "iSCSI volume {:?} is not attached: {}",
+                    ctx.name, iv.not_attached
+                ),
+            ));
         }
         write_marker_bytes(markers, ctx.name, &marker.encode())?;
         let out = match self.attach(ctx, iv, &marker.target) {
@@ -497,6 +593,7 @@ impl<N: Node, M: Mounter> Plugin<'_, N, M> {
             remove_marker_file(markers, &name)?;
             drop(target);
         }
+        self.in_use.remove(pod_uid);
         Ok(())
     }
 }
@@ -509,6 +606,7 @@ pub(crate) fn setup_locked(ctx: &SetupCtx<'_>, iv: &IscsiVolume) -> Result<Optio
         mounter: &KernelMounter,
         pods: ctx.pods,
         kubelet_root: ctx.kubelet_root,
+        in_use: ctx.in_use,
     }
     .setup(ctx, iv)
 }
@@ -520,21 +618,23 @@ pub(crate) fn release_pod(
     markers: Option<&File>,
     pod_uid: &str,
 ) -> Result<()> {
-    markers.map_or(Ok(()), |m| {
-        Plugin {
-            node: &KernelNode,
-            mounter: &KernelMounter,
-            pods: dirs.pods_dir,
-            kubelet_root: dirs.kubelet_root,
-        }
-        .release_pod(m, pod_uid)
-    })
+    let Some(markers) = markers else {
+        dirs.registry.iscsi.remove(pod_uid);
+        return Ok(());
+    };
+    Plugin {
+        node: &KernelNode,
+        mounter: &KernelMounter,
+        pods: dirs.pods_dir,
+        kubelet_root: dirs.kubelet_root,
+        in_use: &dirs.registry.iscsi,
+    }
+    .release_pod(markers, pod_uid)
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::collections::BTreeSet;
 
     use super::*;
     use crate::volumes_iscsi_session::tests::{FakeNode, target};
@@ -583,6 +683,7 @@ mod tests {
         root: tempfile::TempDir,
         node: FakeNode,
         mounter: FakeMounter,
+        in_use: InUse,
     }
 
     impl Rig {
@@ -593,6 +694,7 @@ mod tests {
                 root,
                 node: FakeNode::new(),
                 mounter: FakeMounter::default(),
+                in_use: InUse::default(),
             }
         }
 
@@ -613,6 +715,7 @@ mod tests {
                 mounter: &self.mounter,
                 pods: &pods,
                 kubelet_root: self.root.path(),
+                in_use: &self.in_use,
             })
         }
 
@@ -627,6 +730,7 @@ mod tests {
                         marker_dir: Some(&markers),
                         pod_uid: pod,
                         name: "data",
+                        in_use: p.in_use,
                     },
                     iv,
                 )
@@ -658,6 +762,7 @@ mod tests {
             lun,
             iface: t.iface,
             block,
+            unique_name: format!("kubernetes.io/iscsi/disk-{lun}"),
             ..IscsiVolume::default()
         }
     }
@@ -711,6 +816,65 @@ mod tests {
         assert!(rig.setup("pod-b", &iv).is_err());
         assert_eq!(rig.mounter.disks.borrow().len(), 1);
         assert_eq!((rig.node.state().0, rig.markers()), (1, 1));
+    }
+
+    /// What the node reports, by this kubelet and by the next one.
+    fn reported(rig: &Rig) -> (Vec<String>, Vec<String>) {
+        let pods = rig.root.path().join("pods");
+        let next = InUse::default();
+        next.synced(&pods).expect("markers");
+        (
+            rig.in_use.add_to(Vec::new(), &pods),
+            next.add_to(Vec::new(), &pods),
+        )
+    }
+
+    #[test]
+    fn a_volume_is_reported_in_use_and_waits_for_the_controller() {
+        for block in [false, true] {
+            let rig = Rig::new();
+            let mut iv = volume(0, block);
+            let name = vec![iv.unique_name.clone()];
+            iv.not_attached = "another node".to_owned();
+            let e = rig.setup("pod-a", &iv).expect_err("must wait");
+            assert_eq!(e.kind(), ErrorKind::VolumeNotAttached);
+            assert_eq!(rig.node.count("--login"), 0);
+            assert_eq!(rig.markers(), 0);
+            // Reported all the same: the controller waits for that.
+            assert_eq!(reported(&rig), (name.clone(), Vec::new()));
+
+            iv.not_attached.clear();
+            rig.setup("pod-a", &iv).expect("attached");
+            assert_eq!(reported(&rig), (name.clone(), name.clone()));
+            // A refresh that cannot read the node takes nothing away.
+            iv.not_attached = "read node".to_owned();
+            rig.setup("pod-a", &iv).expect("still there");
+            assert!(rig.setup("pod-b", &iv).is_err());
+            rig.teardown("pod-b").expect("never had it");
+            assert_eq!(reported(&rig), (name.clone(), name.clone()));
+
+            *rig.node.fail.borrow_mut() = Some("--logout");
+            assert!(rig.teardown("pod-a").is_err());
+            assert_eq!(reported(&rig).0, name);
+            *rig.node.fail.borrow_mut() = None;
+            rig.teardown("pod-a").expect("released");
+            assert_eq!(reported(&rig), (Vec::new(), Vec::new()));
+        }
+    }
+
+    #[test]
+    fn after_a_reboot_the_controller_is_asked_again() {
+        let rig = Rig::new();
+        let mut iv = volume(0, true);
+        rig.setup("pod-a", &iv).expect("setup");
+        rig.node.reboot();
+        iv.not_attached = "another node".to_owned();
+        assert!(rig.setup("pod-a", &iv).is_err());
+        assert_eq!(rig.node.count("--login"), 1);
+        assert_eq!(rig.markers(), 1, "still to be released");
+        iv.not_attached.clear();
+        rig.setup("pod-a", &iv).expect("attached again");
+        assert_eq!(rig.node.count("--login"), 2);
     }
 
     #[test]

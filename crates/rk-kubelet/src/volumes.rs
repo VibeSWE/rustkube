@@ -1635,7 +1635,11 @@ async fn resolve_claim<C: RkClient>(
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut source = claim_source(&pv_name, &pv);
     if let ClaimSource::Iscsi(iv) = &mut source {
-        crate::volumes_iscsi::resolve_secrets(client, ctx, ns, iv).await;
+        let node = &fetch.pod.spec.node_name;
+        Box::pin(crate::volumes_iscsi::resolve(
+            client, ctx, ns, node, &pv, iv,
+        ))
+        .await;
     }
     let mut csi = match source {
         ClaimSource::Csi(c) => *c,
@@ -5737,6 +5741,7 @@ mod host_volume_manager {
                                 marker_dir: markers.iscsi,
                                 pod_uid,
                                 name: &plan.name,
+                                in_use: &self.local.iscsi,
                             },
                             iv,
                         )?,
@@ -6272,43 +6277,36 @@ mod host_volume_manager {
             let pod = ensure_child_dir(&root, pod_uid, 0o755)?;
             let parent = ensure_child_dir(&pod, "volumes", 0o755)?;
             // Kubelet-owned kind markers (outside every volume mount).
+            let has = |f: fn(&VolumeKind) -> bool| plans.iter().any(|p| f(&p.kind));
             let payload_markers = marker_dir(
                 &pod,
                 PAYLOAD_MARKERS_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(p.kind, VolumeKind::Payload { .. })),
+                has(|k| matches!(k, VolumeKind::Payload { .. })),
             )?;
             let empty_dir_markers = marker_dir(
                 &pod,
                 EMPTY_DIR_MARKERS_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(p.kind, VolumeKind::EmptyDir { memory: true, .. })),
+                has(|k| matches!(k, VolumeKind::EmptyDir { memory: true, .. })),
             )?;
             let empty_dir_ready = marker_dir(
                 &pod,
                 EMPTY_DIR_READY_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(p.kind, VolumeKind::EmptyDir { .. })),
+                has(|k| matches!(k, VolumeKind::EmptyDir { .. })),
             )?;
             let local_markers = marker_dir(
                 &pod,
                 LOCAL_MARKERS_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(&p.kind, VolumeKind::Local(lv) if !lv.block)),
+                has(|k| matches!(k, VolumeKind::Local(lv) if !lv.block)),
             )?;
             let nfs_markers = marker_dir(
                 &pod,
                 NFS_MARKERS_DIR,
-                plans.iter().any(|p| matches!(p.kind, VolumeKind::Nfs(_))),
+                has(|k| matches!(k, VolumeKind::Nfs(_))),
             )?;
             let iscsi_markers = marker_dir(
                 &pod,
                 ISCSI_MARKERS_DIR,
-                plans.iter().any(|p| matches!(p.kind, VolumeKind::Iscsi(_))),
+                has(|k| matches!(k, VolumeKind::Iscsi(_))),
             )?;
             // `image` volumes: the pod's empty base layer, its kubelet-private
             // mount records and the pinned image store.
@@ -6464,12 +6462,13 @@ mod host_volume_manager {
         }
 
         fn volumes_in_use(&self) -> Vec<String> {
-            self.csi
-                .as_ref()
-                .map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use())
+            let csi = self.csi.as_ref();
+            let names = csi.map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use());
+            self.local.iscsi.add_to(names, &self.pods_dir)
         }
 
         fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+            self.local.iscsi.synced(&self.pods_dir)?;
             self.csi
                 .as_ref()
                 .map_or(Ok(()), |CsiHost(host)| host.volumes_in_use_synced())

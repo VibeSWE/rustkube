@@ -117,12 +117,14 @@ impl VolumeMetricsState {
                         .get(&claim)
                         .map(|c| (c, s.claim_capacity.get(&claim)))
                 });
+                let capacity = |cap: Option<&u64>| {
+                    cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes))
+                };
                 match resolved {
                     Some((ClaimSource::Csi(csi), cap)) => {
                         entry.plugin_name = format!("kubernetes.io/csi:{}", csi.driver);
                         entry.block = csi.block;
-                        entry.capacity_bytes =
-                            cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
+                        entry.capacity_bytes = capacity(cap);
                         entry.csi_pv_name = Some(if csi.pv_name.is_empty() {
                             vol.name.clone()
                         } else {
@@ -131,27 +133,23 @@ impl VolumeMetricsState {
                     }
                     Some((ClaimSource::HostPath { path, .. }, cap)) => {
                         "kubernetes.io/host-path".clone_into(&mut entry.plugin_name);
-                        entry.capacity_bytes =
-                            cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
+                        entry.capacity_bytes = capacity(cap);
                         entry.host_path = Some(path.clone());
                     }
                     Some((ClaimSource::Local { path, block, .. }, cap)) => {
                         "kubernetes.io/local-volume".clone_into(&mut entry.plugin_name);
                         entry.block = *block;
-                        entry.capacity_bytes =
-                            cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
+                        entry.capacity_bytes = capacity(cap);
                         entry.host_path = Some(path.clone());
                     }
                     Some((ClaimSource::Iscsi(iv), cap)) => {
                         "kubernetes.io/iscsi".clone_into(&mut entry.plugin_name);
                         entry.block = iv.block;
-                        entry.capacity_bytes =
-                            cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
+                        entry.capacity_bytes = capacity(cap);
                     }
                     Some((ClaimSource::Nfs(_), cap)) => {
                         "kubernetes.io/nfs".clone_into(&mut entry.plugin_name);
-                        entry.capacity_bytes =
-                            cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
+                        entry.capacity_bytes = capacity(cap);
                     }
                     _ => {
                         if let Some(p) = prev {

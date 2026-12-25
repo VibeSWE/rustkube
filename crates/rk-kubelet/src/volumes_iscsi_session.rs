@@ -319,6 +319,11 @@ impl<N: Node> Sessions<'_, N> {
             .find(|s| s.iqn == t.iqn && s.iface == iface && canonical(&s.portal) == portal)
     }
 
+    /// Whether the target has a session now, through any portal.
+    pub(crate) fn logged_in(&self, t: &Target) -> bool {
+        t.portals.iter().any(|p| self.find(t, p).is_some())
+    }
+
     fn record(&self, t: &Target, portal: &str) -> PathBuf {
         let id = crate::runtime::fnv1a64(&[
             canonical(portal).as_bytes(),
@@ -748,6 +753,14 @@ pub(crate) mod tests {
                 names(&self.sys.join("class/iscsi_session")).len(),
                 names(&self.dev),
             )
+        }
+
+        /// Every session and disk is gone.
+        pub(crate) fn reboot(&self) {
+            fs::remove_dir_all(&self.sys).expect("sys");
+            fs::create_dir_all(self.sys.join("block")).expect("sys");
+            fs::remove_dir_all(&self.dev).expect("dev");
+            fs::create_dir_all(&self.dev).expect("dev");
         }
 
         pub(crate) fn count(&self, what: &str) -> usize {

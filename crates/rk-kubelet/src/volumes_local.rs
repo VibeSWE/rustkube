@@ -153,6 +153,8 @@ impl Marker {
 #[derive(Debug, Default)]
 pub(crate) struct LocalVolumes {
     inner: Mutex<BTreeMap<LocalKey, LocalState>>,
+    /// The node's `iscsi` volumes.
+    pub(crate) iscsi: crate::volumes_iscsi_mount::InUse,
 }
 
 /// Teardown context needed to release markers and unmount idle global mounts.

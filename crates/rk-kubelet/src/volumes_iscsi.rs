@@ -9,9 +9,11 @@
 use std::collections::BTreeMap;
 
 use rk_api_core::core_v1 as v1;
-use rk_client_api::{RequestContext, RkClient};
+use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_projected::SecretData;
+use rk_volume_binding::{iscsi_unique_volume_name, single_node_volume};
 
+use crate::api::NodeObj;
 use crate::csi_claim::{CsiSecrets, SecretRef};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::volumes::{ClaimSource, VolumeKind};
@@ -60,6 +62,11 @@ pub struct IscsiVolume {
     /// Why the CHAP credentials are missing. It only fails a volume that has
     /// to log in: a running pod keeps the session it already has.
     pub secrets_error: String,
+    /// Its name in `Node.status.volumesInUse` and `volumesAttached`.
+    pub unique_name: String,
+    /// Why this node may not use the volume yet (empty: it may). Like
+    /// [`Self::secrets_error`], it never concerns a pod that has the volume.
+    pub not_attached: String,
 }
 
 impl IscsiVolume {
@@ -188,14 +195,50 @@ pub(crate) fn iscsi_claim(
         chap_discovery: src.chap_auth_discovery,
         chap_session: src.chap_auth_session,
         secret_ref: src.secret_ref.as_deref().map(SecretRef::of),
+        unique_name: iscsi_unique_volume_name(&src.target_portal, &src.iqn, src.lun),
         ..IscsiVolume::default()
     }))
+}
+
+/// Fills in what the API server knows about the volume of an `iscsi` PV: its
+/// credentials, and whether the attach/detach controller lets `node` use it.
+pub(crate) async fn resolve<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    claim_namespace: &str,
+    node: &str,
+    pv: &v1::PersistentVolume,
+    iv: &mut IscsiVolume,
+) {
+    resolve_secrets(client, ctx, claim_namespace, iv).await;
+    if single_node_volume(pv) {
+        iv.not_attached = match client
+            .get_typed::<NodeObj>(ctx, NamespaceScope::Cluster, node, &GetOptions::default())
+            .await
+        {
+            Ok(n) => attach_wait(&n, &iv.unique_name).to_owned(),
+            Err(e) => format!("read node {node}: {e}"),
+        };
+    }
+}
+
+/// Why `node` may not use the single-node volume `name` yet. Both lists must
+/// name it in **one** version of the node: the controller withdraws a volume
+/// only from the version that does not list it in `volumesInUse`.
+fn attach_wait(node: &v1::Node, name: &str) -> &'static str {
+    if !node.status.volumes_in_use.iter().any(|v| v == name) {
+        "this node has not reported it in use yet"
+    } else if !node.status.volumes_attached.iter().any(|v| v.name == name) {
+        "waiting for the attach/detach controller; another node may still use the volume"
+    } else {
+        ""
+    }
 }
 
 /// Reads the CHAP Secret of an `iscsi` PV; a reference without a namespace
 /// means the claim's (upstream `getISCSISecretNameAndNamespace`). A failure is
 /// kept in [`IscsiVolume::secrets_error`].
-pub(crate) async fn resolve_secrets<C: RkClient>(
+async fn resolve_secrets<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     claim_namespace: &str,
@@ -303,6 +346,7 @@ pub(crate) fn plan_inline(
         fs_group_change_policy,
         chap_discovery: src.chap_auth_discovery,
         chap_session: src.chap_auth_session,
+        unique_name: iscsi_unique_volume_name(&src.target_portal, &src.iqn, src.lun),
         ..IscsiVolume::default()
     };
     if planned.uses_chap() {
@@ -411,5 +455,21 @@ mod tests {
         assert!(iv.block && iv.read_only && iv.source_read_only);
         assert_eq!((iv.lun, iv.pv_name.as_str()), (2, "pv-1"));
         assert_eq!(iv.mount_options, vec!["noatime"]);
+    }
+
+    #[test]
+    fn a_single_node_volume_needs_one_node_version_with_both_lists() {
+        const NAME: &str = "kubernetes.io/iscsi/10.0.0.1:iqn.2003-01.io.k8s:x:0";
+        let mut node = v1::Node::default();
+        assert!(attach_wait(&node, NAME).contains("not reported"));
+        node.status.volumes_attached = vec![v1::AttachedVolume {
+            name: NAME.to_owned(),
+            device_path: String::new(),
+        }];
+        assert!(attach_wait(&node, NAME).contains("not reported"));
+        node.status.volumes_in_use = vec![NAME.to_owned()];
+        assert_eq!(attach_wait(&node, NAME), "");
+        node.status.volumes_attached.clear();
+        assert!(attach_wait(&node, NAME).contains("another node"));
     }
 }

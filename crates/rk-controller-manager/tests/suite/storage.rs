@@ -1118,6 +1118,135 @@ async fn single_node_volume_is_never_attached_to_two_nodes() {
     stop(h).await;
 }
 
+/// Turns the bound pair `name` into an `iscsi` volume; its unique name.
+fn make_iscsi(server: &FakeServer, name: &str, modes: &[&str]) -> String {
+    let mut v = pv_of(server, name).unwrap();
+    v.spec.access_modes = modes.iter().map(|m| (*m).to_owned()).collect();
+    v.spec.persistent_volume_source.csi = None;
+    v.spec.persistent_volume_source.iscsi =
+        Some(Box::new(rk_api_core::ISCSIPersistentVolumeSource {
+            target_portal: "10.0.0.1".to_owned(),
+            iqn: format!("iqn.2003-01.io.k8s:{name}"),
+            lun: 3,
+            ..Default::default()
+        }));
+    server.update_now(v);
+    let unique = rk_volume_binding::iscsi_unique_volume_name(
+        "10.0.0.1",
+        &format!("iqn.2003-01.io.k8s:{name}"),
+        3,
+    );
+    assert_eq!(
+        unique,
+        format!("kubernetes.io/iscsi/10.0.0.1:iqn.2003-01.io.k8s:{name}:3")
+    );
+    unique
+}
+
+/// A single-node `iscsi` volume moves only once the first node stopped using
+/// it, although both kubelets already list it in `volumesInUse`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_node_iscsi_volume_is_never_on_two_nodes() {
+    let server = FakeServer::new();
+    make_ns(&server, "isc").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "isc", "vol", DRIVER);
+    let unique = make_iscsi(&server, "vol", &["ReadWriteOnce"]);
+    let h = start(&server, ad_config()).await;
+    server.create_now(pod_with_claims("isc", "first", &["vol"]));
+    eventually(&server, "isc", "listed on the first node", || {
+        node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    assert!(attachments(&server).is_empty());
+    let in_use = std::slice::from_ref(&unique);
+    set_in_use(&server, FAKE_NODE, in_use);
+    server.create_now(pod_on("isc", "second", &["vol"], "node-b"));
+    set_in_use(&server, "node-b", in_use);
+    server.delete_now::<Pod>("isc", "first");
+    consistently(
+        "stays with the node that still uses it",
+        Duration::from_millis(900),
+        || node_attached(&server, FAKE_NODE, &unique) && !node_attached(&server, "node-b", &unique),
+    )
+    .await;
+    set_in_use(&server, FAKE_NODE, &[]);
+    eventually(&server, "isc", "moved to node-b", || {
+        node_attached(&server, "node-b", &unique) && !node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    stop(h).await;
+}
+
+/// A restarted controller knows the holder only from `volumesAttached`; an
+/// unhealthy holder loses the volume after the unmount timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iscsi_holder_survives_a_restart_and_is_dropped_when_unhealthy() {
+    let server = FakeServer::new();
+    make_ns(&server, "isr").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "isr", "vol", DRIVER);
+    let unique = make_iscsi(&server, "vol", &["ReadWriteOnce"]);
+    let mut holder = server.get::<Node>("", FAKE_NODE).unwrap();
+    holder.status.volumes_in_use = vec![unique.clone()];
+    holder.status.volumes_attached = vec![rk_api_core::AttachedVolume {
+        name: unique.clone(),
+        device_path: String::new(),
+    }];
+    server.update_status_now(holder);
+    server.create_now(pod_on("isr", "second", &["vol"], "node-b"));
+    let h = start(&server, ad_config()).await;
+    consistently(
+        "a healthy node keeps it",
+        Duration::from_millis(900),
+        || node_attached(&server, FAKE_NODE, &unique) && !node_attached(&server, "node-b", &unique),
+    )
+    .await;
+    set_ready(&server, FAKE_NODE, false);
+    eventually(&server, "isr", "moved off the unhealthy node", || {
+        node_attached(&server, "node-b", &unique) && !node_attached(&server, FAKE_NODE, &unique)
+    })
+    .await;
+    stop(h).await;
+}
+
+/// `ReadOnlyMany` volumes and volumes in the pod spec may be on many nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_node_iscsi_volumes_are_listed_on_every_node() {
+    let server = FakeServer::new();
+    make_ns(&server, "ism").await;
+    put_node(&server, "node-a", "z1", true);
+    put_node(&server, "node-b", "z1", true);
+    bound_pair(&server, "ism", "vol", DRIVER);
+    let shared = make_iscsi(&server, "vol", &["ReadOnlyMany"]);
+    let h = start(&server, ad_config()).await;
+    for node in ["node-a", "node-b"] {
+        let mut pod = pod_on("ism", node, &["vol"], node);
+        pod.spec.volumes.push(rk_api_core::Volume {
+            name: "inline".to_owned(),
+            volume_source: rk_api_core::VolumeSource {
+                iscsi: Some(Box::new(rk_api_core::ISCSIVolumeSource {
+                    target_portal: "10.0.0.2:3260".to_owned(),
+                    iqn: "iqn.2003-01.io.k8s:inline".to_owned(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+        });
+        server.create_now(pod);
+    }
+    let inline = "kubernetes.io/iscsi/10.0.0.2:3260:iqn.2003-01.io.k8s:inline:0";
+    eventually(&server, "ism", "listed on both nodes", || {
+        ["node-a", "node-b"]
+            .iter()
+            .all(|n| node_attached(&server, n, &shared) && node_attached(&server, n, inline))
+    })
+    .await;
+    stop(h).await;
+}
+
 /// R1 P1-3: a half-bound claim (volume names it, claim not yet `Bound`) or
 /// a PV whose `claimRef` carries another UID is never attached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
