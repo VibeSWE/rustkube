@@ -2,7 +2,8 @@
 # production cluster should pass (tools/e2e-extended/plan.py picks and shards them), run on a two-node
 # RustKube cluster AND on a two-node upstream v1.38.0 kind cluster on the same runner type. Only specs
 # that pass upstream and fail on RustKube are gaps (tools/e2e-extended/compare.py); everything that
-# fails on both is the venue.
+# fails on both is the venue. The zones tier runs on six nodes, two in each of three zones, the
+# disruptive tier on a dedicated control plane and two workers, on both sides.
 #
 # Free on public-repo GitHub-hosted runners. Gap-finding only: never a qualifying run, never touches
 # conformance/ledger.toml or the gates. The same file lives on main and on t3/wave5-batch. Scheduled
@@ -10,7 +11,7 @@
 # merges), the run tests t3/wave5-batch instead (or the `ref` input).
 #
 # Dispatch: gh workflow run e2e-extended.yml --ref main -f tier=default
-#           (smoke: -f limit=12 -f shards=2; RustKube only: -f upstream=false)
+#           (smoke: -f limit=12 -f shards=2; RustKube only: -f upstream=false; some specs: -f only=AppArmor -f shards=1)
 name: Extended e2e (two-node, vs upstream)
 
 on:
@@ -21,9 +22,9 @@ on:
         type: string
         default: ""
       tier:
-        description: "default (~1,040 specs), slow (~510 [Slow] specs), features (~185 probe specs) or all"
+        description: "default (~1,040 specs), slow (~510 [Slow] specs), features (~185 probe specs), zones (~290 specs on six nodes in three zones), disruptive (~80 specs that stop kubelets) or all"
         type: choice
-        options: [default, slow, features, all]
+        options: [default, slow, features, zones, disruptive, all]
         default: default
       shards:
         description: "Parallel shards per side (1-10)"
@@ -33,6 +34,10 @@ on:
         description: "Smoke run: at most N specs in total (0 = the whole tier)"
         type: string
         default: "0"
+      only:
+        description: "Re-run: only the tier's specs whose name matches this regex (empty = all)"
+        type: string
+        default: ""
       procs:
         description: "ginkgo --procs inside each shard ([Serial] specs always run alone)"
         type: string
@@ -85,6 +90,7 @@ jobs:
           need="tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh
                 conformance/ledger.toml tools/e2e-extended/plan.py tools/e2e-extended/compare.py
                 tools/e2e-extended/run-upstream-kind.sh tools/e2e-extended/install-snapshots.sh
+                tools/e2e-extended/label-zones.sh tools/e2e-extended/dedicate-control-plane.sh
                 tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
           want=$IN_REF
@@ -117,6 +123,7 @@ jobs:
           TIER: ${{ steps.ref.outputs.tier }}
           SHARDS: ${{ inputs.shards || '6' }}
           LIMIT: ${{ inputs.limit || '0' }}
+          ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
           [[ "$SHARDS" =~ ^([1-9]|10)$ ]] || { echo "shards must be 1..10"; exit 2; }
@@ -126,7 +133,7 @@ jobs:
           git archive "$SHA" tools/e2e-extended tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt | tar -x -C "$RUNNER_TEMP/src"
           python3 -I "$RUNNER_TEMP/src/tools/e2e-extended/plan.py" \
             --list "$RUNNER_TEMP/src/tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt" \
-            --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --out plan \
+            --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --only "$ONLY" --out plan \
             --verify-e2e "$RUNNER_TEMP/kt/kubernetes/test/bin/e2e.test" --matrix-out matrix.json
           echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
 
@@ -192,7 +199,11 @@ jobs:
       RK_2N_DEBUG_CAPTURE: "1"
       RK_2N_LOCAL_CSI: "1"      # keep built-in local.csi.rustkube.io + default StorageClass (like kind's standard)
       RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"  # match upstream kube-aggregator for e2e APIServices using insecureSkipTLSVerify: true
-      RK_2N_SETUP_CMD: bash tools/e2e-extended/install-snapshots.sh  # the add-on the snapshot specs need
+      # install-snapshots.sh: the add-on the snapshot specs need
+      RK_2N_SETUP_CMD: ${{ needs.resolve.outputs.tier == 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || 'bash tools/e2e-extended/install-snapshots.sh' }}${{ needs.resolve.outputs.tier == 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || '' }}
+      RK_2N_E2E_EXTRA_ARGS: --node-os-distro=ubuntu  # the AppArmor specs skip on any other distro
+      RK_NSPAWN_NODES: ${{ needs.resolve.outputs.tier == 'zones' && 'rkA rkB rkC rkD rkE rkF' || needs.resolve.outputs.tier == 'disruptive' && 'rkA rkB rkC' || 'rkA rkB' }}
+      RK_2N_E2E_SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '' }}  # the specs stop kubelets over SSH
       RK_2N_LB_MODE: ${{ needs.resolve.outputs.tier == 'features' && 'l2' || '' }}
       RK_2N_LB_POOL: ${{ needs.resolve.outputs.tier == 'features' && '10.77.0.240-10.77.0.250' || '' }}
     steps:
@@ -226,28 +237,31 @@ jobs:
           tar -C "$RUNNER_TEMP/rk" -xJf dl/e2e-ext-rk-bin/rk-bin.tar.xz
           cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
 
-      - name: Boot the two nspawn nodes (rkA server, rkB agent) with loop devices
+      - name: Boot the nspawn nodes (rkA server, the others agents) with loop devices
         timeout-minutes: 20    # a stalled package mirror fails here, not at the job limit
         env:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
           RK_NSPAWN_LOOP: "16"      # csi-hostpath block / local blockfs tests need losetup inside the nodes
           RK_NSPAWN_NFS: "1"        # in-tree NFS / NFSv3 volume tests need mount.nfs (nfs-common) inside the nodes
+          RK_NSPAWN_SECURITY: "1"   # AppArmor + subordinate IDs, as on an Ubuntu server
+          RK_NSPAWN_NODE_SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '0' }}
           RK_NSPAWN_XFS: ${{ needs.resolve.outputs.tier == 'features' && '1' || '0' }}
         # sudo -E is ignored on GitHub runners (env_reset), so pass the variables explicitly.
-        run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" RK_NSPAWN_LOOP="$RK_NSPAWN_LOOP" RK_NSPAWN_NFS="$RK_NSPAWN_NFS" RK_NSPAWN_XFS="$RK_NSPAWN_XFS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+        run: sudo env RK_NSPAWN_NODES="$RK_NSPAWN_NODES" RK_NSPAWN_DNS="$RK_NSPAWN_DNS" RK_NSPAWN_LOOP="$RK_NSPAWN_LOOP" RK_NSPAWN_NFS="$RK_NSPAWN_NFS" RK_NSPAWN_XFS="$RK_NSPAWN_XFS" RK_NSPAWN_SECURITY="$RK_NSPAWN_SECURITY" RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
       - name: Run the shard
         env:
           SHARD: ${{ matrix.shard }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          PROCS: ${{ inputs.procs || '4' }}
+          PROCS: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || inputs.procs || '4' }}
         run: |
           set -uo pipefail
           focus=$(cat "dl/e2e-ext-plan/$SHARD.focus")
           # An empty --focus would make nightly-2n.sh run every spec.
           [ -n "$focus" ] || { echo "::error::empty focus for $SHARD"; exit 1; }
+          extra=(); for n in $RK_NSPAWN_NODES; do case $n in rkA|rkB) ;; *) extra+=(--extra-agent "$n") ;; esac; done
           rc=0
-          bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB \
+          bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB "${extra[@]}" \
             --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$SHA" --procs "$PROCS" --no-rerun --focus "$focus" || rc=$?
           # The harness verdict counts [Conformance] specs only (a shard of other specs reads as
           # INCOMPLETE / exit 6), so it is informational here: the shard's result is its JUnit,
@@ -308,10 +322,13 @@ jobs:
       - name: Run the shard on upstream v1.38.0 (kind)
         env:
           SHARD: ${{ matrix.shard }}
-          PROCS: ${{ inputs.procs || '4' }}
+          PROCS: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || inputs.procs || '4' }}
+          NODES: ${{ needs.resolve.outputs.tier == 'zones' && '6' || needs.resolve.outputs.tier == 'disruptive' && '3' || '2' }}
+          SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '' }}
+          SETUP: ${{ needs.resolve.outputs.tier == 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || 'bash tools/e2e-extended/install-snapshots.sh' }}${{ needs.resolve.outputs.tier == 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || '' }}
         run: >-
           bash tools/e2e-extended/run-upstream-kind.sh --focus-file "plan/$SHARD.focus" --out "results/$SHARD"
-          --procs "$PROCS" --setup-cmd "bash tools/e2e-extended/install-snapshots.sh"
+          --procs "$PROCS" --nodes "$NODES" ${SSH:+--ssh} --setup-cmd "$SETUP"
 
       - name: Upload results
         if: always()

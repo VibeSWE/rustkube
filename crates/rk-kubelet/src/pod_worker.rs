@@ -2236,6 +2236,7 @@ impl<E: KubeletEnv> Worker<E> {
             pod_ips: self.st.pod_ips.clone(),
             node_cpu_millis: r.cpu_millis - r.reserved_cpu_millis,
             node_memory_bytes: r.memory_bytes - r.reserved_memory_bytes,
+            node_ephemeral_storage_bytes: r.ephemeral_storage_bytes,
         }
     }
 

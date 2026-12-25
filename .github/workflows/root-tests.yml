@@ -20,6 +20,7 @@ name: Root-gated tests
 on:
   push:
     branches:
+      - main
       - t3/wave5-batch
       - "t3/root-tests-*"
   workflow_dispatch:
@@ -53,7 +54,7 @@ env:
   CARGO_TARGET_DIR: /mnt/rk-target
 
 jobs:
-  # A wave5 push runs the root legs only if it touches a crate the tested
+  # A push to main (or wave5) runs the root legs only if it touches a crate the tested
   # packages depend on (workspace path deps, transitively), the workspace
   # manifests, this workflow or the lister. RC trigger branches and
   # dispatches always run.
@@ -71,11 +72,11 @@ jobs:
       - id: diff
         env:
           BEFORE: ${{ github.event.before }}
-          IS_WAVE5: ${{ github.event_name == 'push' && github.ref == 'refs/heads/t3/wave5-batch' }}
+          IS_BATCH: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/t3/wave5-batch') }}
         run: |
           set -euo pipefail
           run=true
-          if [ "$IS_WAVE5" = true ] && [ -n "$BEFORE" ] && [ "${BEFORE//0/}" != "" ] \
+          if [ "$IS_BATCH" = true ] && [ -n "$BEFORE" ] && [ "${BEFORE//0/}" != "" ] \
             && git fetch -q --depth=1 origin "$BEFORE"; then
             python3 scripts/root-gated-tests.py --dep-dirs rustkube-rt rustkube-kubelet-rt rk-csi-local > dirs.txt
             printf '%s\n' Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/root-tests.yml \

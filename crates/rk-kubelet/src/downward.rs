@@ -18,6 +18,9 @@ pub struct PodRuntimeFacts {
     pub node_cpu_millis: i64,
     /// Node allocatable memory bytes (default for unset `limits.memory`).
     pub node_memory_bytes: i64,
+    /// Node allocatable ephemeral storage bytes (default for unset
+    /// `limits.ephemeral-storage`).
+    pub node_ephemeral_storage_bytes: i64,
 }
 
 fn bracket_key<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
@@ -122,7 +125,7 @@ pub fn resource_field_value(
         quantity_of(&c.resources, "limits", res)
             .filter(|q| !q.is_zero())
             .or_else(|| {
-                matches!(res, "cpu" | "memory")
+                matches!(res, "cpu" | "memory" | "ephemeral-storage")
                     .then(|| {
                         pod.spec
                             .resources
@@ -151,14 +154,14 @@ pub fn resource_field_value(
                 .unwrap_or(1000);
             Ok(ceil_div(i128::from(milli), i128::from(div)).to_string())
         }
-        "memory" | "ephemeral-storage" => {
-            let bytes = q.and_then(|q| q.as_bytes_i64()).unwrap_or(
-                if which == "limits" && res == "memory" {
-                    facts.node_memory_bytes
-                } else {
-                    0
-                },
-            );
+        // Hugepages are never overcommitted, so upstream gives them no default.
+        _ if matches!(res, "memory" | "ephemeral-storage") || res.starts_with("hugepages-") => {
+            let default = match (which, res) {
+                ("limits", "memory") => facts.node_memory_bytes,
+                ("limits", "ephemeral-storage") => facts.node_ephemeral_storage_bytes,
+                _ => 0,
+            };
+            let bytes = q.and_then(|q| q.as_bytes_i64()).unwrap_or(default);
             let div = sel.divisor.as_bytes_i64().filter(|d| *d > 0).unwrap_or(1);
             Ok(ceil_div(i128::from(bytes), i128::from(div)).to_string())
         }
@@ -272,6 +275,57 @@ mod tests {
             resource_field_value(&pod, "app", &mem_sel, &facts).unwrap(),
             "16000000000"
         );
+    }
+
+    #[test]
+    fn ephemeral_storage_defaults_like_memory_and_hugepages_have_no_default() {
+        let list = |res: &str, q: &str| {
+            Some([(res.to_owned(), Quantity::parse(q).expect("quantity"))].into())
+        };
+        let mut pod = v1::Pod::default();
+        let mut hugepages = v1::Container {
+            name: "huge".to_owned(),
+            ..v1::Container::default()
+        };
+        hugepages.resources.limits = list("hugepages-2Mi", "5Mi");
+        hugepages.resources.requests = list("hugepages-2Mi", "4Mi");
+        let mut stored = v1::Container {
+            name: "stored".to_owned(),
+            ..v1::Container::default()
+        };
+        stored.resources.limits = list("ephemeral-storage", "64Mi");
+        pod.spec.containers = Some(vec![hugepages, stored]);
+        let facts = PodRuntimeFacts {
+            node_memory_bytes: 7,
+            node_ephemeral_storage_bytes: 20 << 30,
+            ..PodRuntimeFacts::default()
+        };
+        let value = |pod: &v1::Pod, container: &str, resource: &str, divisor: &str| {
+            let sel = v1::ResourceFieldSelector {
+                resource: resource.to_owned(),
+                divisor: Quantity::parse(divisor).expect("divisor"),
+                ..v1::ResourceFieldSelector::default()
+            };
+            resource_field_value(pod, container, &sel, &facts).expect("supported")
+        };
+        for (container, resource, divisor, want) in [
+            ("stored", "limits.ephemeral-storage", "1Mi", "64"),
+            ("huge", "limits.ephemeral-storage", "1Gi", "20"),
+            ("huge", "requests.ephemeral-storage", "1", "0"),
+            ("huge", "limits.hugepages-2Mi", "1Mi", "5"),
+            ("huge", "limits.hugepages-2Mi", "2Mi", "3"), // rounded up
+            ("huge", "requests.hugepages-2Mi", "0", "4194304"),
+            ("stored", "limits.hugepages-2Mi", "1", "0"),
+            ("stored", "requests.hugepages-1Gi", "1", "0"),
+        ] {
+            let got = value(&pod, container, resource, divisor);
+            assert_eq!(got, want, "{container} {resource} / {divisor}");
+        }
+        pod.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            limits: list("ephemeral-storage", "2Gi"),
+            ..v1::ResourceRequirements::default()
+        }));
+        assert_eq!(value(&pod, "huge", "limits.ephemeral-storage", "1Gi"), "2");
     }
 
     #[test]

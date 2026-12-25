@@ -625,8 +625,8 @@ impl<E: KubeletEnv> Kubelet<E> {
             device_switch,
             former_devices,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
-            userns: crate::userns::UserNsManager::new(
-                config.resources.pods,
+            userns: crate::userns::UserNsManager::with_range(
+                crate::userns::IdRange::from_host(config.resources.pods)?,
                 Arc::clone(&checkpoints),
             )?,
             shutdown: shutdown_rx.clone(),

@@ -11,6 +11,8 @@ Buckets:
   gap            upstream pass, RustKube fail            <- the signal
   gap-skip       upstream pass, RustKube skip            (RustKube lacks a prerequisite the spec probes)
   gap-missing    upstream pass, RustKube no result
+  by-design      upstream pass, RustKube fails at one exact check that asserts a deliberate difference
+                 (BY_DESIGN); any other failure of the same spec stays a gap
   both-pass / both-fail (venue) / both-skip / rk-only-pass / rk-fail-up-skip / up-missing / other
 Writes <out>/summary.txt (Markdown-formatted text for $GITHUB_STEP_SUMMARY), <out>/results.tsv,
 <out>/counts.json and <out>/rk-pass.txt (a candidate --baseline for later ratchets).
@@ -30,6 +32,23 @@ import xml.etree.ElementTree as ET
 STATES = ("pass", "fail", "skip", "missing")
 GAP_BUCKETS = ("gap", "gap-skip", "gap-missing")
 SUMMARY_LIST_CAP = 250
+# (spec name regex, failure message regex, why RustKube differs). The message names the failing v1.38.0
+# source line or its text, so a later step of the same spec, or a moved check, is reported as a gap again.
+BY_DESIGN = tuple((re.compile(n), re.compile(m), why) for n, m, why in (
+    (r"subPath should unmount if pod is (gracefully|force) deleted while kubelet is down",
+     r"storage/utils/utils\.go:149 ",
+     "looks for upstream's bind mounts under <pod>/volume-subpaths; RustKube hands the runtime a pinned "
+     "directory and makes no host mount for a subPath"),
+    (r"subPath should remount stale subpath bind mount",
+     r"subPath bind-mount target must exist",
+     "looks for upstream's bind mounts under <pod>/volume-subpaths; RustKube makes none that could go stale"),
+    (r"\(block volmode\)\] disruptive .* cleans up when the kubelet returns",
+     r"storage/utils/utils\.go:263 ",
+     "looks for upstream's symlinks under <pod>/volumeDevices; RustKube passes the device to the runtime"),
+    (r"after stopping the nfs-server and deleting the \((sleeping|active)\) client pod",
+     r"Expected an error to have occurred.*node/kubelet\.go:424 ",
+     "expects the pod to stay stuck while its NFS server is down; RustKube deletes it"),
+))
 DEFAULT_TITLE = "Extended e2e: RustKube vs upstream v1.38.0"
 DEFAULT_UP_LABEL = "Upstream (kind)"
 _SIG = re.compile(r"^\[(sig-[a-z-]+)\]")
@@ -103,6 +122,26 @@ def load_side(root, owners):
     return out
 
 
+def by_design(root, owners):
+    """{spec: why} for the planned specs whose failure is exactly a BY_DESIGN check."""
+    out = {}
+    for path in junit_files(root) if root and os.path.isdir(root) else []:
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError:
+            continue  # load_side warned
+        for tc in tree.getroot().iter("testcase"):
+            n = spec_name(tc.get("name") or "")
+            f = tc.find("failure")
+            if n not in owners or f is None:
+                continue
+            msg = " ".join(((f.get("message") or "") + " " + (f.text or "")).split()) + " "
+            why = next((w for nr, mr, w in BY_DESIGN if nr.search(n) and mr.search(msg)), None)
+            if why:
+                out[n] = why
+    return out
+
+
 def unmatched(root, wanted, rename=lambda n: n):
     """Names of the specs under `root` that ran (pass or fail) but are not in the plan. Both sides are
     focused on exactly the planned specs, so any entry means a name mismatch, not an extra spec."""
@@ -135,11 +174,12 @@ def bucket(rk, up):
     return "other"
 
 
-def compare(planned, rk, up, baseline=None):
+def compare(planned, rk, up, baseline=None, deliberate=None):
     rows = []
     for n in planned:
         r, u = rk.get(n, "missing"), up.get(n, "missing")
-        rows.append((n, u, r, bucket(r, u)))
+        b = bucket(r, u)
+        rows.append((n, u, r, "by-design" if b == "gap" and n in (deliberate or {}) else b))
     counts = collections.Counter(b for *_, b in rows)
     regressions = sorted(n for n in (baseline or ()) if n in planned and rk.get(n) != "pass")
     return rows, counts, regressions
@@ -150,7 +190,7 @@ def sig_of(name):
     return m.group(1) if m else "other"
 
 
-def render(rows, counts, regressions, meta, have_up, baseline_given, stray=()):
+def render(rows, counts, regressions, meta, have_up, baseline_given, stray=(), deliberate=None):
     L = [f"## {meta.get('title') or DEFAULT_TITLE} ({meta.get('tier', '?')} tier)", ""]
     if meta.get("note"):
         L += [meta["note"], ""]
@@ -168,7 +208,7 @@ def render(rows, counts, regressions, meta, have_up, baseline_given, stray=()):
     if stray:
         L.append(f"- **{len(stray)} specs ran under a name that is not in the plan: the buckets below do not count them**")
     L += ["", "| Bucket | Specs |", "|---|---:|"]
-    for b in GAP_BUCKETS + ("both-pass", "both-fail", "rk-fail-up-skip", "rk-only-pass", "both-skip",
+    for b in GAP_BUCKETS + ("by-design", "both-pass", "both-fail", "rk-fail-up-skip", "rk-only-pass", "both-skip",
                             "up-missing", "other"):
         if counts.get(b):
             L.append(f"| {'**' + b + '**' if b in GAP_BUCKETS else b} | {counts[b]} |")
@@ -180,6 +220,14 @@ def render(rows, counts, regressions, meta, have_up, baseline_given, stray=()):
         L += ["", f"### Gaps ({len(gaps)}; first {min(len(gaps), SUMMARY_LIST_CAP)}, full list in results.tsv)", ""]
         for n, u, r, b in sorted(gaps, key=lambda x: (sig_of(x[0]), x[0]))[:SUMMARY_LIST_CAP]:
             L.append(f"- `{b}` (rk {r}, upstream {u}): {n}")
+    chosen = collections.defaultdict(list)
+    for n, _, _, b in rows:
+        if b == "by-design":
+            chosen[(deliberate or {})[n]].append(n)
+    if chosen:
+        L += ["", f"### Deliberate differences ({sum(map(len, chosen.values()))}; not counted as gaps)", ""]
+        for why, names in sorted(chosen.items()):
+            L += [f"- {why}:"] + [f"  - {n}" for n in sorted(names)]
     no_ref = [n for n, u, r, _ in rows if have_up and u == "missing" and r == "fail"]
     if no_ref:
         L += ["", f"### RustKube failures without an upstream result ({len(no_ref)}; not counted as gaps)", ""]
@@ -217,12 +265,13 @@ def main(argv=None):
     if a.baseline and os.path.exists(a.baseline):
         with open(a.baseline, encoding="utf-8") as f:
             baseline = [x.strip() for x in f if x.strip() and not x.startswith("#")]
-    rows, counts, regressions = compare(planned, rk, up, baseline)
+    deliberate = by_design(a.rk, owners)
+    rows, counts, regressions = compare(planned, rk, up, baseline, deliberate)
     os.makedirs(a.out, exist_ok=True)
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note,
             "title": a.title, "up_label": a.up_label}
     with open(os.path.join(a.out, "summary.txt"), "w", encoding="utf-8") as f:
-        f.write(render(rows, counts, regressions, meta, have_up, baseline is not None, stray))
+        f.write(render(rows, counts, regressions, meta, have_up, baseline is not None, stray, deliberate))
     with open(os.path.join(a.out, "results.tsv"), "w", encoding="utf-8") as f:
         f.write("bucket\tupstream\trustkube\tsig\tspec\n")
         for n, u, r, b in sorted(rows, key=lambda x: (x[3], x[0])):

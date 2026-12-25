@@ -7,9 +7,10 @@
 //!
 //! State invariants:
 //!
-//! * ranges are `[FIRST_ID + n * IDS_PER_POD, …)` for a slot `n <
-//!   max_pods`: they never include host ID 0..65535 and two pods never share
-//!   or overlap a range;
+//! * ranges are `[FIRST_ID + n * IDS_PER_POD, …)` for a slot `n` of the node's
+//!   [`IdRange`] (by default `n < max_pods`, otherwise the host's subordinate
+//!   IDs of user `kubelet`): they never include host ID 0..65535 and two pods
+//!   never share or overlap a range;
 //! * a pod keeps its range for its whole life: the mapping is checkpointed
 //!   (`userns_state`) **before** it is handed out, and a restarted kubelet
 //!   re-reads it, so a pod's files are never re-interpreted under another
@@ -40,10 +41,157 @@ pub const IDS_PER_POD: u32 = 65_536;
 /// 0..65535 range is never mapped into a pod.
 pub const FIRST_ID: u32 = 65_536;
 
+/// Upstream `kubeletUser`: the user whose subordinate IDs the pods get.
+#[cfg(any(target_os = "linux", test))]
+const KUBELET_USER: &str = "kubelet";
+
+/// The slots this node may hand out: `first..first + len`. A slot is counted
+/// from [`FIRST_ID`] whatever the range, so a checkpointed one always means the
+/// same host IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdRange {
+    first: u32,
+    len: u32,
+}
+
+impl IdRange {
+    /// The range of a node without configured subordinate IDs.
+    #[must_use]
+    pub const fn for_max_pods(max_pods: u32) -> Self {
+        Self {
+            first: 0,
+            len: max_pods,
+        }
+    }
+
+    /// `length` host IDs from `first_id` on, checked as upstream `MakeUserNsManager` does.
+    ///
+    /// # Errors
+    /// The range is not aligned to [`IDS_PER_POD`], includes the host's own
+    /// 0..65535, ends past the last ID the kernel maps or is too small for `max_pods`.
+    pub fn new(first_id: u32, length: u32, max_pods: u32) -> Result<Self> {
+        let bad = |why: String| Err(err(ErrorKind::Invalid, format!("kubelet mappings: {why}")));
+        if !first_id.is_multiple_of(IDS_PER_POD) || first_id < FIRST_ID {
+            return bad(format!(
+                "assigned ID {first_id} must be a multiple of {IDS_PER_POD} and at least {FIRST_ID}"
+            ));
+        }
+        if first_id.checked_add(length).is_none() {
+            return bad(format!(
+                "assigned ID {first_id} with assigned IDs length {length} ends past the last mappable ID"
+            ));
+        }
+        if !length.is_multiple_of(IDS_PER_POD) {
+            return bad(format!(
+                "assigned IDs length {length} is not a multiple of {IDS_PER_POD}"
+            ));
+        }
+        let len = length / IDS_PER_POD;
+        if len < max_pods {
+            return bad(format!(
+                "assigned IDs are not enough to support {max_pods} pods"
+            ));
+        }
+        Ok(Self {
+            first: first_id / IDS_PER_POD - 1,
+            len,
+        })
+    }
+
+    /// Upstream `getKubeletMappings`: the subordinate IDs the host assigns to
+    /// user `kubelet` (`/etc/subuid` and `/etc/subgid`, read through
+    /// `getsubids`), or the default without that user or tool.
+    ///
+    /// # Errors
+    /// The user exists and its IDs cannot be read, differ between uids and
+    /// gids, or are not usable: other software may own the default range then.
+    pub fn from_host(max_pods: u32) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            // Both may ask a directory server (nsswitch `passwd` / `subid`).
+            const TIMEOUT: core::time::Duration = core::time::Duration::from_secs(30);
+            Self::from_tools(max_pods, |program, args| {
+                let mut cmd = std::process::Command::new(program);
+                cmd.args(args);
+                let out = crate::volumes_local::command_output_with_timeout(&mut cmd, TIMEOUT)?;
+                Ok((
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                ))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self::for_max_pods(max_pods))
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn from_tools(
+        max_pods: u32,
+        run: impl Fn(&str, &[&str]) -> std::io::Result<(Option<i32>, String)>,
+    ) -> Result<Self> {
+        let bad = |why: String| err(ErrorKind::Invalid, format!("kubelet mappings: {why}"));
+        // `None`: the tool is not installed.
+        let tool = |program: &str, args: &[&str]| match run(program, args) {
+            Ok(out) => Ok(Some(out)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(bad(format!("cannot run {program}: {e}"))),
+        };
+        match tool("getent", &["passwd", KUBELET_USER])? {
+            Some((Some(0), _)) => {}
+            // getent(1): 2 = no such entry.
+            None | Some((Some(2), _)) => return Ok(Self::for_max_pods(max_pods)),
+            Some((code, _)) => {
+                return Err(bad(format!(
+                    "looking up user {KUBELET_USER:?} via getent: exit code {code:?}"
+                )));
+            }
+        }
+        let ids = |kind: &str, args: &[&str]| match tool("getsubids", args)? {
+            None => Ok(None),
+            Some((Some(0), out)) => Ok(Some(out)),
+            Some((code, _)) => Err(bad(format!(
+                "error retrieving additional {kind} for user {KUBELET_USER:?}: exit code {code:?}"
+            ))),
+        };
+        let Some(uids) = ids("uids", &[KUBELET_USER])? else {
+            return Ok(Self::for_max_pods(max_pods));
+        };
+        if ids("gids", &["-g", KUBELET_USER])?.as_ref() != Some(&uids) {
+            return Err(bad(format!(
+                "mismatched subuids and subgids for user {KUBELET_USER:?}"
+            )));
+        }
+        let (first_id, length) = parse_getsubids(&uids).ok_or_else(|| {
+            bad(format!(
+                "want one getsubids line `0: {KUBELET_USER} <first> <count>`, got {uids:?}"
+            ))
+        })?;
+        Self::new(first_id, length, max_pods)
+    }
+
+    fn contains(self, slot: u32) -> bool {
+        slot.checked_sub(self.first).is_some_and(|n| n < self.len)
+    }
+}
+
+/// Upstream `parseGetSubIdsOutput`: exactly one line, `0: kubelet 65536 7208960`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_getsubids(out: &str) -> Option<(u32, u32)> {
+    let line = out.trim_matches('\n');
+    if line.contains('\n') {
+        return None;
+    }
+    let mut parts = line.split_whitespace().skip(2);
+    let ids = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some(ids)
+}
+
 /// See the module documentation.
 #[derive(Debug)]
 pub struct UserNsManager {
-    max_pods: u32,
+    range: IdRange,
     store: Arc<CheckpointDir>,
     /// Serialises checkpoint writers so `used` is never held across blocking `fsync`.
     io_lock: Mutex<()>,
@@ -51,7 +199,7 @@ pub struct UserNsManager {
     used: Mutex<BTreeMap<String, u32>>,
 }
 
-fn decode(raw: &[u8], max_pods: u32) -> Option<BTreeMap<String, u32>> {
+fn decode(raw: &[u8], range: IdRange) -> Option<BTreeMap<String, u32>> {
     let text = core::str::from_utf8(raw).ok()?;
     let mut lines = text.lines();
     if lines.next()? != "v1" {
@@ -62,7 +210,7 @@ fn decode(raw: &[u8], max_pods: u32) -> Option<BTreeMap<String, u32>> {
     for line in lines {
         let (uid, slot) = line.split_once('\t')?;
         let slot: u32 = slot.parse().ok()?;
-        if uid.is_empty() || slot >= max_pods || !slots.insert(slot) {
+        if uid.is_empty() || !range.contains(slot) || !slots.insert(slot) {
             return None;
         }
         out.insert(uid.to_owned(), slot);
@@ -71,24 +219,32 @@ fn decode(raw: &[u8], max_pods: u32) -> Option<BTreeMap<String, u32>> {
 }
 
 impl UserNsManager {
+    /// [`Self::with_range`] on a node without configured subordinate IDs.
+    ///
+    /// # Errors
+    /// See [`Self::with_range`].
+    pub fn new(max_pods: u32, store: Arc<CheckpointDir>) -> Result<Self> {
+        Self::with_range(IdRange::for_max_pods(max_pods), store)
+    }
+
     /// Builds the manager, resuming from the checkpoint in `store`.
     ///
     /// # Errors
-    /// An unreadable or corrupt checkpoint: handing out ranges without
-    /// knowing which are in use could map two pods onto the same IDs, so
-    /// the kubelet refuses to start instead.
-    pub fn new(max_pods: u32, store: Arc<CheckpointDir>) -> Result<Self> {
+    /// An unreadable or corrupt checkpoint, or a pod recorded outside
+    /// `range`: handing out ranges without knowing which are in use could map
+    /// two pods onto the same IDs, so the kubelet refuses to start instead.
+    pub fn with_range(range: IdRange, store: Arc<CheckpointDir>) -> Result<Self> {
         let used = match store.load(USERNS_FILE)? {
-            Some(raw) => decode(&raw, max_pods).ok_or_else(|| {
+            Some(raw) => decode(&raw, range).ok_or_else(|| {
                 err(
                     ErrorKind::Invalid,
-                    "user namespace checkpoint is corrupt or exceeds max pods",
+                    "user namespace checkpoint is corrupt, exceeds max pods or lies outside the configured kubelet mappings",
                 )
             })?,
             None => BTreeMap::new(),
         };
         Ok(Self {
-            max_pods,
+            range,
             store,
             io_lock: Mutex::new(()),
             used: Mutex::new(used),
@@ -96,11 +252,11 @@ impl UserNsManager {
     }
 
     /// The slot the search for `uid`'s range starts at.
-    fn first_slot(uid: &str, max_pods: u32) -> u32 {
+    fn first_slot(uid: &str, range: IdRange) -> u32 {
         let mut hash = DefaultHasher::new();
         hash.write(uid.as_bytes());
-        let slot = hash.finish() % u64::from(max_pods.max(1));
-        u32::try_from(slot).unwrap_or(0)
+        let slot = hash.finish() % u64::from(range.len.max(1));
+        range.first + u32::try_from(slot).unwrap_or(0)
     }
 
     fn mapping(slot: u32) -> Result<UserNsMapping> {
@@ -143,9 +299,9 @@ impl UserNsManager {
                 return Self::mapping(*slot);
             }
             let taken: BTreeSet<u32> = used.values().copied().collect();
-            let first = Self::first_slot(uid, self.max_pods);
-            let slot = (first..self.max_pods)
-                .chain(0..first)
+            let first = Self::first_slot(uid, self.range);
+            let slot = (first..self.range.first + self.range.len)
+                .chain(self.range.first..first)
                 .find(|s| !taken.contains(s))
                 .ok_or_else(|| {
                     err(
@@ -454,6 +610,85 @@ mod tests {
         m.retain(&HashSet::from(["b".to_owned(), "c".to_owned()]));
         assert_eq!(m.get("a"), None);
         assert_eq!((m.get("b"), m.get("c")), (Some(b), Some(c)));
+    }
+
+    /// Answers for `getent`, `getsubids kubelet` and `getsubids -g kubelet`.
+    type Tool<'a> = Option<(i32, &'a str)>;
+
+    fn from_tools(getent: Tool<'_>, uids: Tool<'_>, gids: Tool<'_>) -> Result<IdRange> {
+        IdRange::from_tools(110, |program, args| {
+            let answer = match (program, args) {
+                ("getent", ["passwd", "kubelet"]) => getent,
+                ("getsubids", ["kubelet"]) => uids,
+                ("getsubids", ["-g", "kubelet"]) => gids,
+                other => panic!("unexpected command {other:?}"),
+            };
+            answer
+                .map(|(code, out)| (Some(code), out.to_owned()))
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        })
+    }
+
+    const USER: Tool<'static> = Some((0, "kubelet:x:999:999::/:/usr/sbin/nologin\n"));
+
+    /// Upstream `getKubeletMappings`.
+    #[test]
+    fn the_hosts_subordinate_ids_are_the_range() {
+        let default = IdRange::for_max_pods(110);
+        // No getent, no such user or no getsubids: not configured.
+        assert_eq!(from_tools(None, None, None).unwrap(), default);
+        assert_eq!(from_tools(Some((2, "")), None, None).unwrap(), default);
+        assert_eq!(from_tools(USER, None, None).unwrap(), default);
+
+        let ids = Some((0, "0: kubelet 2147483648 7208960\n"));
+        let range = from_tools(USER, ids, ids).unwrap();
+        let store = Arc::new(CheckpointDir::in_memory());
+        let m = UserNsManager::with_range(range, Arc::clone(&store)).unwrap();
+        let starts: BTreeSet<u32> = (0..110)
+            .map(|i| m.get_or_create(&format!("pod-{i}")).unwrap().host_start)
+            .collect();
+        let all: BTreeSet<u32> = (0..110).map(|n| 2_147_483_648 + n * IDS_PER_POD).collect();
+        assert_eq!(starts, all);
+        assert!(m.get_or_create("one more").is_err());
+        let first = m.get("pod-0");
+        drop(m);
+        let m = UserNsManager::with_range(range, Arc::clone(&store)).unwrap();
+        assert_eq!(m.get("pod-0"), first);
+        // The pods still own those IDs: another range cannot take over.
+        assert!(UserNsManager::with_range(default, store).is_err());
+    }
+
+    /// A configured host whose IDs cannot be used refuses to start: its
+    /// default range may belong to other software.
+    #[test]
+    fn unusable_subordinate_ids_refuse_to_start() {
+        let ids = Some((0, "0: kubelet 65536 7208960\n"));
+        assert!(from_tools(USER, ids, ids).is_ok());
+        for (getent, uids, gids) in [
+            (Some((1, "")), ids, ids),
+            (USER, Some((1, "")), ids),
+            (USER, ids, Some((1, ""))),
+            (USER, ids, None),
+            (USER, ids, Some((0, "0: kubelet 131072 7208960\n"))),
+        ] {
+            assert!(from_tools(getent, uids, gids).is_err(), "{uids:?} {gids:?}");
+        }
+        for out in [
+            "",
+            "0: kubelet 65536\n",
+            "0: kubelet 65536 7208960 1\n",
+            "0: kubelet x 7208960\n",
+            "0: kubelet 65536 7208960\n1: kubelet 7274496 7208960\n",
+            // Unaligned, the host's own IDs, too few, past the last ID.
+            "0: kubelet 65537 7208960\n",
+            "0: kubelet 0 7208960\n",
+            "0: kubelet 65536 7208961\n",
+            "0: kubelet 65536 7143424\n",
+            "0: kubelet 4287758336 7208960\n",
+        ] {
+            let ids = Some((0, out));
+            assert!(from_tools(USER, ids, ids).is_err(), "{out:?}");
+        }
     }
 
     #[test]

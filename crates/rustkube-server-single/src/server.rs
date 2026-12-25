@@ -2046,6 +2046,9 @@ where
                 "started",
                 format!("node={}", log::quote_value(&config.node_name)),
             );
+            if kubelet.fake.is_none() {
+                bg_tasks.push(crate::iptables_hint::spawn(bg_shutdown.signal()));
+            }
             bg_tasks.extend(spawn_embedded_network(
                 &config,
                 &loopback,
@@ -4146,6 +4149,9 @@ where
                     "started",
                     format!("node={}", log::quote_value(&config.node_name)),
                 );
+                if kubelet.fake.is_none() {
+                    tasks.push(crate::iptables_hint::spawn(bg_signal.clone()));
+                }
                 break;
             }
             Err(e) => {

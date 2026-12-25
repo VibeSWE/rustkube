@@ -147,9 +147,10 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             // the payload rely on; no volume may shadow any part of it.
             return bad("mount container_path must not be /proc or below it");
         }
-        if crate::launch::is_cgroup_view_path(Path::new(&m.container_path)) {
+        if crate::launch::refuses_cgroup_view_path(Path::new(&m.container_path), s.privileged) {
             // The container's read-only `cgroup2` view (`/sys/fs/cgroup`) is
-            // never covered by a volume (the launcher re-checks after resolution).
+            // only ever replaced by a privileged container's volume (the
+            // launcher re-checks after resolution).
             return bad("mount container_path must not cover /sys/fs/cgroup");
         }
         if m.non_recursive_read_only && !m.read_only {
@@ -2423,6 +2424,16 @@ mod tests {
             validate_container_spec(&s, Isolation::Full).unwrap_err()
         };
         assert!(e.1.contains("/sys/fs/cgroup"), "{}", e.1);
+        // A privileged container may replace the view as a whole (upstream's
+        // AppArmor loader mounts the host's `/sys` at `/sys`).
+        let mut p = s.clone();
+        p.privileged = true;
+        for whole in ["/sys", "/sys/fs", "/sys/fs/cgroup"] {
+            p.mounts = vec![mount(whole)];
+            validate_container_spec(&p, Isolation::Full).unwrap();
+        }
+        p.mounts = vec![mount("/sys/fs/cgroup/cpu.max")];
+        validate_container_spec(&p, Isolation::Full).unwrap_err();
 
         // Intel GPU plugin allocation shape: card + render nodes plus colon-bearing
         // `/dev/dri/by-path/...` aliases pass device validation alongside a rootfs.

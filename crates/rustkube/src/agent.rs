@@ -4622,6 +4622,9 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     // table goes, or the agent does not start.
     retire_disabled_proxy_table(&cfg).await?;
     kubelet.start().await?;
+    if !kubelet.is_fake {
+        drop(rustkube_server_single::iptables_hint::spawn(bg.signal()));
+    }
     let loopback_ports = loopback.start_or_rollback(&cfg, &kubelet, &bg).await?;
     if let Some(r) = &route {
         r.learn_from(client.clone(), bg.signal());
@@ -5349,6 +5352,15 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// `volumes_in_use` clears before the disk record a restart reads: waits for both.
+    async fn until_released(mgr: &impl rk_kubelet::volumes::VolumeManager, data_dir: &Path) {
+        let read = || rustkube_server_single::csi::recorded_csi_publications(data_dir);
+        until("stage released and its record persisted", || {
+            mgr.volumes_in_use().is_empty() && read().is_ok_and(|p| p.is_empty())
+        })
+        .await;
     }
 
     /// F-245: on a dual-stack Node with an IPv4-only configured gate, new
@@ -7339,10 +7351,7 @@ mod tests {
             .await
             .expect("join")
             .expect("teardown");
-        until("stage released after unpublish", || {
-            mgr.volumes_in_use().is_empty()
-        })
-        .await;
+        until_released(&*mgr, &tmp.path().join("adopt")).await;
         restart(false, true).expect("nothing left to abandon after teardown");
         no_csi().expect("--no-local-csi starts after teardown");
         let held = unavailable().expect("CSI volumes held once nothing is recorded");
@@ -7522,13 +7531,7 @@ mod tests {
             .await
             .expect("join")
             .expect("teardown");
-        // `volumes_in_use` clears before the disk record the restart reads: wait for both.
-        until("stage released and its record persisted", || {
-            mgr.volumes_in_use().is_empty()
-                && rustkube_server_single::csi::recorded_csi_publications(&failed.data_dir)
-                    .is_ok_and(|pubs| pubs.is_empty())
-        })
-        .await;
+        until_released(&*mgr, &failed.data_dir).await;
         drop(mgr);
         Box::pin(external_stack_runs(
             failed,

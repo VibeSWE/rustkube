@@ -114,6 +114,7 @@ pub mod ids;
 pub mod isoledger;
 pub mod journal;
 pub mod launch;
+mod launch_cgroup_view;
 pub mod oom;
 pub mod pleg;
 #[cfg(test)]
