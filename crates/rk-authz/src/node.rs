@@ -278,6 +278,11 @@ fn visit_pod_sources(pod: &Pod, mut f: impl FnMut(PodRefKind<'_>) -> bool) -> bo
                 }
             }
         }
+        if let Some(r) = src.iscsi.as_ref().and_then(|i| i.secret_ref.as_ref()) {
+            if !f(PodRefKind::Secret(&r.name)) {
+                return false;
+            }
+        }
         if let Some(pvc) = &src.persistent_volume_claim {
             if !f(PodRefKind::Pvc(&pvc.claim_name)) {
                 return false;
@@ -865,7 +870,8 @@ impl NodeGraph {
     /// Adds or replaces `pv`: its `spec.claimRef` (only with a non-empty
     /// uid) and its **node-side** CSI secrets (`nodeStageSecretRef`,
     /// `nodePublishSecretRef`, `nodeExpandSecretRef`; the controller-side
-    /// refs are consumed by the external CSI controller, never a kubelet).
+    /// refs are consumed by the external CSI controller, never a kubelet) or
+    /// its iSCSI CHAP secret (in the claim's namespace unless it names one).
     pub fn upsert_pv(&self, pv: &PersistentVolume) {
         let claim = pv
             .spec
@@ -892,6 +898,17 @@ impl NodeGraph {
                 if !r.name.is_empty() && !secrets.contains(&e) {
                     secrets.push(e);
                 }
+            }
+        }
+        let iscsi = pv.spec.persistent_volume_source.iscsi.as_ref();
+        if let Some(r) = iscsi.and_then(|i| i.secret_ref.as_ref()) {
+            if !r.name.is_empty() {
+                let namespace = if r.namespace.is_empty() {
+                    claim.0.clone()
+                } else {
+                    r.namespace.clone()
+                };
+                secrets.push((namespace, r.name.clone()));
             }
         }
         let info = PvInfo {
@@ -1764,6 +1781,48 @@ mod tests {
         graph.delete_pv("pv1");
         assert!(!has_secret(&graph, "a", "drivers", "node-publish"));
         assert!(!graph.has_path("a", GraphObject::PersistentVolume { name: "pv1" }));
+    }
+
+    /// The CHAP secret of an iSCSI volume: from the claim's namespace unless
+    /// the PV names one, or from the pod's for an inline volume.
+    #[test]
+    fn iscsi_chap_secrets_are_readable_by_the_pods_node_only() {
+        let graph = Arc::new(NodeGraph::new());
+        let iscsi_pv = |secret_ns: &str| {
+            let mut pv = csi_pv("pv1", ("ns", "claim", "u1"));
+            pv.spec.persistent_volume_source.csi = None;
+            pv.spec.persistent_volume_source.iscsi =
+                Some(Box::new(rk_api_core::ISCSIPersistentVolumeSource {
+                    secret_ref: sref(secret_ns, "chap"),
+                    ..rk_api_core::ISCSIPersistentVolumeSource::default()
+                }));
+            pv
+        };
+        let mut p = pod("ns", "p", "a", "s", "claim");
+        for secret in ["inline-chap", "second-chap"] {
+            p.spec.volumes.push(rk_api_core::Volume {
+                name: secret.to_owned(),
+                volume_source: rk_api_core::VolumeSource {
+                    iscsi: Some(Box::new(rk_api_core::ISCSIVolumeSource {
+                        secret_ref: Some(Box::new(rk_api_core::LocalObjectReference {
+                            name: secret.to_owned(),
+                        })),
+                        ..rk_api_core::ISCSIVolumeSource::default()
+                    })),
+                    ..rk_api_core::VolumeSource::default()
+                },
+            });
+        }
+        graph.upsert_pod(&p);
+        graph.upsert_pvc(&bound_pvc("ns", "claim", "u1", "pv1", "Bound"));
+        graph.upsert_pv(&iscsi_pv(""));
+        assert!(has_secret(&graph, "a", "ns", "chap"));
+        assert!(has_secret(&graph, "a", "ns", "inline-chap"));
+        assert!(has_secret(&graph, "a", "ns", "second-chap"));
+        assert!(!has_secret(&graph, "b", "ns", "chap"));
+        graph.upsert_pv(&iscsi_pv("storage"));
+        assert!(has_secret(&graph, "a", "storage", "chap"));
+        assert!(!has_secret(&graph, "a", "ns", "chap"));
     }
 
     #[test]

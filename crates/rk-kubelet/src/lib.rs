@@ -130,6 +130,11 @@ pub mod volume_expansion;
 pub mod volume_metrics;
 pub mod volumes;
 pub(crate) mod volumes_empty_dir;
+pub(crate) mod volumes_iscsi;
+#[cfg(target_os = "linux")]
+pub(crate) mod volumes_iscsi_mount;
+#[cfg(target_os = "linux")]
+pub(crate) mod volumes_iscsi_session;
 pub(crate) mod volumes_items;
 #[cfg(target_os = "linux")]
 pub(crate) mod volumes_local;

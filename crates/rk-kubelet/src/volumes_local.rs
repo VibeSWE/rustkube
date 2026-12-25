@@ -153,6 +153,8 @@ impl Marker {
 #[derive(Debug, Default)]
 pub(crate) struct LocalVolumes {
     inner: Mutex<BTreeMap<LocalKey, LocalState>>,
+    /// The node's `iscsi` volumes.
+    pub(crate) iscsi: crate::volumes_iscsi_mount::InUse,
 }
 
 /// Teardown context needed to release markers and unmount idle global mounts.
@@ -251,7 +253,7 @@ fn open_source(lv: &LocalVolume) -> Result<(OwnedFd, FileType)> {
     Ok((fd, FileType::from_raw_mode(st.st_mode)))
 }
 
-fn open_dir_path(path: &Path) -> Result<OwnedFd> {
+pub(crate) fn open_dir_path(path: &Path) -> Result<OwnedFd> {
     open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -260,7 +262,7 @@ fn open_dir_path(path: &Path) -> Result<OwnedFd> {
     .map_err(|e| local_err(format!("open directory {}: {e}", path.display())))
 }
 
-fn open_dir_at(parent: impl AsFd, name: &str) -> Result<OwnedFd> {
+pub(crate) fn open_dir_at(parent: impl AsFd, name: &str) -> Result<OwnedFd> {
     openat(
         parent,
         name,
@@ -308,7 +310,7 @@ pub(crate) fn pin_staging(parent: &File, name: &str) -> Result<OwnedFd> {
     .map_err(|e| local_err(format!("pin staging {name:?}: {e}")))
 }
 
-fn detach_staging_if_mounted(parent: &File, name: &str) -> Result<()> {
+pub(crate) fn detach_staging_if_mounted(parent: &File, name: &str) -> Result<()> {
     let dir = match openat(
         parent,
         name,
@@ -333,7 +335,7 @@ fn global_mount_path(kubelet_root: &Path, pv_name: &str) -> Result<PathBuf> {
     Ok(kubelet_root.join(GLOBAL_MOUNT_SUBDIR).join(pv_name))
 }
 
-fn read_marker_names(dir: &File) -> Result<Vec<String>> {
+pub(crate) fn read_marker_names(dir: &File) -> Result<Vec<String>> {
     let mut buf = vec![core::mem::MaybeUninit::<u8>::uninit(); 4096];
     let mut names = Vec::new();
     let mut it = RawDir::new(dir, &mut buf);
@@ -351,7 +353,8 @@ fn read_marker_names(dir: &File) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn read_marker_file(dir: &File, name: &str) -> Result<Option<Marker>> {
+/// The contents of marker `name`, `None` if there is no such marker.
+pub(crate) fn read_marker_bytes(dir: &File, name: &str) -> Result<Option<Vec<u8>>> {
     let fd = match openat(
         dir,
         name,
@@ -366,12 +369,24 @@ fn read_marker_file(dir: &File, name: &str) -> Result<Option<Marker>> {
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)
         .map_err(|e| local_err(format!("read local marker {name:?}: {e}")))?;
-    Marker::parse(&bytes)
-        .map(Some)
-        .ok_or_else(|| local_err(format!("malformed local marker {name:?}")))
+    Ok(Some(bytes))
+}
+
+fn read_marker_file(dir: &File, name: &str) -> Result<Option<Marker>> {
+    read_marker_bytes(dir, name)?
+        .map(|bytes| {
+            Marker::parse(&bytes)
+                .ok_or_else(|| local_err(format!("malformed local marker {name:?}")))
+        })
+        .transpose()
 }
 
 fn write_marker_file(dir: &File, name: &str, marker: &Marker) -> Result<()> {
+    write_marker_bytes(dir, name, &marker.encode())
+}
+
+/// Replaces marker `name` atomically and durably.
+pub(crate) fn write_marker_bytes(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
     let tmp = format!(".{name}.tmp");
     match unlinkat(dir, tmp.as_str(), AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => {}
@@ -389,7 +404,7 @@ fn write_marker_file(dir: &File, name: &str, marker: &Marker) -> Result<()> {
     )
     .map_err(|e| local_err(format!("create local marker {name:?}: {e}")))?;
     let mut file = File::from(fd);
-    file.write_all(&marker.encode())
+    file.write_all(bytes)
         .map_err(|e| local_err(format!("write local marker {name:?}: {e}")))?;
     file.sync_all()
         .map_err(|e| local_err(format!("fsync local marker {name:?}: {e}")))?;
@@ -400,7 +415,7 @@ fn write_marker_file(dir: &File, name: &str, marker: &Marker) -> Result<()> {
     Ok(())
 }
 
-fn remove_marker_file(dir: &File, name: &str) -> Result<()> {
+pub(crate) fn remove_marker_file(dir: &File, name: &str) -> Result<()> {
     match unlinkat(dir, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(local_err(format!("remove local marker {name:?}: {e}"))),
@@ -408,6 +423,20 @@ fn remove_marker_file(dir: &File, name: &str) -> Result<()> {
 }
 
 fn scan_markers(pods_dir: &Path) -> Result<Vec<(String, String, Marker)>> {
+    scan_marker_files(pods_dir, LOCAL_MARKERS_DIR)?
+        .into_iter()
+        .map(|(pod, name, bytes)| match Marker::parse(&bytes) {
+            Some(marker) => Ok((pod, name, marker)),
+            None => Err(local_err(format!("malformed local marker {name:?}"))),
+        })
+        .collect()
+}
+
+/// Every marker `<pods_dir>/<pod>/<sub>/<volume>` as `(pod, volume, contents)`.
+pub(crate) fn scan_marker_files(
+    pods_dir: &Path,
+    sub: &str,
+) -> Result<Vec<(String, String, Vec<u8>)>> {
     let mut out = Vec::new();
     let rd = match std::fs::read_dir(pods_dir) {
         Ok(rd) => rd,
@@ -422,7 +451,7 @@ fn scan_markers(pods_dir: &Path) -> Result<Vec<(String, String, Marker)>> {
         if pod.starts_with('.') || !valid_component(&pod) {
             continue;
         }
-        let dir = entry.path().join(LOCAL_MARKERS_DIR);
+        let dir = entry.path().join(sub);
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -446,9 +475,7 @@ fn scan_markers(pods_dir: &Path) -> Result<Vec<(String, String, Marker)>> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(local_err(format!("read local marker {name:?}: {e}"))),
             };
-            let marker = Marker::parse(&bytes)
-                .ok_or_else(|| local_err(format!("malformed local marker {name:?}")))?;
-            out.push((pod.clone(), name, marker));
+            out.push((pod.clone(), name, bytes));
         }
     }
     Ok(out)
@@ -572,16 +599,81 @@ pub(crate) fn command_output_with_timeout(
     })
 }
 
+/// How much of each end of a device must be readable before it may count as
+/// empty: every signature `blkid` looks for is inside.
+const PROBE_SPAN: u64 = 2 * 1024 * 1024;
+
+/// Reads both ends of `device`, and returns it open: while it is, `blkid`
+/// sees the device just read.
+fn open_readable(device: &str) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(device)?;
+    let size = file.seek(SeekFrom::End(0))?;
+    if size == 0 {
+        return Err(Error::other("the device has no size"));
+    }
+    for start in [0, size.saturating_sub(PROBE_SPAN)] {
+        file.seek(SeekFrom::Start(start))?;
+        let want = PROBE_SPAN.min(size);
+        let got = std::io::copy(&mut (&file).take(want), &mut std::io::sink())?;
+        if got != want {
+            return Err(Error::other(format!("read {got} of {want} bytes")));
+        }
+    }
+    Ok(file)
+}
+
+/// The filesystem on `device`; `None` only when it is certain that there is
+/// nothing, because the caller then formats the device.
+///
+/// `blkid` alone (upstream `GetDiskFormat`) cannot tell: it also exits with 2
+/// for a device it could not open or read, and a disk that was just attached
+/// has a device node some milliseconds before the kernel lets it be opened.
 pub(crate) fn probe_block_fs(device: &str) -> Result<Option<String>> {
+    let readable =
+        open_readable(device).map_err(|e| local_err(format!("probe filesystem {device}: {e}")))?;
     let mut cmd = Command::new("blkid");
-    cmd.args(["-p", "-o", "value", "-s", "TYPE", device]);
+    cmd.args(["-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", device]);
     let output = command_output_with_timeout(&mut cmd, PROBE_FS_TIMEOUT)
         .map_err(|e| local_err(format!("probe filesystem {device}: run blkid: {e}")))?;
-    if !output.status.success() {
-        return Ok(None);
+    drop(readable);
+    let said = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(2) && !said.trim().is_empty() {
+        return Err(local_err(format!(
+            "probe filesystem {device}: {}",
+            said.trim()
+        )));
     }
-    let fs = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    Ok((!fs.is_empty()).then_some(fs))
+    read_blkid(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stdout),
+    )
+    .map_err(|why| local_err(format!("probe filesystem {device}: {why}")))
+}
+
+/// What `blkid -p -o export` said. Exit code 2 means nothing was found; any
+/// other failure (8: contradictory signatures) says nothing about the data.
+fn read_blkid(code: Option<i32>, stdout: &str) -> std::result::Result<Option<String>, String> {
+    match code {
+        Some(0) => {}
+        Some(2) => return Ok(None),
+        Some(code) => return Err(format!("blkid exited with {code}")),
+        None => return Err("blkid was killed".to_owned()),
+    }
+    let value = |key: &str| {
+        stdout
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, v)| k.trim() == key && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    match (value("TYPE"), value("PTTYPE")) {
+        (Some(fs), _) => Ok(Some(fs)),
+        (None, Some(table)) => Err(format!(
+            "the device has a {table} partition table; it is not formatted"
+        )),
+        (None, None) => Err("blkid reported neither a filesystem nor its absence".to_owned()),
+    }
 }
 
 pub(crate) fn format_block_device(device: &str, fs_type: &str) -> Result<()> {
@@ -695,7 +787,7 @@ fn unmount_global_mount(kubelet_root: &Path, pv_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn fs_group_policy(policy: &str) -> FsGroupChangePolicy {
+pub(crate) fn fs_group_policy(policy: &str) -> FsGroupChangePolicy {
     if policy == "OnRootMismatch" {
         FsGroupChangePolicy::OnRootMismatch
     } else {
@@ -754,7 +846,7 @@ fn warn_already_mounted(
     );
 }
 
-fn rollback_failure(rollback: Result<()>, cause: Error) -> Error {
+pub(crate) fn rollback_failure(rollback: Result<()>, cause: Error) -> Error {
     match rollback {
         Ok(()) => cause,
         Err(rb) => local_err(format!("{cause}; rollback failed: {rb}")),
@@ -1226,6 +1318,45 @@ mod tests {
             select_block_fs(Some("ext4"), "xfs"),
             ("xfs".to_owned(), false)
         );
+    }
+
+    /// `blkid` exits with 2 ("nothing found") for these too, and the caller
+    /// would format a disk that holds data.
+    #[test]
+    fn a_device_that_cannot_be_read_is_never_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty = dir.path().join("no-size");
+        std::fs::write(&empty, "").expect("write");
+        let unreadable = dir.path().to_path_buf();
+        for device in [dir.path().join("missing"), empty, unreadable] {
+            let device = device.to_str().expect("utf-8");
+            assert!(probe_block_fs(device).is_err(), "{device}");
+        }
+        for len in [512, PROBE_SPAN + 512, 3 * PROBE_SPAN] {
+            let disk = dir.path().join("disk");
+            std::fs::File::create(&disk)
+                .and_then(|f| f.set_len(len))
+                .expect("disk");
+            open_readable(disk.to_str().expect("utf-8")).expect("a readable disk");
+        }
+    }
+
+    /// Only a device `blkid` found empty may be formatted.
+    #[test]
+    fn only_a_certainly_empty_device_reads_as_unformatted() {
+        assert_eq!(read_blkid(Some(2), ""), Ok(None));
+        assert_eq!(
+            read_blkid(Some(0), "DEVNAME=/dev/sdb\nTYPE=ext4\n"),
+            Ok(Some("ext4".to_owned()))
+        );
+        assert_eq!(
+            read_blkid(Some(0), "TYPE=vfat\nPTTYPE=dos\n"),
+            Ok(Some("vfat".to_owned()))
+        );
+        assert!(read_blkid(Some(0), "PTTYPE=gpt\n").is_err_and(|e| e.contains("gpt")));
+        for (code, out) in [(Some(8), ""), (Some(4), ""), (None, ""), (Some(0), "")] {
+            assert!(read_blkid(code, out).is_err(), "{code:?} {out:?}");
+        }
     }
 
     #[test]

@@ -63,6 +63,9 @@ pub use crate::image_volume::ImageVolume;
 #[cfg(target_os = "linux")]
 use crate::runtime::PrivateDir;
 use crate::runtime::{Mount, VolumeHandle};
+pub use crate::volumes_iscsi::IscsiVolume;
+#[cfg(target_os = "linux")]
+use crate::volumes_iscsi_mount::ISCSI_MARKERS_DIR;
 use crate::volumes_items::{default_mode, downward_items, file_owner, key_to_paths, uid};
 pub use crate::volumes_local::LocalVolume;
 #[cfg(target_os = "linux")]
@@ -125,6 +128,9 @@ pub enum VolumeKind {
     /// Inline `spec.volumes[].nfs` or `persistentVolumeClaim` bound to an
     /// `nfs` PV (`spec.nfs`): mounted by [`crate::volumes_nfs`].
     Nfs(Box<NfsVolume>),
+    /// Inline `spec.volumes[].iscsi` or `persistentVolumeClaim` bound to an
+    /// `iscsi` PV: logged in to and mounted by `crate::volumes_iscsi_mount`.
+    Iscsi(Box<IscsiVolume>),
 }
 
 /// Whether a pod's containers may be using its volumes, as the pod worker
@@ -279,6 +285,8 @@ pub enum ClaimSource {
     },
     /// Bound to an `nfs` PV (`spec.nfs`).
     Nfs(Box<NfsVolume>),
+    /// Bound to an `iscsi` PV (`spec.iscsi`).
+    Iscsi(Box<IscsiVolume>),
 }
 
 /// Publishes PVC-bound CSI volumes for [`HostVolumeManager`]. Synchronous:
@@ -479,7 +487,24 @@ impl VolumePlan {
     pub fn kubelet_managed(&self) -> bool {
         match &self.kind {
             VolumeKind::EmptyDir { .. } | VolumeKind::Payload { .. } | VolumeKind::Nfs(_) => true,
-            VolumeKind::Local(lv) => !lv.block,
+            VolumeKind::Local(_) | VolumeKind::Iscsi(_) => !self.raw_block(),
+            _ => false,
+        }
+    }
+
+    /// `true` for a block device handed over as it is (`volumeMode: Block`).
+    pub(crate) fn raw_block(&self) -> bool {
+        matches!(&self.kind, VolumeKind::Local(lv) if lv.block)
+            || matches!(&self.kind, VolumeKind::Iscsi(iv) if iv.block)
+    }
+
+    /// `true` when every mount of the volume is read-only.
+    pub(crate) fn read_only(&self) -> bool {
+        match &self.kind {
+            VolumeKind::HostPath { read_only, .. } => *read_only,
+            VolumeKind::Local(lv) => lv.read_only,
+            VolumeKind::Nfs(nv) => nv.read_only,
+            VolumeKind::Iscsi(iv) => iv.read_only,
             _ => false,
         }
     }
@@ -1608,19 +1633,28 @@ async fn resolve_claim<C: RkClient>(
     crate::volume_metrics::record_claim_capacity(&mut out.claim_capacity, claim, &pv, &pvc);
     crate::csi_claim::record_claim_gid(&mut out.claim_gids, claim, &pv);
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
-    let mut csi = match claim_source(&pv_name, &pv) {
+    let mut source = claim_source(&pv_name, &pv);
+    if let ClaimSource::Iscsi(iv) = &mut source {
+        let node = &fetch.pod.spec.node_name;
+        Box::pin(crate::volumes_iscsi::resolve(
+            client, ctx, ns, node, &pv, iv,
+        ))
+        .await;
+    }
+    let mut csi = match source {
         ClaimSource::Csi(c) => *c,
         // CSI claims: the CSI host checks nodeAffinity inside every new
         // stage / publish (upstream `checkNodeAffinity` is part of the mount
         // operation), never in planning, so drift never stalls a running pod.
         non_csi @ (ClaimSource::HostPath { .. }
         | ClaimSource::Local { .. }
-        | ClaimSource::Nfs(_)) => {
+        | ClaimSource::Nfs(_)
+        | ClaimSource::Iscsi(_)) => {
             if expected_identity.is_some() {
-                let kind = if matches!(non_csi, ClaimSource::Nfs(_)) {
-                    "nfs"
-                } else {
-                    "hostPath"
+                let kind = match non_csi {
+                    ClaimSource::Nfs(_) => "nfs",
+                    ClaimSource::Iscsi(_) => "iscsi",
+                    _ => "hostPath",
                 };
                 return Ok(ClaimSource::Pending(format!(
                     "PV {pv_name} (claim {ns}/{claim}) changed source kind from CSI to {kind}; refusing to retarget established CSI publication"
@@ -2012,6 +2046,9 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     if let Some(nfs) = pv.spec.persistent_volume_source.nfs.as_deref() {
         return crate::volumes_nfs::nfs_claim(pv_name, pv, nfs);
     }
+    if let Some(iscsi) = pv.spec.persistent_volume_source.iscsi.as_deref() {
+        return crate::volumes_iscsi::iscsi_claim(pv_name, pv, iscsi);
+    }
     match local_path_csi_volume(pv_name, pv) {
         Ok(Some(adopted)) => ClaimSource::Csi(Box::new(adopted)),
         Err(reason) => ClaimSource::Unsupported(reason),
@@ -2065,6 +2102,9 @@ fn referenced(pod: &v1::Pod) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<(S
         }
         if let Some(s) = &src.secret {
             secrets.insert(s.secret_name.clone());
+        }
+        if let Some(iscsi) = &src.iscsi {
+            secrets.extend(crate::volumes_iscsi::inline_secret(iscsi));
         }
         if let Some(p) = &src.projected {
             for proj in p.sources.iter().flatten() {
@@ -4333,6 +4373,14 @@ pub fn plan_volumes(
                 Some(ClaimSource::Nfs(nv)) => {
                     crate::volumes_nfs::plan_claim(pod, name, nv, read_only)?
                 }
+                Some(ClaimSource::Iscsi(iv)) => crate::volumes_iscsi::plan_claim(
+                    pod,
+                    name,
+                    iv,
+                    read_only,
+                    fsg,
+                    fs_group_change_policy(pod),
+                )?,
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
                         ErrorKind::Unsupported,
@@ -4377,6 +4425,18 @@ pub fn plan_volumes(
                 continue;
             }
             crate::volumes_nfs::plan_inline(pod, name, nfs)?
+        } else if let Some(iscsi) = src.iscsi.as_deref() {
+            if !volume_used(pod, name) {
+                continue;
+            }
+            crate::volumes_iscsi::plan_inline(
+                pod,
+                name,
+                iscsi,
+                &sources.secrets,
+                fsg,
+                fs_group_change_policy(pod),
+            )?
         } else if let Some(iv) = &src.image {
             match sources.images.get(name) {
                 Some(img) if img.reference == iv.reference => {
@@ -4704,6 +4764,8 @@ mod host_volume_manager {
         },
         Local(crate::volumes_local::LocalPrepared),
         Nfs(crate::volumes_nfs::NfsPrepared),
+        /// Everything is checked and compared under the stripe.
+        Iscsi,
     }
 
     /// Production [`VolumeManager`] over `rk-projected` / `rk-mount`:
@@ -4845,6 +4907,8 @@ mod host_volume_manager {
         local: Option<&'a std::fs::File>,
         /// [`NFS_MARKERS_DIR`].
         nfs: Option<&'a std::fs::File>,
+        /// [`ISCSI_MARKERS_DIR`].
+        iscsi: Option<&'a std::fs::File>,
         /// [`EMPTY_DIR_MARKERS_DIR`].
         empty_dir: Option<&'a std::fs::File>,
         /// [`EMPTY_DIR_READY_DIR`] (setup only).
@@ -5153,6 +5217,7 @@ mod host_volume_manager {
         payload: Option<std::fs::File>,
         empty_dir: Option<std::fs::File>,
         local: Option<std::fs::File>,
+        iscsi: Option<std::fs::File>,
         image_records: Option<std::fs::File>,
     }
 
@@ -5450,6 +5515,7 @@ mod host_volume_manager {
                         pod_uid, name, nv,
                     )?));
                 }
+                VolumeKind::Iscsi(_) => return Ok(Prepared::Iscsi),
                 VolumeKind::Csi(_) => {
                     return Err(err(
                         ErrorKind::Volume,
@@ -5666,6 +5732,21 @@ mod host_volume_manager {
                         )?,
                         _ => None,
                     },
+                    Prepared::Iscsi => match &plan.kind {
+                        VolumeKind::Iscsi(iv) => crate::volumes_iscsi_mount::setup_locked(
+                            &crate::volumes_iscsi_mount::SetupCtx {
+                                pods: &self.pods_dir,
+                                kubelet_root: &self.kubelet_root,
+                                parent,
+                                marker_dir: markers.iscsi,
+                                pod_uid,
+                                name: &plan.name,
+                                in_use: &self.local.iscsi,
+                            },
+                            iv,
+                        )?,
+                        _ => None,
+                    },
                     Prepared::Owned {
                         key,
                         fingerprint,
@@ -5833,6 +5914,7 @@ mod host_volume_manager {
             }
             if let Some(t) = local {
                 crate::volumes_local::release_pod(t, markers.local, pod_uid)?;
+                crate::volumes_iscsi_mount::release_pod(t, markers.iscsi, pod_uid)?;
             }
             if let Some(root) = root {
                 if pod_dir.exists() {
@@ -5957,6 +6039,7 @@ mod host_volume_manager {
             // Pod deletion detaches every other mount (no kind metadata needed).
             let markers = KindMarkers {
                 local: dirs.local.as_ref(),
+                iscsi: dirs.iscsi.as_ref(),
                 ..KindMarkers::default()
             };
             let teardown = crate::volumes_local::LocalTeardown {
@@ -6025,6 +6108,7 @@ mod host_volume_manager {
             out.payload = child_dir(&pod, PAYLOAD_MARKERS_DIR, None)?;
             out.empty_dir = child_dir(&pod, EMPTY_DIR_MARKERS_DIR, None)?;
             out.local = child_dir(&pod, LOCAL_MARKERS_DIR, None)?;
+            out.iscsi = child_dir(&pod, ISCSI_MARKERS_DIR, None)?;
             out.image_records =
                 child_dir(&pod, crate::image_volume::IMAGE_VOLUME_RECORDS_DIR, None)?;
             Ok(out)
@@ -6193,38 +6277,36 @@ mod host_volume_manager {
             let pod = ensure_child_dir(&root, pod_uid, 0o755)?;
             let parent = ensure_child_dir(&pod, "volumes", 0o755)?;
             // Kubelet-owned kind markers (outside every volume mount).
+            let has = |f: fn(&VolumeKind) -> bool| plans.iter().any(|p| f(&p.kind));
             let payload_markers = marker_dir(
                 &pod,
                 PAYLOAD_MARKERS_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(p.kind, VolumeKind::Payload { .. })),
+                has(|k| matches!(k, VolumeKind::Payload { .. })),
             )?;
             let empty_dir_markers = marker_dir(
                 &pod,
                 EMPTY_DIR_MARKERS_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(p.kind, VolumeKind::EmptyDir { memory: true, .. })),
+                has(|k| matches!(k, VolumeKind::EmptyDir { memory: true, .. })),
             )?;
             let empty_dir_ready = marker_dir(
                 &pod,
                 EMPTY_DIR_READY_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(p.kind, VolumeKind::EmptyDir { .. })),
+                has(|k| matches!(k, VolumeKind::EmptyDir { .. })),
             )?;
             let local_markers = marker_dir(
                 &pod,
                 LOCAL_MARKERS_DIR,
-                plans
-                    .iter()
-                    .any(|p| matches!(&p.kind, VolumeKind::Local(lv) if !lv.block)),
+                has(|k| matches!(k, VolumeKind::Local(lv) if !lv.block)),
             )?;
             let nfs_markers = marker_dir(
                 &pod,
                 NFS_MARKERS_DIR,
-                plans.iter().any(|p| matches!(p.kind, VolumeKind::Nfs(_))),
+                has(|k| matches!(k, VolumeKind::Nfs(_))),
+            )?;
+            let iscsi_markers = marker_dir(
+                &pod,
+                ISCSI_MARKERS_DIR,
+                has(|k| matches!(k, VolumeKind::Iscsi(_))),
             )?;
             // `image` volumes: the pod's empty base layer, its kubelet-private
             // mount records and the pinned image store.
@@ -6259,6 +6341,7 @@ mod host_volume_manager {
                 empty_dir: empty_dir_markers.as_ref(),
                 local: local_markers.as_ref(),
                 nfs: nfs_markers.as_ref(),
+                iscsi: iscsi_markers.as_ref(),
                 empty_dir_ready: empty_dir_ready.as_ref(),
                 image_base: image_base.as_ref(),
                 image_records: image_records.as_ref(),
@@ -6273,6 +6356,9 @@ mod host_volume_manager {
                         VolumeKind::HostPath { path, .. } => self.host_path_for(path),
                         VolumeKind::Image(_) => image_dir.join(&p.name),
                         VolumeKind::Local(lv) if lv.block => PathBuf::from(&lv.path),
+                        VolumeKind::Iscsi(iv) if iv.block => {
+                            crate::volumes_iscsi_mount::device_link(&self.kubelet_root, iv)
+                        }
                         _ => dir.join(&p.name),
                     };
                     (p.name.clone(), path)
@@ -6301,15 +6387,7 @@ mod host_volume_manager {
                 if matches!(plan.kind, VolumeKind::HostPath { .. }) {
                     out.host_paths.insert(name.clone());
                 }
-                if matches!(
-                    plan.kind,
-                    VolumeKind::HostPath {
-                        read_only: true,
-                        ..
-                    }
-                ) || matches!(&plan.kind, VolumeKind::Local(lv) if lv.read_only)
-                    || matches!(&plan.kind, VolumeKind::Nfs(nv) if nv.read_only)
-                {
+                if plan.read_only() {
                     out.read_only.insert(name.clone());
                 }
                 if matches!(plan.kind, VolumeKind::Image(_)) {
@@ -6325,7 +6403,7 @@ mod host_volume_manager {
                 .iter()
                 .filter(|p| {
                     !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_))
-                        && !matches!(&p.kind, VolumeKind::Local(lv) if lv.block)
+                        && !p.raw_block()
                 })
                 .map(|p| p.name.clone())
                 .collect();
@@ -6384,12 +6462,13 @@ mod host_volume_manager {
         }
 
         fn volumes_in_use(&self) -> Vec<String> {
-            self.csi
-                .as_ref()
-                .map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use())
+            let csi = self.csi.as_ref();
+            let names = csi.map_or_else(Vec::new, |CsiHost(host)| host.volumes_in_use());
+            self.local.iscsi.add_to(names, &self.pods_dir)
         }
 
         fn volumes_in_use_synced(&self) -> std::result::Result<(), String> {
+            self.local.iscsi.synced(&self.pods_dir)?;
             self.csi
                 .as_ref()
                 .map_or(Ok(()), |CsiHost(host)| host.volumes_in_use_synced())

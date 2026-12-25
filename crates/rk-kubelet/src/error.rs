@@ -18,6 +18,8 @@ pub enum ErrorKind {
     ImageNeverPull,
     /// Volume setup / teardown failure (`FailedMount`).
     Volume,
+    /// The attach/detach controller has not given the volume to this node yet.
+    VolumeNotAttached,
     /// Pod network (CNI) setup / teardown failure.
     Network,
     /// Container configuration could not be generated
@@ -52,6 +54,7 @@ impl ErrorKind {
             Self::Image => "image",
             Self::ImageNeverPull => "image-never-pull",
             Self::Volume => "volume",
+            Self::VolumeNotAttached => "volume-not-attached",
             Self::Network => "network",
             Self::Config => "config",
             Self::Codec => "codec",

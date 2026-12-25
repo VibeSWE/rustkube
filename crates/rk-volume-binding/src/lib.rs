@@ -20,7 +20,7 @@
 //!   `allocatable.count` limits, Score, Reserve / Unreserve
 //!   (`AssumePodVolumes` / `RevertAssumedPodVolumes`) and the PreBind
 //!   completion check (`checkBindings`).
-//! * [`attach`]: `VolumeAttachment` naming (`csi-<sha256>`), CSI unique volume
+//! * [`attach`]: `VolumeAttachment` naming (`csi-<sha256>`), unique volume
 //!   names and `CSIDriver.attachRequired`.
 //!
 //! Every quantity comparison is exact (`i128` nano-units), never floating
@@ -47,7 +47,10 @@ pub mod matching;
 pub mod topology;
 
 pub use assume::{AssumeCache, AssumeOwner};
-pub use attach::{attach_required, csi_unique_volume_name, volume_attachment_name};
+pub use attach::{
+    ISCSI_VOLUME_PREFIX, attach_required, csi_unique_volume_name, iscsi_unique_volume_name,
+    single_node_volume, volume_attachment_name,
+};
 pub use binder::{
     BindPlan, BindingCheck, BoundClaim, ConflictReasons, NodeView, PlannedBinding,
     PlannedProvision, PodClaims, PodVolumes, PreFilterError, ProvisionLatch, StaticBinding,

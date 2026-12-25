@@ -117,6 +117,14 @@ class PlanTest(unittest.TestCase):
             self.assertTrue(any(part in n for n in d), part)
         self.assertFalse(any("iscsi" in n or "[Alpha]" in n or "[Provider:gce,aws]" in n for n in d))
 
+    def test_iscsi_tier(self):
+        i = {n for n in self.names if plan.in_tier(n, "iscsi")}
+        self.assertTrue(50 < len(i) < 80, len(i))
+        self.assertTrue(all("[Driver: iscsi]" in n and "[Disruptive]" not in n for n in i))
+        self.assertTrue(any("[Slow]" in n for n in i) and any("VolumeSourceXFS" in n for n in i))
+        for tier in ("all", "features", "zones", "disruptive"):
+            self.assertFalse([n for n in self.names if plan.in_tier(n, tier) and "iscsi" in n], tier)
+
     def test_shards_partition_and_balance(self):
         p = plan.build_plan(self.names, "default", 6)
         got = [n for s in p["shards"] for n in s["names"]]
@@ -451,7 +459,8 @@ class PinsTest(unittest.TestCase):
         with open(WORKFLOW) as f:
             wf = f.read()
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
-                       "tools/e2e-extended/run-upstream-kind.sh", "--verify-e2e", "nightly-2n.sh",
+                       "tools/e2e-extended/run-upstream-kind.sh", "tools/e2e-extended/run-upstream-host.sh",
+                       "tools/e2e-extended/run-rustkube-host.sh", "tools/e2e-extended/iscsi-two-nodes.sh", "--verify-e2e", "nightly-2n.sh",
                        "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29",
                        "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
