@@ -673,7 +673,8 @@ run_mode() {
       step "doctests ${*}" "${DEV[@]}" test --doc --locked "${pf[@]}"; local r2=$?
       [ $r -eq 0 ] && [ $r2 -eq 0 ] ;;
     verify-crate)
-      step "scripts/verify-crate.sh ${*}" ./scripts/verify-crate.sh "$@"; local r=$?; collect_junit; return $r ;;
+      # Job results are evidence for a commit: never reuse this runtime's earlier passes.
+      step "scripts/verify-crate.sh ${*}" env VERIFY_CRATE_CACHE=0 ./scripts/verify-crate.sh "$@"; local r=$?; collect_junit; return $r ;;
     ci-tier1)
       step "scripts/ci-tier1.sh" env CI_CHECK_FMT=1 CI_TIER1_MAX_SECS=100000 ./scripts/ci-tier1.sh; local r=$?; collect_junit; return $r ;;
   esac

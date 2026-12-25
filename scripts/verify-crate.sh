@@ -16,6 +16,9 @@ rustfmt and xtask ci-fast concurrently, then Forge clippy + parallel tests):
   3. ./dev test --fast --locked -p <pkg1> ... + ./dev test --doc --locked -p <pkg1> ...
      (Forge native parallel runner by default; set VERIFY_CRATE_USE_NEXTEST=1 or
      RUSTKUBE_DEV_TOOL=cargo to use cargo-nextest / cargo test instead)
+     Crates that already passed with the same inputs are not tested again
+     (see scripts/test-cache.py). Set VERIFY_CRATE_CACHE=0 to test them anyway.
+     Runs with CI set always test everything.
   4. [--msrv] rustup run 1.87.0 cargo check --locked -p <pkg1> ... --all-targets
 
 ./dev uses Forge and stops if it cannot run. On a fresh host or VM, run
@@ -177,17 +180,57 @@ run_step "clippy (${pkg_flags[*]} --no-deps --all-targets -D warnings)" \
     ./dev clippy --locked "${pkg_flags[@]}" --no-deps --all-targets -- -D warnings
 
 if [[ "$test_tool" == "forge" && "${VERIFY_CRATE_USE_NEXTEST:-0}" != "1" ]]; then
-    run_step "forge test --fast (${pkg_flags[*]})" ./dev test --fast --locked "${pkg_flags[@]}"
-    run_step "doctests (${pkg_flags[*]})" ./dev test --doc --locked "${pkg_flags[@]}"
+    runner=forge
 elif command -v cargo-nextest >/dev/null 2>&1 || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" ]] \
     || RUSTUP_AUTO_INSTALL=0 cargo nextest --version >/dev/null 2>&1; then
-    run_step "nextest (${pkg_flags[*]})" ./dev nextest run --locked "${pkg_flags[@]}"
-    run_step "doctests (${pkg_flags[*]})" ./dev test --doc --locked "${pkg_flags[@]}"
-elif [[ "$test_tool" == "forge" ]]; then
-    run_step "forge test --fast (${pkg_flags[*]})" ./dev test --fast --locked "${pkg_flags[@]}"
-    run_step "doctests (${pkg_flags[*]})" ./dev test --doc --locked "${pkg_flags[@]}"
+    runner=nextest
 else
-    run_step "test (${pkg_flags[*]})" ./dev test --locked "${pkg_flags[@]}"
+    runner=$test_tool
+fi
+
+# Skip the tests of crates that already passed with exactly these inputs. Any
+# problem with the cache leaves every crate to be tested.
+test_cache() { RUSTUP_AUTO_INSTALL=0 python3 -IB "$repo_root/scripts/test-cache.py" "$@"; }
+test_flags=("${pkg_flags[@]}")
+cached_label=""
+passes=()
+if [[ "${VERIFY_CRATE_CACHE:-1}" != "0" && -z "${CI:-}" ]] && command -v python3 >/dev/null 2>&1; then
+    if cache_plan=$(test_cache check "$runner" "${pkgs[@]}" 2>/dev/null); then
+        test_flags=()
+        while read -r state pkg key; do
+            if [[ "$state" == "hit" ]]; then
+                cached_label+="${cached_label:+,}$pkg"
+            else
+                test_flags+=(-p "$pkg")
+                passes+=("$pkg=$key")
+            fi
+        done <<< "$cache_plan"
+    else
+        echo "    [verify-crate:${pkg_label}] test cache unavailable; testing every crate"
+    fi
+fi
+if [[ -n "$cached_label" ]]; then
+    echo "==> [verify-crate:${pkg_label}] tests cached: $cached_label already passed with these inputs (VERIFY_CRATE_CACHE=0 to run them)"
+fi
+
+if (( ${#test_flags[@]} > 0 )); then
+    case "$runner" in
+        forge)
+            run_step "forge test --fast (${test_flags[*]})" ./dev test --fast --locked "${test_flags[@]}"
+            run_step "doctests (${test_flags[*]})" ./dev test --doc --locked "${test_flags[@]}"
+            ;;
+        nextest)
+            run_step "nextest (${test_flags[*]})" ./dev nextest run --locked "${test_flags[@]}"
+            run_step "doctests (${test_flags[*]})" ./dev test --doc --locked "${test_flags[@]}"
+            ;;
+        *)
+            run_step "test (${test_flags[*]})" ./dev test --locked "${test_flags[@]}"
+            ;;
+    esac
+fi
+if (( ${#passes[@]} > 0 )); then
+    test_cache store "$runner" "${passes[@]}" 2>/dev/null \
+        || echo "    [verify-crate:${pkg_label}] test cache not updated"
 fi
 
 if [[ "$check_msrv" == "1" ]]; then
@@ -202,4 +245,4 @@ fi
 
 total_end=$(date +%s)
 total_elapsed=$((total_end - total_start))
-echo "==> [verify-crate:${pkg_label}] ALL CHECKS PASSED in ${total_elapsed}s dev_tool=$test_tool"
+echo "==> [verify-crate:${pkg_label}] ALL CHECKS PASSED in ${total_elapsed}s${cached_label:+ tests_cached=$cached_label} dev_tool=$test_tool"
