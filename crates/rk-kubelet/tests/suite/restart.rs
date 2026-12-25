@@ -19,7 +19,7 @@ use rk_kubelet::{Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
 
 use crate::harness::{
     Harness, NS, base_wall, condition, config, container, exec_handler, exec_probe, pod, status_of,
-    wait_until,
+    wait_until, wait_until_clock_held,
 };
 
 fn probed_app() -> v1::Container {
@@ -1605,18 +1605,16 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
         ],
     )
     .await;
-    wait_until(
-        "vanished app published before setup completes",
-        Duration::from_secs(60),
-        || {
-            h.vols.setups_blocked() > 0
-                && h.pod("web").is_some_and(|p| {
-                    status_of(&p, "app").is_some_and(|s| {
-                        s.state.waiting.is_some() && s.last_state.terminated.is_some()
-                    })
-                })
-        },
-    )
+    assert!(
+        h.vols.wait_setup_blocked(Duration::from_secs(60)).await,
+        "no volume setup blocked"
+    );
+    wait_until_clock_held("vanished app published before setup completes", || {
+        h.pod("web").is_some_and(|p| {
+            status_of(&p, "app")
+                .is_some_and(|s| s.state.waiting.is_some() && s.last_state.terminated.is_some())
+        })
+    })
     .await;
     h.vols.block_setups(false);
     wait_until(

@@ -191,6 +191,20 @@ pub async fn wait_until(what: &str, max: Duration, mut f: impl FnMut() -> bool) 
     }
 }
 
+/// Waits (at most 30 s of real time) for `f` while a blocked volume setup
+/// holds the paused clock: no `sleep` ends then, but other tasks still run.
+pub async fn wait_until_clock_held(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+}
+
 pub fn container(name: &str) -> v1::Container {
     v1::Container {
         name: name.to_owned(),

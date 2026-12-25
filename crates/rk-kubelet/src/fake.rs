@@ -4840,6 +4840,8 @@ pub struct FakeVolumes {
     /// [`Self::block_setups`]: whether setups wait, and how many wait now.
     setup_gate: Mutex<(bool, u32)>,
     setup_gate_cv: std::sync::Condvar,
+    /// Told of every setup that starts waiting.
+    setup_blocked: tokio::sync::Notify,
     fail_teardowns: Mutex<u32>,
     /// [`Self::resizes`] and the volume whose resize fails until healed.
     resizes: Mutex<Vec<(String, u64)>>,
@@ -4982,6 +4984,20 @@ impl FakeVolumes {
         lock(&self.setup_gate).1
     }
 
+    /// Waits until a setup waits on [`Self::block_setups`], at most `max`:
+    /// `true` when one does. Tests must not poll [`Self::setups_blocked`]
+    /// with `sleep` instead: tokio's paused clock does not advance while a
+    /// blocking-pool thread is parked, so a sleep begun before the count
+    /// went up never ends.
+    pub async fn wait_setup_blocked(&self, max: Duration) -> bool {
+        let blocked = async {
+            while self.setups_blocked() == 0 {
+                self.setup_blocked.notified().await;
+            }
+        };
+        tokio::time::timeout(max, blocked).await.is_ok()
+    }
+
     /// While `fail`, every setup that includes a CSI plan fails (as the CSI
     /// host holding a publication), other setups succeed.
     pub fn fail_csi_setups(&self, fail: bool) {
@@ -5080,6 +5096,7 @@ impl VolumeManager for FakeVolumes {
             let mut g = lock(&self.setup_gate);
             if g.0 {
                 g.1 += 1;
+                self.setup_blocked.notify_one();
                 while g.0 {
                     g = self
                         .setup_gate_cv
