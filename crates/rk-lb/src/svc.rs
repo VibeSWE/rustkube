@@ -13,6 +13,10 @@
 //! turned off (`--lb-mode=off`) without touching other implementations'
 //! Services.
 //!
+//! [`FINALIZER_CLEANUP`], the name Kubernetes itself uses, goes on and comes
+//! off together with it for tools that look for that one. It never marks a
+//! Service as RustKube's, because cloud controllers use it too.
+//!
 //! **Annotations.** Each setting has a RustKube spelling and MetalLB's two
 //! spellings, so manifests written for MetalLB work unchanged. Setting two
 //! spellings to different values is an error, never a silent pick.
@@ -29,6 +33,9 @@ use crate::pool::Family;
 pub const CLASS: &str = "rustkube.io/lb";
 /// Finalizer marking a Service whose load-balancer addresses RustKube owns.
 pub const FINALIZER: &str = "lb.rustkube.io/release";
+/// Upstream's finalizer for load balancers (`k8s.io/cloud-provider`,
+/// `LoadBalancerCleanupFinalizer`), carried next to [`FINALIZER`].
+pub const FINALIZER_CLEANUP: &str = "service.kubernetes.io/load-balancer-cleanup";
 /// Requested addresses (comma-separated, at most one per family).
 pub const ANNOTATION_IPS: [&str; 3] = [
     "lb.rustkube.io/load-balancer-ips",
@@ -82,6 +89,27 @@ pub fn wants_addresses(svc: &Service) -> bool {
 #[must_use]
 pub fn is_owned(svc: &Service) -> bool {
     svc.metadata.finalizers.iter().any(|f| f == FINALIZER)
+}
+
+/// Adds the finalizers a Service with RustKube's addresses carries; `true`
+/// when one was missing (a Service served by a release that only knew
+/// [`FINALIZER`] gets the other one here).
+pub fn add_finalizers(svc: &mut Service) -> bool {
+    let mut added = false;
+    for f in [FINALIZER, FINALIZER_CLEANUP] {
+        if !svc.metadata.finalizers.iter().any(|have| have == f) {
+            svc.metadata.finalizers.push(f.to_owned());
+            added = true;
+        }
+    }
+    added
+}
+
+/// Removes both finalizers. Only for a Service RustKube owns ([`is_owned`]).
+pub fn remove_finalizers(svc: &mut Service) {
+    svc.metadata
+        .finalizers
+        .retain(|f| f != FINALIZER && f != FINALIZER_CLEANUP);
 }
 
 /// The Service's key.

@@ -117,7 +117,7 @@ spec:
 YAML
 waitfor 120 eval '[ "$(lb_ip web)" = "$VIP" ] && [ -n "$(announcer web)" ]'
 FIN=$(k get svc web -o jsonpath='{.metadata.finalizers}')
-pass_if LB_ASSIGNED "ip=$(lb_ip web) finalizers=$FIN" eval '[ "$(lb_ip web)" = "$VIP" ] && grep -q lb.rustkube.io/release <<<"$FIN"'
+pass_if LB_ASSIGNED "ip=$(lb_ip web) finalizers=$FIN" eval '[ "$(lb_ip web)" = "$VIP" ] && grep -q lb.rustkube.io/release <<<"$FIN" && grep -q service.kubernetes.io/load-balancer-cleanup <<<"$FIN"'
 A1=$(announcer web)
 pass_if ANNOUNCER_IS_WORKER "announcer=$A1 (rka excluded)" eval '[ "$A1" = rkb ] || [ "$A1" = rkc ]'
 k wait --for=condition=Ready pod/echo-rkb pod/echo-rkc --timeout=180s >/dev/null 2>&1

@@ -16,7 +16,10 @@ use rk_controller_manager::servicelb::{
     REASON_ALLOCATION_FAILED, REASON_IP_ALLOCATED, REASON_NODE_ASSIGNED, ServiceLbConfig,
 };
 use rk_controller_manager::{ControllerManagerConfig, ControllerName};
-use rk_lb::svc::{ANNOTATION_ANNOUNCED_BY, ANNOTATION_IPS, FINALIZER, parse_announced_by};
+use rk_lb::svc::{
+    ANNOTATION_ANNOUNCED_BY, ANNOTATION_IPS, CLASS, FINALIZER, FINALIZER_CLEANUP,
+    parse_announced_by,
+};
 use rk_lb::{LbMode, PoolSet};
 
 use crate::fake::FakeServer;
@@ -211,7 +214,7 @@ async fn l2_allocates_fails_over_and_releases() {
     })
     .await;
     let s = server.get::<Service>(NS, "web").unwrap();
-    assert!(s.metadata.finalizers.iter().any(|f| f == FINALIZER));
+    assert_eq!(s.metadata.finalizers, [FINALIZER, FINALIZER_CLEANUP]);
     assert_eq!(
         s.status.load_balancer.ingress[0].ip_mode.as_deref(),
         Some("VIP")
@@ -285,6 +288,55 @@ async fn l2_allocates_fails_over_and_releases() {
         })
     })
     .await;
+    stop(h).await;
+    renewer.abort();
+}
+
+/// A Service served by a release that only set RustKube's own finalizer
+/// gets upstream's too and keeps its address; upstream's alone, or with
+/// another class, never makes a Service RustKube's, on or off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_services_gain_the_upstream_finalizer_and_foreign_ones_are_left_alone() {
+    let server = FakeServer::new();
+    let alive = two_nodes(&server).await;
+    let renewer = renew(&server, alive.clone());
+    let ingress = |ip: &str| {
+        rk_controller_manager::servicelb::ingress_of(&[ip.parse::<std::net::IpAddr>().unwrap()])
+    };
+
+    let mut old = lb_svc("old", 80);
+    old.spec.load_balancer_class = Some(CLASS.to_owned());
+    old.metadata.finalizers = vec!["example.com/keep".to_owned(), FINALIZER.to_owned()];
+    old.status.load_balancer.ingress = ingress("10.9.0.11");
+    server.create_obj(old).await;
+    // Another implementation's Service that uses upstream's finalizer.
+    let mut cloud = lb_svc("cloud", 81);
+    cloud.spec.load_balancer_class = Some("example.com/cloud".to_owned());
+    cloud.metadata.finalizers = vec![FINALIZER_CLEANUP.to_owned()];
+    cloud.status.load_balancer.ingress = ingress("198.51.100.7");
+    server.create_obj(cloud).await;
+    let cloud_untouched = || {
+        let s = server.get::<Service>(NS, "cloud").unwrap();
+        assert_eq!(s.metadata.finalizers, [FINALIZER_CLEANUP]);
+        assert_eq!(ips(&server, "cloud"), ["198.51.100.7"]);
+    };
+    let finalizers = |name: &str| server.get::<Service>(NS, name).unwrap().metadata.finalizers;
+
+    let h = start(&server, lb_config(LbMode::L2)).await;
+    eventually(&server, NS, "old gains upstream's finalizer", || {
+        finalizers("old") == ["example.com/keep", FINALIZER, FINALIZER_CLEANUP]
+    })
+    .await;
+    assert_eq!(ips(&server, "old"), ["10.9.0.11"], "the address stays");
+    cloud_untouched();
+    stop(h).await;
+
+    let h = start(&server, lb_config(LbMode::Off)).await;
+    eventually(&server, NS, "off removes both, and only those", || {
+        finalizers("old") == ["example.com/keep"] && ips(&server, "old").is_empty()
+    })
+    .await;
+    cloud_untouched();
     stop(h).await;
     renewer.abort();
 }
