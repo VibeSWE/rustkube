@@ -4,8 +4,8 @@
 #   * RustKube: one `rustkube server --ha-cluster --disable-agent --no-coredns` voter (stock WAL
 #     settings, no DNS container on the simulated nodes) plus N
 #     `rustkube agent --fake-runtime` nodes on loopback (tools/clusterloader2/rk_cluster.py), and
-#   * upstream v1.38.0: one kind control-plane node plus N kubemark hollow nodes built from the same
-#     release (tools/clusterloader2/kind-cluster.sh),
+#   * upstream v1.38.0: one kind control-plane node plus N kubemark hollow nodes built from
+#     KUBEMARK_VERSION, as 1.38 removed kubemark (tools/clusterloader2/kind-cluster.sh),
 # on the same runner type with identical clusterloader2 overrides. clusterloader2's Prometheus-based
 # SLO measurements are evaluated with its own PromQL against an external Prometheus that scrapes the
 # control plane on both sides (tools/clusterloader2/cl2report.py); its watch-based measurements
