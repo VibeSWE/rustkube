@@ -849,13 +849,8 @@ async fn f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit() {
                     .is_some_and(|t| t.exit_code == 137 && t.reason == "ContainerStatusUnknown")
         })
     };
-    for _ in 0..60 {
-        if h.vols.setups_blocked() > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    let paused_after_count = h.vols.setups_blocked() > 0 && counted(&h);
+    let paused_after_count =
+        h.vols.wait_setup_blocked(Duration::from_secs(60)).await && counted(&h);
     let failures = h.rt.list_containers_failures();
     h.rt.fail_container_listing_of(&uid, true);
     h.vols.block_setups(false);

@@ -312,10 +312,10 @@ async fn f340_r5_4_a_pre_adoption_relist_is_kept() {
     h.vols.block_setups(true);
     h.rt.exit_on_listing(&uid, "a", 3, 0);
     start_kubelet(&mut h).await;
-    wait_until("volume setup blocked", Duration::from_secs(60), || {
-        h.vols.setups_blocked() > 0
-    })
-    .await;
+    assert!(
+        h.vols.wait_setup_blocked(Duration::from_secs(60)).await,
+        "no volume setup blocked"
+    );
     assert!(
         h.containers_named(&uid, "a")
             .iter()
