@@ -137,6 +137,14 @@ class PlanTest(unittest.TestCase):
         stray = [n for n in self.names if n not in mine and rx.search("Kubernetes e2e suite " + n)]
         self.assertEqual(stray, [])
 
+    def test_only_picks_matching_specs_of_the_tier(self):
+        p = plan.build_plan(self.names, "default", 1, only=r"AppArmor load")
+        got = p["shards"][0]["names"]
+        self.assertTrue(got and all("AppArmor load" in n for n in got))
+        for bad in ("no such spec", "("):
+            with self.assertRaises(ValueError):
+                plan.build_plan(self.names, "default", 1, only=bad)
+
     def test_limit_and_guards(self):
         p = plan.build_plan(self.names, "default", 2, limit=12)
         self.assertEqual(p["selected"], 12)

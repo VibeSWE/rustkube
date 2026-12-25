@@ -11,7 +11,7 @@
 # merges), the run tests t3/wave5-batch instead (or the `ref` input).
 #
 # Dispatch: gh workflow run e2e-extended.yml --ref main -f tier=default
-#           (smoke: -f limit=12 -f shards=2; RustKube only: -f upstream=false)
+#           (smoke: -f limit=12 -f shards=2; RustKube only: -f upstream=false; some specs: -f only=AppArmor -f shards=1)
 name: Extended e2e (two-node, vs upstream)
 
 on:
@@ -34,6 +34,10 @@ on:
         description: "Smoke run: at most N specs in total (0 = the whole tier)"
         type: string
         default: "0"
+      only:
+        description: "Re-run: only the tier's specs whose name matches this regex (empty = all)"
+        type: string
+        default: ""
       procs:
         description: "ginkgo --procs inside each shard ([Serial] specs always run alone)"
         type: string
@@ -119,6 +123,7 @@ jobs:
           TIER: ${{ steps.ref.outputs.tier }}
           SHARDS: ${{ inputs.shards || '6' }}
           LIMIT: ${{ inputs.limit || '0' }}
+          ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
           [[ "$SHARDS" =~ ^([1-9]|10)$ ]] || { echo "shards must be 1..10"; exit 2; }
@@ -128,7 +133,7 @@ jobs:
           git archive "$SHA" tools/e2e-extended tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt | tar -x -C "$RUNNER_TEMP/src"
           python3 -I "$RUNNER_TEMP/src/tools/e2e-extended/plan.py" \
             --list "$RUNNER_TEMP/src/tools/e2e-disruptive/upstream-e2e-v1.38.0-list-tests.txt" \
-            --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --out plan \
+            --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --only "$ONLY" --out plan \
             --verify-e2e "$RUNNER_TEMP/kt/kubernetes/test/bin/e2e.test" --matrix-out matrix.json
           echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
 

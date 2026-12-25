@@ -29,7 +29,7 @@ Ginkgo matches --focus against "<suite description> <spec text>", so a spec is s
 selects exactly the planned number of specs (catches a regex/semantics drift before hours of runs).
 
 Usage:
-  plan.py --list <list-tests.txt> --tier default --shards 6 [--limit N] --out <dir> [--verify-e2e <e2e.test>]
+  plan.py --list <list-tests.txt> --tier default --shards 6 [--limit N] [--only <regex>] --out <dir> [--verify-e2e <e2e.test>]
 Writes <dir>/plan.json and <dir>/<shard>.focus (+ <shard>.txt, the plain spec names).
 """
 import argparse
@@ -199,14 +199,20 @@ def shard(names, n):
     return [sorted(s) for s in out if s]
 
 
-def build_plan(names, tier, shards, limit=0):
+def build_plan(names, tier, shards, limit=0, only=""):
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}")
     if shards < 1 or shards > 20:
         raise ValueError("shards must be 1..20")
-    picked = thin(sorted(x for x in names if in_tier(x, tier)), limit)
+    try:
+        rx_only = re.compile(only)
+    except re.error as e:
+        raise ValueError(f"bad --only regex: {e}") from e
+    picked = thin(sorted(x for x in names if in_tier(x, tier) and rx_only.search(x)), limit)
+    if only and not picked:
+        raise ValueError(f"no {tier} spec matches --only {only!r}")
     parts = shard(picked, shards)
-    plan = {"schema_version": 1, "tier": tier, "limit": limit, "source_spec_count": len(names),
+    plan = {"schema_version": 1, "tier": tier, "limit": limit, "only": only, "source_spec_count": len(names),
             "selected": len(picked), "shards": []}
     for i, p in enumerate(parts):
         rx = focus_regex(p)
@@ -262,13 +268,14 @@ def main(argv=None):
     ap.add_argument("--tier", default="default", choices=TIERS)
     ap.add_argument("--shards", type=int, default=6)
     ap.add_argument("--limit", type=int, default=0, help="smoke run: at most N specs in total (0 = all)")
+    ap.add_argument("--only", default="", help="re-run: only the tier's specs whose name matches this regex")
     ap.add_argument("--out", required=True)
     ap.add_argument("--verify-e2e", help="path to e2e.test: dry-run every shard and require exact counts")
     ap.add_argument("--matrix-out", help="write the GitHub Actions matrix JSON (shard ids) here")
     a = ap.parse_args(argv)
     names = read_list(a.list)
     try:
-        plan = build_plan(names, a.tier, a.shards, a.limit)
+        plan = build_plan(names, a.tier, a.shards, a.limit, a.only)
     except ValueError as e:
         raise SystemExit(str(e))
     plan["excluded"] = excluded_summary(names)
