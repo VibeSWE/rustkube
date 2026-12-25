@@ -64,6 +64,7 @@ import contextlib
 import ctypes
 import errno
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -84,7 +85,8 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 
 PREFIX = "rk2n"
-ROLES = ("server", "agent")
+ROLES = ("server", "agent")  # always present; `Plan.roles()` adds one `agent2`, `agent3`, ... per extra worker
+MAX_EXTRA_AGENTS = 6
 RUN_ID_RE = re.compile(r"^[a-z0-9]{8}$")
 SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,252}$")
 RESULT_MARK = "RK2N-RESULT "
@@ -297,10 +299,28 @@ class Plan:
     cni_profile: str = "isolated"
     # Server env RK_MVCC_STATS_SECS: log the watch-history window every N s (0 = off).
     mvcc_stats_secs: int = 0
+    # Workers beyond node B (roles agent2, agent3, ...), each {"host", "ip", "pod_cidr"}; they share
+    # node B's bin dirs, ports and flags. Default none: the two-node cluster.
+    extra_agents: list[dict] = field(default_factory=list)
+
+    # ---- roles -----------------------------------------------------------
+    def roles(self) -> tuple[str, ...]:
+        """Every role of this plan in bring-up order: the control plane, then the workers."""
+        return ROLES + tuple(f"agent{i + 2}" for i in range(len(self.extra_agents)))
+
+    def workers(self) -> tuple[str, ...]:
+        return self.roles()[1:]
+
+    def _extra(self, role: str) -> dict | None:
+        """The extra-worker entry of `role`; None for the server and node B."""
+        if role in ROLES:
+            return None
+        expect(role in self.roles(), f"unknown role {role!r}")
+        return self.extra_agents[int(role.removeprefix("agent")) - 2]
 
     # ---- names -----------------------------------------------------------
     def node_name(self, role: str) -> str:
-        return f"{PREFIX}-{self.run_id}-{'cp' if role == 'server' else 'wk'}"
+        return f"{PREFIX}-{self.run_id}-{'cp' if role == 'server' else 'wk' + role.removeprefix('agent')}"
 
     def unit(self, role: str, comp: str) -> str:
         return f"{PREFIX}-{self.run_id}-{role}-{comp}.service"
@@ -372,6 +392,9 @@ class Plan:
         return p
 
     def host(self, role: str) -> str:
+        extra = self._extra(role)
+        if extra is not None:
+            return extra["host"]
         return self.server_host if role == "server" else self.agent_host
 
     def bin_dir(self, role: str) -> str:
@@ -381,13 +404,27 @@ class Plan:
         return self.server_cni_bin_dir if role == "server" else self.agent_cni_bin_dir
 
     def pod_cidr(self, role: str) -> str:
+        extra = self._extra(role)
+        if extra is not None:
+            return extra["pod_cidr"]
         return self.server_pod_cidr if role == "server" else self.agent_pod_cidr
 
     def ip(self, role: str) -> str | None:
+        extra = self._extra(role)
+        if extra is not None:
+            return extra["ip"]
         return self.server_ip if role == "server" else self.agent_ip
 
-    def peer(self, role: str) -> str:
-        return "agent" if role == "server" else "server"
+    def set_ip(self, role: str, ip: str) -> None:
+        extra = self._extra(role)
+        if extra is not None:
+            extra["ip"] = ip
+        else:
+            setattr(self, f"{role}_ip", ip)
+
+    def peers(self, role: str) -> list[str]:
+        """The other nodes: `role` needs one pod route to each."""
+        return [r for r in self.roles() if r != role]
 
     def server_url(self) -> str:
         expect(self.server_ip, "server IP unknown")
@@ -467,7 +504,9 @@ def plan_violations(p: Plan) -> list[str]:
         v.append(f"unknown --cni-profile {p.cni_profile!r} (one of {', '.join(CNI_PROFILES)})")
     if not RUN_ID_RE.match(p.run_id):
         v.append(f"run id {p.run_id!r} must match {RUN_ID_RE.pattern}")
-    for role in ROLES:
+    if len(p.extra_agents) > MAX_EXTRA_AGENTS:
+        v.append(f"at most {MAX_EXTRA_AGENTS} --extra-agent-host nodes")
+    for role in p.roles():
         h = p.host(role)
         if h != "local" and (not SSH_TARGET_RE.match(h) or h.startswith("-")):
             v.append(f"invalid {role} host {h!r}")
@@ -476,6 +515,8 @@ def plan_violations(p: Plan) -> list[str]:
                 v.append(f"{role} {what} {d!r} must be an absolute path")
     if p.server_host == p.agent_host and p.server_host != "local":
         v.append("--server-host and --agent-host must be different nodes")
+    if p.extra_agents and len({p.host(r) for r in p.roles()}) != len(p.roles()):
+        v.append("every --extra-agent-host must be a node of its own")
     v.extend(check_base_path(p.remote_base))
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", p.iface):
         v.append(f"invalid --iface {p.iface!r}")
@@ -522,6 +563,7 @@ def plan_violations(p: Plan) -> list[str]:
         cluster = v4net(p.cluster_cidr, "--cluster-cidr")
         a = v4net(p.server_pod_cidr, "--server-pod-cidr")
         b = v4net(p.agent_pod_cidr, "--agent-pod-cidr")
+        extra = [v4net(e["pod_cidr"], "extra agent pod CIDR") for e in p.extra_agents]
         svc = v4net(p.service_cidr, "--service-cidr")
         k3s = [v4net(c, "--k3s-cidrs entry") for c in p.k3s_cidrs]
         rk_defaults = [v4net(c, "RustKube default") for c in RUSTKUBE_DEFAULT_CIDRS]
@@ -531,7 +573,10 @@ def plan_violations(p: Plan) -> list[str]:
         v.append("both pod CIDRs must lie inside --cluster-cidr")
     if a.overlaps(b):
         v.append("--server-pod-cidr and --agent-pod-cidr overlap")
-    for n in (a, b):
+    for k, n in enumerate(extra):
+        if not n.subnet_of(cluster) or any(n.overlaps(m) for m in (a, b, *extra[:k])):
+            v.append(f"extra agent pod CIDR {n} must lie inside --cluster-cidr and overlap no other node's")
+    for n in (a, b, *extra):
         if n.prefixlen > 28:
             v.append(f"pod CIDR {n} is too small")
     if svc.overlaps(cluster):
@@ -550,7 +595,7 @@ def plan_violations(p: Plan) -> list[str]:
             v.append(f"--cluster-dns {p.cluster_dns} must be a host address inside --service-cidr")
     except ValueError:
         v.append(f"invalid --cluster-dns {p.cluster_dns!r}")
-    for role in ROLES:
+    for role in p.roles():
         ip = p.ip(role)
         if ip is None:
             continue
@@ -565,9 +610,12 @@ def plan_violations(p: Plan) -> list[str]:
             v.append(f"{role} IP {ip} lies inside a pod/service CIDR")
     if p.server_ip and p.server_ip == p.agent_ip:
         v.append("server and agent IPs must differ")
+    ips = [ip for ip in map(p.ip, p.roles()) if ip]
+    if p.extra_agents and len(set(ips)) != len(ips):
+        v.append("node IPs must differ")
     # ---- names ----
-    names = {p.cgroup(r) for r in ROLES} | {p.workdir(r) for r in ROLES}
-    if len(names) != 4:
+    names = {p.cgroup(r) for r in p.roles()} | {p.workdir(r) for r in p.roles()}
+    if len(names) != 2 * len(p.roles()):
         v.append("per-role cgroup/workdir names must be distinct")
     if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]{0,200}(:[A-Za-z0-9._-]{1,128})?(@sha256:[0-9a-f]{64})?", p.image):
         v.append(f"invalid --image {p.image!r}")
@@ -739,10 +787,10 @@ def server_argv(p: Plan) -> list[str]:
     return argv
 
 
-def rt_argv(p: Plan) -> list[str]:
+def rt_argv(p: Plan, role: str = "agent") -> list[str]:
     """Agent-node runtime, wired exactly as `rustkube agent --help` asks."""
-    paths = p.paths("agent")
-    anchor = p.anchor_name("agent")
+    paths = p.paths(role)
+    anchor = p.anchor_name(role)
     b = p.agent_bin_dir
     return [
         f"{b}/rustkube-anchor",
@@ -763,22 +811,22 @@ def rt_argv(p: Plan) -> list[str]:
         "--allow-host-path",
         paths["kubelet_root"],
         "--cgroup-parent",
-        p.cgroup("agent"),
+        p.cgroup(role),
     ]
 
 
-def agent_argv(p: Plan) -> list[str]:
-    expect(p.agent_ip, "agent IP unknown")
-    paths = p.paths("agent")
+def agent_argv(p: Plan, role: str = "agent") -> list[str]:
+    expect(p.ip(role), f"{role} IP unknown")
+    paths = p.paths(role)
     argv = [
         f"{p.agent_bin_dir}/rustkube",
         "agent",
         "--bootstrap-kubeconfig",
         paths["bootstrap_kubeconfig"],
         "--node-name",
-        p.node_name("agent"),
+        p.node_name(role),
         "--node-ip",
-        str(p.agent_ip),
+        str(p.ip(role)),
         "--kubelet-port",
         str(p.agent_kubelet_port),
         # The API server's kubelet client certificate chains to the RustKube
@@ -788,12 +836,12 @@ def agent_argv(p: Plan) -> list[str]:
         "--data-dir",
         paths["data"],
         "--pod-cidr",
-        p.agent_pod_cidr,
+        p.pod_cidr(role),
         "--runtime-socket",
         paths["rt_socket"],
         # The run's rustkube-rt `--cgroup-parent` (pod usage + offline kill).
         "--cgroup-parent",
-        p.cgroup("agent"),
+        p.cgroup(role),
         "--cni-conf-dir",
         paths["cni_conf_dir"],
         "--cni-bin-dir",
@@ -1263,7 +1311,7 @@ def node_preflight(plan: Plan, role: str) -> dict:
         for name, port in (("api", plan.api_port), ("metrics", plan.metrics_port), ("kubelet", plan.kubelet_port)):
             if port in tcp:
                 viol.append(f"{name} port {port} is already listening")
-    if role == "agent" and plan.agent_kubelet_port in tcp:
+    if role != "server" and plan.agent_kubelet_port in tcp:
         viol.append(f"agent kubelet port {plan.agent_kubelet_port} is already listening")
     rc, out, err = sh(["nft", "list", "tables"])
     if rc != 0:
@@ -1287,7 +1335,7 @@ def node_preflight(plan: Plan, role: str) -> dict:
         viol.append(f"--remote-base chain unsafe: {bad}")
     fwd = _read(PROC / "sys/net/ipv4/ip_forward").strip()
     facts["ip_forward"] = fwd
-    if role == "agent" and fwd != "1":
+    if role != "server" and fwd != "1":
         viol.append("net.ipv4.ip_forward is not 1 on the agent node (the harness never writes sysctls there)")
     rc, out, _ = sh(["systemctl", "is-active", "firewalld"])
     if out.strip() == "active":
@@ -1295,10 +1343,9 @@ def node_preflight(plan: Plan, role: str) -> dict:
     facts["k3s_present"] = any(os.path.exists(p) for p in ("/run/k3s", "/var/lib/rancher/k3s"))
     if plan.cni_profile == "conformance" and (facts["k3s_present"] or facts["k3s_tcp_listening"]):
         viol.append("--cni-profile conformance adds ipMasq/portmap iptables rules: refused on a node with K3s")
-    peer = plan.ip(plan.peer(role))
-    if peer:
+    for peer in filter(None, map(plan.ip, plan.peers(role))):
         ok, why = route_is_direct(sh_json(["ip", "-j", "route", "get", peer]), plan.iface)
-        facts["peer_route"] = why
+        facts.setdefault("peer_routes", []).append(why)
         if not ok:
             viol.append(f"cross-node pod routing impossible: {why}")
     facts["python"] = sys.version.split()[0]
@@ -1441,13 +1488,13 @@ def _prepare_common(plan: Plan, role: str, state: dict) -> dict:
     os.mkdir(plan.cgroup(role), 0o755)
     state["cgroup_created"] = True
     _write_state(paths["state"], state)
-    peer = plan.peer(role)
-    peer_ip = plan.ip(peer)
-    expect(peer_ip, "peer IP unknown")
-    rc, out, err = sh(route_add_argv(plan.pod_cidr(peer), str(peer_ip), plan.iface))
-    expect(rc == 0, f"ip route add failed: {(out + err).strip()}")
-    state["route_added"] = True
-    _write_state(paths["state"], state)
+    for peer in plan.peers(role):
+        peer_ip = plan.ip(peer)
+        expect(peer_ip, "peer IP unknown")
+        rc, out, err = sh(route_add_argv(plan.pod_cidr(peer), str(peer_ip), plan.iface))
+        expect(rc == 0, f"ip route add failed: {(out + err).strip()}")
+        state["route_added"] = True
+        _write_state(paths["state"], state)
     return paths
 
 
@@ -1500,30 +1547,30 @@ def _rt_socket_ready(path: str) -> bool:
     return True
 
 
-def node_up_agent(plan: Plan, token: str, ca_pem: bytes) -> dict:
+def node_up_agent(plan: Plan, role: str, token: str, ca_pem: bytes) -> dict:
     state: dict = {}
-    paths = _prepare_common(plan, "agent", state)
+    paths = _prepare_common(plan, role, state)
     write_private(paths["ca"], ca_pem, 0o644)
-    write_private(paths["bootstrap_kubeconfig"], bootstrap_kubeconfig(plan.server_url(), ca_pem, token, plan.node_name("agent")))
+    write_private(paths["bootstrap_kubeconfig"], bootstrap_kubeconfig(plan.server_url(), ca_pem, token, plan.node_name(role)))
     _mkdirs(paths["data"], paths["kubelet_root"], paths["volume_root"], paths["log_root"], paths["rt_dir"])
-    _start_unit(plan.unit("agent", "rt"), rt_argv(plan), paths["rt_log"], paths["workdir"], f"rk two-node {plan.run_id} runtime")
+    _start_unit(plan.unit(role, "rt"), rt_argv(plan, role), paths["rt_log"], paths["workdir"], f"rk two-node {plan.run_id} runtime")
     deadline = time.monotonic() + 60
     while not _rt_socket_ready(paths["rt_socket"]):
-        _, active = unit_state(plan.unit("agent", "rt"))
+        _, active = unit_state(plan.unit(role, "rt"))
         expect(active in ("active", "activating"), f"runtime unit {active}: {_tail(paths['rt_log'])}")
         expect(time.monotonic() < deadline, f"rustkube-rt socket not ready in 60s: {_tail(paths['rt_log'])}")
         time.sleep(0.2)
     kubelet_argv0 = "kubelet" if plan.cni_profile == "conformance" else None
     _start_unit(
-        plan.unit("agent", "agent"),
-        agent_argv(plan),
+        plan.unit(role, "agent"),
+        agent_argv(plan, role),
         paths["log"],
         paths["workdir"],
         f"rk two-node {plan.run_id} agent",
         argv0=kubelet_argv0,
     )
     time.sleep(2)
-    _, active = unit_state(plan.unit("agent", "agent"))
+    _, active = unit_state(plan.unit(role, "agent"))
     expect(active in ("active", "activating"), f"agent unit {active}: {_tail(paths['log'])}")
     return {"started": True}
 
@@ -1610,7 +1657,7 @@ def _stop_unit(unit: str) -> str:
 
 
 def _kill_cgroup(path: str, run_id: str) -> str:
-    expect(re.fullmatch(rf"{re.escape(str(CGROUP_ROOT))}/{PREFIX}-{re.escape(run_id)}-(server|agent)", path), f"refusing foreign cgroup {path}")
+    expect(re.fullmatch(rf"{re.escape(str(CGROUP_ROOT))}/{PREFIX}-{re.escape(run_id)}-(server|agent[2-9]?)", path), f"refusing foreign cgroup {path}")
     if not os.path.isdir(path):
         return "absent"
     with contextlib.suppress(OSError):  # never O_CREAT: only the kernel's own file
@@ -1710,13 +1757,13 @@ def node_teardown(plan: Plan, role: str) -> dict:
             elif step == "nft-table":
                 results[step] = _remove_run_tables(state, problems)
             elif step == "route":
-                cidr = plan.pod_cidr(plan.peer(role))
-                if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
-                    rc, o2, e2 = sh(route_del_argv(cidr))
-                    expect(rc == 0, f"ip route del failed: {(o2 + e2).strip()}")
-                    results[step] = "deleted"
-                else:
-                    results[step] = "absent"
+                gone = 0
+                for cidr in map(plan.pod_cidr, plan.peers(role)):
+                    if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
+                        rc, o2, e2 = sh(route_del_argv(cidr))
+                        expect(rc == 0, f"ip route del failed: {(o2 + e2).strip()}")
+                        gone += 1
+                results[step] = "deleted" if gone else "absent"
             elif step == "sysctl":
                 if state.get("ip_forward_set") and state.get("ip_forward_prev") == "0":
                     Path(PROC / "sys/net/ipv4/ip_forward").write_text("0\n")
@@ -1743,9 +1790,9 @@ def node_teardown(plan: Plan, role: str) -> dict:
                     left.append(f"workdir {paths['workdir']} remains")
                 if os.path.isdir(plan.cgroup(role)):
                     left.append(f"cgroup {plan.cgroup(role)} remains")
-                cidr = plan.pod_cidr(plan.peer(role))
-                if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
-                    left.append(f"route {cidr} remains")
+                for cidr in map(plan.pod_cidr, plan.peers(role)):
+                    if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
+                        left.append(f"route {cidr} remains")
                 if plan.cni_profile == "conformance":
                     rc, out, _ = sh(["iptables", "-t", "nat", "-S"])
                     if rc == 0 and cni_nat_cleanup(out, plan.cni_network())[0]:
@@ -1775,7 +1822,7 @@ def _node_entry(blob: str) -> int:
         elif op == "up-server":
             res = node_up_server(plan, pl["token"])
         elif op == "up-agent":
-            res = node_up_agent(plan, pl["token"], base64.b64decode(pl["ca_b64"]))
+            res = node_up_agent(plan, pl["role"], pl["token"], base64.b64decode(pl["ca_b64"]))
         elif op == "kubectl":
             res = node_kubectl(plan, pl["args"], pl.get("stdin"), float(pl.get("timeout", 60)))
         elif op == "status":
@@ -1862,16 +1909,16 @@ class Cluster:
 
     # ---- phases ----
     def discover_ips(self) -> None:
-        for role in ROLES:
+        for role in self.plan.roles():
             if self.plan.ip(role) is None:
                 ip = self.node_call(role, "facts", {"role": role}, timeout=60).get("ip")
                 expect(ip, f"no IPv4 on {self.plan.iface} of the {role} node (pass --{role}-ip)")
-                setattr(self.plan, f"{role}_ip", ip)
+                self.plan.set_ip(role, ip)
         bad = plan_violations(self.plan)
         expect(not bad, f"plan invariants: {bad}")
 
     def run_preflight(self) -> None:
-        for role in ROLES:
+        for role in self.plan.roles():
             def one(role: str = role) -> str:
                 r = self.node_call(role, "preflight", {"role": role}, timeout=120)
                 self.preflight[role] = r
@@ -1891,12 +1938,13 @@ class Cluster:
 
         self.check("server-ready", server)
 
-        def agent() -> str:
-            self.agent_started = True
-            self.node_call("agent", "up-agent", {"token": token, "ca_b64": self.ca_b64}, timeout=300)
-            return "rustkube-rt + rustkube agent units active"
+        for role in self.plan.workers():
+            def agent(role: str = role) -> str:
+                self.agent_started = True
+                self.node_call(role, "up-agent", {"role": role, "token": token, "ca_b64": self.ca_b64}, timeout=300)
+                return "rustkube-rt + rustkube agent units active"
 
-        self.check("agent-started", agent)
+            self.check(f"{role}-started", agent)
 
     def wait(self, desc: str, fn, timeout: float, interval: float = 2.0):
         deadline = time.monotonic() + timeout
@@ -1919,23 +1967,24 @@ class Cluster:
         names = {r: p.node_name(r) for r in ROLES}
 
         self.check("discovery", lambda: check_discovery(self.kubectl("api-versions")["stdout"]))
-        self.check("nodes-ready", lambda: self.wait("both nodes Ready", lambda: check_nodes(self.kjson("get", "nodes"), p), timeout=240, interval=3))
+        self.check("nodes-ready", lambda: self.wait("every node Ready", lambda: check_nodes(self.kjson("get", "nodes"), p), timeout=240, interval=3))
 
-        def approve_serving_csr() -> str:
-            def inspect_and_approve() -> str | None:
-                items = self.kjson("get", "certificatesigningrequests").get("items", [])
-                csr = pending_serving_csr(items, names["agent"], p.agent_ip)
-                if csr is None:
-                    return None
-                name = csr["metadata"]["name"]
-                uid = csr["metadata"]["uid"]
-                rv = csr["metadata"]["resourceVersion"]
-                self.kubectl(*serving_approve_args(name), stdin=json.dumps(serving_approve_payload(csr)))
-                return f"approved {name} (uid={uid}, rv={rv}, CN=system:node:{names['agent']}, SANs {names['agent']}, {p.agent_ip})"
+        for role in p.workers():
+            def approve_serving_csr(node: str = p.node_name(role), ip: str | None = p.ip(role)) -> str:
+                def inspect_and_approve() -> str | None:
+                    items = self.kjson("get", "certificatesigningrequests").get("items", [])
+                    csr = pending_serving_csr(items, node, ip)
+                    if csr is None:
+                        return None
+                    name = csr["metadata"]["name"]
+                    uid = csr["metadata"]["uid"]
+                    rv = csr["metadata"]["resourceVersion"]
+                    self.kubectl(*serving_approve_args(name), stdin=json.dumps(serving_approve_payload(csr)))
+                    return f"approved {name} (uid={uid}, rv={rv}, CN=system:node:{node}, SANs {node}, {ip})"
 
-            return self.wait(f"{names['agent']} kubelet-serving CSR", inspect_and_approve, timeout=SERVING_CSR_WAIT_SECS, interval=3)
+                return self.wait(f"{node} kubelet-serving CSR", inspect_and_approve, timeout=SERVING_CSR_WAIT_SECS, interval=3)
 
-        self.check("agent-serving-approval", approve_serving_csr)
+            self.check(f"{role}-serving-approval", approve_serving_csr)
         ns = p.namespace()
         self.kubectl("apply", "-f", "-", stdin=json.dumps(namespace_manifest(ns, p.run_id)))
         self.wait("default ServiceAccount", lambda: self.kubectl("-n", ns, "get", "serviceaccount", "default", check=False)["rc"] == 0, timeout=60)
@@ -2051,12 +2100,12 @@ class Cluster:
             sleep(30.0 if left is None else min(30.0, left))
 
     def teardown(self) -> bool:
-        """Agent node first, then the server node; both always attempted."""
+        """Agent nodes first, then the server node; every one always attempted."""
         ok = True
         if self.server_up:
             with contextlib.suppress(Exception):
                 self.kubectl("delete", "namespace", self.plan.namespace(), "--wait=true", "--timeout=60s", "--ignore-not-found", timeout=90, check=False)
-        for role in ("agent", "server"):
+        for role in reversed(self.plan.roles()):
             try:
                 r = self.node_call(role, "teardown", {"role": role}, timeout=400)
             except HarnessError as e:
@@ -2071,7 +2120,10 @@ class Cluster:
         return {
             "harness": "two-node-cluster",
             "run_id": self.plan.run_id,
-            "plan": {k: v for k, v in self.plan.to_dict().items() if k not in ("server_host", "agent_host")},
+            "plan": {
+                **{k: v for k, v in self.plan.to_dict().items() if k not in ("server_host", "agent_host")},
+                "extra_agents": [{k: v for k, v in e.items() if k != "host"} for e in self.plan.extra_agents],
+            },
             "checks": self.checks,
             "preflight": self.preflight,
             "coexistence": [dict(zip(("resource", "k3s", "harness", "verdict"), row)) for row in COEXISTENCE],
@@ -2372,7 +2424,7 @@ def check_discovery(api_versions: str) -> str:
 def check_nodes(nodes: dict, p: Plan) -> str:
     by = {n["metadata"]["name"]: n for n in nodes.get("items", [])}
     out = []
-    for role in ROLES:
+    for role in p.roles():
         name = p.node_name(role)
         n = by.get(name)
         expect(n is not None, f"node {name} not registered (have {sorted(by)})")
@@ -2440,6 +2492,13 @@ def build_parser() -> argparse.ArgumentParser:
     def common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--server-host", required=True, help="ssh target (or 'local') of node A: control plane")
         sp.add_argument("--agent-host", required=True, help="ssh target (or 'local') of node B: worker agent")
+        sp.add_argument(
+            "--extra-agent-host",
+            action="append",
+            default=[],
+            metavar="HOST",
+            help=f"ssh target of one more worker, set up like node B (repeatable, at most {MAX_EXTRA_AGENTS})",
+        )
         sp.add_argument("--remote-base", default=DEFAULT_REMOTE_BASE, help=f"root-owned base dir on both nodes (default {DEFAULT_REMOTE_BASE})")
         sp.add_argument("--ssh-option", action="append", default=[], metavar="OPT", help="extra `ssh -o OPT` (repeatable)")
         sp.add_argument("--report", help="write the JSON report here")
@@ -2531,9 +2590,22 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def extra_agents_from_args(a: argparse.Namespace) -> list[dict]:
+    """One entry per --extra-agent-host; pod CIDRs are the /24s of --cluster-cidr after node B's default."""
+    hosts = a.extra_agent_host
+    if not hosts:
+        return []
+    try:
+        nets = v4net(getattr(a, "cluster_cidr", DEFAULT_CLUSTER_CIDR), "--cluster-cidr").subnets(new_prefix=24)
+        cidrs = [str(n) for n in itertools.islice(nets, 2, 2 + len(hosts))]
+    except (HarnessError, ValueError):
+        cidrs = []
+    return [{"host": h, "ip": None, "pod_cidr": cidrs[i] if i < len(cidrs) else ""} for i, h in enumerate(hosts)]
+
+
 def plan_from_args(a: argparse.Namespace) -> Plan:
     if a.cmd == "teardown":
-        return Plan(run_id=a.run_id, server_host=a.server_host, agent_host=a.agent_host, server_bin_dir="/unused", agent_bin_dir="/unused", server_cni_bin_dir="/unused", agent_cni_bin_dir="/unused", remote_base=a.remote_base)
+        return Plan(run_id=a.run_id, server_host=a.server_host, agent_host=a.agent_host, server_bin_dir="/unused", agent_bin_dir="/unused", server_cni_bin_dir="/unused", agent_cni_bin_dir="/unused", remote_base=a.remote_base, extra_agents=extra_agents_from_args(a))
     profile = getattr(a, "cni_profile", "isolated")
     default_kubelet_port = 10250 if profile == "conformance" else DEFAULT_KUBELET_PORT
     default_agent_kubelet_port = 10250 if profile == "conformance" else DEFAULT_AGENT_KUBELET_PORT
@@ -2573,6 +2645,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         resolv_conf=a.resolv_conf,
         cni_profile=profile,
         mvcc_stats_secs=getattr(a, "mvcc_stats_secs", 0),
+        extra_agents=extra_agents_from_args(a),
     )
 
 
@@ -2587,7 +2660,7 @@ def validate_args(a: argparse.Namespace, p: Plan) -> list[str]:
     if a.cmd == "teardown":
         if not RUN_ID_RE.match(p.run_id):
             errs.append(f"--run-id {p.run_id!r} must match {RUN_ID_RE.pattern}")
-        for role in ROLES:
+        for role in p.roles():
             h = p.host(role)
             if h != "local" and (not SSH_TARGET_RE.match(h) or h.startswith("-")):
                 errs.append(f"invalid {role} host {h!r}")
@@ -2608,17 +2681,18 @@ def validate_args(a: argparse.Namespace, p: Plan) -> list[str]:
 def render_plan(p: Plan, focus: str | None, run_cmd: str | None) -> dict:
     q = Plan.from_dict(p.to_dict())
     q.server_ip = q.server_ip or "<server-ip>"
-    q.agent_ip = q.agent_ip or "<agent-ip>"
+    for role in q.workers():
+        q.set_ip(role, q.ip(role) or f"<{role}-ip>")
     return {
         "run_id": q.run_id,
-        "paths": {r: q.paths(r) for r in ROLES},
-        "units": {r: q.units(r) for r in ROLES},
-        "cgroups": {r: q.cgroup(r) for r in ROLES},
+        "paths": {r: q.paths(r) for r in q.roles()},
+        "units": {r: q.units(r) for r in q.roles()},
+        "cgroups": {r: q.cgroup(r) for r in q.roles()},
         "server_argv": server_argv(q),
         "rt_argv": rt_argv(q),
         "agent_argv": agent_argv(q),
-        "cni": {r: q.conflist(r) for r in ROLES},
-        "routes": {r: route_add_argv(q.pod_cidr(q.peer(r)), str(q.ip(q.peer(r))), q.iface) for r in ROLES},
+        "cni": {r: q.conflist(r) for r in q.roles()},
+        "routes": {r: [route_add_argv(q.pod_cidr(o), str(q.ip(o)), q.iface) for o in q.peers(r)] for r in q.roles()},
         "run_cmd": run_cmd_argv(q, run_cmd) if run_cmd else None,
         "conformance": conformance_argv(q, focus) if focus else None,
         "coexistence": [dict(zip(("resource", "k3s", "harness", "verdict"), row)) for row in COEXISTENCE],
@@ -2655,7 +2729,9 @@ def main(argv: list[str] | None = None, runner: Runner | None = None) -> int:
             ignore_signals()
         write_report(a.report, cl.report(ok))
         return 0 if ok else 1
-    log(f"run id {p.run_id} (teardown: two_node_cluster.py teardown --server-host {p.server_host} --agent-host {p.agent_host} --run-id {p.run_id})")
+    log(f"run id {p.run_id} (teardown: two_node_cluster.py teardown --server-host {p.server_host} --agent-host {p.agent_host} "
+        + "".join(f"--extra-agent-host {e['host']} " for e in p.extra_agents)
+        + f"--run-id {p.run_id})")
     token = new_bootstrap_token()
     teardown_ok: bool | None = None
     leave_running = False

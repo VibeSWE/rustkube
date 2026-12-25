@@ -13,6 +13,9 @@ Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list
   slow      the [Slow] specs that otherwise pass the default filters
   features  opt-in production [Feature:*] probe tier (FEATURE_PROBES: DRA, InPlacePodVerticalScaling,
             LoadBalancer, VolumeAttributesClass, UserNamespacesSupport)
+  zones     the default/slow specs that say more on a larger cluster (six nodes, two in each of three
+            zones): every network, scheduling and apps spec, and the storage specs about topology or
+            different nodes. They also run on two nodes in their own tier
   all       default + slow
 Always excluded: [Conformance], [Disruptive], [Flaky], [Alpha], [Feature:OffByDefault],
 [Provider:*] (cloud-provider bound; they skip under --provider=skeleton anyway), Windows, and every
@@ -60,7 +63,9 @@ FEATURE_PROBES = frozenset({
     "VolumeSourceXFS",
 })
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
-TIERS = ("default", "slow", "features", "all")
+TIERS = ("default", "slow", "features", "zones", "all")
+ZONES_SIGS = frozenset({"sig-network", "sig-scheduling", "sig-apps"})
+_ZONES_STORAGE = re.compile(r"topolog|different node")
 # Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN); the focus travels as one argument.
 MAX_FOCUS_BYTES = 120_000
 _TAG = re.compile(r"\[([^\]]+)\]")
@@ -116,9 +121,19 @@ def classify(name):
     return "slow" if "Slow" in tags(name) else "default"
 
 
+def in_zones_tier(name):
+    """True for a default/slow spec whose result depends on the node count or the zones."""
+    if classify(name) is None:
+        return False
+    tg = tags(name)
+    return bool(ZONES_SIGS.intersection(tg)) or ("sig-storage" in tg and _ZONES_STORAGE.search(name) is not None)
+
+
 def in_tier(name, tier):
     if tier == "features":
         return in_features_tier(name)
+    if tier == "zones":
+        return in_zones_tier(name)
     c = classify(name)
     if c is None:
         return False

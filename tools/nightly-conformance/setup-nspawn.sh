@@ -9,6 +9,9 @@
 # the number of host loop devices /dev/loop0..N-1 bound into both nodes with /dev/loop-control, for the storage
 # e2e venue's local block volumes; off for the conformance venue), RK_NSPAWN_NFS (default 0: set to 1 to install
 # nfs-common and load NFS kernel modules for in-tree NFS / NFSv3 volume e2e tests; off for conformance),
+# RK_NSPAWN_NODES (default "rkA rkB": the nodes to boot, rkA .11 up to rkH .18; more than two for the zones e2e tier),
+# RK_NSPAWN_SECURITY (default 0: set to 1 for nodes with AppArmor (securityfs, the parser and its includes) and
+# subordinate IDs for user `kubelet`, as an Ubuntu server has them, for the AppArmor and user namespace specs),
 # RK_NSPAWN_XFS (default 0: set to 1 to install xfsprogs and load xfs module for VolumeSourceXFS tests).
 set -euo pipefail
 exec 9>/var/tmp/setup-nspawn.lock; flock -n 9 || { echo "another setup-nspawn.sh is running"; exit 75; }
@@ -31,8 +34,13 @@ NFS=${RK_NSPAWN_NFS:-0}
 [[ "$NFS" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_NFS '$NFS' (0 or 1)"; exit 2; }
 XFS=${RK_NSPAWN_XFS:-0}
 [[ "$XFS" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_XFS '$XFS' (0 or 1)"; exit 2; }
+SEC=${RK_NSPAWN_SECURITY:-0}
+[[ "$SEC" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_SECURITY '$SEC' (0 or 1)"; exit 2; }
+NODES=${RK_NSPAWN_NODES:-rkA rkB}
+[[ "$NODES" =~ ^rk[A-H](\ rk[A-H])*$ ]] || { echo "bad RK_NSPAWN_NODES '$NODES' (rkA .. rkH, space-separated)"; exit 2; }
 NET=${RK_NSPAWN_NET:-10.77.0}
 [[ "$NET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "bad RK_NSPAWN_NET '$NET'"; exit 2; }
+node_ip() { echo "$NET.$(($(printf '%d' "'${1#rk}") - 54))"; } # rkA .11, rkB .12, ... ("A" is 65)
 apt-get update -q >/dev/null
 apt-get install -y -q systemd-container debootstrap >/dev/null
 modprobe -a overlay br_netfilter nf_tables nf_conntrack veth ip_tables iptable_nat iptable_filter xt_MASQUERADE \
@@ -51,7 +59,8 @@ B=/var/lib/machines/rkbase
 PKGS=systemd,systemd-sysv,systemd-resolved,dbus,openssh-server,sudo,python3,iptables,nftables,iproute2,curl,ca-certificates,kmod,procps,util-linux,conntrack,tar,xz-utils,less,iputils-ping
 if [ "$NFS" = "1" ]; then PKGS="$PKGS,nfs-common"; fi
 if [ "$XFS" = "1" ]; then PKGS="$PKGS,xfsprogs"; fi
-if [ ! -x "$B/usr/bin/python3" ] || [ ! -e "$B/.rk-debootstrap-ok" ] || { [ "$NFS" = "1" ] && [ ! -x "$B/sbin/mount.nfs" ]; } || { [ "$XFS" = "1" ] && [ ! -x "$B/sbin/mkfs.xfs" ]; }; then
+if [ "$SEC" = "1" ]; then PKGS="$PKGS,apparmor,uidmap"; fi
+if [ ! -x "$B/usr/bin/python3" ] || [ ! -e "$B/.rk-debootstrap-ok" ] || { [ "$NFS" = "1" ] && [ ! -x "$B/sbin/mount.nfs" ]; } || { [ "$XFS" = "1" ] && [ ! -x "$B/sbin/mkfs.xfs" ]; } || { [ "$SEC" = "1" ] && [ ! -x "$B/usr/bin/getsubids" ]; }; then
   rm -rf "$B"
   debootstrap --variant=minbase --components=main,universe \
     --include="$PKGS" \
@@ -61,6 +70,11 @@ fi
 chroot "$B" bash -c 'id rk >/dev/null 2>&1 || useradd -m -s /bin/bash rk; echo "rk ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/rk; chmod 0440 /etc/sudoers.d/rk
   systemctl enable systemd-networkd systemd-resolved ssh >/dev/null 2>&1; systemctl mask systemd-networkd-wait-online >/dev/null 2>&1 || true
   rm -f /etc/ssh/ssh_host_*'
+if [ "$SEC" = "1" ]; then
+  # 110 pods x 65536 IDs, far from the default range so a kubelet that ignores the setting shows up.
+  chroot "$B" bash -c 'id kubelet >/dev/null 2>&1 || useradd -r -M -s /usr/sbin/nologin kubelet
+    echo kubelet:2147483648:7208960 > /etc/subuid; cp /etc/subuid /etc/subgid'
+fi
 
 # Driver key
 install -d -m 0700 -o "$DRV" -g "$DRV" "$S"
@@ -110,9 +124,8 @@ else
   rm -f /etc/systemd/system/systemd-nspawn@.service.d/20-rk-loop.conf
 fi
 systemctl daemon-reload
-n=10
-for M in rkA rkB; do
-  n=$((n + 1)); R=/var/lib/machines/$M; IP=$NET.$n
+for M in $NODES; do
+  R=/var/lib/machines/$M; IP=$(node_ip "$M")
   machinectl terminate "$M" 2>/dev/null || true
   rm -rf "$R"; cp -a "$B" "$R"
   echo "$M" > "$R/etc/hostname"; printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$M" > "$R/etc/hosts"
@@ -145,12 +158,12 @@ EOF
   grep -q "^$IP $M\$" /etc/hosts || echo "$IP $M" >> /etc/hosts
 done
 chown "$DRV:$DRV" "$S/known_hosts_rk"
-cat > "$S/config" <<EOF
-Host rkA
-  HostName $NET.11
-Host rkB
-  HostName $NET.12
-Host rkA rkB
+: > "$S/config"
+for M in $NODES; do
+  printf 'Host %s\n  HostName %s\n' "$M" "$(node_ip "$M")" >> "$S/config"
+done
+cat >> "$S/config" <<EOF
+Host $NODES
   User rk
   IdentityFile $S/id_ed25519
   UserKnownHostsFile $S/known_hosts_rk
@@ -158,8 +171,8 @@ Host rkA rkB
   CheckHostIP no
 EOF
 chown "$DRV:$DRV" "$S/config"; chmod 0600 "$S/config"
-for M in rkA rkB; do machinectl start "$M"; done
-for M in rkA rkB; do
+for M in $NODES; do machinectl start "$M"; done
+for M in $NODES; do
   for i in $(seq 1 60); do sudo -u "$DRV" ssh -o BatchMode=yes -o ConnectTimeout=3 "$M" true 2>/dev/null && break; sleep 2; done
   # Fail closed: a venue without these turns ~20 conformance specs into venue failures.
   sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control && sudo -n test -w /proc/sys/kernel/shm_rmid_forced && grep -Eq "^Seccomp:[[:space:]]+0$" /proc/self/status' || {
@@ -179,6 +192,11 @@ for M in rkA rkB; do
   if [ "$XFS" = "1" ]; then
     sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'test -x /sbin/mkfs.xfs' || {
       echo "VENUE_BROKEN $M: RK_NSPAWN_XFS=1 but /sbin/mkfs.xfs is missing"
+      exit 1; }
+  fi
+  if [ "$SEC" = "1" ]; then # nspawn leaves securityfs out, so the node would look like one without AppArmor
+    sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'sudo -n mount -t securityfs securityfs /sys/kernel/security && sudo -n test -d /sys/kernel/security/apparmor && test -x /sbin/apparmor_parser && getsubids kubelet' || {
+      echo "VENUE_BROKEN $M: RK_NSPAWN_SECURITY=1 but AppArmor or the subordinate IDs of user kubelet are missing"
       exit 1; }
   fi
   sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'echo "$(hostname) up: $(sudo -n id -u) $(stat -fc %T /sys/fs/cgroup) $(systemctl is-system-running)"; ip -4 -o addr show host0 | awk "{print \$4}"; curl -sS -o /dev/null -w "egress %{http_code}\n" https://dl.k8s.io/'

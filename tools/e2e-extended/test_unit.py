@@ -97,6 +97,15 @@ class PlanTest(unittest.TestCase):
         for feat in plan.FEATURE_PROBES:
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
 
+    def test_zones_tier(self):
+        z = {n for n in self.names if plan.in_tier(n, "zones")}
+        self.assertLess(z, {n for n in self.names if plan.in_tier(n, "all")})
+        self.assertTrue(200 < len(z) < 400, len(z))
+        for part in ("Traffic Distribution should", "Topology Hints should", "Multi-AZ Clusters should",
+                     "PodTopologySpread", "on different node"):
+            self.assertTrue(any(part in n for n in z), part)
+        self.assertFalse(any("[sig-node]" in n for n in z))
+
     def test_shards_partition_and_balance(self):
         p = plan.build_plan(self.names, "default", 6)
         got = [n for s in p["shards"] for n in s["names"]]
@@ -275,15 +284,19 @@ class PinsTest(unittest.TestCase):
     def test_both_two_node_paths_pass_num_nodes_2(self):
         # F-178: with --num-nodes unset, upstream sets NumNodes only in ginkgo proc 1, so on procs 2..N
         # node-count-gated specs skip ("Requires at least 2 nodes (not -1)"). Both the RustKube harness and
-        # the kind reference are exactly two nodes and must pass the same e2e.test flags.
+        # the kind reference have two nodes by default and must pass the same e2e.test flags.
         with open(os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh")) as f:
             rk = f.read()
         with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
             kind = f.read()
-        flags = "--allowed-not-ready-nodes=0 --num-nodes=2"
-        self.assertEqual(rk.count(flags + ' "${X[@]}"'), 1)  # before the opt-in extras, so they can override
-        self.assertEqual(kind.count(flags + ' ${E2E_EXTRA[@]+"${E2E_EXTRA[@]}"} )'), 1)  # same order
-        self.assertIn("meta E2E_NUM_NODES 2", rk)
+        flags = "--allowed-not-ready-nodes=0 --num-nodes="
+        self.assertEqual(rk.count(flags + '2 "${X[@]}"'), 1)  # before the opt-in extras, so they can override
+        self.assertEqual(kind.count(flags + '"$NODES" ${E2E_EXTRA[@]+"${E2E_EXTRA[@]}"} )'), 1)  # same order
+        self.assertIn("NODES=2;", kind)
+        self.assertIn('meta E2E_NUM_NODES "${#NODES[@]}"', rk)
+        # more workers: the real count goes first among the extras, so RK_2N_E2E_EXTRA_ARGS still wins
+        self.assertIn('nn="--num-nodes=${#NODES[@]} "', rk)
+        self.assertIn('"$nn${RK_2N_E2E_EXTRA_ARGS:-}"', rk)
 
     def test_kind_script_refuses_an_empty_focus(self):
         # An empty ginkgo --focus selects all 3,206 specs (the first smoke run did exactly that).
@@ -304,11 +317,50 @@ class PinsTest(unittest.TestCase):
         with open(WORKFLOW) as f:
             wf = f.read()
         self.assertIn("RK_2N_SETUP_CMD: bash tools/e2e-extended/install-snapshots.sh", wf)
-        self.assertIn('--setup-cmd "bash tools/e2e-extended/install-snapshots.sh"', wf)
+        self.assertIn("SETUP: bash tools/e2e-extended/install-snapshots.sh", wf)
+        self.assertIn('--setup-cmd "$SETUP"', wf)
         with open(os.path.join(HERE, "install-snapshots.sh")) as f:
             body = f.read()
         self.assertEqual(len(re.findall(r"^(?:CRDS=\"|CONTROLLER=\")?[\w./-]+\.yaml:[0-9a-f]{64}\"?$", body, re.M)), 8)
         self.assertIn("kubernetes/kubernetes/v1.38.0/", body)
+
+    def test_zones_tier_has_six_labelled_nodes_on_both_sides(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertEqual(wf.count("== 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || ''"), 2)
+        self.assertIn("== 'zones' && 'rkA rkB rkC rkD rkE rkF' || 'rkA rkB'", wf)
+        self.assertIn("== 'zones' && '6' || '2'", wf)
+
+    def test_label_zones_puts_two_nodes_in_each_zone(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            fake, calls = os.path.join(d, "kubectl"), os.path.join(d, "calls")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\n[ "$1 $3" != "get -o" ] || for i in $(seq "$N"); do echo "node/n$i"; done\n'
+                        f'[ "$1" != label ] || echo "$*" >> {calls}\n')
+            os.chmod(fake, 0o755)
+            run = lambda n: subprocess.run(  # noqa: E731
+                ["bash", os.path.join(HERE, "label-zones.sh")], env=dict(os.environ, KUBECTL=fake, N=str(n)),
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(run(2).returncode, 4)
+            r = run(6)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(calls) as f:
+                zones = re.findall(r"(node/n\d) .*topology\.kubernetes\.io/zone=(\S+)", f.read())
+        self.assertEqual(len({n for n, _ in zones}), 6)
+        self.assertEqual(sorted(z for _, z in zones), ["zone-a", "zone-a", "zone-b", "zone-b", "zone-c", "zone-c"])
+
+    def test_extra_agents_are_refused_on_a_qualifying_run(self):
+        import subprocess
+        sh = ["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"),
+              "--server-node", "a", "--agent-node", "b"]
+        for extra, env, why in (
+            (["--extra-agent", "c", "--focus", "x"], {"RK_RC_MANIFEST": "/nonexistent"}, "refused with RK_RC_MANIFEST"),
+            (["--extra-agent", "b", "--focus", "x"], {}, "a host of its own"),
+        ):
+            r = subprocess.run(sh + extra, env=dict(os.environ, **env), capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stdout)
 
     def test_setup_cmd_is_refused_on_a_qualifying_run(self):
         import subprocess
