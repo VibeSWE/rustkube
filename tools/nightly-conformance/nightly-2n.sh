@@ -181,7 +181,8 @@ START=$(date +%s)
 say() { echo "[$(date +%FT%T)] $*"; }
 meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOLVED_AT "$(date +%FT%T)"
-meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; TOPO="${#NODES[@]} nodes (server + $((${#NODES[@]} - 1)) agents)"
+meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"
+TOPO="${#NODES[@]} nodes (server + $((${#NODES[@]} - 1)) agents)"
 [ ${#NODES[@]} != 2 ] || TOPO="two-node (server + agent)" # nightly-analyze.py counts the multi-node specs on this word
 meta TOPOLOGY "$TOPO, one cluster for the whole suite"
 meta NODE "$SN (control plane) + $AN${XN[*]:+ ${XN[*]}} (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
