@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -136,6 +137,31 @@ class PlanTest(unittest.TestCase):
         mine = set(p["shards"][0]["names"])
         stray = [n for n in self.names if n not in mine and rx.search("Kubernetes e2e suite " + n)]
         self.assertEqual(stray, [])
+
+    def test_by_design_needs_the_exact_check(self):
+        sub = next(n for n in self.names if "subPath should unmount if pod is force deleted while kubelet is down" in n)
+        nfs = next(n for n in self.names if "deleting the (active) client pod" in n)
+        blk = next(n for n in self.names if "(block volmode)] disruptive" in n and "force deleted" in n)
+        for rx, _, _ in compare.BY_DESIGN:
+            self.assertTrue(any(rx.search(n) and plan.in_tier(n, "disruptive") for n in self.names), rx.pattern)
+        at = "[FAILED] Expected grep exit code of 0, got 1\nIn [It] at: k8s.io/kubernetes/test/e2e/storage/utils/utils.go:%d @ 12/25/26"
+        stuck = "[FAILED] Expected an error to have occurred.  Got:\n    nil\nIn [It] at: k8s.io/kubernetes/test/e2e/node/kubelet.go:%d @ x"
+        for name, msg, want in ((sub, at % 149, True), (sub, at % 192, False), (blk, at % 263, True), (blk, at % 149, False),
+                                (nfs, stuck % 424, True), (nfs, stuck % 434, False)):
+            with tempfile.TemporaryDirectory() as d:
+                case = ET.Element("testcase", name="[It] " + name, status="failed")
+                ET.SubElement(case, "failure", message=msg)
+                suite = ET.Element("testsuites")
+                suite.append(case)
+                os.mkdir(os.path.join(d, "s00"))
+                ET.ElementTree(suite).write(os.path.join(d, "s00", "junit_01.xml"))
+                owners = {name: "s00"}
+                why = compare.by_design(d, owners)
+                self.assertEqual(name in why, want, msg)
+                rows, counts, _ = compare.compare([name], {name: "fail"}, {name: "pass"}, None, why)
+                self.assertEqual(rows[0][3], "by-design" if want else "gap")
+                text = compare.render(rows, counts, [], {}, True, False, (), why)
+                self.assertEqual("### Deliberate differences (1;" in text, want)
 
     def test_only_picks_matching_specs_of_the_tier(self):
         p = plan.build_plan(self.names, "default", 1, only=r"AppArmor load")
