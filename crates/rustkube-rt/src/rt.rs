@@ -508,7 +508,10 @@ pub fn run_trimming(cfg: RtConfig, trim_heap: fn()) -> io::Result<()> {
     let mut rt = Rt::assemble(cfg, support, journal, anchor)?;
     rt.trim_heap = trim_heap;
     if rt.cfg.isolation == Isolation::Full {
-        let ctl = crate::cgroup::prepare_delegating(&rt.cfg.cgroup_parent)?;
+        crate::cgroup::prepare_delegating(&rt.cfg.cgroup_parent)?;
+        // A worker's runtime is its own service: no server did it before.
+        crate::cgroup::delegate_optional(&crate::cgroup::CgroupFs, &rt.cfg.cgroup_parent);
+        let ctl = crate::cgroup::subtree_controllers(&rt.cfg.cgroup_parent)?;
         emit!(
             "RK rt cgroup_parent path={} controllers=\"{ctl}\"",
             rt.cfg.cgroup_parent.display()

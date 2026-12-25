@@ -3,5 +3,10 @@
 # warm-up. At five creates and five deletes per second, 850 takes at least 340s.
 # Keep the upstream throughput settings and use this same floor on both sides.
 MIN_LATENCY_PODS: 850
+# A kubemark node always has 1 CPU and 3840 MiB. Next to its 30 saturation pods, 9 latency pods of the
+# default size (100m, 350M) fit: 450 on 50 nodes, so 400 of the 850 stayed Pending. At half the size
+# 19 fit, which is 950 on 50 nodes. All 850 need at least 45 nodes.
+LATENCY_POD_CPU: 50
+LATENCY_POD_MEMORY: 175
 # Simulated nodes have no storage: kubemark presets run without PersistentVolumes too.
 CL2_ENABLE_PVS: false

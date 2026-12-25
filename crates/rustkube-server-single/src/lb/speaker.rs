@@ -29,6 +29,7 @@ use rk_controller_manager::Kube;
 use rk_informer::{InformerConfig, SharedInformerFactory, ShutdownSignal};
 use rk_lb::PoolSet;
 use rk_lb::responder::Responder;
+use rk_lb::svc::FINALIZER;
 
 use crate::log;
 
@@ -120,14 +121,17 @@ where
 }
 
 /// Strips unread metadata and spec fields from cached `v1/Service` objects in
-/// the L2 speaker (retaining `annotations` for pool/shared-IP selection and
-/// `status.loadBalancer` for advertised VIPs).
+/// the L2 speaker. It keeps what [`rk_lb::announce::targets_of`] reads: the
+/// class, `annotations` (the announcing node), `status.loadBalancer` (the
+/// addresses) and RustKube's own finalizer, without which the speaker takes
+/// every Service for someone else's and answers for nothing.
 fn strip_service_for_lb(svc: &mut Kube<Service>) {
     let s = &mut svc.0;
     s.metadata.managed_fields = Vec::new();
     s.metadata.labels = None;
     s.metadata.owner_references = Vec::new();
-    s.metadata.finalizers = Vec::new();
+    s.metadata.finalizers.retain(|f| f == FINALIZER);
+    s.metadata.finalizers.shrink_to_fit();
     s.spec.selector = None;
     s.spec.cluster_ip.clear();
     s.spec.cluster_ips.clear();
@@ -259,7 +263,38 @@ pub async fn run_speaker<C>(
 
 #[cfg(test)]
 mod tests {
+    use rk_api_core::LoadBalancerIngress;
+    use rk_lb::svc::ANNOTATION_ANNOUNCED_BY;
+
     use super::*;
+
+    /// The cached Service must announce exactly what the full one does.
+    #[test]
+    fn a_stripped_service_is_still_announced_by_its_node() {
+        let pools = PoolSet::parse_flags(&["default=10.9.0.10-10.9.0.11".to_owned()], false)
+            .expect("valid pool");
+        let mut svc = Kube::new(Service::default());
+        let s = &mut svc.0;
+        "LoadBalancer".clone_into(&mut s.spec.type_);
+        s.metadata.finalizers = vec!["example.com/other".to_owned(), FINALIZER.to_owned()];
+        s.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            ANNOTATION_ANNOUNCED_BY.to_owned(),
+            "10.9.0.10=node-a".to_owned(),
+        )]));
+        s.status.load_balancer.ingress.push(LoadBalancerIngress {
+            ip: "10.9.0.10".to_owned(),
+            ..LoadBalancerIngress::default()
+        });
+        let ip: IpAddr = "10.9.0.10".parse().expect("valid address");
+        let targets =
+            |svc: &Kube<Service>, node: &str| rk_lb::announce::targets([&**svc], node, &pools);
+        assert_eq!(targets(&svc, "node-a"), BTreeSet::from([ip]));
+
+        strip_service_for_lb(&mut svc);
+        assert_eq!(svc.metadata.finalizers, [FINALIZER]);
+        assert_eq!(targets(&svc, "node-a"), BTreeSet::from([ip]));
+        assert_eq!(targets(&svc, "node-b"), BTreeSet::new());
+    }
 
     #[test]
     fn fence_starts_quiet_until_the_lease_advances() {

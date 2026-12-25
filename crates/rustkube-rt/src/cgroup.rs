@@ -89,7 +89,8 @@ pub fn read_cgroup_events(leaf: &Path) -> io::Result<CgroupEvents> {
 }
 
 /// Creates `dir` (if missing) and enables `+memory +pids` — and `+cpu` when
-/// `dir`'s parent offers it ([`enable_cpu`], verified) — for its children.
+/// `dir`'s parent offers it ([`enable_cpu`], verified) — for its children,
+/// and those of [`OPTIONAL_CONTROLLERS`] it offers.
 /// Returns the controllers actually enabled.
 ///
 /// `cpu` NOT offered is not an error here: CPU-limited pods then fail with
@@ -110,6 +111,7 @@ pub fn prepare_delegating(dir: &Path) -> io::Result<String> {
         Ok(()) | Err(CpuBlocker::NotOffered { .. }) => {}
         Err(e) => return Err(e.into()),
     }
+    enable_optional(&CgroupFs, dir);
     Ok(std::fs::read_to_string(&ctl)?.trim().to_owned())
 }
 
@@ -117,6 +119,12 @@ pub fn prepare_delegating(dir: &Path) -> io::Result<String> {
 pub const CONTROLLERS: &str = "cgroup.controllers";
 /// `cgroup.subtree_control`: the controllers a cgroup hands down to its children.
 pub const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
+
+/// Handed down when the kernel offers them, as runc and the kubelet do: a
+/// container that manages cgroups itself (Docker in a privileged pod) can
+/// then pin CPUs and limit block I/O. RustKube sets no limit with them, so a
+/// host without one loses only that.
+pub const OPTIONAL_CONTROLLERS: [&str; 2] = ["cpuset", "io"];
 
 /// How often [`delegate_cpu`] re-runs when `cpu` vanished from the parent
 /// between its two writes (systemd withdraws `cpu` from a cgroup it manages
@@ -350,6 +358,46 @@ pub fn delegate_cpu(fs: &impl ControlFiles, dir: &Path) -> Result<bool, CpuBlock
         dir: dir.to_path_buf(),
         controllers: String::new(),
     }))
+}
+
+/// Enables each of [`OPTIONAL_CONTROLLERS`] that `dir` is offered for its
+/// children. `true` when all of them are enabled afterwards; the others are
+/// skipped, never an error. One refused controller does not keep the other
+/// from being enabled.
+fn enable_optional(fs: &impl ControlFiles, dir: &Path) -> bool {
+    let missing = |name: &str| {
+        fs.read(dir, SUBTREE_CONTROL)
+            .is_ok_and(|enabled| !has_controller(&enabled, name))
+    };
+    for name in OPTIONAL_CONTROLLERS {
+        if missing(name)
+            && fs
+                .read(dir, CONTROLLERS)
+                .is_ok_and(|offered| has_controller(&offered, name))
+        {
+            // Refused (`EBUSY`, `ENOENT` when just withdrawn): stays off.
+            fs.write(dir, SUBTREE_CONTROL, &format!("+{name}")).ok();
+        }
+    }
+    !OPTIONAL_CONTROLLERS.into_iter().any(missing)
+}
+
+/// [`enable_optional`] for `dir` (the server's `--rt-cgroup-parent`, a
+/// runtime's `--cgroup-parent`), first in its **parent**, for the reason
+/// [`delegate_cpu`] gives: systemd lists a controller in the cgroup root only
+/// while a unit needs it. Best effort.
+pub fn delegate_optional(fs: &impl ControlFiles, dir: &Path) {
+    for _ in 0..CPU_ENABLE_ATTEMPTS {
+        if enable_optional(fs, dir) {
+            return;
+        }
+        let Some(parent) = dir.parent() else { return };
+        // `false`: the parent cannot hand all of them down, so neither can `dir`.
+        let all = enable_optional(fs, parent);
+        if enable_optional(fs, dir) || !all {
+            return;
+        }
+    }
 }
 
 fn cpu_withdrawn(e: &CpuBlocker) -> bool {
@@ -1379,6 +1427,40 @@ mod tests {
         let ok = FakeTree::new(&["cpu", "memory", "pids"], &[]);
         assert!(cpu_offered_blocker(&ok, rk()).is_none());
         assert!(t.writes.borrow().is_empty() && ok.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn optional_controllers_are_enabled_in_the_parent_then_in_dir() {
+        let base = ["cpu", "memory", "pids"];
+        let t = FakeTree::new(&base, &base);
+        delegate_optional(&t, rk());
+        for dir in [Path::new("/cg"), rk()] {
+            let on = t.read(dir, SUBTREE_CONTROL).unwrap();
+            for c in OPTIONAL_CONTROLLERS {
+                assert!(has_controller(&on, c), "{c} in {}: {on}", dir.display());
+            }
+        }
+        let writes = t.writes.borrow().len();
+        delegate_optional(&t, rk());
+        assert_eq!(t.writes.borrow().len(), writes, "nothing left to write");
+    }
+
+    #[test]
+    fn a_controller_the_parent_may_not_hand_down_is_skipped() {
+        // The parent is read-only and offers only `io`.
+        let mut t = FakeTree::new(&["io", "memory", "pids"], &["memory", "pids"]);
+        t.read_only = vec![PathBuf::from("/cg")];
+        assert!(!enable_optional(&t, rk()));
+        delegate_optional(&t, rk());
+        assert_eq!(
+            t.read(rk(), SUBTREE_CONTROL).unwrap(),
+            "memory pids io",
+            "io is on although cpuset is not offered"
+        );
+        // Not a cgroup: nothing is written.
+        let none = FakeTree::default();
+        delegate_optional(&none, Path::new("/nowhere/rk"));
+        assert!(none.writes.borrow().is_empty());
     }
 
     #[test]
