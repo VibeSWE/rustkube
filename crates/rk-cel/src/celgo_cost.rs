@@ -35,7 +35,7 @@ use crate::ast::{
 };
 use crate::cost::MAX_K8S_OBJECT_BYTES;
 use crate::error::{CelError, CelErrorKind, err_cold};
-use crate::schema::{CelType, UNBOUNDED};
+use crate::schema::{CelType, MapSchema, UNBOUNDED};
 use crate::typecheck::{CompileEnv, is_builtin_namespace};
 
 /// `common.ListCreateBaseCost`.
@@ -277,6 +277,16 @@ impl<'a> Coster<'a> {
 
     fn local(&self, name: u32) -> Option<Local<'a>> {
         self.locals.iter().rev().find(|l| l.name == name).copied()
+    }
+
+    /// What the keys of a declared map are declared as. Upstream gives the keys
+    /// of a CRD map a type without a size bound, which its estimator reads as 0.
+    fn key_decl(&self, map: &'a MapSchema) -> &'a CelType {
+        const REQUEST_KEY: &CelType = &CelType::String { max_length: 0 };
+        match self.sizes {
+            SizeModel::Declared { .. } => &map.key,
+            SizeModel::Request => REQUEST_KEY,
+        }
     }
 
     /// `sizeEstimator.EstimateSize` for a resolved path: the declared bound.
@@ -1000,7 +1010,7 @@ impl<'a> Coster<'a> {
         let is_list = entry.map_or(matches!(range_ty, CelType::List(_)), |e| e.list);
         let var_decl = match range.decl {
             Some(CelType::List(list)) if is_list => Some(&list.elem),
-            Some(CelType::Map(map)) if !is_list => Some(&map.key),
+            Some(CelType::Map(map)) if !is_list => Some(self.key_decl(map)),
             _ => None,
         };
         let var_size = entry.map(|e| if is_list { e.val } else { e.key });
@@ -1186,7 +1196,7 @@ impl<'a> Coster<'a> {
         let range_ty = self.ty(comp.iter_range);
         let is_list = entry.map_or(matches!(range_ty, CelType::List(_)), |e| e.list);
         let var1_decl = match range.decl {
-            Some(CelType::Map(map)) if !is_list => Some(&map.key),
+            Some(CelType::Map(map)) if !is_list => Some(self.key_decl(map)),
             _ => None,
         };
         let var2_decl = match range.decl {

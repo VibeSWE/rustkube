@@ -945,7 +945,11 @@ fn openapi_value_to_cel_type(val: ValueRef<'_>, depth: usize) -> Result<CelType,
                 Some("date-time" | "date") => Ok(CelType::Timestamp),
                 Some("duration") => Ok(CelType::Duration),
                 _ => Ok(CelType::String {
-                    max_length: max_len,
+                    max_length: if max_len == UNBOUNDED {
+                        longest_enum_value(val)
+                    } else {
+                        max_len
+                    },
                 }),
             }
         }
@@ -988,6 +992,17 @@ fn openapi_value_to_cel_type(val: ValueRef<'_>, depth: usize) -> Result<CelType,
         }
         _ => Ok(CelType::Dyn),
     }
+}
+
+/// The length of the longest `enum` value, or [`UNBOUNDED`] without an `enum`.
+fn longest_enum_value(val: ValueRef<'_>) -> u64 {
+    val.field("enum")
+        .into_iter()
+        .flat_map(ValueRef::array_iter)
+        .filter_map(ValueRef::as_str)
+        .map(|s| s.chars().count() as u64)
+        .max()
+        .unwrap_or(UNBOUNDED)
 }
 
 fn openapi_object_to_cel_type(
