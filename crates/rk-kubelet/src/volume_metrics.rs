@@ -142,6 +142,12 @@ impl VolumeMetricsState {
                             cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
                         entry.host_path = Some(path.clone());
                     }
+                    Some((ClaimSource::Iscsi(iv), cap)) => {
+                        "kubernetes.io/iscsi".clone_into(&mut entry.plugin_name);
+                        entry.block = iv.block;
+                        entry.capacity_bytes =
+                            cap.copied().or_else(|| prev.and_then(|p| p.capacity_bytes));
+                    }
                     Some((ClaimSource::Nfs(_), cap)) => {
                         "kubernetes.io/nfs".clone_into(&mut entry.plugin_name);
                         entry.capacity_bytes =

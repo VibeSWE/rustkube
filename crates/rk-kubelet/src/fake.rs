@@ -5161,7 +5161,7 @@ impl VolumeManager for FakeVolumes {
                 .iter()
                 .filter(|p| {
                     !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_))
-                        && !matches!(&p.kind, VolumeKind::Local(lv) if lv.block)
+                        && !p.raw_block()
                 })
                 .map(|p| p.name.clone())
                 .collect(),
@@ -5177,16 +5177,7 @@ impl VolumeManager for FakeVolumes {
                 .collect(),
             read_only: plans
                 .iter()
-                .filter(|p| {
-                    matches!(
-                        p.kind,
-                        VolumeKind::HostPath {
-                            read_only: true,
-                            ..
-                        }
-                    ) || matches!(&p.kind, VolumeKind::Local(lv) if lv.read_only)
-                        || matches!(&p.kind, VolumeKind::Nfs(nv) if nv.read_only)
-                })
+                .filter(|p| p.read_only())
                 .map(|p| p.name.clone())
                 .collect(),
             paths: plans

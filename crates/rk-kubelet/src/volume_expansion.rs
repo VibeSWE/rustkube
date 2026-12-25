@@ -563,6 +563,7 @@ pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume>
                 }
                 ClaimSource::Local { block: true, .. }
                 | ClaimSource::Nfs(_)
+                | ClaimSource::Iscsi(_)
                 | ClaimSource::Pending(_)
                 | ClaimSource::Unsupported(_)
                 | ClaimSource::AttachLimitExceeded(_) => return None,
@@ -817,6 +818,9 @@ impl<C: RkClient> Job<'_, C> {
                     ClaimSource::Nfs(_) => Err(format!(
                         "persistentvolume {pv_name} is an NFS volume: not expanded on the node"
                     )),
+                    ClaimSource::Iscsi(_) => Err(format!(
+                        "persistentvolume {pv_name} is an iSCSI volume: not expanded on the node"
+                    )),
                 }
             }
             ExpansionSource::Local { path } => {
@@ -855,9 +859,9 @@ impl<C: RkClient> Job<'_, C> {
                     ClaimSource::Pending(why)
                     | ClaimSource::Unsupported(why)
                     | ClaimSource::AttachLimitExceeded(why) => Err(why),
-                    ClaimSource::Csi(_) | ClaimSource::Nfs(_) => Err(format!(
-                        "persistentvolume {pv_name} is no longer an in-tree local volume"
-                    )),
+                    ClaimSource::Csi(_) | ClaimSource::Nfs(_) | ClaimSource::Iscsi(_) => Err(
+                        format!("persistentvolume {pv_name} is no longer an in-tree local volume"),
+                    ),
                 }
             }
         }
