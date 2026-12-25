@@ -351,12 +351,12 @@ class PinsTest(unittest.TestCase):
 
     def test_dedicate_control_plane_taints_only_that_node(self):
         import subprocess
-        for nodes, want in (("node/c-control-plane node/c-worker", "node/c-control-plane"),
-                            ("node/rk2n-ab-cp node/rk2n-ab-wk", "node/rk2n-ab-cp"), ("node/a node/b", None)):
+        for nodes, want in (("node/c-control-plane node/c-worker", "c-control-plane"),
+                            ("node/rk2n-ab-cp node/rk2n-ab-wk", "rk2n-ab-cp"), ("node/a node/b", None)):
             with tempfile.TemporaryDirectory() as d:
                 fake, calls = os.path.join(d, "kubectl"), os.path.join(d, "calls")
                 with open(fake, "w") as f:
-                    f.write(f'#!/bin/sh\n[ "$1" != get ] || printf "%s\\n" {nodes}\n[ "$1" != taint ] || echo "$*" >> {calls}\n')
+                    f.write(f'#!/bin/sh\n[ "$1" != get ] || printf "%s\\n" {nodes}\n[ "$1" != taint ] || [ "$3" = nodes ] || exit 1\n[ "$1" != taint ] || echo "$*" >> {calls}\n')
                 os.chmod(fake, 0o755)
                 r = subprocess.run(["bash", os.path.join(HERE, "dedicate-control-plane.sh")],
                                    env=dict(os.environ, KUBECTL=fake), capture_output=True, text=True, timeout=60)
@@ -364,7 +364,7 @@ class PinsTest(unittest.TestCase):
                 self.assertEqual(os.path.exists(calls), want is not None)
                 if want:
                     with open(calls) as f:
-                        self.assertEqual(f.read(), f"taint --overwrite {want} node-role.kubernetes.io/control-plane=:NoSchedule\n")
+                        self.assertEqual(f.read(), f"taint --overwrite nodes {want} node-role.kubernetes.io/control-plane=:NoSchedule\n")
 
     def test_e2e_ssh_is_refused_on_a_qualifying_run(self):
         import subprocess

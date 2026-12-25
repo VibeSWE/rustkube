@@ -12,4 +12,4 @@ read -r -a KUBECTL_CMD <<< "${KUBECTL:-kubectl}"
 k() { "${KUBECTL_CMD[@]}" "$@" < /dev/null; }
 # kind: <cluster>-control-plane; tools/two-node-cluster: rk2n-<run>-cp.
 NODE=$(k get nodes -o name | grep -E -- '-(control-plane|cp)$') || { echo "dedicate-control-plane: no control-plane node"; exit 4; }
-k taint --overwrite "$NODE" node-role.kubernetes.io/control-plane=:NoSchedule || exit 4
+k taint --overwrite nodes "${NODE#node/}" node-role.kubernetes.io/control-plane=:NoSchedule || exit 4
