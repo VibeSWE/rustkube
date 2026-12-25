@@ -23,6 +23,7 @@ EOF
 cat > "$bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 [[ $1 == --version ]] && exit 0
+if [[ $1 == metadata && -n ${METADATA:-} ]]; then printf '%s\n' "$METADATA"; exit 0; fi
 [[ -z ${FORGE_HOME:-} && -z ${CARGO_TARGET_DIR:-} ]] || exit 3
 echo "cargo $*"
 case "$*" in
@@ -45,6 +46,7 @@ cat > "$home/bin/forge" <<'EOF'
 [[ -z ${FORGE_STORE:-}${FORGE_STORE_S3_BUCKET:-}${FORGE_PGO_USE:-} ]] || exit 9
 [[ -z ${EXPECT_NO_CARGO_INCREMENTAL:-} || -z ${CARGO_INCREMENTAL+x} ]] || exit 11
 echo "forge $*"
+[[ $1 != test || -z ${EDIT_DURING_TEST:-} ]] || echo '// edited' >> "$EDIT_DURING_TEST"
 case "$*" in
     'test --doc '*) exit "${DOC_EXIT:-0}" ;;
     'run --locked --package xtask -- '*) exit "${LOCK_EXIT:-0}" ;;
@@ -76,7 +78,7 @@ echo v0.2.3-rk4 > "$home/.rustkube-forge"
 echo v0.2.3 > "$up_home/.rustkube-forge"
 chmod +x "$bin"/* "$pybin/python3" "$home/bin/forge" "$up_home/bin/forge"
 invoke() {
-    env -i PATH="$bin:/usr/bin:/bin" HOME="$work" XDG_CACHE_HOME="$work/cache" "$@"
+    env -i PATH="$bin:/usr/bin:/bin" HOME="$work" XDG_CACHE_HOME="$work/cache" VERIFY_CRATE_CACHE=0 "$@"
 }
 expect() {
     local expected=$1 actual
@@ -189,6 +191,87 @@ grep -Fxq 'forge test --doc --locked -p rk-wire' "$work/scoped"
 invoke PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
 grep -Fxq 'cargo test --locked -p rk-wire' "$work/scoped"
 mv "$work/nextest" "$work/.cargo/bin/cargo-nextest"
+
+# The test cache, on a small workspace: app -> lib, app reads data/ and tool walks to the root.
+ws=$work/ws
+pkg() { # name, then path dependencies as name:kind
+    local name=$1 deps='' dep kind
+    shift
+    for dep in "$@"; do
+        kind=null
+        [[ $dep == *:dev ]] && kind='"dev"'
+        deps+="${deps:+,}{\"path\":\"$ws/crates/${dep%%:*}\",\"kind\":$kind}"
+    done
+    printf '{"name":"%s","manifest_path":"%s/crates/%s/Cargo.toml","dependencies":[%s]}' "$name" "$ws" "$name" "$deps"
+}
+mkdir -p "$ws/scripts" "$ws/data" "$ws"/crates/{app,lib,leaf,tool}/{src,tests}
+ws=$(cd "$ws" && pwd -P)
+cp dev "$ws/"
+cp scripts/verify-crate.sh scripts/test-cache.py "$ws/scripts/"
+touch "$ws/Cargo.toml" "$ws/Cargo.lock" "$ws/data/app.json" "$ws/unrelated"
+for name in app lib leaf tool; do touch "$ws/crates/$name/Cargo.toml" "$ws/crates/$name/src/lib.rs" "$ws/crates/$name/tests/t.rs"; done
+echo 'const D: &str = include_str!("../../../data/app.json"); // env::var("APP_MODE")' > "$ws/crates/app/tests/t.rs"
+echo 'Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")' > "$ws/crates/tool/tests/t.rs"
+git -C "$ws" init -q
+metadata="{\"packages\":[$(pkg app lib leaf:dev),$(pkg lib),$(pkg leaf),$(pkg tool)]}"
+all='app lib leaf tool'
+cached() { # expected retested crates, expected cached crates, then environment settings
+    local tested=$1 hits=$2 flags='' name
+    shift 2
+    for name in $tested; do flags+=" -p $name"; done
+    # shellcheck disable=SC2086
+    if ! invoke VERIFY_CRATE_CACHE=1 METADATA="$metadata" EXPECT_TARGET_DIR="$ws/target/forge" "$@" \
+        "$ws/scripts/verify-crate.sh" $all >"$work/scoped" 2>"$work/stderr" \
+        || [[ $(grep -c '^forge test --fast ' "$work/scoped") != "$([[ -n $tested ]] && echo 1 || echo 0)" ]] \
+        || { [[ -n $tested ]] && ! { grep -Fxq "forge test --fast --locked$flags" "$work/scoped" \
+            && grep -Fxq "forge test --doc --locked$flags" "$work/scoped"; }; } \
+        || ! grep -Fq 'forge clippy --locked -p app -p lib -p leaf -p tool ' "$work/scoped" \
+        || ! tail -1 "$work/scoped" | grep -Eq "ALL CHECKS PASSED in [0-9]+s${hits:+ tests_cached=${hits// /,}} dev_tool=forge$"; then
+        cat "$work/scoped" "$work/stderr" >&2
+        echo "Expected '$tested' tested and '$hits' cached for: $*" >&2
+        exit 1
+    fi
+}
+cached "$all" ''
+cached '' "$all"
+cached "$all" '' VERIFY_CRATE_CACHE=0
+cached "$all" '' CI=true
+echo '// edited' >> "$ws/crates/lib/src/lib.rs"      # a dependent is retested, and so is a whole-repo crate
+cached 'app lib tool' 'leaf'
+echo '// edited' >> "$ws/crates/lib/tests/t.rs"      # a dependency's own tests are not an input
+cached 'lib tool' 'app leaf'
+echo '// edited' >> "$ws/crates/leaf/src/lib.rs"     # a dev-dependency is
+cached 'app leaf tool' 'lib'
+touch "$ws/crates/lib/src/untracked.rs"
+cached 'app lib tool' 'leaf'
+echo '{}' > "$ws/data/app.json"
+cached 'app tool' 'lib leaf'
+echo edited > "$ws/unrelated"
+cached 'tool' 'app lib leaf'
+echo edited > "$ws/Cargo.lock"
+cached "$all" ''
+cached "$all" '' RK_REQUIRE_PRIVILEGED=1
+cached 'app' 'lib leaf tool' APP_MODE=x              # named only by app's sources
+cached "$all" '' VERSION=1.99.1 EXPECT_BACKEND="$home/backend/1.99.1/$plugin"
+cached '' "$all"
+# Failures, edits made while the tests run, and expired passes are not reused.
+echo '// broken' >> "$ws/crates/leaf/tests/t.rs"
+scoped_failure 42 VERIFY_CRATE_CACHE=1 METADATA="$metadata" EXPECT_TARGET_DIR="$ws/target/forge" DOC_EXIT=42 "$ws/scripts/verify-crate.sh" leaf
+cached 'leaf tool' 'app lib'
+echo '// edited' >> "$ws/crates/leaf/tests/t.rs"
+cp "$ws/crates/leaf/tests/t.rs" "$work/before"
+cached 'leaf tool' 'app lib' EDIT_DURING_TEST="$ws/crates/leaf/tests/t.rs"
+cp "$work/before" "$ws/crates/leaf/tests/t.rs"
+cached 'leaf tool' 'app lib'
+cached '' "$all"
+touch -t 202001010000 "$work/cache/rustkube/verify-crate"/*
+cached "$all" ''
+# Without Python or usable metadata every crate is tested.
+invoke VERIFY_CRATE_CACHE=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+grep -Fq 'test cache unavailable' "$work/scoped"
+grep -Fxq 'forge test --fast --locked -p rk-wire' "$work/scoped"
+invoke PATH="$bin" VERIFY_CRATE_CACHE=1 METADATA="$metadata" ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+grep -Fxq 'forge test --fast --locked -p rk-wire' "$work/scoped"
 
 # Forge is used across dev, release, and CI; Cargo stays only for formatting, explicit toolchains,
 # and manual RUSTKUBE_DEV_TOOL=cargo overrides.
