@@ -397,8 +397,9 @@ pub enum CpuController {
 /// Hands the `cpu` controller down to `--rt-cgroup-parent`'s children —
 /// enabling it in that directory's parent first when the parent does not
 /// offer it (see [`rustkube_rt::cgroup::delegate_cpu`]) — and verifies it
-/// is in `<parent>/cgroup.subtree_control`. A `parent` outside cgroupfs
-/// (tests) is left alone.
+/// is in `<parent>/cgroup.subtree_control`. `cpuset` and `io` follow when the
+/// kernel offers them ([`rustkube_rt::cgroup::delegate_optional`]). A `parent`
+/// outside cgroupfs (tests) is left alone.
 ///
 /// # Errors
 /// [`ErrorCode::CgroupCpuUnavailable`] naming the blocking file and errno.
@@ -411,6 +412,7 @@ pub fn delegate_cpu_controller_with(
     fs: &impl rustkube_rt::cgroup::ControlFiles,
     parent: &Path,
 ) -> Result<(), ServerError> {
+    rustkube_rt::cgroup::delegate_optional(fs, parent);
     rustkube_rt::cgroup::delegate_cpu(fs, parent)
         .map(drop)
         .map_err(|b| {
