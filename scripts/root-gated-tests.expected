@@ -42,6 +42,7 @@ rustkube-rt-e2e journal_rollback_quarantine
 rustkube-rt-e2e log_incomplete_survives_restart
 rustkube-rt-e2e nonroot_reopen_dev_stdout_stderr
 rustkube-rt-e2e orphan_pod_cgroup_and_legacy_leaf
+rustkube-rt-e2e privileged_divides_its_cgroup
 rustkube-rt-e2e privileged_host_dev_volume
 rustkube-rt-e2e privileged_host_devices
 rustkube-rt-e2e resize_in_place

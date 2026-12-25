@@ -549,6 +549,36 @@ pub fn join_procs(dir: &std::fs::File) -> io::Result<()> {
     write_at(dir, "cgroup.procs", "0")
 }
 
+/// Moves the calling process into the container leaf `leaf`, or, when the
+/// container divided its own cgroup (a container engine in a privileged
+/// container moves everything into sub-cgroups, and the kernel then refuses
+/// processes in the leaf itself with `EBUSY`), into the sub-cgroup of its
+/// first process `init` (as runc does for `exec`).
+///
+/// # Errors
+/// The join failed, or `init` is not below `leaf`.
+pub fn join_leaf_or_child(leaf: &Path, init: i32) -> io::Result<()> {
+    let refused = match join_procs(&open_cgroup_dir(leaf)?) {
+        Err(e) if e.kind() == io::ErrorKind::ResourceBusy => e,
+        r => return r,
+    };
+    let of_init = std::fs::read_to_string(format!("/proc/{init}/cgroup"))?;
+    match child_cgroup(leaf, Path::new(crate::rt::CGROUP_ROOT), &of_init) {
+        Some(child) => join_procs(&open_cgroup_dir(&child)?),
+        None => Err(refused),
+    }
+}
+
+/// The directory of the cgroup `proc_cgroup` (`/proc/<pid>/cgroup`) names,
+/// if it is strictly below `leaf`.
+fn child_cgroup(leaf: &Path, root: &Path, proc_cgroup: &str) -> Option<PathBuf> {
+    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    let below = Path::new(rel);
+    let plain = |c| matches!(c, std::path::Component::Normal(_));
+    let dir = root.join(below);
+    (below.components().all(plain) && dir.starts_with(leaf) && dir != leaf).then_some(dir)
+}
+
 /// Moves process `pid` (a raw pid of the caller's PID namespace) into the
 /// cgroup pinned by `dir` (`cgroup.procs` ← `pid`, descriptor-relative).
 ///
@@ -837,7 +867,35 @@ pub enum Removal {
     Busy,
 }
 
-/// One non-blocking removal attempt: `rmdir`; on `EBUSY` writes `cgroup.kill`.
+/// Most cgroups [`remove_children`] visits in one pass; the next retry goes on.
+const REMOVE_CHILDREN_MAX: usize = 4096;
+
+/// Removes the empty cgroups below `dir`, which a privileged container may
+/// have made: `cgroup.kill` ends their processes and leaves the directories.
+/// A populated one refuses its `rmdir` and stays.
+pub fn remove_children(dir: &Path) {
+    let mut found = vec![dir.to_path_buf()];
+    let mut next = 0;
+    while let Some(d) = found.get(next) {
+        next += 1;
+        let Ok(entries) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if found.len() <= REMOVE_CHILDREN_MAX && e.file_type().is_ok_and(|t| t.is_dir()) {
+                found.push(e.path());
+            }
+        }
+    }
+    // Parents were found before their children.
+    for d in found.iter().skip(1).rev() {
+        drop(std::fs::remove_dir(d));
+    }
+}
+
+/// One non-blocking removal attempt: `rmdir`; on `EBUSY` writes `cgroup.kill`,
+/// removes what the container made below it ([`remove_children`]) and tries
+/// once more.
 ///
 /// # Errors
 /// Unexpected `rmdir` failure.
@@ -847,7 +905,11 @@ pub fn try_remove(dir: &Path) -> io::Result<Removal> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Removal::Absent),
         Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
             drop(kill_all(dir));
-            Ok(Removal::Busy)
+            remove_children(dir);
+            Ok(match std::fs::remove_dir(dir) {
+                Ok(()) => Removal::Removed,
+                Err(_) => Removal::Busy,
+            })
         }
         Err(e) => Err(e),
     }
@@ -942,6 +1004,45 @@ mod tests {
         assert_eq!(parse_memory_events(""), MemoryEvents::default());
         let odd = "oom_kill x\noom_kill 3 extra\nnew_key 9\noom_kill 2\n";
         assert_eq!(parse_memory_events(odd).oom_kill, 2);
+    }
+
+    #[test]
+    fn an_exec_joins_only_a_cgroup_below_the_leaf() {
+        let (root, leaf) = (
+            Path::new("/sys/fs/cgroup"),
+            Path::new("/sys/fs/cgroup/pod-1/ctr-a"),
+        );
+        let child = |s: &str| child_cgroup(leaf, root, s);
+        let init = root.join("pod-1/ctr-a/init");
+        assert_eq!(child("0::/pod-1/ctr-a/init\n"), Some(init));
+        for other in [
+            "",
+            "0::/\n",
+            "0::/pod-1/ctr-a\n",
+            "0::/pod-1/ctr-ab/init\n",
+            "0::/pod-1/ctr-a/../ctr-b\n",
+            "0::/pod-1/ctr-b/init\n",
+            "1:cpu:/pod-1/ctr-a/init\n",
+        ] {
+            assert_eq!(child(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn nested_cgroups_are_removed_unless_in_use() {
+        let tmp = ScratchDir::new("nested").unwrap();
+        let leaf = tmp.path().join("ctr-a");
+        std::fs::create_dir_all(leaf.join("docker/one/two")).unwrap();
+        std::fs::create_dir_all(leaf.join("init")).unwrap();
+        // Stands for a process: `rmdir` refuses it.
+        std::fs::write(leaf.join("docker/busy"), "").unwrap();
+        remove_children(&leaf);
+        assert!(!leaf.join("init").exists() && !leaf.join("docker/one").exists());
+        assert!(leaf.join("docker/busy").exists());
+        std::fs::remove_file(leaf.join("docker/busy")).unwrap();
+        remove_children(&leaf);
+        assert_eq!(std::fs::read_dir(&leaf).unwrap().count(), 0);
+        remove_children(&tmp.path().join("missing"));
     }
 
     #[test]

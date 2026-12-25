@@ -1,10 +1,90 @@
-//! Which volumes may land on a container's `/sys` and its read-only `cgroup2`
-//! view at `/sys/fs/cgroup`.
+//! A container's `/sys` and its `cgroup2` view at `/sys/fs/cgroup`: their
+//! mount flags, and which volumes may land on them.
 
 use std::io;
 use std::path::Path;
 
+use rustix::fs::StatVfsMountFlags;
+use rustix::mount::MountFlags;
+
 use crate::launch::{CGROUP2_SUPER_MAGIC, SYSFS_MAGIC, bad};
+
+/// Whether the container's `/sys` and `/sys/fs/cgroup` are writable: only for
+/// an explicitly `privileged` container without a user namespace. A container
+/// engine or a kubelet inside it needs both. The
+/// `cgroup2` view still begins at the container's own cgroup, so what runs in
+/// a sub-cgroup stays within the container's limits.
+#[must_use]
+pub const fn kernel_view_writable(privileged: bool, userns: bool) -> bool {
+    privileged && !userns
+}
+
+/// Flags of the container's `/sys` and `/sys/fs/cgroup` mounts: never
+/// `suid`/`dev`/`exec`, and read-only unless `writable`
+/// ([`kernel_view_writable`]), as in the runc / containerd defaults.
+#[must_use]
+pub const fn cgroup2_mount_flags(writable: bool) -> MountFlags {
+    let base = MountFlags::NOSUID
+        .union(MountFlags::NODEV)
+        .union(MountFlags::NOEXEC);
+    if writable {
+        base
+    } else {
+        base.union(MountFlags::RDONLY)
+    }
+}
+
+/// Post-`pivot_root` re-verification of the container's `/sys/fs/cgroup`
+/// (after every volume bind and read-only remount): it must still be
+/// `cgroup2` (`f_type`), still **the** mount the launcher made
+/// (`mount_id == want_id`: nothing stacked on or redirected), and still pass
+/// [`check_cgroup2_mount_flags`].
+///
+/// # Errors
+/// Any mismatch.
+pub fn check_container_cgroup2(
+    f_type: i64,
+    mount_id: u64,
+    want_id: u64,
+    flags: StatVfsMountFlags,
+    writable: bool,
+) -> io::Result<()> {
+    if f_type != CGROUP2_SUPER_MAGIC {
+        return Err(bad("container /sys/fs/cgroup is not CGROUP2_SUPER_MAGIC"));
+    }
+    if mount_id != want_id {
+        return Err(bad(
+            "container /sys/fs/cgroup is not the cgroup2 mount the launcher made \
+             (shadowed or redirected)",
+        ));
+    }
+    check_cgroup2_mount_flags(flags, writable)
+}
+
+/// The container's `/sys/fs/cgroup` must be `ST_NOSUID | ST_NODEV |
+/// ST_NOEXEC`, and `ST_RDONLY` unless `writable`: a writable view lets the
+/// payload rewrite its own `cpu.max` / `memory.max` and escape the limits the
+/// kubelet set.
+///
+/// # Errors
+/// A required flag is missing.
+pub fn check_cgroup2_mount_flags(f: StatVfsMountFlags, writable: bool) -> io::Result<()> {
+    use StatVfsMountFlags as F;
+    for (want, name) in [
+        (F::RDONLY, "ST_RDONLY"),
+        (F::NOSUID, "ST_NOSUID"),
+        (F::NODEV, "ST_NODEV"),
+        (F::NOEXEC, "ST_NOEXEC"),
+    ] {
+        if !f.contains(want) && !(writable && want == F::RDONLY) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("container /sys/fs/cgroup is not {name}"),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Rejects `sysfs` when `harden_kernel_fs` is true, and `cgroup2` except for a
 /// privileged container's volume at `/sys/fs/cgroup` itself

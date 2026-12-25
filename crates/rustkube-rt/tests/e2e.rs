@@ -3734,6 +3734,58 @@ fn cgroup2_view_and_live_resize() {
     println!("RK e2e cgroup2_view_and_live_resize ok");
 }
 
+/// What a container engine or a kubelet in a privileged container does (as the
+/// `docker:dind` entrypoint): `/sys` and its cgroup are writable, it moves
+/// itself into a sub-cgroup and hands controllers down. `exec` still works
+/// (the kernel refuses new processes in the divided leaf itself), the view
+/// still begins at the container's own leaf, and removing the pod leaves none
+/// of the cgroups behind.
+fn privileged_divides_its_cgroup() {
+    let mut s = stack("cgdiv", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "p10d", "cgdiv-host");
+    let script = "cd /sys/fs/cgroup; mkdir init; mkdir -p work/deep/deeper; \
+         sleep 1000 & echo $! > work/deep/cgroup.procs; \
+         for p in $(cat cgroup.procs); do echo $p > init/cgroup.procs; done 2>/dev/null; \
+         echo +memory > cgroup.subtree_control && echo divided; \
+         while :; do sleep 0.2; done";
+    let id = s.run_sh(&mut c, &pod, "a", script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.memory_max = 64 << 20;
+        sp.privileged = true;
+        sp.capabilities = rustkube_rt::launch::PRIVILEGED_CAPS;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    Stack::wait_log(&mut c, id, "divided");
+
+    assert_eq!(exec_out(&mut c, id, "cat /proc/self/cgroup"), "0::/init");
+    for at in ["/sys", "/sys/fs/cgroup"] {
+        let mi = exec_out(&mut c, id, &format!("grep ' {at} ' /proc/self/mountinfo"));
+        let opts = mi.split_whitespace().nth(5).unwrap_or_default();
+        for want in ["rw", "nosuid", "nodev", "noexec"] {
+            assert!(opts.split(',').any(|o| o == want), "{want} missing: {mi}");
+        }
+    }
+    let a = leaf(&s, "p10d", "a");
+    assert!(a.join("work/deep/deeper").is_dir(), "made in its own leaf");
+    assert_eq!(
+        exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+        (64u64 << 20).to_string()
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    let pod_dir = a.parent().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || !pod_dir.exists()),
+        "{} is left behind",
+        pod_dir.display()
+    );
+    drop(root);
+    println!("RK e2e privileged_divides_its_cgroup ok");
+}
+
 /// Finding 20: ephemeral-container `pid_target` joins the target container's
 /// live PID namespace, and fails clearly when the target is exited or stops
 /// between create and start.
@@ -5183,6 +5235,10 @@ fn main() -> ExitCode {
         ),
         ("resize_in_place", resize_in_place),
         ("cgroup2_view_and_live_resize", cgroup2_view_and_live_resize),
+        (
+            "privileged_divides_its_cgroup",
+            privileged_divides_its_cgroup,
+        ),
         (
             "ephemeral_target_pid_namespace",
             ephemeral_target_pid_namespace,

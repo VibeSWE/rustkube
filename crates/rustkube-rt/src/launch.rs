@@ -2922,7 +2922,8 @@ fn step<T, E: Into<io::Error>>(what: &'static str, r: Result<T, E>) -> io::Resul
 
 pub(crate) use crate::launch_cgroup_view::check_bind_target_fs_for_mode;
 pub use crate::launch_cgroup_view::{
-    check_bind_target_fs, is_cgroup_view_destination, is_cgroup_view_path,
+    cgroup2_mount_flags, check_bind_target_fs, check_cgroup2_mount_flags, check_container_cgroup2,
+    is_cgroup_view_destination, is_cgroup_view_path, kernel_view_writable,
     refuses_cgroup_view_mount, refuses_cgroup_view_path,
 };
 
@@ -2930,14 +2931,6 @@ pub use crate::launch_cgroup_view::{
 pub const SYSFS_MAGIC: i64 = 0x6265_6572;
 /// `statfs(2)` `f_type` of cgroup v2 (`CGROUP2_SUPER_MAGIC`).
 pub const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
-
-/// Flags of the container's `/sys/fs/cgroup` `cgroup2` mount: read-only and
-/// never `suid`/`dev`/`exec` (the runc / containerd default OCI `cgroup`
-/// mount for a cgroup v2 host).
-pub const CGROUP2_MOUNT_FLAGS: MountFlags = MountFlags::NOSUID
-    .union(MountFlags::NODEV)
-    .union(MountFlags::NOEXEC)
-    .union(MountFlags::RDONLY);
 
 const PIN_DIR: rustix::fs::OFlags = rustix::fs::OFlags::PATH
     .union(rustix::fs::OFlags::DIRECTORY)
@@ -3101,7 +3094,8 @@ fn mount_on(
     rustix::mount::mount(source, proc_fd_path(target.as_fd()), fstype, flags, data)
 }
 
-/// The container's `/sys`: a read-only `sysfs` and, when `cgroupns` is set,
+/// The container's `/sys`: a `sysfs` (read-only unless `writable`,
+/// [`kernel_view_writable`]) and, when `cgroupns` is set,
 /// [`mount_container_cgroup2`]; returns the `cgroup2` mount id (re-verified
 /// after pivot by [`check_container_cgroup2`]).
 ///
@@ -3117,6 +3111,7 @@ fn setup_sys(
     rootfs: BorrowedFd<'_>,
     userns: Option<crate::api::UserNsMapping>,
     cgroupns: bool,
+    writable: bool,
 ) -> io::Result<Option<u64>> {
     let Some(sys) = step(
         "pin /sys",
@@ -3125,23 +3120,18 @@ fn setup_sys(
     else {
         return Ok(None);
     };
-    let mounted = mount_on(
-        &sys,
-        "sysfs",
-        "sysfs",
-        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RDONLY,
-        None,
-    );
+    let flags = cgroup2_mount_flags(writable);
+    let mounted = mount_on(&sys, "sysfs", "sysfs", flags, None);
     drop(sys);
     if !cgroupns {
         return Ok(None);
     }
     step("mount /sys", mounted)?;
-    mount_container_cgroup2(rootfs).map(Some)
+    mount_container_cgroup2(rootfs, writable).map(Some)
 }
 
-/// Mounts `cgroup2` read-only on the container's `/sys/fs/cgroup`; returns
-/// its mount id.
+/// Mounts `cgroup2` on the container's `/sys/fs/cgroup`, read-only unless
+/// `writable` ([`kernel_view_writable`]); returns its mount id.
 ///
 /// Called only from inside the container's own cgroup namespace (rooted at
 /// its leaf), so the mount's root **is** the leaf: the container reads its own
@@ -3156,80 +3146,36 @@ fn setup_sys(
 /// pinned rootfs and verified by `f_type`), then `fs/cgroup` beneath **that**
 /// fd with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` — no image-controlled path
 /// is walked. The result is re-opened and must be `CGROUP2_SUPER_MAGIC` and
-/// `ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC` ([`check_cgroup2_mount_flags`]);
+/// carry [`cgroup2_mount_flags`] ([`check_cgroup2_mount_flags`]);
 /// any failure fails the launch. No volume may cover it
 /// ([`is_cgroup_view_destination`]) and it is re-verified by mount id after
 /// the binds, the read-only remounts and `pivot_root` ([`check_container_cgroup2`]).
 ///
 /// # Errors
 /// sysfs is not the mounted kernel sysfs, `fs/cgroup` is missing, the mount
-/// fails, or the result is not a read-only `cgroup2` mount.
-fn mount_container_cgroup2(rootfs: BorrowedFd<'_>) -> io::Result<u64> {
+/// fails, or the result is not a `cgroup2` mount with those flags.
+fn mount_container_cgroup2(rootfs: BorrowedFd<'_>, writable: bool) -> io::Result<u64> {
     let (sysfs, _) = step("verify /sys", reopen_mounted(rootfs, "sys", SYSFS_MAGIC))?;
     let target = rk_mount::open_beneath_no_symlinks(&sysfs, "fs/cgroup", PIN_DIR)
         .map_err(rk_err("pin /sys/fs/cgroup"))?;
     step(
         "mount /sys/fs/cgroup",
-        mount_on(&target, "cgroup2", "cgroup2", CGROUP2_MOUNT_FLAGS, None),
+        mount_on(
+            &target,
+            "cgroup2",
+            "cgroup2",
+            cgroup2_mount_flags(writable),
+            None,
+        ),
     )?;
     drop(target);
     let (cg, id) = step(
         "verify /sys/fs/cgroup",
         reopen_mounted(sysfs.as_fd(), "fs/cgroup", CGROUP2_SUPER_MAGIC),
     )?;
-    check_cgroup2_mount_flags(step("fstatvfs /sys/fs/cgroup", rustix::fs::fstatvfs(&cg))?.f_flag)?;
+    let flags = step("fstatvfs /sys/fs/cgroup", rustix::fs::fstatvfs(&cg))?.f_flag;
+    check_cgroup2_mount_flags(flags, writable)?;
     Ok(id)
-}
-
-/// Post-`pivot_root` re-verification of the container's `/sys/fs/cgroup`
-/// (after every volume bind and read-only remount): it must still be
-/// `cgroup2` (`f_type`), still **the** mount [`mount_container_cgroup2`]
-/// made (`mount_id == want_id`: nothing stacked on or redirected), and still
-/// `ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC`.
-///
-/// # Errors
-/// Any mismatch.
-pub fn check_container_cgroup2(
-    f_type: i64,
-    mount_id: u64,
-    want_id: u64,
-    flags: rustix::fs::StatVfsMountFlags,
-) -> io::Result<()> {
-    if f_type != CGROUP2_SUPER_MAGIC {
-        return Err(bad("container /sys/fs/cgroup is not CGROUP2_SUPER_MAGIC"));
-    }
-    if mount_id != want_id {
-        return Err(bad(
-            "container /sys/fs/cgroup is not the cgroup2 mount the launcher made \
-             (shadowed or redirected)",
-        ));
-    }
-    check_cgroup2_mount_flags(flags)
-}
-
-/// The container's `/sys/fs/cgroup` must be `ST_RDONLY | ST_NOSUID |
-/// ST_NODEV | ST_NOEXEC`: a writable view would let the payload rewrite its
-/// own `cpu.max` / `memory.max` (or create sub-cgroups) and escape the limits
-/// the kubelet set.
-///
-/// # Errors
-/// Any of the four flags is missing.
-pub fn check_cgroup2_mount_flags(f: rustix::fs::StatVfsMountFlags) -> io::Result<()> {
-    use rustix::fs::StatVfsMountFlags as F;
-    for (want, name) in [
-        (F::RDONLY, "ST_RDONLY"),
-        (F::NOSUID, "ST_NOSUID"),
-        (F::NODEV, "ST_NODEV"),
-        (F::NOEXEC, "ST_NOEXEC"),
-    ] {
-        if !f.contains(want) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("container /sys/fs/cgroup is not {name}"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// The container's `/dev`, built entirely through fds (P1-1): the tmpfs
@@ -6008,7 +5954,8 @@ fn setup_rootfs(
         reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
     )?;
     setup_dev(rootfd.as_fd(), spec.userns, spec.host_ipc, spec.privileged)?;
-    let cgroup_mount_id = setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some())?;
+    let writable = kernel_view_writable(spec.privileged, spec.userns.is_some());
+    let cgroup_mount_id = setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some(), writable)?;
     let sys_fd = reopen_mounted(rootfd.as_fd(), "sys", SYSFS_MAGIC)
         .ok()
         .map(|(fd, _)| fd);
@@ -6245,14 +6192,21 @@ fn build_mounts(
     // Astra R1 #3: `/sys/fs/cgroup` re-verified AFTER the binds, the
     // read-only remounts and `pivot_root`, on the container's own root.
     if let Some(want) = setup.cgroup_mount_id {
-        let cg = rk_mount::open_beneath_no_symlinks(&slash, "sys/fs/cgroup", PIN_DIR)
-            .map_err(rk_err("open container /sys/fs/cgroup"))?;
-        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-        let cg_type = rustix::fs::fstatfs(&cg)?.f_type as i64;
-        let cg_id = rk_mount::mount_id(&cg).map_err(rk_err("mount id"))?;
-        check_container_cgroup2(cg_type, cg_id, want, rustix::fs::fstatvfs(&cg)?.f_flag)?;
+        let writable = kernel_view_writable(spec.privileged, spec.userns.is_some());
+        verify_cgroup_view(&slash, want, writable)?;
     }
     Ok(())
+}
+
+/// [`check_container_cgroup2`] of `sys/fs/cgroup` beneath the container's root.
+fn verify_cgroup_view(slash: &OwnedFd, want: u64, writable: bool) -> io::Result<()> {
+    let cg = rk_mount::open_beneath_no_symlinks(slash, "sys/fs/cgroup", PIN_DIR)
+        .map_err(rk_err("open container /sys/fs/cgroup"))?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let cg_type = rustix::fs::fstatfs(&cg)?.f_type as i64;
+    let cg_id = rk_mount::mount_id(&cg).map_err(rk_err("mount id"))?;
+    let flags = rustix::fs::fstatvfs(&cg)?.f_flag;
+    check_container_cgroup2(cg_type, cg_id, want, flags, writable)
 }
 
 /// Post-pivot non-privileged check of canonical `/proc` readonly + masked
@@ -7925,7 +7879,7 @@ fn exec_session(
         _ => None,
     };
     if let Some(leaf) = &spec.cgroup {
-        cgroup::join_procs(&cgroup::open_cgroup_dir(leaf)?)?;
+        cgroup::join_leaf_or_child(leaf, target_msg.pid)?;
     }
     // P0: non-dumpable *before* joining the pid namespace. The session is forked from
     // this very process (no `execve` until the user command's), so it inherits `0`
@@ -13559,22 +13513,31 @@ mod tests {
             MountFlags::NODEV,
             MountFlags::NOEXEC,
         ] {
-            assert!(CGROUP2_MOUNT_FLAGS.contains(f), "{f:?}");
+            assert!(cgroup2_mount_flags(false).contains(f), "{f:?}");
+            let kept = f != MountFlags::RDONLY;
+            assert_eq!(cgroup2_mount_flags(true).contains(f), kept, "{f:?}");
         }
-        assert!(!CGROUP2_MOUNT_FLAGS.intersects(MountFlags::BIND | MountFlags::REC));
+        assert!(!cgroup2_mount_flags(false).intersects(MountFlags::BIND | MountFlags::REC));
+        // Only a privileged container of the node's own user namespace.
+        assert!(kernel_view_writable(true, false));
+        assert!(!kernel_view_writable(false, false) && !kernel_view_writable(true, true));
         let all = F::RDONLY | F::NOSUID | F::NODEV | F::NOEXEC;
-        check_cgroup2_mount_flags(all).unwrap();
-        check_cgroup2_mount_flags(all | F::NOATIME).unwrap();
+        check_cgroup2_mount_flags(all, false).unwrap();
+        check_cgroup2_mount_flags(all - F::RDONLY, true).unwrap();
+        check_cgroup2_mount_flags(all | F::NOATIME, false).unwrap();
         for missing in [F::RDONLY, F::NOSUID, F::NODEV, F::NOEXEC] {
-            let e = check_cgroup2_mount_flags(all - missing).unwrap_err();
+            let e = check_cgroup2_mount_flags(all - missing, false).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{missing:?}");
         }
-        assert!(check_cgroup2_mount_flags(F::empty()).is_err());
+        assert!(check_cgroup2_mount_flags(F::empty(), false).is_err());
+        for missing in [F::NOSUID, F::NODEV, F::NOEXEC] {
+            assert!(check_cgroup2_mount_flags(all - missing, true).is_err());
+        }
 
         let src = include_str!("launch.rs");
         let rootfs = fn_body(src, "fn setup_rootfs(");
         assert!(
-            rootfs.contains("setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some())"),
+            rootfs.contains("kernel_view_writable(spec.privileged, spec.userns.is_some())"),
             "{rootfs}"
         );
         let sys = fn_body(src, "fn setup_sys(");
@@ -13594,7 +13557,7 @@ mod tests {
         for want in [
             "reopen_mounted(rootfs, \"sys\", SYSFS_MAGIC)",
             "open_beneath_no_symlinks(&sysfs, \"fs/cgroup\", PIN_DIR)",
-            "CGROUP2_MOUNT_FLAGS",
+            "cgroup2_mount_flags(writable)",
             "CGROUP2_SUPER_MAGIC",
             "check_cgroup2_mount_flags(",
         ] {
@@ -13616,10 +13579,12 @@ mod tests {
         assert!(binds.contains("refuses_cgroup_view_mount(&key.lexical, !harden_kernel_fs)"));
         let flags_at = build.find("verify_volume_flags(").expect("bind flag check");
         let verify_at = build
-            .find("check_container_cgroup2(")
+            .find("verify_cgroup_view(")
             .expect("post-pivot cgroup2 check");
         assert!(flags_at < verify_at);
-        assert!(build.contains("open_beneath_no_symlinks(&slash, \"sys/fs/cgroup\", PIN_DIR)"));
+        let verify = fn_body(src, "fn verify_cgroup_view(");
+        assert!(verify.contains("open_beneath_no_symlinks(slash, \"sys/fs/cgroup\", PIN_DIR)"));
+        assert!(verify.contains("check_container_cgroup2("));
         // Astra R1 #4: the leaf is pinned once; limits and the join go through it.
         let join = fn_body(
             src,
@@ -13708,15 +13673,15 @@ mod tests {
         }
 
         let ro = F::RDONLY | F::NOSUID | F::NODEV | F::NOEXEC;
-        check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro).unwrap();
+        check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro, false).unwrap();
         // Not cgroup2 (e.g. a volume or tmpfs stacked on top).
-        assert!(check_container_cgroup2(rk_mount::TMPFS_MAGIC, 7, 7, ro).is_err());
-        assert!(check_container_cgroup2(SYSFS_MAGIC, 7, 7, ro).is_err());
+        assert!(check_container_cgroup2(rk_mount::TMPFS_MAGIC, 7, 7, ro, false).is_err());
+        assert!(check_container_cgroup2(SYSFS_MAGIC, 7, 7, ro, false).is_err());
         // Another cgroup2 mount (redirected / shadowed): wrong mount id.
-        let e = check_container_cgroup2(CGROUP2_SUPER_MAGIC, 8, 7, ro).unwrap_err();
+        let e = check_container_cgroup2(CGROUP2_SUPER_MAGIC, 8, 7, ro, false).unwrap_err();
         assert!(e.to_string().contains("shadowed"), "{e}");
         // Writable after the read-only remount pass: refused.
-        assert!(check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro - F::RDONLY).is_err());
+        assert!(check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro - F::RDONLY, false).is_err());
     }
 
     /// PID-namespace modes are mutually exclusive at the launcher too
