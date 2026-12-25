@@ -102,7 +102,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_core::{AttachedVolume, Node, PersistentVolume, PersistentVolumeClaim, Pod};
-use rk_api_meta::{DeleteOptions, Preconditions, write_json_string};
+use rk_api_meta::{DeleteOptions, Preconditions};
 use rk_api_storage::{VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec};
 use rk_client_api::{
     ClientErrorKind, CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, RkClient,
@@ -114,7 +114,8 @@ use rk_controller_runtime::{
 use rk_informer::{IndexDef, InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_volume_binding::{
     TAINT_OUT_OF_SERVICE, attach_required, claim_is_for_pod, csi_unique_volume_name,
-    pod_claim_names, pod_is_terminal, pod_references_claim, volume_attachment_name,
+    pod_claim_names, pod_is_terminal, pod_references_claim, single_node_volume,
+    volume_attachment_name,
 };
 
 use super::{CsiNodeObj, DriverObj, NodeObj, PodObj, PvObj, PvcObj, VaObj};
@@ -124,6 +125,11 @@ use crate::util::{
     is_not_found,
 };
 use crate::workloads::nodelifecycle::POD_NODE_NAME_INDEX;
+
+mod iscsi;
+mod report;
+
+use report::volumes_attached_patch;
 
 /// Secondary index mapping `VolumeAttachment.spec.nodeName` -> `VolumeAttachment`s.
 pub const VA_NODE_NAME_INDEX: &str = "rk-attachdetach-va-node-name";
@@ -206,6 +212,8 @@ struct DesiredNode {
     /// `attachRequired == false` while at least one live non-terminal,
     /// non-deleting consumer pod on the node has not reached `Running` yet.
     pending_non_attachable: BTreeSet<String>,
+    /// `iscsi` volumes: unique name to whether only one node may have it.
+    iscsi: BTreeMap<String, bool>,
 }
 
 /// One desired attachment.
@@ -493,6 +501,8 @@ pub struct AttachDetachController<C, S> {
     /// informer show them gone or replaced: never re-reported in
     /// `volumesAttached` (the cache may still show them live).
     deleting: DeletingMap,
+    /// The nodes that hold `iscsi` volumes.
+    iscsi: iscsi::Holders,
     max_wait: Duration,
     /// See [`DEFAULT_AMBIGUOUS_CREATE_FENCE`].
     create_fence: Duration,
@@ -547,13 +557,6 @@ fn csi_of(pv: &PersistentVolume) -> Option<(&str, &str)> {
         .map(|c| (c.driver.as_str(), c.volume_handle.as_str()))
 }
 
-/// `true` unless the PV allows multi-node access (`ReadOnlyMany` /
-/// `ReadWriteMany`) without `ReadWriteOncePod`.
-fn single_node_volume(pv: &PersistentVolume) -> bool {
-    let has = |m: &str| pv.spec.access_modes.iter().any(|x| x == m);
-    has("ReadWriteOncePod") || !(has("ReadOnlyMany") || has("ReadWriteMany"))
-}
-
 /// `pvc` and `pv` are bound to each other: claim phase `Bound`,
 /// `spec.volumeName == pv`, and `pv.spec.claimRef` matches the claim's
 /// namespace, name and (non-empty) UID.
@@ -566,30 +569,6 @@ fn fully_bound(pvc: &PersistentVolumeClaim, pv: &PersistentVolume) -> bool {
                 && r.name == pvc.metadata.name
                 && r.uid == pvc.metadata.uid
         })
-}
-
-/// Merge patch replacing `status.volumesAttached`; with `rv`, the write is
-/// preconditioned on the node's `resourceVersion`.
-fn volumes_attached_patch(rv: Option<&str>, entries: &[AttachedVolume]) -> Vec<u8> {
-    let mut out = b"{".to_vec();
-    if let Some(rv) = rv {
-        out.extend_from_slice(br#""metadata":{"resourceVersion":"#);
-        write_json_string(rv, &mut out);
-        out.extend_from_slice(b"},");
-    }
-    out.extend_from_slice(br#""status":{"volumesAttached":["#);
-    for (i, v) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(br#"{"name":"#);
-        write_json_string(&v.name, &mut out);
-        out.extend_from_slice(br#","devicePath":"#);
-        write_json_string(&v.device_path, &mut out);
-        out.push(b'}');
-    }
-    out.extend_from_slice(b"]}}");
-    out
 }
 
 fn merge_requeue(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
@@ -630,6 +609,7 @@ where
             claims: Mutex::new(BTreeMap::new()),
             attempt_seq: AtomicU64::new(0),
             deleting: Mutex::new(BTreeMap::new()),
+            iscsi: iscsi::Holders::default(),
             max_wait: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
             create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
             non_attachable_grace: DEFAULT_NON_ATTACHABLE_DETACH_GRACE,
@@ -741,6 +721,7 @@ where
         let ns = &pod.metadata.namespace;
         let pod_starting =
             pod.metadata.deletion_timestamp.is_none() && pod.status.phase != "Running";
+        out.add_inline_iscsi(pod);
         for c in pod_claim_names(pod) {
             let Some(pvc) = self.pvcs.get(ns, &c.claim) else {
                 continue;
@@ -756,6 +737,7 @@ where
             if !fully_bound(&pvc, &pv) {
                 continue;
             }
+            out.add_iscsi(&pv);
             let Some((driver, handle)) = csi_of(&pv) else {
                 continue;
             };
@@ -866,15 +848,26 @@ where
                 return Detach::Wait(Some(self.non_attachable_grace.saturating_sub(waited)));
             }
         }
-        let in_use = node.status.volumes_in_use.contains(&id.unique());
-        if !in_use {
+        self.unused_verdict(node, va.metadata.name.clone(), &id.unique(), now)
+    }
+
+    /// Whether the kubelet of `node` is done with `volume` (or not coming
+    /// back); `key` names the wait for it.
+    fn unused_verdict(
+        &self,
+        node: &Node,
+        key: String,
+        volume: &str,
+        now: RuntimeInstant,
+    ) -> Detach {
+        if !node.status.volumes_in_use.iter().any(|v| v == volume) {
             return Detach::Now { force: false };
         }
         let mut wanted = self
             .detach_wanted
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let since = *wanted.entry(va.metadata.name.clone()).or_insert(now);
+        let since = *wanted.entry(key).or_insert(now);
         drop(wanted);
         if node_ready(node) {
             // Never force-detach from a healthy node; a `volumesInUse`
@@ -924,7 +917,7 @@ where
             DesiredNode::default()
         };
         let actual = self.node_attachments(node_name);
-        let pass = Box::pin(self.detach_stale(
+        let mut pass = Box::pin(self.detach_stale(
             node_name,
             node.as_deref().map(|n| &n.0),
             &actual,
@@ -937,6 +930,10 @@ where
         {
             requeue = merge_requeue(requeue, Some(ATTACH_ELSEWHERE_RETRY));
         }
+        let cached = node.as_deref().map(|n| &n.0);
+        let iscsi =
+            Box::pin(self.iscsi_entries(node_name, cached, &desired.iscsi, &mut pass)).await?;
+        requeue = merge_requeue(requeue, pass.requeue);
         // Report from the freshest views, read only now -- after every
         // attach / detach call of this sync completed: the live node read
         // when the detach pass made one (else the node cache), and a FRESH
@@ -949,7 +946,8 @@ where
         };
         let fresh = self.node_attachments(node_name);
         if let Some(n) = &latest {
-            Box::pin(self.report_attached(n, &fresh, &pass.detached)).await?;
+            let again = Box::pin(self.report(n, &fresh, &pass.detached, &iscsi)).await?;
+            requeue = merge_requeue(requeue, again);
         }
         self.prune_ids(node_name, &fresh, &desired.attach);
         Ok(requeue.map_or(ReconcileAction::Done, ReconcileAction::RequeueAfter))
@@ -1686,12 +1684,14 @@ where
 
     /// Patches `Node.status.volumesAttached` when it differs. Deleting
     /// attachments and the ones this pass detached are never (re-)listed.
+    /// Returns whether it wrote.
     async fn report_attached(
         &self,
         node: &Node,
         actual: &[Arc<VaObj>],
         detached: &BTreeSet<String>,
-    ) -> Result<(), ControllerError> {
+        iscsi: &iscsi::Entries,
+    ) -> Result<bool, ControllerError> {
         let mut names: Vec<String> = actual
             .iter()
             .filter(|va| {
@@ -1701,6 +1701,7 @@ where
                     && !self.is_deleting(va)
             })
             .filter_map(|va| self.identity(va, Some(node)).map(|id| id.unique()))
+            .chain(iscsi.names.iter().cloned())
             .collect();
         names.sort_unstable();
         names.dedup();
@@ -1712,7 +1713,7 @@ where
             .collect();
         current.sort_unstable();
         if current.iter().copied().eq(names.iter().map(String::as_str)) {
-            return Ok(());
+            return Ok(false);
         }
         let entries: Vec<AttachedVolume> = names
             .into_iter()
@@ -1727,7 +1728,11 @@ where
                 AttachedVolume { name, device_path }
             })
             .collect();
-        Box::pin(self.write_volumes_attached(node, None, &entries)).await
+        let version = iscsi
+            .guarded
+            .then_some(node.metadata.resource_version.as_str());
+        Box::pin(self.write_volumes_attached(node, version, &entries)).await?;
+        Ok(true)
     }
 }
 

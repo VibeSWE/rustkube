@@ -3852,9 +3852,14 @@ impl<E: KubeletEnv> Worker<E> {
     /// healthy existing CSI publications are refreshed here, since the
     /// failed setup republished none of them (rc17 audit2 RC16FC-02-B).
     async fn setup_failed(&mut self, e: &Error, running: bool) {
-        let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
-        self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
-            .await;
+        // Attaching takes a moment, so it is only reported once it is slow.
+        let attaching = e.kind() == ErrorKind::VolumeNotAttached
+            && not_ready_retry_delay(self.st.not_ready_attempts).is_some();
+        if !attaching {
+            let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
+            self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                .await;
+        }
         if running {
             let _ = self.refresh_csi_or_report().await;
         }
