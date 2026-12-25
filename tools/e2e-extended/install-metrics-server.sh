@@ -14,7 +14,7 @@ F=$(mktemp)
 trap 'rm -f "$F"' EXIT
 die() { echo "install-metrics-server: $*"; exit 4; }
 k() { "${KUBECTL_CMD[@]}" "$@"; }
-curl -fsSL --retry 3 -o "$F" "$URL" || die "download failed"
+curl -fsSL --retry 8 --retry-all-errors --connect-timeout 20 -o "$F" "$URL" || die "download failed"
 echo "$SHA256  $F" | sha256sum -c --quiet - || die "sha256 mismatch"
 # kind's kubelets serve self-signed certificates.
 sed -i 's/^\( *\)- --metric-resolution=15s$/&\n\1- --kubelet-insecure-tls/' "$F"

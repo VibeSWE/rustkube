@@ -7,7 +7,7 @@ C=/var/tmp/rk-conf-nightly
 mkdir -p "$C/dl" "$C/upstream/bin" "$C/cni" "$C/kt" "$C/podlogs"
 fetch() { # url sha dest
   [ -s "$3" ] && echo "$2  $3" | sha256sum -c --quiet - 2>/dev/null && return 0
-  curl -fsSL --retry 3 -o "$3.part" "$1"; echo "$2  $3.part" | sha256sum -c --quiet -; mv "$3.part" "$3"; echo "fetched $(basename "$3")"
+  curl -fsSL --retry 8 --connect-timeout 20 -o "$3.part" "$1"; echo "$2  $3.part" | sha256sum -c --quiet -; mv "$3.part" "$3"; echo "fetched $(basename "$3")"
 }
 fetch https://dl.k8s.io/v1.38.0/kubernetes-test-linux-amd64.tar.gz 89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29 "$C/dl/kubernetes-test-linux-amd64.tar.gz"
 fetch https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl 1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd "$C/upstream/bin/kubectl"

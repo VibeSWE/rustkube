@@ -386,6 +386,15 @@ class PinsTest(unittest.TestCase):
         # A container gets the device nodes that exist when it starts.
         self.assertLess(body.index("mknod"), body.index("kind create cluster"))
 
+    def test_downloads_outlast_a_short_outage(self):
+        # curl waits 1, 2, 4, ... seconds between tries: 3 tries gave up on a 503 after 7 s and lost a whole shard,
+        # 8 tries last about 4 minutes.
+        for name in [WORKFLOW] + [os.path.join(HERE, f) for f in sorted(os.listdir(HERE)) if f.endswith(".sh")]:
+            with open(name) as f:
+                for line in f:
+                    if "curl " in line and "https://" in line or "curl -fsSL" in line:
+                        self.assertIn("--retry 8 --retry-all-errors", line, name)
+
     def test_zones_tier_has_six_labelled_nodes_on_both_sides(self):
         with open(WORKFLOW) as f:
             wf = f.read()
