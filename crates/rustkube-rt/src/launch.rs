@@ -680,7 +680,7 @@ impl LaunchMount {
     }
 }
 
-fn bad(m: &str) -> io::Error {
+pub(crate) fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, m.to_owned())
 }
 
@@ -2920,6 +2920,12 @@ fn step<T, E: Into<io::Error>>(what: &'static str, r: Result<T, E>) -> io::Resul
     })
 }
 
+pub(crate) use crate::launch_cgroup_view::check_bind_target_fs_for_mode;
+pub use crate::launch_cgroup_view::{
+    check_bind_target_fs, is_cgroup_view_destination, is_cgroup_view_path,
+    refuses_cgroup_view_mount, refuses_cgroup_view_path,
+};
+
 /// `statfs(2)` `f_type` of sysfs.
 pub const SYSFS_MAGIC: i64 = 0x6265_6572;
 /// `statfs(2)` `f_type` of cgroup v2 (`CGROUP2_SUPER_MAGIC`).
@@ -3199,61 +3205,6 @@ pub fn check_container_cgroup2(
         ));
     }
     check_cgroup2_mount_flags(flags)
-}
-
-/// Rejects `cgroup2` always and `sysfs` when `harden_kernel_fs` is true.
-pub(crate) fn check_bind_target_fs_for_mode(
-    f_type: i64,
-    dst: &Path,
-    harden_kernel_fs: bool,
-) -> io::Result<()> {
-    let (fs, hint) = match f_type {
-        CGROUP2_SUPER_MAGIC => ("cgroup2 (/sys/fs/cgroup)", ""),
-        SYSFS_MAGIC if harden_kernel_fs => (
-            "sysfs (/sys)",
-            " (RustKube already mounts /sys read-only; remove redundant identical read-only \
-             /sys hostPath mounts such as /sys/class/drm)",
-        ),
-        _ => return Ok(()),
-    };
-    let d = dst.display();
-    Err(bad(&format!(
-        "mount destination {d} lies on the container's {fs}: volumes never cover kernel interfaces{hint}"
-    )))
-}
-
-/// Rejects `sysfs` and `cgroup2` bind targets (`harden_kernel_fs = true`).
-/// # Errors
-/// The target lies on sysfs or cgroup2.
-pub fn check_bind_target_fs(f_type: i64, dst: &Path) -> io::Result<()> {
-    check_bind_target_fs_for_mode(f_type, dst, true)
-}
-
-/// `true` if the container destination with normal components `comps` is
-/// `/sys`, `/sys/fs`, or `/sys/fs/cgroup` / below it: a volume there would
-/// cover (or land inside) the container's read-only `cgroup2` view, so it is
-/// refused lexically ([`is_cgroup_view_path`]) **and** after in-root
-/// resolution (an image symlink such as `/data -> /sys/fs` is caught too).
-#[must_use]
-pub fn is_cgroup_view_destination<S: AsRef<str>>(comps: &[S]) -> bool {
-    let c: Vec<&str> = comps.iter().map(AsRef::as_ref).collect();
-    matches!(
-        c.as_slice(),
-        ["sys"] | ["sys", "fs"] | ["sys", "fs", "cgroup", ..]
-    )
-}
-
-/// [`is_cgroup_view_destination`] for a normalized absolute container path.
-#[must_use]
-pub fn is_cgroup_view_path(dst: &Path) -> bool {
-    let comps: Vec<String> = dst
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    is_cgroup_view_destination(&comps)
 }
 
 /// The container's `/sys/fs/cgroup` must be `ST_RDONLY | ST_NOSUID |
@@ -4238,6 +4189,9 @@ struct AppliedMount {
     /// post-pivot re-verification then requires `nosuid` only (never
     /// `nodev`).
     devices: bool,
+    /// Replaces the container's `cgroup2` view (privileged only,
+    /// [`refuses_cgroup_view_mount`]).
+    covers_cgroup_view: bool,
     /// Every mount id of the attached tree (its root and each nested
     /// submount the recursive clone carried, [`harden_volume_tree`]): the
     /// read-only root pass leaves all of them at the volume's own mode.
@@ -5001,9 +4955,11 @@ fn apply_bind_mounts(
         for &i in &pending {
             let m = mounts.get(i).ok_or_else(|| bad("mount index"))?;
             let key = step("order mounts", dest_key(rootfs, &m.container_path))?;
-            // Astra R1 #3: no volume may cover the `/sys/fs/cgroup` view,
-            // lexically or through an image symlink (re-resolved each round).
-            if is_cgroup_view_destination(&key.lexical) || is_cgroup_view_destination(&key.resolved)
+            // Astra R1 #3: no volume of a non-privileged container may cover
+            // the `/sys/fs/cgroup` view, lexically or through an image
+            // symlink (re-resolved each round).
+            if refuses_cgroup_view_mount(&key.lexical, !harden_kernel_fs)
+                || refuses_cgroup_view_mount(&key.resolved, !harden_kernel_fs)
             {
                 return Err(bad(&format!(
                     "mount destination {} covers the container's /sys/fs/cgroup",
@@ -5012,7 +4968,11 @@ fn apply_bind_mounts(
             }
             keys.push(key);
         }
-        let i = pending.remove(next_mount(&keys).min(pending.len() - 1));
+        let next = next_mount(&keys).min(pending.len() - 1);
+        let covers_cgroup_view = keys
+            .get(next)
+            .is_some_and(|k| is_cgroup_view_destination(&k.resolved));
+        let i = pending.remove(next);
         let (Some(m), Some(src)) = (mounts.get(i), staged.get_mut(i).and_then(Option::take)) else {
             return Err(bad("mount index"));
         };
@@ -5056,6 +5016,7 @@ fn apply_bind_mounts(
             read_only: m.read_only,
             non_recursive_read_only: m.non_recursive_read_only,
             devices: m.devices,
+            covers_cgroup_view,
             tree_ids,
         });
     }
@@ -6082,9 +6043,11 @@ fn setup_rootfs(
     )?;
     step("chdir /", rustix::process::chdir("/"))?;
     Ok(RootfsSetup {
+        // A view that a privileged container's own volume replaced is not
+        // re-verified after the pivot.
+        cgroup_mount_id: cgroup_mount_id.filter(|_| !applied.iter().any(|a| a.covers_cgroup_view)),
         applied,
         proc_mount_id,
-        cgroup_mount_id,
     })
 }
 
@@ -13649,8 +13612,8 @@ mod tests {
         // Astra R1 #3: no volume may cover the view (resolved too), and the
         // final mount is re-verified after binds / read-only / pivot.
         let binds = fn_body(src, "fn apply_bind_mounts(");
-        assert!(binds.contains("is_cgroup_view_destination(&key.resolved)"));
-        assert!(binds.contains("is_cgroup_view_destination(&key.lexical)"));
+        assert!(binds.contains("refuses_cgroup_view_mount(&key.resolved, !harden_kernel_fs)"));
+        assert!(binds.contains("refuses_cgroup_view_mount(&key.lexical, !harden_kernel_fs)"));
         let flags_at = build.find("verify_volume_flags(").expect("bind flag check");
         let verify_at = build
             .find("check_container_cgroup2(")
@@ -13731,6 +13694,18 @@ mod tests {
         assert!(is_cgroup_view_path(Path::new("/sys")));
         assert!(!is_cgroup_view_path(Path::new("/sys/kernel/x")));
         assert!(!is_cgroup_view_path(Path::new("/sysfscgroup")));
+        // Only a privileged container may replace the view, and only whole.
+        for whole in ["/sys", "/sys/fs", "/sys/fs/cgroup"] {
+            assert!(refuses_cgroup_view_path(Path::new(whole), false), "{whole}");
+            assert!(!refuses_cgroup_view_path(Path::new(whole), true), "{whole}");
+        }
+        for privileged in [false, true] {
+            assert!(refuses_cgroup_view_path(
+                Path::new("/sys/fs/cgroup/cpu.max"),
+                privileged
+            ));
+            assert!(!refuses_cgroup_view_path(Path::new("/data"), privileged));
+        }
 
         let ro = F::RDONLY | F::NOSUID | F::NODEV | F::NOEXEC;
         check_container_cgroup2(CGROUP2_SUPER_MAGIC, 7, 7, ro).unwrap();

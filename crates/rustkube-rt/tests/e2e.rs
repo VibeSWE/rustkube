@@ -1928,6 +1928,61 @@ fn check_volume_rejections(
     }
 }
 
+/// A privileged container may replace its `/sys` (what node agents and
+/// upstream's `AppArmor` profile loader do: `hostPath: /sys` at `/sys`) or its
+/// `/sys/fs/cgroup`. With the host's `/sys` it sees the host's cgroup tree;
+/// every other container is refused ([`check_volume_rejections`]).
+fn check_privileged_sys_volumes(c: &mut Client, pod: &PodUid, root: &Path, vol: &Path) {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let mut run = |name: &str, mount: rustkube_rt::api::MountSpec, script: &str| {
+        let id = ContainerId::new(name).unwrap();
+        let fd = rustix::fs::open(
+            mount.source_root.as_str(),
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let fds: &[_] = if mount.source_fd { &[fd.as_fd()] } else { &[] };
+        c.create_container_with_fds(
+            rustkube_rt::api::ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod.clone()),
+                name: name.into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                rootfs: root.to_string_lossy().into_owned(),
+                env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+                privileged: true,
+                capabilities: rustkube_rt::launch::PRIVILEGED_CAPS,
+                mounts: vec![mount],
+                ..rustkube_rt::api::ContainerSpec::default()
+            },
+            fds,
+        )
+        .unwrap();
+        c.start_container(id).unwrap();
+        Stack::wait_log(c, id, "probe-end");
+        std::fs::read_to_string(c.container_status(id).unwrap().log_path).unwrap()
+    };
+    let host_sys = rustkube_rt::api::MountSpec {
+        host_path: true,
+        source_fd: true,
+        ..vol_mount(Path::new("/sys"), "", "/sys", true)
+    };
+    let probe = "test -d /sys/kernel && echo has-kernel; \
+        echo ino=$(ls -di /sys/fs/cgroup | tr -s ' ' | sed 's/^ //' | cut -d' ' -f1)=; echo probe-end";
+    let text = run("vsyshost", host_sys, probe);
+    println!("RK e2e volume_bind_mounts privileged host /sys: {text}");
+    let ino = std::fs::metadata("/sys/fs/cgroup").unwrap().ino();
+    assert!(text.contains("has-kernel"), "{text}");
+    assert!(text.contains(&format!("ino={ino}=")), "host {ino}: {text}");
+    for (name, dst) in [("vsysvol", "/sys"), ("vcgvol", "/sys/fs/cgroup")] {
+        let script = format!("test -f {dst}/rw-probe && echo volume-seen; echo probe-end");
+        let text = run(name, vol_mount(vol, "", dst, false), &script);
+        assert!(text.contains("volume-seen"), "{dst}: {text}");
+    }
+}
+
 /// P0 / P1-1 / P1-2 / P1-3 / P1-7: real bind mounts through the `MountSpec`
 /// confinement contract.
 ///
@@ -2038,6 +2093,7 @@ fn volume_bind_mounts() {
     }
 
     check_volume_rejections(&mut c, &pod, &root, &rw_vol, &host_secret);
+    check_privileged_sys_volumes(&mut c, &pod, &root, &rw_vol);
     assert_eq!(count_comm("rustkube-launch"), 0);
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
