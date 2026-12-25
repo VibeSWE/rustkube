@@ -66,11 +66,11 @@ pub(crate) type VacObj = Kube<VolumeAttributesClass>;
 
 /// Strips fields that `AttachDetachController` and `PvcProtectionController`
 /// never read from cached `v1/Pod` objects (containers, envs, probes,
-/// annotations, labels, non-PVC/ephemeral volumes, detailed container status
-/// strings), retaining `metadata.{name, namespace, uid, resourceVersion,
-/// deletionTimestamp, deletionGracePeriodSeconds}`, `spec.{nodeName, volumes
-/// (PVC/ephemeral only)}`, and `status.{phase, *containerStatuses (running
-/// state only)}`.
+/// annotations, labels, volumes other than PVC/ephemeral/iSCSI ones, detailed
+/// container status strings), retaining `metadata.{name, namespace, uid,
+/// resourceVersion, deletionTimestamp, deletionGracePeriodSeconds}`,
+/// `spec.{nodeName, volumes (PVC/ephemeral/iSCSI only)}`, and `status.{phase,
+/// *containerStatuses (running state only)}`.
 pub(crate) fn strip_storage_pod(pod: &mut PodObj) {
     let p = &mut pod.0;
     p.metadata.managed_fields = Vec::new();
@@ -82,7 +82,8 @@ pub(crate) fn strip_storage_pod(pod: &mut PodObj) {
     let node_name = core::mem::take(&mut p.spec.node_name);
     let mut volumes = core::mem::take(&mut p.spec.volumes);
     volumes.retain(|v| {
-        v.volume_source.persistent_volume_claim.is_some() || v.volume_source.ephemeral.is_some()
+        let src = &v.volume_source;
+        src.persistent_volume_claim.is_some() || src.ephemeral.is_some() || src.iscsi.is_some()
     });
     p.spec = rk_api_core::PodSpec {
         node_name,

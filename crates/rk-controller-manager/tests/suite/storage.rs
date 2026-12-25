@@ -1212,6 +1212,23 @@ async fn iscsi_holder_survives_a_restart_and_is_dropped_when_unhealthy() {
     stop(h).await;
 }
 
+/// The name of [`inline_iscsi`] in a node's volume lists.
+const INLINE_ISCSI: &str = "kubernetes.io/iscsi/10.0.0.2:3260:iqn.2003-01.io.k8s:inline:0";
+
+fn inline_iscsi() -> rk_api_core::Volume {
+    rk_api_core::Volume {
+        name: "inline".to_owned(),
+        volume_source: rk_api_core::VolumeSource {
+            iscsi: Some(Box::new(rk_api_core::ISCSIVolumeSource {
+                target_portal: "10.0.0.2:3260".to_owned(),
+                iqn: "iqn.2003-01.io.k8s:inline".to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    }
+}
+
 /// `ReadOnlyMany` volumes and volumes in the pod spec may be on many nodes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_node_iscsi_volumes_are_listed_on_every_node() {
@@ -1224,27 +1241,39 @@ async fn multi_node_iscsi_volumes_are_listed_on_every_node() {
     let h = start(&server, ad_config()).await;
     for node in ["node-a", "node-b"] {
         let mut pod = pod_on("ism", node, &["vol"], node);
-        pod.spec.volumes.push(rk_api_core::Volume {
-            name: "inline".to_owned(),
-            volume_source: rk_api_core::VolumeSource {
-                iscsi: Some(Box::new(rk_api_core::ISCSIVolumeSource {
-                    target_portal: "10.0.0.2:3260".to_owned(),
-                    iqn: "iqn.2003-01.io.k8s:inline".to_owned(),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            },
-        });
+        pod.spec.volumes.push(inline_iscsi());
         server.create_now(pod);
     }
-    let inline = "kubernetes.io/iscsi/10.0.0.2:3260:iqn.2003-01.io.k8s:inline:0";
     eventually(&server, "ism", "listed on both nodes", || {
         ["node-a", "node-b"]
             .iter()
-            .all(|n| node_attached(&server, n, &shared) && node_attached(&server, n, inline))
+            .all(|n| node_attached(&server, n, &shared) && node_attached(&server, n, INLINE_ISCSI))
     })
     .await;
     stop(h).await;
+}
+
+/// The server binary starts the controllers with trimmed pods. The trimming
+/// keeps the volumes the attach/detach controller lists on the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_server_lists_iscsi_volumes_of_the_pod_spec_on_the_node() {
+    let server = FakeServer::new();
+    make_ns(&server, "isp").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    let handle = start_storage_controllers(
+        server.clone(),
+        RequestContext::new(Identity::default()),
+        VolumeControllersConfig::default(),
+    )
+    .unwrap();
+    let mut pod = pod_on("isp", "app", &[], FAKE_NODE);
+    pod.spec.volumes.push(inline_iscsi());
+    server.create_now(pod);
+    eventually(&server, "isp", "listed on the node", || {
+        node_attached(&server, FAKE_NODE, INLINE_ISCSI)
+    })
+    .await;
+    handle.shutdown().await;
 }
 
 /// R1 P1-3: a half-bound claim (volume names it, claim not yet `Bound`) or
