@@ -382,9 +382,10 @@ fn enable_optional(fs: &impl ControlFiles, dir: &Path) -> bool {
     !OPTIONAL_CONTROLLERS.into_iter().any(missing)
 }
 
-/// [`enable_optional`] for `dir` (the server's `--rt-cgroup-parent`), first in
-/// its **parent**, for the reason [`delegate_cpu`] gives: systemd lists a
-/// controller in the cgroup root only while a unit needs it. Best effort.
+/// [`enable_optional`] for `dir` (the server's `--rt-cgroup-parent`, a
+/// runtime's `--cgroup-parent`), first in its **parent**, for the reason
+/// [`delegate_cpu`] gives: systemd lists a controller in the cgroup root only
+/// while a unit needs it. Best effort.
 pub fn delegate_optional(fs: &impl ControlFiles, dir: &Path) {
     for _ in 0..CPU_ENABLE_ATTEMPTS {
         if enable_optional(fs, dir) {

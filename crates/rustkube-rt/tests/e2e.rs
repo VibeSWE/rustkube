@@ -3745,11 +3745,6 @@ fn privileged_divides_its_cgroup() {
     let mut s = stack("cgdiv", &[]);
     let mut c = s.client();
     let root = make_rootfs(&s.dir);
-    // As the server does for `--rt-cgroup-parent` before it starts the runtime.
-    rustkube_rt::cgroup::delegate_optional(
-        &rustkube_rt::cgroup::CgroupFs,
-        s.cgroup.as_ref().unwrap(),
-    );
     let pod = Stack::sandbox(&mut c, "p10d", "cgdiv-host");
     let script = "cd /sys/fs/cgroup; mkdir init; mkdir -p work/deep/deeper; \
          sleep 1000 & echo $! > work/deep/cgroup.procs; \
