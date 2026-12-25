@@ -1,5 +1,5 @@
 # Upstream external storage testdriver (e2e.test --storage.testdriver, test/e2e/storage/external,
-# v1.37.4) for RustKube's built-in node-local CSI driver, local.csi.rustkube.io (crates/rk-csi-local,
+# v1.38.0) for RustKube's built-in node-local CSI driver, local.csi.rustkube.io (crates/rk-csi-local,
 # served in-process by rustkube-server-single; the in-process provisioner in
 # crates/rustkube-server-single/src/csi_provisioner.rs plays external-provisioner + external-resizer).
 #

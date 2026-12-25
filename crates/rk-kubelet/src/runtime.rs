@@ -1747,6 +1747,15 @@ pub struct SecurityConfig {
     pub windows: Option<WindowsSecurityOptions>,
 }
 
+/// `memory.current` of a pod ([`PodRuntime::pod_memory_usage`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PodMemoryUsage {
+    /// Of the pod's cgroup, in bytes.
+    pub pod: u64,
+    /// Of the containers that have a cgroup: ID and bytes.
+    pub containers: Vec<(String, u64)>,
+}
+
 /// cgroup limits.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ResourceLimits {
@@ -2286,6 +2295,17 @@ pub trait PodRuntime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (pod_uid, limits);
         core::future::ready(Ok(()))
+    }
+    /// Memory a pod and its containers `ids` use now, read before a memory
+    /// limit is lowered. `None` when this runtime cannot tell; it then only
+    /// refuses such a limit itself, when it is asked to set it.
+    fn pod_memory_usage(
+        &self,
+        pod_uid: &str,
+        ids: &[String],
+    ) -> impl Future<Output = Option<PodMemoryUsage>> + Send {
+        let _ = (pod_uid, ids);
+        core::future::ready(None)
     }
     /// `true` if a pod can run in its own user namespace
     /// ([`SandboxConfig::user_ns`]). When `false` the kubelet fails a

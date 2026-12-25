@@ -285,7 +285,7 @@ async fn probe_observed(h: &Harness, what: &str) {
 /// (the status publisher's live read) stalled for 60 s and a readiness
 /// change already pending, deletion starts the `preStop` hook at once; a
 /// second readiness change is pending when a node shutdown arrives mid-hook,
-/// and the pod is re-killed with its shorter 20 s group grace at once.
+/// and the hook starts over at once, now within the shorter 20 s group grace.
 #[tokio::test(start_paused = true)]
 async fn status_io_never_delays_the_kill_or_its_shutdown_cap() {
     let mut cfg = config();
@@ -337,14 +337,24 @@ async fn status_io_never_delays_the_kill_or_its_shutdown_cap() {
     let announced = tokio::time::Instant::now();
     tx.send(true).await.expect("announce");
     wait_until("capped re-kill", Duration::from_secs(90), || {
-        h.op_index("stop app#0 grace=20s").is_some()
+        h.ops_matching("exec app /bin/drain").len() == 2
     })
     .await;
-    let rekill = h.ops_matching("stop app#0 grace=20s")[0].at;
+    let rekill = h.ops_matching("exec app /bin/drain")[1].at;
     assert!(
         rekill.duration_since(announced) < Duration::from_secs(1),
         "shutdown cap waited on status I/O: re-kill after {:?}",
         rekill.duration_since(announced)
+    );
+    wait_until("stopped", Duration::from_secs(30), || {
+        !h.ops_matching("stop app#0").is_empty()
+    })
+    .await;
+    let stop = h.ops_matching("stop app#0")[0].at;
+    let ran = stop.duration_since(rekill).as_secs();
+    assert!(
+        (19..=21).contains(&ran),
+        "the 60 s hook ran {ran} s, want the 20 s shutdown cap"
     );
     h.api.delay_gets("pods", Duration::ZERO);
     h.kubelet.shutdown().await;

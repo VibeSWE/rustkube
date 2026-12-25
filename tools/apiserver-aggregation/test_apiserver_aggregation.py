@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release gate for build-graph node `rk-apiserver-aggregation` (shipped-server
 Definition of Done): the release `rustkube-server-single` binary, driven by
-real upstream `kubectl v1.37.3` (pinned, sha256-verified through
+real upstream `kubectl v1.37.4` (pinned, sha256-verified through
 `tools/kubectl-skew-harness`), serves the aggregation layer end to end.
 
   EC0 discovery: `apiregistration.k8s.io/v1` in `kubectl api-versions`,
@@ -89,7 +89,7 @@ GATE = "apiserver-aggregation"
 # argparse description: an explicit constant, `__doc__` is `None` under -OO.
 DESCRIPTION = (
     "Release gate for build-graph node rk-apiserver-aggregation "
-    "(shipped rustkube-server-single + kubectl v1.37.3, mock extension API server)."
+    "(shipped rustkube-server-single + kubectl v1.37.4, mock extension API server)."
 )
 # The live checks this mock-only gate does NOT replace.
 PENDING_LIVE_CHECKS = (
@@ -97,7 +97,7 @@ PENDING_LIVE_CHECKS = (
     "KEDA external.metrics.k8s.io APIService Available and serving",
 )
 KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+KUBECTL_VERSION = "v1.37.4"
 NODE_NAME = "rk-aggregation-node"
 
 GROUP = "wardle.example.com"

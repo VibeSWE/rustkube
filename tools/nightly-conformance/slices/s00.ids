@@ -5,6 +5,7 @@
 [sig-api-machinery] MutatingAdmissionPolicy [Privileged:ClusterAdmin] should mutate a Deployment with annotations [Conformance]
 [sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a secret. [Conformance]
 [sig-api-machinery] Watchers should observe add, update, and delete watch notifications on configmaps [Conformance]
+[sig-api-machinery] WebSocket streaming should attach over the WebSocket v5.channel.k8s.io subprotocol [Conformance]
 [sig-apps] Daemon set should verify changes to a daemon set status [Conformance] [Serial]
 [sig-apps] Job should allow to use the pod failure policy on exit code to fail the job early [Conformance]
 [sig-apps] ReplicaSet should serve a basic image on each replica with a public image [Conformance]

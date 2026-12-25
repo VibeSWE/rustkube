@@ -26,7 +26,7 @@ class FixtureTest(unittest.TestCase):
 
     def test_upstream_is_the_pinned_release_and_complete(self):
         up = FIXTURE["upstream"]
-        self.assertEqual(up["kubernetesVersion"], "v1.37.3")
+        self.assertEqual(up["kubernetesVersion"], "v1.38.0")
         self.assertEqual(up["recordedFrom"]["binary"], "kube-apiserver")
         self.assertEqual(len(up["recordedFrom"]["sha256"]), 64)
         self.assertEqual(len(up["resources"]), 23)

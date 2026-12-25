@@ -183,6 +183,8 @@ const fn field_type(kind: ValidationErrorKind) -> FieldErrorType {
         ValidationErrorKind::Forbidden => FieldErrorType::Forbidden,
         ValidationErrorKind::TooLong => FieldErrorType::TooLong,
         ValidationErrorKind::TooMany => FieldErrorType::TooMany,
+        ValidationErrorKind::TooFew => FieldErrorType::TooFew,
+        ValidationErrorKind::TooShort => FieldErrorType::TooShort,
         ValidationErrorKind::TypeInvalid => FieldErrorType::TypeInvalid,
     }
 }

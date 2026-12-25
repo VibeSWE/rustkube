@@ -22,8 +22,8 @@ use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::runtime::{
     AppArmorConfinement, AppArmorProfile, ContainerConfig, ExecResult, ImageRef, ImageService,
-    LeakedRootfsInventory, LocalhostAppArmorSupport, NetworkAttachment, PodIps, PodNetwork,
-    PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
+    LeakedRootfsInventory, LocalhostAppArmorSupport, NetworkAttachment, PodIps, PodMemoryUsage,
+    PodNetwork, PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo,
     SandboxNetworkMode, SeccompProfile, TeardownHold, VolumeHandle,
 };
 use rk_kubelet::volumes::{
@@ -188,6 +188,10 @@ impl PodRuntime for NodePodRuntime {
 
     async fn update_pod_resources(&self, pod_uid: &str, limits: &ResourceLimits) -> Result<()> {
         dispatch_rt_async!(self, r => r.update_pod_resources(pod_uid, limits))
+    }
+
+    async fn pod_memory_usage(&self, pod_uid: &str, ids: &[String]) -> Option<PodMemoryUsage> {
+        dispatch_rt_async!(self, r => r.pod_memory_usage(pod_uid, ids))
     }
 
     fn supports_user_namespaces(&self) -> bool {
@@ -373,6 +377,10 @@ impl VolumeManager for NodeVolumeManager {
         trusted_memory_empty_dirs: &BTreeSet<String>,
     ) -> Result<usize> {
         dispatch_vol!(self, v => v.release_memory_volumes(pod_uid, trusted_memory_empty_dirs))
+    }
+
+    fn resize_memory_volume(&self, pod_uid: &str, name: &str, bytes: u64) -> Result<()> {
+        dispatch_vol!(self, v => v.resize_memory_volume(pod_uid, name, bytes))
     }
 
     fn write_pod_file(

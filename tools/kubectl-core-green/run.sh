@@ -5,8 +5,8 @@
 #   1. All 12 Phase-1 kubectl capability groups across pinned kubectl v1.36,
 #      v1.37, and v1.38 (`tools/kubectl-skew-harness/versions.json`), passing
 #      `RK_APISERVER_HARNESS_BIN` to each group runner for zero redundant builds.
-#   2. Normalized K3s v1.37.3 golden transcript verification against
-#      `tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster`.
+#   2. Normalized K3s v1.38.0 golden transcript verification against
+#      `tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster`.
 #
 # Environment knobs:
 #   RK_HARNESS_PROFILE=debug|release      Cargo profile for `client_go_harness` (default: debug)

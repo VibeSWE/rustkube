@@ -353,6 +353,7 @@ async fn r5_job_ignored_failures_drain_in_capped_batches() {
                 values: Some(vec![42]),
             })),
             on_pod_conditions: Vec::new(),
+            ..PodFailurePolicyRule::default()
         }]),
     }));
     let j = server.create_now(j);
@@ -735,6 +736,7 @@ fn ignore_exit_42() -> Option<Box<PodFailurePolicy>> {
                 values: Some(vec![42]),
             })),
             on_pod_conditions: Vec::new(),
+            ..PodFailurePolicyRule::default()
         }]),
     }))
 }

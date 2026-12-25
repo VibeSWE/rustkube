@@ -13,7 +13,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -55,6 +55,10 @@ const IO_CHUNK_BYTES: usize = 16 * 1024;
 /// SPDY `DATA` frames stay accounted in `rk_stream`'s receive window and
 /// `max_recv_buffer` until the backend actually drains them.
 const SPDY_COPY_BUF_BYTES: usize = 8 * 1024;
+
+/// How long the client may keep sending after the backend finished, before the forward ends
+/// (containerd's `sandbox_portforward_linux.go` waits the same second).
+const BACKEND_EOF_GRACE: Duration = Duration::from_secs(1);
 const WS_OUT_CAP: usize = 64;
 const PORT_IN_CAP: usize = 32;
 /// Maximum ports forwarded on `v5.channel.k8s.io`: channel `255` is reserved for the v5
@@ -710,104 +714,58 @@ async fn forward_spdy_io_dyn(
     let (mut spdy_rd, mut spdy_wr) = tokio::io::split(data);
 
     let copy_err: Option<CopyError> = {
-        let spdy_to_backend = async {
-            let mut buf = vec![0u8; SPDY_COPY_BUF_BYTES];
-            loop {
-                match spdy_rd.read(&mut buf).await {
-                    Ok(0) => {
-                        if let Err(e) = backend_wr.shutdown().await {
-                            if e.kind() != io::ErrorKind::NotConnected {
-                                return Err(CopyError::Backend(e));
-                            }
-                        }
-                        return Ok(());
-                    }
-                    Ok(n) => {
-                        let slice = buf.get(..n).unwrap_or_default();
-                        backend_wr
-                            .write_all(slice)
-                            .await
-                            .map_err(CopyError::Backend)?;
-                    }
-                    Err(e) => return Err(CopyError::Spdy(e)),
-                }
-            }
-        };
-        let backend_to_spdy = async {
-            let mut buf = vec![0u8; IO_CHUNK_BYTES];
-            let mut sent_any = false;
-            loop {
-                match backend_rd.read(&mut buf).await {
-                    Ok(0) => {
-                        spdy_wr
-                            .shutdown()
-                            .await
-                            .map_err(|e| (CopyError::Spdy(e), sent_any))?;
-                        return Ok(());
-                    }
-                    Ok(n) => {
-                        let slice = buf.get(..n).unwrap_or_default();
-                        spdy_wr
-                            .write_all(slice)
-                            .await
-                            .map_err(|e| (CopyError::Spdy(e), sent_any))?;
-                        sent_any = true;
-                    }
-                    Err(e) => return Err((CopyError::Backend(e), sent_any)),
-                }
-            }
-        };
-
+        let backend_write_closed = AtomicBool::new(false);
+        let spdy_to_backend = copy_spdy_to_backend(&mut spdy_rd, backend_wr, &backend_write_closed);
+        let backend_to_spdy = copy_backend_to_spdy(backend_rd, &mut spdy_wr);
         tokio::pin!(spdy_to_backend);
         tokio::pin!(backend_to_spdy);
         let mut spdy_to_backend_done = false;
-        let mut backend_write_closed = false;
-        let mut err_out: Option<CopyError> = None;
 
         // Match upstream CRI / containerd `PortForward`:
-        // - Once the backend finishes writing (`backend_to_spdy` reaches EOF and
-        //   sends SPDY FIN on `data`), finish the forward so the `error` stream
-        //   closes promptly even if the client left its write half open.
         // - Client-initiated half-close (`spdy_to_backend` EOF) still waits for
         //   `backend_to_spdy` to finish sending the reply.
         // - When the backend closes its socket without draining a large request
         //   body (e.g. HTTP 200 without reading a multi-MiB POST, upstream
-        //   `portforward.go` `issue-74551`), `spdy_to_backend` hits `BrokenPipe`
-        //   or `ConnectionReset` first; keep draining `backend_to_spdy` so the
-        //   queued reply is still delivered to the client instead of being
-        //   aborted with an empty response and a spurious `errorStream` failure.
-        loop {
+        //   `portforward.go` `issue-74551`), `copy_spdy_to_backend` discards the
+        //   rest of the body, so the queued reply is still delivered instead of
+        //   being aborted with a spurious `errorStream` failure.
+        // - Once the backend finishes writing, the client gets up to
+        //   `BACKEND_EOF_GRACE` to finish its own half before `data` ends. kubectl
+        //   closes the local connection the moment `data` ends; while the client
+        //   is still uploading, that is a TCP reset, which can overtake a reply
+        //   the client has not read yet.
+        let backend_res = loop {
             tokio::select! {
                 res = &mut spdy_to_backend, if !spdy_to_backend_done => {
                     spdy_to_backend_done = true;
                     if let Err(e) = res {
-                        if is_backend_write_close(&e) {
-                            backend_write_closed = true;
-                        } else {
-                            err_out = Some(e);
-                            break;
-                        }
+                        break Err((e, false));
                     }
                 }
-                res = &mut backend_to_spdy => {
-                    if let Err((e, sent_any)) = res {
-                        let early_reply_rst = sent_any
-                            && backend_write_closed
-                            && matches!(
-                                &e,
-                                CopyError::Backend(io_err)
-                                    if io_err.kind() == io::ErrorKind::ConnectionReset
-                            );
-                        if !early_reply_rst {
-                            err_out = Some(e);
-                        }
-                    }
-                    break;
-                }
+                res = &mut backend_to_spdy => break res,
+            }
+        };
+        let replied = match &backend_res {
+            Ok(()) => true,
+            Err((e, sent_any)) => *sent_any && is_backend_reset(e),
+        };
+        let mut client_err = None;
+        if replied && !spdy_to_backend_done {
+            if let Ok(Err(e)) = tokio::time::timeout(BACKEND_EOF_GRACE, spdy_to_backend).await {
+                client_err = Some(e);
             }
         }
-        err_out
+        match backend_res {
+            Ok(()) => client_err,
+            // A reset after the reply, from a backend that no longer takes the
+            // request, is how a server that ignores the body closes.
+            Err(_) if replied && backend_write_closed.load(Ordering::Relaxed) => client_err,
+            Err((e, _)) => Some(e),
+        }
     };
+    if copy_err.is_none() {
+        drop(spdy_wr.shutdown().await);
+    }
 
     if let Some(err) = copy_err {
         if !is_benign_spdy_close(&err) {
@@ -824,18 +782,76 @@ async fn forward_spdy_io_dyn(
     drop(data.close());
 }
 
+/// Copies the client's half of a forward to the backend until the client's FIN. Once the
+/// backend no longer accepts data it sets `backend_write_closed` and discards the rest, so
+/// the client can finish sending while the backend's reply is delivered.
+async fn copy_spdy_to_backend(
+    spdy_rd: &mut (dyn AsyncRead + Unpin + Send),
+    backend_wr: &mut (dyn AsyncWrite + Unpin + Send),
+    backend_write_closed: &AtomicBool,
+) -> Result<(), CopyError> {
+    let mut buf = vec![0u8; SPDY_COPY_BUF_BYTES];
+    loop {
+        let n = spdy_rd.read(&mut buf).await.map_err(CopyError::Spdy)?;
+        if backend_write_closed.load(Ordering::Relaxed) {
+            if n == 0 {
+                return Ok(());
+            }
+            continue;
+        }
+        let res = if n == 0 {
+            match backend_wr.shutdown().await {
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+                res => res,
+            }
+        } else {
+            backend_wr.write_all(buf.get(..n).unwrap_or_default()).await
+        };
+        if let Err(e) = res.map_err(CopyError::Backend) {
+            if !is_backend_write_close(&e) {
+                return Err(e);
+            }
+            backend_write_closed.store(true, Ordering::Relaxed);
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Copies the backend's half of a forward to the client until the backend's EOF. The caller
+/// ends the `data` stream. An error says whether anything reached the client before it.
+async fn copy_backend_to_spdy(
+    backend_rd: &mut (dyn AsyncRead + Unpin + Send),
+    spdy_wr: &mut (dyn AsyncWrite + Unpin + Send),
+) -> Result<(), (CopyError, bool)> {
+    let mut buf = vec![0u8; IO_CHUNK_BYTES];
+    let mut sent_any = false;
+    loop {
+        let n = backend_rd
+            .read(&mut buf)
+            .await
+            .map_err(|e| (CopyError::Backend(e), sent_any))?;
+        if n == 0 {
+            return Ok(());
+        }
+        spdy_wr
+            .write_all(buf.get(..n).unwrap_or_default())
+            .await
+            .map_err(|e| (CopyError::Spdy(e), sent_any))?;
+        sent_any = true;
+    }
+}
+
 enum CopyError {
     Spdy(io::Error),
     Backend(io::Error),
 }
 
-/// Normal client-side SPDY stream teardown conditions that must not be emitted
-/// on the SPDY `error` stream.
-///
 /// Backend write-side error indicating the pod closed its TCP socket while the
 /// client was still sending (e.g. an HTTP server replying without reading a
-/// large request body). We keep draining `backend_to_spdy` so the reply is not
-/// truncated.
+/// large request body). The rest of the request is discarded and the reply is
+/// still delivered in full.
 fn is_backend_write_close(err: &CopyError) -> bool {
     matches!(
         err,
@@ -847,6 +863,14 @@ fn is_backend_write_close(err: &CopyError) -> bool {
     )
 }
 
+/// Whether the backend reset its TCP connection.
+fn is_backend_reset(err: &CopyError) -> bool {
+    matches!(err, CopyError::Backend(e) if e.kind() == io::ErrorKind::ConnectionReset)
+}
+
+/// Normal client-side SPDY stream teardown conditions that must not be emitted
+/// on the SPDY `error` stream.
+///
 /// Upstream `client-go/tools/portforward` calls `defer dataStream.Reset()`
 /// (`RST_STREAM` with `rst::CANCEL`) at the end of every forwarded TCP
 /// connection. Because [`rk_stream::spdy::session::SpdyStream`]'s `AsyncRead` /

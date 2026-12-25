@@ -481,7 +481,7 @@ fn port_protocol_default(path: &[&str], key: &str) -> Option<&'static Value> {
 /// `rk-api-meta` (`// <Type>.<field> merge-key=… keys=[…]`); any other
 /// list — e.g. `Container.resizePolicy` (items keyed by `resourceName`, no
 /// `name`), `ServiceAccount.imagePullSecrets`, or the string list
-/// `ContainerStatus.nodeAllocatableResourceClaimStatuses[].containers` —
+/// `Container.command` —
 /// is atomic. Pod-spec lists (`containers`, `initContainers`,
 /// `ephemeralContainers`, `imagePullSecrets`) are keyed only directly
 /// under a `spec` (a Pod's or a template's), and container lists only

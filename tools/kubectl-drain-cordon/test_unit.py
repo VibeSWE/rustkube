@@ -227,8 +227,8 @@ class Predicates(unittest.TestCase):
 class Parsers(unittest.TestCase):
     def test_node_status_column(self) -> None:
         out = ("NAME              STATUS                     ROLES    AGE   VERSION\n"
-               "rk-drain-cp       Ready                      <none>   10s   v1.37.4\n"
-               "rk-drain-worker   Ready,SchedulingDisabled   <none>   9s    v1.37.4\n")
+               "rk-drain-cp       Ready                      <none>   10s   v1.38.0\n"
+               "rk-drain-worker   Ready,SchedulingDisabled   <none>   9s    v1.38.0\n")
         self.assertEqual(g.node_status_column(out, "rk-drain-worker"), "Ready,SchedulingDisabled")
         self.assertEqual(g.node_status_column(out, "rk-drain-cp"), "Ready")
         self.assertEqual(g.node_status_column(out, "missing"), "")
@@ -236,7 +236,7 @@ class Parsers(unittest.TestCase):
         self.assertEqual(g.node_status_column("NAME AGE\nx 1s\n", "x"), "")
 
     def test_parse_drain_output(self) -> None:
-        # Matches real pinned kubectl v1.37.3 output: `unreplicatedFilter` overwrites
+        # Matches real pinned kubectl v1.37.4 output: `unreplicatedFilter` overwrites
         # `localStorageFilter`'s warning for ReplicaSet-owned Pods, so only the
         # DaemonSet warning is emitted (no `deleting Pods with local storage` warning).
         stdout = (
@@ -268,7 +268,7 @@ class Parsers(unittest.TestCase):
         self.assertEqual(p["deleting"], [])
 
     def test_verify_drain_output_real_v137_no_emptydir_warning(self) -> None:
-        """P1-1: real kubectl v1.37.3 omits emptyDir warning for ReplicaSet-owned Pods;
+        """P1-1: real kubectl v1.37.4 omits emptyDir warning for ReplicaSet-owned Pods;
         verify_drain_output must accept DaemonSet-only warning + successful eviction checks."""
         stdout = (
             "node/rk-drain-worker already cordoned\n"
@@ -1279,12 +1279,12 @@ class ReportAndIsolation(unittest.TestCase):
 
 class KubectlPinVerification(unittest.TestCase):
     """P1-1 / P1-5: --kubectl override must resolve to canonical absolute path and match
-    pinned v1.37.3 platform SHA-256."""
+    pinned v1.37.4 platform SHA-256."""
 
     def test_unpinned_kubectl_override_fails(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rk-p15-") as td:
             fake = Path(td) / "kubectl"
-            fake.write_bytes(b"#!/bin/sh\necho v1.37.3\n")
+            fake.write_bytes(b"#!/bin/sh\necho v1.37.4\n")
             os.chmod(fake, 0o755)
             for slot in g.SKEW_SLOTS.values():
                 with self.assertRaises(g.GateError) as cm:
@@ -1668,7 +1668,7 @@ class SkewSlots(unittest.TestCase):
             g.expected_kubectl_sha256("linux/amd64", slot="1.38", versions=missing)
         self.assertIn("missing skew slot n+1", str(cm.exception))
         wrong = json.loads(json.dumps(self.VERSIONS))
-        wrong["kubectl"]["1.36"]["version"] = "v1.37.3"
+        wrong["kubectl"]["1.36"]["version"] = "v1.37.4"
         with self.assertRaises(g.GateError) as cm:
             g.pinned_kubectl_version("1.36", versions=wrong)
         self.assertIn("is not a v1.36.x build", str(cm.exception))
@@ -1713,9 +1713,9 @@ class SkewSlots(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("missing skew slot 1.38 (n+1)", blockers)
         # Client-version mismatch (e.g. the 1.37.3 binary run in the 1.36 slot).
-        ok, blockers = g.gate_signoff(self._results(**{"1_36": {"client_version": "v1.37.3"}}))
+        ok, blockers = g.gate_signoff(self._results(**{"1_36": {"client_version": "v1.37.4"}}))
         self.assertFalse(ok)
-        self.assertTrue(any("client version 'v1.37.3' != pinned 'v1.36" in b for b in blockers), blockers)
+        self.assertTrue(any("client version 'v1.37.4' != pinned 'v1.36" in b for b in blockers), blockers)
         # A failed slot.
         ok, blockers = g.gate_signoff(self._results(**{"1_37": {"status": "FAIL"}}))
         self.assertFalse(ok)
@@ -1789,9 +1789,9 @@ class SkewSlots(unittest.TestCase):
 
     def test_main_version_mismatch_never_counts_for_gate(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rk-r4-mm-") as td:
-            rc, rep, _ = self._main([], _slot_gate({g.pinned_kubectl_version("1.38"): "v1.37.3"}), Path(td))
+            rc, rep, _ = self._main([], _slot_gate({g.pinned_kubectl_version("1.38"): "v1.37.4"}), Path(td))
             self.assertFalse(rep["counts_for_gate"])
-            self.assertTrue(any("1.38" in b and "client version 'v1.37.3'" in b for b in rep["signoff_blockers"]))
+            self.assertTrue(any("1.38" in b and "client version 'v1.37.4'" in b for b in rep["signoff_blockers"]))
             self.assertEqual(rc, 0)  # each slot's own Gate.step would FAIL first; sign-off is the backstop
 
     def test_main_missing_slot_never_counts_for_gate(self) -> None:

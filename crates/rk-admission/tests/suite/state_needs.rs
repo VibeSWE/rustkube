@@ -303,3 +303,12 @@ fn pod_status_and_plain_updates_need_nothing() {
             .service_account
     );
 }
+
+/// A lookup that holds no `CSIDriver` objects knows no driver: it must not
+/// answer whether one declares a token audience.
+#[test]
+fn a_lookup_without_csi_drivers_reports_them_missing() {
+    let state = recorder();
+    let found = state.csi_driver_has_token_audience("csi.example.com", "vault");
+    assert_eq!(found, None);
+}

@@ -1357,6 +1357,7 @@ async fn admin_replace_csi_node(r: &RemoteClient, name: &str, drivers: Vec<CSINo
         },
         spec: rk_api_storage::CSINodeSpec {
             drivers: Some(drivers),
+            ..rk_api_storage::CSINodeSpec::default()
         },
         ..CSINode::default()
     };
@@ -2297,6 +2298,7 @@ async fn r6_2_a_stale_node_read_never_deletes_the_current_csinode() {
                 },
                 spec: CSINodeSpec {
                     drivers: Some(vec![x.to_csi_node_driver()]),
+                    ..CSINodeSpec::default()
                 },
                 ..CSINode::default()
             }),

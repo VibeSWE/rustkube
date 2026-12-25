@@ -152,7 +152,8 @@ fn validate_spec(
     let max = spec.max_replicas;
     let mp = path.child("maxReplicas");
     if max == 0 {
-        errs.push(FieldError::required(&mp, "must be set and greater than 0"));
+        // Declarative `+k8s:required`: no detail.
+        errs.push(FieldError::required(&mp, ""));
     } else if max < 0 {
         errs.push(FieldError::invalid(
             &mp,
@@ -645,7 +646,7 @@ mod tests {
         check(
             &|h| h.spec.max_replicas = 0,
             &[
-                "spec.maxReplicas: Required value: must be set and greater than 0",
+                "spec.maxReplicas: Required value",
                 "spec.maxReplicas: Invalid value: 0: must be greater than or equal to `minReplicas`",
             ],
         );

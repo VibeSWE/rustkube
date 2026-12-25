@@ -794,6 +794,7 @@ async fn r3_job_success_criteria_is_final_and_failed_indexes_win() {
                 values: Some(vec![42]),
             })),
             on_pod_conditions: Vec::new(),
+            ..PodFailurePolicyRule::default()
         }]),
     }));
     let j = server.create_now(j);

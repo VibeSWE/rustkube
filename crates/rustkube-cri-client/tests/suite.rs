@@ -120,10 +120,15 @@ fn now_ns() -> i64 {
 
 #[path = "suite/f340_r8.rs"]
 mod f340_r8;
+#[path = "suite/list_streaming.rs"]
+mod list_streaming;
 
 #[derive(Default)]
 struct MockState {
     recovery: Option<f340_r8::Recovery>,
+    /// The streaming list RPCs (`None` = `Unimplemented`, a runtime
+    /// predating them).
+    streams: Option<list_streaming::Streams>,
     seq: u64,
     sandboxes: BTreeMap<String, PodSandbox>,
     sandbox_ips: HashMap<String, String>,
@@ -879,7 +884,7 @@ async fn route(mock: Arc<Mock>, req: http::Request<BoxBody>) -> http::Response<B
         image_service::REMOVE_IMAGE => {
             unary(mock, &path, Call::Sync(Mock::remove_image), req).await
         }
-        _ => Status::unimplemented(format!("unknown method {path}")).into_http(),
+        _ => list_streaming::route(mock, &path, req).await,
     }
 }
 

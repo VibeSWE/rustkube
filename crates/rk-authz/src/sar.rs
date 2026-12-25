@@ -747,16 +747,18 @@ fn field_error(errs: &mut Vec<FieldError>, field: &str, detail: &str) {
     });
 }
 
-/// Upstream union check of `ValidateSubjectAccessReviewSpec` /
-/// `ValidateSelfSubjectAccessReviewSpec` (`spec`).
+/// The declarative union of `SubjectAccessReviewSpec` /
+/// `SelfSubjectAccessReviewSpec` (`+k8s:beta(since: "1.38")=+k8s:unionMember`):
+/// exactly one of the two attribute kinds is set (`spec`).
 fn validate_attributes(has_resource: bool, has_non_resource: bool, errs: &mut Vec<FieldError>) {
-    if has_resource == has_non_resource {
-        field_error(
-            errs,
-            "spec",
-            "exactly one of nonResourceAttributes or resourceAttributes must be specified",
-        );
-    }
+    let detail = match (has_resource, has_non_resource) {
+        (true, false) | (false, true) => return,
+        (false, false) => "must specify one of: `resourceAttributes`, `nonResourceAttributes`",
+        (true, true) => {
+            "must specify exactly one of: `resourceAttributes`, `nonResourceAttributes`"
+        }
+    };
+    field_error(errs, "spec", detail);
 }
 
 /// Upstream `validateResourceAttributes` (selector validation).
@@ -885,6 +887,7 @@ fn review_status(
         denied: result.decision == Decision::Deny,
         reason: result.reason,
         evaluation_error,
+        ..SubjectAccessReviewStatus::default()
     }
 }
 
@@ -924,6 +927,9 @@ pub fn subject_access_review(
     authz: &dyn Authorizer,
     mut review: SubjectAccessReview,
 ) -> Result<SubjectAccessReview, ReviewError> {
+    // `ConditionalAuthorization` is off: the opt-in is cleared, so the
+    // review falls back to an unconditional decision.
+    review.spec.authorization_options = None;
     let mut errs = Vec::new();
     validate_sar_spec(&review.spec, &mut errs);
     if !metadata_is_empty(&review.metadata, false) {
@@ -953,6 +959,7 @@ pub fn self_subject_access_review(
     identity: &Identity,
     mut review: SelfSubjectAccessReview,
 ) -> Result<SelfSubjectAccessReview, ReviewError> {
+    review.spec.authorization_options = None;
     let mut errs = Vec::new();
     validate_attributes(
         review.spec.resource_attributes.is_some(),
@@ -992,6 +999,7 @@ pub fn local_subject_access_review(
     request_namespace: &str,
     mut review: LocalSubjectAccessReview,
 ) -> Result<LocalSubjectAccessReview, ReviewError> {
+    review.spec.authorization_options = None;
     if !review.metadata.namespace.is_empty() && review.metadata.namespace != request_namespace {
         return Err(ReviewError::BadRequest(String::from(
             "the namespace of the provided object does not match the namespace sent on the request",
@@ -1118,6 +1126,7 @@ mod tests {
             denied: result.decision == Decision::Deny,
             reason: result.reason,
             evaluation_error: evaluation_errors.join("; "),
+            ..SubjectAccessReviewStatus::default()
         }
     }
 

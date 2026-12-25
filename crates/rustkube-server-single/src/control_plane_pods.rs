@@ -84,7 +84,7 @@ fn synthetic_pod(node_name: &str, component: &str, port: u16) -> v1::Pod {
             automount_service_account_token: Some(false),
             containers: Some(vec![v1::Container {
                 name: component.to_owned(),
-                image: format!("registry.k8s.io/{component}:v1.37.0"),
+                image: format!("registry.k8s.io/{component}:{}", rk_apiserver::KUBE_VERSION),
                 ..v1::Container::default()
             }]),
             ..v1::PodSpec::default()
@@ -119,7 +119,7 @@ fn running_status(component: &str, port: u16) -> v1::PodStatus {
             },
             ready: true,
             started: Some(true),
-            image: format!("registry.k8s.io/{component}:v1.37.0"),
+            image: format!("registry.k8s.io/{component}:{}", rk_apiserver::KUBE_VERSION),
             container_id: format!("synthetic://{component}-{port}"),
             ..v1::ContainerStatus::default()
         }],

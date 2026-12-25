@@ -15,7 +15,10 @@ use rk_client_api::{
 };
 use tokio::sync::Notify;
 
+pub(crate) mod declared;
 mod extended;
+#[cfg(test)]
+mod tests;
 pub(crate) use extended::has_unsynced_extended_resources;
 use extended::merge_extended_allocatable;
 
@@ -906,6 +909,9 @@ pub struct NodeStatusReporter {
     /// `status.runtimeHandlers` to report ([`Self::set_runtime_handlers`]);
     /// `None` keeps what the stored `Node` has.
     runtime_handlers: Option<Vec<v1::NodeRuntimeHandler>>,
+    /// `status.declaredFeatures` to report; `None` keeps what the stored
+    /// `Node` has.
+    declared_features: Option<Vec<String>>,
     /// Device-plugin resources ([`Self::set_device_resources`]).
     device_resources: Vec<(String, usize, usize)>,
 }
@@ -913,9 +919,7 @@ pub struct NodeStatusReporter {
 /// F-292 (upstream `setters.go` `RuntimeHandlers` from CRI
 /// `RuntimeStatus.runtime_handlers`): one `node.status.runtimeHandlers`
 /// entry per handler `rt` serves, with `features.recursiveReadOnlyMounts`
-/// and `features.userNamespaces` exactly as the kubelet enforces them
-/// ([`PodRuntime::supports_recursive_read_only_for_handler`],
-/// [`PodRuntime::supports_user_namespaces_for_handler`]).
+/// and `features.userNamespaces` exactly as the kubelet enforces them.
 #[must_use]
 pub fn runtime_handlers<R: PodRuntime>(rt: &R) -> Vec<v1::NodeRuntimeHandler> {
     rt.runtime_handler_names()
@@ -926,6 +930,7 @@ pub fn runtime_handlers<R: PodRuntime>(rt: &R) -> Vec<v1::NodeRuntimeHandler> {
                     rt.supports_recursive_read_only_for_handler(&name),
                 ),
                 user_namespaces: Some(rt.supports_user_namespaces_for_handler(&name)),
+                ..v1::NodeRuntimeHandlerFeatures::default()
             })),
             name,
         })
@@ -944,7 +949,7 @@ pub enum NodeStatusOutcome {
 /// Builds a minimal Strategic Merge Patch carrying only kubelet-owned
 /// `Node.status` fields (`capacity`, `allocatable`, `conditions`, `addresses`,
 /// `daemonEndpoints`, `nodeInfo`, `volumesInUse`, and when configured
-/// `runtimeHandlers`). The resource version is a precondition so a racing
+/// `runtimeHandlers` and `declaredFeatures`). The resource version is a precondition so a racing
 /// update forces a new read before replacing the volume list. Preserve
 /// spec, labels, status images, extended resources and foreign conditions.
 #[allow(clippy::too_many_arguments)]
@@ -959,6 +964,7 @@ fn build_node_status_patch(
     alloc: BTreeMap<String, Quantity>,
     removed_alloc: &[String],
     runtime_handlers: Option<&[v1::NodeRuntimeHandler]>,
+    declared_features: Option<&[String]>,
 ) -> Result<PatchBody> {
     let foreign_net = existing_conditions.iter().any(|c| {
         c.type_ == "NetworkUnavailable" && !KUBELET_NET_REASONS.contains(&c.reason.as_str())
@@ -1008,6 +1014,7 @@ fn build_node_status_patch(
         node_info: node_info(cfg),
         volumes_in_use: volumes_in_use.to_vec(),
         runtime_handlers: runtime_handlers.map(ToOwned::to_owned).unwrap_or_default(),
+        declared_features: declared_features.unwrap_or_default().to_vec(),
         features: node_features(health),
         ..v1::NodeStatus::default()
     };
@@ -1061,6 +1068,9 @@ fn build_node_status_patch(
     }
     if runtime_handlers.is_some_and(<[_]>::is_empty) {
         crate::api::append_json_field(&mut status_json, "runtimeHandlers", b"[]");
+    }
+    if declared_features.is_some_and(<[_]>::is_empty) {
+        crate::api::append_json_field(&mut status_json, "declaredFeatures", b"[]");
     }
     let mut body = Vec::with_capacity(status_json.len() + prior_rv.len() + 48);
     body.push(b'{');
@@ -1126,6 +1136,12 @@ impl NodeStatusReporter {
     /// ([`runtime_handlers`]).
     pub fn set_runtime_handlers(&mut self, handlers: Vec<v1::NodeRuntimeHandler>) {
         self.runtime_handlers = Some(handlers);
+    }
+
+    /// Reports `features` as `status.declaredFeatures` from the next sync on
+    /// (upstream `DiscoverNodeFeatures`).
+    pub fn set_declared_features(&mut self, features: Vec<String>) {
+        self.declared_features = Some(features);
     }
 
     /// Reports `(resource, capacity, allocatable)` device-plugin resources
@@ -1353,6 +1369,7 @@ impl NodeStatusReporter {
                 alloc,
                 &removed_alloc,
                 self.runtime_handlers.as_deref(),
+                self.declared_features.as_deref(),
             )?;
             match Box::pin(client.patch_status::<NodeObj>(
                 ctx,
@@ -1495,506 +1512,4 @@ pub fn merge_conditions(
         );
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_kubelet_owned_resources_and_conditions_are_rewritten() {
-        let existing = BTreeMap::from([
-            ("cpu".to_owned(), qty(1)),
-            ("example.com/gpu".to_owned(), qty(4)),
-        ]);
-        let ours = BTreeMap::from([("cpu".to_owned(), qty(8)), ("pods".to_owned(), qty(110))]);
-        let merged = merge_resources(Some(existing), ours);
-        assert_eq!(merged.get("cpu"), Some(&qty(8)));
-        assert_eq!(merged.get("pods"), Some(&qty(110)));
-        assert_eq!(merged.get("example.com/gpu"), Some(&qty(4)));
-
-        let now = SystemTime::UNIX_EPOCH;
-        let ready = HealthSnapshot {
-            runtime_ready: true,
-            network_ready: true,
-            ..HealthSnapshot::default()
-        };
-        let foreign = v1::NodeCondition {
-            type_: "NetworkUnavailable".to_owned(),
-            status: "True".to_owned(),
-            reason: "NoRouteCreated".to_owned(),
-            ..v1::NodeCondition::default()
-        };
-        let out = merge_conditions(std::slice::from_ref(&foreign), ready, now);
-        let net = out.iter().find(|c| c.type_ == "NetworkUnavailable");
-        assert_eq!(net, Some(&foreign), "route controller condition preserved");
-        let own = merge_conditions(&out, HealthSnapshot::default(), now);
-        assert_eq!(own.len(), NODE_CONDITIONS.len());
-        let ours = node_conditions(&[], ready, now);
-        let back = merge_conditions(&ours, HealthSnapshot::default(), now);
-        let net = back
-            .iter()
-            .find(|c| c.type_ == "NetworkUnavailable")
-            .expect("net");
-        assert_eq!(
-            (net.status.as_str(), net.reason.as_str()),
-            ("True", "NetworkNotReady")
-        );
-        assert!(
-            !NodeHealth::default().snapshot().runtime_ready,
-            "unverified = not ready"
-        );
-    }
-
-    /// F-303: `RuntimeAppArmorUnavailable` is owned by the kubelet: one
-    /// copy, replaced by each definitive answer (so it clears once a
-    /// restarted runtime applies profiles), kept as is while undecided.
-    #[test]
-    fn apparmor_condition_is_replaced_never_duplicated() {
-        use crate::runtime::APPARMOR_CONDITION as T;
-        let now = SystemTime::UNIX_EPOCH;
-        let count = |cs: &[v1::NodeCondition]| cs.iter().filter(|c| c.type_ == T).count();
-        let status = |cs: &[v1::NodeCondition]| {
-            cs.iter()
-                .find(|c| c.type_ == T)
-                .map(|c| (c.status.clone(), c.reason.clone()))
-        };
-        let h = NodeHealth::default();
-        h.set_runtime_ready(true);
-        h.set_network_ready(true);
-        h.set_localhost_apparmor(Some(false));
-        let mut cs = merge_conditions(&[], h.snapshot(), now);
-        for _ in 0..3 {
-            cs = merge_conditions(&cs, h.snapshot(), now);
-        }
-        assert_eq!(count(&cs), 1, "{cs:?}");
-        assert_eq!(
-            status(&cs),
-            Some((
-                "True".to_owned(),
-                crate::runtime::APPARMOR_CONDITION_MISSING.to_owned()
-            ))
-        );
-        // A restarted kubelet has no answer yet: the last status stays.
-        let fresh = NodeHealth::default();
-        fresh.set_runtime_ready(true);
-        fresh.set_network_ready(true);
-        cs = merge_conditions(&cs, fresh.snapshot(), now);
-        assert_eq!(count(&cs), 1, "{cs:?}");
-        assert_eq!(status(&cs).map(|s| s.0), Some("True".to_owned()));
-        // The restarted runtime applies profiles: cleared, still one copy.
-        fresh.set_localhost_apparmor(Some(true));
-        for _ in 0..2 {
-            cs = merge_conditions(&cs, fresh.snapshot(), now);
-        }
-        assert_eq!(count(&cs), 1, "{cs:?}");
-        assert_eq!(
-            status(&cs),
-            Some((
-                "False".to_owned(),
-                crate::runtime::APPARMOR_CONDITION_APPLIES.to_owned()
-            ))
-        );
-    }
-
-    /// F-301: `DeviceCgroupUnavailable` is kubelet-owned: one copy, replaced
-    /// by each answer (it follows the runtime both ways), kept while there
-    /// is none, never reported for a runtime that does not report it.
-    #[test]
-    fn device_cgroup_condition_follows_the_runtime_one_copy() {
-        use crate::runtime::DEVICE_CGROUP_CONDITION as T;
-        let now = SystemTime::UNIX_EPOCH;
-        let of = |cs: &[v1::NodeCondition]| {
-            let all: Vec<_> = cs
-                .iter()
-                .filter(|c| c.type_ == T)
-                .map(|c| (c.status.clone(), c.reason.clone()))
-                .collect();
-            assert!(all.len() <= 1, "{cs:?}");
-            all.into_iter().next()
-        };
-        let h = NodeHealth::default();
-        h.set_runtime_ready(true);
-        h.set_network_ready(true);
-        let mut cs = merge_conditions(&[], h.snapshot(), now);
-        assert_eq!(of(&cs), None, "not reported: no condition");
-        h.set_device_cgroup(Some(false));
-        for _ in 0..3 {
-            cs = merge_conditions(&cs, h.snapshot(), now);
-        }
-        assert_eq!(
-            of(&cs),
-            Some((
-                "True".to_owned(),
-                crate::runtime::DEVICE_CGROUP_CONDITION_MISSING.to_owned()
-            ))
-        );
-        // No answer this time (or a restarted kubelet): the last one stays.
-        h.set_device_cgroup(None);
-        let fresh = NodeHealth::default();
-        fresh.set_runtime_ready(true);
-        fresh.set_network_ready(true);
-        cs = merge_conditions(&cs, fresh.snapshot(), now);
-        assert_eq!(of(&cs).map(|s| s.0), Some("True".to_owned()));
-        fresh.set_device_cgroup(Some(true));
-        for _ in 0..2 {
-            cs = merge_conditions(&cs, fresh.snapshot(), now);
-        }
-        assert_eq!(
-            of(&cs),
-            Some((
-                "False".to_owned(),
-                crate::runtime::DEVICE_CGROUP_CONDITION_ATTACHED.to_owned()
-            ))
-        );
-        fresh.set_device_cgroup(Some(false));
-        cs = merge_conditions(&cs, fresh.snapshot(), now);
-        assert_eq!(of(&cs).map(|s| s.0), Some("True".to_owned()));
-    }
-
-    #[test]
-    fn netpol_degraded_condition_is_reported_only_while_degraded() {
-        let now = SystemTime::UNIX_EPOCH;
-        let h = NodeHealth::default();
-        h.set_runtime_ready(true);
-        h.set_network_ready(true);
-        h.set_netpol_degraded(true);
-        let degraded = merge_conditions(&[], h.snapshot(), now);
-        let c = degraded
-            .iter()
-            .find(|c| c.type_ == NETWORK_POLICY_DEGRADED)
-            .expect("degraded condition reported");
-        assert_eq!(
-            (c.status.as_str(), c.reason.as_str()),
-            ("True", "NetworkPolicySyncFailing")
-        );
-        let ready = degraded.iter().find(|c| c.type_ == "Ready").expect("ready");
-        assert_eq!(
-            ready.status, "True",
-            "a degraded policy sync keeps the node Ready"
-        );
-        h.set_netpol_degraded(false);
-        let healed = merge_conditions(&degraded, h.snapshot(), now);
-        assert!(
-            healed.iter().all(|c| c.type_ != NETWORK_POLICY_DEGRADED),
-            "the kubelet-owned condition is dropped, not kept as foreign: {healed:?}"
-        );
-        assert_eq!(healed.len(), NODE_CONDITIONS.len());
-    }
-
-    /// F-219: pod addresses outside the gate ranges are reported on the same
-    /// condition with their own reason and a message naming the fix; the node
-    /// stays Ready.
-    #[test]
-    fn gate_coverage_mismatch_is_a_degraded_condition_naming_the_fix() {
-        let now = SystemTime::UNIX_EPOCH;
-        let h = NodeHealth::default();
-        h.set_runtime_ready(true);
-        h.set_network_ready(true);
-        h.set_netpol_gate_uncovered(true);
-        let out = merge_conditions(&[], h.snapshot(), now);
-        let c = out
-            .iter()
-            .find(|c| c.type_ == NETWORK_POLICY_DEGRADED)
-            .expect("mismatch reported");
-        assert_eq!(
-            (c.status.as_str(), c.reason.as_str(), c.message.as_str()),
-            (
-                "True",
-                "PodAddressesOutsideGate",
-                NETPOL_GATE_UNCOVERED_MESSAGE
-            )
-        );
-        for fix in ["--pod-cidr", "--network-policy=off"] {
-            assert!(NETPOL_GATE_UNCOVERED_MESSAGE.contains(fix), "{fix}");
-        }
-        let ready = out.iter().find(|c| c.type_ == "Ready").expect("ready");
-        assert_eq!(ready.status, "True");
-        h.set_netpol_gate_uncovered(false);
-        let healed = merge_conditions(&out, h.snapshot(), now);
-        assert!(healed.iter().all(|c| c.type_ != NETWORK_POLICY_DEGRADED));
-    }
-
-    #[test]
-    fn a_held_pod_network_makes_the_node_not_ready_until_released() {
-        let now = SystemTime::UNIX_EPOCH;
-        let h = NodeHealth::default();
-        h.set_runtime_ready(true);
-        h.set_network_ready(true);
-        h.hold_pod_network(PodNetworkHold::BridgeFilter);
-        let ready = |c: &[v1::NodeCondition]| {
-            c.iter()
-                .find(|c| c.type_ == "Ready")
-                .map(|c| (c.status.clone(), c.message.clone()))
-        };
-        let held = node_conditions(&[], h.snapshot(), now);
-        assert_eq!(
-            ready(&held),
-            Some(("False".to_owned(), POD_NETWORK_HELD_MESSAGE.to_owned()))
-        );
-        // Fail with a hint: the operator is told both ways out.
-        for fix in ["modprobe", "br_netfilter", "--network-policy=off"] {
-            assert!(POD_NETWORK_HELD_MESSAGE.contains(fix), "{fix}");
-        }
-        h.release_pod_network(PodNetworkHold::BridgeFilter);
-        let released = node_conditions(&held, h.snapshot(), now);
-        assert_eq!(ready(&released).map(|r| r.0), Some("True".to_owned()));
-    }
-
-    /// F-208 r2: holds are keyed by reason, so releasing one subsystem's
-    /// hold (the bridge filter) never clears another's (node-network
-    /// ownership, F-158); the node is Ready only once every hold is gone.
-    #[test]
-    fn releasing_one_pod_network_hold_keeps_the_others() {
-        let now = SystemTime::UNIX_EPOCH;
-        let h = NodeHealth::default();
-        h.set_runtime_ready(true);
-        h.set_network_ready(true);
-        h.hold_pod_network(PodNetworkHold::NodeNetworkOwnership);
-        h.hold_pod_network(PodNetworkHold::BridgeFilter);
-        h.hold_pod_network(PodNetworkHold::BridgeFilter);
-        h.release_pod_network(PodNetworkHold::BridgeFilter);
-        let snap = h.snapshot();
-        assert!(snap.pod_network_held(), "ownership hold survives");
-        assert!(
-            snap.pod_network_holds
-                .contains(PodNetworkHold::NodeNetworkOwnership)
-        );
-        assert!(
-            !snap
-                .pod_network_holds
-                .contains(PodNetworkHold::BridgeFilter)
-        );
-        let ready = node_conditions(&[], snap, now)
-            .into_iter()
-            .find(|c| c.type_ == "Ready")
-            .map(|c| (c.status, c.message));
-        assert_eq!(
-            ready,
-            Some((
-                "False".to_owned(),
-                PodNetworkHold::NodeNetworkOwnership.message().to_owned()
-            ))
-        );
-        h.release_pod_network(PodNetworkHold::NodeNetworkOwnership);
-        assert!(!h.snapshot().pod_network_held());
-        assert_eq!(
-            PodNetworkHolds(0b11).added_since(PodNetworkHolds(0b10)),
-            PodNetworkHolds(0b01)
-        );
-    }
-
-    fn report_fixture() -> (crate::fake::FakeApiServer, RequestContext, KubeletConfig) {
-        let api = crate::fake::FakeApiServer::new(std::sync::Arc::new(crate::clock::SystemClock));
-        let cfg = KubeletConfig::new("node-recovery");
-        let ctx =
-            RequestContext::new(rk_client_api::Identity::node(&cfg.node_name).expect("identity"));
-        (api, ctx, cfg)
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_patch_remerges_a_concurrently_reported_volume() {
-        use crate::fake::FakeVerb;
-        let (api, ctx, cfg) = report_fixture();
-        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
-        let health = HealthSnapshot::default();
-        let mut node = register_node(&api, &ctx, &cfg, health, now)
-            .await
-            .expect("register");
-        let mut reporter = NodeStatusReporter::default();
-        let first = AtomicBool::new(true);
-        node.status.volumes_in_use = vec!["held".into()];
-        let gets = api.count(FakeVerb::Get, "nodes");
-        // As in unsynced recovery, retain everything seen in the live Node.
-        // Another report lands after the initial GET and before our PATCH.
-        let (outcome, reported) = reporter
-            .sync_filtered(
-                &api,
-                &ctx,
-                &cfg,
-                health,
-                now,
-                &["new".to_owned()],
-                |stored, out| {
-                    if first.swap(false, Ordering::SeqCst) {
-                        assert!(stored.is_empty());
-                        api.force_update_status(&node).expect("concurrent update");
-                    }
-                    out.extend_from_slice(stored);
-                },
-                false,
-            )
-            .await
-            .expect("sync");
-        assert_eq!(outcome, NodeStatusOutcome::Updated);
-        assert_eq!(reported, ["held", "new"]);
-        let saved = api
-            .get::<v1::Node>("", &cfg.node_name)
-            .expect("stored node");
-        assert_eq!(saved.status.volumes_in_use, reported);
-        assert_eq!(api.count(FakeVerb::Get, "nodes") - gets, 2);
-        assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_read_repairs_lost_report_even_when_local_inputs_match() {
-        use crate::fake::FakeVerb;
-        let (api, ctx, cfg) = report_fixture();
-        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
-        let health = HealthSnapshot::default();
-        register_node(&api, &ctx, &cfg, health, now)
-            .await
-            .expect("register");
-        let mut reporter = NodeStatusReporter::default();
-        let desired = vec!["active".to_owned()];
-        let (outcome, reported) = reporter
-            .sync_volumes_in_use(&api, &ctx, &cfg, health, now, &desired, false)
-            .await
-            .expect("first");
-        assert_eq!(outcome, NodeStatusOutcome::Updated);
-        assert_eq!(reported, desired);
-        let mut live = api
-            .get::<v1::Node>("", &cfg.node_name)
-            .expect("stored node");
-        live.status.volumes_in_use.clear();
-        api.force_update_status(&live).expect("another update");
-        let (outcome, reported) = reporter
-            .sync_volumes_in_use(&api, &ctx, &cfg, health, now, &desired, true)
-            .await
-            .expect("recovery");
-        assert_eq!(reported, desired);
-        assert_eq!(outcome, NodeStatusOutcome::Updated);
-        let gets = api.count(FakeVerb::Get, "nodes");
-        let patches = api.count(FakeVerb::PatchStatus, "nodes");
-        for keep in [true, false] {
-            let (outcome, reported) = reporter
-                .sync_volumes_in_use(&api, &ctx, &cfg, health, now, &desired, keep)
-                .await
-                .expect("unchanged");
-            assert_eq!(outcome, NodeStatusOutcome::Skipped);
-            assert_eq!(reported, desired);
-        }
-        assert_eq!(
-            api.count(FakeVerb::Get, "nodes") - gets,
-            1,
-            "only recovery reads the Node"
-        );
-        assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), patches);
-    }
-
-    #[test]
-    fn merged_volumes_keep_stored_sorted_and_deduplicated() {
-        let base = vec![
-            "kubernetes.io/csi/driver^b".to_owned(),
-            "kubernetes.io/csi/driver^a".to_owned(),
-        ];
-        let stored = vec![
-            "kubernetes.io/csi/driver^c".to_owned(),
-            "kubernetes.io/csi/driver^a".to_owned(),
-        ];
-        assert_eq!(
-            merge_volumes_in_use(&base, &stored, |stored, out| {
-                out.extend_from_slice(stored);
-            }),
-            vec![
-                "kubernetes.io/csi/driver^a".to_owned(),
-                "kubernetes.io/csi/driver^b".to_owned(),
-                "kubernetes.io/csi/driver^c".to_owned(),
-            ]
-        );
-        assert_eq!(
-            merge_volumes_in_use(&base, &stored, |_, _| {}),
-            vec![
-                "kubernetes.io/csi/driver^a".to_owned(),
-                "kubernetes.io/csi/driver^b".to_owned(),
-            ]
-        );
-        assert_eq!(
-            merge_volumes_in_use(&base, &stored, |stored, out| {
-                out.extend(stored.iter().filter(|name| name.ends_with("^c")).cloned());
-            }),
-            vec![
-                "kubernetes.io/csi/driver^a".to_owned(),
-                "kubernetes.io/csi/driver^b".to_owned(),
-                "kubernetes.io/csi/driver^c".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn monotonic_heartbeat_advances_on_same_second_restart() {
-        let t10 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
-        let t10_mid = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(10_750);
-        let t11 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(11);
-        let ready = HealthSnapshot {
-            runtime_ready: true,
-            network_ready: true,
-            ..HealthSnapshot::default()
-        };
-        let conds = node_conditions(&[], ready, t10);
-        // Same second -> advances by +1s to 11.
-        assert_eq!(
-            to_time(monotonic_heartbeat_time(&conds, t10_mid)).unix_seconds(),
-            11
-        );
-        // Strictly later second -> keeps now (11).
-        assert_eq!(
-            to_time(monotonic_heartbeat_time(&conds, t11)).unix_seconds(),
-            11
-        );
-        // Existing heartbeat already ahead (12 vs now=10) -> advances to 13.
-        let conds_ahead = node_conditions(
-            &[],
-            ready,
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(12),
-        );
-        assert_eq!(
-            to_time(monotonic_heartbeat_time(&conds_ahead, t10)).unix_seconds(),
-            13
-        );
-    }
-
-    #[test]
-    fn node_features_follows_runtime_supplemental_groups_policy_capability() {
-        let cfg = KubeletConfig::new("n1");
-        let now = SystemTime::UNIX_EPOCH;
-        let h = NodeHealth::default();
-        let sgp = |n: &v1::Node| {
-            n.status
-                .features
-                .as_deref()
-                .and_then(|f| f.supplemental_groups_policy)
-        };
-
-        assert_eq!(build_node(&cfg, h.snapshot(), now).status.features, None);
-        for want in [false, true] {
-            h.set_supplemental_groups_policy(Some(want));
-            assert_eq!(sgp(&build_node(&cfg, h.snapshot(), now)), Some(want));
-        }
-
-        let (cap, alloc) = node_resources(&cfg);
-        let patch_str = |supported| {
-            let snap = HealthSnapshot {
-                supplemental_groups_policy: supported,
-                ..HealthSnapshot::default()
-            };
-            let p = build_node_status_patch(
-                &cfg,
-                "1",
-                &[],
-                snap,
-                now,
-                &[],
-                cap.clone(),
-                alloc.clone(),
-                &[],
-                None,
-            )
-            .unwrap();
-            String::from_utf8(p.bytes.to_vec()).unwrap()
-        };
-        assert!(patch_str(Some(false)).contains(r#""supplementalGroupsPolicy":false"#));
-        assert!(patch_str(Some(true)).contains(r#""supplementalGroupsPolicy":true"#));
-        assert!(!patch_str(None).contains("supplementalGroupsPolicy"));
-    }
 }

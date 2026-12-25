@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Upstream node e2e (test/e2e_node) [NodeConformance] selection + sharding for .github/workflows/e2e-node.yml.
 
-Source: tools/e2e-node/node-conformance-v1.37.4.tsv (classify.py: every [NodeConformance] spec of the
-pinned e2e_node.test v1.37.4 with the kubelet facilities it needs). The same shard files drive the
+Source: tools/e2e-node/node-conformance-v1.38.0.tsv (classify.py: every [NodeConformance] spec of the
+pinned e2e_node.test v1.38.0 with the kubelet facilities it needs). The same shard files drive the
 RustKube run (run-rustkube.sh: a single-node `rustkube server` on the runner) and the upstream baseline
-(run-upstream.sh: e2e_node.test starting its own apiserver + upstream v1.37.4 kubelet + containerd on the
+(run-upstream.sh: e2e_node.test starting its own apiserver + upstream v1.38.0 kubelet + containerd on the
 same runner type), so both sides run exactly the same specs with the same e2e_node.test flags.
 
 Phase 1 runs a kubelet that the suite does not manage. Excluded, with the reason recorded in plan.json:
@@ -32,7 +32,7 @@ Ginkgo matches --focus against "<suite description> <spec text>", so a spec is s
 selects exactly the planned number of specs.
 
 Usage:
-  plan.py --list node-conformance-v1.37.4.tsv --tier default --shards 3 [--limit N] --out <dir>
+  plan.py --list node-conformance-v1.38.0.tsv --tier default --shards 3 [--limit N] --out <dir>
           [--verify-e2e <e2e_node.test>] [--matrix-out matrix.json]
 Writes <dir>/plan.json and <dir>/<shard>.focus (+ <shard>.txt, the plain spec names).
 """
@@ -144,6 +144,30 @@ def focus_regex(names):
     return r"(?:^|\s)(?:" + "|".join(re.sub(" +", " +", ext.go_escape(n)) for n in names) + r")$"
 
 
+# test/e2e_node/container_lifecycle_test.go: ginkgo.Ordered containers whose first spec runs the pod and
+# whose later specs read what it logged. A later spec alone in another shard finds an empty log and fails,
+# on upstream too, and ginkgo then skips the rest of the container.
+_ORDERED = re.compile(r"^(\[sig-node\] Containers Lifecycle when .*?) should ")
+
+
+def shard_unit(name):
+    """What `name` must share a shard with: its ordered container, else only itself."""
+    m = _ORDERED.match(name)
+    return m.group(1) if m else name
+
+
+def split(names, shards):
+    """Deals the sorted names round robin, so one Describe's specs spread over every shard; an ordered
+    container goes whole to the shard with the fewest specs."""
+    units = {}
+    for n in sorted(names):
+        units.setdefault(shard_unit(n), []).append(n)
+    parts = [[] for _ in range(shards)]
+    for unit in sorted(units.values(), key=lambda u: -len(u)):
+        min(parts, key=len).extend(unit)
+    return [sorted(p) for p in parts]
+
+
 def build_plan(rows, tier, shards, limit=0, registered=None):
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}")
@@ -159,8 +183,7 @@ def build_plan(rows, tier, shards, limit=0, registered=None):
         tiers = {n: classify(n, needs, registered) for n, needs in rows}
         picked = ext.thin(sorted(n for n, t in tiers.items() if t is not None and (tier == "all" or t == tier)),
                           limit)
-    # Round-robin over the sorted names: one Describe's specs spread over every shard.
-    parts = [sorted(picked[i::shards]) for i in range(shards)]
+    parts = split(picked, shards)
     plan = {"schema_version": 1, "suite": "e2e_node", "tier": tier, "limit": limit,
             "source_spec_count": len(rows), "selected": len(picked), "shards": []}
     for i, p in enumerate(x for x in parts if x):

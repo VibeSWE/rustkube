@@ -36,8 +36,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_api_core::core_v1::{
-    Container, ContainerExtendedResourceRequest, NodeSelector, NodeSelectorRequirement,
-    NodeSelectorTerm, Pod, PodExtendedResourceClaimStatus,
+    Container, ContainerExtendedResourceRequest, ExtraNodeAllocatableResource, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, Pod, PodExtendedResourceClaimStatus,
 };
 use rk_api_meta::{ObjectMeta, OwnerReference, Preconditions, Quantity, Time, write_json_string};
 use rk_api_resource::{
@@ -68,7 +68,7 @@ use rk_scheduler_core::{
     DraValidRange, EXTENDED_RESOURCE_CLAIM_ANNOTATION, Error, ErrorKind, ExtVerdict, FailReason,
     NANO, NodeExtension, NodeId, NodeSelectorTermInput, PodDraClaimRef,
     RESOURCE_DEVICE_CLASS_PREFIX, RequirementInput, ResourceClaimInput, ResourceSliceInput,
-    claim_binding_state,
+    ResourceVec, claim_binding_state,
 };
 use tokio::sync::watch;
 
@@ -151,6 +151,11 @@ pub struct DraOptions {
     /// read of the PreBind wait, where a failed or stalled read fails the
     /// attempt.
     pub claim_request_timeout: Duration,
+    /// Upstream feature gate `DRANodeAllocatableResources`: count what devices
+    /// take from the node's own resources. It needs min compatibility version
+    /// 1.38 and is therefore off in a default v1.38 cluster, where the API
+    /// server drops the fields it uses.
+    pub node_allocatable: bool,
 }
 
 impl Default for DraOptions {
@@ -160,6 +165,7 @@ impl Default for DraOptions {
             binding_timeout: Duration::from_secs(600),
             binding_poll_interval: Duration::from_secs(5),
             claim_request_timeout: Duration::from_secs(10),
+            node_allocatable: false,
         }
     }
 }
@@ -644,6 +650,7 @@ pub struct DraControllerState {
     /// the current [`Self::taint_rules`] whenever a rule selecting them
     /// changes.
     raw_slices: HashMap<String, Arc<ResourceSlice>>,
+    node_allocatable: NodeAllocatableSlices,
     /// `DeviceTaintRule`s by name (ordered, so patched taints are stable).
     taint_rules: BTreeMap<String, Arc<DeviceTaintRule>>,
     rv: DraRv,
@@ -671,6 +678,12 @@ fn claim_rv(c: &ResourceClaim) -> u64 {
 }
 
 impl DraControllerState {
+    /// `true` when a `DeviceClass` provides the extended resource `name`.
+    #[must_use]
+    pub fn provides_extended_resource(&self, name: &str) -> bool {
+        self.core.is_dra_extended_resource(name)
+    }
+
     /// Empty state.
     #[must_use]
     pub fn new(options: DraOptions) -> Self {
@@ -681,6 +694,7 @@ impl DraControllerState {
             raw_claims: HashMap::new(),
             templates: HashMap::new(),
             raw_slices: HashMap::new(),
+            node_allocatable: NodeAllocatableSlices::default(),
             taint_rules: BTreeMap::new(),
             rv: DraRv::default(),
             recoveries: Vec::new(),
@@ -755,10 +769,14 @@ impl DraControllerState {
                 let (o, del) = split_event_owned(e);
                 if del {
                     self.raw_slices.remove(&o.0.metadata.name);
+                    self.node_allocatable.remove(&o.0.metadata.name);
                     self.core.remove_resource_slice(&o.0.metadata.name);
                 } else {
                     let slice = Arc::new(Arc::unwrap_or_clone(o).0);
                     self.upsert_slice(&slice);
+                    if self.options.node_allocatable {
+                        self.node_allocatable.upsert(&slice);
+                    }
                     self.raw_slices.insert(slice.metadata.name.clone(), slice);
                 }
                 ClusterEvent::RESOURCE_SLICE_CHANGE
@@ -840,9 +858,8 @@ impl DraControllerState {
     /// Translates `slice` with the matching `DeviceTaintRule` taints applied
     /// into the kernel state.
     fn upsert_slice(&mut self, slice: &ResourceSlice) {
-        if slice_uses_compatibility_groups(slice) {
-            // Upstream ignores a slice that uses compatibility groups while
-            // `DRADeviceCompatibilityGroups` is off (the v1.37.3 default):
+        if slice_uses_disabled_features(slice) {
+            // Upstream ignores a slice that uses a feature whose gate is off:
             // its pool is then incomplete.
             self.core.remove_resource_slice(&slice.metadata.name);
             return;
@@ -1327,6 +1344,7 @@ impl DraControllerState {
             updates,
             planned_slots,
             extended,
+            extra_node_allocatable: None,
         })
     }
 
@@ -2513,6 +2531,10 @@ pub struct DraWriteLog {
     /// reach the API server after claims were written (forces `Unknown`
     /// outcome so `establish_bind` reconciles instead of rolling back blindly).
     pub pod_reconcile_unknown: bool,
+    /// `true` once this attempt sent a patch of the pod status
+    /// (`extraNodeAllocatableResources`, `extendedResourceClaimStatus`): the
+    /// pod has another version than the one that was scheduled.
+    pub pod_status_patched: bool,
     /// The Pod as the pre-rollback fence ([`fence_observed_pod_unbound`])
     /// patched it: the failed attempt's own later status writes (failure
     /// report, nomination clear) build on this version instead of the
@@ -2570,6 +2592,10 @@ pub struct DraPreBindPlan {
     pub planned_slots: Vec<PodDraClaimRef>,
     /// Optional implicit extended-resource claim to create and allocate in PreBind.
     pub extended: Option<DraExtendedPreBind>,
+    /// `pod.status.extraNodeAllocatableResources` to record in PreBind: empty
+    /// clears the stale entries of an earlier attempt, `None` leaves the field
+    /// alone.
+    pub extra_node_allocatable: Option<Vec<ExtraNodeAllocatableResource>>,
     /// Shared write log (outlives the cancellable PreBind future).
     pub log: Arc<Mutex<DraWriteLog>>,
 }
@@ -2650,6 +2676,9 @@ pub struct DraFilter<'a> {
     /// Allocated claims whose `nodeSelector` rejected a node this cycle
     /// (upstream Filter `unavailableClaims`).
     off_node: Vec<String>,
+    node_allocatable: Option<NodeAllocatableFilter<'a>>,
+    /// `node_slot` -> message of a [`FailReason::DraNodeAllocatable`] node.
+    failures: BTreeMap<u32, String>,
 }
 
 impl<'a> DraFilter<'a> {
@@ -2672,6 +2701,8 @@ impl<'a> DraFilter<'a> {
             max_rank: 0,
             error: None,
             off_node: Vec::new(),
+            node_allocatable: None,
+            failures: BTreeMap::new(),
         }
     }
 
@@ -2712,6 +2743,27 @@ impl<'a> DraFilter<'a> {
             })
     }
 
+    /// `checkExtendedResourceCapacity`: without `DRAExtendedResourceCapacity`
+    /// (off by default) a class that asks for capacity with
+    /// `extendedResourceRequest` must not be used, its devices would be
+    /// allocated without that capacity.
+    fn unsupported_class(&self, node: NodeId) -> Option<String> {
+        self.prefilter.extended_resources.iter().find_map(|ext| {
+            let class = &ext.device_class_name;
+            let spec = &self.state.raw_classes.get(class)?.spec;
+            spec.extended_resource_request.as_ref()?;
+            let sym = self.snap.interner().get(&ext.resource_name);
+            let info = self.snap.node_info(node)?;
+            let own = sym.map_or(0, |sym| info.allocatable.scalar(sym));
+            (own == 0).then(|| {
+                format!(
+                    "device class {class} sets extendedResourceRequest, which requires the \
+                     DRAExtendedResourceCapacity feature"
+                )
+            })
+        })
+    }
+
     fn verdict(&mut self, res: Result<i64, DraAllocError>) -> Result<i64, FailReason> {
         match res {
             Ok(rank) => Ok(rank),
@@ -2745,6 +2797,12 @@ impl NodeExtension for DraFilter<'_> {
                 Err(reason) => ExtVerdict::fail(*reason),
             };
         }
+        if let Some(message) = self.unsupported_class(node) {
+            let reason = FailReason::DraNodeAllocatable;
+            self.failures.insert(node.index(), message);
+            self.memo.insert(node.index(), Err(reason));
+            return ExtVerdict::fail(reason);
+        }
         let res = self.state.core.solve_node(
             self.snap,
             node,
@@ -2755,7 +2813,7 @@ impl NodeExtension for DraFilter<'_> {
             &mut self.res.scratch,
         );
         let entry = match self.verdict(res) {
-            Ok(rank) => Ok(self.res.scratch.solution(rank)),
+            Ok(rank) => self.admit_node_allocatable(node, self.res.scratch.solution(rank)),
             Err(r) => Err(r),
         };
         if matches!(entry, Err(FailReason::DraNodeMismatch)) {
@@ -2791,8 +2849,16 @@ impl NodeExtension for DraFilter<'_> {
         self.filter_late(node, name)
     }
 
+    fn extra_requests(&self, node: NodeId) -> Option<&ResourceVec> {
+        self.node_allocatable_requests(node)
+    }
+
     fn is_dra_extended_resource(&self, name: &str) -> bool {
         self.state.core.is_dra_extended_resource(name)
+    }
+
+    fn take_failure_detail(&mut self, node: NodeId, _name: &str) -> Option<String> {
+        self.failures.get(&node.index()).cloned()
     }
 
     fn prepare_score(&mut self, feasible_node_indices: &[u32]) {
@@ -2869,11 +2935,24 @@ where
         .checked_add(options.prebind_timeout)
         .unwrap_or_else(tokio::time::Instant::now);
     let work = async {
+        let mut created = None;
+        if let Some(entries) = plan.extra_node_allocatable.as_deref() {
+            // A ResourceQuota can reject the entries: record them before any
+            // claim is allocated. They come in one patch with the name of the
+            // extended resource claim, so that is created first.
+            if let Some(ext) = plan.extended.as_ref().filter(|_| !entries.is_empty()) {
+                created = Some(Box::pin(create_extended_claim(client, ctx, plan, ext)).await?);
+            }
+            let named = created.as_ref().zip(plan.extended.as_ref());
+            let named =
+                named.map(|(c, ext)| (c.metadata.name.as_str(), ext.request_mappings.as_slice()));
+            Box::pin(patch_pod_status(client, ctx, plan, named, Some(entries))).await?;
+        }
         for u in &plan.updates {
             Box::pin(write_claim(client, ctx, plan, u)).await?;
         }
         if let Some(ext) = plan.extended.as_ref() {
-            Box::pin(write_extended_claim(client, ctx, plan, ext)).await?;
+            Box::pin(write_extended_claim(client, ctx, plan, ext, created)).await?;
         }
         Ok::<(), String>(())
     };
@@ -2895,16 +2974,34 @@ where
     .await
 }
 
-/// Creates the implicit extended-resource `ResourceClaim` in the API server,
-/// updates its status with `allocation` + `reservedFor`, and patches
-/// `pod.status.extendedResourceClaimStatus` (recording the patched pod RV in
-/// `plan.log.live_pod_rv`).
+/// Creates the implicit extended-resource `ResourceClaim` in the API server
+/// (unless `created` already), updates its status with `allocation` +
+/// `reservedFor`, and patches `pod.status.extendedResourceClaimStatus`
+/// (recording the patched pod RV in `plan.log.live_pod_rv`; it was patched
+/// already for a claim `created` before).
 async fn write_extended_claim<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &DraPreBindPlan,
     ext: &DraExtendedPreBind,
+    created: Option<ResourceClaim>,
 ) -> Result<(), String> {
+    if let Some(created) = created {
+        return update_extended_claim_status(client, ctx, plan, ext, created).await;
+    }
+    let created = create_extended_claim(client, ctx, plan, ext).await?;
+    let name = created.metadata.name.clone();
+    update_extended_claim_status(client, ctx, plan, ext, created).await?;
+    let named = Some((name.as_str(), ext.request_mappings.as_slice()));
+    patch_pod_status(client, ctx, plan, named, None).await
+}
+
+async fn create_extended_claim<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    plan: &DraPreBindPlan,
+    ext: &DraExtendedPreBind,
+) -> Result<ResourceClaim, String> {
     let created = client
         .create_typed(
             ctx,
@@ -2920,14 +3017,12 @@ async fn write_extended_claim<C: RkClient>(
             )
         })?
         .0;
-    let name = created.metadata.name.clone();
     record_written(plan, &created, |e| {
         e.added_finalizer = has_finalizer(&created);
         e.delete_extended = true;
         e.is_extended = true;
     });
-    update_extended_claim_status(client, ctx, plan, ext, created).await?;
-    patch_pod_extended_status(client, ctx, plan, &name, &ext.request_mappings).await
+    Ok(created)
 }
 
 async fn update_extended_claim_status<C: RkClient>(
@@ -3029,14 +3124,22 @@ async fn update_extended_claim_status<C: RkClient>(
     ))
 }
 
-async fn patch_pod_extended_status<C: RkClient>(
+/// Records the extended resource claim (`extendedResourceClaimStatus`: name
+/// and request mappings) and/or `extraNodeAllocatableResources` in the pod
+/// status, in one patch.
+async fn patch_pod_status<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &DraPreBindPlan,
-    claim_name: &str,
-    mappings: &[ContainerExtendedResourceRequest],
+    extended: Option<(&str, &[ContainerExtendedResourceRequest])>,
+    entries: Option<&[ExtraNodeAllocatableResource]>,
 ) -> Result<(), String> {
-    {
+    let field = if extended.is_some() {
+        "extendedResourceClaimStatus"
+    } else {
+        "extraNodeAllocatableResources"
+    };
+    if let Some((claim_name, _)) = extended {
         let mut log = plan.lock_log();
         log.extended_status_claim = Some(claim_name.to_owned());
         if let Some(e) = log
@@ -3047,10 +3150,11 @@ async fn patch_pod_extended_status<C: RkClient>(
             e.clear_pod_extended_status = true;
         }
     }
+    plan.lock_log().pod_status_patched = true;
     let target = ObjectRef::namespaced(PodObject::gvr(), &plan.namespace, &plan.consumer.name);
     let patch_err = |e: &ClientError| {
         format!(
-            "updating pod {}/{} extendedResourceClaimStatus: {}",
+            "updating pod {}/{} {field}: {}",
             plan.namespace,
             plan.consumer.name,
             e.message()
@@ -3090,7 +3194,9 @@ async fn patch_pod_extended_status<C: RkClient>(
         // attempt observed (Reserve time) — checked before every attempt,
         // including each `409` retry: a newer selection another writer made
         // meanwhile (another claim) is never overwritten.
-        if live.status.extended_resource_claim_status != plan.planned_extended_status {
+        if extended.is_some()
+            && live.status.extended_resource_claim_status != plan.planned_extended_status
+        {
             return Err(format!(
                 "Pod {}/{} extendedResourceClaimStatus changed concurrently before binding",
                 plan.namespace, plan.consumer.name
@@ -3099,12 +3205,11 @@ async fn patch_pod_extended_status<C: RkClient>(
         let live_rv = live.metadata.resource_version.as_str();
         if live_rv.is_empty() {
             return Err(format!(
-                "updating pod {}/{} extendedResourceClaimStatus: live Pod has no resourceVersion",
+                "updating pod {}/{} {field}: live Pod has no resourceVersion",
                 plan.namespace, plan.consumer.name
             ));
         }
-        let body =
-            extended_resource_claim_status_patch(&plan.consumer.uid, live_rv, claim_name, mappings);
+        let body = pod_status_patch(&plan.consumer.uid, live_rv, extended, entries);
         match client
             .patch_subresource(
                 ctx,
@@ -3129,40 +3234,52 @@ async fn patch_pod_extended_status<C: RkClient>(
         }
     }
     Err(format!(
-        "updating pod {}/{} extendedResourceClaimStatus: too many conflicts",
+        "updating pod {}/{} {field}: too many conflicts",
         plan.namespace, plan.consumer.name
     ))
 }
 
-fn extended_resource_claim_status_patch(
+fn pod_status_patch(
     uid: &str,
     resource_version: &str,
-    claim_name: &str,
-    mappings: &[ContainerExtendedResourceRequest],
+    extended: Option<(&str, &[ContainerExtendedResourceRequest])>,
+    entries: Option<&[ExtraNodeAllocatableResource]>,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        192 + uid.len() + resource_version.len() + claim_name.len() + mappings.len() * 96,
+        192 + uid.len()
+            + resource_version.len()
+            + extended.map_or(0, |(name, mappings)| name.len() + mappings.len() * 96),
     );
     out.extend_from_slice(br#"{"metadata":{"uid":"#);
     write_json_string(uid, &mut out);
     out.extend_from_slice(br#","resourceVersion":"#);
     write_json_string(resource_version, &mut out);
-    out.extend_from_slice(br#"},"status":{"extendedResourceClaimStatus":{"resourceClaimName":"#);
-    write_json_string(claim_name, &mut out);
-    out.extend_from_slice(br#","requestMappings":["#);
-    for (i, m) in mappings.iter().enumerate() {
-        if i > 0 {
+    out.extend_from_slice(br#"},"status":{"#);
+    if let Some(entries) = entries {
+        write_entries_json(entries, &mut out);
+        if extended.is_some() {
             out.push(b',');
         }
-        out.extend_from_slice(br#"{"containerName":"#);
-        write_json_string(&m.container_name, &mut out);
-        out.extend_from_slice(br#","resourceName":"#);
-        write_json_string(&m.resource_name, &mut out);
-        out.extend_from_slice(br#","requestName":"#);
-        write_json_string(&m.request_name, &mut out);
-        out.push(b'}');
     }
-    out.extend_from_slice(br#"]}}}"#);
+    if let Some((claim_name, mappings)) = extended {
+        out.extend_from_slice(br#""extendedResourceClaimStatus":{"resourceClaimName":"#);
+        write_json_string(claim_name, &mut out);
+        out.extend_from_slice(br#","requestMappings":["#);
+        for (i, m) in mappings.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(br#"{"containerName":"#);
+            write_json_string(&m.container_name, &mut out);
+            out.extend_from_slice(br#","resourceName":"#);
+            write_json_string(&m.resource_name, &mut out);
+            out.extend_from_slice(br#","requestName":"#);
+            write_json_string(&m.request_name, &mut out);
+            out.push(b'}');
+        }
+        out.extend_from_slice(b"]}");
+    }
+    out.extend_from_slice(b"}}");
     out
 }
 
@@ -4198,16 +4315,6 @@ fn pod_stale_extended_fence_patch(
     out
 }
 
-fn clear_pod_extended_claim_status_patch(uid: &str, resource_version: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(112 + uid.len() + resource_version.len());
-    out.extend_from_slice(br#"{"metadata":{"uid":"#);
-    write_json_string(uid, &mut out);
-    out.extend_from_slice(br#","resourceVersion":"#);
-    write_json_string(resource_version, &mut out);
-    out.extend_from_slice(br#"},"status":{"extendedResourceClaimStatus":null}}"#);
-    out
-}
-
 // ============================================================================
 // DRA claim cleanup lease (honoured by `pods/binding`)
 // ============================================================================
@@ -4822,9 +4929,19 @@ async fn fence_live_pod_rv<C: RkClient>(
     }
 }
 
-/// Conditionally clears `pod.status.extendedResourceClaimStatus` on rollback /
-/// cleanup ONLY when the live Pod (same UID, still unbound) still points to
-/// `rec.entry.name`, using `(uid, resourceVersion)` preconditions.
+/// Settles `pod.status.extendedResourceClaimStatus` on rollback / cleanup.
+///
+/// The attempt's forward patch of that field may have timed out and still be
+/// in flight. It is conditional on the Pod version it was built on, so
+/// advancing the live version now (a non-noop conditional patch, checked to
+/// have moved it) guarantees that it can only fail with `409` and never lands
+/// after this cleanup — pointing the Pod at a deleted claim or overwriting
+/// another writer's newer selection.
+///
+/// A stored status that names `rec.entry.name` stays: since v1.38 the API
+/// server keeps the field when a write omits it or sets it to `null`
+/// (`podStatusStrategy.PrepareForUpdate`), and the next attempt replaces it.
+/// The patch still asks for the clear, which an older API server honours.
 async fn clear_pod_extended_status_step<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -4850,7 +4967,11 @@ async fn clear_pod_extended_status_step<C: RkClient>(
         }
         Some(Err(_)) | None => return Err(RecoveryStep::RetryLater),
     };
-    if live.metadata.uid != rec.pod_uid || !live.spec.node_name.is_empty() {
+    if live.metadata.uid != rec.pod_uid
+        || !live.spec.node_name.is_empty()
+        || live.metadata.deletion_timestamp.is_some()
+        || matches!(live.status.phase.as_str(), "Succeeded" | "Failed")
+    {
         rec.entry.clear_pod_extended_status = false;
         return Ok(());
     }
@@ -4859,53 +4980,10 @@ async fn clear_pod_extended_status_step<C: RkClient>(
         .extended_resource_claim_status
         .as_deref()
         .is_some_and(|st| st.resource_claim_name == rec.entry.name);
-    if !points_to_ours {
-        // Our forward `extendedResourceClaimStatus` patch may have timed out
-        // and still be in flight. It is conditional on the Pod version it
-        // was built on, so advancing the live version now (a non-noop
-        // conditional patch) guarantees it can only fail with `409` and never
-        // lands after this cleanup — pointing the Pod at a deleted claim or
-        // overwriting another writer's newer selection.
-        if matches!(live.status.phase.as_str(), "Succeeded" | "Failed")
-            || live.metadata.deletion_timestamp.is_some()
-        {
-            rec.entry.clear_pod_extended_status = false;
-            return Ok(());
-        }
-        let msg = format!("rolling back extended resource claim {}", rec.entry.name);
-        return match fence_live_pod_rv(client, ctx, &live, &msg, false, None, limit).await {
-            Ok(_) => {
-                rec.entry.clear_pod_extended_status = false;
-                Ok(())
-            }
-            Err(step) => Err(step),
-        };
-    }
-    if live.metadata.resource_version.is_empty() {
-        return Err(RecoveryStep::RetryLater);
-    }
-    let body = clear_pod_extended_claim_status_patch(&rec.pod_uid, &live.metadata.resource_version);
-    let target = ObjectRef::namespaced(PodObject::gvr(), &rec.entry.namespace, &rec.consumer.name);
-    let patch_opts = PatchOptions::default();
-    let patch = client.patch_subresource(
-        ctx,
-        &target,
-        &Subresource::Status,
-        PatchBody::strategic_merge_patch(body),
-        &patch_opts,
-    );
-    match bounded(limit, patch).await {
-        Some(Ok(_)) => {
-            rec.entry.clear_pod_extended_status = false;
-            Ok(())
-        }
-        Some(Err(e)) if e.is_not_found() => {
-            rec.entry.clear_pod_extended_status = false;
-            Ok(())
-        }
-        Some(Err(e)) if e.is_conflict() => Err(RecoveryStep::RetryNow),
-        Some(Err(_)) | None => Err(RecoveryStep::RetryLater),
-    }
+    let msg = format!("rolling back extended resource claim {}", rec.entry.name);
+    fence_live_pod_rv(client, ctx, &live, &msg, points_to_ours, None, limit).await?;
+    rec.entry.clear_pod_extended_status = false;
+    Ok(())
 }
 
 /// `true` while `c` is still the implicit extended-resource claim of the
@@ -5677,622 +5755,10 @@ pub async fn recover_claim<C: RkClient>(
     }
 }
 
-// ============================================================================
-// resource.k8s.io/v1 <-> rk_scheduler_core::dra translation
-// ============================================================================
-
-/// Translates a `resource.k8s.io/v1` `DeviceClass` into [`DeviceClassInput`].
-#[must_use]
-pub fn device_class_to_input(dc: &DeviceClass) -> DeviceClassInput {
-    let ct = dc.metadata.creation_timestamp;
-    let creation_timestamp_nanos = if ct.is_zero() {
-        0
-    } else {
-        i128::from(ct.unix_seconds()) * NANO + i128::from(ct.nanos())
-    };
-    DeviceClassInput {
-        name: dc.metadata.name.clone(),
-        cel_selectors: dc
-            .spec
-            .selectors
-            .iter()
-            .filter_map(|s| s.cel.as_deref().map(|c| c.expression.clone()))
-            .collect(),
-        extended_resource_name: dc.spec.extended_resource_name.clone(),
-        creation_timestamp_nanos,
-    }
-}
-
-/// Whether `rule` selects some device of `slice` by driver and pool (the
-/// device name is not considered). A rule without a selector selects
-/// nothing.
-fn taint_rule_may_select(rule: &DeviceTaintRule, slice: &ResourceSlice) -> bool {
-    rule.spec.device_selector.as_deref().is_some_and(|sel| {
-        sel.driver.as_deref().is_none_or(|d| d == slice.spec.driver)
-            && sel
-                .pool
-                .as_deref()
-                .is_none_or(|p| p == slice.spec.pool.name)
-    })
-}
-
-/// Whether `rule` selects device `device` of pool `pool` of driver
-/// `driver` (upstream `ruleMatchesDevice`): every set criterion must match,
-/// and a rule without a selector selects no device.
-#[must_use]
-pub fn device_taint_rule_matches(
-    rule: &DeviceTaintRule,
-    driver: &str,
-    pool: &str,
-    device: &str,
-) -> bool {
-    rule.spec.device_selector.as_deref().is_some_and(|sel| {
-        sel.driver.as_deref().is_none_or(|d| d == driver)
-            && sel.pool.as_deref().is_none_or(|p| p == pool)
-            && sel.device.as_deref().is_none_or(|n| n == device)
-    })
-}
-
-/// Upstream `resourceslice/tracker.applyPatches` (KEP-5055): every
-/// selected device of `slice` gets the taint of each matching
-/// `DeviceTaintRule` appended (rules in iteration order); the slice is only
-/// copied when some rule applies.
-///
-/// The allocator then treats these taints exactly like taints published in
-/// the slice: an untolerated `NoSchedule` or `NoExecute` taint makes the
-/// device unallocatable, `None` has no effect on scheduling.
-#[must_use]
-pub fn apply_device_taint_rules<'a>(
-    slice: &'a ResourceSlice,
-    rules: impl IntoIterator<Item = &'a DeviceTaintRule>,
-) -> std::borrow::Cow<'a, ResourceSlice> {
-    let mut patched = std::borrow::Cow::Borrowed(slice);
-    for rule in rules {
-        if !taint_rule_may_select(rule, slice) {
-            continue;
-        }
-        let device = rule
-            .spec
-            .device_selector
-            .as_deref()
-            .and_then(|sel| sel.device.as_deref());
-        for (i, d) in slice.spec.devices.iter().enumerate() {
-            if device.is_some_and(|n| n != d.name) {
-                continue;
-            }
-            if let Some(dev) = patched.to_mut().spec.devices.get_mut(i) {
-                dev.taints.push(rule.spec.taint.clone());
-            }
-        }
-    }
-    patched
-}
-
-/// Translates a `resource.k8s.io/v1` `ResourceSlice` into [`ResourceSliceInput`].
-#[must_use]
-pub fn resource_slice_to_input(rs: &ResourceSlice) -> ResourceSliceInput {
-    let node_selection = if rs.spec.per_device_node_selection == Some(true) {
-        DraNodeSelection::PerDevice
-    } else if let Some(n) = rs.spec.node_name.as_deref().filter(|n| !n.is_empty()) {
-        DraNodeSelection::NodeName(n.to_owned())
-    } else if let Some(ns) = rs.spec.node_selector.as_deref() {
-        DraNodeSelection::NodeSelector(
-            ns.node_selector_terms
-                .iter()
-                .flatten()
-                .map(node_term)
-                .collect(),
-        )
-    } else if rs.spec.all_nodes == Some(true) {
-        DraNodeSelection::AllNodes
-    } else {
-        // Unspecified node selection defaults to no matching node (empty selector).
-        DraNodeSelection::NodeSelector(Vec::new())
-    };
-
-    ResourceSliceInput {
-        name: rs.metadata.name.clone(),
-        driver: rs.spec.driver.clone(),
-        pool_name: rs.spec.pool.name.clone(),
-        pool_generation: rs.spec.pool.generation,
-        resource_slice_count: rs.spec.pool.resource_slice_count,
-        node_selection,
-        devices: rs.spec.devices.iter().map(device_to_input).collect(),
-    }
-}
-
-/// Exact nano-units of a quantity (saturating out-of-range magnitudes).
-#[must_use]
-pub fn quantity_nanos(q: &Quantity) -> i128 {
-    match q.as_nanos_i128() {
-        Some(n) => n,
-        None if q.as_str().starts_with('-') => i128::MIN,
-        None => i128::MAX,
-    }
-}
-
-/// Canonical `Quantity` for an exact nano-unit amount (`2`, `500m`, `3u`,
-/// `7n`).
-#[must_use]
-pub fn nanos_quantity(n: i128) -> Quantity {
-    let s = if n % NANO == 0 {
-        format!("{}", n / NANO)
-    } else if n % 1_000_000 == 0 {
-        format!("{}m", n / 1_000_000)
-    } else if n % 1_000 == 0 {
-        format!("{}u", n / 1_000)
-    } else {
-        format!("{n}n")
-    };
-    Quantity::parse(&s).unwrap_or_default()
-}
-
-fn request_policy_to_input(p: &CapacityRequestPolicy) -> Option<DraRequestPolicy> {
-    let mut valid_values: Vec<i128> = Vec::with_capacity(p.valid_values.len());
-    for q in &p.valid_values {
-        valid_values.push(q.as_nanos_i128()?);
-    }
-    valid_values.sort_unstable();
-    let default = match p.default.as_ref() {
-        Some(q) => Some(q.as_nanos_i128()?),
-        None => None,
-    };
-    let valid_range = match p.valid_range.as_deref() {
-        Some(r) => match r.min.as_ref() {
-            Some(min_q) => {
-                let min = min_q.as_nanos_i128()?;
-                let max = match r.max.as_ref() {
-                    Some(q) => Some(q.as_nanos_i128()?),
-                    None => None,
-                };
-                let step = match r.step.as_ref() {
-                    Some(q) => Some(q.as_nanos_i128()?),
-                    None => None,
-                };
-                Some(DraValidRange { min, max, step })
-            }
-            None => None,
-        },
-        None => None,
-    };
-    Some(DraRequestPolicy {
-        default,
-        valid_values,
-        valid_range,
-    })
-}
-
-fn device_to_input(d: &Device) -> DraDeviceInput {
-    let attributes = d
-        .attributes
-        .as_ref()
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| attr_to_input(v).map(|av| (k.clone(), av)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let capacity = d
-        .capacity
-        .as_ref()
-        .map(|m| {
-            m.iter()
-                .map(|(k, cap)| {
-                    let val_opt = cap.value.as_nanos_i128();
-                    let (request_policy, policy_overflow) = match cap.request_policy.as_deref() {
-                        Some(p) => match request_policy_to_input(p) {
-                            Some(pol) => (Some(pol), false),
-                            None => (None, true),
-                        },
-                        None => (None, false),
-                    };
-                    DraCapacity {
-                        name: k.clone(),
-                        value: val_opt.unwrap_or(0),
-                        raw: cap.value.as_str().to_owned(),
-                        request_policy,
-                        overflow: val_opt.is_none() || policy_overflow,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let taints = d
-        .taints
-        .iter()
-        .map(|t| DraDeviceTaint {
-            key: t.key.clone(),
-            value: t.value.clone(),
-            effect: t.effect.clone(),
-        })
-        .collect();
-    let node_selector = d.node_selector.as_deref().map(|ns| {
-        ns.node_selector_terms
-            .iter()
-            .flatten()
-            .map(node_term)
-            .collect()
-    });
-    DraDeviceInput {
-        name: d.name.clone(),
-        attributes,
-        capacity,
-        allow_multiple_allocations: d.allow_multiple_allocations == Some(true),
-        taints,
-        node_name: d.node_name.clone(),
-        node_selector,
-        all_nodes: d.all_nodes,
-        binds_to_node: d.binds_to_node == Some(true),
-        binding_conditions: d.binding_conditions.clone(),
-        binding_failure_conditions: d.binding_failure_conditions.clone(),
-        consumes_counters: d
-            .consumes_counters
-            .iter()
-            .map(|c| {
-                let mut counters = Vec::new();
-                let mut overflow_counters = Vec::new();
-                for (name, counter) in c.counters.iter().flatten() {
-                    if let Some(n) = counter.value.as_nanos_i128() {
-                        counters.push((name.clone(), n));
-                    } else {
-                        overflow_counters.push(name.clone());
-                    }
-                }
-                DraCounterConsumption {
-                    counter_set: c.counter_set.clone(),
-                    counters,
-                    overflow_counters,
-                }
-            })
-            .collect(),
-    }
-}
-
-/// `spec.sharedCounters` of a counter slice as the kernel's counter sets.
-fn counter_sets_to_input(rs: &ResourceSlice) -> Vec<DraCounterSet> {
-    rs.spec
-        .shared_counters
-        .iter()
-        .map(|set| {
-            let mut counters = Vec::new();
-            let mut overflow_counters = Vec::new();
-            for (name, counter) in set.counters.iter().flatten() {
-                if let Some(n) = counter.value.as_nanos_i128() {
-                    counters.push((name.clone(), n));
-                } else {
-                    overflow_counters.push(name.clone());
-                }
-            }
-            DraCounterSet {
-                name: set.name.clone(),
-                counters,
-                overflow_counters,
-            }
-        })
-        .collect()
-}
-
-/// `true` when a device of `rs` restricts a counter consumption to
-/// `compatibilityGroups` (`DRADeviceCompatibilityGroups`, alpha and off by
-/// default in v1.37.3: upstream then ignores the whole slice).
-fn slice_uses_compatibility_groups(rs: &ResourceSlice) -> bool {
-    rs.spec.devices.iter().any(|d| {
-        d.consumes_counters
-            .iter()
-            .any(|c| !c.compatibility_groups.is_empty())
-    })
-}
-
-fn attr_to_input(a: &DeviceAttribute) -> Option<DraAttributeValue> {
-    if let Some(i) = a.int {
-        return Some(DraAttributeValue::Int(i));
-    }
-    if let Some(b) = a.bool {
-        return Some(DraAttributeValue::Bool(b));
-    }
-    if let Some(s) = &a.string {
-        return Some(DraAttributeValue::String(s.clone()));
-    }
-    if let Some(v) = &a.version {
-        return Some(DraAttributeValue::Version(v.clone()));
-    }
-    if !a.ints.is_empty() {
-        return Some(DraAttributeValue::Ints(a.ints.clone()));
-    }
-    if !a.bools.is_empty() {
-        return Some(DraAttributeValue::Bools(a.bools.clone()));
-    }
-    if !a.strings.is_empty() {
-        return Some(DraAttributeValue::Strings(a.strings.clone()));
-    }
-    if !a.versions.is_empty() {
-        return Some(DraAttributeValue::Versions(a.versions.clone()));
-    }
-    None
-}
-
-/// Translates a `resource.k8s.io/v1` `ResourceClaim` into [`ResourceClaimInput`].
-#[must_use]
-pub fn resource_claim_to_input(rc: &ResourceClaim) -> ResourceClaimInput {
-    let owner_pod_uid = controller_pod_uid(&rc.metadata).cloned();
-    let requests = rc
-        .spec
-        .devices
-        .requests
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(request_to_input)
-        .collect();
-    let constraints = rc
-        .spec
-        .devices
-        .constraints
-        .iter()
-        .map(constraint_to_input)
-        .collect();
-    let allocation = rc.status.allocation.as_deref().map(allocation_from_api);
-    let reserved_for = rc
-        .status
-        .reserved_for
-        .iter()
-        .map(|r| DraConsumerRef {
-            api_group: r.api_group.clone(),
-            resource: r.resource.clone(),
-            name: r.name.clone(),
-            uid: r.uid.clone(),
-        })
-        .collect();
-
-    let device_statuses = rc
-        .status
-        .devices
-        .iter()
-        .map(|d| DraAllocatedDeviceStatus {
-            driver: d.driver.clone(),
-            pool: d.pool.clone(),
-            device: d.device.clone(),
-            share_id: d.share_id.as_deref().map(str::to_ascii_lowercase),
-            conditions: d
-                .conditions
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|c| (c.type_.clone(), c.status.clone()))
-                .collect(),
-        })
-        .collect();
-
-    ResourceClaimInput {
-        namespace: rc.metadata.namespace.clone(),
-        name: rc.metadata.name.clone(),
-        uid: rc.metadata.uid.clone(),
-        resource_version: rc.metadata.resource_version.clone(),
-        deleting: rc.metadata.deletion_timestamp.is_some(),
-        owner_pod_uid,
-        requests,
-        constraints,
-        allocation,
-        allocation_timestamp_secs: rc
-            .status
-            .allocation
-            .as_deref()
-            .and_then(|a| a.allocation_timestamp)
-            .map(|t| t.unix_seconds()),
-        reserved_for,
-        device_statuses,
-    }
-}
-
-fn allocation_mode_from_str(mode: &str, count: i64) -> DraAllocationMode {
-    if mode == "All" {
-        DraAllocationMode::All
-    } else {
-        let c = u64::try_from(count).unwrap_or(1).max(1);
-        DraAllocationMode::ExactCount(c)
-    }
-}
-
-fn request_to_input(r: &DeviceRequest) -> Option<DraRequestInput> {
-    if let Some(ex) = r.exactly.as_deref() {
-        let mut capacity_requests = Vec::new();
-        let mut capacity_overflow = false;
-        if let Some(m) = ex.capacity.as_deref().and_then(|c| c.requests.as_ref()) {
-            for (k, q) in m {
-                if let Some(n) = q.as_nanos_i128() {
-                    capacity_requests.push((k.clone(), n));
-                } else {
-                    capacity_overflow = true;
-                }
-            }
-        }
-        return Some(DraRequestInput {
-            name: r.name.clone(),
-            mode: DraRequestMode::Exactly(DraSubRequestInput {
-                name: String::new(),
-                device_class_name: ex.device_class_name.clone(),
-                cel_selectors: ex
-                    .selectors
-                    .iter()
-                    .filter_map(|s| s.cel.as_deref().map(|c| c.expression.clone()))
-                    .collect(),
-                allocation_mode: allocation_mode_from_str(&ex.allocation_mode, ex.count),
-                admin_access: ex.admin_access == Some(true),
-                tolerations: ex.tolerations.iter().map(toleration_from_api).collect(),
-                capacity_requests,
-                capacity_overflow,
-            }),
-        });
-    }
-    if !r.first_available.is_empty() {
-        let subs = r.first_available.iter().map(sub_request_to_input).collect();
-        return Some(DraRequestInput {
-            name: r.name.clone(),
-            mode: DraRequestMode::FirstAvailable(subs),
-        });
-    }
-    None
-}
-
-fn sub_request_to_input(s: &DeviceSubRequest) -> DraSubRequestInput {
-    let mut capacity_requests = Vec::new();
-    let mut capacity_overflow = false;
-    if let Some(m) = s.capacity.as_deref().and_then(|c| c.requests.as_ref()) {
-        for (k, q) in m {
-            if let Some(n) = q.as_nanos_i128() {
-                capacity_requests.push((k.clone(), n));
-            } else {
-                capacity_overflow = true;
-            }
-        }
-    }
-    DraSubRequestInput {
-        name: s.name.clone(),
-        device_class_name: s.device_class_name.clone(),
-        cel_selectors: s
-            .selectors
-            .iter()
-            .filter_map(|sel| sel.cel.as_deref().map(|c| c.expression.clone()))
-            .collect(),
-        allocation_mode: allocation_mode_from_str(&s.allocation_mode, s.count),
-        admin_access: false,
-        tolerations: s.tolerations.iter().map(toleration_from_api).collect(),
-        capacity_requests,
-        capacity_overflow,
-    }
-}
-
-fn constraint_to_input(c: &DeviceConstraint) -> DraConstraintInput {
-    DraConstraintInput {
-        requests: c.requests.clone(),
-        match_attribute: c.match_attribute.clone(),
-        distinct_attribute: c.distinct_attribute.clone(),
-    }
-}
-
-fn toleration_from_api(t: &DeviceToleration) -> DraDeviceToleration {
-    DraDeviceToleration {
-        key: t.key.clone(),
-        operator: t.operator.clone(),
-        value: t.value.clone(),
-        effect: t.effect.clone(),
-        toleration_seconds: t.toleration_seconds,
-    }
-}
-
-fn toleration_to_api(t: &DraDeviceToleration) -> DeviceToleration {
-    DeviceToleration {
-        key: t.key.clone(),
-        operator: t.operator.clone(),
-        value: t.value.clone(),
-        effect: t.effect.clone(),
-        toleration_seconds: t.toleration_seconds,
-    }
-}
-
-/// Translates a persisted `AllocationResult` into [`DraClaimAllocation`].
-#[must_use]
-pub fn allocation_from_api(a: &AllocationResult) -> DraClaimAllocation {
-    let results = a
-        .devices
-        .results
-        .iter()
-        .map(|r| {
-            let mut consumed_capacity = Vec::new();
-            let mut capacity_overflow = false;
-            if let Some(m) = r.consumed_capacity.as_ref() {
-                for (k, q) in m {
-                    if let Some(n) = q.as_nanos_i128() {
-                        consumed_capacity.push((k.clone(), n));
-                    } else {
-                        capacity_overflow = true;
-                    }
-                }
-            }
-            DraAllocatedDevice {
-                request: r.request.clone(),
-                driver: r.driver.clone(),
-                pool: r.pool.clone(),
-                device: r.device.clone(),
-                admin_access: r.admin_access == Some(true),
-                share_id: r.share_id.as_deref().map(str::to_ascii_lowercase),
-                consumed_capacity,
-                capacity_overflow,
-                tolerations: r.tolerations.iter().map(toleration_from_api).collect(),
-                binding_conditions: r.binding_conditions.clone(),
-                binding_failure_conditions: r.binding_failure_conditions.clone(),
-            }
-        })
-        .collect();
-    let node_selector = a.node_selector.as_deref().map(|ns| {
-        ns.node_selector_terms
-            .iter()
-            .flatten()
-            .map(node_term)
-            .collect()
-    });
-    DraClaimAllocation {
-        results,
-        node_selector,
-    }
-}
-
-/// Translates a computed allocation (+ its device config) into the API
-/// `AllocationResult` persisted by PreBind.
-#[must_use]
-pub fn allocation_to_api(
-    a: &DraClaimAllocation,
-    config: &[DeviceAllocationConfiguration],
-    now: SystemTime,
-) -> AllocationResult {
-    let results = a
-        .results
-        .iter()
-        .map(|r| DeviceRequestAllocationResult {
-            request: r.request.clone(),
-            driver: r.driver.clone(),
-            pool: r.pool.clone(),
-            device: r.device.clone(),
-            admin_access: r.admin_access.then_some(true),
-            share_id: r.share_id.as_deref().map(str::to_ascii_lowercase),
-            consumed_capacity: (!r.consumed_capacity.is_empty()).then(|| {
-                r.consumed_capacity
-                    .iter()
-                    .map(|(k, n)| (k.clone(), nanos_quantity(*n)))
-                    .collect()
-            }),
-            tolerations: r.tolerations.iter().map(toleration_to_api).collect(),
-            binding_conditions: r.binding_conditions.clone(),
-            binding_failure_conditions: r.binding_failure_conditions.clone(),
-            ..DeviceRequestAllocationResult::default()
-        })
-        .collect();
-    let node_selector = a.node_selector.as_ref().map(|terms| {
-        Box::new(NodeSelector {
-            node_selector_terms: Some(terms.iter().map(node_term_to_api).collect()),
-        })
-    });
-    AllocationResult {
-        devices: DeviceAllocationResult {
-            results,
-            config: config.to_vec(),
-        },
-        node_selector,
-        allocation_timestamp: Some(Time::from_system_time(now)),
-    }
-}
-
-fn node_term_to_api(t: &NodeSelectorTermInput) -> NodeSelectorTerm {
-    let to_req = |r: &RequirementInput| NodeSelectorRequirement {
-        key: r.key.clone(),
-        operator: r.operator.clone(),
-        values: r.values.clone(),
-    };
-    NodeSelectorTerm {
-        match_expressions: t.match_expressions.iter().map(to_req).collect(),
-        match_fields: t.match_fields.iter().map(to_req).collect(),
-    }
-}
+mod convert;
+mod node_allocatable;
+pub use convert::*;
+use node_allocatable::{NodeAllocatableFilter, NodeAllocatableSlices, write_entries_json};
 
 fn opt_string_map_eq(
     a: Option<&BTreeMap<String, String>>,

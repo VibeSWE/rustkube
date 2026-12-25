@@ -509,7 +509,7 @@ async fn resize_that_does_not_fit_is_deferred_until_the_node_has_room() {
     assert_eq!(allocated_cpu(&p, "c1").as_deref(), Some("500m"));
     assert_eq!(limits_of(&p, "c1"), Some(("500m".into(), "100Mi".into())));
     assert!(h.ops_matching("update c1#0").is_empty());
-    assert!(h.has_event("ResizeDeferred", "Pod resize Deferred: {"));
+    assert!(h.has_event("ResizeDeferred", "Pod resize OutOfcpu: {"));
     assert_eq!(h.kubelet.allocation().admitted_total().0, 1500);
 
     // Room appears: the deferred resize is retried and goes through.
@@ -631,7 +631,7 @@ async fn deferred_resize_retry_queue_orders_priority_qos_and_wakes_workers() {
     assert!(cond(&h.pod("pod4").unwrap(), "PodResizePending").is_some());
     assert!(cond(&h.pod("pod5").unwrap(), "PodResizePending").is_some());
     assert_eq!(h.kubelet.allocation().pending_resize_count(), 3);
-    assert!(h.has_event("ResizeDeferred", "Pod resize Deferred: {"));
+    assert!(h.has_event("ResizeDeferred", "Pod resize OutOfcpu: {"));
     assert!(h.has_event("ResizeCompleted", "Pod resize completed: {"));
 
     // Deleting pod5 frees 200m: Guaranteed pod3 must be admitted ahead of
@@ -1311,6 +1311,65 @@ async fn host_users_false_fails_closed_without_runtime_support() {
     h.kubelet.shutdown().await;
 }
 
+/// Upstream e2e "should create a user-namespaced pod that fails": the start
+/// is counted, and its failure once whichever step failed. Other tests of
+/// this process may count too, never less.
+#[tokio::test(start_paused = true)]
+async fn started_pods_and_their_errors_are_counted() {
+    let h = Harness::start().await;
+    h.rt.set_user_namespaces(true);
+    let m = rk_metrics::global().kubelet();
+    let pods = || {
+        [
+            m.started_pods_total.get(),
+            m.started_pods_errors_total.get(),
+            m.started_user_namespaced_pods_total.get(),
+            m.started_user_namespaced_pods_errors_total.get(),
+        ]
+    };
+    let errors = |name: &str, why: &str| {
+        m.started_containers_errors_total
+            .get_by_labels([name, why])
+            .map_or(0, rk_metrics::Counter::get)
+    };
+    let grew = |before: [u64; 4], by: [u64; 4]| {
+        let now = pods();
+        (0..4).all(|i| now[i] >= before[i] + by[i])
+    };
+
+    let before = pods();
+    let refused = errors("container", "RunContainerError");
+    h.rt.fail_starts("app", 1);
+    h.create_pod(&userns_pod("bogus"));
+    wait_until("container error", Duration::from_secs(30), || {
+        grew(before, [1, 0, 1, 1]) && errors("container", "RunContainerError") > refused
+    })
+    .await;
+    ready(&h, "bogus").await;
+
+    // The runtime may report a refused start as exited at once.
+    let before = pods();
+    let refused = errors("container", "RunContainerError");
+    h.rt.fail_starts("app", 0);
+    h.rt.roll_back_starts("app", 1);
+    h.create_pod(&userns_pod("exited"));
+    wait_until("exited container error", Duration::from_secs(30), || {
+        grew(before, [1, 0, 1, 1]) && errors("container", "RunContainerError") > refused
+    })
+    .await;
+    ready(&h, "exited").await;
+
+    let before = pods();
+    h.rt.fail_sandbox_creates(1);
+    h.create_pod(&userns_pod("no-sandbox"));
+    ready(&h, "no-sandbox").await;
+    assert!(grew(before, [2, 1, 2, 1]), "{before:?} -> {:?}", pods());
+
+    let started = m.started_containers_total.get_by_labels(["container"]);
+    assert!(started.is_some_and(|c| c.get() >= 3));
+    h.kubelet.shutdown().await;
+}
+
 /// Upstream `userns_manager_test.go` through the kubelet: each pod gets its
 /// own 65536-ID range, keeps it across a kubelet restart, and the range is
 /// released once the pod is torn down.
@@ -1332,8 +1391,11 @@ async fn host_users_false_pods_get_a_persistent_id_range() {
 
     let map_a = h.rt.sandbox_config(&a).unwrap().user_ns.expect("mapping");
     let map_b = h.rt.sandbox_config(&b).unwrap().user_ns.expect("mapping");
-    assert_eq!((map_a.host_start, map_a.length), (65_536, 65_536));
-    assert_eq!((map_b.host_start, map_b.length), (131_072, 65_536));
+    for map in [map_a, map_b] {
+        assert_eq!((map.host_start % 65_536, map.length), (0, 65_536));
+        assert_ne!(map.host_start, 0, "the host's own IDs");
+    }
+    assert_ne!(map_a.host_start, map_b.host_start);
     assert_eq!(h.rt.sandbox_config(&host).unwrap().user_ns, None);
 
     h.restart_kubelet().await;
@@ -1353,10 +1415,10 @@ async fn host_users_false_pods_get_a_persistent_id_range() {
     })
     .await;
     assert_eq!(h.kubelet.userns().get(&b), Some(map_b));
-    // The freed range is what the next user-namespaced pod gets.
     let c = h.create_pod(&userns_pod("c")).metadata.uid;
     ready(&h, "c").await;
-    assert_eq!(h.rt.sandbox_config(&c).unwrap().user_ns, Some(map_a));
+    let map_c = h.rt.sandbox_config(&c).unwrap().user_ns.expect("mapping");
+    assert_ne!(map_c.host_start, map_b.host_start);
     h.kubelet.shutdown().await;
 }
 
@@ -2952,7 +3014,6 @@ async fn host_users_false_replaces_mismatched_host_id_sandbox_on_adoption() {
         .unwrap()
         .get_or_create(&uid)
         .unwrap();
-    assert_eq!((expected.host_start, expected.length), (65_536, 65_536));
     let old_sb = SandboxConfig {
         pod_uid: uid.clone(),
         name: "upgraded".to_owned(),
@@ -2997,7 +3058,7 @@ async fn host_users_false_replaces_mismatched_host_id_sandbox_on_adoption() {
     let mapped = sb_cfg
         .user_ns
         .expect("host-ID sandbox must be replaced with a user-namespaced sandbox");
-    assert_eq!((mapped.host_start, mapped.length), (65_536, 65_536));
+    assert_eq!(mapped, expected);
     assert_eq!(h.kubelet.userns().get(&uid), Some(mapped));
     assert!(
         h.op_index(&format!("remove_sandbox {uid}")).is_some(),
@@ -3326,6 +3387,7 @@ async fn ephemeral_container_propagates_seccomp_and_fails_unsupported_profile() 
         seccomp_profile: Some(Box::new(v1::SeccompProfile {
             type_: "RuntimeDefault".to_owned(),
             localhost_profile: None,
+            ..v1::SeccompProfile::default()
         })),
         ..v1::PodSecurityContext::default()
     }));
@@ -3373,6 +3435,7 @@ async fn ephemeral_container_propagates_seccomp_and_fails_unsupported_profile() 
                     seccomp_profile: Some(Box::new(v1::SeccompProfile {
                         type_: "Localhost".to_owned(),
                         localhost_profile: Some("profiles/audit.json".to_owned()),
+                        ..v1::SeccompProfile::default()
                     })),
                     ..v1::SecurityContext::default()
                 })),

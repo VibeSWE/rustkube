@@ -8,7 +8,7 @@ Exit criteria (graph.yaml) and how this harness proves each one:
     metrics-server, i.e. OUR deployment and not a local built-in) reaches
     condition `Available=True`.
   * "kubectl top nodes/pods served via the aggregated path" -- check 2:
-    pinned kubectl v1.37.3 `top nodes` / `top pods -A` succeed with positive
+    pinned kubectl v1.37.4 `top nodes` / `top pods -A` succeed with positive
     CPU and memory (every Ready node; metrics-server's own pod), cross-checked
     against raw `metrics.k8s.io/v1beta1` lists; check 4 then proves the path
     really is the aggregated one: scaling metrics-server to 0 flips the
@@ -168,10 +168,10 @@ COREDNS_GATE = TOOLS / "coredns-stock" / "test_coredns_stock.py"
 
 GATE = "test-metrics-server-apiservice"
 DESCRIPTION = "Phase-2 gate test-metrics-server-apiservice: stock metrics-server through APIService aggregation."
-K8S_VERSION = "v1.37.4"
+K8S_VERSION = "v1.38.0"
 RUSTKUBE_GIT_COMMIT = "rustkube"
 RUSTKUBE_COMPILER = "rustc"
-RUSTKUBE_MINOR = "37"
+RUSTKUBE_MINOR = "38"
 
 MS_REPO = "registry.k8s.io/metrics-server/metrics-server"
 MS_NS = "kube-system"

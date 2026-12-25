@@ -44,7 +44,10 @@ pub use emptydir::{
     EMPTY_DIR_MODE, EMPTY_DIR_TMPFS_MODE, EmptyDirMedium, empty_dir_mode, validate_volume_name,
 };
 #[cfg(target_os = "linux")]
-pub use emptydir::{EmptyDirVolume, setup_empty_dir, setup_memory_backed_dir, setup_volume_dir};
+pub use emptydir::{
+    EmptyDirVolume, resize_memory_empty_dir, setup_empty_dir, setup_memory_backed_dir,
+    setup_resizable_empty_dir, setup_volume_dir,
+};
 pub use error::{Error, Result};
 pub use hostpath::{HOST_PATH_DIR_MODE, HOST_PATH_FILE_MODE, HostPathType, validate_host_path};
 #[cfg(target_os = "linux")]

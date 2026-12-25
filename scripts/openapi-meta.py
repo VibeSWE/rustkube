@@ -14,13 +14,13 @@ Those checked-in documents are generated with `OpenAPIEnums=false`
 (hack/update-openapi-spec.sh:73-85), which strips every `enum` and the
 "Possible enum values:" section of the description
 (staging/src/k8s.io/apiserver/pkg/util/openapi/enablement.go:57-73). A
-running v1.37.4 kube-apiserver serves them (the gate is on by default), so
+running v1.38.0 kube-apiserver serves them (the gate is on by default), so
 the `+enum` values and the full descriptions of those properties come from
 the openapi-gen output itself (ENUM_SOURCES, `zz_generated.openapi.go`):
 per property `"e"` (enum), `"ie"` (enum of the array items) and `"ae"`
 (enum of the map values), with `"d"` replaced by the full description.
 
-    scripts/openapi-meta.py <kubernetes v1.37.4 source root> [--check]
+    scripts/openapi-meta.py <kubernetes v1.38.0 source root> [--check]
 
 Every input file is verified against the SHA-256 pins below (the v3 pins
 are the same as apigen/ir/<tag>/index.json) before it is read. The output
@@ -35,41 +35,41 @@ import os
 import re
 import sys
 
-KUBERNETES = "v1.37.4"
+KUBERNETES = "v1.38.0"
 
-# upstream file -> sha256 (kubernetes v1.37.4 api/openapi-spec/v3; the two
+# upstream file -> sha256 (kubernetes v1.38.0 api/openapi-spec/v3; the two
 # root discovery documents carry the meta/v1 APIVersions / APIGroupList).
 SOURCES = {
     "api_openapi.json": "c8b5ff931e265a81bce87df0e27a8d512fa056623b99b7a7d307b6ad9f9c0f8e",
     "apis_openapi.json": "b3cc654411b42803e5f8b6f7299ec0f96bf19a0c21133640d4c270be6ee98792",
-    "api__v1_openapi.json": "d09ab224a98fb9c0e7fd128b6f395f66b23d43b6635272109dcaaafc4a3dd9c9",
-    "apis__apiextensions.k8s.io__v1_openapi.json": "41d85b9f6f2757d35b6645086d5bcadf4904a8f0133b00d77e2576b3feb47d56",
-    "apis__apiregistration.k8s.io__v1_openapi.json": "a8e1310237c1b7a484ab98cd594f1d98e46e6d4c6ae7d7c9fd2c86f4cd91a19c",
-    "apis__apps__v1_openapi.json": "e1326db2904fd6356d2f16e6179f8ad8e4800c0112cb74ab3b21da7286df4dbe",
+    "api__v1_openapi.json": "ce6d013164ff142312b1bb1117d4671c18ce66b87be7940abcd636f4a165603c",
+    "apis__apiextensions.k8s.io__v1_openapi.json": "d12a971f7d1da940f80b21e1450d610189c3888ec3f1bb39a3e50d54920e62d2",
+    "apis__apiregistration.k8s.io__v1_openapi.json": "d1ef47f663c699b5ce974746737741168e674008e41e30f5c46559b6e1da1e0a",
+    "apis__apps__v1_openapi.json": "5eee593af88e1a712290902258432861e27d009a7f36fc3033ac5b121d3ec55f",
     "apis__authentication.k8s.io__v1_openapi.json": "443427d822f77db77202c96df06d453845abc5cc67390180129a67e6c74d421e",
-    "apis__authorization.k8s.io__v1_openapi.json": "520953628cb42765e372fe5d616421e3743f42bd236bf0b12cfd37781aa37b0f",
-    "apis__autoscaling__v1_openapi.json": "424e756aa03460e09e39ead79c767dcb0450d0647dd1a4302598d3961c159898",
-    "apis__autoscaling__v2_openapi.json": "9c0e4bd6cb82e135feddc7c36459d6bebcdd166409e1df64782582420d2db062",
-    "apis__batch__v1_openapi.json": "39e41a47689d58ed0ba29c7e576fd88a47917b5c00dd2efaab71c9cf90a6b5f7",
-    "apis__certificates.k8s.io__v1_openapi.json": "ec9984a600f4e8116faa04e64980bfda39ae4ec30333324900c59e0a8b43b4f8",
-    "apis__coordination.k8s.io__v1_openapi.json": "7799819c8dcc9d851cf8ba6150a8e5d4769299391bf7c04b61fe434533b0a2b3",
-    "apis__discovery.k8s.io__v1_openapi.json": "ec495888f7179b410d365dca5491d3d928028330ace1337c507c29e800303155",
-    "apis__events.k8s.io__v1_openapi.json": "d987e47b95996c84d6bd05a30e7064e377793641a442d28f884324d6e2e71693",
-    "apis__flowcontrol.apiserver.k8s.io__v1_openapi.json": "39016db91b91e617f59cd40e8e8c96b657b583e142c92843f0b603fc99661e27",
-    "apis__networking.k8s.io__v1_openapi.json": "253b343c3cae24b9c42df30842b55f54d0aed3b30d91c35aa25bf0511f6c7848",
-    "apis__node.k8s.io__v1_openapi.json": "d36da40a20d350140016227fe371b3b87dcb8493cd0e56ee3b6e5c14680f0d24",
-    "apis__policy__v1_openapi.json": "21d1bc36490cee723d1785f265de69d98228f1c51522b10f5c6e4c7d213ebb0b",
-    "apis__rbac.authorization.k8s.io__v1_openapi.json": "58efa60097c0c4bfbde12e27bc14c00bbfd86e927feea109e5e368baee5c6fc0",
-    "apis__scheduling.k8s.io__v1_openapi.json": "c95d06aaea2dbf186b67bd7d1854ee7d06b0be37a8441eb264c6d5db05c33259",
-    "apis__storage.k8s.io__v1_openapi.json": "96c4f09112d51adc3d64c73f782927e88956ba6db4fa74b12fff2cf23ea7e5fe",
+    "apis__authorization.k8s.io__v1_openapi.json": "4af5e18876ba51d4dffbc4bd020237c4e9d07a1a1059a16f1d2fd43ef4f8bd13",
+    "apis__autoscaling__v1_openapi.json": "2963eb89763887b131ebc53072f5dcaae6bb0b8495be9b2af0d876292305bcad",
+    "apis__autoscaling__v2_openapi.json": "7ceb86ecf5b070634996f39f9870c1cc4e4aa3eb9cbc85be8e509a498a7fb53d",
+    "apis__batch__v1_openapi.json": "718989488dda4f4cf0c7bbe9e7357eec5667f97e9a10e004f0e49b13d5205467",
+    "apis__certificates.k8s.io__v1_openapi.json": "dd837a5ee218827bda06f351d4a656dd504575992955277370bcfa149d1b8131",
+    "apis__coordination.k8s.io__v1_openapi.json": "f3b59bb548c4a8bc2170c1f3380713aefec173758369492df24c978d34ddbe8b",
+    "apis__discovery.k8s.io__v1_openapi.json": "5d39fbf2d8c3994f8f76b304326258050171833e2df9fa6cfaf9c97837e7090b",
+    "apis__events.k8s.io__v1_openapi.json": "81200d3afcd34b28bcfc65d853f2aab1530b04af29a0ed93b4e5d6aa1ef1cb37",
+    "apis__flowcontrol.apiserver.k8s.io__v1_openapi.json": "6593ab7e97e88c5d57c39a469fd4db8df708cb3316e01654b86e44d0ba8c14eb",
+    "apis__networking.k8s.io__v1_openapi.json": "82d5bfec502e731609fc00439124ac952870efd578b08224b7d4d2c7491799e9",
+    "apis__node.k8s.io__v1_openapi.json": "fba690a3f84da0f0cef31985ea392dc3c6709b96e46897e3c0e05c0363d3adbd",
+    "apis__policy__v1_openapi.json": "6b67440bb23a9f2bf41dcef1f2ea6aebd44e3a079b9e8dc9ea7269bf2a0695f7",
+    "apis__rbac.authorization.k8s.io__v1_openapi.json": "8610bf4724fed5077f7915c6e90b684da7d00eb987813ee1402ed660b98330d7",
+    "apis__scheduling.k8s.io__v1_openapi.json": "b38cd29fcb1209e23deed993f97c61709bd76744fb3b542dd948789a659008fa",
+    "apis__storage.k8s.io__v1_openapi.json": "0d0a46d415289a22dee155fc8dc4190c20a17e3234a0ed2c99f2f0ecb307bad8",
 }
 
-# openapi-gen output (source-root relative) -> sha256 (kubernetes v1.37.4):
+# openapi-gen output (source-root relative) -> sha256 (kubernetes v1.38.0):
 # the `+enum` values and full enum descriptions a live server publishes.
 ENUM_SOURCES = {
-    "pkg/generated/openapi/zz_generated.openapi.go": "4d061e7f069da328bbd292c36fc6c33a4c08b54aa0865a120dd1c743d203ec7f",
-    "staging/src/k8s.io/apiextensions-apiserver/pkg/generated/openapi/zz_generated.openapi.go": "583e61bf710a3f96137eb2fec6824d8f2c52d4644c5e6c65a841185bb3ea4ec9",
-    "staging/src/k8s.io/kube-aggregator/pkg/generated/openapi/zz_generated.openapi.go": "5033a89eeb8ebf228895cd423a0d25474ede027251c3177a2a7fd3f2128161ec",
+    "pkg/generated/openapi/zz_generated.openapi.go": "b49fcc17d92a1f5e2397e6686a640f4182fa0fe60fed0a46b92275695ff81fbf",
+    "staging/src/k8s.io/apiextensions-apiserver/pkg/generated/openapi/zz_generated.openapi.go": "ee38eeb252330c0c1f7227b08353271c3f1a3ca890310214af06fc49d350e0c0",
+    "staging/src/k8s.io/kube-aggregator/pkg/generated/openapi/zz_generated.openapi.go": "569362a2958cdba92b0fa68d4fdd51fb75a238c0c8fd3875fb10d9295876d28c",
 }
 
 # kube-apiserver's enum-section header

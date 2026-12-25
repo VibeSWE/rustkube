@@ -754,19 +754,6 @@ fn admit_pod_status(
             &msg,
         ));
     }
-    if old_pod.status.node_allocatable_resource_claim_statuses
-        != new_pod.status.node_allocatable_resource_claim_statuses
-    {
-        let msg = format!(
-            "node \"{caller_node}\" cannot update node allocatable resource claim statuses"
-        );
-        return Err(AdmissionError::forbidden(
-            PLUGIN_NAME,
-            GroupResource::new("", "pods"),
-            pod_name,
-            &msg,
-        ));
-    }
 
     Ok(())
 }
@@ -900,12 +887,14 @@ fn admit_service_account(
         ));
     }
 
-    // Upstream v1.37.3 `ServiceAccountNodeAudienceRestriction` (admission.go:710-763):
+    // Upstream v1.38.0 `ServiceAccountNodeAudienceRestriction` (`validateNodeServiceAccountAudience`):
     // - Permit at most 1 audience (len > 1 -> 403 Forbidden).
     // - Empty list or single empty string represents the default cluster API audience.
     // - Non-empty single audience MUST be referenced by the bound Pod's volumes
     //   (projected serviceAccountToken or CSI driver tokenRequests) or explicitly
     //   authorized via ClusterStateLookup::is_node_authorized_for_token_audience.
+    //   Since v1.38 that grant also applies when a volume source of the Pod
+    //   (PVC, PV or CSIDriver) does not resolve.
     let audiences = tr.spec.audiences.as_deref().unwrap_or(&[]);
     let requested_audience = match audiences {
         [] => "",
@@ -920,8 +909,11 @@ fn admit_service_account(
         }
     };
 
-    if !requested_audience.is_empty()
-        && !pod_references_audience(&pod, requested_audience, state)
+    if requested_audience.is_empty() {
+        return Ok(());
+    }
+    let referenced = pod_references_audience(&pod, requested_audience, state);
+    if referenced != Ok(true)
         && !state.is_node_authorized_for_token_audience(
             caller_node,
             ns,
@@ -929,10 +921,14 @@ fn admit_service_account(
             requested_audience,
         )
     {
-        let msg = format!(
-            "{} is not authorized to request tokens for audience {:?}",
-            attrs.identity.username, requested_audience
-        );
+        // An unresolved volume source is the more actionable error.
+        let msg = match referenced {
+            Err(e) => format!("error validating audience {requested_audience:?}: {e}"),
+            Ok(_) => format!(
+                "{} is not authorized to request tokens for audience {requested_audience:?}",
+                attrs.identity.username
+            ),
+        };
         return Err(AdmissionError::forbidden(
             PLUGIN_NAME,
             GroupResource::new("", "serviceaccounts"),
@@ -944,35 +940,42 @@ fn admit_service_account(
     Ok(())
 }
 
-/// Resolves the CSI driver name for a PVC-backed volume (`pvc -> pv -> csi.driver`).
+/// Resolves the CSI driver name for a PVC-backed volume (`pvc -> pv ->
+/// csi.driver`): `Ok(None)` when the volume is not a CSI volume, the lister's
+/// `NotFound` text when the claim or the volume is missing.
 fn csi_driver_from_pvc(
     namespace: &str,
     claim_name: &str,
     state: &dyn ClusterStateLookup,
-) -> Option<String> {
-    if claim_name.is_empty() {
-        return None;
-    }
-    let pvc = state.get_pvc(namespace, claim_name)?;
-    if pvc.spec.volume_name.is_empty() {
-        return None;
-    }
-    let pv = state.get_pv(&pvc.spec.volume_name)?;
-    let driver = &pv.spec.persistent_volume_source.csi.as_deref()?.driver;
-    (!driver.is_empty()).then(|| driver.clone())
+) -> Result<Option<String>, String> {
+    let pvc = state
+        .get_pvc(namespace, claim_name)
+        .ok_or_else(|| format!("persistentvolumeclaim {claim_name:?} not found"))?;
+    let volume_name = &pvc.spec.volume_name;
+    let pv = state
+        .get_pv(volume_name)
+        .ok_or_else(|| format!("persistentvolume {volume_name:?} not found"))?;
+    let csi = pv.spec.persistent_volume_source.csi.as_deref();
+    Ok(csi.map(|c| c.driver.clone()))
 }
 
 /// Checks whether `pod.spec.volumes` references `audience` via a projected
 /// `serviceAccountToken` volume or a CSI volume (inline, PVC-backed, or
 /// generic-ephemeral PVC-backed) whose `CSIDriver` declares `audience` in
-/// `spec.tokenRequests` (upstream `admission.go:765-860`).
-fn pod_references_audience(pod: &Pod, audience: &str, state: &dyn ClusterStateLookup) -> bool {
+/// `spec.tokenRequests` (upstream `podReferencesAudience`). `Err` joins the
+/// lookups that failed when no other volume references it.
+fn pod_references_audience(
+    pod: &Pod,
+    audience: &str,
+    state: &dyn ClusterStateLookup,
+) -> Result<bool, String> {
+    let mut errs: Vec<String> = Vec::new();
     for vol in &pod.spec.volumes {
         if let Some(proj) = vol.volume_source.projected.as_deref() {
             for src in proj.sources.iter().flatten() {
                 if let Some(sat) = src.service_account_token.as_deref() {
                     if sat.audience == audience {
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
@@ -982,22 +985,35 @@ fn pod_references_audience(pod: &Pod, audience: &str, state: &dyn ClusterStateLo
                 let claim_name = format!("{}-{}", pod.metadata.name, vol.name);
                 csi_driver_from_pvc(&pod.metadata.namespace, &claim_name, state)
             } else {
-                None
+                Ok(None)
             }
         } else if let Some(pvc) = vol.volume_source.persistent_volume_claim.as_deref() {
             csi_driver_from_pvc(&pod.metadata.namespace, &pvc.claim_name, state)
-        } else if let Some(csi) = vol.volume_source.csi.as_deref() {
-            (!csi.driver.is_empty()).then(|| csi.driver.clone())
         } else {
-            None
+            let csi = vol.volume_source.csi.as_deref();
+            Ok(csi.map(|c| c.driver.clone()))
         };
-        if let Some(driver) = driver {
-            if state.csi_driver_has_token_audience(&driver, audience) {
-                return true;
+        let err = match driver {
+            Ok(Some(driver)) if !driver.is_empty() => {
+                match state.csi_driver_has_token_audience(&driver, audience) {
+                    Some(true) => return Ok(true),
+                    Some(false) => continue,
+                    None => format!("csidriver.storage.k8s.io {driver:?} not found"),
+                }
             }
+            Ok(_) => continue,
+            Err(e) => e,
+        };
+        // `utilerrors.NewAggregate` reports each distinct error once.
+        if !errs.contains(&err) {
+            errs.push(err);
         }
     }
-    false
+    match errs.as_slice() {
+        [] => Ok(false),
+        [one] => Err(one.clone()),
+        many => Err(format!("[{}]", many.join(", "))),
+    }
 }
 
 fn admit_lease(

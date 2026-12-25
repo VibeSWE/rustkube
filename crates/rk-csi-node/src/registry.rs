@@ -502,6 +502,7 @@ impl CsiPluginRegistry {
             },
             spec: CSINodeSpec {
                 drivers: Some(self.csi_node_drivers()),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }

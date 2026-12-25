@@ -311,7 +311,7 @@ class WorkflowTest(unittest.TestCase):
                        "RK_NSPAWN_LOOP", "--storage.testdriver=", "csi-sanity-serve", "t3/wave5-batch",
                        "max-parallel", "schedule:", "workflow_dispatch:"):
             self.assertIn(needle, wf)
-        kt = re.search(r"584417c7[0-9a-f]{56}", read(".github", "workflows", "e2e-extended.yml")).group(0)
+        kt = re.search(r"89e7fd9a[0-9a-f]{56}", read(".github", "workflows", "e2e-extended.yml")).group(0)
         self.assertIn(kt, wf)
         self.assertTrue(re.search(r"\n  CSI_SANITY_VERSION: v5\.\d+\.\d+ ", wf), "csi-sanity pin")
         self.assertIn('csi-test/v5/cmd/csi-sanity@$CSI_SANITY_VERSION"', wf)

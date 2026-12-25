@@ -1,10 +1,10 @@
-# PR smoke of the upstream v1.37.4 [Conformance] suite: two of the 16 nightly slices
+# PR smoke of the upstream v1.38.0 [Conformance] suite: two of the 16 nightly slices
 # (tools/nightly-conformance/slices/sNN.regex, ~29 specs each) on the same two-node systemd-nspawn venue
 # as conformance.yml, driven by nightly-2n.sh --focus (MODE=partial: never a ratchet data point, never
 # touches conformance/ledger.toml or the gates).
 #
 # Slices rotate with the PR number (PR n runs s(2n mod 16) and s(2n+1 mod 16)), so eight consecutive
-# PRs cover all 462 specs; a re-run of the same PR runs the same slices. The baseline is the last
+# PRs cover all 467 specs; a re-run of the same PR runs the same slices. The baseline is the last
 # complete full run published on the conformance-status branch (conformance.yml): a focused spec that
 # passed there and fails here is a regression and fails this check (nightly-2n.sh exit 1).
 #

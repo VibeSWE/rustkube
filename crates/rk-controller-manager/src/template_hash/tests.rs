@@ -16,7 +16,7 @@ use crate::workloads::history::{
     daemon_revision_patch, hash_controller_revision, revision_hash, revision_patch,
 };
 
-/// Output of `tools/pod-template-hash-golden/run.sh` (upstream v1.37.3
+/// Output of `tools/pod-template-hash-golden/run.sh` (upstream v1.38.0
 /// `controller.ComputeHash` after a protobuf round trip, as KCM sees it).
 const GOLDEN: &str = include_str!("testdata/golden.json");
 /// The input corpus the golden file was generated from.
@@ -24,7 +24,7 @@ const CORPUS: &str = include_str!("testdata/corpus.json");
 /// Checked-in generated table.
 const TABLE: &str = include_str!("spew_table.rs");
 /// IR the table is generated from.
-const IR_TAG: &str = "v1.37.4";
+const IR_TAG: &str = "v1.38.0";
 
 fn decode(template: &Value) -> PodTemplateSpec {
     let raw = serde_json::to_vec(template).unwrap();
@@ -138,7 +138,7 @@ fn cd4_golden_vectors_match_upstream_compute_hash() {
 /// `getPatch` bytes (`pkg/controller/daemon/update.go:505-526`), and
 /// `history.HashControllerRevision` (`pkg/controller/history/controller_history.go:134-146`,
 /// both with `probe == nil` and decimal `collisionCount`) match real upstream
-/// v1.37.3 byte for byte.
+/// v1.38.0 byte for byte.
 #[test]
 fn cd4_golden_vectors_match_upstream_controller_revision_patch_and_hash() {
     let cases = golden();
@@ -319,7 +319,7 @@ fn non_null_creation_timestamp_uses_initialized_utc_location() {
         })
         .expect("d1 V=v2 case in golden corpus");
     let base = decode(&d1_v2["template"]);
-    assert_eq!(compute_hash(&base, None), "c9458ddd9");
+    assert_eq!(compute_hash(&base, None), "7dd5dd5fd7");
 
     let mut with_ts = base.clone();
     with_ts.metadata.creation_timestamp = rk_api_meta::Time::parse("2020-01-01T00:00:00Z").unwrap();
@@ -334,13 +334,13 @@ fn non_null_creation_timestamp_uses_initialized_utc_location() {
         ),
         "unexpected CreationTimestamp dump: {dump}"
     );
-    assert_eq!(compute_hash(&with_ts, None), "78cb76687f");
+    assert_eq!(compute_hash(&with_ts, None), "597c44989c");
 
     // Protobuf `Time.Unmarshal` drops sub-second nanos (`time_proto.go:74`).
     let mut with_nanos = base;
     with_nanos.metadata.creation_timestamp =
         rk_api_meta::Time::parse("2020-01-01T00:00:00.123456Z").unwrap();
-    assert_eq!(compute_hash(&with_nanos, None), "78cb76687f");
+    assert_eq!(compute_hash(&with_nanos, None), "597c44989c");
 }
 
 /// W2-8 P2: `FieldsV1` preserves verbatim `FieldsV1::raw()` bytes rather than
@@ -829,7 +829,7 @@ impl apigen::ValueVisitorMut for Fill {
             Some(WellKnownMut::Quantity(q)) => {
                 let mut x = Quantity::parse(self.pick(FILL_QTYS)).unwrap_or_default();
                 if self.below(16) == 0 {
-                    // Cached non-zero text over a zero amount (`omitzero`).
+                    // `null` over a set value: zero in the old format.
                     x = Quantity::parse("1m").unwrap();
                     x.unmarshal_json_null();
                 }

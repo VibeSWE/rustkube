@@ -3153,6 +3153,7 @@ mod tests {
                     values: Some(vec![42]),
                 })),
                 on_pod_conditions: Vec::new(),
+                ..PodFailurePolicyRule::default()
             }]),
         }));
         let mut p = (*pod_at("late", phase::FAILED, Some(1), None)).clone();
@@ -3347,6 +3348,7 @@ mod tests {
                 action: "Ignore".to_owned(),
                 on_exit_codes: None,
                 on_pod_conditions: Vec::new(),
+                ..PodFailurePolicyRule::default()
             }]),
         }));
         // A policy implies `podReplacementPolicy: Failed`: the deleting
@@ -3399,6 +3401,7 @@ mod tests {
                     values: Some(vec![42]),
                 })),
                 on_pod_conditions: Vec::new(),
+                ..PodFailurePolicyRule::default()
             }]),
         }));
         let pods: Vec<Arc<PodObj>> = (0..600)
@@ -3722,6 +3725,7 @@ mod tests {
                         values: Some(vec![42]),
                     })),
                     on_pod_conditions: Vec::new(),
+                    ..PodFailurePolicyRule::default()
                 },
                 PodFailurePolicyRule {
                     action: "FailJob".to_owned(),
@@ -3731,6 +3735,7 @@ mod tests {
                         values: Some(vec![1]),
                     })),
                     on_pod_conditions: Vec::new(),
+                    ..PodFailurePolicyRule::default()
                 },
             ]),
         };

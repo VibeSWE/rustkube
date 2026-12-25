@@ -1,7 +1,7 @@
 //! Two-phase compiled-in admission chain ([`AdmissionChain`], [`AdmissionConfig`],
 //! [`BuiltinPlugin`], [`AdmissionOutcome`]).
 //!
-//! Execution order and phase placement match upstream Kubernetes v1.37.3
+//! Execution order and phase placement match upstream Kubernetes v1.38.0
 //! `pkg/kubeapiserver/options/plugins.go`:
 //! * **Phase 1 — Mutating (`admit_mutate`):**
 //!   1. `BuiltinDefaulting` (`rk-api-core` / `rk-api-apps` / `rk-api-authentication` defaults)
@@ -426,7 +426,7 @@ impl AdmissionChain {
             })
     }
 
-    /// Executes **Phase 1 (Mutating)** in exact upstream Kubernetes v1.37.3 order.
+    /// Executes **Phase 1 (Mutating)** in exact upstream Kubernetes v1.38.0 order.
     ///
     /// Idempotent across all built-in plugins: running `admit_mutate` twice on
     /// the same object yields an equal object.
@@ -439,7 +439,7 @@ impl AdmissionChain {
     ) -> Result<AdmissionOutcome, AdmissionError> {
         let attrs = attrs.with_canonical_subresource();
         let attrs = attrs.as_ref();
-        let outcome = AdmissionOutcome::default();
+        let mut outcome = AdmissionOutcome::default();
 
         if self.config.is_enabled(BuiltinPlugin::BuiltinDefaulting) {
             defaults::apply_object_defaults(attrs, obj);
@@ -450,7 +450,8 @@ impl AdmissionChain {
         }
 
         if self.config.is_enabled(BuiltinPlugin::LimitRanger) {
-            limit_ranger::mutate(attrs, obj, old_obj, state);
+            let audit = &mut outcome.audit_annotations;
+            limit_ranger::mutate(attrs, obj, old_obj, state, audit);
         }
 
         if self.config.is_enabled(BuiltinPlugin::ServiceAccount) {
@@ -509,7 +510,7 @@ impl AdmissionChain {
         Ok(outcome)
     }
 
-    /// Executes **Phase 2 (Validating)** in exact upstream Kubernetes v1.37.3 order.
+    /// Executes **Phase 2 (Validating)** in exact upstream Kubernetes v1.38.0 order.
     pub fn admit_validate(
         &self,
         attrs: &AdmissionAttributes,
@@ -526,7 +527,8 @@ impl AdmissionChain {
         }
 
         if self.config.is_enabled(BuiltinPlugin::ServiceAccount) {
-            service_account::validate(attrs, obj, state, self.config.limit_secret_references)?;
+            let limit = self.config.limit_secret_references;
+            service_account::validate(attrs, obj, old_obj, state, limit)?;
         }
 
         if self.config.is_enabled(BuiltinPlugin::PodSecurity) {

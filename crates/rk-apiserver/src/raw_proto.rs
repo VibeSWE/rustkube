@@ -79,6 +79,7 @@ pub(crate) fn can_raw_proto_list(
         && !raw_items
         && lp.label_selector.is_empty()
         && lp.field_selector.is_empty()
+        && lp.shard_selector.is_empty()
         && ops.def.legacy_prefix().is_none()
 }
 
@@ -347,7 +348,13 @@ impl<S: KvStore> ApiPipeline<S> {
             break 'fresh (pinned, cont, remaining, items);
         };
 
-        let meta = self.finish_list_meta(pinned, cont, remaining, true);
+        let meta = self.finish_list_meta(
+            pinned,
+            cont,
+            remaining,
+            &crate::selector::Selectors::default(),
+            true,
+        );
         let meta_len = rk_wire::encode_protobuf_body_len(&meta).map_err(|e| ApiError::wire(&e))?;
         let mut body_len = protobuf_len_field_size(1, meta_len);
         for item in &items {

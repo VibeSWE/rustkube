@@ -555,6 +555,13 @@ fn canonical_kubernetes_v137_metrics_all_subsystems_prometheus_and_openmetrics()
         (names::KUBELET_POD_START_DURATION_SECONDS, "histogram"),
         (names::KUBELET_RUNTIME_OPERATIONS_TOTAL, "counter"),
         (names::KUBELET_RUNTIME_OPERATIONS_ERRORS_TOTAL, "counter"),
+        (names::KUBELET_STARTED_PODS_TOTAL, "counter"),
+        (names::KUBELET_STARTED_PODS_ERRORS_TOTAL, "counter"),
+        (names::KUBELET_STARTED_USER_NAMESPACED_PODS_TOTAL, "counter"),
+        (
+            names::KUBELET_STARTED_USER_NAMESPACED_PODS_ERRORS_TOTAL,
+            "counter",
+        ),
         (
             names::KUBEPROXY_SYNC_PROXY_RULES_DURATION_SECONDS,
             "histogram",

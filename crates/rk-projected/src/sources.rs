@@ -36,7 +36,8 @@ pub const fn token_file_mode(
     }
 }
 
-/// `items[]` entry: project `key` to `path` with an optional `mode`.
+/// `items[]` entry: project `key` to `path` with an optional `mode` and
+/// `user`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyToPath {
     /// Key in the source object.
@@ -45,6 +46,8 @@ pub struct KeyToPath {
     pub path: String,
     /// Optional per-item mode (overrides `defaultMode`).
     pub mode: Option<u32>,
+    /// Optional per-item owner UID (overrides the volume's `defaultUser`).
+    pub user: Option<u32>,
 }
 
 /// ConfigMap contents.
@@ -149,7 +152,12 @@ fn keyed_payload<'a>(
                 key: item.key.clone(),
             });
         };
-        let (p, f) = checked_file(&item.path, data, item.mode.unwrap_or(default_mode), fs_user)?;
+        let (p, f) = checked_file(
+            &item.path,
+            data,
+            item.mode.unwrap_or(default_mode),
+            item.user.or(fs_user),
+        )?;
         payload.insert(p, f);
     }
     Ok(payload)
@@ -269,6 +277,8 @@ pub struct DownwardApiItem {
     pub field: DownwardApiField,
     /// Optional per-item mode.
     pub mode: Option<u32>,
+    /// Optional per-item owner UID (overrides the volume's `defaultUser`).
+    pub user: Option<u32>,
 }
 
 /// Go `strconv.Quote` (used by upstream `FormatMap` via `%q`).
@@ -340,7 +350,12 @@ pub fn downward_api_payload(
             DownwardApiField::Annotations => format_map(&pod.annotations).into_bytes(),
             DownwardApiField::Resolved(v) => v.clone(),
         };
-        let (p, f) = checked_file(&item.path, data, item.mode.unwrap_or(default_mode), fs_user)?;
+        let (p, f) = checked_file(
+            &item.path,
+            data,
+            item.mode.unwrap_or(default_mode),
+            item.user.or(fs_user),
+        )?;
         payload.insert(p, f);
     }
     Ok(payload)

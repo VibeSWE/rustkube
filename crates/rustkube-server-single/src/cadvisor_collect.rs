@@ -186,7 +186,7 @@ impl CadvisorStatsSource for KubeletCadvisorStats {
             let pod_key = (p.metadata.namespace.clone(), p.metadata.name.clone());
             for ctr in running_cadvisor_containers(p) {
                 let stats = match &self.mode {
-                    UsageMode::Cgroup { pod_parent } => {
+                    UsageMode::Cgroup { pod_parent, .. } => {
                         let Some(uid) = PodUid::new(&p.metadata.uid) else {
                             continue;
                         };
@@ -535,7 +535,7 @@ mod tests {
         let cgroup_src = KubeletCadvisorStats::new(
             "node-a",
             cg.clone(),
-            UsageMode::Cgroup { pod_parent },
+            UsageMode::cgroup(pod_parent, "rt.sock"),
             Arc::clone(&lister),
             None,
         );

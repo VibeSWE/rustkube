@@ -3605,10 +3605,13 @@ async fn stats_summary_uses_the_configured_source() {
             uid: "0f-1".into(),
             start_time: Some(1_710_000_000),
             cgroup_rel_path: None,
+            memory_limit: None,
+            metered_volumes: Vec::new(),
             containers: vec![SummaryContainer {
                 name: "app".into(),
                 start_time: Some(1_710_000_001),
                 usage: ContainerUsage::Cgroup(PathBuf::from("pod-x/app")),
+                runtime_id: None,
             }],
         }],
     );

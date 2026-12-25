@@ -278,6 +278,11 @@ const SEND_INITIAL_EVENTS: Param = p(
     "boolean",
     "`sendInitialEvents=true` may be set together with `watch=true`. In that case, the watch stream will begin with synthetic events to produce the current state of objects in the collection. Once all such events have been sent, a synthetic \"Bookmark\" event will be sent.",
 );
+const SHARD_SELECTOR: Param = p(
+    "shardSelector",
+    "string",
+    "shardSelector restricts the list of returned objects using a CEL-based shard selector expression. The format uses the shardRange() function combined with || (logical OR) to specify one or more hash ranges:\n\n  shardRange(object.metadata.uid, '0x0', '0x8000000000000000')\n  shardRange(object.metadata.uid, '0x0', '0x8000000000000000') || shardRange(object.metadata.uid, '0x8000000000000000', '0x10000000000000000')\n\nField paths use CEL-style object-rooted syntax (e.g. \"object.metadata.uid\"), NOT the fieldSelector format (\"metadata.uid\"). Currently supported paths:\n  - object.metadata.uid\n  - object.metadata.namespace\n\nhexStart and hexEnd are single-quoted CEL string literals with a '0x' prefix, defining the inclusive lower and exclusive upper bounds over the 64-bit FNV-1a hash space. The full range is [0x0, 0x10000000000000000), where the exclusive upper bound equals 2^64.\n\nExamples:\n  2-shard split:\n    shard 0: shardRange(object.metadata.uid, '0x0000000000000000', '0x8000000000000000')\n    shard 1: shardRange(object.metadata.uid, '0x8000000000000000', '0x10000000000000000')\n  4-shard split:\n    shard 0: shardRange(object.metadata.uid, '0x0000000000000000', '0x4000000000000000')\n    shard 1: shardRange(object.metadata.uid, '0x4000000000000000', '0x8000000000000000')\n    shard 2: shardRange(object.metadata.uid, '0x8000000000000000', '0xc000000000000000')\n    shard 3: shardRange(object.metadata.uid, '0xc000000000000000', '0x10000000000000000')\n\nThis is a beta field and is enabled by default via the ShardedListAndWatch feature gate.",
+);
 const TIMEOUT_SECONDS: Param = p(
     "timeoutSeconds",
     "integer",
@@ -334,7 +339,7 @@ const PRETTY: Param = p(
     "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).",
 );
 
-const LIST_PARAMS: [Param; 10] = [
+const LIST_PARAMS: [Param; 11] = [
     ALLOW_WATCH_BOOKMARKS,
     CONTINUE,
     FIELD_SELECTOR,
@@ -343,12 +348,13 @@ const LIST_PARAMS: [Param; 10] = [
     RESOURCE_VERSION,
     RESOURCE_VERSION_MATCH,
     SEND_INITIAL_EVENTS,
+    SHARD_SELECTOR,
     TIMEOUT_SECONDS,
     WATCH,
 ];
 /// List parameters of a resource served without watch
 /// ([`ResourceInfo::json_only`]): [`LIST_PARAMS`] minus `watch`,
-/// `allowWatchBookmarks` and `sendInitialEvents`.
+/// `allowWatchBookmarks`, `sendInitialEvents` and `shardSelector`.
 const LIST_PARAMS_NO_WATCH: [Param; 7] = [
     CONTINUE,
     FIELD_SELECTOR,
@@ -367,7 +373,7 @@ const DELETE_PARAMS: [Param; 5] = [
     ORPHAN_DEPENDENTS,
     PROPAGATION_POLICY,
 ];
-const DELETE_COLLECTION_PARAMS: [Param; 13] = [
+const DELETE_COLLECTION_PARAMS: [Param; 14] = [
     CONTINUE,
     DRY_RUN,
     FIELD_SELECTOR,
@@ -380,6 +386,7 @@ const DELETE_COLLECTION_PARAMS: [Param; 13] = [
     RESOURCE_VERSION,
     RESOURCE_VERSION_MATCH,
     SEND_INITIAL_EVENTS,
+    SHARD_SELECTOR,
     TIMEOUT_SECONDS,
 ];
 
@@ -1149,12 +1156,12 @@ const LOG_PARAMS: [Param; 10] = [
     p(
         "container",
         "string",
-        "The container for which to stream logs. Defaults to only container if there is one container in the pod.",
+        "container is the container for which to stream logs. Defaults to only container if there is one container in the pod.",
     ),
     p(
         "follow",
         "boolean",
-        "Follow the log stream of the pod. Defaults to false.",
+        "follow indicates whether to follow the log stream of the pod. Defaults to false.",
     ),
     p(
         "insecureSkipTLSVerifyBackend",
@@ -1164,17 +1171,17 @@ const LOG_PARAMS: [Param; 10] = [
     p(
         "limitBytes",
         "integer",
-        "If set, the number of bytes to read from the server before terminating the log output. This may not display a complete final line of logging, and may return slightly more or slightly less than the specified limit.",
+        "limitBytes is the number of bytes to read from the server before terminating the log output. This may not display a complete final line of logging, and may return slightly more or slightly less than the specified limit.",
     ),
     p(
         "previous",
         "boolean",
-        "Return previous terminated container logs. Defaults to false.",
+        "previous indicates whether to return previous terminated container logs. Defaults to false.",
     ),
     p(
         "sinceSeconds",
         "integer",
-        "A relative time in seconds before the current time from which to show logs. If this value precedes the time a pod was started, only logs since the pod start will be returned. If this value is in the future, no logs will be returned. Only one of sinceSeconds or sinceTime may be specified.",
+        "sinceSeconds is a relative time in seconds before the current time from which to show logs. If this value precedes the time a pod was started, only logs since the pod start will be returned. If this value is in the future, no logs will be returned. Only one of sinceSeconds or sinceTime may be specified.",
     ),
     p(
         "sinceTime",
@@ -1184,17 +1191,17 @@ const LOG_PARAMS: [Param; 10] = [
     p(
         "stream",
         "string",
-        "Specify which container log stream to return to the client. Acceptable values are \"All\", \"Stdout\" and \"Stderr\". If not specified, \"All\" is used, and both stdout and stderr are returned interleaved. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\". Its use requires the PodLogsQuerySplitStreams feature gate (disabled).",
+        "stream specifies which container log stream to return to the client. Acceptable values are \"All\", \"Stdout\" and \"Stderr\". If not specified, \"All\" is used, and both stdout and stderr are returned interleaved. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\". Its use requires the PodLogsQuerySplitStreams feature gate (disabled).",
     ),
     p(
         "tailLines",
         "integer",
-        "If set, the number of lines from the end of the logs to show. If not specified, logs are shown from the creation of the container or sinceSeconds or sinceTime. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\".",
+        "tailLines is the number of lines from the end of the logs to show. If not specified, logs are shown from the creation of the container or sinceSeconds or sinceTime. Note that when \"TailLines\" is specified, \"Stream\" can only be set to nil or \"All\".",
     ),
     p(
         "timestamps",
         "boolean",
-        "If true, add an RFC3339 or RFC3339Nano timestamp at the beginning of every line of log output. Defaults to false.",
+        "timestamps indicates whether to add an RFC3339 or RFC3339Nano timestamp at the beginning of every line of log output. Defaults to false.",
     ),
 ];
 /// `pods/exec` query parameters.
@@ -1202,32 +1209,32 @@ const EXEC_PARAMS: [Param; 6] = [
     p(
         "command",
         "string",
-        "Command is the remote command to execute. argv array. Not executed within a shell.",
+        "command is the remote command to execute. argv array. Not executed within a shell.",
     ),
     p(
         "container",
         "string",
-        "Container in which to execute the command. Defaults to only container if there is only one container in the pod.",
+        "container in which to execute the command. Defaults to only container if there is only one container in the pod.",
     ),
     p(
         "stderr",
         "boolean",
-        "Redirect the standard error stream of the pod for this call.",
+        "stderr redirects the standard error stream of the pod for this call.",
     ),
     p(
         "stdin",
         "boolean",
-        "Redirect the standard input stream of the pod for this call. Defaults to false.",
+        "stdin redirects the standard input stream of the pod for this call. Defaults to false.",
     ),
     p(
         "stdout",
         "boolean",
-        "Redirect the standard output stream of the pod for this call.",
+        "stdout redirects the standard output stream of the pod for this call.",
     ),
     p(
         "tty",
         "boolean",
-        "TTY if true indicates that a tty will be allocated for the exec call. Defaults to false.",
+        "tty if true indicates that a tty will be allocated for the exec call. Defaults to false.",
     ),
 ];
 /// `pods/attach` query parameters.
@@ -1235,34 +1242,34 @@ const ATTACH_PARAMS: [Param; 5] = [
     p(
         "container",
         "string",
-        "The container in which to execute the command. Defaults to only container if there is only one container in the pod.",
+        "container is the container in which to execute the command. Defaults to only container if there is only one container in the pod.",
     ),
     p(
         "stderr",
         "boolean",
-        "Stderr if true indicates that stderr is to be redirected for the attach call. Defaults to true.",
+        "stderr if true indicates that stderr is to be redirected for the attach call. Defaults to true.",
     ),
     p(
         "stdin",
         "boolean",
-        "Stdin if true, redirects the standard input stream of the pod for this call. Defaults to false.",
+        "stdin if true, redirects the standard input stream of the pod for this call. Defaults to false.",
     ),
     p(
         "stdout",
         "boolean",
-        "Stdout if true indicates that stdout is to be redirected for the attach call. Defaults to true.",
+        "stdout if true indicates that stdout is to be redirected for the attach call. Defaults to true.",
     ),
     p(
         "tty",
         "boolean",
-        "TTY if true indicates that a tty will be allocated for the attach call. This is passed through the container runtime so the tty is allocated on the worker node by the container runtime. Defaults to false.",
+        "tty if true indicates that a tty will be allocated for the attach call. This is passed through the container runtime so the tty is allocated on the worker node by the container runtime. Defaults to false.",
     ),
 ];
 /// `pods/portforward` query parameters.
 const PORT_FORWARD_PARAMS: [Param; 1] = [p(
     "ports",
     "integer",
-    "List of ports to forward Required when using WebSockets",
+    "ports is the list of ports to forward Required when using WebSockets",
 )];
 /// `*/proxy` (no `{path}`) query parameters.
 const PROXY_PARAMS: [Param; 1] = [p(
@@ -1785,5 +1792,24 @@ mod tests {
         let gv = GvCtx::new("rbac.authorization.k8s.io", "v1");
         assert_eq!(gv.tag, "rbacAuthorization_v1");
         assert_eq!(gv.prefix, "RbacAuthorizationV1");
+    }
+
+    /// `api/openapi-spec/swagger.json` at v1.38.0, `get` / `delete` of
+    /// `/api/v1/namespaces/{namespace}/configmaps` (`pretty` is the path's).
+    #[test]
+    fn collection_parameters_are_those_of_v1_38() {
+        let names = |ps: &[Param]| ps.iter().map(|p| p.name).collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            names(&LIST_PARAMS),
+            "allowWatchBookmarks continue fieldSelector labelSelector limit resourceVersion \
+             resourceVersionMatch sendInitialEvents shardSelector timeoutSeconds watch"
+        );
+        assert_eq!(
+            names(&DELETE_COLLECTION_PARAMS),
+            "continue dryRun fieldSelector gracePeriodSeconds \
+             ignoreStoreReadErrorWithClusterBreakingPotential labelSelector limit \
+             orphanDependents propagationPolicy resourceVersion resourceVersionMatch \
+             sendInitialEvents shardSelector timeoutSeconds"
+        );
     }
 }

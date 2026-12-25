@@ -1033,3 +1033,30 @@ async fn apparmor_profiles_are_rejected_on_a_host_without_apparmor() {
     }
     h.kubelet.shutdown().await;
 }
+
+/// Upstream `declaredFeaturesAdmitHandler`: a pod that needs a feature this
+/// node does not declare fails at admission and starts nothing; its share of
+/// the node is given back.
+#[tokio::test(start_paused = true)]
+async fn a_pod_needing_an_undeclared_node_feature_is_rejected() {
+    let h = Harness::start().await;
+    let mut p = pod("isolated", vec![container("app")]);
+    p.spec.pod_network = Some("Isolated".to_owned());
+    let created = h.create_pod(&p);
+    wait_until("Failed", Duration::from_secs(30), || {
+        h.pod("isolated")
+            .is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    let got = h.pod("isolated").expect("pod");
+    assert_eq!(got.status.reason, "PodFeatureUnsupported");
+    assert_eq!(
+        got.status.message,
+        "Pod was rejected: Pod requires node features that are not available: NetworkIsolatedPods"
+    );
+    assert!(
+        h.rt.sandbox_request(&created.metadata.uid).is_none(),
+        "no sandbox for a rejected pod"
+    );
+    h.kubelet.shutdown().await;
+}

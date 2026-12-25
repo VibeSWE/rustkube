@@ -1,7 +1,7 @@
 //! # `rk-admission` — Tier 1 compiled-in Kubernetes admission chain
 //!
 //! Zero-async, zero-I/O, storage-isolated (`TIER1_EXACT`) implementation of the
-//! built-in Phase-1 Kubernetes v1.37.3 mutating and validating admission plugins
+//! built-in Phase-1 Kubernetes v1.38.0 mutating and validating admission plugins
 //! (Track 04 §2.4):
 //!
 //! * [`defaults::apply_object_defaults`] — built-in `SetObjectDefaults_*` hook

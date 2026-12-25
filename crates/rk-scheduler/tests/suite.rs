@@ -55,6 +55,24 @@ use tokio::sync::{Semaphore, mpsc};
 // Object builders
 // ============================================================================
 
+/// The counters a device consumes, one plain value per shared counter.
+fn counter_requirements(
+    counters: Option<BTreeMap<String, rk_api_resource::Counter>>,
+) -> Option<BTreeMap<String, rk_api_resource::CounterRequirement>> {
+    counters.map(|counters| {
+        counters
+            .into_iter()
+            .map(|(name, counter)| {
+                let requirement = rk_api_resource::CounterRequirement {
+                    value: Some(counter.value),
+                    ..Default::default()
+                };
+                (name, requirement)
+            })
+            .collect()
+    })
+}
+
 fn q(s: &str) -> Quantity {
     Quantity::parse(s).unwrap()
 }
@@ -235,6 +253,7 @@ fn cycle(c: &mut Core) -> Option<String> {
         CycleOutcome::Preempt(_)
         | CycleOutcome::Unschedulable(_)
         | CycleOutcome::Error(_)
+        | CycleOutcome::Resize(_)
         | CycleOutcome::Skipped(_) => None,
     }
 }
@@ -2099,7 +2118,7 @@ fn core_in_place_resize_charges_max_of_spec_allocated_and_actual() {
         input.containers[0].status_requests,
         vec![("memory".to_owned(), (2i128 << 30) * 1000)]
     );
-    assert_eq!(input.status_pod_requests, vec![("cpu".to_owned(), 3000)]);
+    assert_eq!(input.status_pod_allocated, vec![("cpu".to_owned(), 3000)]);
 }
 
 /// P1-6: exact i128 quantities (`9Pi != 10Pi`), negatives rejected at the
@@ -4280,6 +4299,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -4360,6 +4380,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -4540,6 +4561,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -5012,6 +5034,7 @@ mod volume_binding {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -6290,6 +6313,7 @@ mod preemption_dra_integration {
                     driver: Some("gpu.example.com".to_owned()),
                     pool: Some(pool.to_owned()),
                     device: device.map(str::to_owned),
+                    ..DeviceTaintSelector::default()
                 })),
                 taint: DeviceTaint {
                     key: "example.com/broken".to_owned(),
@@ -7763,6 +7787,7 @@ mod preemption_dra_integration {
                     allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
                     ..CSINodeDriver::default()
                 }]),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         }))));
@@ -8077,7 +8102,7 @@ mod preemption_dra_integration {
             .and_then(|r| r.exactly.as_mut())
         {
             ex.capacity = Some(Box::new(CapacityRequirements {
-                requests: Some([("memory".to_owned(), qty("300u"))].into_iter().collect()),
+                requests: Some([("memory".to_owned(), qty("300m"))].into_iter().collect()),
             }));
             ex.tolerations.push(DeviceToleration {
                 key: "tier".to_owned(),
@@ -8111,7 +8136,7 @@ mod preemption_dra_integration {
             .unwrap()
             .0;
 
-        // DeviceClass + shareable ResourceSlice with requestPolicy (min=200u, step=200u, max=800u).
+        // DeviceClass + shareable ResourceSlice with requestPolicy (min=200m, step=200m, max=800m).
         let mut dc = mk_device_class("gpu", &["device.driver == \"gpu.example.com\""]);
         dc.spec.config.push(DeviceClassConfiguration {
             device_configuration: DeviceConfiguration {
@@ -8121,7 +8146,7 @@ mod preemption_dra_integration {
                 })),
             },
         });
-        let mut dev = mk_gpu_device("g0", "A100", "1m", true);
+        let mut dev = mk_gpu_device("g0", "A100", "1", true);
         dev.allow_multiple_allocations = Some(true);
         dev.taints.push(rk_api_resource::DeviceTaint {
             key: "tier".to_owned(),
@@ -8131,12 +8156,12 @@ mod preemption_dra_integration {
         });
         if let Some(cap) = dev.capacity.as_mut().and_then(|m| m.get_mut("memory")) {
             cap.request_policy = Some(Box::new(CapacityRequestPolicy {
-                default: Some(qty("200u")),
+                default: Some(qty("200m")),
                 valid_values: Vec::new(),
                 valid_range: Some(Box::new(CapacityRequestPolicyRange {
-                    min: Some(qty("200u")),
-                    max: Some(qty("800u")),
-                    step: Some(qty("200u")),
+                    min: Some(qty("200m")),
+                    max: Some(qty("800m")),
+                    step: Some(qty("200m")),
                 })),
             }));
         }
@@ -8204,13 +8229,13 @@ mod preemption_dra_integration {
             is_lowercase_uuid(sid),
             "shareID must be lowercase UUID: {sid}"
         );
-        // 300u rounded up by step=200u -> 400u persisted in consumedCapacity!
+        // 300m rounded up by step=200m -> 400m persisted in consumedCapacity!
         let consumed = r0
             .consumed_capacity
             .as_ref()
             .and_then(|m| m.get("memory"))
             .expect("consumedCapacity.memory must be persisted");
-        assert_eq!(rk_scheduler::quantity_nanos(consumed), 400_000);
+        assert_eq!(rk_scheduler::quantity_nanos(consumed), 400_000_000);
         assert_eq!(r0.tolerations.len(), 1);
         assert_eq!(alloc.devices.config.len(), 2);
         assert_eq!(stored_claim.status.reserved_for.len(), 1);
@@ -8232,7 +8257,7 @@ mod preemption_dra_integration {
         // Complete the bind in SchedulerCore, then DELETE the ResourceClaim in rk-apiserver:
         // because of the delete-protection finalizer, rk-apiserver sets deletionTimestamp
         // without removing it. Feed that terminating claim to SchedulerCore: it MUST still
-        // charge its 400u capacity (leaving only 600u out of 1m) until deallocated!
+        // charge its 400m capacity (leaving only 600m out of 1) until deallocated!
         core.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound);
         client
             .delete(
@@ -8257,7 +8282,7 @@ mod preemption_dra_integration {
             old: Arc::new(ResourceClaimObject(claim)),
             new: Arc::new(ResourceClaimObject(deleting_claim)),
         }));
-        // New claim asking for 800u exceeds remaining 600u -> Unschedulable!
+        // New claim asking for 800m exceeds remaining 600m -> Unschedulable!
         let mut c2 = mk_claim("ns", "c-too-big", "gpu", &[], 1, "ExactCount");
         if let Some(ex) = c2
             .spec
@@ -8268,7 +8293,7 @@ mod preemption_dra_integration {
             .and_then(|r| r.exactly.as_mut())
         {
             ex.capacity = Some(Box::new(CapacityRequirements {
-                requests: Some([("memory".to_owned(), qty("800u"))].into_iter().collect()),
+                requests: Some([("memory".to_owned(), qty("800m"))].into_iter().collect()),
             }));
             ex.tolerations.push(DeviceToleration {
                 key: "tier".to_owned(),
@@ -8286,7 +8311,7 @@ mod preemption_dra_integration {
         ))));
         assert!(
             matches!(core.schedule_one().unwrap(), CycleOutcome::Unschedulable(_)),
-            "allocated claim with deletionTimestamp must still consume 400u capacity"
+            "allocated claim with deletionTimestamp must still consume 400m capacity"
         );
     }
 
@@ -10131,7 +10156,10 @@ mod preemption_dra_integration {
         let mem_40gi = || {
             Some(std::collections::BTreeMap::from([(
                 "mem".to_owned(),
-                Counter { value: qty("40Gi") },
+                Counter {
+                    value: qty("40Gi"),
+                    ..Counter::default()
+                },
             )]))
         };
         let partition = |name: &str| {
@@ -10141,7 +10169,7 @@ mod preemption_dra_integration {
             };
             d.consumes_counters.push(DeviceCounterConsumption {
                 counter_set: "cs0".to_owned(),
-                counters: mem_40gi(),
+                counters: crate::counter_requirements(mem_40gi()),
                 ..DeviceCounterConsumption::default()
             });
             d
@@ -10728,6 +10756,9 @@ mod preemption_dra_integration {
         use rk_scheduler_core::DELETE_PROTECTION_FINALIZER;
         use std::collections::VecDeque;
         use std::sync::Mutex;
+
+        mod k138_dra;
+        mod k138_resize;
 
         type Api = rk_apiserver::LoopbackClient<rk_mvcc_cacher::MvccCacher>;
 
@@ -12234,9 +12265,7 @@ mod preemption_dra_integration {
         /// allocation that differs in a single result field in a way the
         /// kernel type does not carry: `adminAccess: false` against an absent
         /// `adminAccess` (both are `false` to the allocator). The field is
-        /// one the API server stores under the default feature gates
-        /// (`skipNodeOperations`, used here before, is dropped on write
-        /// because `DRAOptionalNodeOperations` is off).
+        /// one the API server stores under the default feature gates.
         #[tokio::test]
         async fn dra_r4_p1_5_allocation_identity_compares_every_api_field() {
             let client = api_client();
@@ -14131,6 +14160,7 @@ mod preemption_dra_integration {
                     name.to_owned(),
                     Counter {
                         value: qty(&format!("{gi}Gi")),
+                        ..Counter::default()
                     },
                 )]))
             }
@@ -14143,7 +14173,7 @@ mod preemption_dra_integration {
                 };
                 d.consumes_counters.push(DeviceCounterConsumption {
                     counter_set: "board".to_owned(),
-                    counters: counter_gi("memory", gi),
+                    counters: crate::counter_requirements(counter_gi("memory", gi)),
                     ..DeviceCounterConsumption::default()
                 });
                 d
@@ -15521,6 +15551,7 @@ mod preemption_dra_integration {
                         "mem".to_owned(),
                         Counter {
                             value: Quantity::parse("1e30").unwrap(),
+                            ..Counter::default()
                         },
                     )])),
                 }];
@@ -15537,8 +15568,9 @@ mod preemption_dra_integration {
                             counter_set: "board".to_owned(),
                             counters: Some(BTreeMap::from([(
                                 "mem".to_owned(),
-                                Counter {
-                                    value: Quantity::parse("2e30").unwrap(),
+                                rk_api_resource::CounterRequirement {
+                                    value: Some(Quantity::parse("2e30").unwrap()),
+                                    ..rk_api_resource::CounterRequirement::default()
                                 },
                             )])),
                             compatibility_groups: Vec::new(),
@@ -15589,6 +15621,7 @@ mod preemption_dra_integration {
                         "mem".to_owned(),
                         Counter {
                             value: Quantity::parse("10").unwrap(),
+                            ..Counter::default()
                         },
                     )])),
                 }];
@@ -15605,8 +15638,9 @@ mod preemption_dra_integration {
                             counter_set: "board".to_owned(),
                             counters: Some(BTreeMap::from([(
                                 "mem".to_owned(),
-                                Counter {
-                                    value: Quantity::parse("10").unwrap(),
+                                rk_api_resource::CounterRequirement {
+                                    value: Some(Quantity::parse("10").unwrap()),
+                                    ..rk_api_resource::CounterRequirement::default()
                                 },
                             )])),
                             compatibility_groups: Vec::new(),
@@ -15887,6 +15921,8 @@ mod preemption_dra_integration {
             };
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::time::SystemTime;
+
+            mod k138_status;
 
             /// Helper: creates a pending Pod requesting 1 unit of `example.com/gpu`.
             async fn create_ext_pod(client: &Api, ctx: &RequestContext, name: &str) -> Pod {
@@ -16451,9 +16487,16 @@ mod preemption_dra_integration {
                     .unwrap()
                     .0;
                 assert!(p2_after.spec.node_name.is_empty());
-                assert!(
-                    p2_after.status.extended_resource_claim_status.is_none(),
-                    "cleanup must clear stale extendedResourceClaimStatus on unbound pod"
+                // v1.38 `podStatusStrategy.PrepareForUpdate` keeps the field
+                // when a write sets it to `null`; the fence above is what
+                // protects the deleted claim.
+                assert_eq!(
+                    p2_after
+                        .status
+                        .extended_resource_claim_status
+                        .as_deref()
+                        .map(|s| s.resource_claim_name.as_str()),
+                    Some("p2-ext-claim"),
                 );
             }
 
@@ -16706,11 +16749,12 @@ mod preemption_dra_integration {
             /// P1-5:
             /// (a) `pod_ready_for_binding` verifies `pod.status.extendedResourceClaimStatus`
             ///     (claim name AND requestMappings) before adopting a newer Pod RV;
-            /// (b) rollback conditionally clears `pod.status.extendedResourceClaimStatus`
-            ///     ONLY when it still points to this attempt's claim name.
+            /// (b) rollback fences the Pod version even when the status still
+            ///     points to this attempt's claim name, which the v1.38 API server
+            ///     keeps, and leaves another writer's claim name alone.
             #[tokio::test]
-            async fn r7_p1_5_extended_resource_claim_status_verified_and_cleared_on_rollback() {
-                // (a) Clearing/replacing extendedResourceClaimStatus during driver-condition wait
+            async fn r7_p1_5_extended_resource_claim_status_verified_and_fenced_on_rollback() {
+                // (a) Replacing extendedResourceClaimStatus during driver-condition wait
                 // must reject binding!
                 let (client, ctx, n1, dc, sl) = setup_ext_cluster(vec!["Ready".to_owned()]).await;
                 let p1 = create_ext_pod(&client, &ctx, "p1-ext-wait").await;
@@ -16741,10 +16785,11 @@ mod preemption_dra_integration {
                 // Hold at first readiness read of the newly created implicit claim.
                 let claim_name = r5c::next_read(&mut reads).await;
 
-                // Another writer clears pod.status.extendedResourceClaimStatus while driver marks Ready=True!
+                // Another writer replaces pod.status.extendedResourceClaimStatus while driver marks Ready=True!
+                // (`null` no longer clears it: v1.38 `podStatusStrategy.PrepareForUpdate`.)
                 let p1_ref = ObjectRef::namespaced(PodObject::gvr(), "ns", "p1-ext-wait");
-                let clear_body = format!(
-                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":null}}}}"#,
+                let foreign_body = format!(
+                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"foreign-claim"}}}}}}"#,
                     p1.metadata.uid
                 );
                 client
@@ -16752,7 +16797,7 @@ mod preemption_dra_integration {
                         &ctx,
                         &p1_ref,
                         &Subresource::Status,
-                        PatchBody::strategic_merge_patch(clear_body.into_bytes()),
+                        PatchBody::strategic_merge_patch(foreign_body.into_bytes()),
                         &PatchOptions::default(),
                     )
                     .await
@@ -16780,7 +16825,7 @@ mod preemption_dra_integration {
                     .unwrap();
                 assert!(
                     out.is_err(),
-                    "PreBind must reject binding when extendedResourceClaimStatus was cleared: {out:?}"
+                    "PreBind must reject binding when extendedResourceClaimStatus was replaced: {out:?}"
                 );
                 let p1_after = client
                     .get_typed::<PodObject>(
@@ -16794,11 +16839,11 @@ mod preemption_dra_integration {
                     .0;
                 assert!(
                     p1_after.spec.node_name.is_empty(),
-                    "pod must NOT bind with missing extendedResourceClaimStatus"
+                    "pod must NOT bind with a foreign extendedResourceClaimStatus"
                 );
 
-                // (b) Rollback clears extendedResourceClaimStatus when it points to this attempt's claim,
-                // and preserves it when another writer replaced it with a different claim name!
+                // (b) Rollback advances the Pod version while extendedResourceClaimStatus
+                // points to this attempt's claim, so that a delayed patch cannot land.
                 let (client2, ctx2, n2, dc2, sl2) = setup_ext_cluster(Vec::new()).await;
                 let p2 = create_ext_pod(&client2, &ctx2, "p2-ext-rb").await;
                 let mut core2 = SchedulerCore::new(&opts_preempt_dra(), FakeClock::new());
@@ -16836,9 +16881,14 @@ mod preemption_dra_integration {
                     .await
                     .unwrap()
                     .0;
-                assert!(
-                    p2_after.status.extended_resource_claim_status.is_none(),
-                    "rollback must clear this attempt's extendedResourceClaimStatus"
+                assert_ne!(
+                    p2_after.metadata.resource_version, p2_mid.metadata.resource_version,
+                    "rollback must fence the version a delayed patch was built on"
+                );
+                assert_eq!(
+                    p2_after.status.extended_resource_claim_status,
+                    p2_mid.status.extended_resource_claim_status,
+                    "v1.38 podStatusStrategy.PrepareForUpdate keeps a field set to null"
                 );
 
                 // Conditional guard: do NOT clear a foreign claim name!

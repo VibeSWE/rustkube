@@ -45,6 +45,7 @@ mod a2_r2;
 mod cd4;
 mod conf_workloads;
 mod dst;
+mod k138;
 mod r2;
 mod r3;
 mod r4;
@@ -1218,6 +1219,7 @@ fn exit_rule(action: &str, codes: &[i32]) -> PodFailurePolicyRule {
             values: Some(codes.to_vec()),
         })),
         on_pod_conditions: Vec::new(),
+        ..PodFailurePolicyRule::default()
     }
 }
 

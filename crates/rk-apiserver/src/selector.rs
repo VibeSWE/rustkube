@@ -1,5 +1,6 @@
 //! Label and field selectors (`labels.Parse` / `fields.ParseSelector`).
 
+use rk_cel::ShardSelector;
 use rk_meta_soa::LabelSelector;
 
 use crate::erased::{KindOps, kind_ops_of};
@@ -271,13 +272,15 @@ fn unescape_value(s: &str) -> Result<String, String> {
     Ok(v)
 }
 
-/// Label + field selector pair of one list / watch.
+/// Label, field and shard selectors of one list / watch.
 #[derive(Clone, Debug, Default)]
 pub struct Selectors {
     /// Parsed label selector (`None` = everything).
     pub labels: Option<LabelSelector>,
     /// Parsed field selector.
     pub fields: FieldSelector,
+    /// Parsed `shardSelector` (`None` = everything).
+    pub shard: Option<ShardSelector>,
 }
 
 /// Parses a `labelSelector` once:
@@ -325,30 +328,48 @@ impl Selectors {
         let labels = parse_label_selector(label)?;
         let mut fields = FieldSelector::parse(field)?;
         fields.convert_and_check_ops(ops)?;
-        Ok(Self { labels, fields })
+        Ok(Self {
+            labels,
+            fields,
+            shard: None,
+        })
+    }
+
+    /// Adds the raw `shardSelector` query value (`""` = none).
+    pub(crate) fn with_shard(mut self, raw: &str) -> ApiResult<Self> {
+        self.shard = crate::sharding::parse(raw)?;
+        Ok(self)
+    }
+
+    /// Every selector of a typed watch.
+    pub(crate) fn of_watch<K: ApiKind>(p: &crate::watch::WatchParams) -> ApiResult<Self> {
+        Self::parse::<K>(&p.label_selector, &p.field_selector)?.with_shard(&p.shard_selector)
     }
 
     /// Selects everything.
     #[must_use]
     pub fn is_everything(&self) -> bool {
-        self.labels.is_none() && self.fields.is_empty()
+        self.labels.is_none() && self.fields.is_empty() && self.shard.is_none()
     }
 
-    /// Whether `obj` matches both selectors.
+    /// Whether `obj` matches every selector.
     pub fn matches<K: ApiKind>(&self, obj: &K) -> bool {
         self.labels
             .as_ref()
             .is_none_or(|l| l.matches_with(label_lookup(obj.meta())))
             && self.fields.matches(obj)
+            && crate::sharding::matches_meta(self.shard.as_ref(), obj.meta())
     }
 
-    /// Evaluates label + metadata-only field selectors against `ObjectMeta`.
+    /// Evaluates label, shard and metadata-only field selectors against
+    /// `ObjectMeta`.
     #[must_use]
     pub(crate) fn matches_meta(&self, meta: &rk_api_meta::ObjectMeta) -> bool {
         self.labels
             .as_ref()
             .is_none_or(|l| l.matches_with(label_lookup(meta)))
             && self.fields.matches_meta(meta)
+            && crate::sharding::matches_meta(self.shard.as_ref(), meta)
     }
 }
 

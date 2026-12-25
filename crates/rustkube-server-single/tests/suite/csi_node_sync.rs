@@ -181,6 +181,7 @@ async fn admin_create_csi_node(r: &RemoteClient, name: &str, drivers: Vec<CSINod
         },
         spec: rk_api_storage::CSINodeSpec {
             drivers: Some(drivers),
+            ..rk_api_storage::CSINodeSpec::default()
         },
         ..CSINode::default()
     };

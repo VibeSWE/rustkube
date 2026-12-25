@@ -852,6 +852,9 @@ fn op_patch_node_status(
     if keys.contains("runtimeHandlers") {
         cur.status.runtime_handlers = p.status.runtime_handlers;
     }
+    if keys.contains("declaredFeatures") {
+        cur.status.declared_features = p.status.declared_features;
+    }
     if keys.contains("features") {
         cur.status.features = p.status.features;
     }
@@ -948,11 +951,11 @@ fn apply_pod_status_collections(
     if keys.contains("extendedResourceClaimStatus") {
         cur.extended_resource_claim_status = p.extended_resource_claim_status;
     }
-    if keys.contains("nodeAllocatableResourceClaimStatuses") {
-        cur.node_allocatable_resource_claim_statuses = p.node_allocatable_resource_claim_statuses;
+    if keys.contains("extraNodeAllocatableResources") {
+        cur.extra_node_allocatable_resources = p.extra_node_allocatable_resources;
     }
-    if keys.contains("volumeHealth") {
-        cur.volume_health = p.volume_health;
+    if keys.contains("volumeStatuses") {
+        cur.volume_statuses = p.volume_statuses;
     }
     if keys.contains("conditions") {
         if patch_type == PatchType::StrategicMergePatch {
@@ -2229,6 +2232,8 @@ struct RtState {
     runtime_handlers: BTreeMap<String, bool>,
     /// Remaining injected `update_pod_resources` failures.
     fail_pod_updates: u32,
+    /// Memory in use: of the pod, and per container name.
+    memory_usage: Option<(u64, HashMap<String, u64>)>,
     /// Seccomp profile support flags (`RuntimeDefault`, `Localhost`).
     seccomp_runtime_default: bool,
     seccomp_localhost: bool,
@@ -2455,6 +2460,7 @@ impl FakeRuntime {
                     update_barriers: HashMap::new(),
                     runtime_handlers: BTreeMap::new(),
                     fail_pod_updates: 0,
+                    memory_usage: None,
                     seccomp_runtime_default: true,
                     seccomp_localhost: false,
                     rootfs_cache_reclaims: 0,
@@ -4395,6 +4401,14 @@ impl PodRuntime for FakeRuntime {
         core::future::ready(out)
     }
 
+    fn pod_memory_usage(
+        &self,
+        _pod_uid: &str,
+        ids: &[String],
+    ) -> impl Future<Output = Option<crate::runtime::PodMemoryUsage>> + Send {
+        core::future::ready(self.memory_usage_of(ids))
+    }
+
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
         let result = self.remove_container_now(id);
         async move {
@@ -4827,6 +4841,9 @@ pub struct FakeVolumes {
     setup_gate: Mutex<(bool, u32)>,
     setup_gate_cv: std::sync::Condvar,
     fail_teardowns: Mutex<u32>,
+    /// [`Self::resizes`] and the volume whose resize fails until healed.
+    resizes: Mutex<Vec<(String, u64)>>,
+    failing_resize: Mutex<Option<String>>,
     setups: Mutex<HashMap<String, u32>>,
     teardown_delay: Mutex<Duration>,
     /// Per-pod extra teardown delay (real time, blocking-pool thread).
@@ -4886,6 +4903,18 @@ impl FakeVolumes {
     #[must_use]
     pub fn plans(&self, pod_uid: &str) -> Option<Vec<VolumePlan>> {
         lock(&self.active).get(pod_uid).cloned()
+    }
+
+    /// `(volume name, bytes)` of every successful
+    /// [`VolumeManager::resize_memory_volume`], in order.
+    #[must_use]
+    pub fn resizes(&self) -> Vec<(String, u64)> {
+        lock(&self.resizes).clone()
+    }
+
+    /// Resizing volume `name` fails until `None` is set.
+    pub fn fail_resize_of(&self, name: Option<&str>) {
+        *lock(&self.failing_resize) = name.map(str::to_owned);
     }
 
     /// Pods torn down (in order).
@@ -5257,6 +5286,14 @@ impl VolumeManager for FakeVolumes {
         }
         drop(records);
         Ok(out)
+    }
+
+    fn resize_memory_volume(&self, _pod_uid: &str, name: &str, bytes: u64) -> Result<()> {
+        if lock(&self.failing_resize).as_deref() == Some(name) {
+            return Err(err(ErrorKind::Volume, "injected volume resize failure"));
+        }
+        lock(&self.resizes).push((name.to_owned(), bytes));
+        Ok(())
     }
 
     fn release_memory_volumes(
@@ -5744,6 +5781,8 @@ impl KubeletEnv for FakeEnv {
     type Network = FakeNetwork;
 }
 
+#[path = "fake_memory.rs"]
+mod memory;
 #[path = "fake_netns.rs"]
 mod netns_pin;
 

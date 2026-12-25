@@ -37,7 +37,7 @@ class CollectTests(unittest.TestCase):
         def fetch(url: str, token: str | None) -> dict:
             calls.append(url)
             if "conformance-status" in url:
-                return {"schema": 1, "latest": {"pass": 3, "total": 462}, "last_complete": None}
+                return {"schema": 1, "latest": {"pass": 3, "total": 467}, "last_complete": None}
             if "raft-evidence" in url:
                 return {"schema": 1, "suites": {"raft-dst": {"passed": True}}}
             return {"workflow_runs": [run(2), run(1, "failure")]}

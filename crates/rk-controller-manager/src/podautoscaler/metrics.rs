@@ -89,37 +89,42 @@ pub fn get_resource_utilization_ratio(
     requests: &BTreeMap<String, i64>,
     target_utilization: i32,
 ) -> Result<(f64, i32, i64), String> {
-    let (mut metrics_total, mut requests_total, mut entries) = (0i64, 0i64, 0i64);
+    // Sums of `i64` values, kept exact.
+    let (mut metrics_total, mut requests_total, mut entries) = (0i128, 0i128, 0i128);
     for (pod, metric) in metrics {
         let Some(request) = requests.get(pod) else {
             continue;
         };
-        metrics_total = metrics_total.saturating_add(metric.value);
-        requests_total = requests_total.saturating_add(*request);
+        metrics_total += i128::from(metric.value);
+        requests_total += i128::from(*request);
         entries += 1;
     }
     if requests_total == 0 {
         return Err("no metrics returned matched known pods".to_owned());
     }
-    // Go: `int32((metricsTotal * 100) / requestsTotal)` — clamp instead of
-    // wrapping to negative on overflow.
-    let raw_pct = metrics_total.saturating_mul(100) / requests_total;
-    let current = i32::try_from(raw_pct).unwrap_or(if raw_pct < 0 { i32::MIN } else { i32::MAX });
+    let percentage = metrics_total * 100 / requests_total;
+    let current =
+        i32::try_from(percentage).unwrap_or(if percentage < 0 { i32::MIN } else { i32::MAX });
     Ok((
         f64::from(current) / f64::from(target_utilization),
         current,
-        metrics_total / entries,
+        average(metrics_total, entries),
     ))
+}
+
+/// The average of `n` `i64` values from their exact total; it always fits.
+fn average(total: i128, n: i128) -> i64 {
+    let average = total / n.max(1);
+    i64::try_from(average).unwrap_or(if average < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// `GetMetricUsageRatio`: `(ratio, average usage)`. `metrics` is non-empty.
 #[must_use]
 pub fn get_metric_usage_ratio(metrics: &PodMetricsInfo, target_usage: i64) -> (f64, i64) {
-    let total = metrics
-        .values()
-        .fold(0i64, |acc, m| acc.saturating_add(m.value));
-    let n = i64::try_from(metrics.len()).unwrap_or(i64::MAX).max(1);
-    let current = total / n;
+    let (total, n) = metrics.values().fold((0i128, 0i128), |(total, n), m| {
+        (total + i128::from(m.value), n + 1)
+    });
+    let current = average(total, n);
     #[allow(clippy::cast_precision_loss)]
     (current as f64 / target_usage as f64, current)
 }

@@ -27,6 +27,7 @@
 //! including the restricted overrides of `seccompProfile_baseline` and
 //! `capabilities_baseline`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_core::{Container, Pod, PodSpec, SecurityContext, Volume};
@@ -63,8 +64,8 @@ pub const SECCOMP_POD_ANNOTATION: &str = "seccomp.security.alpha.kubernetes.io/p
 pub const SECCOMP_CONTAINER_ANNOTATION_PREFIX: &str =
     "container.seccomp.security.alpha.kubernetes.io/";
 
-/// Latest policy minor version this implementation knows (`v1.37`).
-pub const LATEST_MINOR: u16 = 37;
+/// Latest policy minor version this implementation knows (`v1.38`).
+pub const LATEST_MINOR: u16 = 38;
 
 /// Pod Security Admission exemptions (upstream
 /// `PodSecurityConfiguration.exemptions`).
@@ -208,7 +209,7 @@ impl Version {
         let bad = || {
             (
                 Self::LATEST,
-                "must be 'latest' or of the form v1.x, e.g. v1.37".to_owned(),
+                "must be 'latest' or of the form v1.x, e.g. v1.38".to_owned(),
             )
         };
         let minor = s.strip_prefix("v1.").ok_or_else(bad)?;
@@ -403,6 +404,7 @@ fn containers_label(names: &[String]) -> String {
 /// (init, regular, ephemeral).
 struct C<'a> {
     name: &'a str,
+    host_cgroup_namespace: bool,
     sc: Option<&'a SecurityContext>,
     ports: &'a [rk_api_core::ContainerPort],
     probes: [Option<&'a rk_api_core::ProbeHandler>; 3],
@@ -413,6 +415,7 @@ fn container_view(c: &Container) -> C<'_> {
     let lc = c.lifecycle.as_deref();
     C {
         name: &c.name,
+        host_cgroup_namespace: c.host_cgroup_namespace == Some(true),
         sc: c.security_context.as_deref(),
         ports: &c.ports,
         probes: [
@@ -439,6 +442,7 @@ fn containers(spec: &PodSpec) -> Vec<C<'_>> {
         let lc = c.lifecycle.as_deref();
         out.push(C {
             name: &c.name,
+            host_cgroup_namespace: c.host_cgroup_namespace == Some(true),
             sc: c.security_context.as_deref(),
             ports: c.ports.as_deref().unwrap_or(&[]),
             probes: [
@@ -643,17 +647,60 @@ fn check_capabilities_restricted(spec: &PodSpec, cs: &[C<'_>], v: Version) -> Op
     (!details.is_empty()).then(|| violation("unrestricted capabilities", details.join("; ")))
 }
 
-/// `hostNamespaces` (baseline).
-fn check_host_namespaces(spec: &PodSpec) -> Option<Violation> {
-    let mut ns = Vec::new();
+/// `cgroupOptions` (restricted, every version): writable cgroups are
+/// forbidden. `CgroupOptions` is off, so a new pod never carries the field;
+/// the rule still guards a stored one.
+fn check_cgroup_options(cs: &[C<'_>]) -> Option<Violation> {
+    let mut bad = Vec::new();
+    let mut modes = BTreeSet::new();
+    for c in cs {
+        let mode =
+            c.sc.and_then(|s| s.cgroup_options.as_deref())
+                .and_then(|o| o.mount_mode.as_deref());
+        if let Some(mode) = mode.filter(|m| *m != "ReadOnly") {
+            bad.push(c.name.to_owned());
+            modes.insert(mode);
+        }
+    }
+    (!bad.is_empty()).then(|| {
+        let modes: Vec<&str> = modes.into_iter().collect();
+        violation(
+            "cgroupOptions",
+            format!(
+                "{} must not set securityContext.cgroupOptions.mountMode to {}",
+                containers_label(&bad),
+                join_quote(&modes)
+            ),
+        )
+    })
+}
+
+/// `hostNamespaces` (baseline). `hostCgroupNamespace` is checked in every
+/// policy version, as upstream does.
+fn check_host_namespaces(spec: &PodSpec, cs: &[C<'_>]) -> Option<Violation> {
+    let mut ns: Vec<Cow<'static, str>> = Vec::new();
     if spec.host_network {
-        ns.push("hostNetwork=true");
+        ns.push("hostNetwork=true".into());
     }
     if spec.host_pid {
-        ns.push("hostPID=true");
+        ns.push("hostPID=true".into());
     }
     if spec.host_ipc {
-        ns.push("hostIPC=true");
+        ns.push("hostIPC=true".into());
+    }
+    let bad: Vec<String> = cs
+        .iter()
+        .filter(|c| c.host_cgroup_namespace)
+        .map(|c| c.name.to_owned())
+        .collect();
+    if !bad.is_empty() {
+        ns.push(
+            format!(
+                "{} must not set hostCgroupNamespace=true",
+                containers_label(&bad)
+            )
+            .into(),
+        );
     }
     (!ns.is_empty()).then(|| violation("host namespaces", ns.join(", ")))
 }
@@ -1252,7 +1299,10 @@ pub fn evaluate(lv: LevelVersion, meta: &ObjectMeta, spec: &PodSpec) -> Vec<Viol
     } else {
         push(check_capabilities_baseline(&cs));
     }
-    push(check_host_namespaces(spec));
+    if restricted {
+        push(check_cgroup_options(&cs));
+    }
+    push(check_host_namespaces(spec, &cs));
     push(check_host_path_volumes(spec));
     push(check_host_ports(&cs));
     push(check_host_probes_and_lifecycle(&cs, v));
@@ -1320,16 +1370,21 @@ fn is_controller_resource(attrs: &AdmissionAttributes) -> bool {
     )
 }
 
-/// Upstream `isSignificantPodUpdate`.
+/// Upstream `isSignificantPodUpdate`: removing or reordering volumes and
+/// containers cannot introduce a violation, so only added or changed ones
+/// count. Init containers are fixed after creation and compared by position.
 fn is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
     let n = &new.spec;
     let o = &old.spec;
-    let nc = n.containers.as_deref().unwrap_or_default();
-    let oc = o.containers.as_deref().unwrap_or_default();
-    if nc.len() != oc.len()
-        || n.init_containers.len() != o.init_containers.len()
-        || n.ephemeral_containers.len() != o.ephemeral_containers.len()
-    {
+    if n.init_containers.len() != o.init_containers.len() {
+        return true;
+    }
+    if n.volumes.iter().any(|v| {
+        o.volumes
+            .iter()
+            .find(|old| old.name == v.name)
+            .is_none_or(|old| is_significant_volume_update(v, old))
+    }) {
         return true;
     }
     // Compares the per-container seccomp annotation values in place: one
@@ -1351,20 +1406,41 @@ fn is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
         key.push_str(name);
         new_ann.and_then(|m| m.get(key.as_str())) != old_ann.and_then(|m| m.get(key.as_str()))
     };
-    nc.iter()
-        .zip(oc)
-        .chain(n.init_containers.iter().zip(&o.init_containers))
-        .any(|(a, b)| differs(&a.image, &b.image, &a.name))
-        || n.ephemeral_containers
+    n.containers.iter().flatten().any(|c| {
+        o.containers
             .iter()
-            .zip(&o.ephemeral_containers)
-            .any(|(a, b)| {
-                differs(
-                    &a.ephemeral_container_common.image,
-                    &b.ephemeral_container_common.image,
-                    &a.ephemeral_container_common.name,
-                )
-            })
+            .flatten()
+            .find(|old| old.name == c.name)
+            .is_none_or(|old| differs(&c.image, &old.image, &c.name))
+    }) || n
+        .init_containers
+        .iter()
+        .zip(&o.init_containers)
+        .any(|(a, b)| differs(&a.image, &b.image, &a.name))
+        || n.ephemeral_containers.iter().any(|c| {
+            let c = &c.ephemeral_container_common;
+            o.ephemeral_containers
+                .iter()
+                .map(|old| &old.ephemeral_container_common)
+                .find(|old| old.name == c.name)
+                .is_none_or(|old| differs(&c.image, &old.image, &c.name))
+        })
+}
+
+/// Upstream `isSignificantVolumeUpdate`: any change but an `emptyDir`
+/// `sizeLimit`, which `pods/resize` may update.
+fn is_significant_volume_update(new: &Volume, old: &Volume) -> bool {
+    if new == old {
+        return false;
+    }
+    let without_size_limit = |v: &Volume| {
+        let mut v = v.clone();
+        if let Some(e) = v.volume_source.empty_dir.as_deref_mut() {
+            e.size_limit = None;
+        }
+        v
+    };
+    without_size_limit(new) != without_size_limit(old)
 }
 
 fn label_errors_invalid(
@@ -1673,239 +1749,4 @@ fn validate_namespace(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_parse() {
-        assert_eq!(Version::parse("latest"), Ok(Version::LATEST));
-        assert_eq!(Version::parse("v1.30"), Ok(Version::v1(30)));
-        assert!(Version::parse("v1.030").is_err());
-        assert!(Version::parse("1.30").is_err());
-        assert!(Version::parse("v2.1").is_err());
-        assert_eq!(Version::v1(99).effective_minor(), LATEST_MINOR);
-        assert_eq!(Version::v1(30).to_string(), "v1.30");
-    }
-
-    #[test]
-    fn policy_defaults_warn_to_enforce() {
-        let labels = BTreeMap::from([(ENFORCE_LEVEL_LABEL.to_owned(), "baseline".to_owned())]);
-        let (p, errs) = policy_to_evaluate(Some(&labels));
-        assert!(errs.is_empty());
-        assert_eq!(p.enforce.level, Level::Baseline);
-        assert_eq!(p.warn.level, Level::Baseline);
-        assert_eq!(p.audit.level, Level::Privileged);
-
-        let bad = BTreeMap::from([(ENFORCE_LEVEL_LABEL.to_owned(), "bogus".to_owned())]);
-        let (p, errs) = policy_to_evaluate(Some(&bad));
-        assert_eq!(p.enforce.level, Level::Restricted);
-        assert_eq!(errs.len(), 1);
-    }
-
-    /// `warn` / `audit` reuse an already evaluated `LevelVersion` (the
-    /// sentinel `enforce` result surfaces) and evaluate only a distinct one.
-    #[test]
-    fn warn_and_audit_reuse_equal_level_versions() {
-        let lv = |level, minor| LevelVersion {
-            level,
-            version: Version::v1(minor),
-        };
-        let meta = ObjectMeta::default();
-        let spec = PodSpec {
-            containers: Some(vec![Container {
-                name: "c".to_owned(),
-                ..Container::default()
-            }]),
-            ..PodSpec::default()
-        };
-        let sentinel = [violation("sentinel", "")];
-        let audit_is_sentinel = |out: &PodSecurityResult| {
-            assert_eq!(
-                out.audit_annotations,
-                [(
-                    AUDIT_ANNOTATION_AUDIT_VIOLATIONS.to_owned(),
-                    "would violate PodSecurity \"restricted:v1.30\": sentinel".to_owned()
-                )]
-            );
-        };
-        let run = |policy: &Policy| {
-            let mut out = PodSecurityResult::default();
-            warn_and_audit(policy, &meta, &spec, Some(sentinel.as_slice()), &mut out);
-            out
-        };
-
-        let all_equal = Policy {
-            enforce: lv(Level::Restricted, 30),
-            warn: lv(Level::Restricted, 30),
-            audit: lv(Level::Restricted, 30),
-        };
-        let out = run(&all_equal);
-        assert_eq!(
-            out.warnings,
-            ["would violate PodSecurity \"restricted:v1.30\": sentinel"]
-        );
-        audit_is_sentinel(&out);
-
-        // `audit` equal to `enforce` only; `warn` is evaluated for real.
-        let audit_eq_enforce = Policy {
-            enforce: lv(Level::Restricted, 30),
-            warn: lv(Level::Restricted, 31),
-            audit: lv(Level::Restricted, 30),
-        };
-        let out = run(&audit_eq_enforce);
-        let real = aggregate(&evaluate(audit_eq_enforce.warn, &meta, &spec));
-        assert!(!real.is_empty());
-        assert_eq!(
-            out.warnings,
-            [format!(
-                "would violate PodSecurity \"restricted:v1.31\": {real}"
-            )]
-        );
-        audit_is_sentinel(&out);
-
-        // Without a caller result every level is evaluated.
-        let mut out = PodSecurityResult::default();
-        warn_and_audit(&all_equal, &meta, &spec, None, &mut out);
-        let real = aggregate(&evaluate(all_equal.warn, &meta, &spec));
-        assert_eq!(
-            out.warnings,
-            [format!(
-                "would violate PodSecurity \"restricted:v1.30\": {real}"
-            )]
-        );
-    }
-
-    /// The pre-round-2 `is_significant_pod_update` (a `format!`ed key and
-    /// cloned annotation values per container), kept as the reference.
-    fn reference_is_significant_pod_update(new: &Pod, old: &Pod) -> bool {
-        let n = &new.spec;
-        let o = &old.spec;
-        let nc = n.containers.as_deref().unwrap_or_default();
-        let oc = o.containers.as_deref().unwrap_or_default();
-        if nc.len() != oc.len()
-            || n.init_containers.len() != o.init_containers.len()
-            || n.ephemeral_containers.len() != o.ephemeral_containers.len()
-        {
-            return true;
-        }
-        let seccomp_key =
-            |name: &str| format!("container.seccomp.security.alpha.kubernetes.io/{name}");
-        let ann = |p: &Pod, k: &str| -> Option<String> {
-            p.metadata
-                .annotations
-                .as_ref()
-                .and_then(|m| m.get(k).cloned())
-        };
-        let differs = |a: &str, b: &str, name: &str| {
-            a != b || ann(new, &seccomp_key(name)) != ann(old, &seccomp_key(name))
-        };
-        nc.iter()
-            .zip(oc)
-            .chain(n.init_containers.iter().zip(&o.init_containers))
-            .any(|(a, b)| differs(&a.image, &b.image, &a.name))
-            || n.ephemeral_containers
-                .iter()
-                .zip(&o.ephemeral_containers)
-                .any(|(a, b)| {
-                    differs(
-                        &a.ephemeral_container_common.image,
-                        &b.ephemeral_container_common.image,
-                        &a.ephemeral_container_common.name,
-                    )
-                })
-    }
-
-    #[test]
-    fn significant_pod_update_matches_reference() {
-        let c = |name: &str, image: &str| Container {
-            name: name.to_owned(),
-            image: image.to_owned(),
-            ..Container::default()
-        };
-        let ec = |name: &str, image: &str| rk_api_core::EphemeralContainer {
-            ephemeral_container_common: rk_api_core::EphemeralContainerCommon {
-                name: name.to_owned(),
-                image: image.to_owned(),
-                ..rk_api_core::EphemeralContainerCommon::default()
-            },
-            ..rk_api_core::EphemeralContainer::default()
-        };
-        let pod = |image: &str, annotations: Option<&[(&str, &str)]>| Pod {
-            metadata: ObjectMeta {
-                annotations: annotations.map(|a| {
-                    a.iter()
-                        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-                        .collect()
-                }),
-                ..ObjectMeta::default()
-            },
-            spec: PodSpec {
-                containers: Some(vec![c("app", image), c("side", "s:1")]),
-                init_containers: vec![c("init", "i:1")],
-                ephemeral_containers: vec![ec("debug", "d:1")],
-                ..PodSpec::default()
-            },
-            ..Pod::default()
-        };
-        let key = |name: &str| format!("{SECCOMP_CONTAINER_ANNOTATION_PREFIX}{name}");
-        let (app, init, debug) = (key("app"), key("init"), key("debug"));
-        let annotation_sets: [Option<Vec<(&str, &str)>>; 7] = [
-            None,
-            Some(Vec::new()),
-            Some(vec![("other", "x")]),
-            Some(vec![(app.as_str(), "runtime/default")]),
-            Some(vec![(app.as_str(), "unconfined")]),
-            Some(vec![(init.as_str(), "runtime/default")]),
-            Some(vec![(debug.as_str(), "unconfined"), ("other", "y")]),
-        ];
-        let mut cases = 0;
-        for image in ["a:1", "a:2"] {
-            for new_ann in &annotation_sets {
-                for old_ann in &annotation_sets {
-                    let new = pod(image, new_ann.as_deref());
-                    let old = pod("a:1", old_ann.as_deref());
-                    assert_eq!(
-                        is_significant_pod_update(&new, &old),
-                        reference_is_significant_pod_update(&new, &old),
-                        "image={image} new={new_ann:?} old={old_ann:?}"
-                    );
-                    cases += 1;
-                }
-            }
-        }
-        assert_eq!(cases, 98);
-        let mut fewer = pod("a:1", None);
-        fewer.spec.ephemeral_containers.clear();
-        assert!(is_significant_pod_update(&fewer, &pod("a:1", None)));
-        let mut debug_image = pod("a:1", None);
-        debug_image.spec.ephemeral_containers = vec![ec("debug", "d:2")];
-        assert!(is_significant_pod_update(&debug_image, &pod("a:1", None)));
-    }
-
-    #[test]
-    fn quoting_and_plurals() {
-        assert_eq!(join_quote(&["a", "b"]), "\"a\", \"b\"");
-        assert_eq!(quote("x\"y"), "\"x\\\"y\"");
-        assert_eq!(containers_label(&["c".to_owned()]), "container \"c\"");
-    }
-
-    #[test]
-    fn validate_namespace_rejects_invalid_psa_label() {
-        let mut ns = rk_api_core::core_v1::Namespace::default();
-        ns.metadata.name = "bad-ns".to_owned();
-        ns.metadata.labels = Some(BTreeMap::from([(
-            "pod-security.kubernetes.io/enforce".to_owned(),
-            "not-a-valid-level".to_owned(),
-        )]));
-        let obj = AdmissionObject::Namespace(Box::new(ns));
-        let attrs = AdmissionAttributes::new(
-            rk_client_api::GroupVersionResource::core_v1("namespaces"),
-            AdmissionOperation::Create,
-            rk_client_api::Identity::default(),
-        );
-        let state = crate::FakeClusterState::default();
-        let err = validate_namespace(&attrs, &obj, None, &state, None)
-            .expect_err("invalid PSA enforce label must be rejected");
-        assert_eq!(err.status_code(), 422);
-    }
-}
+mod tests;

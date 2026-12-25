@@ -12,7 +12,7 @@
 //!   differs from the worker's (a recreated same-name pod is never touched by
 //!   its terminating predecessor). Fields a node may not change under
 //!   `NodeRestriction` (`resourceClaimStatuses`, `extendedResourceClaimStatus`,
-//!   `nodeAllocatableResourceClaimStatuses`) always come from the live object.
+//!   `extraNodeAllocatableResources`) always come from the live object.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -28,6 +28,8 @@ use rk_client_api::{
 use crate::api::{PodObj, ns_to_time, to_time};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::runtime::{ContainerInfo, ContainerRunState};
+
+mod scheduler_evaluation;
 
 #[cfg(test)]
 thread_local! {
@@ -1532,10 +1534,7 @@ fn compute_pod_status_tracked(
         nominated_node_name: pod.status.nominated_node_name.clone(),
         resource_claim_statuses: pod.status.resource_claim_statuses.clone(),
         extended_resource_claim_status: pod.status.extended_resource_claim_status.clone(),
-        node_allocatable_resource_claim_statuses: pod
-            .status
-            .node_allocatable_resource_claim_statuses
-            .clone(),
+        extra_node_allocatable_resources: pod.status.extra_node_allocatable_resources.clone(),
         allocated_resources: input.allocated_resources.clone(),
         resources: input.resources.clone(),
         ..v1::PodStatus::default()
@@ -1753,14 +1752,10 @@ fn same_quantities(
 }
 
 /// Byte-level identity of two quantities (`Quantity`'s `==` is numeric:
-/// `"1"` equals `"1000m"`): same text, format, cached-input flag, exactness
-/// and numeric value.
+/// `"1"` equals `"1000m"`): same text and format. The text encodes the exact
+/// value.
 fn same_quantity(a: &rk_api_meta::Quantity, b: &rk_api_meta::Quantity) -> bool {
-    a.as_str() == b.as_str()
-        && a.format() == b.format()
-        && a.is_cached_input() == b.is_cached_input()
-        && a.display_is_exact() == b.display_is_exact()
-        && a == b
+    a.as_str() == b.as_str() && a.format() == b.format()
 }
 
 /// `true` if `a` and `b` differ beyond `lastProbeTime` (allocation-free: the
@@ -1802,8 +1797,8 @@ fn status_differs_where(
         || a.extended_resource_claim_status != b.extended_resource_claim_status
         || a.allocated_resources != b.allocated_resources
         || a.resources != b.resources
-        || a.node_allocatable_resource_claim_statuses != b.node_allocatable_resource_claim_statuses
-        || a.volume_health != b.volume_health
+        || a.extra_node_allocatable_resources != b.extra_node_allocatable_resources
+        || a.volume_statuses != b.volume_statuses
         || {
             let mut xs = a.conditions.iter().filter(|c| keep(c));
             let mut ys = b.conditions.iter().filter(|c| keep(c));
@@ -1944,12 +1939,12 @@ fn scheduled_generation(status: &v1::PodStatus) -> i64 {
 /// F-330 r4 (R3-1): upstream `isPodStatusByKubeletEqual`
 /// (`status/status_manager.go:236-271`): `api` and `local` agree on every
 /// field the kubelet writes — the kubelet-owned conditions by type, status,
-/// reason and message (plus `DisruptionTarget` when the kubelet claims it),
+/// reason, message and observed generation (plus `DisruptionTarget` when the kubelet claims it),
 /// everything else but the foreign conditions and the claim statuses
 /// (owned by other writers) exactly ([`status_differs`]).
 fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: bool) -> bool {
-    fn key(s: &v1::PodStatus, owns_dt: bool) -> Vec<(&str, &str, &str, &str)> {
-        let mut v: Vec<(&str, &str, &str, &str)> = s
+    fn key(s: &v1::PodStatus, owns_dt: bool) -> Vec<(&str, &str, &str, &str, i64)> {
+        let mut v: Vec<(&str, &str, &str, &str, i64)> = s
             .conditions
             .iter()
             .filter(|c| {
@@ -1961,6 +1956,7 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
                     c.status.as_str(),
                     c.reason.as_str(),
                     c.message.as_str(),
+                    c.observed_generation,
                 )
             })
             .collect();
@@ -1979,8 +1975,8 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
         .clone_from(&local.resource_claim_statuses);
     a.extended_resource_claim_status
         .clone_from(&local.extended_resource_claim_status);
-    a.node_allocatable_resource_claim_statuses
-        .clone_from(&local.node_allocatable_resource_claim_statuses);
+    a.extra_node_allocatable_resources
+        .clone_from(&local.extra_node_allocatable_resources);
     !status_differs(&a, local)
 }
 
@@ -2117,8 +2113,11 @@ fn merge_foreign_conditions(
     status
         .conditions
         .retain(|c| is_owned_condition(&c.type_, owns_dt));
+    let deferred = scheduler_evaluation::resize_deferred(status);
     for c in foreign {
-        if !is_owned_condition(&c.type_, owns_dt) {
+        if !is_owned_condition(&c.type_, owns_dt)
+            && (deferred || !scheduler_evaluation::is_evaluation(c))
+        {
             let mut next = c.clone();
             if next.type_ == "PodScheduled" {
                 next.observed_generation = next.observed_generation.max(generation);
@@ -2165,6 +2164,9 @@ struct LocalStatus {
     /// acknowledged version: deliver again (live GET and merge), bypassing
     /// both unchanged shortcuts.
     reconcile: bool,
+    /// The next delivery removes the scheduler's result about a deferred
+    /// resize ([`StatusManager::clear_scheduler_evaluation`]).
+    drop_evaluation: bool,
     /// `resourceVersion` of the last API pod checked for drift, and of the
     /// object the last delivery wrote (its echo is no drift).
     checked_rv: String,
@@ -2429,6 +2431,7 @@ impl<C: RkClient> StatusManager<C> {
                         failures: 0,
                         retry_at: None,
                         reconcile: false,
+                        drop_evaluation: false,
                         checked_rv: String::new(),
                         written_rv: String::new(),
                     },
@@ -2558,6 +2561,7 @@ impl<C: RkClient> StatusManager<C> {
     ///   `resourceVersion`), a strictly older object, or one already checked
     ///   is never drift.
     pub fn observe_api(&self, pod: &v1::Pod) {
+        use scheduler_evaluation::api_equal;
         let uid_cow = self.mirrors.runtime_uid_for_api(&pod.metadata.uid);
         let uid = uid_cow.as_ref();
         let rv = pod.metadata.resource_version.as_str();
@@ -2593,15 +2597,15 @@ impl<C: RkClient> StatusManager<C> {
                     // Pending delivery: if the observed API object differs on
                     // kubelet-owned fields, drop `last` so the delivery cannot
                     // short-circuit on a stale write cache.
-                    if !status_by_kubelet_equal(&pod.status, &e.status, owns) {
+                    if !api_equal(&pod.status, &e.status, owns) {
                         clear_last = true;
                     }
                 } else if rv != e.checked_rv {
                     rv.clone_into(&mut e.checked_rv);
-                    if !status_by_kubelet_equal(&pod.status, &e.status, owns)
-                        && !last.as_ref().is_some_and(|l| {
-                            status_by_kubelet_equal(&pod.status, l.status.as_ref(), owns)
-                        })
+                    if !api_equal(&pod.status, &e.status, owns)
+                        && !last
+                            .as_ref()
+                            .is_some_and(|l| api_equal(&pod.status, l.status.as_ref(), owns))
                     {
                         e.reconcile = true;
                         e.failures = 0;
@@ -3218,7 +3222,11 @@ impl<C: RkClient> StatusManager<C> {
             // in decides `Ready` of what is written now, not only at the
             // next pod sync.
             reevaluate_ready_gates(&gates, &mut next, now);
+            let dropping = self.drop_evaluation(uid, &mut next);
             if !status_differs(&base_status, &next) {
+                if dropping {
+                    self.evaluation_dropped(uid);
+                }
                 self.adopt_foreign(uid, &base_status, &base_rv);
                 let stored = match &shared_arc {
                     Some(s) if **s == next => Arc::clone(s),
@@ -3240,6 +3248,9 @@ impl<C: RkClient> StatusManager<C> {
                 Ok(written) => {
                     self.writes
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if dropping {
+                        self.evaluation_dropped(uid);
+                    }
                     self.adopt_foreign(
                         uid,
                         &written.0.status,
@@ -3401,9 +3412,9 @@ fn merge_pod_status(
         .clone_from(&base.resource_claim_statuses);
     next.extended_resource_claim_status
         .clone_from(&base.extended_resource_claim_status);
-    next.node_allocatable_resource_claim_statuses
-        .clone_from(&base.node_allocatable_resource_claim_statuses);
-    next.volume_health.clone_from(&base.volume_health);
+    next.extra_node_allocatable_resources
+        .clone_from(&base.extra_node_allocatable_resources);
+    next.volume_statuses.clone_from(&base.volume_statuses);
     next
 }
 
@@ -4601,10 +4612,9 @@ mod tests {
             }]),
             resource_claim_name: "dra-pod-extended-resources-xyz".to_owned(),
         }));
-        let node_alloc_statuses = vec![v1::NodeAllocatableResourceClaimStatus {
-            resource_claim_name: "dra-pod-alloc-1".to_owned(),
-            containers: vec!["c".to_owned()],
-            ..v1::NodeAllocatableResourceClaimStatus::default()
+        let node_alloc_statuses = vec![v1::ExtraNodeAllocatableResource {
+            container_name: "c".to_owned(),
+            ..v1::ExtraNodeAllocatableResource::default()
         }];
 
         // Simulate control plane (ResourceClaimController / scheduler) writing
@@ -4612,7 +4622,7 @@ mod tests {
         let mut live_pod = created.clone();
         live_pod.status.resource_claim_statuses = claim_statuses.clone();
         live_pod.status.extended_resource_claim_status = ext_status.clone();
-        live_pod.status.node_allocatable_resource_claim_statuses = node_alloc_statuses.clone();
+        live_pod.status.extra_node_allocatable_resources = node_alloc_statuses.clone();
         live_pod.status.nominated_node_name = "node-1".to_owned();
         api.update_status(
             &ctx,
@@ -4661,7 +4671,7 @@ mod tests {
         assert_eq!(stored.status.resource_claim_statuses, claim_statuses);
         assert_eq!(stored.status.extended_resource_claim_status, ext_status);
         assert_eq!(
-            stored.status.node_allocatable_resource_claim_statuses,
+            stored.status.extra_node_allocatable_resources,
             node_alloc_statuses
         );
         assert_eq!(stored.status.nominated_node_name, "node-1");

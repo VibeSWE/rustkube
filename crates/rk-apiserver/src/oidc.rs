@@ -49,10 +49,10 @@ pub(crate) fn serve(
     accept: &str,
 ) -> ApiResult<RestReply> {
     let Some(issuer) = issuer else {
-        return Err(ApiError::route_not_found());
+        return Err(ApiError::page_not_found());
     };
     let Some(discovery) = issuer.oidc_discovery() else {
-        return Err(ApiError::route_not_found());
+        return Err(ApiError::page_not_found());
     };
     let produces = if which == NonResourcePath::OidcJwks {
         MIME_JWKS

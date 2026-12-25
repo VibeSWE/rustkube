@@ -20,9 +20,9 @@
 //! the device's driver / pool / name — that the allocation result does not
 //! tolerate:
 //!
-//! * only tolerations with `effect: NoExecute` count (upstream
-//!   `claimEvictionTime`); one without `tolerationSeconds` tolerates the
-//!   taint forever;
+//! * only tolerations with `effect: NoExecute` or no effect (which matches
+//!   every effect) count (upstream `claimEvictionTime`); one without
+//!   `tolerationSeconds` tolerates the taint forever;
 //! * otherwise the pod is evicted at the taint's `timeAdded` plus the
 //!   smallest matching `tolerationSeconds` (negative counts as `0`), or at
 //!   `timeAdded` when no toleration matches; the earliest time across all
@@ -180,7 +180,9 @@ fn taint_eviction_time(
     let added = taint.time_added.unwrap_or(now);
     let mut seconds: Option<i64> = None;
     for toleration in &result.tolerations {
-        if toleration.effect != NO_EXECUTE || !tolerates(toleration, taint) {
+        // Eviction taints are all `NoExecute`; an empty toleration effect
+        // matches every effect ([`tolerates`]).
+        if !tolerates(toleration, taint) {
             continue;
         }
         let s = toleration.toleration_seconds?;
@@ -887,6 +889,7 @@ mod tests {
                     driver: Some("gpu.example.com".to_owned()),
                     pool: Some("n1".to_owned()),
                     device: device.map(str::to_owned),
+                    ..DeviceTaintSelector::default()
                 })),
                 taint: taint(effect, 100),
             },
@@ -987,8 +990,16 @@ mod tests {
             eviction(&c, None, &[&r]).unwrap().at,
             Time::from_unix_seconds(100)
         );
-        // Upstream only counts `effect: NoExecute` tolerations for eviction.
+        // An empty effect matches all taint effects, including NoExecute
+        // (v1.38 `claimEvictionTime`); `NoSchedule` does not count.
         let c = claim(vec![toleration("", None)]);
+        assert!(eviction(&c, None, &[&r]).is_none());
+        let c = claim(vec![toleration("", Some(30))]);
+        assert_eq!(
+            eviction(&c, None, &[&r]).unwrap().at,
+            Time::from_unix_seconds(130)
+        );
+        let c = claim(vec![toleration("NoSchedule", None)]);
         assert!(eviction(&c, None, &[&r]).is_some());
         // Other device, other effects: no eviction.
         let other = rule("uid-o", NO_EXECUTE, Some("gpu-1"));
@@ -1000,6 +1011,14 @@ mod tests {
                 "{effect}"
             );
         }
+        // `all: true` selects every device of every driver.
+        let mut all = rule("uid-a", NO_EXECUTE, None);
+        all.spec.device_selector = Some(Box::new(DeviceTaintSelector {
+            all: Some(true),
+            ..DeviceTaintSelector::default()
+        }));
+        assert!(rule_matches_device(&all, "nic.example.com", "p2", "nic-7"));
+        assert!(eviction(&claim(Vec::new()), None, &[&all]).is_some());
         // A rule without a selector selects nothing.
         let mut none = rule("uid-n", NO_EXECUTE, None);
         none.spec.device_selector = None;

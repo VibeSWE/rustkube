@@ -5,7 +5,8 @@
 //! * [`reviews`]: `SubjectAccessReview`, `SelfSubjectAccessReview`,
 //!   `LocalSubjectAccessReview`, `SelfSubjectRulesReview`, authorizer chain;
 //! * [`escalation`]: `escalate` / `bind` prevention on API objects;
-//! * [`aggregation`]: `proptest` invariants of `aggregationRule` resolution.
+//! * [`aggregation`]: `proptest` invariants of `aggregationRule` resolution;
+//! * [`bootstrap_golden`]: the bootstrap policy equals upstream's testdata.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,6 +16,7 @@
 )]
 
 mod aggregation;
+mod bootstrap_golden;
 mod corpus;
 mod escalation;
 mod reviews;

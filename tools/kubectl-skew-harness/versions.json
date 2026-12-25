@@ -1,30 +1,29 @@
 {
-  "comment": "Pinned client tools for the kubectl skew harness. SHA256s are the publishers' own checksums (dl.k8s.io *.sha256, get.helm.sh *.sha256sum, GitHub release SHA256SUMS / checksums.txt), verified against the downloaded bytes on gboat on 2026-12-03. No v1.38 GA exists yet (dl.k8s.io stable-1.38.txt returns HTTP 404; latest-1.38.txt = v1.38.0-beta.0), so the 1.38 slot pins the newest published 1.38 build; bump it to v1.38.0 once released.",
-  "resolved_on": "2026-12-03",
+  "comment": "Pinned client tools for the kubectl skew harness. SHA256s are the publishers' own checksums (dl.k8s.io *.sha256, get.helm.sh *.sha256sum, GitHub release SHA256SUMS / checksums.txt), verified on every install.",
+  "resolved_on": "2026-12-24",
   "kubectl": {
     "1.36": {
-      "version": "v1.36.7",
+      "version": "v1.36.8",
       "source": "https://dl.k8s.io/release/stable-1.36.txt",
       "artifacts": {
-        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.36.7/bin/linux/amd64/kubectl", "sha256": "b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26"},
-        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.36.7/bin/linux/arm64/kubectl", "sha256": "4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf"}
+        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.36.8/bin/linux/amd64/kubectl", "sha256": "ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d"},
+        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.36.8/bin/linux/arm64/kubectl", "sha256": "3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb"}
       }
     },
     "1.37": {
-      "version": "v1.37.3",
+      "version": "v1.37.4",
       "source": "https://dl.k8s.io/release/stable-1.37.txt",
       "artifacts": {
-        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl", "sha256": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c"},
-        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/arm64/kubectl", "sha256": "da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f"}
+        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl", "sha256": "dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8"},
+        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.37.4/bin/linux/arm64/kubectl", "sha256": "266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871"}
       }
     },
     "1.38": {
-      "version": "v1.38.0-beta.0",
-      "source": "https://dl.k8s.io/release/latest-1.38.txt (stable-1.38.txt not yet published)",
-      "prerelease": true,
+      "version": "v1.38.0",
+      "source": "https://dl.k8s.io/release/stable-1.38.txt",
       "artifacts": {
-        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.38.0-beta.0/bin/linux/amd64/kubectl", "sha256": "5cea148bf42078452791993101772426acb92e8b857f311309b1909fafe09f84"},
-        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.38.0-beta.0/bin/linux/arm64/kubectl", "sha256": "cead386bdd349e14312543a796500bf36a1853154cbfd3cc5fa8bc559e0d2f11"}
+        "linux/amd64": {"url": "https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl", "sha256": "1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd"},
+        "linux/arm64": {"url": "https://dl.k8s.io/release/v1.38.0/bin/linux/arm64/kubectl", "sha256": "221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0"}
       }
     }
   },
@@ -56,21 +55,21 @@
   "control_plane": {
     "comment": "Upstream control used to validate the suites in an ephemeral gboat sandbox (never the homelab). Only linux/amd64 is pinned.",
     "kube-apiserver": {
-      "version": "v1.37.3",
-      "artifacts": {"linux/amd64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kube-apiserver", "sha256": "2c834e8bdf2c75ecdf8688634da436eddd972a8222358189171f927ed3356fd9"}}
+      "version": "v1.38.0",
+      "artifacts": {"linux/amd64": {"url": "https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kube-apiserver", "sha256": "de50ec2634148f2682dd83842f5c601a37cca5a4ba76553b830019d6a9a8ef68"}}
     },
     "kube-controller-manager": {
-      "version": "v1.37.3",
-      "artifacts": {"linux/amd64": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kube-controller-manager", "sha256": "8d42590658ec7bb39636429238207df0c6e2afeb034a49d70d068cc5d59fe507"}}
+      "version": "v1.38.0",
+      "artifacts": {"linux/amd64": {"url": "https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kube-controller-manager", "sha256": "f829b76c0b51be3cf9844ffc1842fc0bf7fc8be75baf661d269ea60dd9e9be9a"}}
     },
     "etcd": {
       "version": "v3.7.3",
       "artifacts": {"linux/amd64": {"url": "https://github.com/etcd-io/etcd/releases/download/v3.7.3/etcd-v3.7.3-linux-amd64.tar.gz", "sha256": "5dfa9cc3b3ce3b4b491fbcc2057d3daa166bcc6676f743fcd20f8e5760cb9775", "member": "etcd-v3.7.3-linux-amd64/etcd"}}
     },
     "k3s": {
-      "comment": "Ephemeral full-cluster control (kubelet + containerd) for the pod-lifecycle groups, run only inside a throwaway gboat sandbox.",
-      "version": "v1.37.3+k3s1",
-      "artifacts": {"linux/amd64": {"url": "https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s", "sha256": "08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c"}}
+      "comment": "Ephemeral full-cluster control (kubelet + containerd) for the pod-lifecycle groups, run only inside a throwaway sandbox. K3s has no v1.38.0 GA tag yet; rc3 is built from the final Kubernetes v1.38.0 source (its go.mod pins k3s-io/kubernetes v1.38.0-k3s1).",
+      "version": "v1.38.0-rc3+k3s1",
+      "artifacts": {"linux/amd64": {"url": "https://github.com/k3s-io/k3s/releases/download/v1.38.0-rc3%2Bk3s1/k3s", "sha256": "7754cafcd8a47bda2760b2b28dc8edc560ed4fa78613313897aacc961691c181"}}
     }
   },
   "images": {

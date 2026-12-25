@@ -412,6 +412,7 @@ fn dra_steady_state_solve_node_is_allocation_free() {
         pool_generation: 1,
         resource_slice_count: 2,
         node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+        skip_node_operations: Vec::new(),
         devices: (0..8)
             .map(|i| DraDeviceInput {
                 name: format!("g{i}"),
@@ -440,6 +441,7 @@ fn dra_steady_state_solve_node_is_allocation_free() {
             pool_generation: 1,
             resource_slice_count: 2,
             node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            skip_node_operations: Vec::new(),
             devices: Vec::new(),
         },
         vec![DraCounterSet {
@@ -603,6 +605,7 @@ fn dra_extended_resource_solve_node_steady_state_zero_allocs() {
         pool_generation: 1,
         resource_slice_count: 1,
         node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+        skip_node_operations: Vec::new(),
         devices: (0..4)
             .map(|i| DraDeviceInput {
                 name: format!("d{i}"),

@@ -8,29 +8,47 @@
 //! `ParseQuantity(q.String())` — i.e. `ParseQuantity` applied to
 //! [`rk_api_meta::Quantity::as_str`], which is that same `String()` text.
 //! `DisableMethods` makes spew print the private fields
-//! (`i int64Amount`, `d infDecAmount{*inf.Dec}`, `s string`, `Format`)
+//! (`i int64Amount`, `d infDecAmount{*inf.Dec}`, `s cachedString`, `Format`)
 //! instead of calling `String()`, so this module re-derives them with a
-//! port of `ParseQuantity` (`quantity.go:278-392`) that keeps the internal
-//! representation: the `int64Amount` fast path with its "canonical input"
-//! string cache, and the `inf.Dec` slow path (`big.Int` words + scale).
+//! port of the v1.38 `ParseQuantity` (`quantity.go`) that keeps the internal
+//! representation: the `int64Amount` fast path and the `inf.Dec` slow path
+//! (`big.Int` words + scale). The cached string is always set to the
+//! `String()` text (up to v1.37 only for some inputs).
 
 use core::cmp::Ordering;
 
 use super::{SpewSink, write_i64, write_u64};
 
-/// `resource.Format` constants.
-const DECIMAL_SI: &str = "DecimalSI";
-const BINARY_SI: &str = "BinarySI";
-const DECIMAL_EXPONENT: &str = "DecimalExponent";
+/// `resource.Format`; the discriminants are upstream's `formatCode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Format {
+    /// The zero value (`Format("")`, `formatCodeUnknown`).
+    Unknown = 0,
+    DecimalExponent = 1,
+    BinarySI = 2,
+    DecimalSI = 3,
+}
+
+impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::DecimalExponent => "DecimalExponent",
+            Self::BinarySI => "BinarySI",
+            Self::DecimalSI => "DecimalSI",
+        }
+    }
+}
 
 /// `resource.Nano` (`-9`): the finest scale `ParseQuantity` keeps.
 const NANO: i32 = -9;
 /// `maxInt64Factors`.
-const MAX_INT64_FACTORS: usize = 18;
-/// Bound on the decimal shifts the slow path may materialise (canonical
-/// quantities need at most a few dozen; anything larger is rejected by the
-/// API server long before it reaches a template).
-const MAX_SHIFT: u32 = 4096;
+const MAX_INT64_FACTORS: usize = 19;
+/// `maxSignificantDigits`: what a decimal quantity keeps.
+const MAX_SIGNIFICANT_DIGITS: usize = 29;
+/// `maxBinarySISignificantDigits`.
+const MAX_BINARY_SIGNIFICANT_DIGITS: usize = 70;
 
 /// The in-memory Go `Quantity` value.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,10 +59,10 @@ pub(super) struct GoQuantity<'a> {
     scale: i32,
     /// `d.Dec` (`None` = nil pointer).
     dec: Option<GoDec>,
-    /// `s` (the cached input string, or empty).
+    /// `s.str` (the `String()` text).
     cached: &'a str,
-    /// `Format`.
-    format: &'static str,
+    /// `Format`, also `s.format`.
+    format: Format,
 }
 
 /// `inf.Dec{unscaled big.Int{neg, abs}, scale}`.
@@ -62,7 +80,7 @@ const ZERO: GoQuantity<'static> = GoQuantity {
     scale: 0,
     dec: None,
     cached: "",
-    format: "",
+    format: Format::Unknown,
 };
 
 /// Appends spew's `%#v` body (no leading type) of `ParseQuantity(text)`.
@@ -96,15 +114,17 @@ pub(super) fn write<W: SpewSink + ?Sized>(out: &mut W, text: &str) {
             out.push_ascii(b'}');
         }
     }
-    out.push_str("} s:(string)");
+    out.push_str("} s:(resource.cachedString){str:(string)");
     out.push_str(q.cached);
-    out.push_str(" Format:(resource.Format)");
-    out.push_str(q.format);
+    out.push_str(" format:(resource.formatCode)");
+    write_u64(out, u64::from(q.format as u8));
+    out.push_str("} Format:(resource.Format)");
+    out.push_str(q.format.name());
     out.push_ascii(b'}');
 }
 
-/// `parseQuantityString`: `(positive, value, num, denom, suffix)`.
-fn split(s: &str) -> Option<(bool, &str, &str, &str, &str)> {
+/// `parseQuantityString`: `(positive, num, denom, suffix)`.
+fn split(s: &str) -> Option<(bool, &str, &str, &str)> {
     let b = s.as_bytes();
     let end = b.len();
     let mut positive = true;
@@ -121,7 +141,7 @@ fn split(s: &str) -> Option<(bool, &str, &str, &str, &str)> {
         pos += 1;
     }
     if pos >= end {
-        return Some((positive, "0", "0", "", ""));
+        return Some((positive, "0", "", ""));
     }
     let digits_end = |from: usize| {
         from + b
@@ -130,7 +150,7 @@ fn split(s: &str) -> Option<(bool, &str, &str, &str, &str)> {
     };
     let i = digits_end(pos);
     if i >= end {
-        return Some((positive, s, s.get(pos..)?, "", ""));
+        return Some((positive, s.get(pos..)?, "", ""));
     }
     let num = match s.get(pos..i)? {
         "" => "0",
@@ -142,12 +162,11 @@ fn split(s: &str) -> Option<(bool, &str, &str, &str, &str)> {
         pos += 1;
         let i = digits_end(pos);
         if i >= end {
-            return Some((positive, s, num, s.get(pos..)?, ""));
+            return Some((positive, num, s.get(pos..)?, ""));
         }
         denom = s.get(pos..i)?;
         pos = i;
     }
-    let value = s.get(..pos)?;
     let suffix_start = pos;
     let mut i = pos;
     while b.get(i).is_some_and(|c| b"eEinumkKMGTP".contains(c)) {
@@ -159,35 +178,33 @@ fn split(s: &str) -> Option<(bool, &str, &str, &str, &str)> {
     if digits_end(i) < end {
         return None;
     }
-    Some((positive, value, num, denom, s.get(suffix_start..)?))
+    Some((positive, num, denom, s.get(suffix_start..)?))
 }
 
 /// `quantitySuffixer.interpret`: `(base, exponent, format)`.
-fn interpret(suffix: &str) -> Option<(u32, i32, &'static str)> {
+fn interpret(suffix: &str) -> Option<(u32, i64, Format)> {
     Some(match suffix {
-        "" => (10, 0, DECIMAL_SI),
-        "n" => (10, -9, DECIMAL_SI),
-        "u" => (10, -6, DECIMAL_SI),
-        "m" => (10, -3, DECIMAL_SI),
-        "k" => (10, 3, DECIMAL_SI),
-        "M" => (10, 6, DECIMAL_SI),
-        "G" => (10, 9, DECIMAL_SI),
-        "T" => (10, 12, DECIMAL_SI),
-        "P" => (10, 15, DECIMAL_SI),
-        "E" => (10, 18, DECIMAL_SI),
-        "Ki" => (2, 10, BINARY_SI),
-        "Mi" => (2, 20, BINARY_SI),
-        "Gi" => (2, 30, BINARY_SI),
-        "Ti" => (2, 40, BINARY_SI),
-        "Pi" => (2, 50, BINARY_SI),
-        "Ei" => (2, 60, BINARY_SI),
+        "" => (10, 0, Format::DecimalSI),
+        "n" => (10, -9, Format::DecimalSI),
+        "u" => (10, -6, Format::DecimalSI),
+        "m" => (10, -3, Format::DecimalSI),
+        "k" => (10, 3, Format::DecimalSI),
+        "M" => (10, 6, Format::DecimalSI),
+        "G" => (10, 9, Format::DecimalSI),
+        "T" => (10, 12, Format::DecimalSI),
+        "P" => (10, 15, Format::DecimalSI),
+        "E" => (10, 18, Format::DecimalSI),
+        "Ki" => (2, 10, Format::BinarySI),
+        "Mi" => (2, 20, Format::BinarySI),
+        "Gi" => (2, 30, Format::BinarySI),
+        "Ti" => (2, 40, Format::BinarySI),
+        "Pi" => (2, 50, Format::BinarySI),
+        "Ei" => (2, 60, Format::BinarySI),
         _ => {
             let rest = suffix
                 .strip_prefix('e')
                 .or_else(|| suffix.strip_prefix('E'))?;
-            // Upstream parses an int64 and keeps its low 32 bits.
-            let [b0, b1, b2, b3, ..] = go_parse_i64(rest)?.to_le_bytes();
-            (10, i32::from_le_bytes([b0, b1, b2, b3]), DECIMAL_EXPONENT)
+            (10, go_parse_i64(rest)?, Format::DecimalExponent)
         }
     })
 }
@@ -214,7 +231,8 @@ fn go_parse_i64(s: &str) -> Option<i64> {
     i64::try_from(if neg { -v } else { v }).ok()
 }
 
-/// `ParseQuantity(text)` keeping upstream's internal representation.
+/// `ParseQuantity(text)` keeping upstream's internal representation. `text`
+/// is a `String()` value, so it is its own canonical form.
 pub(super) fn parse(text: &str) -> Option<GoQuantity<'_>> {
     if text.is_empty() {
         return None;
@@ -225,148 +243,141 @@ pub(super) fn parse(text: &str) -> Option<GoQuantity<'_>> {
             scale: 0,
             dec: None,
             cached: text,
-            format: DECIMAL_SI,
+            format: Format::DecimalSI,
         });
     }
-    let (positive, value, num, denom, suffix) = split(text)?;
+    let (positive, num, denom, suffix) = split(text)?;
     let (base, exponent, format) = interpret(suffix)?;
+    let exponent = exponent.clamp(i64::from(i32::MIN), 2 * i64::from(i32::MAX));
 
     let digits = i64::try_from(num.len() + denom.len()).ok()?;
-    let (precision, mut scale, mantissa) = if format == BINARY_SI {
-        if exponent >= 0 && denom.is_empty() {
+    let (precision, scale, mantissa) = if format == Format::BinarySI {
+        if denom.is_empty() {
             // `15 - len(num) - int32(float32(exponent)*3/10) - 1` (exponent 10..60).
-            let n = i64::try_from(num.len()).ok()?;
             (
-                15 - n - i64::from(exponent) * 3 / 10 - 1,
+                15 - digits - exponent * 3 / 10 - 1,
                 0,
-                1_i64.checked_shl(exponent.unsigned_abs())?,
+                1_i64.checked_shl(u32::try_from(exponent).ok()?)?,
             )
         } else {
             (-1, 0, 1)
         }
     } else {
-        (i64::try_from(MAX_INT64_FACTORS).ok()? - digits, exponent, 1)
+        (
+            i64::try_from(MAX_INT64_FACTORS).ok()? - digits,
+            saturate_i32(exponent - i64::try_from(denom.len()).ok()?),
+            1,
+        )
     };
 
-    if precision >= 0 {
-        scale = scale.wrapping_sub(i32::try_from(denom.len()).ok()?);
-        if scale >= NANO {
-            let total = num.len() + denom.len();
-            // Non-negative precision bounds the combined digits to the
-            // int64 fast path. Keep both slices in that same stack buffer.
-            let mut buf = [0_u8; MAX_INT64_FACTORS];
-            if let Some(dst) = buf.get_mut(..total) {
-                let (whole, fraction) = dst.split_at_mut_checked(num.len())?;
-                whole.copy_from_slice(num.as_bytes());
-                fraction.copy_from_slice(denom.as_bytes());
-                let shifted = core::str::from_utf8(dst).ok()?;
-                let v = go_parse_i64(shifted)?;
-                if let Some(result) = v.checked_mul(mantissa) {
-                    let result = if positive { result } else { -result };
-                    let canonical = if format == BINARY_SI {
-                        exponent % 10 == 0 && v & 0x07 != 0
-                    } else {
-                        scale % 3 == 0 && !shifted.ends_with("000") && !shifted.starts_with('0')
-                    };
-                    return Some(GoQuantity {
-                        value: result,
-                        scale,
-                        dec: None,
-                        cached: if canonical { text } else { "" },
-                        format,
-                    });
-                }
-            }
+    if precision >= 0 && scale >= NANO {
+        // Non-negative precision bounds the combined digits to the int64 fast
+        // path. Keep the sign and both slices in one stack buffer.
+        let mut buf = [0_u8; MAX_INT64_FACTORS + 1];
+        let signed = buf.get_mut(..=num.len() + denom.len())?;
+        let (sign, rest) = signed.split_first_mut()?;
+        *sign = if positive { b'+' } else { b'-' };
+        let (whole, fraction) = rest.split_at_mut_checked(num.len())?;
+        whole.copy_from_slice(num.as_bytes());
+        fraction.copy_from_slice(denom.as_bytes());
+        let shifted = core::str::from_utf8(signed).ok()?;
+        if let Some(value) = go_parse_i64(shifted).and_then(|v| v.checked_mul(mantissa)) {
+            return Some(GoQuantity {
+                value,
+                scale,
+                dec: None,
+                cached: text,
+                format,
+            });
         }
     }
-    slow_path(value, base, exponent, format)
-}
-
-/// The `inf.Dec` branch of `ParseQuantity` (`quantity.go:350-391`).
-fn slow_path(
-    value: &str,
-    base: u32,
-    exponent: i32,
-    mut format: &'static str,
-) -> Option<GoQuantity<'static>> {
-    // `amount.SetString(value)`: sign, digits with an optional '.', scale =
-    // digits after the point.
-    let (neg, body) = match value.as_bytes().first() {
-        Some(b'-') => (true, value.get(1..)?),
-        Some(b'+') => (false, value.get(1..)?),
-        _ => (false, value),
-    };
-    let mut unscaled = Nat::default();
-    let mut frac_digits: i64 = 0;
-    let mut seen_point = false;
-    let mut any_digit = false;
-    for c in body.bytes() {
-        match c {
-            b'.' if !seen_point => seen_point = true,
-            b'0'..=b'9' => {
-                any_digit = true;
-                unscaled.mul_add(10, u32::from(c - b'0'));
-                if seen_point {
-                    frac_digits += 1;
-                }
-            }
-            _ => return None,
-        }
-    }
-    if !any_digit {
-        return None;
-    }
-    let mut scale = frac_digits;
-    if base == 10 {
-        scale -= i64::from(exponent);
-    } else {
-        unscaled.shl(exponent.unsigned_abs());
-    }
-    if !unscaled.is_zero() {
-        // `amount.Round(amount, Nano.infScale(), inf.RoundUp)` on |amount|.
-        if scale < 9 {
-            let k = u32::try_from(9 - scale).ok().filter(|&k| k <= MAX_SHIFT)?;
-            for _ in 0..k {
-                unscaled.mul_add(10, 0);
-            }
-        } else if scale > 9 {
-            let k = u32::try_from(scale - 9).ok().filter(|&k| k <= MAX_SHIFT)?;
-            let mut inexact = false;
-            for _ in 0..k {
-                inexact |= unscaled.div_small(10) != 0;
-            }
-            if inexact {
-                unscaled.mul_add(1, 1);
-            }
-        }
-        scale = 9;
-    }
-    if format == BINARY_SI && !unscaled.is_zero() {
-        // Here `scale == 9`. `maxAllowed` is (2^63 - 1) at scale 0: a larger
-        // amount is replaced by it (`amount.Set`, which also copies scale 0).
-        let mut max_nanos = Nat::from_u64(u64::MAX >> 1);
-        for _ in 0..9 {
-            max_nanos.mul_add(10, 0);
-        }
-        if unscaled.cmp(&max_nanos) == Ordering::Greater {
-            unscaled = Nat::from_u64(u64::MAX >> 1);
-            scale = 0;
-        } else if unscaled.cmp(&Nat::from_u64(1_000_000_000)) == Ordering::Less {
-            // 0 < amount < 1 is printed as DecimalSI.
-            format = DECIMAL_SI;
-        }
-    }
+    let (dec, format) = slow_path(!positive, num, denom, base, exponent, format)?;
     Some(GoQuantity {
         value: 0,
         scale: 0,
-        dec: Some(GoDec {
-            neg: neg && !unscaled.is_zero(),
-            abs: unscaled.words(),
-            scale: i32::try_from(scale).ok()?,
-        }),
-        cached: "",
+        dec: Some(dec),
+        cached: text,
         format,
     })
+}
+
+/// `narrowScale`.
+fn saturate_i32(v: i64) -> i32 {
+    i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX })
+}
+
+/// The `inf.Dec` branch of `ParseQuantity`.
+fn slow_path(
+    neg: bool,
+    num: &str,
+    denom: &str,
+    base: u32,
+    exponent: i64,
+    mut format: Format,
+) -> Option<(GoDec, Format)> {
+    // `decFromDigits`: the leading significant digits, rounded away from zero.
+    let max_digits = if base == 2 {
+        MAX_BINARY_SIGNIFICANT_DIGITS
+    } else {
+        MAX_SIGNIFICANT_DIGITS
+    };
+    let mut unscaled = Nat::default();
+    let mut scale = i64::try_from(denom.len()).ok()?;
+    let mut inexact = false;
+    let significant = num.bytes().chain(denom.bytes()).skip_while(|&c| c == b'0');
+    for (i, c) in significant.enumerate() {
+        let digit = u32::from(c.checked_sub(b'0')?);
+        if i < max_digits {
+            unscaled.mul_add(10, digit);
+        } else {
+            scale -= 1;
+            inexact |= digit != 0;
+        }
+    }
+    if inexact {
+        unscaled.mul_add(1, 1);
+    }
+    if base == 10 {
+        scale = -i64::from(saturate_i32(exponent - scale));
+    } else {
+        unscaled.shl(u32::try_from(exponent).ok()?);
+    }
+    // `AsScale(Nano)`: round digits below 1n away from zero; a larger scale is
+    // kept as it is.
+    if !unscaled.is_zero() && scale > 9 {
+        let mut inexact = false;
+        while scale > 9 && !unscaled.is_zero() {
+            inexact |= unscaled.div_small(10) != 0;
+            scale -= 1;
+        }
+        scale = 9;
+        if inexact {
+            unscaled.mul_add(1, 1);
+        }
+    }
+    if format == Format::BinarySI && !unscaled.is_zero() {
+        // Here `0 <= scale <= 9`. A larger amount than 2^63 - 1 is replaced by
+        // it (`amount.Set`, which also copies scale 0).
+        let mut unit = Nat::from_u64(1);
+        let mut max = Nat::from_u64(u64::MAX >> 1);
+        for _ in 0..scale {
+            unit.mul_add(10, 0);
+            max.mul_add(10, 0);
+        }
+        if unscaled.cmp(&max) == Ordering::Greater {
+            unscaled = Nat::from_u64(u64::MAX >> 1);
+            scale = 0;
+        } else if unscaled.cmp(&unit) == Ordering::Less {
+            // 0 < amount < 1 is printed as DecimalSI.
+            format = Format::DecimalSI;
+        }
+    }
+    let dec = GoDec {
+        neg: neg && !unscaled.is_zero(),
+        abs: unscaled.words(),
+        scale: i32::try_from(scale).ok()?,
+    };
+    Some((dec, format))
 }
 
 /// Minimal unsigned big integer (little-endian `u32` limbs, normalised).
@@ -477,27 +488,79 @@ mod tests {
         s
     }
 
-    /// Spot vectors from upstream `dump.ForHash` (see `../testdata/golden.json`).
+    /// Vectors from upstream v1.38.0 `dump.ForHash` over
+    /// `ParseQuantity(q.String())` (see also `../testdata/golden.json`):
+    /// `(text, value, scale, dec, formatCode, Format)`.
     #[test]
     fn renders_upstream_internal_representation() {
-        assert_eq!(
-            render("100m"),
-            "{i:(resource.int64Amount){value:(int64)100 scale:(resource.Scale)-3} \
-             d:(resource.infDecAmount){Dec:(*inf.Dec)<nil>} s:(string)100m \
-             Format:(resource.Format)DecimalSI}"
-        );
-        assert_eq!(
-            render("1Ei"),
-            "{i:(resource.int64Amount){value:(int64)0 scale:(resource.Scale)0} \
-             d:(resource.infDecAmount){Dec:(*inf.Dec){unscaled:(big.Int){neg:(bool)false \
-             abs:(big.nat)[0 62500000]} scale:(inf.Scale)9}} s:(string) \
-             Format:(resource.Format)BinarySI}"
-        );
-        // "1536Mi" is canonical but `1536 & 7 == 0`: upstream does not cache it.
-        assert_eq!(parse("1536Mi").map(|q| q.cached), Some(""));
-        assert_eq!(parse("1Gi").map(|q| q.cached), Some("1Gi"));
-        assert_eq!(parse("0").map(|q| q.format), Some(DECIMAL_SI));
-        assert_eq!(parse("1e3").map(|q| (q.value, q.scale)), Some((1, 3)));
+        const NIL: &str = "<nil>";
+        for (text, value, scale, dec, code, format) in [
+            ("0", 0, 0, NIL, 3, "DecimalSI"),
+            ("+1", 1, 0, NIL, 3, "DecimalSI"),
+            ("100m", 100, -3, NIL, 3, "DecimalSI"),
+            ("1Gi", 1 << 30, 0, NIL, 2, "BinarySI"),
+            ("1536Mi", 1_610_612_736, 0, NIL, 2, "BinarySI"),
+            ("-1536Mi", -1_610_612_736, 0, NIL, 2, "BinarySI"),
+            ("1e3", 1, 3, NIL, 1, "DecimalExponent"),
+            ("1e21", 1, 21, NIL, 1, "DecimalExponent"),
+            (
+                "10e2147483646",
+                10,
+                2_147_483_646,
+                NIL,
+                1,
+                "DecimalExponent",
+            ),
+            ("9223372036854775807", i64::MAX, 0, NIL, 3, "DecimalSI"),
+            ("-9223372036854775808", i64::MIN, 0, NIL, 3, "DecimalSI"),
+            (
+                "1Ei",
+                0,
+                0,
+                "{unscaled:(big.Int){neg:(bool)false abs:(big.nat)[1152921504606846976]} \
+                 scale:(inf.Scale)0}",
+                2,
+                "BinarySI",
+            ),
+            (
+                "-1Ei",
+                0,
+                0,
+                "{unscaled:(big.Int){neg:(bool)true abs:(big.nat)[1152921504606846976]} \
+                 scale:(inf.Scale)0}",
+                2,
+                "BinarySI",
+            ),
+            (
+                "123456789012345678901",
+                0,
+                0,
+                "{unscaled:(big.Int){neg:(bool)false abs:(big.nat)[12776324570088369205 6]} \
+                 scale:(inf.Scale)0}",
+                3,
+                "DecimalSI",
+            ),
+            (
+                "123456789012345678901234567900k",
+                0,
+                0,
+                "{unscaled:(big.Int){neg:(bool)false abs:(big.nat)[5097733592125636886 669260594]} \
+                 scale:(inf.Scale)-4}",
+                3,
+                "DecimalSI",
+            ),
+        ] {
+            assert_eq!(
+                render(text),
+                format!(
+                    "{{i:(resource.int64Amount){{value:(int64){value} \
+                     scale:(resource.Scale){scale}}} d:(resource.infDecAmount){{Dec:(*inf.Dec){dec}}} \
+                     s:(resource.cachedString){{str:(string){text} \
+                     format:(resource.formatCode){code}}} Format:(resource.Format){format}}}"
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

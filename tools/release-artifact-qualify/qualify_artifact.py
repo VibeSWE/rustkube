@@ -103,7 +103,7 @@ CI_TIER1_AGENT_LIMIT_BYTES = 25 * MIB
 
 # Pinned upstream version served by rk-apiserver (`KUBE_VERSION` in
 # crates/rk-apiserver/src/discovery.rs); test_unit.py guards drift.
-EXPECTED_KUBE_VERSION = "v1.37.4"
+EXPECTED_KUBE_VERSION = "v1.38.0"
 EXPECTED_VERSION_COMPILER = "rustc"
 EXPECTED_VERSION_GIT_COMMIT = "rustkube"
 

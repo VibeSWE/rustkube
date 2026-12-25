@@ -602,11 +602,12 @@ fn patch_pinned_rv(kind: PatchKind, body: &[u8]) -> bool {
     }
 }
 
-/// Label + field selectors over unstructured objects.
+/// Label, field and shard selectors over unstructured objects.
 #[derive(Default)]
 pub(crate) struct CrSelectors {
     labels: Option<LabelSelector>,
     fields: FieldSelector,
+    shard: Option<rk_cel::ShardSelector>,
 }
 
 impl CrSelectors {
@@ -623,18 +624,33 @@ impl CrSelectors {
                 )));
             }
         }
-        Ok(Self { labels, fields })
+        Ok(Self {
+            labels,
+            fields,
+            shard: None,
+        })
+    }
+
+    /// The selectors of a WATCH.
+    pub(crate) fn of_watch(ver: &CompiledVersion, p: &WatchParams) -> ApiResult<Self> {
+        Self::parse(ver, &p.label_selector, &p.field_selector)?.with_shard(&p.shard_selector)
+    }
+
+    /// Adds the raw `shardSelector` query value (`""` = none).
+    pub(crate) fn with_shard(mut self, raw: &str) -> ApiResult<Self> {
+        self.shard = crate::sharding::parse(raw)?;
+        Ok(self)
     }
 
     pub(crate) fn is_everything(&self) -> bool {
-        self.labels.is_none() && self.fields.is_empty()
+        self.labels.is_none() && self.fields.is_empty() && self.shard.is_none()
     }
 
-    /// Evaluates ONLY the immutable storage-identity subset (`metadata.name`
-    /// and `metadata.namespace`), which conversion webhooks may never change
-    /// (`rk-crd/src/conversion.rs:353`). Safe to run BEFORE webhook dispatch so
-    /// name- or namespace-restricted LIST / DeleteCollection requests never
-    /// convert unrelated objects.
+    /// Evaluates ONLY the immutable storage-identity subset (`metadata.name`,
+    /// `metadata.namespace` and the shard's `metadata.uid`), which conversion
+    /// webhooks may never change (`rk-crd/src/conversion.rs:353`). Safe to run
+    /// BEFORE webhook dispatch so name-, namespace- or shard-restricted LIST /
+    /// DeleteCollection requests never convert unrelated objects.
     pub(crate) fn matches_immutable_identity(&self, ver: &CompiledVersion, obj: &Value) -> bool {
         self.fields.terms.iter().all(|t| {
             if !matches!(t.field.as_str(), "metadata.name" | "metadata.namespace") {
@@ -642,7 +658,7 @@ impl CrSelectors {
             }
             let v = field_of(ver, obj, &t.field);
             (v.as_deref() == Some(t.value.as_str())) != t.negate
-        })
+        }) && crate::sharding::matches_value(self.shard.as_ref(), obj)
     }
 
     fn exact_field(&self, field: &str) -> Option<&str> {
@@ -688,6 +704,7 @@ impl CrSelectors {
                 let v = field_of(ver, obj, &t.field);
                 (v.as_deref() == Some(t.value.as_str())) != t.negate
             })
+            && crate::sharding::matches_value(self.shard.as_ref(), obj)
     }
 }
 
@@ -936,6 +953,12 @@ fn list_meta_json(meta: &TableListMeta) -> Value {
     }
     if let Some(n) = meta.remaining_item_count {
         lm.insert("remainingItemCount".into(), Value::from(n));
+    }
+    if let Some(info) = &meta.shard_info {
+        lm.insert(
+            "shardInfo".into(),
+            serde_json::json!({ "selector": info.selector }),
+        );
     }
     Value::Object(lm)
 }
@@ -1200,7 +1223,10 @@ where
         } else {
             info.namespace.is_empty()
         };
-        if !sub_ok || !scope_ok || !info.rest.is_empty() {
+        if !scope_ok {
+            return Err(ApiError::page_not_found());
+        }
+        if !sub_ok || !info.rest.is_empty() {
             return Err(ApiError::route_not_found());
         }
         let verb = info.verb;
@@ -1968,6 +1994,7 @@ where
                 resource_version: meta.resource_version.clone(),
                 continue_: meta.continue_.clone(),
                 remaining_item_count: meta.remaining_item_count,
+                shard_info: meta.shard_info.clone(),
                 ..rk_api_meta::ListMeta::default()
             };
             return Ok(RestReply::List(RawList {
@@ -2037,7 +2064,8 @@ where
         p: &ListParams,
     ) -> ApiResult<(TableListMeta, Vec<Value>)> {
         validate_list_params(p)?;
-        let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?;
+        let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?
+            .with_shard(&p.shard_selector)?;
         let prefix = r.collection(ns);
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let is_continuation = start_from.is_some();
@@ -2091,6 +2119,7 @@ where
                     }
                     let meta = TableListMeta {
                         resource_version: rv_string(rev),
+                        shard_info: crate::sharding::list_info(sel.shard.as_ref()),
                         ..TableListMeta::default()
                     };
                     return Ok((meta, items));
@@ -2180,6 +2209,7 @@ where
         let rev = pinned.unwrap_or_else(|| self.store.current_revision());
         let mut meta = TableListMeta {
             resource_version: rv_string(rev),
+            shard_info: crate::sharding::list_info(sel.shard.as_ref()),
             ..TableListMeta::default()
         };
         if let Some(start) = cont {
@@ -2216,6 +2246,7 @@ where
         let p = WatchParams {
             label_selector: q.label_selector.to_owned(),
             field_selector,
+            shard_selector: q.shard_selector.to_owned(),
             resource_version: q.resource_version.to_owned(),
             send_initial_events: q.send_initial_events(),
             allow_bookmarks: q.allow_watch_bookmarks(),
@@ -2710,6 +2741,9 @@ where
             && ometa.deletion_timestamp.is_some()
             && ometa.deletion_grace_period_seconds.is_none_or(|g| g == 0);
         if delete_now {
+            // The removal's own revision (`deleteWithoutFinalizers`,
+            // `generic/registry/store.go:723-753`).
+            let mut at = entry.mod_rev;
             if !w.dry_run {
                 let mut deleted = false;
                 for _ in 0..ALLOC_ATTEMPTS {
@@ -2748,8 +2782,9 @@ where
                         .await?;
                     drop(charge);
                     match res {
-                        PutOutcome::Committed(_) => {
+                        PutOutcome::Committed(put) => {
                             deleted = true;
+                            at = put.rev;
                             break;
                         }
                         // No namespace fence on an update: unreachable.
@@ -2767,7 +2802,7 @@ where
                     return Err(alloc_exhausted());
                 }
             }
-            set_rv(&mut obj, &rv_string(entry.mod_rev));
+            set_rv(&mut obj, &rv_string(at));
             return Ok(Some(obj));
         }
         if w.dry_run {
@@ -3599,7 +3634,7 @@ where
             match flow.begin(entry.mod_rev) {
                 Begin::Run => {}
                 Begin::Fail(e) => return Err(e),
-                Begin::AlreadyDeleting(first) => return Ok(DeleteOutcome::Pending(first)),
+                Begin::AlreadyDeleting(found) => return Ok(DeleteOutcome::Pending(found)),
             }
             if let Some(out) = Box::pin(self.cr_delete_round(d, &entry, obj, &mut flow)).await? {
                 return Ok(out);
@@ -3635,9 +3670,7 @@ where
                     recount: false,
                 }
             } else {
-                Phase::Update {
-                    initial: obj.clone(),
-                }
+                Phase::Update
             });
         } else {
             let p = d.opts.preconditions.as_deref();
@@ -3648,7 +3681,7 @@ where
                 return Ok(None);
             }
         }
-        if matches!(flow.phase, Phase::Update { .. }) {
+        if matches!(flow.phase, Phase::Update) {
             self.cr_delete_update(d, entry, obj, meta, flow).await
         } else {
             self.cr_delete_remove(d, entry, obj, &meta, flow).await
@@ -3785,7 +3818,7 @@ where
             crate::kind::GarbageCollectionPolicy::DeleteDependents,
         );
         if !probe.finalizers.is_empty() {
-            flow.back_to_update(obj);
+            flow.back_to_update();
             return Ok(None);
         }
         if let Err(e) = self.cr_admit_delete(d.r, d.name, &obj, meta, d.w).await {
@@ -3870,18 +3903,7 @@ where
                 // group and plural resource (`store.go:1458-1483`).
                 let m = stored_meta(&obj)?;
                 let gr = r.gr();
-                let status = rk_api_meta::Status {
-                    type_meta: TypeMeta::new("v1", "Status"),
-                    status: "Success".to_owned(),
-                    details: Some(Box::new(rk_api_meta::StatusDetails {
-                        name: m.name,
-                        group: gr.group.to_owned(),
-                        kind: gr.resource.to_owned(),
-                        uid: m.uid,
-                        ..rk_api_meta::StatusDetails::default()
-                    })),
-                    ..rk_api_meta::Status::default()
-                };
+                let status = crate::rest::deleted_status(gr.group, gr.resource, &m);
                 return crate::rest::status_reply(n, c.pretty(n), 200, &status);
             }
             // A dry-run `errDeleteNow` returns the empty object itself, not

@@ -51,9 +51,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 RUSTKUBE_VERSION = {
-    "major": "1", "minor": "37", "emulationMajor": "1", "emulationMinor": "37",
-    "minCompatibilityMajor": "1", "minCompatibilityMinor": "36",
-    "gitVersion": "v1.37.4", "gitCommit": "rustkube", "gitTreeState": "clean",
+    "major": "1", "minor": "38", "emulationMajor": "1", "emulationMinor": "38",
+    "minCompatibilityMajor": "1", "minCompatibilityMinor": "37",
+    "gitVersion": "v1.38.0", "gitCommit": "rustkube", "gitTreeState": "clean",
     "buildDate": "1970-01-01T00:00:00Z", "goVersion": "rustc", "compiler": "rustc",
     "platform": "linux/amd64",
 }

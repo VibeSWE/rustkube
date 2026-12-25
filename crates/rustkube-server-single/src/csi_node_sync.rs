@@ -138,6 +138,7 @@ pub fn validate_candidate(node: &str, d: &RegisteredCsiDriver) -> Result<(), Syn
         },
         spec: CSINodeSpec {
             drivers: Some(vec![d.to_csi_node_driver()]),
+            ..CSINodeSpec::default()
         },
         ..CSINode::default()
     };
@@ -904,6 +905,7 @@ fn new_csi_node(node: &Node, drivers: Vec<CSINodeDriver>) -> CSINode {
         metadata,
         spec: CSINodeSpec {
             drivers: Some(drivers),
+            ..CSINodeSpec::default()
         },
         ..CSINode::default()
     }
@@ -1280,6 +1282,7 @@ mod tests {
             },
             spec: CSINodeSpec {
                 drivers: Some(d.to_vec()),
+                ..CSINodeSpec::default()
             },
             ..CSINode::default()
         };

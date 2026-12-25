@@ -1420,6 +1420,16 @@ fn type_key_worst_case_size(ty: &CelType) -> u64 {
     }
 }
 
+/// Result of a URL accessor on `url(s)`, `s` being at most `source` bytes (v1.38
+/// `library/cost.go`): no longer than the URL, but for the percent-encoding of
+/// the path, which makes up to three bytes of one.
+fn url_component_size(func: &str, source: u64, res_ty: &CelType) -> NodeSize {
+    let factor = if func == "getEscapedPath" { 3 } else { 1 };
+    let mut out = NodeSize::from_type(res_ty);
+    out.size = out.size.min(source.saturating_mul(factor));
+    out
+}
+
 fn type_iter_worst_case_size(ty: &CelType) -> u64 {
     match unwrap_optional_type(ty) {
         CelType::List(ls) => worst_case_size(&ls.elem),
@@ -3831,6 +3841,7 @@ impl<'a> StaticCostEstimator<'a> {
             | "charAt" | "contains" | "indexOf" | "lastIndexOf" | "split" | "format" => {
                 self.estimate_string_method_op(target, func, arg_ids, recv_ns, arg0_ns)
             }
+            "includes" => self.estimate_includes_op(target, arg_ids, recv_ns, arg0_ns),
             "join"
             | "distinct"
             | "reverse"
@@ -3905,8 +3916,23 @@ impl<'a> StaticCostEstimator<'a> {
             "bytes" | "url" if !target.is_present() && arg_ids.len() == 1 => {
                 (1, NodeSize::leaf(arg0_ns.size))
             }
+            "getScheme" | "getHost" | "getHostname" | "getPort" | "getEscapedPath" | "getQuery"
+                if self.is_url_call(target) =>
+            {
+                (1, url_component_size(func, recv_ns.size, res_ty))
+            }
             _ => (1, NodeSize::from_type(res_ty)),
         }
+    }
+
+    /// Whether `id` is `url(...)` itself. Any other URL (a list element, an
+    /// optional) may have the size of its opaque type, which bounds nothing.
+    fn is_url_call(&self, id: ExprId) -> bool {
+        matches!(
+            self.arena.node(id),
+            Some(Expr::Call { target, func, .. })
+                if !target.is_present() && self.arena.str_at(func) == "url"
+        )
     }
 
     fn estimate_size_op(
@@ -4161,6 +4187,33 @@ impl<'a> StaticCostEstimator<'a> {
             }
             _ => (str_cost, NodeSize::leaf(1)),
         }
+    }
+
+    /// `includes`: a scan like `indexOf` when the receiver is a list, one
+    /// equality comparison otherwise.
+    fn estimate_includes_op(
+        &self,
+        target: ExprId,
+        arg_ids: &[ExprId],
+        recv_ns: NodeSize,
+        arg0_ns: NodeSize,
+    ) -> (u64, NodeSize) {
+        let (scan, _) = self.estimate_index_of_op(target, arg_ids, recv_ns, arg0_ns);
+        let mut eq = 0u64;
+        if let Some(&wanted) = arg_ids.first() {
+            let wanted_types = self.reachable_types(wanted);
+            for recv in self.reachable_types(target) {
+                for &w in &wanted_types {
+                    eq = eq.max(Self::reachable_pair_elem_eq_cost(
+                        recv,
+                        Some(recv_ns),
+                        w,
+                        Some(arg0_ns),
+                    ));
+                }
+            }
+        }
+        (scan.max(eq.saturating_add(2)), NodeSize::leaf(1))
     }
 
     fn estimate_string_method_op(

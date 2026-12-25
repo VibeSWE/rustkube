@@ -4632,28 +4632,34 @@ fn r2_p2b_pod_template_drops_disabled_fields() {
         json!({"apiVersion": "v1", "kind": "PodTemplate", "metadata": {"name": "pt-p2b"},
         "template": {"spec": {
             "containers": [{"name": "c", "image": "nginx"}],
+            "schedulingGroup": {"podGroupName": "g"},
             "volumes": [{"name": "v", "emptyDir": {"mode": 420}}]
         }}}),
     );
     assert_eq!(c, 201, "{pt}");
     assert_eq!(pt["metadata"]["generation"], 1, "{pt}");
     assert!(
-        pt["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
-        "emptyDir.mode must be dropped on create: {pt}"
+        pt["template"]["spec"]["schedulingGroup"].is_null(),
+        "schedulingGroup must be dropped on create: {pt}"
+    );
+    // `EmptyDirVolumeMode` is on by default since v1.38.
+    assert_eq!(
+        pt["template"]["spec"]["volumes"][0]["emptyDir"]["mode"], 420,
+        "{pt}"
     );
 
-    // PUT adding disabled `emptyDir.mode: 420` drops it before generation comparison -> generation stays 1.
+    // PUT adding the gated-off `schedulingGroup` drops it before generation comparison -> generation stays 1.
     let mut put = pt;
-    put["template"]["spec"]["volumes"][0]["emptyDir"]["mode"] = json!(420);
+    put["template"]["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
     let (c, pt2) = req(&a, Method::Put, &format!("{PTMPLS}/pt-p2b"), put);
     assert_eq!(c, 200, "{pt2}");
     assert_eq!(
         pt2["metadata"]["generation"], 1,
-        "dropped emptyDir.mode must not bump generation: {pt2}"
+        "dropped schedulingGroup must not bump generation: {pt2}"
     );
     assert!(
-        pt2["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
-        "emptyDir.mode must be dropped on update: {pt2}"
+        pt2["template"]["spec"]["schedulingGroup"].is_null(),
+        "schedulingGroup must be dropped on update: {pt2}"
     );
 }
 
@@ -5429,6 +5435,11 @@ fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
     )
     .expect("generate ca");
     let cert_pem = ca.cert_pem();
+    let other_ca = rk_authn::ClusterCa::generate(
+        &rk_authn::CaBootstrapConfig::default(),
+        &rk_authn::SystemClock,
+    )
+    .expect("generate the second ca");
 
     // Discovery exposes both clustertrustbundles and podcertificaterequests on certificates.k8s.io/v1.
     let (c, disc) = req(&a, Method::Get, "/apis/certificates.k8s.io/v1", Value::Null);
@@ -5471,6 +5482,21 @@ fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
     let (c, created) = req(&a, Method::Post, ctbs, signer_ctb);
     assert_eq!(c, 201, "{created}");
     assert_eq!(created["metadata"]["name"], "example.com:signer:bundle-1");
+
+    // v1.38 `clustertrustbundle` strategy: generation starts at 1 and a spec
+    // change bumps it; a metadata change does not.
+    assert_eq!(created["metadata"]["generation"], 1, "{created}");
+    let one = format!("{ctbs}/example.com:signer:bundle-1");
+    let mut relabel = created;
+    relabel["metadata"]["labels"]["env"] = json!("test");
+    let (c, relabelled) = req(&a, Method::Put, &one, relabel);
+    assert_eq!(c, 200, "{relabelled}");
+    assert_eq!(relabelled["metadata"]["generation"], 1, "{relabelled}");
+    let mut two_certs = relabelled;
+    two_certs["spec"]["trustBundle"] = json!(format!("{cert_pem}{}", other_ca.cert_pem()));
+    let (c, created) = req(&a, Method::Put, &one, two_certs);
+    assert_eq!(c, 200, "{created}");
+    assert_eq!(created["metadata"]["generation"], 2, "{created}");
 
     // Signer prefix mismatch is rejected.
     let wrong_prefix = json!({

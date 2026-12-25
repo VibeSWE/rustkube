@@ -1841,7 +1841,7 @@ fn service_columns_use_upstream_swagger_docs() {
     );
     assert_eq!(
         cols[4].description,
-        "The list of ports that are exposed by this service. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies"
+        "ports is the list of ports that are exposed by this service. More info: https://kubernetes.io/docs/concepts/services-networking/service/#virtual-ips-and-service-proxies"
     );
     assert_eq!((cols[6].name, cols[6].priority), ("Selector", 1));
     assert!(
@@ -2212,7 +2212,7 @@ fn corpus_meta(name: &str, namespace: Option<&str>) -> ObjectMeta {
     }
 }
 
-/// Extended corpus round-trip across EVERY built-in Kubernetes v1.37.3 API
+/// Extended corpus round-trip across EVERY built-in Kubernetes API
 /// group-version (Phase-1 + Phase-2 `rk-api-groups-rest`): JSON (Strict) +
 /// `k8s\0` Protobuf round-trip + `Message::GVK` verification for representative
 /// objects from all 28 served group-versions.
@@ -2413,7 +2413,7 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
     };
     assert_object_roundtrip(&wl, "scheduling.k8s.io", "v1alpha3", "Workload");
 
-    // 13. batch/v1 (including cross-group reference into scheduling/v1alpha3)
+    // 13. batch/v1 (including cross-group reference into scheduling/v1)
     let job = rk_api_batch::Job {
         type_meta: rk_api_batch::Job::type_meta(),
         metadata: corpus_meta("pi", Some("default")),
@@ -2423,9 +2423,9 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
             backoff_limit: Some(6),
             scheduling: Some(Box::new(rk_api_batch::JobSchedulingConfiguration {
                 scheduling_policy: Some(Box::new(
-                    rk_api_scheduling::scheduling_v1alpha3::WorkloadPodGroupSchedulingPolicy {
+                    rk_api_scheduling::scheduling_v1::WorkloadPodGroupSchedulingPolicy {
                         gang: Some(Box::new(
-                            rk_api_scheduling::scheduling_v1alpha3::WorkloadPodGroupGangSchedulingPolicy {
+                            rk_api_scheduling::scheduling_v1::WorkloadPodGroupGangSchedulingPolicy {
                                 min_count: Some(2),
                             },
                         )),
@@ -2648,19 +2648,6 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
         &claim_v1beta2,
         "resource.k8s.io",
         "v1beta2",
-        "ResourceClaim",
-    );
-
-    let claim_v1beta1 = rk_api_resource::resource_v1beta1::ResourceClaim {
-        type_meta: rk_api_resource::resource_v1beta1::ResourceClaim::type_meta(),
-        metadata: corpus_meta("gpu-claim-b1", Some("default")),
-        spec: rk_api_resource::resource_v1beta1::ResourceClaimSpec::default(),
-        status: rk_api_resource::resource_v1beta1::ResourceClaimStatus::default(),
-    };
-    assert_object_roundtrip(
-        &claim_v1beta1,
-        "resource.k8s.io",
-        "v1beta1",
         "ResourceClaim",
     );
 
@@ -2931,8 +2918,8 @@ fn all_builtin_v137_groups_json_and_protobuf_roundtrip() {
     };
     assert_object_roundtrip(&apisvc, "apiregistration.k8s.io", "v1", "APIService");
 
-    // 23-30. Remaining 8 group-versions from Kubernetes v1.37.3 discovery
-    // (complete 36/36 coverage).
+    // 23-30. Remaining 8 group-versions from Kubernetes v1.38.0 discovery
+    // (complete 35/35 coverage).
     let ctb_beta = rk_api_certificates::certificates_v1beta1::ClusterTrustBundle {
         type_meta: rk_api_certificates::certificates_v1beta1::ClusterTrustBundle::type_meta(),
         metadata: corpus_meta("example.com:beta-root", None),
@@ -3139,15 +3126,15 @@ fn extract_golden_step_stdout_object<'a>(doc: &'a str, step_id: &str) -> &'a str
 
 /// Discovery group/version catalog built from every generated `rk-api-*` crate
 /// matches:
-/// 1. ALL 36/36 group-versions (35 named + core `v1`) and 100 served kinds in
-///    pinned Kubernetes v1.37.3 `api/discovery/apis.json`, with exact upstream
+/// 1. ALL 35/35 group-versions (34 named + core `v1`) and 97 served kinds in
+///    pinned Kubernetes v1.38.0 `api/discovery/apis.json`, with exact upstream
 ///    version priority order and `preferredVersion` per group; AND
-/// 2. The exact K3s v1.37.3 default-served `/apis` `APIGroupList` golden
-///    (`tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json`),
+/// 2. The exact K3s v1.38.0 default-served `/apis` `APIGroupList` golden
+///    (`tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster/discovery/kubectl-1.38.json`),
 ///    group list, group order, version order (including `autoscaling/v2` before
 ///    `autoscaling/v1`), and `preferredVersion` per group.
 #[test]
-fn discovery_group_versions_match_k8s_v137_and_k3s() {
+fn discovery_group_versions_match_k8s_v138_and_k3s() {
     use rk_api_meta::schema::KindEntry;
     use std::collections::BTreeSet;
 
@@ -3333,12 +3320,6 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
             &rk_api_resource::resource_v1beta2::NAMES,
         ),
         (
-            rk_api_resource::resource_v1beta1::GROUP,
-            rk_api_resource::resource_v1beta1::VERSION,
-            &rk_api_resource::resource_v1beta1::KINDS,
-            &rk_api_resource::resource_v1beta1::NAMES,
-        ),
-        (
             rk_api_resource::resource_v1alpha3::GROUP,
             rk_api_resource::resource_v1alpha3::VERSION,
             &rk_api_resource::resource_v1alpha3::KINDS,
@@ -3393,9 +3374,9 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
         }
     }
 
-    // Exact 36/36 group-versions from pinned Kubernetes v1.37.3
+    // Exact 35/35 group-versions from pinned Kubernetes v1.38.0
     // `api/discovery/apis.json` (+ core `v1`).
-    let k8s_v137_all_gvs: BTreeSet<String> = [
+    let k8s_v138_all_gvs: BTreeSet<String> = [
         "admissionregistration.k8s.io/v1",
         "admissionregistration.k8s.io/v1alpha1",
         "admissionregistration.k8s.io/v1beta1",
@@ -3423,7 +3404,6 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
         "rbac.authorization.k8s.io/v1",
         "resource.k8s.io/v1",
         "resource.k8s.io/v1alpha3",
-        "resource.k8s.io/v1beta1",
         "resource.k8s.io/v1beta2",
         "scheduling.k8s.io/v1",
         "scheduling.k8s.io/v1alpha3",
@@ -3437,12 +3417,12 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     .map(ToOwned::to_owned)
     .collect();
     assert_eq!(
-        gvs, k8s_v137_all_gvs,
-        "generated group-versions must match all 36/36 pinned Kubernetes v1.37.3 discovery GVs"
+        gvs, k8s_v138_all_gvs,
+        "generated group-versions must match all 35/35 pinned Kubernetes v1.38.0 discovery GVs"
     );
-    assert_eq!(total_kinds, 100, "expected all 100 served built-in kinds");
+    assert_eq!(total_kinds, 97, "expected all 97 served built-in kinds");
 
-    // Build the full 36-GV discovery catalog with upstream version priority
+    // Build the full 35-GV discovery catalog with upstream version priority
     // ordering (highest GA > beta > alpha) and verify every multi-version group.
     let mut by_group: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for &(group, version, _, _) in tables {
@@ -3465,7 +3445,7 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     );
     assert_eq!(
         by_group["resource.k8s.io"],
-        vec!["v1", "v1beta2", "v1beta1", "v1alpha3"]
+        vec!["v1", "v1beta2", "v1alpha3"]
     );
     assert_eq!(
         by_group["scheduling.k8s.io"],
@@ -3474,10 +3454,10 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     assert_eq!(by_group["storagemigration.k8s.io"], vec!["v1", "v1beta1"]);
 
     // Verify the generated default-served `/apis` discovery document matches
-    // K3s v1.37.3 `kubectl get --raw /apis` golden verbatim (group list,
+    // K3s v1.38.0 `kubectl get --raw /apis` golden verbatim (group list,
     // group order, version order, AND preferredVersion per group!).
     let k3s_golden_file = include_str!(
-        "../../../tools/kubectl-skew-harness/golden/k3s-v1.37.3/full-cluster/discovery/kubectl-1.37.json"
+        "../../../tools/kubectl-skew-harness/golden/k3s-v1.38.0/full-cluster/discovery/kubectl-1.38.json"
     );
     let raw_apis_json = extract_golden_step_stdout_object(k3s_golden_file, "raw-apis");
     let mut gw = Vec::new();
@@ -3546,10 +3526,10 @@ fn discovery_group_versions_match_k8s_v137_and_k3s() {
     };
     assert_eq!(
         default_doc, k3s_golden_doc,
-        "generated default discovery APIGroupList must match K3s v1.37.3 golden verbatim"
+        "generated default discovery APIGroupList must match K3s v1.38.0 golden verbatim"
     );
 
-    // Round-trip the full 36-GV `APIGroupList` (all 23 named groups).
+    // Round-trip the full 35-GV `APIGroupList` (all 23 named groups).
     let full_groups: Vec<rk_api_meta::APIGroup> = by_group
         .into_iter()
         .map(|(name, versions)| {

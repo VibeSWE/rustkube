@@ -2251,7 +2251,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             vol_dir.join("config.env"),
-            "# comment\nFOO=bar\nQUOTED=\"baz\"\n",
+            "# comment\nFOO='bar'\nQUOTED='baz'\n",
         )
         .unwrap();
 
@@ -2535,6 +2535,7 @@ mod tests {
             seccomp_profile: Some(Box::new(v1::SeccompProfile {
                 type_: "RuntimeDefault".to_owned(),
                 localhost_profile: None,
+                ..v1::SeccompProfile::default()
             })),
             ..v1::PodSecurityContext::default()
         }));
@@ -2561,6 +2562,7 @@ mod tests {
                     seccomp_profile: Some(Box::new(v1::SeccompProfile {
                         type_: "Localhost".to_owned(),
                         localhost_profile: Some("profiles/audit.json".to_owned()),
+                        ..v1::SeccompProfile::default()
                     })),
                     ..v1::SecurityContext::default()
                 })),
@@ -2585,6 +2587,7 @@ mod tests {
             .seccomp_profile = Some(Box::new(v1::SeccompProfile {
             type_: "Localhost".to_owned(),
             localhost_profile: Some("../escape.json".to_owned()),
+            ..v1::SeccompProfile::default()
         }));
         assert!(security_config(&pod, &bad_ctr, &img).is_err());
     }
@@ -2602,10 +2605,12 @@ mod tests {
             v1::SeccompProfile {
                 type_: "RuntimeDefault".to_owned(),
                 localhost_profile: None,
+                ..v1::SeccompProfile::default()
             },
             v1::SeccompProfile {
                 type_: "Localhost".to_owned(),
                 localhost_profile: Some("profiles/deny-mount.json".to_owned()),
+                ..v1::SeccompProfile::default()
             },
         ] {
             let mut pod = v1::Pod::default();

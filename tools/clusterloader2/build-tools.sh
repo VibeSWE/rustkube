@@ -66,7 +66,7 @@ fi
 if [ "$SKIP_KUBEMARK" = 0 ] && [ ! -x "$OUT/kubemark" ]; then
   say "kubemark @ kubernetes $K8S_VERSION"
   git clone -q --depth 1 --branch "$K8S_VERSION" https://github.com/kubernetes/kubernetes "$W/k8s"
-  # The release's own version stamp, so the hollow nodes report v1.37.4 like the kind node image.
+  # The release's own version stamp, so the hollow nodes report v1.38.0 like the kind node image.
   ldf="-X k8s.io/component-base/version.gitVersion=$K8S_VERSION -X k8s.io/client-go/pkg/version.gitVersion=$K8S_VERSION"
   ( cd "$W/k8s" && go build -ldflags "$ldf" -o "$OUT/kubemark" ./cmd/kubemark ) || { echo "kubemark build failed"; exit 4; }
   echo "kubernetes $K8S_VERSION $(git -C "$W/k8s" rev-parse HEAD)" > "$OUT/kubemark.version"

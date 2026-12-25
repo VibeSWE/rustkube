@@ -1,6 +1,7 @@
 //! Graceful termination: `preStop` bounded by the grace period, `SIGTERM`,
 //! `SIGKILL` escalation, final status and API deletion.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
@@ -171,6 +172,22 @@ pub fn draining(secs: u64) -> ContainerScript {
         .with_exec(move |_| (Duration::from_secs(secs), 0, String::new()))
 }
 
+/// `SIGTERM` ignored; the first exec takes a minute, every later one 1 s: a
+/// `preStop` hook that only a second run finishes in time.
+pub fn blocking_once() -> ContainerScript {
+    let ran = AtomicBool::new(false);
+    ContainerScript::default()
+        .ignoring_sigterm()
+        .with_exec(move |_| {
+            let secs = if ran.swap(true, Ordering::Relaxed) {
+                1
+            } else {
+                60
+            };
+            (Duration::from_secs(secs), 0, String::new())
+        })
+}
+
 /// [`shutdown_armed_web`] for pod `p` (named `web`), each `(container,
 /// seconds)` of `hooks` scripted with [`draining`].
 pub async fn shutdown_armed(p: &v1::Pod, hooks: &[(&str, u64)]) -> Armed {
@@ -281,17 +298,14 @@ async fn a_shutdown_replacing_a_kill_still_waiting_on_its_inventory_keeps_the_ho
     h.kubelet.shutdown().await;
 }
 
-/// Audit F349-1, the other side: a shutdown arriving while the hook already
-/// runs re-kills with the group grace and never runs it again.
+/// The other side: a shorter grace arriving while the hook runs cancels it
+/// and runs it again within the new grace (upstream v1.38,
+/// kubernetes#113883; e2e `should cancel and rerun a blocking exec PreStop
+/// hook`). The stop comes after the rerun and gets what the hook left.
 #[tokio::test(start_paused = true)]
-async fn a_shutdown_during_pre_stop_never_reruns_the_hook() {
+async fn a_shutdown_during_pre_stop_cancels_and_reruns_the_hook() {
     let (h, _uid, _handle, tx) = shutdown_armed_web(300).await;
-    h.rt.script(
-        "app",
-        ContainerScript::default()
-            .ignoring_sigterm()
-            .with_exec(|_| (Duration::from_secs(60), 0, String::new())),
-    );
+    h.rt.script("app", blocking_once());
     h.api
         .delete::<v1::Pod>("default", "web", None)
         .expect("delete");
@@ -301,18 +315,57 @@ async fn a_shutdown_during_pre_stop_never_reruns_the_hook() {
     .await;
     tx.send(true).await.expect("announce");
     wait_until("capped re-kill", Duration::from_secs(10), || {
-        h.op_index("stop app#0 grace=20s").is_some()
+        h.op_index("stop app#0 grace=19s").is_some()
     })
     .await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(
-        h.ops_matching("exec app /bin/drain").len(),
-        1,
-        "hook re-run: {:?}",
-        h.rt.op_names()
-    );
-    assert_eq!(h.ops_matching("stop app#0").len(), 1);
+    let exec = h.ops_matching("exec app /bin/drain");
+    assert_eq!(exec.len(), 2, "want one rerun: {:?}", h.rt.op_names());
+    let stop = h.ops_matching("stop app#0");
+    assert_eq!(stop.len(), 1, "{:?}", h.rt.op_names());
+    assert!(exec[1].at <= stop[0].at, "stopped before the rerun");
     h.kubelet.shutdown().await;
+}
+
+/// As above with a second, shorter DELETE, which leaves an already finished
+/// hook alone: a hook that ran to its end never runs again.
+#[tokio::test(start_paused = true)]
+async fn a_shorter_delete_reruns_only_an_unfinished_hook() {
+    for (script, want_runs) in [(blocking_once(), 2), (draining(1), 1)] {
+        let h = Harness::start().await;
+        h.rt.script("app", script);
+        let mut p = pod(
+            "web",
+            vec![with_pre_stop(container("app"), &["/bin/drain"])],
+        );
+        p.spec.termination_grace_period_seconds = Some(300);
+        p.metadata.finalizers.push("example.com/hold".to_owned());
+        h.create_pod(&p);
+        running(&h, "web").await;
+        h.api
+            .delete::<v1::Pod>("default", "web", None)
+            .expect("delete");
+        wait_until("preStop running", Duration::from_secs(10), || {
+            !h.ops_matching("exec app /bin/drain").is_empty()
+        })
+        .await;
+        // Past the short hook's end, within the blocked one.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        h.api
+            .delete::<v1::Pod>("default", "web", Some(20))
+            .expect("shorter delete");
+        wait_until("killed", Duration::from_secs(40), || {
+            !h.ops_matching("sigkill").is_empty()
+        })
+        .await;
+        assert_eq!(
+            h.ops_matching("exec app /bin/drain").len(),
+            want_runs,
+            "{:?}",
+            h.rt.op_names()
+        );
+        h.kubelet.shutdown().await;
+    }
 }
 
 /// Audit F349-2: a retried disruption kill takes the effective grace
@@ -382,11 +435,11 @@ fn two_app_pod(grace: i64) -> v1::Pod {
 /// Audit F349-R2-1: `preStop` is owed per container. Two apps with a 300 s
 /// grace are deleted with `b`'s `Killing` event write held: since F-349
 /// r4 the event never delays a kill, so both hooks are dispatched at once
-/// (`a`'s long, `b`'s short). A 20 s node shutdown then replaces the kill,
-/// optionally after its own inventory failed: neither hook runs again;
-/// each runs exactly once, before its stop (upstream evaluates each
-/// running container separately, `kuberuntime_container.go:895-898,
-/// 932-961`; the claim is per container ID in the worker).
+/// (`a`'s long, `b`'s short). A 20 s node shutdown then replaces the kill
+/// once `b`'s hook is done, optionally after its own inventory failed:
+/// `a`'s unfinished hook starts over, `b`'s finished one does not, and each
+/// comes before its container's last stop (upstream evaluates each running
+/// container separately, `kuberuntime_container.go:895-898, 932-961`).
 async fn each_container_keeps_its_own_hook(replacement_inventory_fails: bool) {
     let (h, uid, _handle, tx) = shutdown_armed(&two_app_pod(300), &[("a", 60), ("b", 1)]).await;
     h.api
@@ -394,9 +447,8 @@ async fn each_container_keeps_its_own_hook(replacement_inventory_fails: bool) {
     h.api
         .delete::<v1::Pod>("default", "web", None)
         .expect("delete");
-    wait_until("both hooks dispatched", Duration::from_secs(10), || {
-        !h.ops_matching("exec a /bin/drain-a").is_empty()
-            && !h.ops_matching("exec b /bin/drain-b").is_empty()
+    wait_until("b's hook done", Duration::from_secs(10), || {
+        !h.ops_matching("exec a /bin/drain-a").is_empty() && !h.ops_matching("stop b#0").is_empty()
     })
     .await;
     assert!(
@@ -409,23 +461,23 @@ async fn each_container_keeps_its_own_hook(replacement_inventory_fails: bool) {
     }
     tx.send(true).await.expect("announce");
     wait_until("both stopped", Duration::from_secs(60), || {
-        !h.ops_matching("stop a#0").is_empty() && !h.ops_matching("stop b#0").is_empty()
+        !h.ops_matching("stop a#0").is_empty() && h.ops_matching("stop b#0").len() == 2
     })
     .await;
     if replacement_inventory_fails {
         assert_eq!(h.rt.listing_steps_left(&uid), 0);
     }
-    for name in ["a", "b"] {
+    for (name, runs) in [("a", 2), ("b", 1)] {
         let exec = h.ops_matching(&format!("exec {name} /bin/drain-{name}"));
         assert_eq!(
             exec.len(),
-            1,
-            "preStop of {name} ran {} times: {:?}",
-            exec.len(),
+            runs,
+            "preStop runs of {name}: {:?}",
             h.rt.op_names()
         );
         let stop = h.ops_matching(&format!("stop {name}#0"));
-        assert!(exec[0].at <= stop[0].at, "{name}: hook after its stop");
+        let (last_exec, last_stop) = (exec.last().expect("ran"), stop.last().expect("stopped"));
+        assert!(last_exec.at <= last_stop.at, "{name}: hook after its stop");
     }
     h.kubelet.shutdown().await;
 }
@@ -501,17 +553,12 @@ async fn a_zero_grace_delete_during_a_slow_retry_inventory_skips_the_hook() {
 /// Audit F349-R2-3: whether a hook ran is kept apart from whether a stop
 /// was sent. A 20 s node shutdown replaces a deletion kill during `preStop`
 /// (before any stop) and the replacement's inventory fails: after the 1 s
-/// back-off the retry stops `app` with the full 20 s group grace, without
-/// rerunning the hook, and no `SIGKILL` comes early.
+/// back-off the retry runs the cut-off hook again and stops `app` with the
+/// rest of the full 20 s group grace, and no `SIGKILL` comes early.
 #[tokio::test(start_paused = true)]
 async fn a_failed_replacement_inventory_after_pre_stop_keeps_the_shutdown_grace() {
     let (h, uid, _handle, tx) = shutdown_armed_web(300).await;
-    h.rt.script(
-        "app",
-        ContainerScript::default()
-            .ignoring_sigterm()
-            .with_exec(|_| (Duration::from_secs(60), 0, String::new())),
-    );
+    h.rt.script("app", blocking_once());
     h.api
         .delete::<v1::Pod>("default", "web", None)
         .expect("delete");
@@ -530,8 +577,8 @@ async fn a_failed_replacement_inventory_after_pre_stop_keeps_the_shutdown_grace(
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!(
         h.ops_matching("exec app /bin/drain").len(),
-        1,
-        "hook re-run: {:?}",
+        2,
+        "want one rerun: {:?}",
         h.rt.op_names()
     );
     let stop = &h.ops_matching("stop app#0")[0];

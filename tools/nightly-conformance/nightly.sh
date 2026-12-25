@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nightly.sh - RustKube nightly CNCF [Conformance] run (upstream v1.37.4, 462 specs), unattended.
+# nightly.sh - RustKube nightly CNCF [Conformance] run (upstream v1.38.0, 467 specs), unattended.
 #
 # Usage:
 #   nightly.sh --node <ssh-host> [--slices "s00 s01 ..."] [--sha <rev>] [--branch <name>]
@@ -115,7 +115,7 @@ TAG=nightly-$S8
 GSTATS=""
 
 ratchet() { # status pass regressions new
-  local pr="$2/462"; [ "$MODE" = partial ] && pr="$2/partial"
+  local pr="$2/467"; [ "$MODE" = partial ] && pr="$2/partial"
   printf '%s\t%s\t%s\tregressions=%s\tnew=%s\tmode=%s\tstatus=%s\tdir=%s\tqualifying=%s\n' "$DATE" "$S8" "$pr" "$3" "$4" \
     "$([ "$MODE" = full ] && echo full || echo "partial($SLICES)")" "$1" "$(basename "$OUT")" "${QUAL:-0}" >> "$NB/ratchet.log"
 }

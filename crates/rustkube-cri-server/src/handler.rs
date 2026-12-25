@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use rk_csi_node::proto::Message;
-use rk_csi_node::server::{GrpcHandler, decode_request};
+use rk_csi_node::server::{GrpcHandler, MessageStream, decode_request};
 use rk_csi_node::{Code, Status};
 use rk_kubelet::runtime::{ContainerRunState, ImageService, PodRuntime, SandboxInfo};
 
@@ -15,7 +15,7 @@ use crate::identity::{
     LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LabelledContainer, apply_selector,
     list_labelled,
 };
-use crate::policy::{AccessMode, RpcDisposition, classify_method};
+use crate::policy::{AccessMode, LIST_STREAMING_METHODS, RpcDisposition, classify_method};
 use crate::proto;
 
 /// CRI v1 gRPC handler backed by any `rk-kubelet` [`PodRuntime`] and
@@ -220,6 +220,23 @@ fn sandbox_stats_to_proto(sb: &SandboxInfo) -> proto::PodSandboxStats {
 }
 
 impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
+    /// The socket's access policy for `method`, unary or streaming.
+    fn check_access(&self, method: &str) -> Result<(), Status> {
+        match classify_method(self.access_mode, method) {
+            RpcDisposition::PermissionDenied => Err(Status::new(
+                Code::PermissionDenied,
+                format!("CRI RPC {method} is disabled by socket access policy"),
+            )),
+            RpcDisposition::Unimplemented => Err(Status::new(
+                Code::Unimplemented,
+                format!("CRI method {method} is not supported"),
+            )),
+            RpcDisposition::AllowReadOnly
+            | RpcDisposition::AllowLifecycle
+            | RpcDisposition::AllowExecSync => Ok(()),
+        }
+    }
+
     async fn handle_version(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
         let _req: proto::VersionRequest = decode_request(&raw)?;
         let resp = proto::VersionResponse {
@@ -260,14 +277,17 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         Ok(resp.encode_to_vec())
     }
 
-    async fn handle_list_pod_sandbox(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
-        let req: proto::ListPodSandboxRequest = decode_request(&raw)?;
+    pub(crate) async fn pod_sandbox_items(
+        &self,
+        raw: &[u8],
+    ) -> Result<Vec<proto::PodSandbox>, Status> {
+        let req: proto::ListPodSandboxRequest = decode_request(raw)?;
         let sandboxes = self
             .runtime
             .list_sandboxes()
             .await
             .map_err(|e| map_rt_err("list_sandboxes", &e))?;
-        let items = sandboxes
+        Ok(sandboxes
             .iter()
             .filter(|sb| {
                 let Some(f) = &req.filter else {
@@ -284,8 +304,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
                 f.label_selector.is_empty() || labels_match(&sandbox_labels(sb), &f.label_selector)
             })
             .map(sandbox_to_proto)
-            .collect();
-        Ok(proto::ListPodSandboxResponse { items }.encode_to_vec())
+            .collect())
     }
 
     async fn handle_pod_sandbox_status(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
@@ -383,10 +402,13 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             .ok_or_else(|| Status::new(Code::NotFound, format!("container {id:?} not found")))
     }
 
-    async fn handle_list_containers(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
-        let req: proto::ListContainersRequest = decode_request(&raw)?;
+    pub(crate) async fn container_items(
+        &self,
+        raw: &[u8],
+    ) -> Result<Vec<proto::Container>, Status> {
+        let req: proto::ListContainersRequest = decode_request(raw)?;
         let f = req.filter.unwrap_or_default();
-        let containers = self
+        Ok(self
             .select_containers(
                 &f.id,
                 &f.pod_sandbox_id,
@@ -396,8 +418,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             .await?
             .iter()
             .map(container_to_proto)
-            .collect();
-        Ok(proto::ListContainersResponse { containers }.encode_to_vec())
+            .collect())
     }
 
     async fn handle_container_status(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
@@ -419,16 +440,18 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         .encode_to_vec())
     }
 
-    async fn handle_list_container_stats(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
-        let req: proto::ListContainerStatsRequest = decode_request(&raw)?;
+    pub(crate) async fn container_stats_items(
+        &self,
+        raw: &[u8],
+    ) -> Result<Vec<proto::ContainerStats>, Status> {
+        let req: proto::ListContainerStatsRequest = decode_request(raw)?;
         let f = req.filter.unwrap_or_default();
-        let stats = self
+        Ok(self
             .select_containers(&f.id, &f.pod_sandbox_id, None, &f.label_selector)
             .await?
             .iter()
             .map(container_stats_to_proto)
-            .collect();
-        Ok(proto::ListContainerStatsResponse { stats }.encode_to_vec())
+            .collect())
     }
 
     async fn handle_pod_sandbox_stats(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
@@ -459,14 +482,17 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         .encode_to_vec())
     }
 
-    async fn handle_list_pod_sandbox_stats(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
-        let req: proto::ListPodSandboxStatsRequest = decode_request(&raw)?;
+    pub(crate) async fn pod_sandbox_stats_items(
+        &self,
+        raw: &[u8],
+    ) -> Result<Vec<proto::PodSandboxStats>, Status> {
+        let req: proto::ListPodSandboxStatsRequest = decode_request(raw)?;
         let sandboxes = self
             .runtime
             .list_sandboxes()
             .await
             .map_err(|e| map_rt_err("list_sandboxes", &e))?;
-        let stats = sandboxes
+        Ok(sandboxes
             .iter()
             .filter(|sb| {
                 let Some(f) = &req.filter else {
@@ -478,8 +504,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
                 f.label_selector.is_empty() || labels_match(&sandbox_labels(sb), &f.label_selector)
             })
             .map(sandbox_stats_to_proto)
-            .collect();
-        Ok(proto::ListPodSandboxStatsResponse { stats }.encode_to_vec())
+            .collect())
     }
 
     async fn handle_image_status(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
@@ -517,8 +542,8 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         .encode_to_vec())
     }
 
-    async fn handle_list_images(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
-        let req: proto::ListImagesRequest = decode_request(&raw)?;
+    pub(crate) async fn image_items(&self, raw: &[u8]) -> Result<Vec<proto::Image>, Status> {
+        let req: proto::ListImagesRequest = decode_request(raw)?;
         let mut images = Vec::new();
         if let Some(name) = req
             .filter
@@ -552,7 +577,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
                 });
             }
         }
-        Ok(proto::ListImagesResponse { images }.encode_to_vec())
+        Ok(images)
     }
 
     async fn handle_image_fs_info(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
@@ -582,34 +607,20 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
 
 impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
     async fn call(&self, method: &str, request: Bytes) -> Result<Vec<u8>, Status> {
-        match classify_method(self.access_mode, method) {
-            RpcDisposition::PermissionDenied => {
-                return Err(Status::new(
-                    Code::PermissionDenied,
-                    format!("CRI RPC {method} is disabled by socket access policy"),
-                ));
-            }
-            RpcDisposition::Unimplemented => {
-                return Err(Status::new(
-                    Code::Unimplemented,
-                    format!("CRI method {method} is not supported"),
-                ));
-            }
-            RpcDisposition::AllowReadOnly
-            | RpcDisposition::AllowLifecycle
-            | RpcDisposition::AllowExecSync => {}
-        }
+        self.check_access(method)?;
         match method {
             "/runtime.v1.RuntimeService/Version" => self.handle_version(request).await,
             "/runtime.v1.RuntimeService/Status" => self.handle_status(request).await,
             "/runtime.v1.RuntimeService/ListPodSandbox" => {
-                self.handle_list_pod_sandbox(request).await
+                let items = self.pod_sandbox_items(&request).await?;
+                Ok(proto::ListPodSandboxResponse { items }.encode_to_vec())
             }
             "/runtime.v1.RuntimeService/PodSandboxStatus" => {
                 self.handle_pod_sandbox_status(request).await
             }
             "/runtime.v1.RuntimeService/ListContainers" => {
-                self.handle_list_containers(request).await
+                let containers = self.container_items(&request).await?;
+                Ok(proto::ListContainersResponse { containers }.encode_to_vec())
             }
             "/runtime.v1.RuntimeService/ContainerStatus" => {
                 self.handle_container_status(request).await
@@ -618,16 +629,21 @@ impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
                 self.handle_container_stats(request).await
             }
             "/runtime.v1.RuntimeService/ListContainerStats" => {
-                self.handle_list_container_stats(request).await
+                let stats = self.container_stats_items(&request).await?;
+                Ok(proto::ListContainerStatsResponse { stats }.encode_to_vec())
             }
             "/runtime.v1.RuntimeService/PodSandboxStats" => {
                 self.handle_pod_sandbox_stats(request).await
             }
             "/runtime.v1.RuntimeService/ListPodSandboxStats" => {
-                self.handle_list_pod_sandbox_stats(request).await
+                let stats = self.pod_sandbox_stats_items(&request).await?;
+                Ok(proto::ListPodSandboxStatsResponse { stats }.encode_to_vec())
             }
             "/runtime.v1.ImageService/ImageStatus" => self.handle_image_status(request).await,
-            "/runtime.v1.ImageService/ListImages" => self.handle_list_images(request).await,
+            "/runtime.v1.ImageService/ListImages" => {
+                let images = self.image_items(&request).await?;
+                Ok(proto::ListImagesResponse { images }.encode_to_vec())
+            }
             "/runtime.v1.ImageService/ImageFsInfo" => self.handle_image_fs_info(request).await,
             "/runtime.v1.RuntimeService/RunPodSandbox" => {
                 self.handle_run_pod_sandbox(request).await
@@ -655,5 +671,14 @@ impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
                 format!("CRI method {method} is not supported"),
             )),
         }
+    }
+
+    fn is_streaming(&self, method: &str) -> bool {
+        LIST_STREAMING_METHODS.contains(&method)
+    }
+
+    async fn call_streaming(&self, method: &str, request: Bytes) -> Result<MessageStream, Status> {
+        self.check_access(method)?;
+        self.stream_list(method, &request).await
     }
 }

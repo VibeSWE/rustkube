@@ -1,6 +1,6 @@
 //! `DefaultStorageClass` built-in admission plugin.
 //!
-//! Exact port of upstream Kubernetes v1.37.3
+//! Exact port of upstream Kubernetes v1.38.0
 //! `plugin/pkg/admission/storage/storageclass/setdefault/admission.go`:
 //!
 //! * On `PersistentVolumeClaim` `Create` (no subresource):

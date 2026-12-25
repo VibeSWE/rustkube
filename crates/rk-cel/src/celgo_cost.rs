@@ -154,7 +154,8 @@ struct Coster<'a> {
     locals: Vec<Local<'a>>,
 }
 
-/// `isScalar`: a type whose size is 1 whatever the value.
+/// `isScalar`: a type whose size is 1 whatever the value (a type itself since
+/// cel-go v0.33, so `type(a) == type(b)` has a bounded cost).
 fn is_scalar(ty: &CelType) -> bool {
     match ty {
         CelType::Bool
@@ -162,6 +163,7 @@ fn is_scalar(ty: &CelType) -> bool {
         | CelType::Duration
         | CelType::Int
         | CelType::Timestamp
+        | CelType::Type
         | CelType::Uint => true,
         CelType::Optional(inner) => is_scalar(inner),
         _ => false,
@@ -721,6 +723,12 @@ impl<'a> Coster<'a> {
                 (cost, None)
             }
             ("url", None, 1) => (traverse(size(0)), Some(size(0))),
+            // A component of the URL is no longer than the URL.
+            ("getScheme" | "getHostname" | "getHost" | "getPort" | "getQuery", Some(sz), _) => {
+                (1, Some(sz))
+            }
+            // Percent-encoding makes up to three characters of one.
+            ("getEscapedPath", Some(sz), _) => (1, Some(sz.mul(Size { min: 1, max: 3 }))),
             ("lowerAscii" | "upperAscii" | "substring" | "trim", Some(sz), _) => {
                 (traverse(sz), Some(sz))
             }

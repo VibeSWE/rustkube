@@ -4,14 +4,14 @@
 Only `mode=full status=complete qualifying=1` lines count (policy 19: a run is qualifying only when its
 binaries verified against the policy-18 RC manifest for that commit; older lines without the field
 never count).
-  conformance-70 : the last 2 consecutive full nightlies both have regressions=0 (and pass >= 324/462).
-  conformance-100: the last 2 consecutive full runs are on the SAME build (sha8) and both are 462/462.
+  conformance-70 : the last 2 consecutive full nightlies both have regressions=0 (and pass >= 327/467).
+  conformance-100: the last 2 consecutive full runs are on the SAME build (sha8) and both are 467/467.
 Writes <nightly-dir>/gates.txt, appends a "Gates" section to the summary, prints one line."""
 import os
 import sys
 
-TOTAL = 462
-MIN_70 = 324
+TOTAL = 467
+MIN_70 = 327
 
 
 def load_runs(nb):
@@ -46,9 +46,9 @@ def evaluate(runs):
         best = max((r["pass"] for r in runs), default=0)
         latest = runs[-1]["pass"] if runs else 0
         why100 = (f"not yet (latest full run {latest}/{TOTAL}, best {best}/{TOTAL}; "
-                  "needs 2 consecutive 462/462 full runs on the same build")
+                  "needs 2 consecutive 467/467 full runs on the same build")
         if best < TOTAL:
-            why100 += "; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists"
+            why100 += "; 467 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists"
         why100 += ")"
     return why70, why100
 

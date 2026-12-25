@@ -139,7 +139,6 @@ fn all_tables() -> Vec<Table> {
         rk_api_rbac::rbac_v1,
         rk_api_resource::resource_v1,
         rk_api_resource::resource_v1alpha3,
-        rk_api_resource::resource_v1beta1,
         rk_api_resource::resource_v1beta2,
         rk_api_scheduling::scheduling_v1,
         rk_api_scheduling::scheduling_v1alpha3,

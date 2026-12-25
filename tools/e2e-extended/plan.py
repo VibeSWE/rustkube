@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Extended upstream e2e selection + sharding for .github/workflows/e2e-extended.yml.
 
-Picks the non-[Conformance] upstream kubernetes/kubernetes e2e.test v1.37.4 specs that a
-production cluster should pass (the 462 [Conformance] specs have their own workflow), splits them
+Picks the non-[Conformance] upstream kubernetes/kubernetes e2e.test v1.38.0 specs that a
+production cluster should pass (the 467 [Conformance] specs have their own workflow), splits them
 into N shards and writes, per shard, an exact-match ginkgo --focus regex. The same shard files drive
 the RustKube run (tools/nightly-conformance/nightly-2n.sh --focus) and the upstream kind baseline
 (run-upstream-kind.sh), so both sides run exactly the same specs.
@@ -12,7 +12,7 @@ Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list
             specs, plus the production-relevant [Feature:*] allowlist (FEATURE_ALLOW)
   slow      the [Slow] specs that otherwise pass the default filters
   features  opt-in production [Feature:*] probe tier (FEATURE_PROBES: DRA, InPlacePodVerticalScaling,
-            LoadBalancer, VolumeAttributesClass, UserNamespacesSupport, SupplementalGroupsPolicy)
+            LoadBalancer, VolumeAttributesClass, UserNamespacesSupport)
   all       default + slow
 Always excluded: [Conformance], [Disruptive], [Flaky], [Alpha], [Feature:OffByDefault],
 [Provider:*] (cloud-provider bound; they skip under --provider=skeleton anyway), Windows, and every
@@ -44,12 +44,10 @@ FEATURE_ALLOW = frozenset({
     "InPlacePodVerticalScaling",
     "VolumeAttributesClass",
     "UserNamespacesSupport",
-    "SupplementalGroupsPolicy",
     "EnvFiles",
     "SCTPConnectivity",
     "LocalhostNodePorts",
     "StorageCapacityScoring",
-    "PodLevelResources",
 })
 # Opt-in [Feature:*] probe tier (`--tier features`): features already implemented (or partially
 # implemented) in RustKube that are probed side-by-side against upstream kind before graduating

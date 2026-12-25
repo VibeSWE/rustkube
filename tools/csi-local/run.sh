@@ -2,7 +2,7 @@
 # Release gate of build-graph node `rk-csi-local`: built-in
 # local.csi.rustkube.io provisioner + `local-path` StorageClass shim, proven
 # against the shipped release `rustkube-server-single` with pinned kubectl
-# v1.37.4 (docs/build-graph/graph.yaml).
+# v1.38.0 (docs/build-graph/graph.yaml).
 #
 # Usage:
 #   tools/csi-local/run.sh                       # builds rustkube (tools/lib/build-rk.sh)

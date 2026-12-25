@@ -1,6 +1,6 @@
 # Representative rerun subset of the 320 sig-storage gaps of extended e2e run 48452876135 (wave5 @21355013):
 # up to one spec per (failure signature, driver / volume type) cluster, plus the gap-skips. Exact
-# e2e.test v1.37.4 --list-tests names. tools/storage-e2e/plan.py --intree-names; triage in the W1 report.
+# e2e.test v1.38.0 --list-tests names. tools/storage-e2e/plan.py --intree-names; triage in the W1 report.
 [sig-storage] CSI Mock fsgroup as mount option Delegate FSGroup to CSI driver [LinuxOnly] should not pass FSGroup to CSI driver if it is set in pod and driver supports VOLUME_MOUNT_GROUP
 [sig-storage] CSI Mock honor pv reclaim policy CSI honor pv reclaim policy changes using mock driver should honor pv reclaim policy after it is changed from deleted to retain
 [sig-storage] CSI Mock PVC Unused Condition [FeatureGate:PersistentVolumeClaimUnusedSinceTime] should set Unused=False when a running pod references the PVC [Beta]

@@ -1,5 +1,5 @@
 //! `apps/v1` validation: ports of `k8s.io/kubernetes/pkg/apis/apps/validation`
-//! (Kubernetes v1.37.3) for Deployment, ReplicaSet, DaemonSet and
+//! (Kubernetes v1.38.0) for Deployment, ReplicaSet, DaemonSet and
 //! StatefulSet, plus the
 //! `apps/v1` strategy rule that `spec.selector` is immutable.
 //!
@@ -25,7 +25,7 @@ use rk_api_core::validation::{
 };
 use rk_api_meta::IntOrString;
 use rk_api_meta::Quantity;
-use rk_api_meta::generated::meta_v1::LabelSelector;
+use rk_api_meta::generated::meta_v1::{LabelSelector, ObjectMeta};
 
 use crate::apps_v1::{
     ControllerRevision, DaemonSet, DaemonSetUpdateStrategy, Deployment, DeploymentStrategy,
@@ -302,6 +302,18 @@ fn validate_selector_immutable(
     }
 }
 
+/// `validateDelegationAnnotationsUpdate` of Deployments and ReplicaSets, on
+/// the main resource and `/status`.
+#[must_use]
+pub fn delegation_immutable(new: &ObjectMeta, old: &ObjectMeta) -> ErrorList {
+    validate_delegation_annotations_update(
+        new,
+        old,
+        &DELEGATION_ANNOTATIONS,
+        &metadata_path().child("annotations"),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Deployment.
 // ---------------------------------------------------------------------------
@@ -370,6 +382,11 @@ fn validate_deployment_strategy(s: &DeploymentStrategy, path: &FieldPath) -> Err
 pub fn validate_deployment(d: &Deployment) -> ErrorList {
     let mut errs = validate_object_meta(&d.metadata, true, name_is_dns_subdomain, &metadata_path());
     errs.append(validate_deployment_spec(d, PodValidationOptions::TEMPLATE));
+    errs.append(validate_delegation_annotations(
+        &d.metadata,
+        None,
+        &metadata_path().child("annotations"),
+    ));
     errs
 }
 
@@ -424,6 +441,7 @@ pub fn validate_deployment_update(new: &Deployment, old: &Deployment) -> ErrorLi
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
     let opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
     errs.append(validate_deployment_spec(new, opts));
+    errs.append(delegation_immutable(&new.metadata, &old.metadata));
     errs.append(validate_selector_immutable(
         new.spec.selector.as_deref(),
         old.spec.selector.as_deref(),
@@ -445,6 +463,11 @@ pub fn validate_replica_set(rs: &ReplicaSet) -> ErrorList {
     errs.append(validate_replica_set_spec(
         rs,
         PodValidationOptions::TEMPLATE,
+    ));
+    errs.append(validate_delegation_annotations(
+        &rs.metadata,
+        None,
+        &metadata_path().child("annotations"),
     ));
     errs
 }
@@ -477,6 +500,7 @@ fn validate_replica_set_spec(rs: &ReplicaSet, opts: PodValidationOptions) -> Err
 #[must_use]
 pub fn validate_replica_set_update(new: &ReplicaSet, old: &ReplicaSet) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(delegation_immutable(&new.metadata, &old.metadata));
     let opts = PodValidationOptions::for_pod_template_update(&old.spec.template);
     errs.append(validate_replica_set_spec(new, opts));
     errs.append(validate_selector_immutable(
@@ -737,9 +761,9 @@ pub fn validate_controller_revision_update(
 // StatefulSet.
 // ---------------------------------------------------------------------------
 
-/// `StatefulSetRecreateStrategy` feature gate in the v1.37 default gate set
-/// (alpha, off): `updateStrategy.type: Recreate` is rejected.
-pub const STATEFUL_SET_RECREATE_STRATEGY: bool = false;
+/// `StatefulSetRecreateStrategy` feature gate in the v1.38 default gate set
+/// (beta, on): `updateStrategy.type: Recreate` is accepted.
+pub const STATEFUL_SET_RECREATE_STRATEGY: bool = true;
 
 /// `StatefulSetValidationOptions` (the registry strategy's choices).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1230,8 +1254,7 @@ fn validate_stateful_set_spec(
 /// `activeDeadlineSeconds`.
 ///
 /// Known gap: the claim templates' `dataSource` / `dataSourceRef` are not
-/// validated, and an immutable `volumeClaimTemplates` change reports its
-/// bad value omitted rather than `json.Marshal`ed.
+/// validated.
 #[must_use]
 pub fn validate_stateful_set(ss: &StatefulSet) -> ErrorList {
     let mut errs = validate_object_meta(&ss.metadata, true, name_is_dns_label, &metadata_path());
@@ -1267,17 +1290,19 @@ pub fn validate_stateful_set_update(new: &StatefulSet, old: &StatefulSet) -> Err
     errs.append(validate_stateful_set_spec(
         &new.spec, &sp, pod_opts, set_opts,
     ));
-    errs.append(validate_selector_immutable(
-        new.spec.selector.as_deref(),
-        old.spec.selector.as_deref(),
-    ));
+    // Declarative `+k8s:beta(since: "1.38")=+k8s:immutable`: `null` values.
+    if !validate_selector_immutable(new.spec.selector.as_deref(), old.spec.selector.as_deref())
+        .is_empty()
+    {
+        errs.push(FieldError::immutable(&sp.child("selector"), BadValue::Null));
+    }
     if !rk_api_meta::semantic_eq(
         &new.spec.volume_claim_templates,
         &old.spec.volume_claim_templates,
     ) {
         errs.push(FieldError::immutable(
             &sp.child("volumeClaimTemplates"),
-            BadValue::Omitted,
+            BadValue::Null,
         ));
     }
     for (field, n, o) in [
@@ -1292,9 +1317,7 @@ pub fn validate_stateful_set_update(new: &StatefulSet, old: &StatefulSet) -> Err
             &old.spec.pod_management_policy,
         ),
     ] {
-        errs.append(validate_immutable_field(n, o, &sp.child(field), || {
-            BadValue::from(n.as_str())
-        }));
+        errs.append(validate_declared_immutable(n, o, &sp.child(field)));
     }
     errs
 }

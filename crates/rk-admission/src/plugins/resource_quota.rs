@@ -2,13 +2,13 @@
 //! matching and the quota check (pure; zero I/O).
 //!
 //! Mirrors upstream `plugin/pkg/admission/resourcequota` +
-//! `pkg/quota/v1/evaluator/core` (Kubernetes v1.37.3):
+//! `pkg/quota/v1/evaluator/core` (Kubernetes v1.38):
 //!
 //! * [`object_usage`] is the evaluator `Usage` of one object: Pods
 //!   (`pods`, `count/pods`, `requests.*` / `limits.*` / bare `cpu` /
-//!   `memory` / `ephemeral-storage`, hugepages and extended resources, with
-//!   upstream `PodRequests` / `PodLimits` sidecar-aware aggregation and
-//!   end-of-life Pods only charging `count/pods`), Services (`services`,
+//!   `memory` / `ephemeral-storage`, hugepages and extended resources, from
+//!   [`rk_api_core::resource`], with end-of-life Pods only charging
+//!   `count/pods`), Services (`services`,
 //!   `services.loadbalancers`, `services.nodeports`), PersistentVolumeClaims
 //!   (`persistentvolumeclaims`, `requests.storage`, per-StorageClass
 //!   `<class>.storageclass.storage.k8s.io/…`) and the generic object count
@@ -30,7 +30,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rk_api_core::{Container, ContainerStatus, PersistentVolumeClaim, Pod, ResourceQuota, Service};
+use rk_api_core::resource::{self, PodResourcesOptions};
+use rk_api_core::validation::get_pod_qos;
+use rk_api_core::{PersistentVolumeClaim, Pod, ResourceQuota, Service};
 use rk_api_meta::{Format, GroupResource, Quantity, Time};
 
 use crate::error::AdmissionError;
@@ -68,26 +70,6 @@ fn add_to(list: &mut ResourceList, name: &str, q: &Quantity) -> Result<(), Strin
         }
     }
     Ok(())
-}
-
-fn add_list(into: &mut ResourceList, from: &ResourceList) -> Result<(), String> {
-    for (k, v) in from {
-        add_to(into, k, v)?;
-    }
-    Ok(())
-}
-
-/// Element-wise max of `into` and `from` (upstream `maxResourceList`).
-fn max_list(into: &mut ResourceList, from: &ResourceList) {
-    for (k, v) in from {
-        match into.get_mut(k) {
-            Some(cur) if *cur >= *v => {}
-            Some(cur) => *cur = v.clone(),
-            None => {
-                into.insert(k.clone(), v.clone());
-            }
-        }
-    }
 }
 
 /// The generic object-count resource name of `(group, resource)`.
@@ -159,221 +141,29 @@ pub fn tracked_resource(name: &str) -> TrackedResource {
     TrackedResource::Pods
 }
 
-fn container_requests(c: &Container) -> ResourceList {
-    c.resources.requests.clone().unwrap_or_default()
-}
+/// `podResourcesOptions`.
+const POD_RESOURCES: PodResourcesOptions = PodResourcesOptions {
+    use_status_resources: true,
+    exclude_overhead: false,
+    skip_pod_level_resources: false,
+    use_extra_node_allocatable_resources: true,
+};
 
-fn container_limits(c: &Container) -> ResourceList {
-    c.resources.limits.clone().unwrap_or_default()
-}
-
-/// Per-container resource getter (upstream `getResourceList`): the
-/// container, its status (if any) and whether the Pod's resize is
-/// infeasible.
-type ResourceGetter = fn(&Container, Option<&ContainerStatus>, bool) -> ResourceList;
-
-/// Upstream `containerSpecRequests`.
-fn spec_requests(c: &Container, _: Option<&ContainerStatus>, _: bool) -> ResourceList {
-    container_requests(c)
-}
-
-/// Upstream `containerAllocatedRequests`.
-fn allocated_requests(
-    c: &Container,
-    cs: Option<&ContainerStatus>,
-    infeasible: bool,
-) -> ResourceList {
-    if let Some(a) = cs.and_then(|s| s.allocated_resources.as_ref()) {
-        return a.clone();
-    }
-    if infeasible {
-        return ResourceList::new();
-    }
-    container_requests(c)
-}
-
-/// Upstream `containerActuatedRequests`.
-fn actuated_requests(
-    c: &Container,
-    cs: Option<&ContainerStatus>,
-    infeasible: bool,
-) -> ResourceList {
-    if let Some(r) = cs
-        .and_then(|s| s.resources.as_deref())
-        .and_then(|r| r.requests.as_ref())
-    {
-        return r.clone();
-    }
-    if let Some(a) = cs.and_then(|s| s.allocated_resources.as_ref()) {
-        return a.clone();
-    }
-    if infeasible {
-        return ResourceList::new();
-    }
-    container_requests(c)
-}
-
-/// Upstream `containerSpecLimits`.
-fn spec_limits(c: &Container, _: Option<&ContainerStatus>, _: bool) -> ResourceList {
-    container_limits(c)
-}
-
-/// Upstream `containerActuatedLimits`.
-fn actuated_limits(c: &Container, cs: Option<&ContainerStatus>, infeasible: bool) -> ResourceList {
-    if let Some(l) = cs
-        .and_then(|s| s.resources.as_deref())
-        .and_then(|r| r.limits.as_ref())
-    {
-        return l.clone();
-    }
-    if infeasible {
-        return ResourceList::new();
-    }
-    container_limits(c)
-}
-
-/// Upstream `findContainerStatus` (regular, then init container statuses).
-fn find_container_status<'a>(pod: &'a Pod, name: &str) -> Option<&'a ContainerStatus> {
-    pod.status
-        .container_statuses
-        .iter()
-        .chain(&pod.status.init_container_statuses)
-        .find(|s| s.name == name)
-}
-
-/// Upstream `IsPodResizeInfeasible`: the first `PodResizePending`
-/// condition has reason `Infeasible`.
-fn is_pod_resize_infeasible(pod: &Pod) -> bool {
-    pod.status
-        .conditions
-        .iter()
-        .find(|c| c.type_ == "PodResizePending")
-        .is_some_and(|c| c.reason == "Infeasible")
-}
-
-/// Upstream `aggregateContainerResourcesByFn`: regular containers plus
-/// restartable (sidecar) init containers, maxed against each one-shot init
-/// container (plus the sidecars before it).
-fn aggregate(pod: &Pod, infeasible: bool, of: ResourceGetter) -> Result<ResourceList, String> {
-    let get = |c: &Container| of(c, find_container_status(pod, &c.name), infeasible);
-    let mut total = ResourceList::new();
-    for c in pod.spec.containers.iter().flatten() {
-        add_list(&mut total, &get(c))?;
-    }
-    let mut sidecars = ResourceList::new();
-    let mut init = ResourceList::new();
-    for c in &pod.spec.init_containers {
-        let r = get(c);
-        if c.restart_policy.as_deref() == Some("Always") {
-            add_list(&mut total, &r)?;
-            add_list(&mut sidecars, &r)?;
-            max_list(&mut init, &sidecars);
-        } else {
-            let mut tmp = r;
-            add_list(&mut tmp, &sidecars)?;
-            max_list(&mut init, &tmp);
-        }
-    }
-    max_list(&mut total, &init);
-    Ok(total)
-}
-
-/// Upstream `AggregateContainerRequests` with `UseStatusResources`
-/// (`InPlacePodVerticalScaling` is GA and locked on in v1.37):
-/// `max(spec, actuated, allocated)`, or `max(actuated, allocated)` while
-/// the Pod's resize is infeasible.
-fn aggregate_requests(pod: &Pod) -> Result<ResourceList, String> {
-    let infeasible = is_pod_resize_infeasible(pod);
-    let actuated = aggregate(pod, infeasible, actuated_requests)?;
-    let allocated = aggregate(pod, infeasible, allocated_requests)?;
-    let mut out = if infeasible {
-        actuated
-    } else {
-        let mut spec = aggregate(pod, infeasible, spec_requests)?;
-        max_list(&mut spec, &actuated);
-        spec
-    };
-    max_list(&mut out, &allocated);
-    Ok(out)
-}
-
-/// Upstream `AggregateContainerLimits` with `UseStatusResources`:
-/// `max(spec, actuated)`, or `actuated` while the resize is infeasible.
-fn aggregate_limits(pod: &Pod) -> Result<ResourceList, String> {
-    let infeasible = is_pod_resize_infeasible(pod);
-    let actuated = aggregate(pod, infeasible, actuated_limits)?;
-    if infeasible {
-        return Ok(actuated);
-    }
-    let mut spec = aggregate(pod, infeasible, spec_limits)?;
-    max_list(&mut spec, &actuated);
-    Ok(spec)
-}
-
-fn is_supported_pod_level_resource(name: &str) -> bool {
-    name == "cpu" || name == "memory" || name.starts_with("hugepages-")
-}
-
-/// Upstream `component-helpers/resource.IsPodLevelResourcesSet`.
-fn is_pod_level_resources_set(pod: &Pod) -> bool {
-    let Some(r) = pod.spec.resources.as_deref() else {
-        return false;
-    };
-    r.requests
-        .iter()
-        .flatten()
-        .chain(r.limits.iter().flatten())
-        .any(|(k, _)| is_supported_pod_level_resource(k))
-}
-
-fn pod_level(pod: &Pod, requests: bool, list: &mut ResourceList) {
-    let Some(r) = pod.spec.resources.as_deref() else {
-        return;
-    };
-    let src = if requests { &r.requests } else { &r.limits };
-    for (k, v) in src.iter().flatten() {
-        if is_supported_pod_level_resource(k) {
-            list.insert(k.clone(), v.clone());
-        }
-    }
-}
-
-/// Upstream `PodRequests` (with Pod-level resources, overhead and the
-/// effective container resources of `status.containerStatuses[*]`
-/// `allocatedResources` / `resources`).
+/// Upstream `PodRequests` with [`POD_RESOURCES`]: the resources that the
+/// status reports and the ones that DRA drivers added count.
 ///
 /// # Errors
 /// Returns an error if summing quantities overflows [`Quantity`] precision.
 pub fn pod_requests(pod: &Pod) -> Result<ResourceList, String> {
-    let mut r = aggregate_requests(pod)?;
-    pod_level(pod, true, &mut r);
-    if let Some(o) = pod.spec.overhead.as_ref() {
-        add_list(&mut r, o)?;
-    }
-    Ok(r)
+    resource::pod_requests(pod, POD_RESOURCES)
 }
 
-/// Upstream `PodLimits` (with Pod-level resources, overhead and the
-/// actuated container limits of `status.containerStatuses[*].resources`).
+/// Upstream `PodLimits` with [`POD_RESOURCES`].
 ///
 /// # Errors
 /// Returns an error if summing quantities overflows [`Quantity`] precision.
 pub fn pod_limits(pod: &Pod) -> Result<ResourceList, String> {
-    let mut r = aggregate_limits(pod)?;
-    pod_level(pod, false, &mut r);
-    if let Some(o) = pod.spec.overhead.as_ref() {
-        for (k, v) in o {
-            if let Some(cur) = r.get_mut(k) {
-                if !cur.is_zero() {
-                    let sum = cur.checked_add(v).ok_or_else(|| {
-                        format!("resource quantity overflow adding {k} ({cur} + {v})")
-                    })?;
-                    *cur = sum;
-                }
-            }
-        }
-    }
-    Ok(r)
+    resource::pod_limits(pod, POD_RESOURCES)
 }
 
 /// Upstream `QuotaV1Pod`: terminal Pods, and Pods stuck terminating past
@@ -417,7 +207,12 @@ fn is_native(name: &str) -> bool {
 }
 
 /// Upstream `podComputeUsageHelper`.
-fn pod_compute_usage(requests: &ResourceList, limits: &ResourceList) -> ResourceList {
+fn pod_compute_usage(
+    requests: Option<&ResourceList>,
+    limits: Option<&ResourceList>,
+) -> ResourceList {
+    let empty = ResourceList::new();
+    let (requests, limits) = (requests.unwrap_or(&empty), limits.unwrap_or(&empty));
     let mut out = ResourceList::new();
     out.insert("pods".to_owned(), one());
     for base in ["cpu", "memory", "ephemeral-storage"] {
@@ -451,7 +246,7 @@ pub fn pod_usage(pod: &Pod, now: Time) -> Result<ResourceList, String> {
     if quota_v1_pod(pod, now) {
         let reqs = pod_requests(pod)?;
         let lims = pod_limits(pod)?;
-        add_list(&mut out, &pod_compute_usage(&reqs, &lims))?;
+        out.extend(pod_compute_usage(Some(&reqs), Some(&lims)));
     }
     Ok(out)
 }
@@ -619,36 +414,13 @@ pub fn count_usage(group: &str, resource: &str) -> ResourceList {
     out
 }
 
-fn req_has_nonzero_compute(r: &rk_api_core::ResourceRequirements) -> bool {
-    ["cpu", "memory"].iter().any(|k| {
-        r.requests
-            .as_ref()
-            .and_then(|m| m.get(*k))
-            .is_some_and(|q| !q.is_zero())
-            || r.limits
-                .as_ref()
-                .and_then(|m| m.get(*k))
-                .is_some_and(|q| !q.is_zero())
-    })
-}
-
 fn pod_is_best_effort(pod: &Pod) -> bool {
-    if is_pod_level_resources_set(pod) {
-        return pod
-            .spec
-            .resources
-            .as_deref()
-            .is_none_or(|r| !req_has_nonzero_compute(r));
-    }
-    !pod.spec
-        .containers
-        .iter()
-        .flatten()
-        .chain(&pod.spec.init_containers)
-        .any(|c| req_has_nonzero_compute(&c.resources))
+    get_pod_qos(pod) == "BestEffort"
 }
 
-fn pod_is_terminating(pod: &Pod) -> bool {
+/// Upstream `IsTerminating`: the Pod is in the `Terminating` quota scope.
+#[must_use]
+pub fn pod_is_terminating(pod: &Pod) -> bool {
     pod.spec.active_deadline_seconds.is_some_and(|s| s >= 0)
 }
 
@@ -814,15 +586,18 @@ const VALIDATION_SET: &[&str] = &[
 
 /// Upstream `podEvaluator.Constraints`.
 fn pod_constraints(pod: &Pod, hard: &ResourceList) -> Result<(), String> {
-    // Upstream `pkg/quota/v1/evaluator/core/pods.go`: when Pod-level resources
-    // are set, per-container requests/limits are not mandatory.
-    if is_pod_level_resources_set(pod) {
-        return Ok(());
-    }
+    // What the Pod states at the pod level counts for every container; the
+    // other required resources still have to be on each of them.
+    let pod_level = pod
+        .spec
+        .resources
+        .as_deref()
+        .map(|r| pod_compute_usage(r.requests.as_ref(), r.limits.as_ref()))
+        .unwrap_or_default();
     let required: BTreeSet<&str> = VALIDATION_SET
         .iter()
         .copied()
-        .filter(|r| hard.contains_key(*r))
+        .filter(|r| hard.contains_key(*r) && !pod_level.contains_key(*r))
         .collect();
     if required.is_empty() {
         return Ok(());
@@ -835,7 +610,7 @@ fn pod_constraints(pod: &Pod, hard: &ResourceList) -> Result<(), String> {
         .flatten()
         .chain(&pod.spec.init_containers)
     {
-        let usage = pod_compute_usage(&container_requests(c), &container_limits(c));
+        let usage = pod_compute_usage(c.resources.requests.as_ref(), c.resources.limits.as_ref());
         for r in &required {
             if !usage.contains_key(*r) {
                 missing.entry(*r).or_default().insert(c.name.clone());
@@ -946,7 +721,7 @@ fn charge_one(
         (Some(u), true) => mask(u, &keys),
         _ => ResourceList::new(),
     };
-    if w.enforce && new_matches && (w.old.is_none() || !old_matches) {
+    if w.enforce && new_matches {
         if let Some(pod) = w.new.and_then(AdmissionObject::as_pod) {
             pod_constraints(pod, hard)
                 .map_err(|e| forbidden(&format!("failed quota: {}: {e}", q.metadata.name)))?;

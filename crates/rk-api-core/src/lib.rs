@@ -7,6 +7,8 @@
 //!   carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and `type_meta()`.
 //! * [`defaults`]: upstream `SetDefaults_*` ports for Pod, Service, Namespace, ConfigMap, Secret, ServiceAccount, Node, Endpoints and Binding
 //!   (idempotent; each rule mirrors a row of the generated `DEFAULTS` table).
+//! * [`resource`]: upstream `PodRequests` / `PodLimits` and the container
+//!   aggregates they build on.
 //! * [`validation`]: upstream `Validate*` / `Validate*Update` ports for Pod, Service, Namespace, ConfigMap, Secret, ServiceAccount, Node, Endpoints and Binding,
 //!   returning `rk_api_meta::validation::ErrorList`.
 //!
@@ -17,6 +19,7 @@
 #![warn(missing_docs)]
 
 pub mod defaults;
+pub mod resource;
 pub mod template;
 pub mod validation;
 pub mod warnings;
@@ -30,40 +33,40 @@ pub use generated::core_v1::{
     AWSElasticBlockStoreVolumeSource, Affinity, AppArmorProfile, AttachedVolume,
     AzureDiskVolumeSource, AzureFilePersistentVolumeSource, AzureFileVolumeSource, Binding,
     CSIPersistentVolumeSource, CSIVolumeSource, Capabilities, CephFSPersistentVolumeSource,
-    CephFSVolumeSource, CinderPersistentVolumeSource, CinderVolumeSource, ClientIPConfig,
-    ClusterTrustBundleProjection, ComponentCondition, ComponentStatus, ComponentStatusList,
-    ConfigMap, ConfigMapEnvSource, ConfigMapKeySelector, ConfigMapList, ConfigMapNodeConfigSource,
-    ConfigMapProjection, ConfigMapVolumeSource, Container, ContainerExtendedResourceRequest,
-    ContainerImage, ContainerPort, ContainerResizePolicy, ContainerRestartRule,
-    ContainerRestartRuleOnExitCodes, ContainerState, ContainerStateRunning,
+    CephFSVolumeSource, CgroupOptions, CinderPersistentVolumeSource, CinderVolumeSource,
+    ClientIPConfig, ClusterTrustBundleProjection, ComponentCondition, ComponentStatus,
+    ComponentStatusList, ConfigMap, ConfigMapEnvSource, ConfigMapKeySelector, ConfigMapList,
+    ConfigMapNodeConfigSource, ConfigMapProjection, ConfigMapVolumeSource, Container,
+    ContainerExtendedResourceRequest, ContainerImage, ContainerPort, ContainerResizePolicy,
+    ContainerRestartRule, ContainerRestartRuleOnExitCodes, ContainerState, ContainerStateRunning,
     ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, ContainerUser,
     DaemonEndpoint, DownwardAPIProjection, DownwardAPIVolumeFile, DownwardAPIVolumeSource,
     EmptyDirVolumeSource, EndpointAddress, EndpointPort, EndpointSubset, Endpoints, EndpointsList,
     EnvFromSource, EnvVar, EnvVarSource, EphemeralContainer, EphemeralContainerCommon,
     EphemeralVolumeSource, Event, EventList, EventSeries, EventSource, EvictionResponder,
-    ExecAction, FCVolumeSource, FileKeySelector, FlexPersistentVolumeSource, FlexVolumeSource,
-    FlockerVolumeSource, GCEPersistentDiskVolumeSource, GRPCAction, GitRepoVolumeSource,
+    ExecAction, ExtraNodeAllocatableResource, FCVolumeSource, FileKeySelector,
+    FlexPersistentVolumeSource, FlexVolumeSource, FlockerVolumeSource,
+    GCEPersistentDiskVolumeSource, GRPCAction, GitRepoVolumeSource,
     GlusterfsPersistentVolumeSource, GlusterfsVolumeSource, HTTPGetAction, HTTPHeader, HostAlias,
     HostIP, HostPathVolumeSource, ISCSIPersistentVolumeSource, ISCSIVolumeSource,
     ImageVolumeSource, ImageVolumeStatus, KeyToPath, Lifecycle, LifecycleHandler, LimitRange,
     LimitRangeItem, LimitRangeList, LimitRangeSpec, LinuxContainerUser, List, LoadBalancerIngress,
     LoadBalancerStatus, LocalObjectReference, LocalVolumeSource, ModifyVolumeStatus,
     NFSVolumeSource, Namespace, NamespaceCondition, NamespaceList, NamespaceSpec, NamespaceStatus,
-    Node, NodeAddress, NodeAffinity, NodeAllocatableMappedResources,
-    NodeAllocatableOverheadResources, NodeAllocatableResourceClaimStatus, NodeCondition,
-    NodeConfigSource, NodeConfigStatus, NodeDaemonEndpoints, NodeFeatures, NodeList,
-    NodePodPreemptionPolicy, NodeProxyOptions, NodeRuntimeHandler, NodeRuntimeHandlerFeatures,
-    NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, NodeSpec, NodeStatus, NodeSwapStatus,
-    NodeSystemInfo, ObjectFieldSelector, ObjectReference, PersistentVolume, PersistentVolumeClaim,
-    PersistentVolumeClaimCondition, PersistentVolumeClaimList, PersistentVolumeClaimSpec,
-    PersistentVolumeClaimStatus, PersistentVolumeClaimTemplate, PersistentVolumeClaimVolumeSource,
-    PersistentVolumeList, PersistentVolumeSource, PersistentVolumeSpec, PersistentVolumeStatus,
+    Node, NodeAddress, NodeAffinity, NodeCondition, NodeConfigSource, NodeConfigStatus,
+    NodeDaemonEndpoints, NodeFeatures, NodeList, NodePodPreemptionPolicy, NodeProxyOptions,
+    NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, NodeSpec, NodeStatus, NodeSwapStatus, NodeSystemInfo, ObjectFieldSelector,
+    ObjectReference, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimCondition,
+    PersistentVolumeClaimList, PersistentVolumeClaimSpec, PersistentVolumeClaimStatus,
+    PersistentVolumeClaimTemplate, PersistentVolumeClaimVolumeSource, PersistentVolumeList,
+    PersistentVolumeSource, PersistentVolumeSpec, PersistentVolumeStatus,
     PhotonPersistentDiskVolumeSource, Pod, PodAffinity, PodAffinityTerm, PodAntiAffinity,
     PodAttachOptions, PodCertificateProjection, PodCondition, PodDNSConfig, PodDNSConfigOption,
     PodExecOptions, PodExtendedResourceClaimStatus, PodIP, PodList, PodLogOptions, PodOS,
     PodPortForwardOptions, PodProxyOptions, PodReadinessGate, PodResourceClaim,
     PodResourceClaimStatus, PodSchedulingGate, PodSchedulingGroup, PodSecurityContext, PodSpec,
-    PodStatus, PodTemplate, PodTemplateList, PodTemplateSpec, PodVolumeHealth, PortStatus,
+    PodStatus, PodTemplate, PodTemplateList, PodTemplateSpec, PodVolumeStatus, PortStatus,
     PortworxVolumeSource, PreferredSchedulingTerm, Probe, ProbeHandler, ProjectedVolumeSource,
     QuobyteVolumeSource, RBDPersistentVolumeSource, RBDVolumeSource, RangeAllocation,
     ReplicationController, ReplicationControllerCondition, ReplicationControllerList,
@@ -72,11 +75,12 @@ pub use generated::core_v1::{
     ResourceRequirements, ResourceStatus, SELinuxOptions, ScaleIOPersistentVolumeSource,
     ScaleIOVolumeSource, ScopeSelector, ScopedResourceSelectorRequirement, SeccompProfile, Secret,
     SecretEnvSource, SecretKeySelector, SecretList, SecretProjection, SecretReference,
-    SecretVolumeSource, SecurityContext, SerializedReference, Service, ServiceAccount,
-    ServiceAccountList, ServiceAccountTokenProjection, ServiceList, ServicePort,
-    ServiceProxyOptions, ServiceSpec, ServiceStatus, SessionAffinityConfig, SleepAction,
-    StorageOSPersistentVolumeSource, StorageOSVolumeSource, Sysctl, TCPSocketAction, Taint,
-    Toleration, TopologySelectorLabelRequirement, TopologySelectorTerm, TopologySpreadConstraint,
+    SecretVolumeSource, SecurityContext, SecurityProfileOCI, SecurityProfileOCIBase,
+    SerializedReference, Service, ServiceAccount, ServiceAccountList,
+    ServiceAccountTokenProjection, ServiceList, ServicePort, ServiceProxyOptions, ServiceSpec,
+    ServiceStatus, SessionAffinityConfig, SleepAction, StorageOSPersistentVolumeSource,
+    StorageOSVolumeSource, Sysctl, TCPSocketAction, Taint, Toleration,
+    TopologySelectorLabelRequirement, TopologySelectorTerm, TopologySpreadConstraint,
     TypedLocalObjectReference, TypedObjectReference, Volume, VolumeDevice, VolumeHealthCondition,
     VolumeHealthStatus, VolumeMount, VolumeMountStatus, VolumeNodeAffinity, VolumeProjection,
     VolumeResourceRequirements, VolumeSource, VolumeStatus, VsphereVirtualDiskVolumeSource,

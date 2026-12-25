@@ -171,7 +171,7 @@ jobs:
           for run in first second; do
             cargo xtask conformance-ratchet verify --ledger "$ledger" --junit-xml "$root/$run/v1.37/rustkube/junit_01.xml"
           done
-          echo "Two serial 462/462 passes for \`$COMMIT\`. The proposed ledger is in the proof artifact." >> "$GITHUB_STEP_SUMMARY"
+          echo "Two serial 467/467 passes for \`$COMMIT\`. The proposed ledger is in the proof artifact." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: conformance-proof-${{ needs.build.outputs.commit }}-${{ github.run_attempt }}

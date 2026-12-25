@@ -4,8 +4,9 @@
 //! (group grace capped by the spec grace, `nodeshutdown_manager.go:150-159`);
 //! a strictly shorter one replaces a pending inventory or a running kill
 //! and interrupts the inventory back-off for one prompt attempt; the
-//! `Killing` event never delays a kill; and a container's `preStop` runs at
-//! most once across every graceful kill of its worker.
+//! `Killing` event never delays a kill; and a container's `preStop` runs to
+//! its end at most once across every graceful kill of its worker (one cut
+//! off by a shorter grace starts over, upstream v1.38).
 
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use rk_kubelet::node_shutdown::NodeShutdownConfig;
 
 use crate::harness::{Harness, container, pod, wait_until};
 use crate::termination::{
-    draining, running, shutdown_armed, shutdown_armed_web, shutdown_armed_with, stop_grace,
+    blocking_once, running, shutdown_armed, shutdown_armed_web, shutdown_armed_with, stop_grace,
     with_pre_stop,
 };
 
@@ -150,8 +151,8 @@ async fn a_shutdown_interrupts_a_long_inventory_backoff() {
 /// down takes a shutdown cap (upstream `pod_workers.go:886-933`,
 /// `nodeshutdown_manager.go:150-163`) and keeps its result. The sidecar's
 /// 60 s `preStop` runs (300 s grace) when a 20 s shutdown arrives: it is
-/// re-stopped with 20 s at once, the hook is not re-run, and the pod stays
-/// `Succeeded`.
+/// killed again with 20 s at once, the cut-off hook starts over, and the pod
+/// stays `Succeeded`.
 #[tokio::test(start_paused = true)]
 async fn a_finished_jobs_sidecar_takes_a_shutdown_cap() {
     let mut p = pod("web", vec![container("app")]);
@@ -171,7 +172,7 @@ async fn a_finished_jobs_sidecar_takes_a_shutdown_cap() {
                 "app",
                 ContainerScript::exits_after(Duration::from_secs(10), 0),
             ),
-            ("proxy", draining(60)),
+            ("proxy", blocking_once()),
         ],
         NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10)),
     )
@@ -182,12 +183,12 @@ async fn a_finished_jobs_sidecar_takes_a_shutdown_cap() {
     .await;
     tx.send(true).await.expect("announce");
     wait_until("capped sidecar re-kill", Duration::from_secs(10), || {
-        h.op_index("stop proxy#0 grace=20s").is_some()
+        h.op_index("stop proxy#0 grace=19s").is_some()
     })
     .await;
     assert_eq!(
         h.ops_matching("exec proxy /bin/drain").len(),
-        1,
+        2,
         "{:?}",
         h.rt.op_names()
     );

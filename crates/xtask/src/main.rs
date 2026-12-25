@@ -89,7 +89,7 @@ Subcommands:
         --junit-xml <path>            Explicit JUnit XML report file
         --e2e-bin <path>              Invoke e2e.test --ginkgo.dry-run directly
         --focus <regex>               Ginkgo focus regex (default: \\[Conformance\\])
-        --kubernetes-version <ver>    Kubernetes version tag (default: v1.37.4)
+        --kubernetes-version <ver>    Kubernetes version tag (default: v1.38.0)
         --tarball-sha256 <hex>        Pinned upstream kubernetes-test tarball SHA256
         --all-tests                   Include non-[Conformance] tests from report
         --check                       Verify ledger is already in sync without writing

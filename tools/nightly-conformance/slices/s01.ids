@@ -5,6 +5,7 @@
 [sig-api-machinery] MutatingAdmissionPolicy [Privileged:ClusterAdmin] should support MutatingAdmissionPolicy API operations [Conformance]
 [sig-api-machinery] ResourceQuota should create a ResourceQuota and capture the life of a service. [Conformance]
 [sig-api-machinery] Watchers should observe an object deletion if it stops meeting the requirements of the selector [Conformance]
+[sig-api-machinery] WebSocket streaming should exec over the WebSocket v5.channel.k8s.io subprotocol with stdin close and exit code [Conformance]
 [sig-apps] Deployment Deployment should have a working scale subresource [Conformance]
 [sig-apps] Job should apply changes to a job status [Conformance]
 [sig-apps] ReplicaSet should validate Replicaset Status endpoints [Conformance]

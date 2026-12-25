@@ -526,6 +526,7 @@ async fn r4_job_ignored_failures_double_the_index_backoff() {
                 values: Some(vec![42]),
             })),
             on_pod_conditions: Vec::new(),
+            ..PodFailurePolicyRule::default()
         }]),
     }));
     server.create_now(j);

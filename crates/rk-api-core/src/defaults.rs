@@ -1,12 +1,14 @@
 //! `core/v1` defaulting: ports of `k8s.io/kubernetes/pkg/apis/core/v1`
 //! `SetDefaults_*` and the generated `SetObjectDefaults_*` walkers
-//! (Kubernetes v1.37.3).
+//! (Kubernetes v1.38.0).
 //!
 //! Every rule mirrors one row of the generated [`crate::core_v1::DEFAULTS`]
 //! table (the test suite cross-checks the literal ones); the comments name
 //! the upstream function and, for computed rules, the table's rule name.
-//! Feature-gated rows follow the v1.37 default gate set:
-//! `ImageVolume` on, `H2CContainerProbe` / `PodLevelResources` defaulting off.
+//! Feature-gated rows follow the v1.38 default gate set: `ImageVolume` and
+//! `H2CContainerProbe` are on, and pod-level resources are defaulted by
+//! [`default_pod_level_resources`] after admission, not here
+//! (`PodLevelResourcesFixDefaulting`).
 //!
 //! All functions are idempotent: `f(f(x)) == f(x)`.
 
@@ -30,6 +32,10 @@ use crate::core_v1::{
     Pod, PodIP, PodSecurityContext, PodSpec, PodStatus, PodTemplate, PodTemplateSpec, Probe,
     ReplicationController, ResourceRequirements, Secret, Service, SessionAffinityConfig, Volume,
     VolumeSource,
+};
+use crate::resource::{
+    aggregate_spec_limits, aggregate_spec_requests, is_limit_only_resource,
+    is_pod_level_resources_set, is_supported_pod_level_resource,
 };
 
 /// `v1.DefaultSchedulerName`.
@@ -271,8 +277,8 @@ pub fn apply_defaults_probe(p: &mut Probe) {
     }
 }
 
-/// `SetDefaults_HTTPGetAction` (`protocol` is gated on `H2CContainerProbe`,
-/// off by default, and left alone).
+/// `SetDefaults_HTTPGetAction` (`protocol` is defaulted on Pods only, by
+/// [`apply_defaults_pod`]).
 pub fn apply_defaults_http_get_action(h: &mut HTTPGetAction) {
     set_if_empty(&mut h.path, "/");
     set_if_empty(&mut h.scheme, "HTTP");
@@ -504,343 +510,10 @@ pub fn apply_defaults_pod_spec(s: &mut PodSpec) {
 }
 
 /// `SetObjectDefaults_PodTemplate` on an embedded template (no
-/// `SetDefaults_Pod`: requests-from-limits and `enableServiceLinks` are
-/// Pod-only).
+/// `SetDefaults_Pod`: requests-from-limits, `enableServiceLinks` and the
+/// probe protocol are Pod-only).
 pub fn apply_defaults_pod_template_spec(t: &mut PodTemplateSpec) {
     apply_defaults_pod_spec(&mut t.spec);
-}
-
-fn any_container_volume_mounts(
-    spec: &PodSpec,
-) -> impl Iterator<Item = &crate::core_v1::VolumeMount> {
-    spec.containers
-        .iter()
-        .flatten()
-        .chain(&spec.init_containers)
-        .flat_map(|c| &c.volume_mounts)
-        .chain(
-            spec.ephemeral_containers
-                .iter()
-                .flat_map(|c| &c.ephemeral_container_common.volume_mounts),
-        )
-}
-
-fn bind_mount_options_in_use(spec: &PodSpec) -> bool {
-    any_container_volume_mounts(spec).any(|vm| !vm.bind_mount_options.is_empty())
-}
-
-fn container_stop_signals_in_use(spec: &PodSpec) -> bool {
-    let has = |lc: Option<&Lifecycle>| lc.is_some_and(|l| l.stop_signal.is_some());
-    spec.containers
-        .iter()
-        .flatten()
-        .chain(&spec.init_containers)
-        .any(|c| has(c.lifecycle.as_deref()))
-        || spec
-            .ephemeral_containers
-            .iter()
-            .any(|c| has(c.ephemeral_container_common.lifecycle.as_deref()))
-}
-
-fn grpc_probe_mode_in_use(spec: &PodSpec) -> bool {
-    let probe_uses = |p: Option<&Probe>| {
-        p.and_then(|p| p.probe_handler.grpc.as_deref())
-            .is_some_and(|g| g.mode.is_some())
-    };
-    let has = |l: Option<&Probe>, r: Option<&Probe>, s: Option<&Probe>| {
-        probe_uses(l) || probe_uses(r) || probe_uses(s)
-    };
-    spec.containers
-        .iter()
-        .flatten()
-        .chain(&spec.init_containers)
-        .any(|c| {
-            has(
-                c.liveness_probe.as_deref(),
-                c.readiness_probe.as_deref(),
-                c.startup_probe.as_deref(),
-            )
-        })
-        || spec.ephemeral_containers.iter().any(|c| {
-            let ec = &c.ephemeral_container_common;
-            has(
-                ec.liveness_probe.as_deref(),
-                ec.readiness_probe.as_deref(),
-                ec.startup_probe.as_deref(),
-            )
-        })
-}
-
-fn http_probe_protocol_in_use(spec: &PodSpec) -> bool {
-    let probe_uses = |p: Option<&Probe>| {
-        p.and_then(|p| p.probe_handler.http_get.as_deref())
-            .is_some_and(|h| h.protocol.is_some())
-    };
-    let handler_uses = |h: Option<&LifecycleHandler>| {
-        h.and_then(|h| h.http_get.as_deref())
-            .is_some_and(|g| g.protocol.is_some())
-    };
-    let lc_uses = |lc: Option<&Lifecycle>| {
-        lc.is_some_and(|l| {
-            handler_uses(l.post_start.as_deref()) || handler_uses(l.pre_stop.as_deref())
-        })
-    };
-    spec.containers
-        .iter()
-        .flatten()
-        .chain(&spec.init_containers)
-        .any(|c| {
-            probe_uses(c.liveness_probe.as_deref())
-                || probe_uses(c.readiness_probe.as_deref())
-                || probe_uses(c.startup_probe.as_deref())
-                || lc_uses(c.lifecycle.as_deref())
-        })
-        || spec.ephemeral_containers.iter().any(|c| {
-            let ec = &c.ephemeral_container_common;
-            probe_uses(ec.liveness_probe.as_deref())
-                || probe_uses(ec.readiness_probe.as_deref())
-                || probe_uses(ec.startup_probe.as_deref())
-                || lc_uses(ec.lifecycle.as_deref())
-        })
-}
-
-fn empty_dir_volume_mode_in_use(spec: &PodSpec) -> bool {
-    spec.volumes.iter().any(|v| {
-        v.volume_source
-            .empty_dir
-            .as_deref()
-            .is_some_and(|e| e.mode.is_some())
-    })
-}
-
-fn atomic_write_volume_user_fields_in_use(spec: &PodSpec) -> bool {
-    spec.volumes.iter().any(|v| {
-        let s = &v.volume_source;
-        s.secret
-            .as_deref()
-            .is_some_and(|x| x.default_user.is_some() || x.items.iter().any(|i| i.user.is_some()))
-            || s.config_map.as_deref().is_some_and(|x| {
-                x.default_user.is_some() || x.items.iter().any(|i| i.user.is_some())
-            })
-            || s.downward_api.as_deref().is_some_and(|x| {
-                x.default_user.is_some() || x.items.iter().any(|i| i.user.is_some())
-            })
-            || s.projected.as_deref().is_some_and(|x| {
-                x.default_user.is_some()
-                    || x.sources.iter().flatten().any(|p| {
-                        p.secret
-                            .as_deref()
-                            .is_some_and(|y| y.items.iter().any(|i| i.user.is_some()))
-                            || p.config_map
-                                .as_deref()
-                                .is_some_and(|y| y.items.iter().any(|i| i.user.is_some()))
-                            || p.downward_api
-                                .as_deref()
-                                .is_some_and(|y| y.items.iter().any(|i| i.user.is_some()))
-                            || p.service_account_token
-                                .as_deref()
-                                .is_some_and(|y| y.user.is_some())
-                            || p.cluster_trust_bundle
-                                .as_deref()
-                                .is_some_and(|y| y.user.is_some())
-                            || p.pod_certificate
-                                .as_deref()
-                                .is_some_and(|y| y.user.is_some())
-                    })
-            })
-    })
-}
-
-fn wipe_lifecycle_stop_signal(lc: &mut Option<Box<Lifecycle>>) {
-    if let Some(l) = lc.as_deref_mut() {
-        if l.stop_signal.is_some() {
-            l.stop_signal = None;
-            if *l == Lifecycle::default() {
-                *lc = None;
-            }
-        }
-    }
-}
-
-fn drop_probe_grpc_tls(p: Option<&mut Probe>) {
-    if let Some(g) = p.and_then(|p| p.probe_handler.grpc.as_deref_mut()) {
-        g.mode = None;
-    }
-}
-
-fn drop_probe_http_protocol(p: Option<&mut Probe>) {
-    if let Some(h) = p.and_then(|p| p.probe_handler.http_get.as_deref_mut()) {
-        h.protocol = None;
-    }
-}
-
-fn drop_lifecycle_http_protocol(lc: Option<&mut Lifecycle>) {
-    if let Some(l) = lc {
-        if let Some(h) = l
-            .post_start
-            .as_deref_mut()
-            .and_then(|h| h.http_get.as_deref_mut())
-        {
-            h.protocol = None;
-        }
-        if let Some(h) = l
-            .pre_stop
-            .as_deref_mut()
-            .and_then(|h| h.http_get.as_deref_mut())
-        {
-            h.protocol = None;
-        }
-    }
-}
-
-fn drop_disabled_container_fields(spec: &mut PodSpec, old: Option<&PodSpec>) {
-    if !old.is_some_and(bind_mount_options_in_use) {
-        for c in spec
-            .containers
-            .iter_mut()
-            .flatten()
-            .chain(&mut spec.init_containers)
-        {
-            for vm in &mut c.volume_mounts {
-                vm.bind_mount_options.clear();
-            }
-        }
-        for c in &mut spec.ephemeral_containers {
-            for vm in &mut c.ephemeral_container_common.volume_mounts {
-                vm.bind_mount_options.clear();
-            }
-        }
-    }
-    if !old.is_some_and(container_stop_signals_in_use) {
-        for c in spec
-            .containers
-            .iter_mut()
-            .flatten()
-            .chain(&mut spec.init_containers)
-        {
-            wipe_lifecycle_stop_signal(&mut c.lifecycle);
-        }
-        for c in &mut spec.ephemeral_containers {
-            wipe_lifecycle_stop_signal(&mut c.ephemeral_container_common.lifecycle);
-        }
-    }
-    if !old.is_some_and(grpc_probe_mode_in_use) {
-        for c in spec
-            .containers
-            .iter_mut()
-            .flatten()
-            .chain(&mut spec.init_containers)
-        {
-            drop_probe_grpc_tls(c.liveness_probe.as_deref_mut());
-            drop_probe_grpc_tls(c.readiness_probe.as_deref_mut());
-            drop_probe_grpc_tls(c.startup_probe.as_deref_mut());
-        }
-        for c in &mut spec.ephemeral_containers {
-            let ec = &mut c.ephemeral_container_common;
-            drop_probe_grpc_tls(ec.liveness_probe.as_deref_mut());
-            drop_probe_grpc_tls(ec.readiness_probe.as_deref_mut());
-            drop_probe_grpc_tls(ec.startup_probe.as_deref_mut());
-        }
-    }
-    if !old.is_some_and(http_probe_protocol_in_use) {
-        for c in spec
-            .containers
-            .iter_mut()
-            .flatten()
-            .chain(&mut spec.init_containers)
-        {
-            drop_probe_http_protocol(c.liveness_probe.as_deref_mut());
-            drop_probe_http_protocol(c.readiness_probe.as_deref_mut());
-            drop_probe_http_protocol(c.startup_probe.as_deref_mut());
-            drop_lifecycle_http_protocol(c.lifecycle.as_deref_mut());
-        }
-        for c in &mut spec.ephemeral_containers {
-            let ec = &mut c.ephemeral_container_common;
-            drop_probe_http_protocol(ec.liveness_probe.as_deref_mut());
-            drop_probe_http_protocol(ec.readiness_probe.as_deref_mut());
-            drop_probe_http_protocol(ec.startup_probe.as_deref_mut());
-            drop_lifecycle_http_protocol(ec.lifecycle.as_deref_mut());
-        }
-    }
-}
-
-fn drop_atomic_write_volume_users(v: &mut Volume) {
-    let s = &mut v.volume_source;
-    if let Some(x) = s.secret.as_deref_mut() {
-        x.default_user = None;
-        for i in &mut x.items {
-            i.user = None;
-        }
-    }
-    if let Some(x) = s.config_map.as_deref_mut() {
-        x.default_user = None;
-        for i in &mut x.items {
-            i.user = None;
-        }
-    }
-    if let Some(x) = s.downward_api.as_deref_mut() {
-        x.default_user = None;
-        for i in &mut x.items {
-            i.user = None;
-        }
-    }
-    if let Some(x) = s.projected.as_deref_mut() {
-        x.default_user = None;
-        for p in x.sources.iter_mut().flatten() {
-            if let Some(y) = p.secret.as_deref_mut() {
-                for i in &mut y.items {
-                    i.user = None;
-                }
-            }
-            if let Some(y) = p.config_map.as_deref_mut() {
-                for i in &mut y.items {
-                    i.user = None;
-                }
-            }
-            if let Some(y) = p.downward_api.as_deref_mut() {
-                for i in &mut y.items {
-                    i.user = None;
-                }
-            }
-            if let Some(y) = p.service_account_token.as_deref_mut() {
-                y.user = None;
-            }
-            if let Some(y) = p.cluster_trust_bundle.as_deref_mut() {
-                y.user = None;
-            }
-            if let Some(y) = p.pod_certificate.as_deref_mut() {
-                y.user = None;
-            }
-        }
-    }
-}
-
-/// `dropDisabledFields` (`pkg/api/pod/util.go:729-839`) for Kubernetes v1.37.3
-/// default-disabled feature gates: drops fields guarded by off-by-default alpha
-/// / beta gates (`VolumeBindMountOptions`, `ContainerStopSignals`,
-/// `GRPCContainerProbeTLS`, `H2CContainerProbe`, `EmptyDirVolumeMode`,
-/// `AtomicWriteVolumeUserFields`, `GenericWorkload`, `EvictionRequestAPI`)
-/// unless already in use in `old`.
-pub fn drop_disabled_pod_spec_fields(spec: &mut PodSpec, old: Option<&PodSpec>) {
-    drop_disabled_container_fields(spec, old);
-    if !old.is_some_and(empty_dir_volume_mode_in_use) {
-        for v in &mut spec.volumes {
-            if let Some(e) = v.volume_source.empty_dir.as_deref_mut() {
-                e.mode = None;
-            }
-        }
-    }
-    if !old.is_some_and(atomic_write_volume_user_fields_in_use) {
-        for v in &mut spec.volumes {
-            drop_atomic_write_volume_users(v);
-        }
-    }
-    if old.is_none_or(|o| o.scheduling_group.is_none()) {
-        spec.scheduling_group = None;
-    }
-    if old.is_none_or(|o| o.eviction_responders.is_empty()) {
-        spec.eviction_responders.clear();
-    }
 }
 
 /// `SetObjectDefaults_PodTemplate` (`pkg/apis/core/v1/zz_generated.defaults.go:567`).
@@ -848,13 +521,17 @@ pub fn apply_defaults_pod_template(pt: &mut PodTemplate) {
     apply_defaults_pod_template_spec(&mut pt.template);
 }
 
-/// `pod.containerRequestsFromLimits`: a missing request defaults to its limit.
+/// `pod.containerRequestsFromLimits`: a missing request defaults to its
+/// limit, except for limit-only resources.
 fn requests_from_limits(c: &mut Container) {
     let Some(limits) = c.resources.limits.as_ref() else {
         return;
     };
-    let requests = c.resources.requests.get_or_insert_with(BTreeMap::new);
     for (k, v) in limits {
+        if is_limit_only_resource(k) {
+            continue;
+        }
+        let requests = c.resources.requests.get_or_insert_with(BTreeMap::new);
         // Look up before inserting: `entry(k.clone())` would copy the key
         // even when the request is already set (the common case).
         if requests.get(k).is_none() {
@@ -868,6 +545,25 @@ fn host_network_ports(c: &mut Container) {
     for p in &mut c.ports {
         if p.host_port == 0 {
             p.host_port = p.container_port;
+        }
+    }
+}
+
+/// `defaultHTTPProbeProtocol` (`H2CContainerProbe`, on in v1.38): the
+/// `httpGet` handlers of the probes and lifecycle hooks of one container
+/// speak HTTP/1.1 unless they say otherwise.
+fn http_probe_protocol(probes: [&mut Option<Box<Probe>>; 3], lifecycle: Option<&mut Lifecycle>) {
+    let set = |action: Option<&mut HTTPGetAction>| {
+        if let Some(action) = action {
+            action.protocol.get_or_insert_with(|| "HTTP1".to_owned());
+        }
+    };
+    for probe in probes.into_iter().flatten() {
+        set(probe.probe_handler.http_get.as_deref_mut());
+    }
+    if let Some(l) = lifecycle {
+        for hook in [&mut l.post_start, &mut l.pre_stop].into_iter().flatten() {
+            set(hook.http_get.as_deref_mut());
         }
     }
 }
@@ -904,8 +600,8 @@ pub fn apply_defaults_pod_status(s: &mut PodStatus) {
 }
 
 /// `SetObjectDefaults_Pod`: `SetDefaults_Pod` (requests from limits,
-/// `enableServiceLinks`, host-network host ports, negative grace period
-/// clamp) then [`apply_defaults_pod_spec`] and the status defaulters.
+/// `enableServiceLinks`, host-network host ports, probe protocol, negative
+/// grace period clamp) then [`apply_defaults_pod_spec`] and the status defaulters.
 pub fn apply_defaults_pod(pod: &mut Pod) {
     let s = &mut pod.spec;
     for c in s
@@ -918,6 +614,25 @@ pub fn apply_defaults_pod(pod: &mut Pod) {
         if s.host_network {
             host_network_ports(c);
         }
+        http_probe_protocol(
+            [
+                &mut c.liveness_probe,
+                &mut c.readiness_probe,
+                &mut c.startup_probe,
+            ],
+            c.lifecycle.as_deref_mut(),
+        );
+    }
+    for e in &mut s.ephemeral_containers {
+        let c = &mut e.ephemeral_container_common;
+        http_probe_protocol(
+            [
+                &mut c.liveness_probe,
+                &mut c.readiness_probe,
+                &mut c.startup_probe,
+            ],
+            c.lifecycle.as_deref_mut(),
+        );
     }
     s.enable_service_links.get_or_insert(true);
     // `pod.clampNegativeGracePeriod`.
@@ -930,80 +645,17 @@ pub fn apply_defaults_pod(pod: &mut Pod) {
     apply_defaults_pod_status(&mut pod.status);
 }
 
-/// `resourcehelper.IsSupportedPodLevelResource`: `cpu`, `memory` and
-/// `hugepages-<size>`.
-fn is_supported_pod_level_resource(name: &str) -> bool {
-    matches!(name, "cpu" | "memory") || name.starts_with("hugepages-")
-}
-
 /// `helper.IsOvercommitAllowed`: native (default-namespace) and not a
 /// hugepage resource.
 fn is_overcommit_allowed(name: &str) -> bool {
     (!name.contains('/') || name.contains("kubernetes.io/")) && !name.starts_with("hugepages-")
 }
 
-fn add_resource_list(into: &mut BTreeMap<String, Quantity>, add: &BTreeMap<String, Quantity>) {
-    for (k, v) in add {
-        match into.get_mut(k) {
-            Some(cur) => {
-                if let Some(sum) = cur.checked_add(v) {
-                    *cur = sum;
-                }
-            }
-            None => {
-                into.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
-
-fn max_resource_list(into: &mut BTreeMap<String, Quantity>, other: &BTreeMap<String, Quantity>) {
-    for (k, v) in other {
-        match into.get_mut(k) {
-            Some(cur) if *v > *cur => *cur = v.clone(),
-            Some(_) => {}
-            None => {
-                into.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
-
-/// `resourcehelper.AggregateContainerRequests` / `AggregateContainerLimits`:
-/// regular containers plus restartable (sidecar) init containers, maxed
-/// against every non-sidecar init container's own value plus sidecars started
-/// before it.
-fn aggregate_container_resources(
-    spec: &PodSpec,
-    pick: fn(&ResourceRequirements) -> Option<&BTreeMap<String, Quantity>>,
-) -> BTreeMap<String, Quantity> {
-    let empty = BTreeMap::new();
-    let mut total = BTreeMap::new();
-    for c in spec.containers.iter().flatten() {
-        add_resource_list(&mut total, pick(&c.resources).unwrap_or(&empty));
-    }
-    let mut sidecars = BTreeMap::new();
-    let mut inits = BTreeMap::new();
-    for c in &spec.init_containers {
-        let own = pick(&c.resources).unwrap_or(&empty);
-        if c.restart_policy.as_deref() == Some("Always") {
-            add_resource_list(&mut total, own);
-            add_resource_list(&mut sidecars, own);
-            max_resource_list(&mut inits, &sidecars);
-        } else {
-            let mut tmp = own.clone();
-            add_resource_list(&mut tmp, &sidecars);
-            max_resource_list(&mut inits, &tmp);
-        }
-    }
-    max_resource_list(&mut total, &inits);
-    total
-}
-
 /// Upstream `podutil.DefaultPodLevelResources`
-/// (`PodLevelResources` + `PodLevelResourcesFixDefaulting`, both beta/on in
-/// v1.37) run from `podStrategy.PrepareForCreate` after admission hooks have
-/// injected every container:
+/// (`PodLevelResources` + `PodLevelResourcesFixDefaulting`, both GA and locked
+/// on in v1.38), run when a Pod is created and when it is resized, after the
+/// admission hooks have injected every container. It applies to Pods that set
+/// a pod-level `cpu`, `memory` or `hugepages-<size>`:
 /// 1. default pod-level hugepage limits from aggregated container limits;
 /// 2. default missing pod-level requests from aggregated container requests
 ///    (overcommittable resources) and from pod-level limits;
@@ -1011,16 +663,16 @@ fn aggregate_container_resources(
 ///    `max(pod request, aggregated container limit)` when every container has
 ///    a limit for that resource.
 pub fn default_pod_level_resources(pod: &mut Pod) {
-    let Some(res) = pod.spec.resources.as_deref() else {
-        return;
-    };
-    if res.requests.as_ref().is_none_or(BTreeMap::is_empty)
-        && res.limits.as_ref().is_none_or(BTreeMap::is_empty)
-    {
+    if !is_pod_level_resources_set(&pod.spec) {
         return;
     }
-    let aggr_reqs = aggregate_container_resources(&pod.spec, |r| r.requests.as_ref());
-    let aggr_lims = aggregate_container_resources(&pod.spec, |r| r.limits.as_ref());
+    // Totals too large to represent are refused by validation.
+    let (Ok(aggr_reqs), Ok(aggr_lims)) = (
+        aggregate_spec_requests(&pod.spec),
+        aggregate_spec_limits(&pod.spec),
+    ) else {
+        return;
+    };
 
     let Some(res) = pod.spec.resources.as_deref_mut() else {
         return;

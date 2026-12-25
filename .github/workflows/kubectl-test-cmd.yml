@@ -1,6 +1,6 @@
-# Upstream kubectl command suite: kubernetes test/cmd v1.37.4 (hack/make-rules/test-cmd.sh, the
+# Upstream kubectl command suite: kubernetes test/cmd v1.38.0 (hack/make-rules/test-cmd.sh, the
 # ~90 bash functions that drive kubectl and assert its output), run unmodified against a single-node
-# `rustkube server` AND against upstream v1.37.4 kube-apiserver + kube-controller-manager + etcd
+# `rustkube server` AND against upstream v1.38.0 kube-apiserver + kube-controller-manager + etcd
 # release binaries on the same runner type. Only functions that pass upstream and fail on RustKube
 # are gaps (tools/kubectl-test-cmd/compare.py); every way the RustKube run differs from upstream's
 # is listed in tools/kubectl-test-cmd/deviations.json.
@@ -38,7 +38,7 @@ on:
         type: string
         default: ""
       upstream:
-        description: "Also run the same shards on upstream v1.37.4 and diff"
+        description: "Also run the same shards on upstream v1.38.0 and diff"
         type: boolean
         default: true
       admission_variant:
@@ -263,9 +263,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: echo "sha=$(sha256sum "plan/${SHARD}.what" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
-      # Upstream v1.37.4 binaries are invariant across RustKube commits; reuse
+      # Upstream v1.38.0 binaries are invariant across RustKube commits; reuse
       # cached upstream shard results on push to main when pins & plan match.
-      - name: Cache upstream v1.37.4 shard results
+      - name: Cache upstream v1.38.0 shard results
         id: up-cache
         if: github.event_name == 'push'
         uses: actions/cache@v4
@@ -277,7 +277,7 @@ jobs:
         if: steps.up-cache.outputs.cache-hit != 'true'
         run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side upstream
 
-      - name: Run the shard on upstream v1.37.4
+      - name: Run the shard on upstream v1.38.0
         if: steps.up-cache.outputs.cache-hit != 'true'
         env:
           SHARD: ${{ matrix.shard }}
@@ -322,7 +322,7 @@ jobs:
       - name: Stage the upstream suite + release binaries
         run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side upstream
 
-      - name: Run the shard on upstream v1.37.4 with RustKube's admission plugins
+      - name: Run the shard on upstream v1.38.0 with RustKube's admission plugins
         env:
           SHARD: ${{ matrix.shard }}
         run: |

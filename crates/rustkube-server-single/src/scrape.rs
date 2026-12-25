@@ -660,7 +660,7 @@ mod tests {
                 .find(|l| l.starts_with("kubernetes_build_info{"))
                 .unwrap();
             assert!(info.contains(&format!("git_version=\"{}\"", rk_apiserver::KUBE_VERSION)));
-            assert!(info.contains("major=\"1\"") && info.contains("minor=\"37\""));
+            assert!(info.contains("major=\"1\"") && info.contains("minor=\"38\""));
             assert!(info.ends_with(" 1"));
             assert_eq!(
                 body.matches("# EOF\n").count(),

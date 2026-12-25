@@ -46,7 +46,9 @@ pub mod program;
 pub mod regex_nfa;
 pub mod schema;
 pub mod semver;
+pub mod shard;
 mod stdlib;
+mod suggest;
 pub mod typecheck;
 pub mod value;
 
@@ -69,5 +71,6 @@ pub use schema::{
     TYPE_NAME_BYTES_PER_UNIT, UNBOUNDED, escape_cel_ident, unescape_cel_ident,
 };
 pub use semver::SemVer;
+pub use shard::{ShardField, ShardSelector};
 pub use typecheck::CompileEnv;
 pub use value::{CelTypeKind, EvalValue, FormatValidatorKind, ParsedCidr, ParsedUrl};

@@ -68,7 +68,7 @@ PREREQ = (
     "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:auth-delegator",
 )
 PIN_IMAGE = "registry.k8s.io/metrics-server/metrics-server:v0.9.1@sha256:9b0ba1926e1d3089673f45461c3c1416109dea33b3ba3434048defd380df329b"
-RUSTKUBE_VERSION = {"major": "1", "minor": "37", "gitVersion": "v1.37.4", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
+RUSTKUBE_VERSION = {"major": "1", "minor": "38", "gitVersion": "v1.38.0", "gitCommit": "rustkube", "compiler": "rustc", "platform": "linux/amd64"}
 K3S_VERSION = {"major": "1", "minor": "33", "gitVersion": "v1.33.4+k3s1", "gitCommit": "0123abcd", "compiler": "gc", "platform": "linux/amd64"}
 WALL0 = 1_800_000_000  # 2027-01-15
 
@@ -878,7 +878,7 @@ class TestPinsAndManifests(unittest.TestCase):
 
     def test_kubectl_pin_comes_from_skew_pins(self) -> None:
         pin = h.kubectl_pin(h.load_json(h.VERSIONS_FILE), h.load_json(h.SKEW_VERSIONS), "linux/amd64")
-        self.assertEqual(pin.version, "v1.37.3")
+        self.assertEqual(pin.version, "v1.37.4")
         self.assertTrue(pin.url.startswith("https://dl.k8s.io/"))
         with self.assertRaises(h.GateError):
             h.kubectl_pin({"kubectl": {"slot": "1.37", "version": "v1.37.9"}}, h.load_json(h.SKEW_VERSIONS), "linux/amd64")

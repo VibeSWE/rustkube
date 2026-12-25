@@ -6,16 +6,19 @@ use std::collections::BTreeMap;
 
 use rk_api_core::Node;
 use rk_api_core::core_v1::{
-    Container, ContainerStatus, NodeSelectorTerm, Pod, PodAffinityTerm, Taint, Toleration,
-    TopologySpreadConstraint,
+    Container, ContainerStatus, ExtraNodeAllocatableResource, NodeSelectorTerm, Pod,
+    PodAffinityTerm, Taint, Toleration, TopologySpreadConstraint,
 };
 use rk_api_meta::{LabelSelector, Quantity};
 use rk_api_policy::PodDisruptionBudget;
 use rk_scheduler_core::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
-    ResourceList, TaintInput, TolerationInput, TopologySpreadInput,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeFeatures, NodeInput,
+    NodeSelectorTermInput, PdbInput, PodAffinityInput, PodAffinityTermInput, PodInput, PodResize,
+    PreemptionPolicy, RequirementInput, ResourceList, TaintInput, TolerationInput,
+    TopologySpreadInput,
 };
+
+use crate::report::{CONDITION_SCHEDULER_EVALUATION_COMPLETED, REASON_DEFERRED_POD_RESIZE};
 
 /// `v1.DefaultSchedulerName`.
 pub const DEFAULT_SCHEDULER_NAME: &str = "default-scheduler";
@@ -99,43 +102,103 @@ fn quantities(m: Option<&BTreeMap<String, Quantity>>) -> ResourceList {
     .unwrap_or_default()
 }
 
-/// In-place pod resize inputs of container `name` (`KEP-1287`):
-/// `status.containerStatuses[].allocatedResources` and
-/// `status.containerStatuses[].resources.requests`.
-fn resize_status(statuses: &[ContainerStatus], name: &str) -> (ResourceList, ResourceList) {
-    statuses
-        .iter()
-        .find(|s| s.name == name)
-        .map(|s| {
-            (
-                quantities(s.allocated_resources.as_ref()),
-                s.resources
-                    .as_deref()
-                    .map(|r| quantities(r.requests.as_ref()))
-                    .unwrap_or_default(),
-            )
+/// Container inputs of one of the pod's container lists, with the in-place
+/// resize status (`KEP-1287`: `status.containerStatuses[].allocatedResources`
+/// and `.resources.requests`), followed by the running containers that are no
+/// longer in the spec: they hold the resources their status reports until
+/// they stop (`containerStatusPairs`).
+fn containers<'a>(
+    spec: impl Iterator<Item = &'a Container> + Clone,
+    init: bool,
+    statuses: &[ContainerStatus],
+) -> Vec<ContainerInput> {
+    let status_input = |s: &ContainerStatus| ContainerInput {
+        allocated: quantities(s.allocated_resources.as_ref()),
+        status_requests: s
+            .resources
+            .as_deref()
+            .map(|r| quantities(r.requests.as_ref()))
+            .unwrap_or_default(),
+        ..ContainerInput::default()
+    };
+    let listed = spec.clone();
+    let mut out: Vec<ContainerInput> = spec
+        .map(|c| {
+            let status = statuses.iter().find(|s| s.name == c.name);
+            ContainerInput {
+                requests: quantities(c.resources.requests.as_ref()),
+                host_ports: host_ports(c),
+                sidecar: init && c.restart_policy.as_deref() == Some("Always"),
+                ..status.map(status_input).unwrap_or_default()
+            }
         })
+        .collect();
+    out.extend(
+        statuses
+            .iter()
+            .filter(|s| s.state.running.is_some() && !listed.clone().any(|c| c.name == s.name))
+            .map(|s| ContainerInput {
+                removed: true,
+                ..status_input(s)
+            }),
+    );
+    out
+}
+
+fn host_ports(c: &Container) -> Vec<HostPortInput> {
+    c.ports
+        .iter()
+        .filter(|p| p.host_port > 0)
+        .map(|p| HostPortInput {
+            host_ip: p.host_ip.clone(),
+            protocol: p.protocol.clone(),
+            host_port: p.host_port,
+        })
+        .collect()
+}
+
+/// The requests of the pod entry of `status.extraNodeAllocatableResources`.
+pub(crate) fn extra_node_allocatable(entries: &[ExtraNodeAllocatableResource]) -> ResourceList {
+    entries
+        .iter()
+        .find(|e| e.container_name.is_empty())
+        .map(|e| quantities(e.requests.as_ref()))
         .unwrap_or_default()
 }
 
-fn container(c: &Container, sidecar: bool, statuses: &[ContainerStatus]) -> ContainerInput {
-    let (allocated, status_requests) = resize_status(statuses, &c.name);
-    ContainerInput {
-        requests: quantities(c.resources.requests.as_ref()),
-        allocated,
-        status_requests,
-        host_ports: c
-            .ports
-            .iter()
-            .filter(|p| p.host_port > 0)
-            .map(|p| HostPortInput {
-                host_ip: p.host_ip.clone(),
-                protocol: p.protocol.clone(),
-                host_port: p.host_port,
-            })
-            .collect(),
-        sidecar,
+/// `resourcehelper.IsPodResizeDeferred` / `IsPodResizeInfeasible`: the first
+/// `PodResizePending` condition decides.
+#[must_use]
+pub fn pod_resize(pod: &Pod) -> PodResize {
+    let pending = pod
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "PodResizePending");
+    match pending.map(|c| c.reason.as_str()) {
+        Some("Deferred") => PodResize::Deferred,
+        Some("Infeasible") => PodResize::Infeasible,
+        _ => PodResize::None,
     }
+}
+
+/// `true` while the scheduler has to evaluate a resize of the bound `pod`: the
+/// kubelet deferred it, and `util.IsPodResizeSchedulerEvaluationCompleted` does
+/// not hold for the current generation.
+#[must_use]
+pub fn resize_awaits_evaluation(pod: &Pod) -> bool {
+    is_assigned(pod)
+        && pod_resize(pod) == PodResize::Deferred
+        && !pod
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == CONDITION_SCHEDULER_EVALUATION_COMPLETED)
+            .is_some_and(|c| {
+                c.status == "True"
+                    && c.reason == REASON_DEFERRED_POD_RESIZE
+                    && c.observed_generation == pod.metadata.generation
+            })
 }
 
 fn requirement(key: &str, operator: &str, values: &[String]) -> RequirementInput {
@@ -210,7 +273,8 @@ fn spread(c: &TopologySpreadConstraint) -> TopologySpreadInput {
 /// are sidecars; only `hostPort > 0` ports count). In-place resize status
 /// (`allocatedResources`, `status.resources.requests`, container and
 /// pod-level) is carried so the kernel charges `max(spec, allocated, actual)`
-/// per resource; `status.nominatedNodeName` is carried for nominee
+/// per resource, and an assigned pod's `status.extraNodeAllocatableResources`
+/// so it charges the pod's DRA devices; `status.nominatedNodeName` is carried for nominee
 /// accounting. Pod (anti-)affinity `labelSelector`s are passed through
 /// **verbatim** — the kube-apiserver already merged `matchLabelKeys` /
 /// `mismatchLabelKeys` into them once at Pod creation — and the keys
@@ -244,38 +308,32 @@ pub fn pod_to_input(pod: &Pod) -> PodInput {
         .nominated_node_name
         .clone_from(&pod.status.nominated_node_name);
     let status = &pod.status;
-    input.containers = spec
-        .containers
-        .iter()
-        .flatten()
-        .map(|c| container(c, false, &status.container_statuses))
-        .collect();
-    input.init_containers = spec
-        .init_containers
-        .iter()
-        .map(|c| {
-            container(
-                c,
-                c.restart_policy.as_deref() == Some("Always"),
-                &status.init_container_statuses,
-            )
-        })
-        .collect();
+    input.containers = containers(
+        spec.containers.iter().flatten(),
+        false,
+        &status.container_statuses,
+    );
+    input.init_containers = containers(
+        spec.init_containers.iter(),
+        true,
+        &status.init_container_statuses,
+    );
     input.pod_requests = spec
         .resources
         .as_ref()
         .map(|r| quantities(r.requests.as_ref()))
         .unwrap_or_default();
-    let mut status_pod = quantities(status.allocated_resources.as_ref());
-    if let Some(r) = status.resources.as_deref() {
-        for (name, v) in quantities(r.requests.as_ref()) {
-            match status_pod.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, cur)) => *cur = (*cur).max(v),
-                None => status_pod.push((name, v)),
-            }
-        }
+    input.status_pod_allocated = quantities(status.allocated_resources.as_ref());
+    input.status_pod_requests = status
+        .resources
+        .as_deref()
+        .map(|r| quantities(r.requests.as_ref()))
+        .unwrap_or_default();
+    input.resize = pod_resize(pod);
+    if is_assigned(pod) {
+        input.extra_node_allocatable =
+            extra_node_allocatable(&status.extra_node_allocatable_resources);
     }
-    input.status_pod_requests = status_pod;
     input.overhead = quantities(spec.overhead.as_ref());
     input.node_selector = pairs(spec.node_selector.as_ref());
     input.tolerations = spec.tolerations.iter().map(toleration).collect();
@@ -343,7 +401,7 @@ fn taint(t: &Taint) -> TaintInput {
 }
 
 /// Translates a `core/v1` `Node` (labels, taints, `spec.unschedulable`,
-/// `status.allocatable` in milli-units).
+/// `status.allocatable` in milli-units, `status.declaredFeatures`).
 #[must_use]
 pub fn node_to_input(node: &Node) -> NodeInput {
     NodeInput {
@@ -352,7 +410,25 @@ pub fn node_to_input(node: &Node) -> NodeInput {
         taints: node.spec.taints.iter().map(taint).collect(),
         unschedulable: node.spec.unschedulable,
         allocatable: quantities(node.status.allocatable.as_ref()),
+        features: node_features(node),
+        resize_preemption_disabled: resize_preemption_disabled(node),
     }
+}
+
+/// The `status.declaredFeatures` the scheduler reads.
+#[must_use]
+pub fn node_features(node: &Node) -> NodeFeatures {
+    NodeFeatures::parse(node.status.declared_features.iter().map(String::as_str))
+}
+
+/// `spec.podPreemptionPolicy.disableResizePreemption` lists a reason: pods on
+/// the node are never preempted for a deferred resize.
+#[must_use]
+pub fn resize_preemption_disabled(node: &Node) -> bool {
+    node.spec
+        .pod_preemption_policy
+        .as_deref()
+        .is_some_and(|p| !p.disable_resize_preemption.is_empty())
 }
 
 /// Namespace labels as owned pairs.

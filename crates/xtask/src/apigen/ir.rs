@@ -17,7 +17,7 @@ pub const IR_SCHEMA: &str = "rustkube.apigen.ir/v1";
 pub struct IrIndex {
     /// Must equal [`IR_SCHEMA`].
     pub schema: String,
-    /// Kubernetes release, e.g. `v1.37.4`.
+    /// Kubernetes release, e.g. `v1.38.0`.
     pub kubernetes: String,
     /// Pinned Go modules the IR was reflected from.
     pub modules: Vec<IrModule>,

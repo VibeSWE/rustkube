@@ -809,6 +809,7 @@ fn security_context_rules() {
                 seccomp_profile: Some(Box::new(SeccompProfile {
                     type_: "Localhost".into(),
                     localhost_profile: None,
+                    ..SeccompProfile::default()
                 })),
                 ..SecurityContext::default()
             }));
@@ -4040,7 +4041,7 @@ fn r3_p2_a_explicitly_empty_forbidden_lists_on_ephemeral_containers() {
 #[test]
 fn r3_p2_b_drop_disabled_pod_spec_fields_drops_bind_mount_options() {
     use rk_api_core::core_v1::{EphemeralContainer, EphemeralContainerCommon, VolumeMount};
-    use rk_api_core::defaults::drop_disabled_pod_spec_fields;
+    use rk_api_core::template::drop_disabled_pod_spec_fields;
 
     let old = fixtures::pod();
     let mut spec = old.spec.clone();
@@ -4267,7 +4268,7 @@ fn r3_p2_e_host_aliases_ipv4_mapped_leading_zeros_error_detail() {
 fn pod_template_drops_disabled_fields() {
     use std::collections::BTreeMap;
 
-    use rk_api_core::validation::drop_disabled_pod_template_fields;
+    use rk_api_core::template::drop_disabled_template_fields;
     use rk_api_core::{EmptyDirVolumeSource, Lifecycle, PodSchedulingGroup};
 
     let mut anns = BTreeMap::new();
@@ -4306,7 +4307,7 @@ fn pod_template_drops_disabled_fields() {
 
     // Create drops all disabled fields and legacy init-container annotations.
     let mut created = tpl.clone();
-    drop_disabled_pod_template_fields(&mut created, None);
+    drop_disabled_template_fields(&mut created, None);
     assert_eq!(
         created
             .spec
@@ -4314,7 +4315,8 @@ fn pod_template_drops_disabled_fields() {
             .first()
             .and_then(|v| v.volume_source.empty_dir.as_deref())
             .and_then(|e| e.mode),
-        None
+        Some(0o755),
+        "EmptyDirVolumeMode is on by default since v1.38"
     );
     let c0 = created
         .spec
@@ -4327,7 +4329,13 @@ fn pod_template_drops_disabled_fields() {
             .first()
             .is_some_and(|m| m.bind_mount_options.is_empty())
     );
-    assert!(c0.lifecycle.is_none());
+    assert_eq!(
+        c0.lifecycle
+            .as_deref()
+            .and_then(|l| l.stop_signal.as_deref()),
+        Some("SIGTERM"),
+        "ContainerStopSignals is on by default since v1.38"
+    );
     assert!(created.spec.scheduling_group.is_none());
     assert_eq!(
         created
@@ -4347,18 +4355,10 @@ fn pod_template_drops_disabled_fields() {
         Some("yes")
     );
 
-    // Update preserves emptyDir.mode if old already had it in use.
+    // Update keeps a gated-off field that the stored template already uses.
     let mut updated = tpl.clone();
-    drop_disabled_pod_template_fields(&mut updated, Some(&tpl));
-    assert_eq!(
-        updated
-            .spec
-            .volumes
-            .first()
-            .and_then(|v| v.volume_source.empty_dir.as_deref())
-            .and_then(|e| e.mode),
-        Some(0o755)
-    );
+    drop_disabled_template_fields(&mut updated, Some(&tpl));
+    assert_eq!(updated.spec, tpl.spec);
 }
 
 #[test]
@@ -4438,9 +4438,9 @@ fn persistent_volume_create_and_update_validation() {
 mod pod_subresources {
     use super::{T, assert_only, assert_valid, first_container, fixtures};
     use rk_api_core::core_v1::{
-        Container, ContainerPort, ContainerResizePolicy, ContainerState, ContainerStatus,
-        EphemeralContainer, EphemeralContainerCommon, Lifecycle, Pod, PodOS, PodSpec,
-        ResourceRequirements, VolumeDevice, VolumeMount,
+        Container, ContainerPort, ContainerResizePolicy, EphemeralContainer,
+        EphemeralContainerCommon, Lifecycle, Pod, PodOS, PodSpec, ResourceRequirements,
+        VolumeDevice, VolumeMount,
     };
     use rk_api_core::validation::{
         ErrorList, MIRROR_POD_ANNOTATION_KEY, PodValidationOptions,
@@ -4637,8 +4637,11 @@ mod pod_subresources {
             assert_has(&errs, T::Forbidden, "spec", ONLY_CPU_MEM);
         }
         // "invalid: adding non-resizable resources to a container without
-        // resources" (best-effort -> burstable also trips the QoS rule).
-        let errs = validate_pod_resize(&with_storage(true, "1Gi"), &sized(&[], &[]));
+        // resources".
+        let errs = validate_pod_resize(
+            &sized(&[], &[("ephemeral-storage", "10Gi")]),
+            &sized(&[], &[]),
+        );
         assert_has(&errs, T::Forbidden, "spec", ONLY_CPU_MEM);
         // "storage limit change for sidecar containers", "storage request
         // change for sidecar containers".
@@ -4804,41 +4807,7 @@ mod pod_subresources {
     }
 
     #[test]
-    fn resize_needs_a_node_that_reports_container_resources() {
-        const UNSUPPORTED: &str = "Pod running on node without support for resize";
-        let old = sized(&[("cpu", "100m")], &[]);
-        let new = sized(&[("cpu", "200m")], &[]);
-        let status = |running: bool, resources: bool| ContainerStatus {
-            name: "web".to_owned(),
-            state: ContainerState {
-                running: running.then(Box::default),
-                waiting: (!running).then(Box::default),
-                terminated: None,
-            },
-            resources: resources.then(Box::default),
-            ..ContainerStatus::default()
-        };
-        // "Pod with nil Resource field in Status".
-        let mut stored = old.clone();
-        stored.status.container_statuses = vec![status(true, false)];
-        assert_has(
-            &validate_pod_resize(&new, &stored),
-            T::Forbidden,
-            "spec",
-            UNSUPPORTED,
-        );
-        // "Pod with non-nil Resources field in Status".
-        stored.status.container_statuses = vec![status(true, true)];
-        assert_valid(&validate_pod_resize(&new, &stored));
-        // "Pod without running containers".
-        assert_valid(&validate_pod_resize(&new, &old));
-        // "Pod with containers which are not running yet".
-        stored.status.container_statuses = vec![status(false, false)];
-        assert_valid(&validate_pod_resize(&new, &stored));
-    }
-
-    #[test]
-    fn resize_keeps_the_container_list_and_volumes() {
+    fn resize_keeps_the_container_list() {
         const ADDED: &str = "containers may not be added or removed on resize";
         const RENAMED: &str = "containers may not be renamed or reordered on resize";
         let two = || {
@@ -4882,18 +4851,6 @@ mod pod_subresources {
         first_container(&mut renamed).name = "other".to_owned();
         let errs = validate_pod_resize(&renamed, &one);
         assert_has(&errs, T::Forbidden, "spec.containers[0].name", RENAMED);
-        // "volumes immutable on resize when FG disabled".
-        let mut new = sized(&[("cpu", "200m")], &[]);
-        new.spec.volumes.clear();
-        first_container(&mut new).volume_mounts.clear();
-        let mut old = one;
-        first_container(&mut old).volume_mounts.clear();
-        assert_has(
-            &validate_pod_resize(&new, &old),
-            T::Forbidden,
-            "spec.volumes",
-            "volumes are immutable on resize when InPlacePodVerticalScalingMemoryBackedVolumes feature gate is disabled",
-        );
     }
 
     #[test]
@@ -4920,7 +4877,7 @@ mod pod_subresources {
         let errs = validate_pod_resize(&new, &mirror);
         assert_eq!(errs.len(), 1, "{errs}");
         assert_has(&errs, T::Forbidden, ROOT, "static pods cannot be resized");
-        // Upstream `InPlacePodLevelResourcesVerticalScaling` (v1.37 default on):
+        // Upstream `InPlacePodLevelResourcesVerticalScaling` (GA in v1.38):
         // container-only and pod-level cpu/memory resizes are allowed; removing
         // pod-level resources or mutating non-cpu/memory pod-level resources is
         // forbidden.

@@ -78,7 +78,7 @@ def ephemeral_pod(**over: object) -> dict:
 class Slots(unittest.TestCase):
     def test_parse(self) -> None:
         self.assertEqual(gate.parse_slots("1.36, 1.37,1.38"), ["1.36", "1.37", "1.38"])
-        for bad in ("", " , ", "1.37,1.37", "v1.37", "1.37.4", "latest"):
+        for bad in ("", " , ", "1.37,1.37", "v1.37", "1.38.0", "latest"):
             with self.assertRaises(gate.VerificationError, msg=bad):
                 gate.parse_slots(bad)
 
@@ -89,7 +89,7 @@ class Slots(unittest.TestCase):
         pins = gate.json.loads((gate.SKEW_DIR / "versions.json").read_text())["kubectl"]
         for slot in gate.DEFAULT_SLOTS:
             self.assertIn(slot, pins)
-        self.assertEqual(pins["1.37"]["version"], "v1.37.3")
+        self.assertEqual(pins["1.37"]["version"], "v1.37.4")
 
 
 class Discovery(unittest.TestCase):

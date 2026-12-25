@@ -7,6 +7,10 @@
 //! `resources.limits`, is dropped) and named as upstream names it
 //! (`DeclType.MaybeAssignTypeName`; upstream appends random digits to the
 //! root name, dropped from the expectations).
+//!
+//! Undeclared references are worded as in v1.38.0 (cel-go v0.33.4,
+//! `checker/errors.go`): the empty container is no longer mentioned, and a
+//! declared name that is close is suggested.
 
 use rk_cel::{CelType, CompileConfig, CompileEnv, ObjectSchema, check_diagnostics};
 
@@ -487,7 +491,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "nope == 1",
-        "ERROR: <input>:1:1: undeclared reference to 'nope' (in container '')\n | nope == 1\n | ^",
+        "ERROR: <input>:1:1: undeclared reference to 'nope'\n | nope == 1\n | ^",
     ),
     (
         "object.metadata.name.startsWith(1)",
@@ -577,7 +581,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "params.x == 1",
-        "ERROR: <input>:1:1: undeclared reference to 'params' (in container '')\n | params.x == 1\n | ^",
+        "ERROR: <input>:1:1: undeclared reference to 'params'\n | params.x == 1\n | ^",
     ),
     (
         "namespaceObject.metadata.name == 1",
@@ -672,11 +676,11 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "foo(1)",
-        "ERROR: <input>:1:4: undeclared reference to 'foo' (in container '')\n | foo(1)\n | ...^",
+        "ERROR: <input>:1:4: undeclared reference to 'foo'\n | foo(1)\n | ...^",
     ),
     (
         "object.metadata.name.foo()",
-        "ERROR: <input>:1:25: undeclared reference to 'foo' (in container '')\n | object.metadata.name.foo()\n | ........................^",
+        "ERROR: <input>:1:25: undeclared reference to 'foo'\n | object.metadata.name.foo()\n | ........................^",
     ),
     (
         "size(1, 2)",
@@ -962,11 +966,11 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "lists.foo(1)",
-        "ERROR: <input>:1:1: undeclared reference to 'lists' (in container '')\n | lists.foo(1)\n | ^\nERROR: <input>:1:10: undeclared reference to 'foo' (in container '')\n | lists.foo(1)\n | .........^",
+        "ERROR: <input>:1:1: undeclared reference to 'lists' (did you mean 'list'?)\n | lists.foo(1)\n | ^\nERROR: <input>:1:10: undeclared reference to 'foo'\n | lists.foo(1)\n | .........^",
     ),
     (
         "object.foo(1)",
-        "ERROR: <input>:1:11: undeclared reference to 'foo' (in container '')\n | object.foo(1)\n | ..........^",
+        "ERROR: <input>:1:11: undeclared reference to 'foo'\n | object.foo(1)\n | ..........^",
     ),
     (
         "object.metadata.labels.exists(k, v, v == 1)",
@@ -982,6 +986,26 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "x.y.z",
-        "ERROR: <input>:1:1: undeclared reference to 'x' (in container '')\n | x.y.z\n | ^",
+        "ERROR: <input>:1:1: undeclared reference to 'x'\n | x.y.z\n | ^",
+    ),
+    (
+        "objct.spec.replicas > 1",
+        "ERROR: <input>:1:1: undeclared reference to 'objct' (did you mean 'object'?)\n | objct.spec.replicas > 1\n | ^",
+    ),
+    (
+        "optional.off(1) == 1",
+        "ERROR: <input>:1:13: undeclared reference to 'optional.off' (did you mean 'optional.of'?)\n | optional.off(1) == 1\n | ............^",
+    ),
+    (
+        "set.contains([1], [1])",
+        "ERROR: <input>:1:13: undeclared reference to 'set.contains' (did you mean 'sets.contains'?)\n | set.contains([1], [1])\n | ............^",
+    ),
+    (
+        "optional.none == 1",
+        "ERROR: <input>:1:9: undeclared reference to 'optional.none'\n | optional.none == 1\n | ........^",
+    ),
+    (
+        "object.metadata.name.lowerAsci() == 'a'",
+        "ERROR: <input>:1:31: undeclared reference to 'lowerAsci' (did you mean 'lowerAscii'?)\n | object.metadata.name.lowerAsci() == 'a'\n | ..............................^",
     ),
 ];

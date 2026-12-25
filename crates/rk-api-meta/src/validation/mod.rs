@@ -22,10 +22,16 @@
     )
 )]
 
+mod delegation;
 mod field;
 mod names;
 mod object;
 
+pub use self::delegation::{
+    DELEGATION_ANNOTATIONS, GROUP_TEMPLATE_NAME_ANNOTATION, IMMUTABLE_JOB_ANNOTATIONS,
+    PARENT_COMPOSITE_POD_GROUP_ANNOTATION, WORKLOAD_NAME_ANNOTATION,
+    validate_delegation_annotations, validate_delegation_annotations_update,
+};
 pub use self::field::{
     BadValue, ErrorList, FieldError, FieldErrorType, FieldPath, json_quote, json_string_list,
     json_string_map,
@@ -36,21 +42,22 @@ pub use self::names::{
     WEBHOOK_SERVICE_PATH_ECHO_MAX, WEBHOOK_SERVICE_PATH_MAX_ERRORS, cidr_contains,
     first_webhook_service_path_error, inclusive_range_error, is_config_map_key, is_dns1035_label,
     is_dns1123_label, is_dns1123_subdomain, is_domain_prefixed_path, is_env_var_name,
-    is_qualified_name, is_valid_cidr, is_valid_cidr_for_legacy_field, is_valid_cidr_strict,
-    is_valid_ip, is_valid_ip_for_legacy_field, is_valid_ip_strict, is_valid_label_value,
-    is_valid_path_segment_name, is_valid_percent, is_valid_port_name, is_valid_port_num,
-    is_wildcard_dns1123_subdomain, mask_ip, max_len_error, name_is_dns_label,
+    is_http_header_name, is_qualified_name, is_valid_cidr, is_valid_cidr_for_legacy_field,
+    is_valid_cidr_strict, is_valid_ip, is_valid_ip_for_legacy_field, is_valid_ip_strict,
+    is_valid_label_value, is_valid_path_segment_name, is_valid_percent, is_valid_port_name,
+    is_valid_port_num, is_wildcard_dns1123_subdomain, mask_ip, max_len_error, name_is_dns_label,
     name_is_dns_subdomain, name_is_dns1035_label, parse_cidr_sloppy, parse_ip_sloppy,
     validate_path_segment_name, webhook_service_path_echo, webhook_service_path_errors,
 };
 pub use self::object::{
     FIELD_IMMUTABLE_ERROR_MSG, IS_NEGATIVE_ERROR_MSG, IS_NOT_POSITIVE_ERROR_MSG,
     LabelSelectorValidationOptions, invalid_each, label_selector_has_invalid_label_value,
-    validate_annotations, validate_dns1123_label, validate_dns1123_subdomain, validate_finalizers,
-    validate_immutable_field, validate_immutable_field_semantic, validate_label_name,
-    validate_label_selector, validate_label_selector_with_options, validate_labels,
-    validate_nonnegative_field, validate_object_meta, validate_object_meta_update,
-    validate_owner_references, validate_positive_field, validate_qualified_name,
+    validate_annotations, validate_declared_immutable, validate_dns1123_label,
+    validate_dns1123_subdomain, validate_finalizers, validate_immutable_field,
+    validate_immutable_field_semantic, validate_label_name, validate_label_selector,
+    validate_label_selector_with_options, validate_labels, validate_nonnegative_field,
+    validate_object_meta, validate_object_meta_update, validate_owner_references,
+    validate_positive_field, validate_qualified_name,
 };
 pub use self::object::{
     STANDARD_FINALIZERS, is_standard_finalizer_name, validate_generic_object_meta,

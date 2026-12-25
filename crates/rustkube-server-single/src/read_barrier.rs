@@ -260,7 +260,7 @@ mod tests {
                 if_none_match: "",
                 accept_encoding: "",
             };
-            let _ = pipeline.handle_with_method_shared("POST", &req).await;
+            let _ = Box::pin(pipeline.handle_with_method_shared("POST", &req)).await;
         }
 
         let rev = store.read_index().await.unwrap();

@@ -4,7 +4,7 @@
 # ValidatingAdmissionPolicy / MutatingAdmissionPolicy enforcement and
 # Mutating/ValidatingWebhookConfiguration caBundle trust, failurePolicy,
 # timeoutSeconds and reinvocationPolicy, driven through the RELEASE
-# `rustkube-server-single` binary with the pinned kubectl v1.37.3.
+# `rustkube-server-single` binary with the pinned kubectl v1.37.4.
 #
 # Environment knobs:
 #   RK_SERVER_BIN_DIR=<dir>   Use a pre-built rustkube-server-single

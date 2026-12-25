@@ -403,6 +403,21 @@ pub struct OidcVerificationKey {
     material: KeyMaterial,
 }
 
+/// `jose.MaxRSAModulusBits`: Kubernetes v1.38 (go-jose v4.1.7) refuses to parse
+/// a larger RSA JWK, so its issuer stops authenticating.
+const MAX_RSA_MODULUS_BITS: usize = 4096;
+
+/// `big.Int.BitLen` of a big-endian modulus: leading zeros do not count.
+fn modulus_bits(n: &[u8]) -> usize {
+    let mut rest = n;
+    while let [0, tail @ ..] = rest {
+        rest = tail;
+    }
+    rest.first().map_or(0, |top| {
+        rest.len() * 8 - usize::try_from(top.leading_zeros()).unwrap_or(0)
+    })
+}
+
 impl OidcVerificationKey {
     /// Parses a supported EC or RSA signing key from an [`OidcJwk`].
     pub fn from_jwk(jwk: &OidcJwk) -> AuthResult<Self> {
@@ -457,6 +472,11 @@ impl OidcVerificationKey {
                 if n.len() < 256 || e.is_empty() {
                     return Err(AuthError::invalid_argument(
                         "RSA JWK modulus must be >= 2048 bits with non-empty exponent",
+                    ));
+                }
+                if modulus_bits(&n) > MAX_RSA_MODULUS_BITS {
+                    return Err(AuthError::invalid_argument(
+                        "RSA JWK modulus must be <= 4096 bits",
                     ));
                 }
                 KeyMaterial::Rsa { n, e }
@@ -1141,6 +1161,20 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 
+    #[test]
+    fn modulus_bits_counts_from_the_highest_set_bit() {
+        for (n, bits) in [
+            (&[][..], 0),
+            (&[0, 0][..], 0),
+            (&[1][..], 1),
+            (&[0, 1, 0][..], 9),
+            (&[0x7f, 0xff][..], 15),
+            (&[0x80, 0][..], 16),
+        ] {
+            assert_eq!(modulus_bits(n), bits, "{n:?}");
+        }
+    }
+
     fn make_es256_key() -> (EcdsaKeyPair, OidcJwk) {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
@@ -1433,6 +1467,23 @@ mod tests {
         let mut rsa_384 = rsa_jwk.clone();
         rsa_384.n = B64URL.encode([0x11u8; 384]);
         assert!(OidcVerificationKey::from_jwk(&rsa_384).is_ok());
+
+        // v1.38 (go-jose `MaxRSAModulusBits`): 4096 bits is the largest key.
+        for (bytes, ok) in [
+            (vec![0xffu8; 512], true),
+            ([vec![0u8; 3], vec![0xff; 512]].concat(), true),
+            ([vec![1u8], vec![0; 512]].concat(), false),
+            (vec![0x11u8; 1024], false),
+        ] {
+            let mut rsa = rsa_jwk.clone();
+            rsa.n = B64URL.encode(&bytes);
+            assert_eq!(
+                OidcVerificationKey::from_jwk(&rsa).is_ok(),
+                ok,
+                "{}-byte modulus",
+                bytes.len()
+            );
+        }
 
         let mut rsa_short = rsa_jwk.clone();
         rsa_short.n = B64URL.encode([0x11u8; 255]);

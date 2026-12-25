@@ -230,6 +230,10 @@ pub enum ValidationErrorKind {
     TooLong,
     /// Array/object exceeds `maxItems` / `maxProperties` (`FieldValueTooMany`).
     TooMany,
+    /// Array/object is below `minItems` / `minProperties` (`FieldValueTooFew`).
+    TooFew,
+    /// String is below `minLength` (`FieldValueTooShort`).
+    TooShort,
     /// Value has an incompatible JSON type (`FieldValueTypeInvalid`).
     TypeInvalid,
 }
@@ -246,6 +250,8 @@ impl ValidationErrorKind {
             Self::Forbidden => "FieldValueForbidden",
             Self::TooLong => "FieldValueTooLong",
             Self::TooMany => "FieldValueTooMany",
+            Self::TooFew => "FieldValueTooFew",
+            Self::TooShort => "FieldValueTooShort",
             Self::TypeInvalid => "FieldValueTypeInvalid",
         }
     }

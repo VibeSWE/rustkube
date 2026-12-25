@@ -8,7 +8,7 @@
 // StatefulSet `getPatch` (`encoding/json`), and DaemonSet `getPatch`
 // (`k8s.io/apimachinery/pkg/util/json`).
 //
-// It must be built inside a Kubernetes v1.37.3 source checkout (it imports
+// It must be built inside a Kubernetes v1.38.0 source checkout (it imports
 // `k8s.io/kubernetes/pkg/controller`); run.sh copies it there.
 //
 // Every template is decoded from JSON and then round-tripped through

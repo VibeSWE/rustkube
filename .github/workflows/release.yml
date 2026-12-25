@@ -453,7 +453,7 @@ jobs:
             echo "\`*.cdx.json\` is its CycloneDX SBOM, \`*.qualify.json\` the qualification report, \`*.rc-manifest.json\` the pinned digests."
             echo "Verify downloads with \`sha256sum -c SHA256SUMS\`."
             echo
-            echo "The Linux amd64 GNU tarball passed all 462 Kubernetes v1.37.4 conformance tests twice on fresh two-node clusters."
+            echo "The Linux amd64 GNU tarball passed all 467 Kubernetes v1.38.0 conformance tests twice on fresh two-node clusters."
             echo "The attached \`rustkube-$TAG-conformance.zip\` contains both serial reports and the tested package."
             echo "See the [verification steps](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/README.md#prove-conformance-on-one-release). CNCF approval is separate."
             echo

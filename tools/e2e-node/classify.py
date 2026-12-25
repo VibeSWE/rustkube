@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Classify upstream node e2e (test/e2e_node) [NodeConformance] specs by the kubelet facilities they need.
 
-Offline generator of tools/e2e-node/node-conformance-v1.37.4.tsv (checked in; plan.py reads it). Inputs:
+Offline generator of tools/e2e-node/node-conformance-v1.38.0.tsv (checked in; plan.py reads it). Inputs:
   --dry-run-json  `e2e_node.test --ginkgo.dry-run --ginkgo.focus='\\[NodeConformance\\]'
                   --ginkgo.json-report=<file>` of the pinned e2e_node.test (kubernetes-test-linux-amd64
-                  v1.37.4, sha256 in conformance/ledger.toml)
+                  v1.38.0, sha256 in conformance/ledger.toml)
                   Repeatable: some specs register only on some hosts (AppArmor: "when running with
                   AppArmor" where it is enabled, "... without AppArmor" elsewhere; isAppArmorEnabled() is
                   also true for a --node-name containing "-ubuntu-"), so the list is the union of a plain
@@ -23,7 +23,7 @@ tempSetCurrentKubeletConfig, ...) of every enclosing container, excluding siblin
 shared test/e2e/common tree cannot reach those package helpers and need nothing.
 
 Usage: classify.py --dry-run-json all-nc.json [--dry-run-json all-nc-apparmor.json] --source <k8s checkout>
-                   --out node-conformance-v1.37.4.tsv
+                   --out node-conformance-v1.38.0.tsv
 """
 import argparse
 import json
@@ -181,7 +181,8 @@ class Package:
 
 
 def spec_name(s):
-    return " ".join(s["ContainerHierarchyTexts"] + [s["LeafNodeText"]])
+    """The spec's full text. Ginkgo leaves out empty container texts, so its JUnit names do too."""
+    return " ".join(t for t in s["ContainerHierarchyTexts"] + [s["LeafNodeText"]] if t)
 
 
 def classify(report, pkg):
@@ -216,7 +217,7 @@ def main(argv=None):
                     help="ginkgo dry-run JSON report; repeat for host-conditional variants (union)")
     ap.add_argument("--source", required=True, help="kubernetes/kubernetes checkout at the e2e_node.test tag")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--version", default="v1.37.4")
+    ap.add_argument("--version", default="v1.38.0")
     a = ap.parse_args(argv)
     pkg = Package(os.path.join(a.source, "test", "e2e_node"))
     merged = {}

@@ -1,5 +1,5 @@
 //! `resource.k8s.io/v1` REST strategy pieces beyond field validation
-//! (upstream v1.37.3 `pkg/apis/resource/v1/defaults.go`,
+//! (upstream v1.38.0 `pkg/apis/resource/v1/defaults.go`,
 //! `pkg/registry/resource/**/strategy.go`, `pkg/registry/resource/utils.go`,
 //! `pkg/api/resourceclaimspec/util.go` and the DRA CEL compiler of
 //! `k8s.io/dynamic-resource-allocation/cel`):
@@ -7,7 +7,7 @@
 //! * **defaulting** ([`default_claim_spec`], [`default_claim_status`],
 //!   [`default_slice_taints`]);
 //! * **`PrepareForCreate` / `PrepareForUpdate`**: fields of feature gates
-//!   that are off by default in v1.37 are dropped unless the stored object
+//!   that are off by default in v1.38 are dropped unless the stored object
 //!   already uses them ([`drop_disabled_claim_spec`],
 //!   [`prepare_claim_status`], [`drop_disabled_slice`]), and the status of a
 //!   device that was deallocated is pruned;
@@ -19,15 +19,19 @@
 //!   `resourceclaims/binding` for allocation / reservation changes and the
 //!   per-driver `resourceclaims/driver` check for device status changes.
 //!
-//! Feature gates are the v1.37.3 defaults (RustKube has no gate switch for
+//! Feature gates are the v1.38.0 defaults (RustKube has no gate switch for
 //! this group): `DRAAdminAccess`, `DRAConsumableCapacity`,
-//! `DRADeviceBindingConditions`, `DRADeviceTaints`, `DRAPartitionableDevices`,
-//! `DRAPrioritizedList`, `DRAResourceClaimDeviceStatus`,
-//! `DRAResourceClaimGranularStatusAuthorization` and
-//! `DRAFractionalCapacityRange` are on; `DRADerivedAttributes`,
-//! `DRADeviceCompatibilityGroups`, `DRAListTypeAttributes`,
-//! `DRANodeAllocatableResources`, `DRAOptionalNodeOperations` and
-//! `DRAPartitionableDevicesType` are off.
+//! `DRADeviceBindingConditions`, `DRADeviceTaints`,
+//! `DRAFractionalCapacityRange`, `DRAListTypeAttributes`,
+//! `DRAOptionalNodeOperations`, `DRAPartitionableDevices`,
+//! `DRAPrioritizedList`, `DRAResourceClaimDeviceStatus` and
+//! `DRAResourceClaimGranularStatusAuthorization` are on;
+//! `DRADerivedAttributes`, `DRADeviceCompatibilityGroups`,
+//! `DRAExtendedResourceCapacity`, `DRANodeAllocatableResources`,
+//! `DRAPartitionableDevicesType` and `DRASharedConsumableCapacity` are off.
+//! `DRANodeAllocatableResources` is on by default only from
+//! `MinCompatibilityVersion` 1.38, and a v1.38 server emulates 1.37 as its
+//! minimum.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -204,21 +208,21 @@ fn allocated_ids(allocation: Option<&AllocationResult>) -> BTreeSet<SharedDevice
 /// stored one (`old`):
 ///
 /// * `dropDisabledStatusFields`: under the default gates only
-///   `DRAOptionalNodeOperations` is off, so `skipNodeOperations` of every
+///   `DRASharedConsumableCapacity` is off, so `consumedCounters` of every
 ///   allocation result is dropped unless a stored result already uses it;
 /// * `dropDeallocatedStatusDevices`: the status of a device that was
 ///   allocated before and no longer is goes away with the allocation.
 pub fn prepare_claim_status(new: &mut ResourceClaimStatus, old: &ResourceClaimStatus) {
-    let skip_in_use = old
+    let counters_in_use = old
         .allocation
         .as_deref()
         .into_iter()
         .flat_map(|a| &a.devices.results)
-        .any(|r| !r.skip_node_operations.is_empty());
-    if !skip_in_use {
+        .any(|r| !r.consumed_counters.is_empty());
+    if !counters_in_use {
         if let Some(allocation) = new.allocation.as_deref_mut() {
             for result in &mut allocation.devices.results {
-                result.skip_node_operations = Vec::new();
+                result.consumed_counters = Vec::new();
             }
         }
     }
@@ -244,35 +248,61 @@ pub fn prepare_claim_status(new: &mut ResourceClaimStatus, old: &ResourceClaimSt
     });
 }
 
+/// `draSharedConsumableCapacityFeatureInUse`.
+fn shared_capacity_in_use(slice: &ResourceSlice) -> bool {
+    slice
+        .spec
+        .shared_counters
+        .iter()
+        .flat_map(|s| s.counters.iter().flat_map(BTreeMap::values))
+        .any(|c| c.consumption_policy.is_some())
+        || slice
+            .spec
+            .devices
+            .iter()
+            .flat_map(|d| &d.consumes_counters)
+            .flat_map(|c| c.counters.iter().flat_map(BTreeMap::values))
+            .any(|c| c.value_from.is_some())
+}
+
 /// `resourceslice.dropDisabledFields` under the default gates. Each group is
 /// kept when the stored slice (`old`) already uses it:
 ///
 /// * `DRADeviceCompatibilityGroups`: `consumesCounters[].compatibilityGroups`;
-/// * `DRANodeAllocatableResources`: `devices[].nodeAllocatableResources`;
-/// * `DRAListTypeAttributes`: the list values of device attributes;
-/// * `DRAPartitionableDevicesType`: `spec.partitionTypeAttribute`;
-/// * `DRAOptionalNodeOperations`: `spec.skipNodeOperations`.
+/// * `DRASharedConsumableCapacity`: `sharedCounters[].counters[].consumptionPolicy`
+///   and `consumesCounters[].counters[].valueFrom`;
+/// * `DRANodeAllocatableResources`: `devices[].nodeAllocatableResources`,
+///   in use when any stored device has an entry;
+/// * `DRAPartitionableDevicesType`: `spec.partitionTypeAttribute`.
 pub fn drop_disabled_slice(new: &mut ResourceSlice, old: Option<&ResourceSlice>) {
     let old_devices = || old.into_iter().flat_map(|o| &o.spec.devices);
     let groups_in_use = old_devices()
         .flat_map(|d| &d.consumes_counters)
         .any(|c| !c.compatibility_groups.is_empty());
-    let node_allocatable_in_use = old_devices().any(|d| {
-        d.node_allocatable_resources
-            .as_ref()
-            .is_some_and(|m| !m.is_empty())
-    });
-    let lists_in_use = old_devices()
-        .flat_map(|d| d.attributes.iter().flat_map(BTreeMap::values))
-        .any(|a| {
-            !(a.bools.is_empty()
-                && a.ints.is_empty()
-                && a.strings.is_empty()
-                && a.versions.is_empty())
-        });
+    let node_allocatable_in_use = old_devices()
+        .filter_map(|d| d.node_allocatable_resources.as_ref())
+        .any(|resources| !resources.is_empty());
     let partition_type_in_use = old.is_some_and(|o| o.spec.partition_type_attribute.is_some());
-    let skip_in_use = old.is_some_and(|o| !o.spec.skip_node_operations.is_empty());
 
+    if !old.is_some_and(shared_capacity_in_use) {
+        for counter in new
+            .spec
+            .shared_counters
+            .iter_mut()
+            .flat_map(|s| s.counters.iter_mut().flat_map(BTreeMap::values_mut))
+        {
+            counter.consumption_policy = None;
+        }
+        for counter in new
+            .spec
+            .devices
+            .iter_mut()
+            .flat_map(|d| &mut d.consumes_counters)
+            .flat_map(|c| c.counters.iter_mut().flat_map(BTreeMap::values_mut))
+        {
+            counter.value_from = None;
+        }
+    }
     for device in &mut new.spec.devices {
         if !groups_in_use {
             for consumption in &mut device.consumes_counters {
@@ -282,20 +312,9 @@ pub fn drop_disabled_slice(new: &mut ResourceSlice, old: Option<&ResourceSlice>)
         if !node_allocatable_in_use {
             device.node_allocatable_resources = None;
         }
-        if !lists_in_use {
-            for attribute in device.attributes.iter_mut().flat_map(BTreeMap::values_mut) {
-                attribute.bools = Vec::new();
-                attribute.ints = Vec::new();
-                attribute.strings = Vec::new();
-                attribute.versions = Vec::new();
-            }
-        }
     }
     if !partition_type_in_use {
         new.spec.partition_type_attribute = None;
-    }
-    if !skip_in_use {
-        new.spec.skip_node_operations = Vec::new();
     }
 }
 
@@ -944,12 +963,18 @@ mod tests {
         assert_eq!(new, with);
     }
 
+    /// Every result names its device and the counter sets it consumes.
     fn claim_status(results: &[(&str, &[&str])], devices: &[&str]) -> ResourceClaimStatus {
         let results: Vec<_> = results
             .iter()
-            .map(|(device, skip)| {
+            .map(|(device, sets)| {
+                let counters: Vec<_> = sets
+                    .iter()
+                    .map(|set| json!({"counterSet": set, "counters": {"mem": "1Gi"}}))
+                    .collect();
                 json!({"request": "r", "driver": "gpu.example.com", "pool": "p",
-                       "device": device, "skipNodeOperations": skip})
+                       "device": device, "skipNodeOperations": ["*"],
+                       "consumedCounters": counters})
             })
             .collect();
         let devices: Vec<_> = devices
@@ -964,37 +989,39 @@ mod tests {
         typed(&json!({"allocation": allocation, "devices": devices}))
     }
 
-    fn skips(status: &ResourceClaimStatus) -> Vec<Vec<String>> {
-        status
+    /// The number of counter sets each result consumes. A result keeps its
+    /// `skipNodeOperations`, whose gate is on.
+    fn consumed(status: &ResourceClaimStatus) -> Vec<usize> {
+        let results = status
             .allocation
             .iter()
             .flat_map(|a| &a.devices.results)
-            .map(|r| r.skip_node_operations.clone())
-            .collect()
+            .inspect(|r| assert_eq!(r.skip_node_operations, ["*"]));
+        results.map(|r| r.consumed_counters.len()).collect()
     }
 
     fn status_devices(status: &ResourceClaimStatus) -> Vec<&str> {
         status.devices.iter().map(|d| d.device.as_str()).collect()
     }
 
-    /// R5-20, `dropDisabledStatusFields`: `skipNodeOperations` of a result is
+    /// R5-20, `dropDisabledStatusFields`: `consumedCounters` of a result is
     /// dropped unless a stored result has it.
     #[test]
-    fn dra_claim_status_drops_skip_node_operations_unless_stored() {
-        let written = claim_status(&[("g0", &["*"]), ("g1", &[])], &[]);
-        assert_eq!(skips(&written), [vec!["*".to_owned()], vec![]]);
+    fn dra_claim_status_drops_consumed_counters_unless_stored() {
+        let written = claim_status(&[("g0", &["cs"]), ("g1", &[])], &[]);
+        assert_eq!(consumed(&written), [1, 0]);
 
         let mut new = written.clone();
         prepare_claim_status(&mut new, &ResourceClaimStatus::default());
-        assert_eq!(skips(&new), [Vec::<String>::new(), vec![]]);
+        assert_eq!(consumed(&new), [0, 0]);
 
         let mut new = written.clone();
         prepare_claim_status(&mut new, &claim_status(&[("g0", &[])], &[]));
-        assert_eq!(skips(&new), [Vec::<String>::new(), vec![]]);
+        assert_eq!(consumed(&new), [0, 0]);
 
         // Any stored result using the field keeps it everywhere.
         let mut new = written.clone();
-        prepare_claim_status(&mut new, &claim_status(&[("g7", &["*"])], &[]));
+        prepare_claim_status(&mut new, &claim_status(&[("g7", &["cs"])], &[]));
         assert_eq!(new.allocation, written.allocation);
     }
 
@@ -1046,7 +1073,8 @@ mod tests {
         );
     }
 
-    /// One slice using every field that is behind a gate which is off.
+    /// One slice using every field that is behind a gate which is off, and
+    /// those whose gate is on since v1.38.
     fn gated_slice() -> ResourceSlice {
         typed(&json!({
             "metadata": {"name": "s"},
@@ -1056,6 +1084,10 @@ mod tests {
                 "nodeName": "n1",
                 "partitionTypeAttribute": "gpu.example.com/type",
                 "skipNodeOperations": ["*"],
+                "sharedCounters": [{
+                    "name": "cs",
+                    "counters": {"mem": {"value": "4Gi", "consumptionPolicy": {"default": "1Gi"}}}
+                }],
                 "devices": [{
                     "name": "g0",
                     "attributes": {
@@ -1067,7 +1099,7 @@ mod tests {
                     },
                     "consumesCounters": [{
                         "counterSet": "cs",
-                        "counters": {"mem": {"value": "1Gi"}},
+                        "counters": {"mem": {"valueFrom": {"capacityName": "mem"}}},
                         "compatibilityGroups": ["a"]
                     }],
                     "nodeAllocatableResources": {"cpu": {}}
@@ -1077,27 +1109,21 @@ mod tests {
     }
 
     /// What of the gated fields a slice carries, by group.
-    fn gated(slice: &ResourceSlice) -> [bool; 5] {
-        let devices = &slice.spec.devices;
+    fn gated(slice: &ResourceSlice) -> [bool; 4] {
         [
-            devices
+            slice
+                .spec
+                .devices
                 .iter()
                 .flat_map(|d| &d.consumes_counters)
                 .any(|c| !c.compatibility_groups.is_empty()),
-            devices
+            slice.spec.partition_type_attribute.is_some(),
+            slice
+                .spec
+                .devices
                 .iter()
                 .any(|d| d.node_allocatable_resources.is_some()),
-            devices
-                .iter()
-                .flat_map(|d| d.attributes.iter().flat_map(BTreeMap::values))
-                .any(|a| {
-                    !(a.bools.is_empty()
-                        && a.ints.is_empty()
-                        && a.strings.is_empty()
-                        && a.versions.is_empty())
-                }),
-            slice.spec.partition_type_attribute.is_some(),
-            !slice.spec.skip_node_operations.is_empty(),
+            shared_capacity_in_use(slice),
         ]
     }
 
@@ -1106,67 +1132,51 @@ mod tests {
     #[test]
     fn dra_slice_drops_each_disabled_field_group_unless_stored() {
         let full = gated_slice();
-        assert_eq!(gated(&full), [true; 5], "the fixture decodes every field");
-
-        let mut new = full.clone();
-        drop_disabled_slice(&mut new, None);
-        assert_eq!(gated(&new), [false; 5]);
-        // What is not gated stays.
-        let device = new.spec.devices.first().unwrap();
-        let attributes = device.attributes.as_ref().unwrap();
-        assert_eq!(
-            attributes.len(),
-            5,
-            "the attribute itself stays, without a value"
-        );
-        assert_eq!(
-            attributes.get("model").and_then(|a| a.string.as_deref()),
-            Some("a100")
-        );
-        assert_eq!(device.consumes_counters.len(), 1);
+        assert_eq!(gated(&full), [true; 4], "the fixture decodes every field");
 
         let mut plain = full.clone();
         drop_disabled_slice(&mut plain, None);
+        assert_eq!(gated(&plain), [false; 4]);
+        // What is not gated stays, including the fields whose gate is on
+        // since v1.38: list attributes and `skipNodeOperations`.
+        let device = plain.spec.devices.first().unwrap();
+        assert_eq!(device.attributes, full.spec.devices[0].attributes);
+        assert_eq!(plain.spec.skip_node_operations, ["*"]);
+        assert_eq!(device.consumes_counters.len(), 1);
+
         let mut new = full.clone();
         drop_disabled_slice(&mut new, Some(&plain));
-        assert_eq!(gated(&new), [false; 5]);
+        assert_eq!(new, plain);
 
         // One stored group at a time keeps exactly that group.
-        for group in 0..5 {
+        for group in 0..4 {
             let mut old = plain.clone();
             let device = old.spec.devices.first_mut().unwrap();
+            let consumption = device.consumes_counters.first_mut().unwrap();
+            // An empty map is not a use.
+            device.node_allocatable_resources = Some(BTreeMap::new());
             match group {
-                0 => {
-                    device
-                        .consumes_counters
-                        .first_mut()
-                        .unwrap()
-                        .compatibility_groups = vec!["z".to_owned()];
-                }
-                1 => {
-                    device.node_allocatable_resources = full
-                        .spec
-                        .devices
-                        .first()
-                        .unwrap()
-                        .node_allocatable_resources
-                        .clone();
-                }
+                0 => consumption.compatibility_groups = vec!["z".to_owned()],
+                1 => old.spec.partition_type_attribute = Some("x".to_owned()),
                 2 => {
-                    device
-                        .attributes
+                    device.node_allocatable_resources = Some(BTreeMap::from([(
+                        "memory".to_owned(),
+                        rk_api_resource::NodeAllocatableResource::default(),
+                    )]));
+                }
+                _ => {
+                    consumption
+                        .counters
                         .as_mut()
                         .unwrap()
-                        .get_mut("model")
+                        .get_mut("mem")
                         .unwrap()
-                        .versions = vec!["0.0.1".to_owned()];
+                        .value_from = Some(Box::default());
                 }
-                3 => old.spec.partition_type_attribute = Some("x".to_owned()),
-                _ => old.spec.skip_node_operations = vec!["*".to_owned()],
             }
             let mut new = full.clone();
             drop_disabled_slice(&mut new, Some(&old));
-            let mut expected = [false; 5];
+            let mut expected = [false; 4];
             if let Some(slot) = expected.get_mut(group) {
                 *slot = true;
             }

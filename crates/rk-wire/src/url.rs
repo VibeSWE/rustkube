@@ -327,6 +327,8 @@ pub struct QueryOptions<'a> {
     pub label_selector: &'a str,
     /// `fieldSelector`.
     pub field_selector: &'a str,
+    /// `shardSelector`.
+    pub shard_selector: &'a str,
     /// `fieldManager`.
     pub field_manager: &'a str,
     /// Decoded `timeout`. In the lenient view also check
@@ -360,7 +362,7 @@ pub struct QueryOptions<'a> {
     dry_run_count: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 176);
+const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 192);
 
 impl Default for QueryOptions<'_> {
     fn default() -> Self {
@@ -369,6 +371,7 @@ impl Default for QueryOptions<'_> {
             continue_token: "",
             label_selector: "",
             field_selector: "",
+            shard_selector: "",
             field_manager: "",
             timeout: "",
             uid: "",
@@ -558,7 +561,7 @@ pub struct RequestInfo<'a> {
     pub query: QueryOptions<'a>,
 }
 
-const _: () = assert!(core::mem::size_of::<RequestInfo<'static>>() <= 336);
+const _: () = assert!(core::mem::size_of::<RequestInfo<'static>>() <= 352);
 
 impl RequestInfo<'_> {
     /// `IsResourceRequest`.
@@ -1110,7 +1113,7 @@ fn resource_parts<'a>(
 // Query parameters.
 // ---------------------------------------------------------------------------
 
-const PARAMS: [&str; 22] = [
+const PARAMS: [&str; 23] = [
     "watch",
     "resourceVersion",
     "resourceVersionMatch",
@@ -1133,6 +1136,7 @@ const PARAMS: [&str; 22] = [
     "timeout",
     "uid",
     "ignoreStoreReadErrorWithClusterBreakingPotential",
+    "shardSelector",
 ];
 const MAX_PARAM_KEY_LEN: usize = 64;
 const _: () = {
@@ -1157,6 +1161,7 @@ const P_INCLUDE_OBJECT: usize = 18;
 const P_TIMEOUT: usize = 19;
 const P_UID: usize = 20;
 const P_IGNORE_STORE_READ_ERROR: usize = 21;
+const P_SHARD_SELECTOR: usize = 22;
 
 const fn bit(p: usize) -> u32 {
     1 << p
@@ -1169,8 +1174,8 @@ const SCOPE_ALL: u32 = (1 << PARAMS.len()) - 1;
 const SCOPE_COMMON: u32 = bit(P_PRETTY) | bit(P_TIMEOUT) | bit(P_INCLUDE_OBJECT);
 /// `metav1.GetOptions`.
 const SCOPE_GET: u32 = SCOPE_COMMON | bit(P_RESOURCE_VERSION);
-/// `metav1.ListOptions` (`watch` ..= `fieldSelector`).
-const SCOPE_LIST: u32 = SCOPE_COMMON | (bit(P_FIELD_SELECTOR + 1) - 1);
+/// `metav1.ListOptions` (`watch` ..= `fieldSelector`, `shardSelector`).
+const SCOPE_LIST: u32 = SCOPE_COMMON | (bit(P_FIELD_SELECTOR + 1) - 1) | bit(P_SHARD_SELECTOR);
 /// `metav1.CreateOptions` / `metav1.UpdateOptions`.
 const SCOPE_WRITE: u32 =
     SCOPE_COMMON | bit(P_DRY_RUN) | bit(P_FIELD_VALIDATION) | bit(P_FIELD_MANAGER);
@@ -1601,6 +1606,7 @@ impl<'a> QueryOptions<'a> {
             19 => self.timeout = v,
             20 => self.uid = v,
             21 => self.set(F_IGNORE_READ_ERR_SET, F_IGNORE_READ_ERR, parse_bool(v)),
+            22 => self.shard_selector = v,
             _ => {}
         }
         Ok(())
@@ -2190,7 +2196,7 @@ mod tests {
     fn query_conversions() {
         let mut b = Vec::new();
         let q = parse_query(
-            "watch&resourceVersion=12&resourceVersionMatch=NotOlderThan&timeoutSeconds=30&limit=5&continue=abc&labelSelector=a%3Db%2Cc+in+(x)&sendInitialEvents=false&gracePeriodSeconds=-1&propagationPolicy=Foreground&includeObject=Object&dryRun=All&dryRun=All&fieldValidation=Strict&force=true&limit=9",
+            "watch&resourceVersion=12&resourceVersionMatch=NotOlderThan&timeoutSeconds=30&limit=5&continue=abc&labelSelector=a%3Db%2Cc+in+(x)&sendInitialEvents=false&gracePeriodSeconds=-1&propagationPolicy=Foreground&includeObject=Object&dryRun=All&dryRun=All&fieldValidation=Strict&force=true&limit=9&shardSelector=f%28a%29",
             &mut b,
         )
         .unwrap();
@@ -2200,6 +2206,7 @@ mod tests {
         assert_eq!(q.timeout_seconds(), Some(30));
         assert_eq!(q.limit, 5);
         assert_eq!(q.label_selector, "a=b,c in (x)");
+        assert_eq!(q.shard_selector, "f(a)");
         assert_eq!(q.send_initial_events(), Some(false));
         assert_eq!(q.grace_period_seconds(), Some(-1));
         assert_eq!(q.propagation_policy, PropagationPolicy::Foreground);
@@ -2599,7 +2606,7 @@ mod tests {
         let mut s = UrlScratch::new();
         let r = parse_request_with_body(
             Method::Delete,
-            "/api/v1/namespaces/ns/configmaps?labelSelector=k%3Dv&resourceVersion=0&dryRun=Bogus&gracePeriodSeconds=abc&propagationPolicy=Bogus&uid=u-3",
+            "/api/v1/namespaces/ns/configmaps?labelSelector=k%3Dv&resourceVersion=0&dryRun=Bogus&gracePeriodSeconds=abc&propagationPolicy=Bogus&uid=u-3&shardSelector=s%28%29",
             true,
             &mut s,
         )
@@ -2608,6 +2615,7 @@ mod tests {
         assert_eq!(r.query.label_selector, "k=v");
         assert_eq!(r.query.resource_version, "0");
         assert!(!r.query.dry_run());
+        assert_eq!(r.query.shard_selector, "s()");
         assert_eq!(r.query.grace_period_seconds(), None);
         assert_eq!(r.query.uid, "");
     }

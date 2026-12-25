@@ -1310,11 +1310,11 @@ class Runner:
 
 
 GOLDEN_APPLY_SSA_DIR = (
-    SKEW_DIR / "golden" / "kube-apiserver-v1.37.3" / "control-plane" / "apply-ssa"
+    SKEW_DIR / "golden" / "kube-apiserver-v1.38.0" / "control-plane" / "apply-ssa"
 )
 
 # Frozen independent 29-step baseline for `GROUPS["apply-ssa"]`, cross-checked
-# against the pinned upstream kube-apiserver v1.37.3 golden transcripts so
+# against the pinned upstream kube-apiserver v1.38.0 golden transcripts so
 # removing a step from `group.build()` can never silently lower the threshold.
 EXPECTED_APPLY_SSA_STEP_IDS: frozenset[str] = frozenset(
     {

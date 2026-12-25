@@ -40,6 +40,7 @@
 
 pub mod handler;
 mod identity;
+mod list_streaming;
 pub mod policy;
 pub mod proto;
 mod rw_handler;
@@ -51,11 +52,11 @@ use std::sync::Arc;
 pub use handler::CriReadOnlyHandler;
 pub use policy::{
     AccessMode, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_SOCKET_MODE, EXEC_SYNC_METHOD,
-    GROUP_SOCKET_MODE, LIFECYCLE_METHODS, MAX_CRI_ID_LEN, MAX_EXEC_TIMEOUT_SECS,
-    MAX_STOP_TIMEOUT_SECS, MAX_UNIX_SOCKET_PATH_LEN, MUTATING_METHODS, READ_ONLY_METHODS,
-    RpcDisposition, STREAMING_EXEC_METHODS, UNSUPPORTED_MUTATING_METHODS, build_peer_uid_allowlist,
-    clamp_exec_timeout, clamp_stop_timeout, classify_method, validate_cri_id, validate_socket_mode,
-    validate_socket_mode_for_access, validate_socket_path,
+    GROUP_SOCKET_MODE, LIFECYCLE_METHODS, LIST_STREAMING_METHODS, MAX_CRI_ID_LEN,
+    MAX_EXEC_TIMEOUT_SECS, MAX_STOP_TIMEOUT_SECS, MAX_UNIX_SOCKET_PATH_LEN, MUTATING_METHODS,
+    READ_ONLY_METHODS, RpcDisposition, STREAMING_EXEC_METHODS, UNSUPPORTED_MUTATING_METHODS,
+    build_peer_uid_allowlist, clamp_exec_timeout, clamp_stop_timeout, classify_method,
+    validate_cri_id, validate_socket_mode, validate_socket_mode_for_access, validate_socket_path,
 };
 pub use rk_csi_node::server::{GrpcServerHandle, ServeOptions};
 

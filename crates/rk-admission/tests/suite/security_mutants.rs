@@ -658,30 +658,45 @@ fn service_account_validate_mounts_reuse_and_volume_name_hash() {
         true,
     )
     .unwrap();
-    service_account::validate(&cm_attrs, &cm_obj, &state, true).unwrap();
+    service_account::validate(&cm_attrs, &cm_obj, None, &state, true).unwrap();
     // Even if a Pod object is passed under a non-pod GVR, should_ignore must bypass validation.
     let pod_under_cm_gvr = AdmissionObject::pod(make_pod(
         "default",
         "web",
         vec![simple_container("c", "img:1")],
     ));
-    service_account::validate(&cm_attrs, &pod_under_cm_gvr, &state, true).unwrap();
+    service_account::validate(&cm_attrs, &pod_under_cm_gvr, None, &state, true).unwrap();
 
     let create_attrs =
         AdmissionAttributes::for_pod("default", "web", AdmissionOperation::Create, admin.clone());
     let mut pod_new = make_pod("default", "web", vec![simple_container("c", "img:1")]);
     pod_new.spec.service_account_name = "app-sa".to_owned();
-    service_account::validate(&create_attrs, &AdmissionObject::pod(pod_new), &state, true).unwrap();
+    service_account::validate(
+        &create_attrs,
+        &AdmissionObject::pod(pod_new),
+        None,
+        &state,
+        true,
+    )
+    .unwrap();
 
     let mut pod_dep = make_pod("default", "web", vec![simple_container("c", "img:1")]);
     pod_dep.spec.service_account = "app-sa".to_owned();
-    service_account::validate(&create_attrs, &AdmissionObject::pod(pod_dep), &state, true).unwrap();
+    service_account::validate(
+        &create_attrs,
+        &AdmissionObject::pod(pod_dep),
+        None,
+        &state,
+        true,
+    )
+    .unwrap();
 
     let pod_none = make_pod("default", "web", vec![simple_container("c", "img:1")]);
     assert!(
         service_account::validate(
             &create_attrs,
             &AdmissionObject::pod(pod_none.clone()),
+            None,
             &state,
             true
         )
@@ -694,13 +709,20 @@ fn service_account_validate_mounts_reuse_and_volume_name_hash() {
     service_account::validate(
         &upd_attrs,
         &AdmissionObject::pod(pod_none.clone()),
+        None,
         &state,
         true,
     )
     .unwrap();
     let status_attrs = create_attrs.clone().with_subresource(Subresource::Status);
-    service_account::validate(&status_attrs, &AdmissionObject::pod(pod_none), &state, true)
-        .unwrap();
+    service_account::validate(
+        &status_attrs,
+        &AdmissionObject::pod(pod_none),
+        None,
+        &state,
+        true,
+    )
+    .unwrap();
 
     // Mirror pod with deprecated serviceAccount field is rejected.
     let mut mirror_dep = make_mirror_pod("default", "m", "node-1", "uid-1");
@@ -709,6 +731,7 @@ fn service_account_validate_mounts_reuse_and_volume_name_hash() {
         service_account::validate(
             &create_attrs,
             &AdmissionObject::pod(mirror_dep),
+            None,
             &state,
             false
         )
@@ -749,6 +772,7 @@ fn service_account_validate_mounts_reuse_and_volume_name_hash() {
     service_account::validate(
         &create_attrs,
         &AdmissionObject::pod(env_ok.clone()),
+        None,
         &state,
         true,
     )
@@ -765,9 +789,15 @@ fn service_account_validate_mounts_reuse_and_volume_name_hash() {
         .local_object_reference
         .name = "denied".to_owned();
     assert!(
-        service_account::validate(&create_attrs, &AdmissionObject::pod(env_bad), &state, true)
-            .unwrap_err()
-            .is_forbidden()
+        service_account::validate(
+            &create_attrs,
+            &AdmissionObject::pod(env_bad),
+            None,
+            &state,
+            true
+        )
+        .unwrap_err()
+        .is_forbidden()
     );
 
     let mut env_from_bad = env_ok.clone();
@@ -781,6 +811,7 @@ fn service_account_validate_mounts_reuse_and_volume_name_hash() {
         service_account::validate(
             &create_attrs,
             &AdmissionObject::pod(env_from_bad),
+            None,
             &state,
             true
         )
@@ -791,9 +822,15 @@ fn service_account_validate_mounts_reuse_and_volume_name_hash() {
     let mut pull_bad = env_ok;
     pull_bad.spec.image_pull_secrets[0].name = "pull-bad".to_owned();
     assert!(
-        service_account::validate(&create_attrs, &AdmissionObject::pod(pull_bad), &state, true)
-            .unwrap_err()
-            .is_forbidden()
+        service_account::validate(
+            &create_attrs,
+            &AdmissionObject::pod(pull_bad),
+            None,
+            &state,
+            true
+        )
+        .unwrap_err()
+        .is_forbidden()
     );
 
     // any_container_needs_mount: init_container and ephemeral_container trigger mount injection.

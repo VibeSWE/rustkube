@@ -1,0 +1,55 @@
+{
+ "schema": "rustkube.apigen.ir/v1",
+ "key": "scheduling/v1",
+ "group": "scheduling.k8s.io",
+ "version": "v1",
+ "go_package": "k8s.io/api/scheduling/v1",
+ "proto_package": "k8s.io.api.scheduling.v1",
+ "messages": [
+  {"name":"PriorityClass","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ObjectMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ObjectMeta"},"go_type":"v1.ObjectMeta","omit_empty":true,"optional":true},
+   {"go":"Value","json":"value","tag":2,"proto_name":"value","type":{"shape":"value","kind":"i32"},"go_type":"int32","optional":true},
+   {"go":"GlobalDefault","json":"globalDefault","tag":3,"proto_name":"globalDefault","type":{"shape":"value","kind":"bool"},"go_type":"bool","omit_empty":true,"optional":true},
+   {"go":"Description","json":"description","tag":4,"proto_name":"description","type":{"shape":"value","kind":"str"},"go_type":"string","omit_empty":true,"optional":true},
+   {"go":"PreemptionPolicy","json":"preemptionPolicy","tag":5,"proto_name":"preemptionPolicy","type":{"shape":"ptr","kind":"str"},"go_type":"*v1.PreemptionPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"PriorityClassList","object":true,"fields": [
+   {"go":"TypeMeta","type":{"shape":"value","kind":"msg","msg":"meta/v1.TypeMeta"},"go_type":"v1.TypeMeta","inline":true},
+   {"go":"ListMeta","json":"metadata","tag":1,"proto_name":"metadata","type":{"shape":"value","kind":"msg","msg":"meta/v1.ListMeta"},"go_type":"v1.ListMeta","omit_empty":true,"optional":true},
+   {"go":"Items","json":"items","tag":2,"proto_name":"items","type":{"shape":"list","kind":"msg","msg":"scheduling/v1.PriorityClass"},"go_type":"[]v1.PriorityClass","nullable":true}
+  ]},
+  {"name":"WorkloadPodGroupAllDisruptionMode","fields": []},
+  {"name":"WorkloadPodGroupBasicSchedulingPolicy","fields": []},
+  {"name":"WorkloadPodGroupDisruptionMode","fields": [
+   {"go":"Single","json":"single","tag":1,"proto_name":"single","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupSingleDisruptionMode"},"go_type":"*v1.WorkloadPodGroupSingleDisruptionMode","omit_empty":true,"optional":true},
+   {"go":"All","json":"all","tag":2,"proto_name":"all","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupAllDisruptionMode"},"go_type":"*v1.WorkloadPodGroupAllDisruptionMode","omit_empty":true,"optional":true}
+  ]},
+  {"name":"WorkloadPodGroupGangSchedulingPolicy","fields": [
+   {"go":"MinCount","json":"minCount","tag":1,"proto_name":"minCount","type":{"shape":"ptr","kind":"i32"},"go_type":"*int32","omit_empty":true,"optional":true}
+  ]},
+  {"name":"WorkloadPodGroupResourceClaim","fields": [
+   {"go":"Name","json":"name","tag":1,"proto_name":"name","type":{"shape":"value","kind":"str"},"go_type":"string"},
+   {"go":"ResourceClaimName","json":"resourceClaimName","tag":2,"proto_name":"resourceClaimName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true},
+   {"go":"ResourceClaimTemplateName","json":"resourceClaimTemplateName","tag":3,"proto_name":"resourceClaimTemplateName","type":{"shape":"ptr","kind":"str"},"go_type":"*string","omit_empty":true,"optional":true}
+  ]},
+  {"name":"WorkloadPodGroupSchedulingConstraints","fields": [
+   {"go":"Topology","json":"topology","tag":1,"proto_name":"topology","type":{"shape":"list","kind":"msg","msg":"scheduling/v1.WorkloadTopologyConstraint"},"go_type":"[]v1.WorkloadTopologyConstraint","omit_empty":true,"optional":true,"list_type":"atomic"}
+  ]},
+  {"name":"WorkloadPodGroupSchedulingPolicy","fields": [
+   {"go":"Basic","json":"basic","tag":1,"proto_name":"basic","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupBasicSchedulingPolicy"},"go_type":"*v1.WorkloadPodGroupBasicSchedulingPolicy","omit_empty":true,"optional":true},
+   {"go":"Gang","json":"gang","tag":2,"proto_name":"gang","type":{"shape":"ptr","kind":"msg","msg":"scheduling/v1.WorkloadPodGroupGangSchedulingPolicy"},"go_type":"*v1.WorkloadPodGroupGangSchedulingPolicy","omit_empty":true,"optional":true}
+  ]},
+  {"name":"WorkloadPodGroupSingleDisruptionMode","fields": []},
+  {"name":"WorkloadTopologyConstraint","fields": [
+   {"go":"Key","json":"key","tag":1,"proto_name":"key","type":{"shape":"value","kind":"str"},"go_type":"string"}
+  ]}
+ ],
+ "kinds": [
+  {"kind":"PriorityClass","msg":"scheduling/v1.PriorityClass","list_kind":"PriorityClassList","list_msg":"scheduling/v1.PriorityClassList","plural":"priorityclasses","singular":"priorityclass","namespaced":false,"short_names":["pc"],"categories":[],"subresources":[]}
+ ],
+ "defaults": [
+  {"msg":"scheduling/v1.PriorityClass","field":"preemptionPolicy","op":"set_if_nil","value":"\"PreemptLowerPriority\"","source":"set_defaults","func":"SetDefaults_PriorityClass"},
+  {"msg":"scheduling/v1.PriorityClass","field":"value","op":"set_if_empty","value":"0","source":"marker","func":"+default"}
+ ]
+}

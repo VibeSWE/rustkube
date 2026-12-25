@@ -119,6 +119,12 @@ fn subject_access_review_validation() {
     };
     let fields: Vec<&str> = errs.iter().map(|e| e.field.as_str()).collect();
     assert_eq!(fields, ["spec", "spec.user"]);
+    // The union moved to declarative validation in v1.38
+    // (`+k8s:beta(since: "1.38")=+k8s:unionMember`), with its message text.
+    assert_eq!(
+        errs[0].detail,
+        "must specify one of: `resourceAttributes`, `nonResourceAttributes`"
+    );
     let both = sar(
         "u",
         &[],
@@ -133,7 +139,7 @@ fn subject_access_review_validation() {
     };
     assert_eq!(
         errs[0].detail,
-        "exactly one of nonResourceAttributes or resourceAttributes must be specified"
+        "must specify exactly one of: `resourceAttributes`, `nonResourceAttributes`"
     );
     let mut named = sar(
         "u",
@@ -159,6 +165,7 @@ fn self_subject_access_review_uses_caller_identity() {
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: resource_attrs("ml", verb, "", "configmaps", "", name),
             non_resource_attributes: None,
+            ..SelfSubjectAccessReviewSpec::default()
         },
         ..SelfSubjectAccessReview::default()
     };
@@ -536,6 +543,7 @@ fn full_attributes_reach_custom_authorizers_and_selector_errors_surface() {
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: resource_attrs("ns", "get", "", "pods", "", "p"),
             non_resource_attributes: None,
+            ..SelfSubjectAccessReviewSpec::default()
         },
         ..SelfSubjectAccessReview::default()
     };
@@ -556,6 +564,7 @@ fn access_review_validation_parity() {
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: resource_attrs("ns", "get", "", "pods", "", ""),
             non_resource_attributes: None,
+            ..SelfSubjectAccessReviewSpec::default()
         },
         ..SelfSubjectAccessReview::default()
     };
@@ -607,6 +616,7 @@ fn access_review_validation_parity() {
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: bad_selector(),
             non_resource_attributes: None,
+            ..SelfSubjectAccessReviewSpec::default()
         },
         ..SelfSubjectAccessReview::default()
     };
@@ -722,6 +732,7 @@ fn semantically_empty_review_metadata_is_accepted() {
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: resource_attrs("ns", "get", "", "pods", "", ""),
             non_resource_attributes: None,
+            ..SelfSubjectAccessReviewSpec::default()
         },
         ..SelfSubjectAccessReview::default()
     };
@@ -787,6 +798,7 @@ fn raw_selector_edge_cases_match_upstream_parsers() {
             spec: SelfSubjectAccessReviewSpec {
                 resource_attributes: Some(ra),
                 non_resource_attributes: None,
+                ..SelfSubjectAccessReviewSpec::default()
             },
             ..SelfSubjectAccessReview::default()
         }

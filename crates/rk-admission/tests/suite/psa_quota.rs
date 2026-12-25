@@ -24,7 +24,7 @@ fn decode<M: rk_api_meta::schema::Message>(v: &Value) -> M {
     rk_wire::decode_json(&raw, &DecodeOptions::default(), &mut Vec::new()).unwrap()
 }
 
-fn pod(spec: &Value) -> Pod {
+pub(super) fn pod(spec: &Value) -> Pod {
     decode(&json!({"apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": "p", "namespace": "ns"}, "spec": spec}))
 }
@@ -65,6 +65,24 @@ fn psa_restricted_baseline_pod_passes_everything() {
 type Fixture = (&'static str, fn(&mut Value), &'static str, &'static str);
 
 const FIXTURES: &[Fixture] = &[
+    (
+        "hostCgroupNamespace",
+        |s| {
+            s["hostPID"] = json!(true);
+            s["containers"][0]["hostCgroupNamespace"] = json!(true);
+        },
+        "host namespaces (hostPID=true, container \"c\" must not set hostCgroupNamespace=true)",
+        "host namespaces (hostPID=true, container \"c\" must not set hostCgroupNamespace=true)",
+    ),
+    (
+        "cgroupOptions",
+        |s| {
+            s["containers"][0]["securityContext"]["cgroupOptions"] =
+                json!({"mountMode": "ReadWrite"});
+        },
+        "",
+        "cgroupOptions (container \"c\" must not set securityContext.cgroupOptions.mountMode to \"ReadWrite\")",
+    ),
     (
         "hostNamespaces",
         |s| {
@@ -370,17 +388,17 @@ fn psa_chain_enforce_warn_audit_and_updates() {
     assert_eq!(out.warnings.len(), 1, "{out:?}");
 }
 
-fn quota(name: &str, hard: &Value, used: &Value) -> ResourceQuota {
+pub(super) fn quota(name: &str, hard: &Value, used: &Value) -> ResourceQuota {
     decode(&json!({"apiVersion": "v1", "kind": "ResourceQuota",
         "metadata": {"name": name, "namespace": "ns"},
         "spec": {"hard": hard}, "status": {"hard": hard, "used": used}}))
 }
 
-fn q(s: &str) -> Quantity {
+pub(super) fn q(s: &str) -> Quantity {
     Quantity::parse(s).unwrap()
 }
 
-fn charge(
+pub(super) fn charge(
     quotas: &[ResourceQuota],
     resource: &str,
     new: Option<&AdmissionObject>,
@@ -403,7 +421,7 @@ fn charge(
 }
 
 /// The fixed evaluation clock of the quota fixtures.
-const NOW: rk_api_meta::Time = rk_api_meta::Time::from_unix_seconds(1_800_000_000);
+pub(super) const NOW: rk_api_meta::Time = rk_api_meta::Time::from_unix_seconds(1_800_000_000);
 
 #[test]
 fn quota_charge_pods_compute_and_release() {
@@ -810,7 +828,7 @@ fn quota_pod_level_resources_and_zero_best_effort() {
 }
 
 #[test]
-fn quota_negative_pvc_and_arithmetic_overflow_errors() {
+fn quota_negative_pvc_and_huge_requests_are_denied() {
     let quotas = [quota(
         "q",
         &json!({"requests.storage": "10Gi", "requests.cpu": "10"}),
@@ -849,18 +867,19 @@ fn quota_negative_pvc_and_arithmetic_overflow_errors() {
         "recount must reject negative PVC storage"
     );
 
-    // Arithmetic overflow during Pod container aggregation.
+    // Huge requests: since v1.38 `Quantity.Add` / `Sub` round far-apart
+    // operands, so aggregation succeeds and the quota itself denies the Pod.
     let huge_pod = pod(&json!({
         "containers": [
             {"name": "c1", "image": "i", "resources": {"requests": {"cpu": "1e4096"}}},
             {"name": "c2", "image": "i", "resources": {"requests": {"cpu": "1"}}}
         ]
     }));
-    assert!(resource_quota::pod_requests(&huge_pod).is_err());
+    assert!(resource_quota::pod_requests(&huge_pod).unwrap()["cpu"] > q("1e4096"));
     let huge_obj = AdmissionObject::pod(huge_pod);
     assert!(charge(&quotas, "pods", Some(&huge_obj), None, true).is_err());
 
-    // Arithmetic overflow during charging loop addition (used + delta).
+    // used + delta is past the limit, however small delta is.
     let overflow_used_q = [quota(
         "ov",
         &json!({"requests.cpu": "1e4096"}),
@@ -871,27 +890,24 @@ fn quota_negative_pvc_and_arithmetic_overflow_errors() {
     })));
     assert!(charge(&overflow_used_q, "pods", Some(&one_cpu), None, true).is_err());
 
-    // Arithmetic overflow during delta subtraction (new - old).
+    // new - old.
     let huge_single = AdmissionObject::pod(pod(&json!({
         "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "1e1000000"}}}]
     })));
     assert!(
         charge(&quotas, "pods", Some(&huge_single), Some(&one_cpu), true).is_err(),
-        "delta subtraction overflow must error"
+        "a huge update must exceed the quota"
     );
 
-    // Arithmetic overflow during recount accumulation.
+    // A recount adds up without an error.
     let big_single = AdmissionObject::pod(pod(&json!({
         "containers": [{"name": "c", "image": "i", "resources": {"requests": {"cpu": "1e4096"}}}]
     })));
     let mut used = resource_quota::zero_used(&overflow_used_q[0]);
     resource_quota::accumulate(&overflow_used_q[0], "", "pods", &big_single, &mut used, NOW)
         .unwrap();
-    assert!(
-        resource_quota::accumulate(&overflow_used_q[0], "", "pods", &one_cpu, &mut used, NOW)
-            .is_err(),
-        "recount overflow must error"
-    );
+    resource_quota::accumulate(&overflow_used_q[0], "", "pods", &one_cpu, &mut used, NOW).unwrap();
+    assert!(used["requests.cpu"] > q("1e4096"), "{used:?}");
 }
 
 #[test]

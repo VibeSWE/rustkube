@@ -1,11 +1,11 @@
 # Storage e2e: RustKube's built-in CSI driver (local.csi.rustkube.io) through upstream's own tests.
-#   * external  e2e.test v1.37.4's storage testsuite instantiated for the driver by
+#   * external  e2e.test v1.38.0's storage testsuite instantiated for the driver by
 #               --storage.testdriver=tools/storage-e2e/local-csi.testdriver.yaml (capabilities pinned to
 #               the driver source by tools/storage-e2e/test_unit.py), on the two-node nspawn venue with the
 #               server's local CSI kept (RK_2N_LOCAL_CSI=1) and loop devices (RK_NSPAWN_LOOP);
 #   * intree    a representative rerun subset of the in-tree sig-storage gaps
 #               (tools/storage-e2e/intree-representative.txt);
-#   * baseline  the same specs on a two-node upstream v1.37.4 kind cluster with the upstream reference
+#   * baseline  the same specs on a two-node upstream v1.38.0 kind cluster with the upstream reference
 #               CSI driver (csi-driver-host-path, pinned) described with identical capabilities;
 #               tools/storage-e2e/compare.py maps its driver name and reports the gaps;
 #   * csi-sanity  kubernetes-csi/csi-test (pinned) against the driver's own socket (the rk-csi-local
@@ -44,7 +44,7 @@ on:
         type: string
         default: "4"
       upstream:
-        description: "Also run the same specs on upstream v1.37.4 (kind + csi-driver-host-path) and diff"
+        description: "Also run the same specs on upstream v1.38.0 (kind + csi-driver-host-path) and diff"
         type: boolean
         default: true
       sanity:
@@ -112,12 +112,12 @@ jobs:
           { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "suite=$SUITE"; } >> "$GITHUB_OUTPUT"
           echo "testing $want @ $sha (suite $SUITE)"
 
-      - name: Fetch upstream e2e.test v1.37.4 (sha256-pinned)
+      - name: Fetch upstream e2e.test v1.38.0 (sha256-pinned)
         if: steps.ref.outputs.ok == 'true'
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.37.4/kubernetes-test-linux-amd64.tar.gz
-          echo "584417c7ac9fe3f8a798b330cc3dbe084fcd5f8d6ec0564f4fbe78dd025903d4  kt.tgz" | sha256sum -c -
+          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.38.0/kubernetes-test-linux-amd64.tar.gz
+          echo "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29  kt.tgz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/kt" && tar -xzf kt.tgz -C "$RUNNER_TEMP/kt" kubernetes/test/bin/e2e.test && rm kt.tgz
 
       - name: List, plan + verify shards (ginkgo dry-run must select exactly the planned specs, both drivers)
@@ -390,7 +390,7 @@ jobs:
           name: storage-e2e-plan
           path: plan
 
-      - name: Run the shard on upstream v1.37.4 (kind)
+      - name: Run the shard on upstream v1.38.0 (kind)
         env:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ inputs.procs || '4' }}

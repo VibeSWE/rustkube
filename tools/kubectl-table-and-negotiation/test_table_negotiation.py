@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase-1 test-gate `test-kubectl-table-and-negotiation`: live unmodified
 `kubectl` (v1.36 / v1.37 / v1.38 skew matrix) server-side `Table` printing
-parity with K3s / Kubernetes v1.37.3 across all 35 Phase-1 kinds (including
+parity with K3s / Kubernetes v1.38.0 across all 35 Phase-1 kinds (including
 `-o wide`), `PartialObjectMetadata(List)`, JSON/Protobuf/gzip content
 negotiation, `406 Not Acceptable` / `415 Unsupported Media Type`, and the
 registered `table-and-negotiation` skew-harness group against live HTTPS
@@ -116,7 +116,7 @@ FULL_CLUSTER_NODES_STEPS: frozenset[str] = frozenset(
 
 # Independent frozen baseline of all 43 Phase-1 built-in step IDs in
 # `GROUPS["table-and-negotiation"]` (cross-checked against the checked-in
-# `tools/kubectl-skew-harness/golden/kube-apiserver-v1.37.3/control-plane/table-and-negotiation/`
+# `tools/kubectl-skew-harness/golden/kube-apiserver-v1.38.0/control-plane/table-and-negotiation/`
 # transcripts so removing any step from the registry fails immediately).
 PHASE1_EXPECTED_STEPS: frozenset[str] = frozenset(
     {
@@ -168,8 +168,8 @@ PHASE1_EXPECTED_STEPS: frozenset[str] = frozenset(
 
 GOLDEN_COLUMNS_PATH = Path(__file__).resolve().parent / "golden-table-columns-v1.37.3.json"
 GOLDEN_UPSTREAM_ROWS_PATH = Path(__file__).resolve().parent / "golden-k8s-v1.37.3-table-rows.json"
-GOLDEN_APISERVER_DIR = SKEW_DIR / "golden" / "kube-apiserver-v1.37.3" / "control-plane" / "table-and-negotiation"
-GOLDEN_K3S_DIR = SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster" / "table-and-negotiation"
+GOLDEN_APISERVER_DIR = SKEW_DIR / "golden" / "kube-apiserver-v1.38.0" / "control-plane" / "table-and-negotiation"
+GOLDEN_K3S_DIR = SKEW_DIR / "golden" / "k3s-v1.38.0" / "full-cluster" / "table-and-negotiation"
 
 # Tuple format: (name, type, format, priority)
 ColSpec = tuple[str, str, str, int]
@@ -205,8 +205,8 @@ GOLDEN_COLUMNS, GOLDEN_CELL_COUNTS = _load_golden_columns()
 
 def _verify_checked_in_goldens() -> None:
     """Independently cross-check our frozen column definitions and 43-step
-    Phase-1 baseline against the checked-in `kube-apiserver-v1.37.3` and
-    `k3s-v1.37.3` golden transcripts."""
+    Phase-1 baseline against the checked-in `kube-apiserver-v1.38.0` and
+    `k3s-v1.38.0` golden transcripts."""
     expect(len(PHASE1_EXPECTED_STEPS) == 43, f"expected 43 Phase-1 steps, got {len(PHASE1_EXPECTED_STEPS)}")
 
     # 1. Verify all 3 checked-in kube-apiserver control-plane transcripts match
@@ -228,7 +228,7 @@ def _verify_checked_in_goldens() -> None:
             f"extra={sorted((passed - PHASE2_CRD_STEPS) - PHASE1_EXPECTED_STEPS)}",
         )
 
-    # 2. Verify checked-in kube-apiserver and K3s v1.37.3 Table columnDefinitions,
+    # 2. Verify checked-in kube-apiserver and K3s v1.38.0 Table columnDefinitions,
     #    row cell counts, and rendered headers agree with GOLDEN_COLUMNS /
     #    GOLDEN_CELL_COUNTS across all checked-in slots.
     transcript_table_steps: dict[str, str] = {
@@ -243,12 +243,12 @@ def _verify_checked_in_goldens() -> None:
     k3s_steps: dict[str, dict] = {}
     for src_name, gdir, required_steps in (
         (
-            "kube-apiserver-v1.37.3",
+            "kube-apiserver-v1.38.0",
             GOLDEN_APISERVER_DIR,
             ("as-table-list", "as-table-include-none", "as-table-include-object", "as-table-deployment-wide"),
         ),
         (
-            "k3s-v1.37.3",
+            "k3s-v1.38.0",
             GOLDEN_K3S_DIR,
             (
                 "as-table-list",
@@ -265,7 +265,7 @@ def _verify_checked_in_goldens() -> None:
             expect(tpath.is_file(), f"missing checked-in {src_name} golden transcript: {tpath}")
             steps_map = {s["id"]: s for s in json.loads(tpath.read_text(encoding="utf-8")).get("steps", [])}
             if slot == "1.37":
-                if src_name == "kube-apiserver-v1.37.3":
+                if src_name == "kube-apiserver-v1.38.0":
                     apiserver_steps = steps_map
                 else:
                     k3s_steps = steps_map

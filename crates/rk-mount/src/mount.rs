@@ -33,8 +33,8 @@ use std::os::fd::AsRawFd;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Mode, OFlags, StatVfsMountFlags, StatxAttributes, StatxFlags};
 use rustix::mount::{
-    self, FsMountFlags, FsOpenFlags, MountAttrFlags, MountFlags, MountPropagationFlags,
-    MoveMountFlags, OpenTreeFlags, UnmountFlags,
+    self, FsMountFlags, FsOpenFlags, FsPickFlags, MountAttrFlags, MountFlags,
+    MountPropagationFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags,
 };
 
 use crate::error::{Errno, Error, Result};
@@ -751,6 +751,32 @@ impl TmpfsMount {
             mount: AttachedMount { fd },
             noswap,
         }))
+    }
+
+    /// Changes the size cap to `bytes` (rounded up to whole pages) in place,
+    /// keeping the contents; a no-op when it already is that large. `noswap`
+    /// is passed again: the kernel refuses to drop it.
+    ///
+    /// # Errors
+    /// [`Error::Sys`] with `EINVAL` when more than `bytes` is in use (nothing
+    /// changes), [`Error::Unsupported`] without the mount API.
+    pub fn resize(&self, bytes: u64) -> Result<()> {
+        let vfs = fs::fstatvfs(self.mount.root()).map_err(Error::sys("fstatvfs"))?;
+        if vfs.f_blocks == bytes.div_ceil(vfs.f_frsize.max(1)) {
+            return Ok(());
+        }
+        let ctx = mount::fspick(
+            self.mount.root(),
+            "",
+            FsPickFlags::FSPICK_CLOEXEC | FsPickFlags::FSPICK_EMPTY_PATH,
+        )
+        .map_err(map_mount_api_err("fspick(tmpfs)"))?;
+        mount::fsconfig_set_string(&ctx, "size", bytes.to_string())
+            .map_err(Error::sys("fsconfig(size)"))?;
+        if self.noswap {
+            mount::fsconfig_set_flag(&ctx, "noswap").map_err(Error::sys("fsconfig(noswap)"))?;
+        }
+        mount::fsconfig_reconfigure(&ctx).map_err(Error::sys("fsconfig(CMD_RECONFIGURE)"))
     }
 }
 

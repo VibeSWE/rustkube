@@ -5,14 +5,14 @@ against `rk-apiserver`.
 
 Verifies every exit criterion of `test-kubectl-discovery`:
   1. `kubectl version --output=json` and text output against `/version`,
-     including exact normalized match against K3s v1.37.3 goldens.
-  2. `kubectl api-versions` exact match against projected K3s v1.37.3 goldens
+     including exact normalized match against K3s v1.38.0 goldens.
+  2. `kubectl api-versions` exact match against projected K3s v1.38.0 goldens
      for all 14 served groups.
   3. `kubectl api-resources -o wide` across all 14 served groups and
      all 7 columns (`NAME`, `SHORTNAMES`, `APIVERSION`, `NAMESPACED`, `KIND`,
-     `VERBS`, `CATEGORIES`) derived independently from K3s v1.37.3 discovery
+     `VERBS`, `CATEGORIES`) derived independently from K3s v1.38.0 discovery
      goldens (`api-resources-core`, `raw-apis-apps-v1`) and the frozen K3s
-     v1.37.3 per-version fixture `golden_k3s_v1_37_3_resources.json` (zero
+     v1.38.0 per-version fixture `golden_k3s_v1_38_0_resources.json` (zero
      runtime dependency on `apigen/ir`), plus filtering and sorting checks.
   4. `kubectl explain pods`, `deployments.spec.template.spec.containers`,
      `pods --recursive`, `configmap`, `configmap --recursive` (byte-exact vs
@@ -28,7 +28,7 @@ Verifies every exit criterion of `test-kubectl-discovery`:
      catalog changes rotate ETags (`304` -> `200` -> `304`).
   6. Raw discovery (`/api`, `/apis`, `/apis/apps`, `/apis/apps/v1`, `/api/v1`),
      aggregated discovery (`/api`, `/apis` JSON + protobuf), and OpenAPI v2/v3
-     wire semantics compared directly against K3s v1.37.3 goldens (with
+     wire semantics compared directly against K3s v1.38.0 goldens (with
      explicit `autoscaling` version projection `v2 -> v1`), plus ETag/304,
      stale `?hash=` 301 redirect, and 406 Not Acceptable.
 """
@@ -51,8 +51,8 @@ from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKEW_DIR = REPO_ROOT / "tools" / "kubectl-skew-harness"
-GOLDEN_K3S = SKEW_DIR / "golden" / "k3s-v1.37.3" / "full-cluster" / "discovery"
-GOLDEN_K3S_RESOURCES = Path(__file__).resolve().parent / "golden_k3s_v1_37_3_resources.json"
+GOLDEN_K3S = SKEW_DIR / "golden" / "k3s-v1.38.0" / "full-cluster" / "discovery"
+GOLDEN_K3S_RESOURCES = Path(__file__).resolve().parent / "golden_k3s_v1_38_0_resources.json"
 
 sys.path.insert(0, str(SKEW_DIR))
 from skewharness import install as skew_install  # noqa: E402
@@ -75,7 +75,7 @@ OPENAPI_V3_PB_SERVED = "application/com.github.proto-openapi.spec.v3.v1.0+protob
 WIDE_HEADERS = ["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND", "VERBS", "CATEGORIES"]
 DEFAULT_STARTUP_TIMEOUT_S = 30.0
 
-# The 17 served group-versions that K3s v1.37.3 also serves (core `v1` + 16 named).
+# The 17 served group-versions that K3s v1.38.0 also serves (core `v1` + 16 named).
 SERVED_API_VERSIONS: tuple[str, ...] = (
     "admissionregistration.k8s.io/v1",
     "apps/v1",
@@ -97,10 +97,10 @@ SERVED_API_VERSIONS: tuple[str, ...] = (
 )
 SERVED_API_VERSIONS_SET: frozenset[str] = frozenset(SERVED_API_VERSIONS)
 
-# Group-versions RustKube serves by default that a default K3s v1.37.3 does NOT
+# Group-versions RustKube serves by default that a default K3s v1.38.0 does NOT
 # (b843c6a9 serves storagemigration.k8s.io/v1 StorageVersionMigration). There is
 # no K3s golden for them: their discovery shape is pinned here from upstream
-# v1.37.3 (cluster-scoped, no shortNames or categories) and appended after the
+# v1.38.0 (cluster-scoped, no shortNames or categories) and appended after the
 # projected K3s goldens.
 RUSTKUBE_ONLY_RESOURCE_LISTS: dict[str, dict] = {
     "storagemigration.k8s.io/v1": {
@@ -132,16 +132,16 @@ SERVED_NAMED_GROUPS: frozenset[str] = frozenset(
     gv.split("/", 1)[0] for gv in SERVED_API_VERSIONS if "/" in gv
 )
 
-# Core/v1 resources present in K3s v1.37.3 that Phase-1 intentionally omits.
+# Core/v1 resources present in K3s v1.38.0 that Phase-1 intentionally omits.
 UNSERVED_CORE_RESOURCES: frozenset[str] = frozenset({"bindings", "componentstatuses"})
 
-# Resources of a served named group-version that upstream v1.37.3 serves and
+# Resources of a served named group-version that upstream v1.38.0 serves and
 # RustKube does not yet (owning build-graph node not `done`): projected out of
 # the frozen golden together with their subresources.
 # (None since `cronjobs` is served.)
 UNSERVED_GROUP_RESOURCES: dict[str, frozenset[str]] = {}
 
-# Explicit group-version projections where K3s v1.37.3 prefers a newer version
+# Explicit group-version projections where K3s v1.38.0 prefers a newer version
 # while also serving the Phase-1 version: group -> (k3s_preferred_gv, phase1_gv).
 # (None since `autoscaling/v2` is served.)
 VERSION_PROJECTIONS: dict[str, tuple[str, str]] = {}
@@ -331,7 +331,7 @@ def load_golden(slot: str) -> dict[str, dict]:
 
 
 def project_k3s_api_versions(golden: dict[str, dict]) -> list[str]:
-    """Projects K3s v1.37.3 `api-versions` golden onto the 14 served group-versions."""
+    """Projects K3s v1.38.0 `api-versions` golden onto the 14 served group-versions."""
     k3s_versions = [ln.strip() for ln in golden["api-versions"]["stdout"].splitlines() if ln.strip()]
     missing = sorted(SERVED_API_VERSIONS_SET - set(k3s_versions))
     expect(not missing, f"Phase-1 served group-versions missing from K3s api-versions golden: {missing}")
@@ -339,7 +339,7 @@ def project_k3s_api_versions(golden: dict[str, dict]) -> list[str]:
 
 
 def project_k3s_raw_apis(golden: dict[str, dict]) -> dict:
-    """Projects K3s v1.37.3 `/apis` golden (`APIGroupList`) onto Phase-1 served named groups
+    """Projects K3s v1.38.0 `/apis` golden (`APIGroupList`) onto Phase-1 served named groups
     with explicit, asserted version projections (`VERSION_PROJECTIONS`)."""
     doc = golden["raw-apis"]["stdout"]
     projected_groups: list[dict] = []
@@ -386,7 +386,7 @@ def project_k3s_raw_apis(golden: dict[str, dict]) -> dict:
 
 
 def project_k3s_aggregated_apis(golden: dict[str, dict]) -> dict:
-    """Projects K3s v1.37.3 filtered `aggregated-apis` golden onto Phase-1 served named groups."""
+    """Projects K3s v1.38.0 filtered `aggregated-apis` golden onto Phase-1 served named groups."""
     step = golden["aggregated-apis"]["stdout"]
     body = step["body"]
     projected: list[dict] = []
@@ -420,7 +420,7 @@ def project_k3s_aggregated_apis(golden: dict[str, dict]) -> dict:
 
 
 def project_k3s_openapi_v3_index(golden: dict[str, dict]) -> list[str]:
-    """Projects K3s v1.37.3 `/openapi/v3` index golden onto the 14 served paths."""
+    """Projects K3s v1.38.0 `/openapi/v3` index golden onto the 14 served paths."""
     want_paths = {("api/v1" if gv == "v1" else f"apis/{gv}") for gv in SERVED_API_VERSIONS}
     k3s_paths = golden["openapi-v3-index"]["stdout"]
     missing = sorted(want_paths - set(k3s_paths))
@@ -449,12 +449,12 @@ def _rows_from_api_resource_list(doc: dict) -> list[WideRow]:
 
 
 def load_frozen_k3s_resource_lists() -> dict[str, dict]:
-    """Loads the independent frozen K3s v1.37.3 per-version `APIResourceList`
+    """Loads the independent frozen K3s v1.38.0 per-version `APIResourceList`
     fixture for the 12 served groups beyond core `v1` and `apps/v1`."""
     if not GOLDEN_K3S_RESOURCES.is_file():
-        raise FileNotFoundError(f"missing frozen K3s v1.37.3 resource golden: {GOLDEN_K3S_RESOURCES}")
+        raise FileNotFoundError(f"missing frozen K3s v1.38.0 resource golden: {GOLDEN_K3S_RESOURCES}")
     raw = json.loads(GOLDEN_K3S_RESOURCES.read_text())
-    expect(raw.get("kubernetesVersion") == "v1.37.3", f"unexpected golden version: {raw.get('kubernetesVersion')!r}")
+    expect(raw.get("kubernetesVersion") == "v1.38.0", f"unexpected golden version: {raw.get('kubernetesVersion')!r}")
     gvs = raw.get("groupVersions")
     expect(isinstance(gvs, dict), f"expected groupVersions map in {GOLDEN_K3S_RESOURCES}")
     expect(
@@ -483,9 +483,9 @@ def load_frozen_k3s_resource_lists() -> dict[str, dict]:
 
 def build_expected_api_resources(golden: dict[str, dict]) -> list[WideRow]:
     """Derives all 7 `kubectl api-resources -o wide` columns across all 14
-    served group-versions independently from K3s v1.37.3 goldens
+    served group-versions independently from K3s v1.38.0 goldens
     (`api-resources-core` for core `v1`, `raw-apis-apps-v1` for `apps/v1`, and
-    the frozen `golden_k3s_v1_37_3_resources.json` fixture for the remaining 12
+    the frozen `golden_k3s_v1_38_0_resources.json` fixture for the remaining 12
     groups), cross-checked against K3s goldens with zero `apigen/ir` dependency."""
     # 1. Core `v1`: directly from K3s `api-resources-core` golden (all 7 columns).
     k3s_core_all = parse_wide_table(golden["api-resources-core"]["stdout"])
@@ -499,7 +499,7 @@ def build_expected_api_resources(golden: dict[str, dict]) -> list[WideRow]:
     # 2. `apps/v1`: directly from K3s `raw-apis-apps-v1` golden (all 7 columns).
     apps_rows = _rows_from_api_resource_list(golden["raw-apis-apps-v1"]["stdout"])
 
-    # 3. Remaining 12 served groups: from frozen K3s v1.37.3 per-version fixture,
+    # 3. Remaining 12 served groups: from frozen K3s v1.38.0 per-version fixture,
     #    cross-checked against every recorded K3s golden (`api-versions`,
     #    `raw-apis`, `aggregated-apis`, `api-resources-sorted`, `api-resources-cluster-rbac`).
     frozen_gvs = load_frozen_k3s_resource_lists()
@@ -637,10 +637,10 @@ class Runner:
         cv, sv = doc["clientVersion"], doc["serverVersion"]
         expect(cv["gitVersion"] == self.version, f"client gitVersion {cv['gitVersion']} != {self.version}")
         expect(sv["major"] == "1", f"server major {sv['major']}")
-        expect(sv["minor"] == "37", f"server minor {sv['minor']}")
-        expect(sv["gitVersion"] == "v1.37.4", f"server gitVersion {sv['gitVersion']}")
-        expect(sv["emulationMajor"] == "1" and sv["emulationMinor"] == "37", f"emulation {sv}")
-        expect(sv["minCompatibilityMajor"] == "1" and sv["minCompatibilityMinor"] == "36", f"minCompat {sv}")
+        expect(sv["minor"] == "38", f"server minor {sv['minor']}")
+        expect(sv["gitVersion"] == "v1.38.0", f"server gitVersion {sv['gitVersion']}")
+        expect(sv["emulationMajor"] == "1" and sv["emulationMinor"] == "38", f"emulation {sv}")
+        expect(sv["minCompatibilityMajor"] == "1" and sv["minCompatibilityMinor"] == "37", f"minCompat {sv}")
         self._assert_golden_stdout("version-json", _version(doc), "version -o json")
 
         rt = self.run_kubectl("version")
@@ -658,7 +658,7 @@ class Runner:
 
     def test_03_api_resources_all_served_groups(self) -> str:
         # Full 7-column table across all 14 served group-versions derived
-        # independently from K3s v1.37.3 goldens + frozen per-version fixture.
+        # independently from K3s v1.38.0 goldens + frozen per-version fixture.
         expected_rows = build_expected_api_resources(self.golden)
         r = self.run_kubectl("api-resources", "-o", "wide")
         expect(r.returncode == 0, f"rc={r.returncode} stderr={r.stderr}")
@@ -677,7 +677,7 @@ class Runner:
             f"served APIVERSION column mismatch: got {sorted(got_gvs)} want {sorted(want_gvs)}",
         )
 
-        # Row-for-row exact comparison against K3s v1.37.3 golden for served core/v1 resources.
+        # Row-for-row exact comparison against K3s v1.38.0 golden for served core/v1 resources.
         r_core = self.run_kubectl("api-resources", "--api-group=", "-o", "wide")
         expect(r_core.returncode == 0, r_core.stderr)
         core_rows = parse_wide_table(r_core.stdout)
@@ -965,7 +965,7 @@ class Runner:
         self._assert_golden_stdout("raw-apis-apps-v1", json.loads(r_apps_v1.stdout), "raw /apis/apps/v1")
 
         # Verify all 12 remaining served `/apis/{group}/{version}` `APIResourceList`
-        # endpoints (including subresources) against the frozen K3s v1.37.3 fixture.
+        # endpoints (including subresources) against the frozen K3s v1.38.0 fixture.
         for gv, exp_doc in sorted({**load_frozen_k3s_resource_lists(), **RUSTKUBE_ONLY_RESOURCE_LISTS}.items()):
             r_gv = self.run_kubectl("get", "--raw", f"/apis/{gv}")
             expect(r_gv.returncode == 0, f"raw /apis/{gv} failed: {r_gv.stderr}")
@@ -984,7 +984,7 @@ class Runner:
                 normalized_res.append(cleaned)
             expect(
                 normalized_res == exp_doc["resources"],
-                f"raw /apis/{gv} differed from frozen K3s v1.37.3 golden:\n"
+                f"raw /apis/{gv} differed from frozen K3s v1.38.0 golden:\n"
                 f"expected={json.dumps(exp_doc['resources'], sort_keys=True)}\n"
                 f"actual  ={json.dumps(normalized_res, sort_keys=True)}",
             )

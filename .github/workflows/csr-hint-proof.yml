@@ -120,8 +120,8 @@ jobs:
           mkdir -p "$KIT"; tar -C "$KIT" -xJf rk-bin.tar.xz
           ( cd "$KIT/bin" && sha256sum -c --quiet SHA256SUMS )
           cat "$KIT/inputs.env" >> "$GITHUB_ENV"
-          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl
-          echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
+          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl
+          echo "$(curl -fsSL https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
           chmod 0755 "$KIT/kubectl"
 
       - name: shellcheck the proof

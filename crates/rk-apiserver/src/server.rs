@@ -700,6 +700,9 @@ async fn accept_loop<S>(
 /// large `kubectl` queries and headers.
 const MAX_HTTP_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
 const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 1024 * 1024 + 64 * 1024;
+/// Header values per HTTP/1.1 request, as v1.38 (`secure_serving.go:43-45`).
+/// Hyper's default of 100 refuses an impersonated user with 100 groups.
+pub const MAX_HTTP1_HEADER_VALUES: usize = 16_384;
 
 async fn serve_conn<S, I>(
     io: TokioIo<I>,
@@ -717,7 +720,8 @@ async fn serve_conn<S, I>(
     builder
         .http1()
         .timer(TokioTimer::new())
-        .max_buf_size(MAX_HTTP_HEAD_BYTES);
+        .max_buf_size(MAX_HTTP_HEAD_BYTES)
+        .max_headers(MAX_HTTP1_HEADER_VALUES);
     builder
         .http2()
         .timer(TokioTimer::new())

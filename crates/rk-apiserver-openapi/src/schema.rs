@@ -607,8 +607,9 @@ mod tests {
                     }
                 }
             }
-            // `"enum"` keys in a v1.37.3 server's /openapi/v3/api/v1.
-            assert_eq!(core, 57, "{flavor:?}");
+            // `Enum:` lists of the core/v1 schemas served at /openapi/v3/api/v1
+            // in v1.38.0's `zz_generated.openapi.go`.
+            assert_eq!(core, 61, "{flavor:?}");
             let st = &defs["io.k8s.api.apps.v1.DeploymentStrategy"]["properties"]["type"];
             assert_eq!(st["enum"], json!(["Recreate", "RollingUpdate"]));
             assert!(
@@ -652,7 +653,8 @@ mod tests {
                 json!(["token"])
             );
             let sar = &defs["io.k8s.api.authorization.v1.SubjectAccessReviewStatus"];
-            assert_eq!(sar["required"], json!(["allowed"]));
+            // `+optional` since v1.38.
+            assert!(sar.get("required").is_none(), "{sar}");
             if flavor == Flavor::V3 {
                 assert_eq!(sar["properties"]["allowed"]["default"], json!(false));
             }

@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 /// Kubernetes minor/patch version advertised in discovery and OpenAPI `info`.
-pub const KUBE_VERSION: &str = "v1.37.4";
+pub const KUBE_VERSION: &str = "v1.38.0";
 
 /// Whether PATCH accepts server-side apply (`application/apply-patch+yaml`).
 /// The OpenAPI patch contract is derived from [`PATCH_MEDIA_TYPES`], so it can

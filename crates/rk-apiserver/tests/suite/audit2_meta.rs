@@ -1137,26 +1137,24 @@ fn put_wrong_uid_precedes_bad_resource_version() {
 #[test]
 fn daemonset_drops_disabled_template_fields_before_generation_compare() {
     let a = api();
-    let mut body = ds("ddrop", None);
-    body["spec"]["template"]["spec"]["volumes"] = json!([{"name": "v", "emptyDir": {}}]);
-    let (c, created) = req(&a, Method::Post, DSS, body);
+    let (c, created) = req(&a, Method::Post, DSS, ds("ddrop", None));
     assert_eq!(c, 201, "{created}");
     assert_eq!(created["metadata"]["generation"], 1);
     assert_eq!(template_generation(&created), "1");
 
-    // Patching alpha-disabled `emptyDir.mode` must strip it before comparison
+    // Patching the gated-off `schedulingGroup` must strip it before comparison
     // and preserve both `metadata.generation` and `templateGeneration`.
     let path = format!("{DSS}/ddrop");
     let (c, patched) = merge_patch(
         &a,
         &path,
-        &json!({"spec": {"template": {"spec": {"volumes": [{"name": "v", "emptyDir": {"mode": 493}}]}}}}),
+        &json!({"spec": {"template": {"spec": {"schedulingGroup": {"podGroupName": "g"}}}}}),
     );
     assert_eq!(c, 200, "{patched}");
     assert_eq!(patched["metadata"]["generation"], 1, "{patched}");
     assert_eq!(template_generation(&patched), "1", "{patched}");
     assert!(
-        patched["spec"]["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
+        patched["spec"]["template"]["spec"]["schedulingGroup"].is_null(),
         "{patched}"
     );
 }

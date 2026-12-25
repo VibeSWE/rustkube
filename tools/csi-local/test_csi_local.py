@@ -77,7 +77,7 @@ DELETE_FINALIZER = "external-provisioner.volume.kubernetes.io/finalizer"
 NODE = "csi-local-node"
 NS = "csi-local-gate"
 KUBECTL_SLOT = "1.37"
-KUBECTL_VERSION = "v1.37.3"
+KUBECTL_VERSION = "v1.37.4"
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -1130,7 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--server-bin", required=True, help="release rustkube-server-single binary")
     ap.add_argument("--work-dir", help="parent work directory (an exclusive private 0700 subdir is created inside it)")
     ap.add_argument("--keep", action="store_true", help="keep the per-run work subdirectory")
-    ap.add_argument("--kubectl-bin", help="pre-fetched kubectl v1.37.3 (default: pinned, sha256-verified)")
+    ap.add_argument("--kubectl-bin", help="pre-fetched kubectl v1.37.4 (default: pinned, sha256-verified)")
     ap.add_argument("--cache-dir", help="pinned binary cache directory")
     ap.add_argument("--stop-timeout", type=float, default=60.0, help="seconds to wait on SIGTERM before SIGKILL escalation")
     args = ap.parse_args(argv)

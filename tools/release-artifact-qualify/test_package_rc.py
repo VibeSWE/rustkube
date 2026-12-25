@@ -124,7 +124,7 @@ class RcFixture(unittest.TestCase):
                            *extra)
 
     # --- evidence sources -------------------------------------------------
-    def conformance_run(self, *, passed: int = 462, sha: str | None = None, server_sha: str | None = None) -> pathlib.Path:
+    def conformance_run(self, *, passed: int = 467, sha: str | None = None, server_sha: str | None = None) -> pathlib.Path:
         d = pathlib.Path(tempfile.mkdtemp(prefix="conf-", dir=self.tmp))
         (d / "META").write_text(f"SHA={sha or self.commit}\nMODE=full\nSTATUS=complete\n")
         ids = [sid for path in sorted((pk.REPO_ROOT / "tools/nightly-conformance/slices").glob("s??.ids"))
@@ -298,14 +298,14 @@ class EvidenceTests(RcFixture):
     def test_conformance_pass_and_binding(self) -> None:
         code, s, out = self.emit("conformance", "--run-dir", self.conformance_run())
         doc = self.doc(out)
-        self.assertEqual((code, doc["result"], doc["passed"], doc["failed"]), (0, "pass", 462, 0))
+        self.assertEqual((code, doc["result"], doc["passed"], doc["failed"]), (0, "pass", 467, 0))
         self.assertEqual(qa.verify_evidence("conformance", doc, pk.artifact_digest(self.manifest())), [])
         self.assertEqual((doc["commit"], doc["rc_id"]), (self.commit, "rc9"))
 
     def test_conformance_failures_are_never_pass(self) -> None:
-        code, s, out = self.emit("conformance", "--run-dir", self.conformance_run(passed=461))
+        code, s, out = self.emit("conformance", "--run-dir", self.conformance_run(passed=466))
         doc = self.doc(out)
-        self.assertEqual((code, doc["result"], doc["passed"], doc["failed"]), (1, "fail", 461, 1))
+        self.assertEqual((code, doc["result"], doc["passed"], doc["failed"]), (1, "fail", 466, 1))
         self.assertIn("evidence-failed", tu.codes(qa.verify_evidence("conformance", doc, doc["artifact_digest"])))
 
     def test_conformance_duplicate_pass_does_not_replace_a_missing_spec(self) -> None:

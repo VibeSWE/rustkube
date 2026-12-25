@@ -69,7 +69,7 @@ CUTOVER_GATES: dict[str, tuple[str, int]] = {
     "test-bench-vs-k3s-baseline": ("test-bench-vs-k3s-baseline", 1),
     "test-release-artifact-qualify": ("test-release-artifact-qualify", 1),
     "security-storage-review": ("security-storage-review", 1),
-    # Supervisor 2026-12-09 (F-104/F-148): the 462 pair runs agents with explicit
+    # Supervisor 2026-12-09 (F-104/F-148): the 467 pair runs agents with explicit
     # --cni-conf-dir/--cluster-dns/--node-ip, so it never exercises the default
     # worker network. One PASS of .github/workflows/multinode-quickstart.yml on the
     # RC bytes (RC mode: reproduced build, sha256 == manifest) is required too.
@@ -85,11 +85,11 @@ BINARYLESS_GATES = frozenset({"security-storage-review"})
 HARNESS_OVERRIDE_ALLOWED: dict[str, frozenset[str]] = {
     "shadow-soak": frozenset({"rk-shadow-mirror"}),
 }
-CONFORMANCE_TOTAL = 462
+CONFORMANCE_TOTAL = 467
 DEFAULT_FINDINGS = Path.home() / ".cache" / "rk-review-backlog" / "FINDINGS.tsv"
 FINDING_ID_RE = re.compile(r"^F-[0-9]+$")
 WORKSPACE_EVIDENCE_SCHEMA = 1
-CONFORMANCE_MIN_70 = 324
+CONFORMANCE_MIN_70 = 327
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -1166,14 +1166,14 @@ def cmd_record_conformance(args: argparse.Namespace) -> int:
     if v["reasons"]:
         note += "; " + "; ".join(v["reasons"])
     # Supervisor ruling 2026-12-08: conformance-70 records every run; conformance-100 records only a
-    # full 462/462 PASS, so an expected 460/462 run never writes a blocking conformance-100 FAIL.
+    # full 467/467 PASS, so an expected 465/467 run never writes a blocking conformance-100 FAIL.
     gates = ["conformance-70-run"] + (["conformance-100-run"] if v["conformance-100-run"] == "PASS" else [])
     entries = [record_gate_result(Path(args.rc), gate, v[gate], str(args.run_dir),
                                   verified_binaries=v["verified_binaries"], notes=note[:500],
                                   conformance_run_id=v["conformance_run_id"])
                for gate in gates]
     skipped = [] if "conformance-100-run" in gates else [{"gate": "conformance-100-run", "verdict": v["conformance-100-run"],
-                                                           "why": "recorded only on a full 462/462 pass"}]
+                                                           "why": "recorded only on a full 467/467 pass"}]
     print(json.dumps({"ok": True, "verdicts": v, "recorded": entries, "not_recorded": skipped},
                      indent=2, sort_keys=True))
     return 0

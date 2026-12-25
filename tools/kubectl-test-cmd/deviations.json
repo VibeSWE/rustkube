@@ -1,5 +1,5 @@
 {
-  "comment": "The ONE list of every way the RustKube run differs from upstream `make test-cmd` (hack/make-rules/test-cmd.sh v1.37.4). The upstream test/cmd scripts and hack/lib are never patched: rk-driver.sh replaces only the server start-up functions test-cmd.sh itself defines, and both sides source shims.sh (WHAT names only, see plan.py). Each id appears in rk-driver.sh / the drivers where it is implemented. `evidence_re` (optional) marks a failure whose evidence matches as probably caused by that deviation: compare.py still reports it, under the deviation, never hides it. Nothing is skipped.",
+  "comment": "The ONE list of every way the RustKube run differs from upstream `make test-cmd` (hack/make-rules/test-cmd.sh v1.38.0). The upstream test/cmd scripts and hack/lib are never patched: rk-driver.sh replaces only the server start-up functions test-cmd.sh itself defines, and both sides source shims.sh (WHAT names only, see plan.py). Each id appears in rk-driver.sh / the drivers where it is implemented. `evidence_re` (optional) marks a failure whose evidence matches as probably caused by that deviation: compare.py still reports it, under the deviation, never hides it. Nothing is skipped.",
   "deviations": [
     {
       "id": "D-BUILD",
@@ -8,7 +8,7 @@
         "upstream"
       ],
       "upstream": "test-cmd.sh and setup() run `make WHAT=cmd/...` to build kubectl, kubectl-convert, kube-apiserver and kube-controller-manager from source",
-      "here": "`make` on PATH is a no-op stub; _output/bin holds the sha256-pinned v1.37.4 release binaries (fetch.sh)",
+      "here": "`make` on PATH is a no-op stub; _output/bin holds the sha256-pinned v1.38.0 release binaries (fetch.sh)",
       "why": "no Go build of Kubernetes; the release binaries are the same version and are what users run"
     },
     {
@@ -19,7 +19,7 @@
       ],
       "upstream": "runTests adds --match-server-version to kube_flags unless ALLOW_SKEW is set; kubectl then requires the server's gitVersion, gitCommit AND gitTreeState to equal its own",
       "here": "ALLOW_SKEW=true on both sides (an upstream knob), so neither side passes --match-server-version",
-      "why": "RustKube reports gitVersion v1.37.4 but gitCommit \"rustkube\" (it is not built from upstream's commit), so every kubectl call with --match-server-version fails before reaching the API. Set on both sides to keep the baseline comparable"
+      "why": "RustKube reports gitVersion v1.38.0 but gitCommit \"rustkube\" (it is not built from upstream's commit), so every kubectl call with --match-server-version fails before reaching the API. Set on both sides to keep the baseline comparable"
     },
     {
       "id": "D-STORE",

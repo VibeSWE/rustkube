@@ -6,6 +6,7 @@
 //! built-in admission chain).
 
 use rk_admission::AdmissionChain;
+use rk_apiserver::auth::{Authorizer, AuthzAttributes, Decision};
 use rk_apiserver::rest::RestReply;
 use rk_apiserver::{ApiPipeline, PipelineConfig};
 use rk_mvcc_cacher::MvccCacher;
@@ -534,14 +535,13 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
     let a = api();
     seed_default_ns(&a);
 
-    // 1. Disabled Pod template field `volumes[].emptyDir.mode` is dropped on create.
-    let mut job = minimal_job("drop-mode");
-    job["spec"]["template"]["spec"]["volumes"] =
-        json!([{"name": "scratch", "emptyDir": {"mode": 448}}]);
+    // 1. The gated-off Pod template field `schedulingGroup` is dropped on create.
+    let mut job = minimal_job("drop-group");
+    job["spec"]["template"]["spec"]["schedulingGroup"] = json!({"podGroupName": "g"});
     let created = ok(&a, Method::Post, JOBS, job);
     assert!(
-        created["spec"]["template"]["spec"]["volumes"][0]["emptyDir"]["mode"].is_null(),
-        "emptyDir.mode must be dropped on create: {created}"
+        created["spec"]["template"]["spec"]["schedulingGroup"].is_null(),
+        "schedulingGroup must be dropped on create: {created}"
     );
 
     // 2. Conflicting seccomp annotation vs typed seccompProfile is rejected.
@@ -590,9 +590,9 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
     stored_job.spec.parallelism = Some(4);
     stored_job.spec.scheduling = Some(Box::new(rk_api_batch::JobSchedulingConfiguration {
         scheduling_policy: Some(Box::new(
-            rk_api_scheduling::generated::scheduling_v1alpha3::WorkloadPodGroupSchedulingPolicy {
+            rk_api_scheduling::generated::scheduling_v1::WorkloadPodGroupSchedulingPolicy {
                 gang: Some(Box::new(
-                    rk_api_scheduling::generated::scheduling_v1alpha3::WorkloadPodGroupGangSchedulingPolicy {
+                    rk_api_scheduling::generated::scheduling_v1::WorkloadPodGroupGangSchedulingPolicy {
                         min_count: Some(2),
                     },
                 )),
@@ -931,6 +931,24 @@ fn f12_volume_attributes_class_gets_protection_finalizer_on_create() {
 // Finding 13: NodeRestriction uses stored CSIDriver token audiences
 // ---------------------------------------------------------------------------
 
+/// Allows everything except `request-serviceaccounts-token-audience`, which
+/// needs the audience as the resource and the ServiceAccount as the name.
+struct AudienceGrant;
+
+impl Authorizer for AudienceGrant {
+    fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+        if a.verb != "request-serviceaccounts-token-audience"
+            || (a.identity.username == "system:node:node-a"
+                && (a.api_group, a.api_version, a.resource) == ("", "v1", "granted.example.com")
+                && (a.namespace, a.name, a.subresource) == ("default", "default", ""))
+        {
+            Decision::Allow
+        } else {
+            Decision::Deny(String::new())
+        }
+    }
+}
+
 #[test]
 fn f13_node_restriction_uses_stored_csi_driver_token_audiences() {
     let ring = rk_authn::SigningKeyRing::new(rk_authn::SigningKey::generate().unwrap());
@@ -941,7 +959,9 @@ fn f13_node_restriction_uses_stored_csi_driver_token_audiences() {
         )
         .unwrap(),
     );
-    let a = api().with_token_issuer(issuer);
+    let a = api()
+        .with_token_issuer(issuer)
+        .with_authorizer(AudienceGrant);
     seed_default_ns(&a);
 
     ok(
@@ -1074,6 +1094,16 @@ fn f13_node_restriction_uses_stored_csi_driver_token_audiences() {
             message(&o).contains("not authorized to request tokens for audience"),
             "{o}"
         );
+
+        // `buildAuthorizerAttributes`: an explicit grant is an escape hatch.
+        let (c, o) = call_as(
+            &a,
+            &kubelet,
+            Method::Post,
+            token_path,
+            &make_tr("granted.example.com"),
+        );
+        assert_eq!(c, 201, "granted audience must pass NodeRestriction: {o}");
     }
 }
 

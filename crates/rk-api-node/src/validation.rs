@@ -20,12 +20,19 @@ fn metadata_path() -> FieldPath {
 /// `nodeSelector`, valid and distinct `tolerations`).
 #[must_use]
 pub fn validate_runtime_class(rc: &RuntimeClass) -> ErrorList {
+    validate_runtime_class_with(rc, None)
+}
+
+/// [`validate_runtime_class`] with the stored object on update: `handler` is
+/// `+k8s:required +k8s:immutable +k8s:format=k8s-short-name`, and a changed
+/// value stops at the immutability error (short-circuit).
+fn validate_runtime_class_with(rc: &RuntimeClass, old: Option<&RuntimeClass>) -> ErrorList {
     let mut errs =
         validate_object_meta(&rc.metadata, false, name_is_dns_subdomain, &metadata_path());
     let hp = FieldPath::new("handler");
     if rc.handler.is_empty() {
         errs.push(FieldError::required(&hp, ""));
-    } else {
+    } else if old.is_none() {
         errs.append(invalid_each(
             &hp,
             &rc.handler,
@@ -55,17 +62,16 @@ pub fn validate_runtime_class(rc: &RuntimeClass) -> ErrorList {
 /// `ValidateRuntimeClassUpdate` (`handler` is immutable).
 #[must_use]
 pub fn validate_runtime_class_update(new: &RuntimeClass, old: &RuntimeClass) -> ErrorList {
-    let mut errs = validate_runtime_class(new);
+    let mut errs = validate_runtime_class_with(new, Some(old));
     errs.append(validate_object_meta_update(
         &new.metadata,
         &old.metadata,
         &metadata_path(),
     ));
-    errs.append(validate_immutable_field(
+    errs.append(validate_declared_immutable(
         &new.handler,
         &old.handler,
         &FieldPath::new("handler"),
-        || BadValue::from(&new.handler),
     ));
     errs
 }
@@ -174,10 +180,14 @@ mod tests {
         let mut new = old.clone();
         new.metadata.labels = Some([("a".to_owned(), "b".to_owned())].into_iter().collect());
         assert!(validate_runtime_class_update(&new, &old).is_empty());
-        new.handler = "kata".to_owned();
-        assert_eq!(
-            bodies(&validate_runtime_class_update(&new, &old)),
-            ["handler: Invalid value: \"kata\": field is immutable"]
-        );
+        // `validate.Immutable` (`zz_generated.validations.go`) reports `null`
+        // and short-circuits the name format.
+        for handler in ["kata", "Not_A_Label"] {
+            new.handler = handler.to_owned();
+            assert_eq!(
+                bodies(&validate_runtime_class_update(&new, &old)),
+                ["handler: Invalid value: null: field is immutable"]
+            );
+        }
     }
 }

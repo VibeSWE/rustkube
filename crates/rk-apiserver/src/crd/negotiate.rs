@@ -133,6 +133,7 @@ pub(super) fn encode_cr_partial_list_protobuf(
             resource_version: meta.resource_version.clone(),
             continue_: meta.continue_.clone(),
             remaining_item_count: meta.remaining_item_count,
+            shard_info: meta.shard_info.clone(),
             ..rk_api_meta::ListMeta::default()
         },
         items,

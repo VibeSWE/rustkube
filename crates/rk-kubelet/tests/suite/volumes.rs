@@ -576,6 +576,7 @@ fn empty_dir_root_takes_the_pod_fs_group_with_setgid() {
     let unowned = VolumeKind::EmptyDir {
         memory: false,
         size_limit: None,
+        mode: None,
         fs_group: None,
     };
     assert_eq!(plan(&p), unowned, "no fsGroup, no ownership");
@@ -588,6 +589,7 @@ fn empty_dir_root_takes_the_pod_fs_group_with_setgid() {
         VolumeKind::EmptyDir {
             memory: false,
             size_limit: None,
+            mode: None,
             fs_group: Some(4321),
         },
         "the pod fsGroup reaches the emptyDir plan"
@@ -611,6 +613,7 @@ fn empty_dir_root_takes_the_pod_fs_group_with_setgid() {
         VolumeKind::EmptyDir {
             memory: false,
             size_limit: None,
+            mode: None,
             fs_group: Some(gid),
         },
     );
@@ -646,6 +649,7 @@ fn empty_dir_ownership_is_applied_once_across_kubelet_restarts() {
         kind: VolumeKind::EmptyDir {
             memory: false,
             size_limit: None,
+            mode: None,
             fs_group: Some(gid),
         },
     }];
@@ -705,6 +709,7 @@ fn fsg_setup(
         kind: VolumeKind::EmptyDir {
             memory,
             size_limit: None,
+            mode: None,
             fs_group: Some(gid),
         },
     }];
@@ -839,6 +844,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         kind: VolumeKind::EmptyDir {
             memory: false,
             size_limit: None,
+            mode: None,
             fs_group: None,
         },
     }];
@@ -1183,6 +1189,7 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         },
@@ -1396,6 +1403,7 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
         kind: VolumeKind::EmptyDir {
             memory: false,
             size_limit: None,
+            mode: None,
             fs_group: None,
         },
     }];
@@ -1450,6 +1458,7 @@ fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         },
@@ -1458,6 +1467,7 @@ fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         },
@@ -1846,6 +1856,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         },
@@ -1854,6 +1865,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                mode: None,
                 fs_group: None,
             },
         },

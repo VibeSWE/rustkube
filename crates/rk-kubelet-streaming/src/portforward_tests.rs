@@ -137,3 +137,92 @@ async fn spdy_drains_backend_reply_when_backend_closes_without_reading_post_body
     drop(srv_task.await);
     backend_task.abort();
 }
+
+/// Runs one forward against `backend`, whose reply is `REPLY`. The client reads the reply,
+/// only then sends the rest of its request and its FIN, and must still see `data` end
+/// cleanly with an empty `error` stream.
+async fn upload_after_reply<B>(backend: B)
+where
+    B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (server, server_conn) = Session::new(server_io, Role::Server, SessionConfig::default());
+    let (client, client_conn) = Session::new(client_io, Role::Client, SessionConfig::default());
+    let server_conn = tokio::spawn(server_conn);
+    let client_conn = tokio::spawn(client_conn);
+    let forward = tokio::spawn(async move {
+        let mut pairer = PortForwardPairer::new(2);
+        while let Some(stream) = server.accept().await {
+            if let Ok(Some(pair)) = pairer.push(stream) {
+                forward_spdy_io(80, pair.data, pair.error, backend).await;
+                break;
+            }
+        }
+        server
+    });
+
+    let mut pair = rk_stream::spdy::portforward::open(&client, 80, "req")
+        .await
+        .unwrap();
+    pair.data.send(HEAD).await.unwrap();
+    let mut got = Vec::new();
+    while got.len() < REPLY.len() {
+        let chunk = pair.data.recv().await.unwrap();
+        got.extend_from_slice(&chunk.expect("`data` ended before the reply"));
+    }
+    assert_eq!(got, REPLY);
+
+    for _ in 0..BODY_CHUNKS {
+        // Lets a forward that ended with the reply tear the stream down first.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        pair.data
+            .send(&[b'x'; 1024])
+            .await
+            .expect("the forward ended while the client was still sending");
+    }
+    pair.data.close().unwrap();
+    assert!(pair.data.recv().await.unwrap().is_none());
+    let err = pair.error.recv().await.unwrap();
+    assert!(err.is_none(), "unexpected error stream: {err:?}");
+
+    let server = forward.await.unwrap();
+    client.close();
+    server.close();
+    drop(client_conn.await);
+    drop(server_conn.await);
+}
+
+const HEAD: &[u8] = b"head";
+const REPLY: &[u8] = b"reply";
+const BODY_CHUNKS: usize = 10;
+
+/// A backend that finishes writing first still receives what the client sends afterwards.
+#[tokio::test]
+async fn spdy_backend_eof_leaves_the_client_time_to_finish() {
+    let (backend, mut pod) = tokio::io::duplex(64 * 1024);
+    let pod = tokio::spawn(async move {
+        let mut head = [0u8; HEAD.len()];
+        pod.read_exact(&mut head).await.unwrap();
+        pod.write_all(REPLY).await.unwrap();
+        pod.shutdown().await.unwrap();
+        let mut body = Vec::new();
+        pod.read_to_end(&mut body).await.unwrap();
+        body.len()
+    });
+    upload_after_reply(backend).await;
+    assert_eq!(pod.await.unwrap(), BODY_CHUNKS * 1024);
+}
+
+/// A backend that replies and closes at once must not cut off a client that is still
+/// sending: kubectl would reset the local connection under the unread reply.
+#[tokio::test]
+async fn spdy_backend_close_leaves_the_client_time_to_finish() {
+    let (backend, mut pod) = tokio::io::duplex(64 * 1024);
+    let pod = tokio::spawn(async move {
+        let mut head = [0u8; HEAD.len()];
+        pod.read_exact(&mut head).await.unwrap();
+        pod.write_all(REPLY).await.unwrap();
+    });
+    upload_after_reply(backend).await;
+    pod.await.unwrap();
+}

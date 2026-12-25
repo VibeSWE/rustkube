@@ -1704,10 +1704,10 @@ fn bound_pod(name: &str) -> Value {
     p
 }
 
-/// Astra R3 P1-4: upstream's Pod evaluator never handles `/status`, so a
-/// kubelet status report of resources already in use is never rejected by
-/// quota — but the observed usage is accounted, so later creations cannot
-/// bypass the quota.
+/// Astra R3 P1-4: of a `/status` update, upstream's Pod evaluator checks
+/// only what DRA drivers add, so a kubelet status report of resources
+/// already in use is never rejected by quota — but the observed usage is
+/// accounted, so later creations cannot bypass the quota.
 #[test]
 fn quota_r3_pod_status_report_commits_and_is_accounted() {
     let a = api();

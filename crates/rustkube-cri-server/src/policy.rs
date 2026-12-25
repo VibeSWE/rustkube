@@ -7,7 +7,8 @@
 //! - Read-only mode permits `0o600` (default) or `0o660`; read-write mode
 //!   (`--cri-socket-rw`) strictly requires `0o600` owner-only permissions.
 //! - Three-tier default-deny RPC gate:
-//!   - `ReadOnly`: 13 read-only RPCs allowed; all 16 mutating/exec/pull RPCs
+//!   - `ReadOnly`: 13 read-only RPCs allowed, and the streaming form of the
+//!     5 list RPCs among them; all 16 mutating/exec/pull RPCs
 //!     return `PermissionDenied`.
 //!   - `ReadWrite { allow_exec: false }`: adds 8 hardened lifecycle/pull RPCs;
 //!     `ExecSync`, `Exec`, `Attach`, `PortForward` still return `PermissionDenied`.
@@ -93,6 +94,16 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "/runtime.v1.ImageService/ImageFsInfo",
 ];
 
+/// The streaming form of the list RPCs in [`READ_ONLY_METHODS`] (KEP-5825):
+/// the same data under the same policy, as a stream of messages.
+pub const LIST_STREAMING_METHODS: &[&str] = &[
+    "/runtime.v1.RuntimeService/StreamPodSandboxes",
+    "/runtime.v1.RuntimeService/StreamContainers",
+    "/runtime.v1.RuntimeService/StreamContainerStats",
+    "/runtime.v1.RuntimeService/StreamPodSandboxStats",
+    "/runtime.v1.ImageService/StreamImages",
+];
+
 /// The 8 hardened lifecycle & image-pull RPCs enabled by `--cri-socket-rw`.
 pub const LIFECYCLE_METHODS: &[&str] = &[
     "/runtime.v1.RuntimeService/RunPodSandbox",
@@ -151,7 +162,7 @@ pub const MUTATING_METHODS: &[&str] = &[
 /// `RustKube.N3CriRwSecurity.dispatchMethod`).
 #[must_use]
 pub fn classify_method(mode: AccessMode, method: &str) -> RpcDisposition {
-    if READ_ONLY_METHODS.contains(&method) {
+    if READ_ONLY_METHODS.contains(&method) || LIST_STREAMING_METHODS.contains(&method) {
         return RpcDisposition::AllowReadOnly;
     }
     if LIFECYCLE_METHODS.contains(&method) {
@@ -376,7 +387,7 @@ mod tests {
 
     #[test]
     fn three_tier_rpc_gate_matches_lean_proof() {
-        for &m in READ_ONLY_METHODS {
+        for &m in READ_ONLY_METHODS.iter().chain(LIST_STREAMING_METHODS) {
             assert_eq!(
                 classify_method(AccessMode::ReadOnly, m),
                 RpcDisposition::AllowReadOnly,

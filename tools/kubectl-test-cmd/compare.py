@@ -190,7 +190,7 @@ def render(rows: list[dict], note: str) -> tuple[str, str]:
         counts[r["class"]] = counts.get(r["class"], 0) + 1
     rk_pass = sum(r["rk"] == "pass" for r in rows)
     up_pass = sum(r["up"] == "pass" for r in rows)
-    lines = [f"kubectl test-cmd v1.37.4: RustKube vs upstream ({note})", "",
+    lines = [f"kubectl test-cmd v1.38.0: RustKube vs upstream ({note})", "",
              f"functions: {len(rows)}   RustKube pass: {rk_pass}   upstream pass: {up_pass}",
              "classes: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())), ""]
     gaps = [r for r in rows if r["class"] in ("gap", "unknown")]
