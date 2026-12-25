@@ -1030,7 +1030,7 @@ mod tests {
 
     #[test]
     fn nested_cgroups_are_removed_unless_in_use() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = ScratchDir::new("nested").unwrap();
         let leaf = tmp.path().join("ctr-a");
         std::fs::create_dir_all(leaf.join("docker/one/two")).unwrap();
         std::fs::create_dir_all(leaf.join("init")).unwrap();

@@ -6192,16 +6192,21 @@ fn build_mounts(
     // Astra R1 #3: `/sys/fs/cgroup` re-verified AFTER the binds, the
     // read-only remounts and `pivot_root`, on the container's own root.
     if let Some(want) = setup.cgroup_mount_id {
-        let cg = rk_mount::open_beneath_no_symlinks(&slash, "sys/fs/cgroup", PIN_DIR)
-            .map_err(rk_err("open container /sys/fs/cgroup"))?;
-        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-        let cg_type = rustix::fs::fstatfs(&cg)?.f_type as i64;
-        let cg_id = rk_mount::mount_id(&cg).map_err(rk_err("mount id"))?;
         let writable = kernel_view_writable(spec.privileged, spec.userns.is_some());
-        let flags = rustix::fs::fstatvfs(&cg)?.f_flag;
-        check_container_cgroup2(cg_type, cg_id, want, flags, writable)?;
+        verify_cgroup_view(&slash, want, writable)?;
     }
     Ok(())
+}
+
+/// [`check_container_cgroup2`] of `sys/fs/cgroup` beneath the container's root.
+fn verify_cgroup_view(slash: &OwnedFd, want: u64, writable: bool) -> io::Result<()> {
+    let cg = rk_mount::open_beneath_no_symlinks(slash, "sys/fs/cgroup", PIN_DIR)
+        .map_err(rk_err("open container /sys/fs/cgroup"))?;
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let cg_type = rustix::fs::fstatfs(&cg)?.f_type as i64;
+    let cg_id = rk_mount::mount_id(&cg).map_err(rk_err("mount id"))?;
+    let flags = rustix::fs::fstatvfs(&cg)?.f_flag;
+    check_container_cgroup2(cg_type, cg_id, want, flags, writable)
 }
 
 /// Post-pivot non-privileged check of canonical `/proc` readonly + masked
@@ -13574,10 +13579,12 @@ mod tests {
         assert!(binds.contains("refuses_cgroup_view_mount(&key.lexical, !harden_kernel_fs)"));
         let flags_at = build.find("verify_volume_flags(").expect("bind flag check");
         let verify_at = build
-            .find("check_container_cgroup2(")
+            .find("verify_cgroup_view(")
             .expect("post-pivot cgroup2 check");
         assert!(flags_at < verify_at);
-        assert!(build.contains("open_beneath_no_symlinks(&slash, \"sys/fs/cgroup\", PIN_DIR)"));
+        let verify = fn_body(src, "fn verify_cgroup_view(");
+        assert!(verify.contains("open_beneath_no_symlinks(slash, \"sys/fs/cgroup\", PIN_DIR)"));
+        assert!(verify.contains("check_container_cgroup2("));
         // Astra R1 #4: the leaf is pinned once; limits and the join go through it.
         let join = fn_body(
             src,
