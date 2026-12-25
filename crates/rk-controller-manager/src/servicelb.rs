@@ -7,8 +7,9 @@
 //! cluster can move between the two (same annotations, same event reasons).
 //!
 //! * **Which Services**: [`rk_lb::svc::class_is_ours`]. Before the first
-//!   address is written the Service gets [`rk_lb::svc::FINALIZER`]; it comes
-//!   off only after the status and the announcement annotation are cleared,
+//!   address is written the Service gets [`rk_lb::svc::FINALIZER`] and
+//!   upstream's [`rk_lb::svc::FINALIZER_CLEANUP`]; they come off only
+//!   together with the announcement annotation, after the status is cleared,
 //!   so a deleted Service never leaves an address behind and an address is
 //!   never handed out while an old Service still shows it.
 //! * **`l2`**: addresses come from the pools through one in-memory
@@ -48,7 +49,7 @@ use rk_lb::announce::candidates;
 use rk_lb::elect::choose;
 use rk_lb::mode::DEFAULT_FAILOVER_TIMEOUT;
 use rk_lb::nodeip::{self, NodeView, PortBook};
-use rk_lb::svc::{self as lbsvc, ANNOTATION_ANNOUNCED_BY, FINALIZER};
+use rk_lb::svc::{self as lbsvc, ANNOTATION_ANNOUNCED_BY};
 use rk_lb::{Ipam, LbMode, Liveness, PoolSet, PortKey, SvcKey};
 // PERF-ALLOW(tokio-sync-lock): held across the Service writes of one reconcile, so allocation and its writes stay ordered.
 use tokio::sync::Mutex;
@@ -550,14 +551,10 @@ where
         })
     }
 
-    /// Writes the finalizer and announcement annotation, then the status.
+    /// Writes the finalizers and announcement annotation, then the status.
     async fn write(&self, svc: &SvcObj, d: &Desired) -> Result<(), ControllerError> {
         let mut obj = svc.clone();
-        let mut meta_changed = false;
-        if !lbsvc::is_owned(&obj) {
-            obj.metadata.finalizers.push(FINALIZER.to_owned());
-            meta_changed = true;
-        }
+        let mut meta_changed = lbsvc::add_finalizers(&mut obj);
         let want = (!d.announced.is_empty()).then(|| lbsvc::format_announced_by(&d.announced));
         let have = obj
             .metadata
@@ -595,7 +592,7 @@ where
         Ok(())
     }
 
-    /// Clears the status and annotation, then removes the finalizer.
+    /// Clears the status, then removes the annotation and the finalizers.
     async fn cleanup(&self, svc: &SvcObj) -> Result<(), ControllerError> {
         let mut obj = svc.clone();
         let had = lbsvc::status_ips(&obj);
@@ -610,7 +607,7 @@ where
         if let Some(a) = obj.metadata.annotations.as_mut() {
             a.remove(ANNOTATION_ANNOUNCED_BY);
         }
-        obj.metadata.finalizers.retain(|f| f != FINALIZER);
+        lbsvc::remove_finalizers(&mut obj);
         self.ctx
             .sink
             .update_typed(&self.ctx.request, &obj, &UpdateOptions::default())
