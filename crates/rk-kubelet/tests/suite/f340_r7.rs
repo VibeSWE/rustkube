@@ -218,10 +218,10 @@ async fn f340_r6_4_every_pre_stop_observation_is_durable() {
         h.rt.script("b", ContainerScript::default().ignoring_sigterm());
         h.vols.block_setups(true);
         start_kubelet(&mut h).await;
-        wait_until("blocked before stale release", LIMIT, || {
-            h.vols.setups_blocked() > 0
-        })
-        .await;
+        assert!(
+            h.vols.wait_setup_blocked(LIMIT).await,
+            "no setup blocked before the stale release"
+        );
         h.rt.exit_on_listing(&uid, "a", nth, 42);
         h.vols.block_setups(false);
         wait_until("sibling stopping", LIMIT, || {
