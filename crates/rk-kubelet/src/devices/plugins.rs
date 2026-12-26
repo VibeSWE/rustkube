@@ -15,6 +15,7 @@ impl DevicePlugins for rk_device_plugin::DevicePluginManager {
         let view = rk_device_plugin::DevicePluginManager::resource(self, name)?;
         Some(PluginResource {
             healthy: view.healthy_ids().map(str::to_owned).collect(),
+            unhealthy: view.unhealthy_ids().map(str::to_owned).collect(),
             capacity: view.capacity(),
             usable: view.usable(),
             preferred_allocation: view.options.get_preferred_allocation_available,
@@ -76,6 +77,10 @@ impl DevicePlugins for rk_device_plugin::DevicePluginManager {
 
     fn resource_names(&self) -> Vec<String> {
         self.resources().into_iter().map(|v| v.name).collect()
+    }
+
+    fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(rk_device_plugin::DevicePluginManager::changes(self))
     }
 
     fn pre_start<'a>(&'a self, resource: &'a str, ids: Vec<String>) -> DeviceCall<'a, ()> {

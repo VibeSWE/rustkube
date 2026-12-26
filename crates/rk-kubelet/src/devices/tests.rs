@@ -18,6 +18,7 @@ pub(super) struct Fake {
     pub(super) fail_allocate: AtomicBool,
     /// Extra fields of every response.
     pub(super) shape: Mutex<ContainerAllocateResponse>,
+    pub(super) lists: tokio::sync::watch::Sender<u64>,
 }
 
 impl Fake {
@@ -27,6 +28,7 @@ impl Fake {
             GPU.to_owned(),
             PluginResource {
                 healthy: ids.iter().map(|s| (*s).to_owned()).collect(),
+                unhealthy: Vec::new(),
                 capacity: ids.len(),
                 usable: true,
                 preferred_allocation: false,
@@ -38,6 +40,17 @@ impl Fake {
 
     pub(super) fn edit(&self, f: impl FnOnce(&mut PluginResource)) {
         f(self.resources.lock().unwrap().get_mut(GPU).unwrap());
+        self.lists.send_modify(|v| *v += 1);
+    }
+
+    /// The plugin lists these devices.
+    pub(super) fn list(&self, healthy: &[&str], unhealthy: &[&str]) {
+        let own = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        self.edit(|r| {
+            r.healthy = own(healthy);
+            r.unhealthy = own(unhealthy);
+            r.capacity = healthy.len() + unhealthy.len();
+        });
     }
 }
 
@@ -85,6 +98,10 @@ impl DevicePlugins for Fake {
 
     fn resource_names(&self) -> Vec<String> {
         self.resources.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.lists.subscribe())
     }
 }
 

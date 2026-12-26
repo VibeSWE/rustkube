@@ -20,12 +20,16 @@ use rk_kubelet::devices::{
 };
 use rk_kubelet::runtime::DeviceMapping;
 
-use crate::harness::{Harness, NODE, config, container, pod, wait_until, waiting_reason};
+use crate::harness::{
+    Harness, NODE, config, container, pod, status_of, wait_until, waiting_reason,
+};
 
 const GPU: &str = "example.com/gpu";
 
 struct Plugin {
     healthy: Mutex<Vec<String>>,
+    unhealthy: Mutex<Vec<String>>,
+    lists: tokio::sync::watch::Sender<u64>,
     allocs: AtomicUsize,
     pre_starts: AtomicUsize,
     pause_next: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -35,10 +39,25 @@ impl Plugin {
     fn new(ids: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             healthy: Mutex::new(ids.iter().map(|s| (*s).to_owned()).collect()),
+            unhealthy: Mutex::default(),
+            lists: tokio::sync::watch::channel(0).0,
             allocs: AtomicUsize::new(0),
             pre_starts: AtomicUsize::new(0),
             pause_next: Mutex::new(None),
         })
+    }
+
+    /// Moves every device between the healthy and unhealthy lists.
+    fn set_healthy(&self, healthy: bool) {
+        let mut good = self.healthy.lock().expect("healthy");
+        let mut bad = self.unhealthy.lock().expect("unhealthy");
+        if healthy {
+            good.append(&mut bad);
+        } else {
+            bad.append(&mut good);
+        }
+        drop((good, bad));
+        self.lists.send_modify(|v| *v += 1);
     }
 }
 
@@ -46,6 +65,7 @@ impl DevicePlugins for Plugin {
     fn resource(&self, name: &str) -> Option<PluginResource> {
         (name == GPU).then(|| PluginResource {
             healthy: self.healthy.lock().expect("healthy").clone(),
+            unhealthy: self.unhealthy.lock().expect("unhealthy").clone(),
             capacity: 2,
             usable: true,
             preferred_allocation: false,
@@ -93,6 +113,10 @@ impl DevicePlugins for Plugin {
 
     fn resource_names(&self) -> Vec<String> {
         vec![GPU.to_owned()]
+    }
+
+    fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.lists.subscribe())
     }
 }
 
@@ -382,6 +406,63 @@ async fn a_node_that_turned_device_plugins_off_stops_advertising_them() {
         node_gpus(&h) == gpus(0)
     })
     .await;
+}
+
+/// The health changes of device `g0` reach the status of the container `app`
+/// holding it, in both directions and long before the periodic resync.
+async fn assert_device_health_is_reported(h: &Harness, plugin: &Plugin) {
+    let reported = |health: &str| {
+        vec![v1::ResourceStatus {
+            name: GPU.to_owned(),
+            resources: vec![v1::ResourceHealth {
+                resource_id: "g0".to_owned(),
+                health: health.to_owned(),
+                message: None,
+            }],
+        }]
+    };
+    let status = || {
+        let pod = h.pod("gpu").expect("pod");
+        let app = status_of(&pod, "app").expect("status");
+        app.allocated_resources_status.clone()
+    };
+    assert_eq!(status(), reported("Healthy"));
+    for (healthy, name) in [(false, "Unhealthy"), (true, "Healthy")] {
+        plugin.set_healthy(healthy);
+        wait_until(name, Duration::from_secs(5), || status() == reported(name)).await;
+    }
+}
+
+/// Upstream e2e "will report a Healthy and then Unhealthy single device in
+/// the pod status".
+#[tokio::test(start_paused = true)]
+async fn device_health_reaches_the_status_of_a_running_container() {
+    let plugin = Plugin::new(&["g0"]);
+    let h = Harness::start_with(with_plugin(&plugin)).await;
+    h.create_pod(&pod("gpu", vec![gpu_app()]));
+    wait_until("running", Duration::from_secs(60), || {
+        h.pod("gpu").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert_device_health_is_reported(&h, &plugin).await;
+}
+
+/// Upstream e2e "will report a Device Status for the failed pod in the pod
+/// status": the container never started.
+#[tokio::test(start_paused = true)]
+async fn device_health_reaches_the_status_of_a_container_without_an_image() {
+    let plugin = Plugin::new(&["g0"]);
+    let h = Harness::start_with(with_plugin(&plugin)).await;
+    let mut app = gpu_app();
+    "registry.local/missing:1.0".clone_into(&mut app.image);
+    h.images.fail_pulls(&app.image, u32::MAX);
+    h.create_pod(&pod("gpu", vec![app]));
+    wait_until("ImagePullBackOff", Duration::from_secs(60), || {
+        h.pod("gpu")
+            .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("ImagePullBackOff"))
+    })
+    .await;
+    assert_device_health_is_reported(&h, &plugin).await;
 }
 
 /// RC15-01: isolate device admission from CPU and Pod slot pressure.
