@@ -15,6 +15,8 @@
 # triggering ref lacks the harness (main before wave5 merges), the run tests t3/wave5-batch instead (or
 # the `ref` input).
 #
+# Runs every Monday on main, all tiers against upstream; a gap fails the scheduled run.
+#
 # Dispatch: gh workflow run e2e-node.yml --ref main -f tier=default
 #           (smoke: -f limit=12 -f shards=1; RustKube only: -f upstream=false)
 name: Node e2e (single-node, vs upstream)
@@ -52,6 +54,10 @@ on:
         type: choice
         options: [gate, release]
         default: gate
+  schedule:   # each also runs upstream, and fails on a gap
+    - cron: "0 5 * * 1"    # Monday 05:00 UTC: default + slow tiers
+    - cron: "10 5 * * 1"   # Monday 05:10 UTC: serial tier
+    - cron: "20 5 * * 1"   # Monday 05:20 UTC: phase2 tier
   workflow_call:
     inputs:
       ref:
@@ -80,7 +86,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: e2e-node-${{ github.ref }}-${{ inputs.ref || 'auto' }}
+  # The tier is part of the group: GitHub keeps one queued run per group and drops the others.
+  group: e2e-node-${{ github.ref }}-${{ inputs.ref || 'auto' }}-${{ inputs.tier || github.event.schedule || 'default' }}
   cancel-in-progress: false
 
 env:
@@ -106,7 +113,7 @@ jobs:
         id: ref
         env:
           IN_REF: ${{ inputs.ref }}
-          TIER: ${{ inputs.tier || 'default' }}
+          TIER: ${{ inputs.tier || (github.event.schedule == '0 5 * * 1' && 'all') || (github.event.schedule == '10 5 * * 1' && 'serial') || (github.event.schedule == '20 5 * * 1' && 'phase2') || 'default' }}
           IN_PROCS: ${{ inputs.procs || '4' }}
         run: |
           set -euo pipefail
@@ -145,7 +152,7 @@ jobs:
         env:
           SHA: ${{ steps.ref.outputs.sha }}
           TIER: ${{ steps.ref.outputs.tier }}
-          SHARDS: ${{ inputs.shards || '3' }}
+          SHARDS: ${{ inputs.shards || (github.event_name == 'schedule' && '5') || '3' }}
           LIMIT: ${{ inputs.limit || '0' }}
         run: |
           set -euo pipefail
@@ -190,7 +197,7 @@ jobs:
           profile: ${{ env.PROFILE }}
           cache-key: conformance
           # The CRI socket is opt-in; every other tier tests the default binary.
-          features: ${{ inputs.tier == 'phase2' && 'cri-server' || '' }}
+          features: ${{ needs.resolve.outputs.tier == 'phase2' && 'cri-server' || '' }}
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
           s3-endpoint: ${{ vars.FORGE_S3_ENDPOINT }}
           s3-region: ${{ vars.FORGE_S3_REGION || 'auto' }}
@@ -288,7 +295,7 @@ jobs:
   upstream:
     name: Upstream ${{ matrix.shard }}
     needs: resolve
-    if: needs.resolve.outputs.ok == 'true' && inputs.upstream
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream)
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     strategy:
@@ -363,16 +370,17 @@ jobs:
 
       - name: Diff
         env:
+          FAIL_ON_GAP: ${{ github.event_name == 'schedule' && '--fail-on-gap' || '' }}
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -euo pipefail
           mkdir -p rk up
           for d in dl/e2e-node-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
           for d in dl/e2e-node-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
-          rc=0  # a regression or an unmatched spec name fails the job, after the report is shown
+          rc=0  # an unmatched spec name, or a gap in a scheduled run, fails the job after the report is shown
           python3 -I tools/e2e-extended/compare.py --plan dl/e2e-node-plan/plan.json --rk rk --up up \
             --title "Node e2e [NodeConformance]: RustKube vs upstream v1.38.0" \
-            --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report || rc=$?
+            --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report ${FAIL_ON_GAP:+"$FAIL_ON_GAP"} || rc=$?
           cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
 

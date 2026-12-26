@@ -19,7 +19,8 @@ Writes <out>/summary.txt (Markdown-formatted text for $GITHUB_STEP_SUMMARY), <ou
 A spec that ran (pass or fail) under a name the plan does not have is reported as unmatched: its result
 is in no bucket, so it can hide a gap. The report is written, then the exit code is 1.
 With --baseline <file> (spec names RustKube passed before), every baseline spec that no longer passes
-is a regression; --fail-on-regression then exits 1.
+is a regression; --fail-on-regression then exits 1. --fail-on-gap exits 1 when any spec is in a gap
+bucket or a planned spec has no upstream result to compare with.
 """
 import argparse
 import collections
@@ -248,6 +249,7 @@ def main(argv=None):
     ap.add_argument("--up", help="directory with the upstream (kind) shard results; omit if not run")
     ap.add_argument("--baseline", help="spec names RustKube passed before (one per line, # comments)")
     ap.add_argument("--fail-on-regression", action="store_true")
+    ap.add_argument("--fail-on-gap", action="store_true")
     ap.add_argument("--note", default="", help="one line placed under the heading (ref, sha, runner)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--title", default=DEFAULT_TITLE, help="summary heading (other suites reuse this diff)")
@@ -289,6 +291,12 @@ def main(argv=None):
     if stray:
         print(f"::error::{len(stray)} specs ran under a name the plan lacks, first: {stray[0]}")
         return 1
+    if a.fail_on_gap:
+        gaps = sum(counts.get(b, 0) for b in GAP_BUCKETS)
+        no_upstream = sum(1 for _, u, _, _ in rows if u == "missing")
+        if gaps or no_upstream:
+            print(f"::error::{gaps} gaps vs upstream, {no_upstream} specs without an upstream result")
+            return 1
     return 1 if (a.fail_on_regression and regressions) else 0
 
 

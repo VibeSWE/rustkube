@@ -222,6 +222,18 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("options: [default, slow, all, serial, phase2]", wf)
         self.assertIn('if [ "$TIER" = "serial" ] || [ "$TIER" = "phase2" ]; then procs=1; fi', wf)
 
+    def test_every_schedule_picks_a_tier_and_compares_with_upstream(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        crons = re.findall(r'- cron: "([^"]+)"', wf)
+        tiers = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '(\w+)'", wf))
+        self.assertEqual(sorted(crons), sorted(tiers))
+        self.assertEqual(sorted(tiers.values()), ["all", "phase2", "serial"])
+        # `inputs` is empty in a scheduled run.
+        self.assertIn("(github.event_name == 'schedule' || inputs.upstream)", wf)
+        self.assertIn("github.event_name == 'schedule' && '--fail-on-gap'", wf)
+        self.assertNotIn("inputs.tier ==", wf)
+
     def test_shell_syntax_and_help(self):
         for s in ("run-rustkube.sh", "run-upstream.sh", "common.sh"):
             r = subprocess.run(["bash", "-n", os.path.join(HERE, s)], capture_output=True, text=True)

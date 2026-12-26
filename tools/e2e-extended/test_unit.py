@@ -266,7 +266,7 @@ class CompareTest(unittest.TestCase):
         for n in plan.read_list(LIST):
             self.assertEqual(compare.spec_name("[It] " + n), n)
 
-    def run_one(self, planned, rk, up):
+    def run_one(self, planned, rk, up, *flags):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "plan.json"), "w") as f:
                 json.dump({"tier": "features", "shards": [{"id": "s00", "names": planned}]}, f)
@@ -274,7 +274,7 @@ class CompareTest(unittest.TestCase):
             junit(os.path.join(d, "up", "s00", "junit_01.xml"), up)
             out = os.path.join(d, "out")
             rc = compare.main(["--plan", os.path.join(d, "plan.json"), "--rk", os.path.join(d, "rk"),
-                               "--up", os.path.join(d, "up"), "--out", out])
+                               "--up", os.path.join(d, "up"), "--out", out, *flags])
             with open(os.path.join(out, "counts.json")) as f:
                 counts = json.load(f)
             with open(os.path.join(out, "summary.txt")) as f:
@@ -284,6 +284,21 @@ class CompareTest(unittest.TestCase):
         n, ran = "[sig-node] [DRA] x [KubeletMinVersion:1.34]", "[sig-node] [DRA] x [KubeletMinVersion:1.34] [kubelet: [>=1.34]]"
         rc, c, _ = self.run_one([n], [(ran.replace(">", "&gt;"), "fail")], [(ran.replace(">", "&gt;"), "pass")])
         self.assertEqual((rc, c["buckets"], c["unmatched"]), (0, {"gap": 1}, 0))
+
+    def test_fail_on_gap(self):
+        x, y = "[sig-a] x", "[sig-a] y"
+        for rk, up, want in (
+            ([(x, "pass")], [(x, "pass")], 0),
+            ([(x, "fail")], [(x, "fail")], 0),  # the venue, not RustKube
+            ([(x, "fail")], [(x, "pass")], 1),
+            ([(x, "skip")], [(x, "pass")], 1),
+            ([(y, "pass")], [(x, "pass"), (y, "pass")], 1),  # no RustKube result
+            ([(x, "pass")], [(y, "pass")], 1),  # nothing to compare with
+        ):
+            with self.subTest(rk=rk, up=up):
+                planned = sorted({n for n, _ in rk + up})
+                self.assertEqual(self.run_one(planned, rk, up, "--fail-on-gap")[0], want)
+                self.assertEqual(self.run_one(planned, rk, up)[0], 0)
 
     def test_unmatched_names_fail_the_report(self):
         rc, c, s = self.run_one(["[sig-a] x"], [("[sig-a] x renamed", "fail"), ("[sig-a] other", "skip")],
