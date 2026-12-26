@@ -34,18 +34,7 @@ fn flexvolume_secrets_are_readable_by_the_pods_node_only() {
         spec: PodSpec {
             node_name: "a".to_owned(),
             volumes: vec![
-                Volume {
-                    name: "pvc-flex".to_owned(),
-                    volume_source: VolumeSource {
-                        persistent_volume_claim: Some(Box::new(
-                            PersistentVolumeClaimVolumeSource {
-                                claim_name: "claim".to_owned(),
-                                read_only: false,
-                            },
-                        )),
-                        ..VolumeSource::default()
-                    },
-                },
+                // Visiting the inline secret must continue to the following PVC.
                 Volume {
                     name: "inline-flex".to_owned(),
                     volume_source: VolumeSource {
@@ -56,6 +45,18 @@ fn flexvolume_secrets_are_readable_by_the_pods_node_only() {
                             })),
                             ..FlexVolumeSource::default()
                         })),
+                        ..VolumeSource::default()
+                    },
+                },
+                Volume {
+                    name: "pvc-flex".to_owned(),
+                    volume_source: VolumeSource {
+                        persistent_volume_claim: Some(Box::new(
+                            PersistentVolumeClaimVolumeSource {
+                                claim_name: "claim".to_owned(),
+                                read_only: false,
+                            },
+                        )),
                         ..VolumeSource::default()
                     },
                 },
