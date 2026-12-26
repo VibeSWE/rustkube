@@ -52,6 +52,7 @@ use crate::checkpoint::CheckpointDir;
 use crate::error::{ErrorKind, Result, err};
 use crate::status::is_sidecar;
 
+mod health;
 mod options;
 mod plugins;
 mod switch;
@@ -89,6 +90,8 @@ pub type DeviceCall<'a, T> =
 pub struct PluginResource {
     /// Healthy device ids, in id order.
     pub healthy: Vec<String>,
+    /// The other listed device ids, in id order.
+    pub unhealthy: Vec<String>,
     /// Every listed device, healthy or not (node capacity).
     pub capacity: usize,
     /// The plugin is connected and answers (new allocations allowed).
@@ -120,6 +123,9 @@ pub trait DevicePlugins: Send + Sync + 'static {
     fn pre_start<'a>(&'a self, resource: &'a str, ids: Vec<String>) -> DeviceCall<'a, ()>;
     /// Every resource a plugin currently serves (or within its grace).
     fn resource_names(&self) -> Vec<String>;
+    /// Bumped whenever a device list changes; `None` while no plugin can be
+    /// served.
+    fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>>;
 }
 
 /// Starts the device plugins a kubelet uses
@@ -225,6 +231,8 @@ struct State {
     names_dirty: bool,
     /// Names that cannot back positive Node capacity until the next durable write.
     unpublished: BTreeSet<String>,
+    /// Devices last listed as not healthy (not checkpointed).
+    unhealthy: health::Unhealthy,
 }
 
 impl State {

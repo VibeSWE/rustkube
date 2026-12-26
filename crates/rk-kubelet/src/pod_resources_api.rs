@@ -393,15 +393,25 @@ pub(crate) fn spawn_node_daemons<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
+    let workers = Arc::clone(sh);
+    let wake = move |uids: &[String]| {
+        for waker in uids.iter().filter_map(|u| workers.registry.waker(u)) {
+            waker.notify_one();
+        }
+    };
     if let Some(dra) = &sh.dra {
         tasks.push(dra.spawn_for_kubelet(sh));
-        let workers = Arc::clone(sh);
-        let wake = move |uids: &[String]| {
-            for waker in uids.iter().filter_map(|u| workers.registry.waker(u)) {
-                waker.notify_one();
+        tasks.push(dra.spawn_health_monitor(Arc::new(wake.clone()), sh.shutdown.clone()));
+    }
+    if let Some(switched) = sh.device_switch.as_ref().map(|s| s.switched()) {
+        let sh = Arc::clone(sh);
+        tasks.push(tokio::spawn(async move {
+            if let Some(devices) = &sh.devices {
+                devices
+                    .follow_health(switched, wake, sh.shutdown.clone())
+                    .await;
             }
-        };
-        tasks.push(dra.spawn_health_monitor(Arc::new(wake), sh.shutdown.clone()));
+        }));
     }
     if let Some(h) = spawn_for_kubelet(sh) {
         tasks.push(h);

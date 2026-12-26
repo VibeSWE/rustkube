@@ -15,6 +15,7 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_device_plugin::api::{ContainerAllocateResponse, ContainerPreferredAllocationRequest};
+use tokio::sync::watch;
 
 use super::{DeviceCall, DevicePlugins, PluginResource};
 
@@ -64,6 +65,8 @@ struct SwitchState {
 pub struct PluginSwitch {
     host: Arc<dyn DevicePluginHost>,
     state: Mutex<SwitchState>,
+    /// Bumped when the service starts or stops.
+    switched: watch::Sender<u64>,
 }
 
 impl core::fmt::Debug for PluginSwitch {
@@ -88,6 +91,7 @@ impl PluginSwitch {
         Self {
             host,
             state: Mutex::new(SwitchState::default()),
+            switched: watch::channel(0).0,
         }
     }
 
@@ -99,6 +103,15 @@ impl PluginSwitch {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.lock().running.is_some()
+    }
+
+    /// Changes when the service starts or stops.
+    pub(crate) fn switched(&self) -> watch::Receiver<u64> {
+        self.switched.subscribe()
+    }
+
+    fn announce(&self) {
+        self.switched.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     fn current(&self) -> Option<Arc<dyn DevicePlugins>> {
@@ -120,6 +133,8 @@ impl PluginSwitch {
                 Ok(p) => {
                     st.running = Some(p);
                     st.failed = None;
+                    drop(st);
+                    self.announce();
                     SwitchChange::Started
                 }
                 Err(e)
@@ -147,6 +162,7 @@ impl PluginSwitch {
                 let old = st.running.take();
                 drop(st);
                 drop(old);
+                self.announce();
                 SwitchChange::Stopped
             }
             _ => SwitchChange::None,
@@ -201,6 +217,10 @@ impl DevicePlugins for PluginSwitch {
         self.current()
             .map(|p| p.resource_names())
             .unwrap_or_default()
+    }
+
+    fn changes(&self) -> Option<watch::Receiver<u64>> {
+        self.current()?.changes()
     }
 }
 

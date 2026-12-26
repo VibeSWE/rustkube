@@ -198,6 +198,15 @@ impl DeviceManager {
         false
     }
 
+    /// Device health (none on non-Linux hosts).
+    pub(crate) fn resource_health(
+        &self,
+        _pod: &v1::Pod,
+        _container: &v1::Container,
+    ) -> Vec<v1::ResourceStatus> {
+        Vec::new()
+    }
+
     /// Unknown extended resource requests (always empty).
     #[must_use]
     pub fn unknown_requests<'a>(&self, _pod: &'a v1::Pod) -> Vec<&'a str> {

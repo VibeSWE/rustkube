@@ -115,6 +115,14 @@ impl ResourceView {
             .filter(|(_, d)| d.healthy)
             .map(|(id, _)| id.as_str())
     }
+
+    /// The other listed device ids, in id order.
+    pub fn unhealthy_ids(&self) -> impl Iterator<Item = &str> {
+        self.devices
+            .iter()
+            .filter(|(_, d)| !d.healthy)
+            .map(|(id, _)| id.as_str())
+    }
 }
 
 struct Resource {
